@@ -36,12 +36,15 @@ fn main() -> std::process::ExitCode {
         .in_files("crates/zeroday/src/rules"),
         Decision::new(
             "scan-in-order",
-            "a module may only use those after it: cli, output, scan, engine, load, files, git, source, problem",
+            "a module may only use those after it: cli, output, sarif, compare, scan, ignore, engine, load, files, git, source, problem",
         )
         .layers([
             "crate::cli",
             "crate::output",
+            "crate::sarif",
+            "crate::compare",
             "crate::scan",
+            "crate::ignore",
             "crate::engine",
             "crate::load",
             "crate::files",
@@ -68,6 +71,11 @@ fn main() -> std::process::ExitCode {
             "zeroday_flow::taint",
             "zeroday_flow::graph",
         ]),
+        Decision::new(
+            "no-circles",
+            "no circular dependencies in the program. Move what both need into a third module",
+        )
+        .no_module_loops("zeroday"),
         // One place for each contact with the outside.
         Decision::new(
             "pure-core",

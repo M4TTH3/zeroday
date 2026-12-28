@@ -5,11 +5,12 @@ use zeroday_ast::{Kind, Place};
 use crate::{Code, Route, TextHit, secrets};
 
 /// Collects what one rule finds.
-#[derive(Debug)]
-pub struct Findings {
+pub struct Findings<'a> {
     found: Vec<Finding>,
     limit: usize,
     with_tests: bool,
+    /// Whether the rule is about a file.
+    covers: &'a dyn Fn(&str) -> bool,
     dropped: usize,
     in_tests: usize,
     /// Where a finding goes that is not kept.
@@ -27,14 +28,15 @@ pub struct Found {
     pub in_tests: usize,
 }
 
-impl Findings {
+impl<'a> Findings<'a> {
     /// Keeps at most `limit` findings.
     #[doc(hidden)]
-    pub fn new(limit: usize, with_tests: bool) -> Self {
+    pub fn new(limit: usize, with_tests: bool, covers: &'a dyn Fn(&str) -> bool) -> Self {
         Findings {
             found: Vec::new(),
             limit,
             with_tests,
+            covers,
             dropped: 0,
             in_tests: 0,
             ignored: None,
@@ -57,15 +59,17 @@ impl Findings {
             message: message.into(),
             route: Vec::new(),
             entry: None,
+            circle: Vec::new(),
             is_cut: false,
             has_others: false,
             questions: Vec::new(),
         };
-        if finding.spot.is_test && !self.with_tests {
+        let is_covered = self.covers(finding.path());
+        if is_covered && finding.spot.is_test && !self.with_tests {
             self.in_tests += 1;
-        } else if self.found.len() == self.limit {
+        } else if is_covered && self.found.len() == self.limit {
             self.dropped += 1;
-        } else {
+        } else if is_covered {
             self.found.push(finding);
             return self.found.last_mut().expect("it was just added");
         }
@@ -76,6 +80,12 @@ impl Findings {
     /// with the way there.
     pub fn report_route(&mut self, route: &Route, message: impl Into<String>) -> &mut Finding {
         self.report(route.sink(), message).route(route)
+    }
+
+    /// Whether findings in this file are kept, and not left out by a setting such as
+    /// `except_in`.
+    pub fn covers(&self, path: &str) -> bool {
+        (self.covers)(path)
     }
 
     #[doc(hidden)]
@@ -95,6 +105,7 @@ pub struct Finding {
     message: String,
     route: Vec<Step>,
     entry: Option<Step>,
+    circle: Vec<String>,
     /// Whether some steps of the route are left out.
     is_cut: bool,
     /// Whether there are ways to it that the route does not show.
@@ -146,6 +157,7 @@ impl Finding {
         self.route
             .extend(steps.map(|(number, &step)| Step::new(step, route.note(number))));
         self.entry = route.entry().map(|call| Step::new(call, None));
+        self.circle = route.circle().to_vec();
         self
     }
 
@@ -154,6 +166,12 @@ impl Finding {
     #[doc(hidden)]
     pub fn entry(&self) -> Option<&Step> {
         self.entry.as_ref()
+    }
+
+    /// If its route is a circle, the functions or modules in it.
+    #[doc(hidden)]
+    pub fn circle(&self) -> &[String] {
+        &self.circle
     }
 
     /// Whether some steps of its route are left out.

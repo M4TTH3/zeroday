@@ -48,6 +48,8 @@ pub fn compare(
         triage,
         trust_all: true,
         strict: false,
+        // They say nothing about how good the rule is.
+        with_comments: false,
     };
     let rules = [rule];
     let (before, after) = (

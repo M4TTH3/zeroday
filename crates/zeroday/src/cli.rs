@@ -9,8 +9,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use zeroday_sdk::Plugin;
 use zeroday_triage::Status;
 
+use crate::compare::{Commits, compare};
 use crate::files::{self, Folder};
-use crate::git::Commit;
+use crate::git::{self, Commit};
 use crate::output::OutputFolder;
 use crate::problem::{one_line, printable};
 use crate::questions::{self, Tried};
@@ -49,12 +50,26 @@ enum Command {
         /// Exit with 1 if there are issues with this status.
         #[arg(long, value_name = "STATUS")]
         fail_on: Option<FailOn>,
+        /// Only fail because of issues that this commit does not have.
+        ///
+        /// The commit is scanned too. All issues are still written, and `new`
+        /// says which ones are new.
+        #[arg(long, value_name = "COMMIT")]
+        new_since: Option<String>,
+        /// Only let comments ignore an issue if they are in this commit too.
+        ///
+        /// Use it for a change that nobody has approved yet, so that it cannot
+        /// approve itself.
+        #[arg(long, value_name = "COMMIT")]
+        approved_in: Option<String>,
         /// Do not ask the AI model, so no code leaves this machine.
         #[arg(long)]
         no_triage: bool,
-        /// Ignore settings of rules that can hide a bug when they are wrong.
+        /// Do not listen to comments that ignore an issue, or to settings that say
+        /// what makes data safe.
         ///
-        /// Shows what they hide, along with more false alarms.
+        /// Shows the bugs that they hide, along with more false alarms. Files that a
+        /// rule leaves out stay out.
         #[arg(long)]
         strict: bool,
         /// Where to save the answers of the AI model. Normally ~/.cache/zeroday.
@@ -107,7 +122,7 @@ impl FailOn {
         match status {
             Status::Open | Status::Untriaged => true,
             Status::NeedsReview => matches!(self, FailOn::NeedsReview),
-            Status::Dismissed => false,
+            Status::Dismissed | Status::Ignored => false,
         }
     }
 }
@@ -122,6 +137,8 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             folder,
             out,
             fail_on,
+            new_since,
+            approved_in,
             no_triage,
             strict,
             cache,
@@ -131,9 +148,17 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
                 true => None,
                 false => Some(Settings::read(cache.as_deref(), Some(repo_of(&root)))?),
             };
-            let report = scan_folder(&root, &out, &rules, settings.as_ref(), strict)?;
+            let options = Options {
+                triage: settings.as_ref().map(Settings::triage),
+                trust_all: false,
+                strict,
+                with_comments: !strict,
+            };
+            let new_since = new_since.as_deref();
+            let commits = Commits::open(&root, new_since, approved_in.as_deref())?;
+            let report = scan_folder(&root, &out, &rules, &options, commits)?;
             // Nobody may be reading what we print, and that is no reason to fail.
-            let _ = print_summary(&mut io::stdout(), &report, &out);
+            let _ = print_summary(&mut io::stdout(), &report, &out, new_since);
             Ok(exit_code(&report, fail_on))
         }
         Command::CheckQuestions { rule } => {
@@ -246,11 +271,19 @@ fn check_rule(rule: Rule, root: &Path, before: &str, after: &str) -> Result<u8> 
 
 fn exit_code(report: &Report, fail_on: Option<FailOn>) -> u8 {
     let is_bad = |status| fail_on.is_some_and(|fail_on| fail_on.matches(status));
+    let mut counted = report
+        .issues
+        .iter()
+        .filter(|issue| issue.is_new != Some(false));
+    let dropped = report
+        .new_since
+        .as_ref()
+        .map_or(report.dropped, |new| new.dropped);
     // Nobody knows what a dropped finding was, so it counts as open.
-    let was_dropped = report.dropped > 0 && is_bad(Status::Open);
+    let was_dropped = dropped > 0 && is_bad(Status::Open);
     if report.rule_crashed {
         ERROR
-    } else if was_dropped || report.issues.iter().any(|issue| is_bad(issue.status)) {
+    } else if was_dropped || counted.any(|issue| is_bad(issue.status)) {
         FAILED
     } else {
         0
@@ -261,25 +294,28 @@ fn scan_folder(
     root: &Path,
     out: &Path,
     rules: &[Rule],
-    settings: Option<&Settings>,
-    strict: bool,
+    options: &Options,
+    commits: Commits,
 ) -> Result<Report> {
     let output = OutputFolder::prepare(out, repo_of(root))?;
     let found = files::find(root)?;
     let source = Folder { root, found };
-    let options = Options {
-        triage: settings.map(Settings::triage),
-        trust_all: false,
-        strict,
-    };
-    let scan = || scan::scan(&source, rules, &options);
-    let report =
-        engine::with_big_stacks(scan).with_context(|| format!("cannot scan {}", root.display()))?;
-    output.write(&report)?;
+    let report = engine::with_big_stacks(|| {
+        let report = scan::scan(&source, rules, options);
+        let mut report = report.with_context(|| format!("cannot scan {}", root.display()))?;
+        compare(&mut report, commits, rules, options);
+        Ok::<_, anyhow::Error>(report)
+    })?;
+    output.write(&report, &git::prefix_of(root))?;
     Ok(report)
 }
 
-fn print_summary(to: &mut impl Write, report: &Report, out: &Path) -> io::Result<()> {
+fn print_summary(
+    to: &mut impl Write,
+    report: &Report,
+    out: &Path,
+    new_since: Option<&str>,
+) -> io::Result<()> {
     writeln!(
         to,
         "Scanned {}, wrote {} to {}",
@@ -291,6 +327,10 @@ fn print_summary(to: &mut impl Write, report: &Report, out: &Path) -> io::Result
         if number > 0 {
             writeln!(to, "  {number} {}", status.name())?;
         }
+    }
+    if let (Some(new), Some(commit)) = (&report.new_since, new_since) {
+        let issues = count(new.issues, "issue");
+        writeln!(to, "  {issues} new since {}", one_line(commit))?;
     }
     if let Some(what) = &report.questions.failure {
         writeln!(

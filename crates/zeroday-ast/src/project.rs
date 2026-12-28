@@ -42,7 +42,7 @@ pub struct File {
     /// What `crate` can mean in it.
     roots: Vec<String>,
     /// The modules it is, such as `my_app::db`.
-    modules: Vec<String>,
+    pub(crate) modules: Vec<String>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
 }
@@ -326,18 +326,19 @@ impl Project {
         match self.own_name(full_name, wanted) {
             Some((name, wanted)) => is_in(name, wanted),
             None if wanted.starts_with("std::") => is_in(&std_names::usual(full_name), wanted),
-            None => {
-                let first = full_name.split("::").next().unwrap_or(full_name);
-                let folder = first.rfind('/').map_or(0, |end| end + 1);
-                is_in(full_name, wanted) || folder > 0 && is_in(&full_name[folder..], wanted)
-            }
+            None => is_in(full_name, wanted) || is_in(without_folder(full_name), wanted),
         }
     }
 
     /// For a `wanted` such as `crate::db`, removes what `crate` stands for from
     /// both names.
-    fn own_name<'a>(&self, full_name: &'a str, wanted: &'a str) -> Option<(&'a str, &'a str)> {
+    fn own_name<'a, 'w>(&self, full_name: &'a str, wanted: &'w str) -> Option<(&'a str, &'w str)> {
         let wanted = wanted.strip_prefix("crate::")?;
+        Some((self.without_root(full_name).unwrap_or_default(), wanted))
+    }
+
+    /// A name without what `crate` stands for. `None` if it is not from here.
+    fn without_root<'a>(&self, full_name: &'a str) -> Option<&'a str> {
         let ends = full_name.match_indices("::").map(|(end, _)| end);
         // `my_app::bin::tool` is the longest one there is.
         let ends: Vec<usize> = ends.take(3).collect();
@@ -346,7 +347,29 @@ impl Project {
             .rev()
             .find(|&&end| self.roots.contains(&full_name[..end]));
         let is_loose = |end: &&usize| &full_name[..**end] == NO_PACKAGE;
-        let root = root.or(ends.first().filter(is_loose));
-        Some((root.map_or("", |end| &full_name[end + 2..]), wanted))
+        let root = root.or(ends.first().filter(is_loose))?;
+        Some(&full_name[root + 2..])
     }
+
+    /// The start of a full name, up to what is directly inside `parent`. For
+    /// `crate`, `my_app::db::users::load` gives `my_app::db`.
+    pub(crate) fn directly_in<'a>(&self, parent: &str, full_name: &'a str) -> Option<&'a str> {
+        let inside = |name: &'a str, parent: &str| name.strip_prefix(parent)?.strip_prefix("::");
+        let rest = match (parent, self.own_name(full_name, parent)) {
+            ("crate", _) => self.without_root(full_name),
+            (_, Some((name, _))) => inside(name, parent.strip_prefix("crate::")?),
+            _ => inside(full_name, parent).or_else(|| inside(without_folder(full_name), parent)),
+        };
+        let rest = rest?;
+        let length = rest.find("::").unwrap_or(rest.len());
+        Some(&full_name[..full_name.len() - rest.len() + length])
+    }
+}
+
+/// A name without the folder that tells it apart from a package outside, as in
+/// `folder/name::load`.
+fn without_folder(full_name: &str) -> &str {
+    let package = full_name.split("::").next().unwrap_or(full_name);
+    let folder = package.rfind('/').map_or(0, |end| end + 1);
+    &full_name[folder..]
 }

@@ -3,15 +3,23 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use zeroday_sdk::{Finding, Step};
 use zeroday_triage::{Answers, Status, Verdict};
 
-use crate::rule::Rule;
+use crate::rule::{Rule, is_rule_id};
+use crate::seen::{Seen, hash};
 
 /// How many hex digits of the hash end up in an ID. Enough that nobody can make
 /// two different findings with the same ID on purpose.
 const HASH_LENGTH: usize = 32;
+
+/// What we know about a finding, apart from what it says itself.
+pub struct Opinion {
+    pub verdict: Verdict,
+    /// Why a comment in the code ignores it.
+    pub comment: Option<String>,
+    pub seen: Seen,
+}
 
 /// A finding with an ID, as written to its own file.
 #[derive(Serialize)]
@@ -26,6 +34,18 @@ pub struct Issue {
     pub function: String,
     pub code: String,
     pub status: Status,
+    /// Whether an earlier commit did not have it. Only there if somebody asked.
+    #[serde(rename = "new", skip_serializing_if = "Option::is_none")]
+    pub is_new: Option<bool>,
+    /// Why a comment in the code ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// The status it has without that comment.
+    #[serde(skip)]
+    pub own_status: Status,
+    /// The code that the status is about.
+    #[serde(skip)]
+    pub seen: Seen,
     /// How sure the AI model is of a yes to each question, from 0 to 1.
     #[serde(skip_serializing_if = "Answers::is_empty")]
     pub answers: Answers,
@@ -35,12 +55,12 @@ pub struct Issue {
 
 #[derive(Serialize)]
 pub struct RouteStep {
-    path: String,
-    line: usize,
-    code: String,
+    pub path: String,
+    pub line: usize,
+    pub code: String,
     /// What there is to say about this step, such as a guess.
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<String>,
+    pub note: Option<String>,
 }
 
 impl From<&Step> for RouteStep {
@@ -54,29 +74,34 @@ impl From<&Step> for RouteStep {
     }
 }
 
-/// Turns findings into issues. Each finding comes with the number of its rule,
-/// and `verdicts` has what we think of each.
+/// Turns findings into issues. Each finding comes with the number of its rule, and
+/// has one opinion.
 ///
 /// An ID is made from the rule, file, function and code. If a route goes into
 /// another function, the call that leads there and the function around it count
-/// too. The line number is left out, so an issue keeps its ID when code above it
+/// too. If it is a circle, so do the names of all functions or modules in it. The line number is left out, so an issue keeps its ID when code above it
 /// changes. Copies of the same code in one function are numbered, so each gets its
 /// own ID.
 pub fn give_ids(
     rules: &[Rule],
     findings: Vec<(usize, Finding)>,
-    verdicts: Vec<Verdict>,
+    opinions: Vec<Opinion>,
 ) -> Vec<Issue> {
-    let mut findings: Vec<_> = findings.into_iter().zip(verdicts).collect();
+    let mut findings: Vec<_> = findings.into_iter().zip(opinions).collect();
     // Copies are numbered from top to bottom, whatever order a rule used.
     findings.sort_by(|((rule_a, a), _), ((rule_b, b), _)| {
         let a = (a.path(), a.range().start, rule_a);
         a.cmp(&(b.path(), b.range().start, rule_b))
     });
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut copies: HashMap<String, usize> = HashMap::new();
     findings
         .into_iter()
-        .map(|((number, finding), verdict)| {
+        .map(|((number, finding), opinion)| {
+            let Opinion {
+                verdict,
+                comment,
+                seen,
+            } = opinion;
             let rule = &rules[number];
             let mut parts = vec![
                 rule.id,
@@ -87,7 +112,8 @@ pub fn give_ids(
             if let Some(entry) = finding.entry() {
                 parts.extend([entry.path(), entry.function(), entry.signature()]);
             }
-            let copy = seen.entry(hash(&parts)).or_default();
+            parts.extend(finding.circle().iter().map(String::as_str));
+            let copy = copies.entry(hash(&parts)).or_default();
             *copy += 1;
             let hash = hash(&[&parts[..], &[&copy.to_string()]].concat());
             Issue {
@@ -95,7 +121,14 @@ pub fn give_ids(
                 rule: rule.id,
                 message: finding.message().to_owned(),
                 why: rule.plugin.why(),
-                status: verdict.status,
+                status: match comment {
+                    Some(_) => Status::Ignored,
+                    None => verdict.status,
+                },
+                is_new: None,
+                comment,
+                own_status: verdict.status,
+                seen,
                 answers: verdict.answers,
                 path: finding.path().to_owned(),
                 line: finding.line(),
@@ -116,24 +149,6 @@ pub fn is_id(text: &str) -> bool {
     is_rule_id(rule) && hash.len() == HASH_LENGTH && hash.bytes().all(is_hash)
 }
 
-/// Whether text can be the ID of a rule. It becomes part of a file name.
-pub fn is_rule_id(text: &str) -> bool {
-    let is_letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-    (1..=100).contains(&text.len()) && !text.starts_with('-') && text.bytes().all(is_letter)
-}
-
-/// Hashes several texts. Each length is included, so ("ab", "c") and ("a", "bc")
-/// give different results.
-fn hash(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update((part.len() as u64).to_le_bytes());
-        hasher.update(part);
-    }
-    let bytes = hasher.finalize();
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,8 +160,14 @@ mod tests {
     }
 
     fn give(findings: Vec<(usize, Finding)>) -> Vec<String> {
-        let verdicts = vec![Verdict::without_answers(Status::Open); findings.len()];
-        let issues = give_ids(&[Rule::read(&Unwrap).unwrap()], findings, verdicts).into_iter();
+        let opinions = findings.iter().map(|_| Opinion {
+            verdict: Verdict::without_answers(Status::Open),
+            comment: None,
+            seen: Seen::default(),
+        });
+        let opinions = opinions.collect();
+        let rules = [Rule::read(&Unwrap).unwrap()];
+        let issues = give_ids(&rules, findings, opinions).into_iter();
         issues.map(|issue| issue.id).collect()
     }
 

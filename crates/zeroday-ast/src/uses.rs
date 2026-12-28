@@ -35,7 +35,7 @@ impl Project {
     }
 
     /// Whether a name uses something in a module.
-    fn is_use(&self, at: Place, module: &str) -> bool {
+    pub(crate) fn is_use(&self, at: Place, module: &str) -> bool {
         let File { tree, names, .. } = self.file(at.file);
         let is_in = |name: &str| self.name_starts_with(name, module);
         let is_certain = || {

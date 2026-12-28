@@ -15,7 +15,8 @@ use zeroday_triage::Status;
 
 use crate::issue::is_id;
 use crate::problem::Problem;
-use crate::scan::{Questions, Report, RuleInfo};
+use crate::sarif::sarif;
+use crate::scan::{NewSince, Questions, Report, RuleInfo};
 
 /// Goes up when a change would break programs that read the output.
 const FORMAT: u32 = 1;
@@ -23,6 +24,9 @@ const FORMAT: u32 = 1;
 /// The manifest while it is being written. A name nobody else uses, because we
 /// delete an old one.
 const UNFINISHED: &str = ".zeroday-unfinished.json";
+
+/// The issues for GitHub and for editors.
+const SARIF: &str = "zeroday.sarif";
 
 /// A folder that is ready for new results.
 pub struct OutputFolder {
@@ -36,6 +40,8 @@ struct Manifest<'a> {
     strict: bool,
     rule_crashed: bool,
     counts: BTreeMap<Status, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_since: Option<&'a NewSince>,
     dropped: usize,
     skipped_in_tests: usize,
     questions: &'a Questions,
@@ -77,6 +83,10 @@ impl OutputFolder {
             }
             fs::remove_file(manifest)?;
         }
+        let sarif = self.root.join(SARIF);
+        if exists(&sarif)? {
+            fs::remove_file(sarif)?;
+        }
 
         let issues = self.issues();
         if !exists(&issues)? {
@@ -95,12 +105,14 @@ impl OutputFolder {
         Ok(())
     }
 
-    /// Writes one file for each issue, then the manifest.
-    pub fn write(&self, report: &Report) -> Result<()> {
+    /// Writes one file for each issue, one with all of them, then the manifest.
+    /// `prefix` is for [`sarif`].
+    pub fn write(&self, report: &Report, prefix: &str) -> Result<()> {
         for issue in &report.issues {
             let path = self.issues().join(format!("{}.json", issue.id));
             write_new(&path, issue)?;
         }
+        write_new(&self.root.join(SARIF), &sarif(report, prefix))?;
 
         let manifest = Manifest {
             format: FORMAT,
@@ -108,6 +120,7 @@ impl OutputFolder {
             strict: report.strict,
             rule_crashed: report.rule_crashed,
             counts: report.counts(),
+            new_since: report.new_since.as_ref(),
             dropped: report.dropped,
             skipped_in_tests: report.skipped_in_tests,
             questions: &report.questions,

@@ -207,6 +207,7 @@ fn two_packages_with_one_name_both_count() {
         (rule().no_use("shop::a"), 1),
         (rule().no_call("shop::a::go"), 1),
         (rule().layers(["shop::a", "shop::b"]), 1),
+        (rule().no_module_loops("shop"), 1),
         // One uses a layer before it, and the other leaves one out.
         (rule().strict_layers(["shop::b", "shop::c", "shop::a"]), 2),
     ] {
@@ -603,4 +604,156 @@ fn a_layer_inside_another_panics() {
 #[should_panic(expected = "Start with crate::")]
 fn a_name_that_depends_on_the_file_panics() {
     let _ = rule().no_use("super::db");
+}
+
+/// Each circle as its notes, such as `my_app::a uses my_app::b.`
+fn loops(parent: &'static str, files: &[(&str, &str)]) -> Vec<Vec<String>> {
+    let start = check(rule().no_module_loops(parent));
+    let check = files
+        .iter()
+        .fold(start, |check, (path, code)| check.file(path, code));
+    let notes = |finding: &zeroday::sdk::Finding| {
+        let notes = finding.steps().iter().filter_map(|step| step.note());
+        notes.map(|note| note.replace("my_app::", "")).collect()
+    };
+    check.run().iter().map(notes).collect()
+}
+
+#[test]
+fn bans_modules_that_need_each_other() {
+    let lib = "mod a; mod b; mod c { use crate::a::A; } pub struct Error;";
+    let files = |a, b| [("src/lib.rs", lib), ("src/a.rs", a), ("src/b.rs", b)];
+    let circle = [["a uses b.", "b uses a."]];
+    for (a, b) in [
+        ("use crate::b::B;", "use crate::a::A;"),
+        ("fn f() { super::b::g(); }", "impl Show for crate::a::A {}"),
+        (
+            "use super::*; fn f() { b::g(); }",
+            "pub fn g() {} mod deep { use crate::a::A; }",
+        ),
+    ] {
+        assert_eq!(loops("crate", &files(a, b)), circle, "{a} {b}");
+    }
+    for (a, b) in [
+        ("use crate::b::B; use crate::Error;", "use crate::Error;"),
+        (
+            "use crate::b::B;",
+            "#[cfg(test)] mod tests { use crate::a::A; }",
+        ),
+        (
+            "use crate::b::B;",
+            "// crate::a\nfn f() { \"crate::a::A\"; other::a::A; }",
+        ),
+        ("use self::x::X; mod x { use super::Y; }", ""),
+    ] {
+        assert_eq!(loops("crate", &files(a, b)), [[""; 0]; 0], "{a} {b}");
+    }
+}
+
+#[test]
+fn finds_long_circles_and_those_deeper_inside() {
+    let lib = "mod a { use crate::b::B; } mod b { use crate::c::C; } mod c { use crate::a::A; }";
+    let long = [["a uses b.", "b uses c.", "c uses a."]];
+    assert_eq!(loops("crate", &[("src/lib.rs", lib)]), long);
+
+    let web = "mod x { use super::y::Y; } mod y { use crate::web::x::X; }";
+    let files = [("src/lib.rs", "mod web;"), ("src/web.rs", web)];
+    assert_eq!(loops("crate", &files), [[""; 0]; 0]);
+    let circle = [["web::x uses web::y.", "web::y uses web::x."]];
+    assert_eq!(loops("crate::web", &files), circle);
+    assert_eq!(loops("my_app::web", &files), circle);
+}
+
+/// The circle starts in `a`, but what counts is that `b` is part of it.
+#[test]
+fn a_circle_counts_if_any_part_of_it_is_in_the_files() {
+    use zeroday::rules::InFiles;
+
+    let files = |rule: Box<dyn zeroday::sdk::Plugin>| {
+        let check = check(rule)
+            .file("src/lib.rs", "mod a; mod b;")
+            .file("src/a.rs", "use crate::b::g; pub fn f() { g(); }")
+            .file("src/b.rs", "use crate::a::f; pub fn g() { f(); }");
+        let found = check.run();
+        found
+            .iter()
+            .map(|f| f.path().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for circles in [|| rule().no_module_loops("crate"), || rule().no_recursion()] {
+        assert_eq!(files(Box::new(circles())), ["src/a.rs"]);
+        assert_eq!(
+            files(Box::new(circles().in_files("src/b.rs"))),
+            ["src/b.rs"]
+        );
+        let except = InFiles::except_in(circles(), "src/a.rs");
+        assert_eq!(files(Box::new(except)), ["src/b.rs"]);
+    }
+}
+
+/// `a` never names `c`, so it does not matter where `B` comes from.
+#[test]
+fn a_pub_use_is_a_use_of_the_module_that_has_it() {
+    let lib =
+        "mod a { use crate::b::C; } mod b { pub use crate::c::C; } mod c { use crate::a::A; }";
+    let expected = [["a uses b.", "b uses c.", "c uses a."]];
+    assert_eq!(loops("crate", &[("src/lib.rs", lib)]), expected);
+}
+
+/// `crate::Pool` says nothing about `db`, but that is where it comes from.
+#[test]
+fn a_pub_use_in_the_parent_does_not_hide_a_circle() {
+    let circle = [["db uses web.", "web uses db."]];
+    for (lib, web) in [
+        ("pub use db::Pool;", "use crate::Pool;"),
+        ("use db::*;", "use super::*; fn f(pool: Pool) {}"),
+    ] {
+        let lib = format!("pub mod db; pub mod web; {lib}");
+        let web = format!("{web} pub fn title() {{}}");
+        let db = "pub struct Pool; fn f() { crate::web::title(); }";
+        let files = [
+            ("src/lib.rs", &*lib),
+            ("src/db.rs", db),
+            ("src/web.rs", &web),
+        ];
+        assert_eq!(loops("crate", &files), circle, "{lib}");
+    }
+}
+
+#[test]
+fn a_circle_in_the_library_and_the_program_is_reported_once() {
+    let mods = "mod db; mod web;";
+    let files = [
+        ("src/lib.rs", mods),
+        ("src/main.rs", mods),
+        ("src/db.rs", "use crate::web::W; pub struct D;"),
+        ("src/web.rs", "use crate::db::D; pub struct W;"),
+    ];
+    assert_eq!(loops("crate", &files).len(), 1);
+}
+
+#[test]
+fn rules_can_be_for_some_files_only() {
+    use zeroday::rules::{InFiles, SqlInjection, Unwrap, leave_out};
+
+    let run = |rule: Box<dyn zeroday::sdk::Plugin>| {
+        let code = "fn f() { x.unwrap(); }";
+        let files = ["src/a.rs", "src/gen/b.rs", "src/web/c.rs"].iter();
+        let check = files.fold(check(rule), |check, path| check.file(path, code));
+        let found = check.run();
+        found
+            .iter()
+            .map(|f| f.path().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let only = Unwrap.in_files("src/gen").in_files("src/web");
+    assert_eq!(run(Box::new(only)), ["src/gen/b.rs", "src/web/c.rs"]);
+    let except = Unwrap.in_files("src").except_in("src/gen");
+    assert_eq!(run(Box::new(except)), ["src/a.rs", "src/web/c.rs"]);
+    let rules = zeroday::plugins![Unwrap.in_files("src/{gen,web}")];
+    let mut rules = leave_out("src/gen", rules);
+    assert_eq!(run(rules.remove(0)), ["src/web/c.rs"]);
+
+    // Its examples are not in there, and that is fine.
+    check(SqlInjection.in_files("src/web")).examples_fit();
 }

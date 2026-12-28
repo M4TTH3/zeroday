@@ -5,8 +5,6 @@ use std::collections::HashSet;
 use anyhow::{Result, bail};
 use zeroday_sdk::{Example, Finding, Limits, Plugin, Trust};
 
-use crate::issue::is_rule_id;
-
 /// A rule and its settings, which are read once.
 pub struct Rule<'a> {
     pub plugin: &'a dyn Plugin,
@@ -14,6 +12,9 @@ pub struct Rule<'a> {
     pub limits: Limits,
     pub trust: Trust,
     pub examples: Vec<Example>,
+    /// Whether it is about every file, whatever it says itself. Its examples have
+    /// to work in any.
+    pub is_everywhere: bool,
 }
 
 impl<'a> Rule<'a> {
@@ -25,6 +26,7 @@ impl<'a> Rule<'a> {
             limits: plugin.limits(),
             trust: plugin.trust(),
             examples: plugin.examples(),
+            is_everywhere: false,
         };
         let id = rule.id;
         // The ID becomes part of file names.
@@ -61,6 +63,11 @@ impl<'a> Rule<'a> {
         plugins.map(read).collect()
     }
 
+    /// Whether it is about a file.
+    pub fn covers(&self, path: &str) -> bool {
+        self.is_everywhere || self.plugin.covers(path)
+    }
+
     /// Its examples of real bugs.
     pub fn bugs(&self) -> impl Iterator<Item = &Example> {
         self.examples.iter().filter(|example| example.is_bug)
@@ -83,6 +90,12 @@ impl<'a> Rule<'a> {
             .into_iter()
             .filter(|name| self.bugs().all(|example| example.question != *name))
     }
+}
+
+/// Whether text can be the ID of a rule. It becomes part of a file name.
+pub fn is_rule_id(text: &str) -> bool {
+    let is_letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=100).contains(&text.len()) && !text.starts_with('-') && text.bytes().all(is_letter)
 }
 
 #[cfg(test)]

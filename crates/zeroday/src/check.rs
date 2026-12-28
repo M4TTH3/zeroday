@@ -1,12 +1,9 @@
 //! Tests a rule on code that is written in the test.
 
-use zeroday_ast::{Package, Unread, Why};
-use zeroday_sdk::{Finding, Plugin, Sources};
+use zeroday_sdk::{Finding, Plugin};
 
-use crate::load::{PlainTexts, load};
-use crate::problem::{Problem, unread_parts};
 use crate::rule::Rule;
-use crate::source::Source;
+use crate::sample::{Files, try_rule};
 use crate::{engine, questions};
 
 /// Starts a test of a rule. Its questions are not asked, because the command
@@ -101,68 +98,5 @@ impl Check {
     #[track_caller]
     fn settings(&self) -> Rule<'_> {
         Rule::read(&*self.rule).unwrap_or_else(|problem| panic!("{problem}"))
-    }
-}
-
-/// Runs a rule on some files, and `then` something with what it found.
-pub fn try_rule<T>(
-    rule: Rule,
-    files: &Files,
-    then: impl FnOnce(&Rule, &Sources, Vec<Finding>) -> T,
-) -> Result<T, String> {
-    let texts = PlainTexts::new(files);
-    let usual = Package {
-        name: "my_app".to_owned(),
-        ..Package::default()
-    };
-    let (project, mut problems) = load(&texts, Some(usual));
-    // Real code often has a macro that nobody can read, or a `mod` for a file
-    // that is not part of the test.
-    let is_minor =
-        |part: &Unread| matches!(part.why, Why::Macro(_) | Why::OtherFile | Why::NotFound);
-    for (_, file) in project.files() {
-        if !file.unread.iter().all(is_minor) {
-            problems.extend(unread_parts(file));
-        }
-    }
-    let rules = [rule];
-    let sources = Sources::new(&project, &texts);
-    let outcome = engine::run_rules(&rules, &sources, false);
-    problems.extend(outcome.crashes);
-    match problems.first() {
-        Some(problem) => Err(format!("{}: {}", problem.path, problem.what)),
-        None => {
-            let findings = outcome.findings.into_iter().map(|(_, finding)| finding);
-            Ok(then(&rules[0], &sources, findings.collect()))
-        }
-    }
-}
-
-/// Files that only exist in memory.
-#[derive(Default)]
-pub struct Files {
-    paths: Vec<String>,
-    texts: Vec<String>,
-}
-
-impl Files {
-    pub fn add(&mut self, path: &str, text: &str) {
-        self.paths.push(path.to_owned());
-        self.texts.push(text.to_owned());
-    }
-}
-
-impl Source for Files {
-    fn paths(&self) -> &[String] {
-        &self.paths
-    }
-
-    fn skipped(&self) -> &[Problem] {
-        &[]
-    }
-
-    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        let index = self.paths.iter().position(|p| p == path);
-        Ok(index.map(|index| self.texts[index].clone().into_bytes()))
     }
 }

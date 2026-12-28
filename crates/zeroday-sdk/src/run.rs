@@ -22,6 +22,10 @@ pub struct Notes {
     pub common_names: BTreeSet<String>,
     /// Whether there were too many routes to keep all of them.
     pub is_cut: bool,
+    /// Whether it looks for text, and so at more than the Rust files.
+    pub reads_text: bool,
+    /// Whether its settings leave out every file it could look at.
+    pub covers_nothing: bool,
 }
 
 impl RuleRun {

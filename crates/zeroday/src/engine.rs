@@ -49,7 +49,8 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome 
     for (number, rule) in rules.iter().enumerate() {
         let run = RuleRun::new(is_strict);
         let cx = ProjectCx::new(sources, &run);
-        let files: Vec<FileCx> = cx.files().collect();
+        let files = cx.files().filter(|file| rule.covers(file.path()));
+        let files: Vec<FileCx> = files.collect();
         let mut runs: Vec<Run> = files
             .par_iter()
             .map(|file| {
@@ -61,6 +62,9 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome 
         runs.push(Run::of(rule, ".", MAX_IN_PROJECT, |out| {
             rule.plugin.check_project(&cx, out)
         }));
+        let paths = cx.checked_paths(rule.plugin.include_tests());
+        let covers_nothing = !paths.is_empty() && !paths.iter().any(|path| rule.covers(path));
+        run.note(|notes| notes.covers_nothing = covers_nothing);
         outcome.notes.push(run.take());
 
         let crashed = runs.iter().filter(|run| run.crash.is_some()).count();
@@ -136,7 +140,8 @@ struct Run<'a> {
 
 impl<'a> Run<'a> {
     fn of(rule: &Rule, path: &'a str, limit: usize, check: impl FnOnce(&mut Findings)) -> Self {
-        let mut out = Findings::new(limit, rule.plugin.include_tests());
+        let covers = |path: &str| rule.covers(path);
+        let mut out = Findings::new(limit, rule.plugin.include_tests(), &covers);
         let crash = catch(|| check(&mut out)).err();
         Run {
             path,

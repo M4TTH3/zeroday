@@ -15,6 +15,14 @@ pub trait Plugin: Send + Sync {
     /// Checks the project as a whole. Called once.
     fn check_project(&self, _cx: &ProjectCx, _out: &mut Findings) {}
 
+    /// Whether the rule is about a file. Findings in other files are dropped, and
+    /// [`check_file`](Plugin::check_file) is not called for them. To change it, use
+    /// `in_files` and `except_in` from `zeroday::rules::InFiles`.
+    #[doc(hidden)]
+    fn covers(&self, _path: &str) -> bool {
+        true
+    }
+
     /// Whether to report findings in test code. They are dropped by default. The
     /// folders `tests`, `benches` and `examples` count as test code.
     fn include_tests(&self) -> bool {
@@ -56,4 +64,42 @@ pub enum Trust {
     /// of your examples of real bugs, and there are plenty of them. Each question
     /// needs at least one.
     Trusted,
+}
+
+impl<P: Plugin + ?Sized> Plugin for Box<P> {
+    fn id(&self) -> &'static str {
+        (**self).id()
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        (**self).check_file(cx, out);
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        (**self).check_project(cx, out);
+    }
+
+    fn covers(&self, path: &str) -> bool {
+        (**self).covers(path)
+    }
+
+    fn include_tests(&self) -> bool {
+        (**self).include_tests()
+    }
+
+    fn why(&self) -> Option<&'static str> {
+        (**self).why()
+    }
+
+    fn limits(&self) -> Limits {
+        (**self).limits()
+    }
+
+    fn trust(&self) -> Trust {
+        (**self).trust()
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        (**self).examples()
+    }
 }

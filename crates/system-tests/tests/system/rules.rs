@@ -51,6 +51,7 @@ fn a_decision_about_nothing_is_a_problem() {
             r#". in_files("src/handler") in rule typo matches nothing it could check. Is it a typo?"#,
             r#". in_files("tests") in rule typo matches nothing it could check. Is it a typo?"#,
             r#". layers("crate::bd") in rule typo matches nothing it could check. Is it a typo?"#,
+            r#". module_loops("shop::wbe") in rule typo matches nothing it could check. Is it a typo?"#,
             r#". no_use("crate::bd") in rule typo matches nothing it could check. Is it a typo?"#,
             r#". strict_layers("crate::sevrices") in rule typo matches nothing it could check. Is it a typo?"#,
         ]
@@ -72,6 +73,80 @@ fn recursion_comes_with_its_route() {
     assert_eq!(route[0]["code"], "check(node)");
     assert_eq!(route[1]["code"], "visit(child)");
     assert_eq!(route[1]["line"], 12);
+}
+
+#[test]
+fn modules_that_need_each_other() {
+    let test = SystemTest::fixture("circles").rules("no-module-loops");
+    let scan = test.scan();
+    scan.assert_expected();
+    assert_eq!(scan.problems(), Vec::<String>::new());
+    let route = scan.issues()[0]["route"].clone();
+    let steps = route.as_array().unwrap().iter();
+    let steps: Vec<_> = steps
+        .map(|step| [&step["path"], &step["code"], &step["note"]])
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            [
+                "src/db.rs",
+                "crate::web::pages::title",
+                "shop::db uses shop::web."
+            ],
+            ["src/web.rs", "crate::db", "shop::web uses shop::db."],
+        ]
+    );
+}
+
+#[test]
+fn a_rule_can_leave_out_folders() {
+    let test = SystemTest::new()
+        .rules("unwrap-in-src")
+        .file("src/lib.rs", ONE_UNWRAP)
+        .file("src/gen/api.rs", ONE_UNWRAP)
+        .file("other/src/lib.rs", ONE_UNWRAP);
+    let scan = test.scan();
+    let issues = scan.issues();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0]["path"], "src/lib.rs");
+    let typo =
+        r#". in_files("scr") in rule unwrap-in-src matches nothing it could check. Is it a typo?"#;
+    assert_eq!(scan.problems(), [typo]);
+}
+
+#[test]
+fn settings_that_leave_nothing_are_a_problem() {
+    let test = SystemTest::new()
+        .rules("nothing-left,nothing-in-docs,no-drop-in-docs")
+        .file("src/lib.rs", ONE_UNWRAP)
+        .file("docs/a.md", "DROP");
+    let scan = test.scan();
+    assert_eq!(scan.ids().len(), 1, "only the rule that looks at text");
+    assert_eq!(
+        scan.problems(),
+        [
+            r#". in_files("docs") in rule nothing-in-docs matches nothing it could check. Is it a typo?"#,
+            ". the settings of rule nothing-left leave out every file it could check",
+        ]
+    );
+}
+
+#[test]
+fn too_many_circles_are_a_problem() {
+    let mut lib = String::new();
+    for number in 0..200 {
+        let (one, two) = ((number + 1) % 200, (number + 2) % 200);
+        lib += &format!(
+            "mod m{number} {{ use crate::m{one}::A; use crate::m{two}::A; pub struct A; }}\n"
+        );
+    }
+    let test = SystemTest::new()
+        .rules("no-module-loops")
+        .file("src/lib.rs", &lib);
+    let scan = test.scan();
+    let expected = ". rule no-module-loops found too many routes, so some were dropped";
+    assert_eq!(scan.problems(), [expected]);
 }
 
 #[test]

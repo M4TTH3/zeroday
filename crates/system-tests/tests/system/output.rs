@@ -4,6 +4,8 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::process::Stdio;
 
+use serde_json::Value;
+
 use crate::ONE_UNWRAP;
 use crate::support::SystemTest;
 
@@ -53,6 +55,55 @@ fn summary_says_what_was_found() {
         out.display()
     );
     assert_eq!(test.scan().stdout, expected);
+}
+
+/// The part of the SARIF file with the issues.
+fn sarif(test: &SystemTest) -> Value {
+    let text = fs::read_to_string(test.out().join("zeroday.sarif")).unwrap();
+    let mut json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["version"], "2.1.0");
+    json["runs"][0].take()
+}
+
+#[test]
+fn sarif_has_the_place_the_id_and_the_route() {
+    let test = SystemTest::fixture("circles").rules("no-module-loops");
+    let scan = test.scan();
+    let run = sarif(&test);
+    let result = &run["results"][0];
+    assert_eq!(result["level"], "error");
+    let id = &result["partialFingerprints"]["primaryLocationLineHash"];
+    assert_eq!(id, &scan.ids()[0]);
+    let place = &result["locations"][0]["physicalLocation"];
+    assert_eq!(place["artifactLocation"]["uri"], "src/db.rs");
+    assert_eq!(place["region"]["startLine"], 4);
+    let steps = &result["codeFlows"][0]["threadFlows"][0]["locations"];
+    assert_eq!(steps.as_array().unwrap().len(), 2);
+    let note = &steps[1]["location"]["message"]["text"];
+    assert_eq!(note, "shop::web uses shop::db.");
+    let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["id"], "no-module-loops");
+    let title = &rules[0]["shortDescription"]["text"];
+    assert_eq!(title, &scan.issues()[0]["message"]);
+}
+
+#[test]
+fn sarif_only_has_what_somebody_should_look_at() {
+    let ignored = ONE_UNWRAP.replace("unwrap()", "unwrap() // zeroday: allow(unwrap) fine");
+    let test = SystemTest::new().file("src/lib.rs", &ignored);
+    test.scan();
+    assert_eq!(sarif(&test)["results"], serde_json::json!([]));
+}
+
+/// GitHub looks for the file from the top of the repo.
+#[test]
+fn sarif_paths_start_at_the_top_of_the_repo() {
+    let test = SystemTest::new().file("my app/src/lib.rs", ONE_UNWRAP);
+    test.commit("one");
+    test.scan_folder(&test.repo().join("my app"), &[]);
+    let uri = &sarif(&test)["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"];
+    assert_eq!(uri["uri"], "my%20app/src/lib.rs");
 }
 
 #[test]

@@ -84,20 +84,29 @@ fn values(tree: &Tree, id: NodeId) -> Vec<NodeId> {
                 false => Vec::new(),
             }
         }
-        Kind::List { items } if has_name(tree, items) => items.clone(),
+        // `json!({ "password": "..." })`, which is read like a list.
+        Kind::List { items: parts } | Kind::Macro { args: parts, .. } if has_name(tree, parts) => {
+            parts.clone()
+        }
         _ => Vec::new(),
     }
 }
 
-/// Whether one of these is a text such as `"DB_PASSWORD"`.
+/// Whether one of these is a text such as `"DB_PASSWORD"`, or a name such as
+/// `password` in `m!(password: "...")`.
 fn has_name(tree: &Tree, nodes: &[NodeId]) -> bool {
     nodes.iter().any(|&node| {
-        let text = tree.text(tree.node(node).span);
+        let span = tree.node(node).span;
+        let text = tree.text(span);
+        let after = tree.source()[span.end as usize..].trim_start();
+        let is_key = matches!(tree.kind(node), Kind::Path { .. })
+            && after.starts_with(':')
+            && !after.starts_with("::");
         let is_word = |text: &str| {
             text.chars()
                 .all(|c| c.is_alphanumeric() || "_-.".contains(c))
         };
-        *tree.kind(node) == Kind::Literal(Literal::Text)
+        (is_key || *tree.kind(node) == Kind::Literal(Literal::Text))
             && is_word(text.trim_matches('"'))
             && NAME.is_match(text)
     })
@@ -138,6 +147,8 @@ mod tests {
             r#"fn f() { if password == "Winter2024" {} }"#,
             r#"fn f() { map.insert("api_key", "Winter2024"); }"#,
             r##"fn f() { load(r#"{"password": "Winter2024"}"#) }"##,
+            r#"fn f() { json!({ "a": { "password": String::from("Winter2024") } }) }"#,
+            r#"fn f() { connect!(password: String::from("Winter2024")) }"#,
         ] {
             let result = hidden(code);
             assert!(!result.contains("Winter2024"), "{result}");

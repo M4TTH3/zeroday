@@ -1,11 +1,11 @@
-use zeroday_ast::Place;
+use zeroday_ast::{Place, Use};
 use zeroday_flow::Stop;
 
-use crate::findings::shorten;
+use crate::findings::{place_name, shorten};
 use crate::{Code, Sources};
 
-/// The way to a problem. Either the calls that lead there, or the places that
-/// untrusted data goes through.
+/// The way to a problem. Either the calls or uses that lead there, or the places
+/// that untrusted data goes through.
 ///
 /// For calls, a function that is passed on counts too, as in `list.map(f)`.
 #[derive(Clone, Debug)]
@@ -17,6 +17,9 @@ pub struct Route<'a> {
     notes: Vec<(usize, String)>,
     is_cut: bool,
     has_others: bool,
+    /// The names of everything in a circle, since the first step says little about
+    /// the rest.
+    circle: Vec<String>,
 }
 
 impl<'a> Route<'a> {
@@ -25,10 +28,33 @@ impl<'a> Route<'a> {
         let steps: Vec<_> = calls.collect();
         Route {
             entry: steps.first().filter(|_| steps.len() > 1).copied(),
+            circle: Vec::new(),
             steps,
             notes: Vec::new(),
             is_cut: false,
             has_others: false,
+        }
+    }
+
+    /// Calls that end where they started.
+    pub(crate) fn of_circle(sources: &'a Sources<'a>, calls: Vec<Place>) -> Self {
+        let mut route = Route::of_calls(sources, calls);
+        // One that calls itself has nothing else in the circle.
+        if route.steps.len() > 1 {
+            route.circle = route.steps.iter().map(|&step| place_name(step)).collect();
+        }
+        route
+    }
+
+    pub(crate) fn of_uses(sources: &'a Sources<'a>, uses: &[Use]) -> Self {
+        let places = uses.iter().map(|one| one.place).collect();
+        let notes = uses
+            .iter()
+            .map(|one| format!("{} uses {}.", one.from, one.to));
+        Route {
+            notes: notes.enumerate().collect(),
+            circle: uses.iter().map(|one| one.from.clone()).collect(),
+            ..Route::of_calls(sources, places)
         }
     }
 
@@ -44,6 +70,7 @@ impl<'a> Route<'a> {
                 .collect(),
             is_cut: stops.iter().any(|stop| stop.is_after_gap),
             has_others: stops.iter().any(|stop| stop.has_others),
+            circle: Vec::new(),
         }
     }
 
@@ -65,6 +92,10 @@ impl<'a> Route<'a> {
 
     pub(crate) fn entry(&self) -> Option<Code<'a>> {
         self.entry
+    }
+
+    pub(crate) fn circle(&self) -> &[String] {
+        &self.circle
     }
 
     /// Whether some steps are left out.

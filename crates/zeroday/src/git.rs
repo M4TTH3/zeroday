@@ -30,6 +30,15 @@ pub fn run(folder: &Path, args: &[&str]) -> Result<Output> {
     finish(command, TIME_LIMIT)
 }
 
+/// Where a folder is in its git repo, such as `backend/`. Empty at the top, and if
+/// there is no repo.
+pub fn prefix_of(folder: &Path) -> String {
+    let output = run(folder, &["rev-parse", "--show-prefix"]);
+    let text = output.map(|output| output.text).unwrap_or_default();
+    let text = String::from_utf8(text).unwrap_or_default();
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
+}
+
 /// Runs a program, and stops it if it takes too long.
 fn finish(mut command: Command, limit: Duration) -> Result<Output> {
     let mut child = command
@@ -82,6 +91,8 @@ fn command(folder: &Path) -> Command {
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "safe.bareRepository=explicit"])
         .args(["-c", "core.ignoreCase=false"])
+        // We look for some of its messages.
+        .env("LC_ALL", "C")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         // The repo could say to read one commit when we ask for another.
@@ -93,6 +104,8 @@ fn command(folder: &Path) -> Command {
 
 /// The files of one commit. Nothing in the folder is changed to read them.
 pub struct Commit {
+    /// Its full hash.
+    pub hash: String,
     paths: Vec<String>,
     /// Git's name for the content of each file, and its size.
     contents: Vec<(String, u64)>,
@@ -112,8 +125,12 @@ impl Commit {
             &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
         )
         .with_context(|| format!("there is no commit {name}"))?;
-        let hash = String::from_utf8(hash.text)?;
-        let list = run(folder, &["ls-tree", "-r", "-z", "-l", hash.trim()])?;
+        // Git would take the tag, and anybody can make one with the name of a branch.
+        if hash.errors.contains("ambiguous") {
+            bail!("{name} is a tag and a branch. Write refs/heads/{name} for the branch");
+        }
+        let hash = String::from_utf8(hash.text)?.trim().to_owned();
+        let list = run(folder, &["ls-tree", "-r", "-z", "-l", &hash])?;
         let lines = list.text.split(|&byte| byte == 0);
         let mut files = Vec::new();
         let mut skipped = Vec::new();
@@ -126,6 +143,7 @@ impl Commit {
         files.sort();
         let (paths, contents) = files.into_iter().unzip();
         Ok(Commit {
+            hash,
             paths,
             contents,
             skipped,

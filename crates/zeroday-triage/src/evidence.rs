@@ -131,7 +131,7 @@ fn around_code(
 
 /// The closest function around some code. If there is none, the whole item, such
 /// as a `const`.
-fn item_around(tree: &Tree, node: NodeId) -> NodeId {
+pub fn item_around(tree: &Tree, node: NodeId) -> NodeId {
     let mut item = node;
     for id in std::iter::once(node).chain(tree.around(node)) {
         match tree.kind(id) {
@@ -239,7 +239,7 @@ mod tests {
 
         let run = RuleRun::default();
         let cx = ProjectCx::new(&sources, &run);
-        let mut out = Findings::new(1, true);
+        let mut out = Findings::new(1, true, &|_| true);
         let file = cx.files().find(|file| file.path() == path);
         match file.and_then(|file| file.find(|code| code.text() == wanted).first().copied()) {
             Some(code) => out.report(code, ""),

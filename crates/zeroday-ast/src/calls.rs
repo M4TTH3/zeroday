@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rayon::prelude::*;
 
+use crate::circles::groups;
 use crate::project::{File, Place, Project};
 use crate::{Kind, NodeId};
 
@@ -465,58 +466,14 @@ impl Calls {
         None
     }
 
-    /// Puts functions that can reach each other in one group. A group comes after
-    /// all others it calls, and most functions in it come after those they call.
-    /// This is Tarjan's algorithm, without calling itself.
+    /// Puts functions that can reach each other in one group. See [`groups`].
     fn groups<'c>(&'c self, follow: impl Fn(Place, &'c Call) -> &'c [usize]) -> Vec<Vec<usize>> {
-        const NONE: usize = usize::MAX;
-        let count = self.functions.len();
-        let targets: Vec<Vec<usize>> = self
-            .functions
-            .iter()
-            .map(|f| {
-                let targets = f.calls.iter().flat_map(|call| follow(f.place, call));
-                targets.copied().collect()
-            })
-            .collect();
-        let mut order = vec![NONE; count];
-        let mut lowest = vec![0; count];
-        let mut is_done = vec![false; count];
-        let mut groups = Vec::new();
-        let mut open = Vec::new();
-        let mut next = 0;
-        for root in 0..count {
-            let mut work = vec![(root, 0)];
-            while let Some((function, step)) = work.pop() {
-                if step == 0 {
-                    if order[function] != NONE {
-                        continue;
-                    }
-                    (order[function], lowest[function]) = (next, next);
-                    next += 1;
-                    open.push(function);
-                }
-                if step > 0 {
-                    let child = targets[function][step - 1];
-                    if !is_done[child] {
-                        lowest[function] = lowest[function].min(lowest[child]);
-                    }
-                }
-                if let Some(&child) = targets[function].get(step) {
-                    work.push((function, step + 1));
-                    if order[child] == NONE {
-                        work.push((child, 0));
-                    }
-                } else if lowest[function] == order[function] {
-                    let start = open.iter().rposition(|&member| member == function);
-                    let mut group = open.split_off(start.unwrap_or_default());
-                    group.iter().for_each(|&member| is_done[member] = true);
-                    group.reverse();
-                    groups.push(group);
-                }
-            }
-        }
-        groups
+        let functions = self.functions.iter();
+        let targets = functions.map(|f| {
+            let targets = f.calls.iter().flat_map(|call| follow(f.place, call));
+            targets.copied().collect()
+        });
+        groups(&targets.collect::<Vec<_>>())
     }
 }
 

@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 
-use globset::{GlobBuilder, GlobMatcher};
 use regex::Regex;
-use zeroday_sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx};
+use zeroday_sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, Scope};
 
 /// Something your team decided about its code, such as "no recursion".
 ///
@@ -27,8 +26,7 @@ pub struct Decision {
     message: &'static str,
     why: Option<&'static str>,
     with_tests: bool,
-    only: Files,
-    except: Files,
+    scope: Scope,
     checks: Vec<Check>,
 }
 
@@ -37,6 +35,7 @@ enum Check {
     Use(&'static str),
     Syntax(Syntax),
     Recursion,
+    ModuleLoops(&'static str),
     Text(&'static str),
     Layers {
         modules: Vec<&'static str>,
@@ -81,8 +80,7 @@ impl Decision {
             message,
             why: None,
             with_tests: false,
-            only: Files::default(),
-            except: Files::default(),
+            scope: Scope::default(),
             checks: Vec::new(),
         }
     }
@@ -104,7 +102,7 @@ impl Decision {
     /// If there is a mistake in the pattern, or if it is a list with commas.
     #[track_caller]
     pub fn in_files(mut self, files: &'static str) -> Self {
-        self.only.add(files);
+        self.scope.add_only(files);
         self
     }
 
@@ -116,11 +114,7 @@ impl Decision {
     /// Like [`Decision::in_files`], or if no file is left.
     #[track_caller]
     pub fn except_in(mut self, files: &'static str) -> Self {
-        assert!(
-            !matches!(files.trim_end_matches('/'), "**" | "**/*"),
-            "{files:?} leaves out every file"
-        );
-        self.except.add(files);
+        self.scope.add_except(files);
         self
     }
 
@@ -170,6 +164,23 @@ impl Decision {
     /// With [`Decision::in_files`], one function of the circle has to be there.
     pub fn no_recursion(self) -> Self {
         self.check(Check::Recursion)
+    }
+
+    /// Bans circular dependencies between the modules directly inside this one, such
+    /// as `crate` for `crate::web` and `crate::db`. What is in them counts too, so
+    /// `crate::db::users` may not use `crate::web` if `web` uses `db`. Works like
+    /// [`ProjectCx::module_loops`], so test code never counts.
+    ///
+    /// Each circle is reported at one of its uses, and the route has the others.
+    /// With [`Decision::in_files`], one of them has to be there.
+    ///
+    /// # Panics
+    ///
+    /// If nothing in Rust can have this name.
+    #[track_caller]
+    pub fn no_module_loops(self, parent: &'static str) -> Self {
+        check_name(parent);
+        self.check(Check::ModuleLoops(parent))
     }
 
     /// Bans text in any kind of file. `pattern` works like in
@@ -271,32 +282,10 @@ impl Decision {
         self
     }
 
-    fn is_about(&self, path: &str) -> bool {
-        (self.only.are_empty() || self.only.have(path)) && !self.except.have(path)
-    }
-
     /// A folder or name with a typo could hide everything, so the manifest lists
     /// those that do not exist.
     fn note_unused(&self, cx: &ProjectCx) {
-        let is_text = |check: &Check| matches!(check, Check::Text(_));
-        let mut paths: HashSet<&str> = match self.checks.iter().any(is_text) {
-            true => cx.paths().iter().map(String::as_str).collect(),
-            false => cx.files().map(|file| file.path()).collect(),
-        };
-        if !self.with_tests {
-            let tests = cx.files().filter(|file| file.code().is_test());
-            tests.for_each(|file| {
-                paths.remove(file.path());
-            });
-        }
-        paths.retain(|path| !self.except.have(path));
-        for &pattern in &self.only.patterns {
-            let mut files = Files::default();
-            files.add(pattern);
-            if !paths.iter().any(|path| files.have(path)) {
-                cx.note_unused("in_files", pattern);
-            }
-        }
+        self.scope.note_unused(cx, self.with_tests);
         for check in &self.checks {
             let (setting, names) = check.names();
             // Not every project uses every library, but a layer has to be there.
@@ -320,6 +309,10 @@ impl Plugin for Decision {
         self.why
     }
 
+    fn covers(&self, path: &str) -> bool {
+        self.scope.has(path)
+    }
+
     fn include_tests(&self) -> bool {
         self.with_tests
     }
@@ -329,13 +322,11 @@ impl Plugin for Decision {
         reason = "the hash of code is only about its place"
     )]
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        if self.is_about(cx.path()) {
-            // Two checks can find the same code.
-            let mut reported = HashSet::new();
-            for code in self.checks.iter().flat_map(|check| check.find(cx)) {
-                if reported.insert(code) {
-                    out.report(code, self.message);
-                }
+        // Two checks can find the same code.
+        let mut reported = HashSet::new();
+        for code in self.checks.iter().flat_map(|check| check.find(cx)) {
+            if reported.insert(code) {
+                out.report(code, self.message);
             }
         }
     }
@@ -348,13 +339,21 @@ impl Plugin for Decision {
         for check in &self.checks {
             match check {
                 Check::Recursion => {
-                    for circle in cx.call_loops_through(|f| self.is_about(f.file())) {
+                    let circles = cx.call_loops_through(|f| out.covers(f.file()));
+                    for circle in circles {
                         out.report(circle.first(), self.message).route(&circle);
                     }
                 }
+                Check::ModuleLoops(parent) => {
+                    for circle in cx.module_loops(parent) {
+                        let mut uses = circle.steps().iter();
+                        if let Some(&usage) = uses.find(|usage| out.covers(usage.file())) {
+                            out.report(usage, self.message).route(&circle);
+                        }
+                    }
+                }
                 Check::Text(pattern) => {
-                    let hits = cx.find_text(&self.only.glob(), pattern).into_iter();
-                    for hit in hits.filter(|hit| self.is_about(hit.file())) {
+                    for hit in cx.find_text(&self.scope.glob(), pattern) {
                         out.report(hit, self.message);
                     }
                 }
@@ -403,7 +402,7 @@ impl Check {
                 types.retain(|ty| !names.is_match(ty.name()));
                 types
             }
-            Check::Recursion | Check::Text(_) => Vec::new(),
+            Check::Recursion | Check::ModuleLoops(_) | Check::Text(_) => Vec::new(),
         }
     }
 }
@@ -548,50 +547,5 @@ fn regex(pattern: &str) -> Regex {
     match Regex::new(pattern) {
         Ok(regex) => regex,
         Err(error) => panic!("bad regular expression {pattern:?}: {error}"),
-    }
-}
-
-/// Files that a setting names.
-#[derive(Default)]
-struct Files {
-    patterns: Vec<&'static str>,
-    matcher: Option<GlobMatcher>,
-}
-
-impl Files {
-    #[track_caller]
-    fn add(&mut self, pattern: &'static str) {
-        assert!(
-            !pattern.contains(',') || pattern.contains('{'),
-            "{pattern:?} looks like a list. Add one file or folder at a time"
-        );
-        self.patterns.push(match pattern.trim_end_matches('/') {
-            // Next to others, `**` would only be the files at the top.
-            "**" => "**/*",
-            pattern => pattern,
-        });
-        let glob = self.glob();
-        match GlobBuilder::new(&glob).literal_separator(true).build() {
-            Ok(glob) => self.matcher = Some(glob.compile_matcher()),
-            Err(error) => panic!("bad file pattern {pattern:?}: {}", error.kind()),
-        }
-    }
-
-    fn are_empty(&self) -> bool {
-        self.patterns.is_empty()
-    }
-
-    fn have(&self, path: &str) -> bool {
-        self.matcher.as_ref().is_some_and(|m| m.is_match(path))
-    }
-
-    /// One pattern for all of them, or for every file if there are none.
-    fn glob(&self) -> String {
-        if self.are_empty() {
-            return "**/*".to_owned();
-        }
-        let all = self.patterns.iter();
-        let all = all.map(|path| format!("{path},{path}.rs,{path}/**"));
-        format!("{{{}}}", all.collect::<Vec<_>>().join(","))
     }
 }

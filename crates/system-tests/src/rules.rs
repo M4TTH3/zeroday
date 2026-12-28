@@ -1,5 +1,5 @@
 use zeroday::plugins;
-use zeroday::rules::{self, Decision};
+use zeroday::rules::{self, Decision, InFiles};
 use zeroday::sdk::{
     Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust, call,
     input_of_type, parse_to_number, web_request_params,
@@ -49,7 +49,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Busy("busy-fast", Taint::fast),
         Busy("busy-normal", |taint| taint),
         Busy("busy-precise", Taint::precise),
-        UnwrapInTests,
+        UnwrapInTests("unwrap-in-tests"),
         RawQuery,
         StripeInPayments,
         Decision::new("layers", "handlers must go through a service")
@@ -62,6 +62,18 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         .type_names("Handler$")
         .in_files("src/handlers"),
         Decision::new("no-recursion", "recursion is not allowed, use a loop").no_recursion(),
+        Decision::new("no-module-loops", "move what both need into a third module")
+            .no_module_loops("crate"),
+        UnwrapInTests("unwrap-in-src")
+            .in_files("src")
+            .in_files("scr")
+            .except_in("src/gen"),
+        // Nothing is left for these.
+        UnwrapInTests("nothing-left").except_in("src"),
+        UnwrapInTests("nothing-in-docs").in_files("docs"),
+        Decision::new("no-drop-in-docs", "no text like this")
+            .no_text("DROP")
+            .in_files("docs"),
         Decision::new("typo", "this checks nothing")
             .no_recursion()
             .no_use("crate::bd")
@@ -72,6 +84,8 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
             .no_use("crate::older")
             .layers(["crate::handlers", "crate::bd"])
             .strict_layers(["crate::handlers", "crate::sevrices"])
+            .no_module_loops("crate")
+            .no_module_loops("shop::wbe")
             .in_files("src/handlers")
             .in_files("src/handler")
             .in_files("tests"),
@@ -102,11 +116,11 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
 }
 
 /// Like the built in rule, but it also wants to see tests.
-struct UnwrapInTests;
+struct UnwrapInTests(&'static str);
 
 impl Plugin for UnwrapInTests {
     fn id(&self) -> &'static str {
-        "unwrap-in-tests"
+        self.0
     }
 
     fn include_tests(&self) -> bool {

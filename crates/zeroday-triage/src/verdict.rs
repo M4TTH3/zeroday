@@ -15,16 +15,24 @@ pub enum Status {
     Dismissed,
     /// There was a question about it, and no answer. Treated like `Open`.
     Untriaged,
+    /// Somebody wrote in the code why it is fine.
+    Ignored,
 }
 
 impl Status {
     /// Every status.
-    pub const ALL: [Status; 4] = [
+    pub const ALL: [Status; 5] = [
         Status::Open,
         Status::NeedsReview,
         Status::Dismissed,
         Status::Untriaged,
+        Status::Ignored,
     ];
+
+    /// Whether nobody has to look at the issue any more.
+    pub fn is_settled(self) -> bool {
+        matches!(self, Status::Dismissed | Status::Ignored)
+    }
 
     /// The name used in the output.
     pub fn name(self) -> &'static str {
@@ -33,6 +41,7 @@ impl Status {
             Status::NeedsReview => "needs_review",
             Status::Dismissed => "dismissed",
             Status::Untriaged => "untriaged",
+            Status::Ignored => "ignored",
         }
     }
 }

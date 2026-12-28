@@ -7,12 +7,13 @@ use serde::Serialize;
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Status, Triage, Triaged};
 
-use crate::engine;
-use crate::issue::{Issue, give_ids};
+use crate::issue::{Issue, Opinion, give_ids};
 use crate::load::{PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
+use crate::seen::seen;
 use crate::source::Source;
+use crate::{engine, ignore};
 
 /// Everything one scan found.
 pub struct Report {
@@ -29,6 +30,18 @@ pub struct Report {
     pub rules: Vec<RuleInfo>,
     /// Whether a rule crashed. The results are then not complete.
     pub rule_crashed: bool,
+    /// What is new, if this was compared with an earlier commit.
+    pub new_since: Option<NewSince>,
+}
+
+/// What is new since an earlier commit.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct NewSince {
+    pub commit: String,
+    /// How many of the issues that somebody has to look at are new.
+    pub issues: usize,
+    /// How many more were dropped than in that commit.
+    pub dropped: usize,
 }
 
 /// How many questions this scan had. Equal ones count once.
@@ -122,6 +135,8 @@ pub struct Options<'a> {
     pub trust_all: bool,
     /// Ignores settings of rules that can hide a bug.
     pub strict: bool,
+    /// Lets comments in the code ignore an issue.
+    pub with_comments: bool,
 }
 
 /// Runs every rule.
@@ -160,6 +175,23 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
         )
     });
     let infos: Vec<RuleInfo> = infos.collect();
+    let comments = match options.with_comments {
+        true => {
+            let found = ignore::find(rules, findings, &sources);
+            problems.extend(found.problems);
+            found.reasons
+        }
+        false => vec![None; findings.len()],
+    };
+
+    let opinions = triaged.verdicts.iter().cloned().zip(comments);
+    let opinions = opinions.zip(seen(&sources, findings));
+    let opinions = opinions.map(|((verdict, comment), seen)| Opinion {
+        verdict,
+        comment,
+        seen,
+    });
+    let opinions: Vec<Opinion> = opinions.collect();
 
     if !options.trust_all {
         problems.extend(infos.iter().filter_map(RuleInfo::problem));
@@ -174,7 +206,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     Ok(Report {
         files_scanned,
         strict: options.strict,
-        issues: give_ids(rules, outcome.findings, triaged.verdicts),
+        issues: give_ids(rules, outcome.findings, opinions),
         problems,
         skipped_in_tests: outcome.skipped_in_tests,
         dropped: outcome.dropped,
@@ -185,6 +217,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
         },
         rules: infos,
         rule_crashed,
+        new_since: None,
     })
 }
 
@@ -196,6 +229,13 @@ fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
             let id = rule.id;
             problems.push(Problem::anywhere(format!(
                 "{setting}({value:?}) in rule {id} matches nothing it could check. Is it a typo?"
+            )));
+        }
+        // A setting in `unused` says why.
+        if notes.covers_nothing && notes.unused.is_empty() {
+            let id = rule.id;
+            problems.push(Problem::anywhere(format!(
+                "the settings of rule {id} leave out every file it could check"
             )));
         }
         if notes.is_cut {

@@ -307,6 +307,11 @@ impl Names {
         })
     }
 
+    /// The full names of the modules written inside the file.
+    pub(crate) fn module_names(&self) -> impl Iterator<Item = &str> {
+        self.modules.iter().map(String::as_str)
+    }
+
     pub(crate) fn module_name(&self, index: usize) -> &str {
         &self.modules[index]
     }

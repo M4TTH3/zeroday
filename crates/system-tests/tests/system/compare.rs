@@ -1,0 +1,197 @@
+//! What is new since an earlier commit.
+
+use serde_json::json;
+
+use crate::ONE_UNWRAP;
+use crate::support::{Scan, SystemTest};
+
+const SINCE: [&str; 4] = ["--fail-on", "open", "--new-since", "before"];
+
+/// A repo with one issue that has been there for a while.
+fn old_project() -> SystemTest {
+    let test = SystemTest::new().file("src/lib.rs", ONE_UNWRAP);
+    test.commit("before");
+    test
+}
+
+/// Whether each issue is new.
+fn new(scan: &Scan) -> Vec<bool> {
+    let issues = scan.issues().into_iter();
+    issues
+        .map(|issue| issue["new"].as_bool().unwrap())
+        .collect()
+}
+
+#[test]
+fn old_issues_do_not_fail() {
+    let test = old_project();
+    // Neither a new line above it nor a new file changes that.
+    test.write("src/lib.rs", &format!("// New.\n{ONE_UNWRAP}"));
+    test.write("src/other.rs", "fn fine() {}\n");
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(scan.exit_code, 0, "{}", scan.stderr);
+    assert_eq!(new(&scan), [false], "it is still written");
+    assert!(
+        scan.stdout.contains("  0 issues new since before\n"),
+        "{}",
+        scan.stdout
+    );
+}
+
+#[test]
+fn new_issues_fail() {
+    let test = old_project();
+    test.write("src/a.rs", ONE_UNWRAP);
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(scan.exit_code, 1);
+    assert_eq!(new(&scan), [true, false]);
+    let since = &scan.manifest()["new_since"];
+    assert_eq!(since["issues"], 1);
+    assert_eq!(since["commit"].as_str().unwrap().len(), 40);
+    assert_eq!(test.scan().issues()[0]["new"], json!(null), "nobody asked");
+}
+
+#[test]
+fn a_second_copy_is_new() {
+    let test = old_project();
+    test.write(
+        "src/lib.rs",
+        &ONE_UNWRAP.replace("    x", "    x.unwrap();\n    x"),
+    );
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(new(&scan), [false, true]);
+    assert_eq!(scan.exit_code, 1);
+}
+
+/// The reported line is the same, but the check above it is gone.
+#[test]
+fn an_issue_that_was_safe_before_is_new() {
+    let guarded = "fn f() {\n    if !m.contains_key(&k) { return; }\n    m.get(&k).unwrap();\n}\n";
+    let test = SystemTest::new()
+        .rules("unwrap-in-handler")
+        .jev_answers("guarded", 0.05)
+        .jev_answers_code("guarded", "contains_key", 0.95)
+        .file("src/handlers/a.rs", guarded);
+    test.commit("before");
+    assert_eq!(test.scan_with(&SINCE).exit_code, 0);
+
+    test.write("src/handlers/a.rs", &guarded.replace("return;", ""));
+    assert_eq!(test.scan_with(&SINCE).exit_code, 0, "still guarded");
+    test.write(
+        "src/handlers/a.rs",
+        "fn f() {\n    m.get(&k).unwrap();\n}\n",
+    );
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(new(&scan), [true]);
+    assert_eq!(scan.exit_code, 1);
+}
+
+#[test]
+fn a_new_rule_does_not_fail_on_old_code() {
+    let test = old_project().rules("unwrap,unwrap-in-tests");
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(new(&scan), [false, false]);
+    assert_eq!(scan.exit_code, 0);
+}
+
+#[test]
+fn an_empty_commit_has_no_old_issues() {
+    let test = SystemTest::new().file("notes.txt", "");
+    test.commit("before");
+    test.write("src/lib.rs", ONE_UNWRAP);
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(new(&scan), [true]);
+    assert_eq!(scan.exit_code, 1);
+}
+
+#[test]
+fn a_folder_in_the_repo_is_compared_with_itself() {
+    let test = SystemTest::new().file("app/src/lib.rs", ONE_UNWRAP);
+    test.commit("before");
+    let folder = test.repo().join("app");
+    assert_eq!(new(&test.scan_folder(&folder, &SINCE)), [false]);
+}
+
+#[test]
+fn too_many_findings_only_fail_if_there_are_more_than_before() {
+    let test = SystemTest::new().rules("too-much").file("src/lib.rs", "");
+    test.commit("before");
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(scan.manifest()["dropped"], 200);
+    assert_eq!(scan.exit_code, 0);
+    let problems = scan.problems().join("\n");
+    assert!(
+        problems.contains("new issues can be among those"),
+        "{problems}"
+    );
+    test.write("src/more.rs", "");
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(scan.manifest()["new_since"]["dropped"], 200);
+    assert_eq!(scan.exit_code, 1);
+}
+
+#[test]
+fn a_commit_that_does_not_exist_is_an_error() {
+    // Also if there is nothing to compare.
+    let test = SystemTest::new().file("src/lib.rs", "fn fine() {}\n");
+    test.commit("before");
+    for setting in ["--new-since", "--approved-in"] {
+        let scan = test.scan_with(&[setting, "befor"]);
+        assert_eq!(scan.exit_code, 2);
+        assert!(
+            scan.stderr.contains("there is no commit befor"),
+            "{}",
+            scan.stderr
+        );
+    }
+}
+
+/// Without an answer, nobody knows if the change made it worse.
+#[test]
+fn an_unanswered_question_is_new_if_the_code_changed() {
+    let guarded = "fn f() {\n    if !m.contains_key(&k) { return; }\n    m.get(&k).unwrap();\n}\n";
+    let test = SystemTest::new()
+        .rules("unwrap-in-handler")
+        .file("src/handlers/a.rs", guarded);
+    test.commit("before");
+    let args = [&SINCE[..], &["--no-triage"]].concat();
+    test.write("src/handlers/a.rs", &format!("// New.\n{guarded}"));
+    assert_eq!(test.scan_with(&args).exit_code, 0);
+    test.write(
+        "src/handlers/a.rs",
+        "fn f() {\n    m.get(&k).unwrap();\n}\n",
+    );
+    assert_eq!(test.scan_with(&args).exit_code, 1);
+}
+
+/// The first use is the same, but it is about other modules.
+#[test]
+fn another_circle_is_new() {
+    let test = SystemTest::new()
+        .rules("no-module-loops")
+        .file("src/lib.rs", "mod a; mod b; mod c;")
+        .file("src/a.rs", "use crate::b::B; pub struct A;")
+        .file("src/b.rs", "use crate::a::A; pub struct B;")
+        .file("src/c.rs", "pub struct C;");
+    test.commit("before");
+    assert_eq!(new(&test.scan_with(&SINCE)), [false]);
+    test.write("src/b.rs", "use crate::c::C; pub struct B;");
+    test.write("src/c.rs", "use crate::a::A; pub struct C;");
+    assert_eq!(new(&test.scan_with(&SINCE)), [true]);
+}
+
+/// Anybody can make a tag with the name of a branch, and git would take the tag.
+#[test]
+fn a_name_that_means_two_commits_is_an_error() {
+    let test = old_project();
+    test.git(&["branch", "before"]);
+    let scan = test.scan_with(&SINCE);
+    assert_eq!(scan.exit_code, 2);
+    assert!(
+        scan.stderr.contains("a tag and a branch"),
+        "{}",
+        scan.stderr
+    );
+    let args = ["--new-since", "refs/heads/before"];
+    assert_eq!(test.scan_with(&args).exit_code, 0);
+}

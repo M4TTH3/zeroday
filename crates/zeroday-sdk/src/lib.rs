@@ -39,6 +39,7 @@ mod named;
 mod plugin;
 mod route;
 mod run;
+mod scope;
 #[doc(hidden)]
 pub mod secrets;
 mod sources;
@@ -53,6 +54,8 @@ pub use plugin::{Plugin, Trust};
 pub use route::Route;
 #[doc(hidden)]
 pub use run::{Notes, RuleRun};
+#[doc(hidden)]
+pub use scope::Scope;
 #[doc(hidden)]
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};

@@ -7,6 +7,7 @@
 //! all files.
 
 mod calls;
+mod circles;
 mod exports;
 mod kind;
 mod modules;
@@ -18,6 +19,7 @@ mod types;
 mod uses;
 
 pub use calls::{Calls, Leads, Targets};
+pub use circles::{Circles, Use};
 pub use kind::{Kind, Literal};
 pub use modules::{Package, clean_path};
 pub use names::{Meaning, Names, VariableId};

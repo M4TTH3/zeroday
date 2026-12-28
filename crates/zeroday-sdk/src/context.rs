@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use zeroday_ast::{FileId, Kind, Place, Project};
 use zeroday_flow::Taint;
 
@@ -76,7 +78,29 @@ impl<'a> ProjectCx<'a> {
         };
         let circles = self.project().calls().loops(rank).into_iter();
         circles
-            .map(|calls| Route::of_calls(self.sources, calls))
+            .map(|calls| Route::of_circle(self.sources, calls))
+            .collect()
+    }
+
+    /// Circular dependencies. Looks at the modules directly inside `parent`, such as
+    /// `crate` or `crate::web`, each together with everything in it. A result is a
+    /// circle of uses, such as one place in `a` that needs `b`, and one in `b` that
+    /// needs `a`. Every use that is part of a circle is in a result, or another use
+    /// of the same module by the same one.
+    ///
+    /// If `a` has a `pub use` for something in `c`, using it as `crate::a::Name`
+    /// only counts as a use of `a`. Test code does not count, and a use of `parent`
+    /// itself does not either.
+    pub fn module_loops(self, parent: &str) -> Vec<Route<'a>> {
+        let found = self.project().module_circles(parent);
+        self.run.note(|notes| notes.is_cut |= found.is_cut);
+        // A project can be so small that `crate` has one module.
+        if found.modules < 2 && parent != "crate" {
+            self.note_unused("module_loops", parent);
+        }
+        let circles = found.circles.iter();
+        circles
+            .map(|uses| Route::of_uses(self.sources, uses))
             .collect()
     }
 
@@ -186,7 +210,26 @@ impl<'a> ProjectCx<'a> {
     ///
     /// [1]: https://docs.rs/regex/latest/regex/#syntax
     pub fn find_text(self, files: &str, pattern: &str) -> Vec<TextHit<'a>> {
+        self.run.note(|notes| notes.reads_text = true);
         text::find(self.sources, files, pattern)
+    }
+
+    /// The path of every file that the rule can report something in, as far as it
+    /// went. Files that are all test code only count `with_tests`.
+    #[doc(hidden)]
+    pub fn checked_paths(self, with_tests: bool) -> HashSet<&'a str> {
+        let mut reads_text = false;
+        self.run.note(|notes| reads_text = notes.reads_text);
+        let mut paths: HashSet<&str> = match reads_text {
+            true => self.paths().iter().map(String::as_str).collect(),
+            false => self.files().map(|file| file.path()).collect(),
+        };
+        if !with_tests {
+            for file in self.files().filter(|file| file.code().is_test()) {
+                paths.remove(file.path());
+            }
+        }
+        paths
     }
 }
 

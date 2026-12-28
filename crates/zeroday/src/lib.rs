@@ -18,19 +18,23 @@
 //! 2. `load` reads them.
 //! 3. `engine` runs the rules on them.
 //! 4. `zeroday-triage` asks an AI model which findings are false alarms.
-//! 5. `issue` gives each finding a steady ID.
-//! 6. `output` writes the results.
+//! 5. `ignore` finds comments that ignore an issue.
+//! 6. `issue` gives each finding a steady ID.
+//! 7. `compare` finds out which issues are new, with what `seen` remembers.
+//! 8. `output` writes the results, with the help of `sarif`.
 //!
-//! `scan` does all but the first and the last. `questions` and `fix` try out
-//! rules, and are not part of a scan.
+//! `scan` does the steps from 2 to 6. `questions` and `fix` try out rules, and are
+//! not part of a scan.
 
 mod check;
 mod cli;
+mod compare;
 mod crash;
 mod engine;
 mod files;
 mod fix;
 mod git;
+mod ignore;
 mod issue;
 mod load;
 mod output;
@@ -39,7 +43,10 @@ mod problem;
 mod questions;
 mod rule;
 pub mod rules;
+mod sample;
+mod sarif;
 mod scan;
+mod seen;
 mod settings;
 mod source;
 
