@@ -11,6 +11,14 @@ case "$FAIL_ON" in
   open | needs_review | never) ;;
   *) fail "fail-on has to be open, needs_review or never" ;;
 esac
+case "$ONLY_NEW" in
+  true | false) ;;
+  *) fail "only-new has to be true or false" ;;
+esac
+case "$ALLOW_COMMENTS" in
+  after-merge | right-away) ;;
+  *) fail "allow-comments has to be after-merge or right-away" ;;
+esac
 if [ -n "$RULES" ] && [ ! -f "$RULES/Cargo.toml" ]; then
   fail "there is no Cargo.toml in the folder that rules names. Is it a typo, or is actions/checkout missing?"
 fi

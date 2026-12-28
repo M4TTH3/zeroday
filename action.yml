@@ -19,11 +19,22 @@ inputs:
       Which issues fail the job. "open" also counts those that still wait for the AI model.
       "needs_review" also counts those that somebody should look at. "never" only shows them.
     default: open
+  only-new:
+    description: Only fail the job because of issues that the pull request or push adds. Set it to false to count all of them.
+    default: "true"
+  allow-comments:
+    description: >-
+      When a comment such as "// zeroday: allow(unwrap) reason" counts. "after-merge" means that a pull
+      request cannot ignore its own issues. With "right-away" it can.
+    default: after-merge
 
 outputs:
   results:
     description: The folder with manifest.json, and one JSON file for each issue.
     value: ${{ steps.scan.outputs.results }}
+  sarif:
+    description: The file for github/codeql-action/upload-sarif. Empty if something went wrong.
+    value: ${{ steps.scan.outputs.sarif }}
 
 runs:
   using: composite
@@ -33,6 +44,8 @@ runs:
       env:
         RULES: ${{ inputs.rules }}
         FAIL_ON: ${{ inputs.fail-on }}
+        ONLY_NEW: ${{ inputs.only-new }}
+        ALLOW_COMMENTS: ${{ inputs.allow-comments }}
       run: '"$GITHUB_ACTION_PATH/action/prepare.sh"'
 
     - id: built
@@ -71,6 +84,11 @@ runs:
         ANSWERS: ${{ steps.prepare.outputs.answers }}
         FOLDER: ${{ inputs.folder }}
         FAIL_ON: ${{ inputs.fail-on }}
+        ONLY_NEW: ${{ inputs.only-new }}
+        ALLOW_COMMENTS: ${{ inputs.allow-comments }}
+        # The code before the pull request, or before the push.
+        CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        PUSH_BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
         ZERODAY_API_KEY: ${{ inputs.api-key }}
         # GitHub gives no secrets to these.
         IS_FROM_OUTSIDE: >-
