@@ -136,6 +136,16 @@ fn tests_are_no_visitors() {
     check("tests_are_no_visitors");
 }
 
+/// A rule can ask for them.
+#[test]
+fn tests_count_if_a_rule_wants_them() {
+    let test = case("tests_are_no_visitors", "sql-in-tests");
+    let issues = test.scan().issues();
+    let mut lines: Vec<_> = issues.iter().map(|issue| issue["line"].as_u64()).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [Some(5), Some(17)]);
+}
+
 #[test]
 fn names_after_a_star() {
     let test = case("names_after_a_star", BUILT_IN).file(

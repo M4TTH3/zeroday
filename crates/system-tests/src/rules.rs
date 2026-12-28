@@ -44,6 +44,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         rules::ArchivePath,
         Sql("sql-fast", Taint::fast),
         Sql("sql-normal", |sql| sql),
+        Sql("sql-in-tests", |sql| sql),
         Sql("sql-precise", Taint::precise),
         Sql("sql-check", |sql| sql.trusted_check("crate::is_allowed")),
         TrustedSql,
@@ -156,6 +157,10 @@ struct Sql(&'static str, fn(Taint) -> Taint);
 impl Plugin for Sql {
     fn id(&self) -> &'static str {
         self.0
+    }
+
+    fn include_tests(&self) -> bool {
+        self.0 == "sql-in-tests"
     }
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
