@@ -45,8 +45,9 @@ pub struct Summary {
     pub sinks: BTreeMap<(usize, Place), Trail>,
     /// The untrusted data that it calls an input with, as in
     /// `fn each(f: impl Fn(String)) { f(read()) }`. Has the number of the input
-    /// that is called, and which of its own inputs gets the data.
-    pub given: BTreeMap<(usize, usize), Trail>,
+    /// that is called, and which of its own inputs gets the data. That is `None` if
+    /// it can be any of them, as in `names.for_each(f)`.
+    pub given: BTreeMap<(usize, Option<usize>), Trail>,
     /// Whether something was left out, because there was too much.
     pub is_cut: bool,
 }
@@ -141,7 +142,7 @@ pub struct Follower<'a> {
     first: HashMap<(StepId, Var, Label), TraceId>,
     /// The same for what a function gives to one of its arguments, by the number
     /// of the argument and of its input.
-    handed: HashMap<(StepId, usize, usize), TraceId>,
+    handed: HashMap<(StepId, usize, Option<usize>), TraceId>,
     /// Values that are only used in one block, by its number.
     short_lived: HashMap<usize, Vec<Var>>,
     harmless: HashMap<NodeId, Harmless>,
@@ -151,7 +152,9 @@ pub struct Follower<'a> {
     seen: HashMap<(NodeId, Place, u64), StepId>,
     sinks: BTreeMap<(u32, Place), (StepId, Reached)>,
     /// See [`Summary::given`].
-    given: BTreeMap<(u32, usize), (StepId, Handover)>,
+    given: BTreeMap<(u32, Option<usize>), (StepId, Handover)>,
+    /// The inputs of this function that can be functions themselves, by number.
+    can_be_called: BTreeSet<u32>,
     is_cut: bool,
 }
 
@@ -195,6 +198,7 @@ pub fn follow<'a>(
         seen: HashMap::new(),
         sinks: BTreeMap::new(),
         given: BTreeMap::new(),
+        can_be_called: sites.inputs_to_call(),
         is_cut: false,
     };
     let known = walk(graph, &mut follower)?;
@@ -627,8 +631,23 @@ impl<'a> Follower<'a> {
     /// function passed in. That is `run(name)`, where `run` is an input, or
     /// `each(run)`, where `each` does it.
     fn hand_on(&mut self, fact: &Fact, id: StepId, node: NodeId, call: &Call, given: &CallInput) {
-        let inputs_in = |value: Option<&Value>| -> Vec<u32> {
-            let Some(&Value::In(var, _)) = value else {
+        // In `f(name)`, the last value is `f` itself.
+        let passed = match self.sites.file().tree.kind(node) {
+            Kind::Call { args, .. } => args.len().min(call.args.len()),
+            _ => call.args.len(),
+        };
+        // What each function that this can go to gives to its inputs. The first one is
+        // enough for a route.
+        let mut inside: BTreeMap<(usize, Option<usize>), &'a Trail> = BTreeMap::new();
+        for (&key, trail) in self.summaries_of(node).flat_map(|summary| &summary.given) {
+            inside.entry(key).or_insert(trail);
+        }
+        if passed == call.args.len() && inside.is_empty() && self.can_be_called.is_empty() {
+            return;
+        }
+        // The inputs of this function that each argument can be.
+        let inputs_in = |value: &Value| -> Vec<u32> {
+            let &Value::In(var, _) = value else {
                 return Vec::new();
             };
             let marks = self.marks_of(fact, var).into_iter();
@@ -638,27 +657,34 @@ impl<'a> Follower<'a> {
             });
             inputs.collect()
         };
-        let mut found = Vec::new();
-        if let Kind::Call { args, .. } = self.sites.file().tree.kind(node)
-            && args.len() < call.args.len()
-        {
-            for number in inputs_in(call.args.get(args.len())) {
-                for (input, marks) in given.args[..args.len()].iter().enumerate() {
-                    if let Some(&trace) = marks.get(&Label::Source) {
-                        found.push(((number, input), Handover::Here(trace)));
-                    }
-                }
+        let inputs: Vec<Vec<u32>> = call.args.iter().map(inputs_in).collect();
+        let source = |number: usize| given.args[number].get(&Label::Source).copied();
+        let mut add = |key, handover: &dyn Fn() -> Handover| {
+            self.given.entry(key).or_insert_with(|| (id, handover()));
+        };
+        for &number in inputs[passed..].iter().take(1).flatten() {
+            for (input, trace) in (0..passed).filter_map(|input| Some((input, source(input)?))) {
+                add((number, Some(input)), &|| Handover::Here(trace));
             }
         }
-        for summary in self.summaries_of(node) {
-            for (&(argument, input), trail) in &summary.given {
-                for number in inputs_in(call.args.get(argument)) {
-                    found.push(((number, input), Handover::Inside(trail.clone())));
-                }
+        // `names.for_each(f)` can call `f` with every other argument.
+        for (index, numbers) in inputs[..passed].iter().enumerate() {
+            let mut callable = numbers
+                .iter()
+                .filter(|n| self.can_be_called.contains(n))
+                .peekable();
+            if callable.peek().is_none() {
+                continue;
+            }
+            let mut others = (0..passed).filter(|&other| other != index);
+            if let Some(trace) = others.find_map(source) {
+                callable.for_each(|&number| add((number, None), &|| Handover::Here(trace)));
             }
         }
-        for (key, handover) in found {
-            self.given.entry(key).or_insert((id, handover));
+        for ((argument, input), trail) in inside {
+            for &number in inputs.get(argument).into_iter().flatten() {
+                add((number, input), &|| Handover::Inside(trail.clone()));
+            }
         }
     }
 
@@ -671,18 +697,22 @@ impl<'a> Follower<'a> {
 
     /// Untrusted data that a function gives to one of its arguments by itself.
     fn handed(&mut self, id: StepId, handed: Handed) -> Option<TraceId> {
-        let key = (handed.argument, handed.input);
-        let mut trails = self
-            .summaries_of(handed.call)
-            .filter_map(|summary| summary.given.get(&key));
-        let trail = trails.next()?.clone();
+        let mut trails = self.summaries_of(handed.call).filter_map(|summary| {
+            let given = |input| summary.given.get(&(handed.argument, input));
+            given(handed.input).or_else(|| given(None))
+        });
+        let trail = trails.next().cloned();
         let has_others = trails.next().is_some();
+        // `decompress_with(archive, |entry| ..)` gives an entry of a library.
+        if trail.is_none() && !self.sites.is_source(handed.call) {
+            return None;
+        }
         if let Some(&known) = self.handed.get(&(id, handed.argument, handed.input)) {
             return Some(known);
         }
         let mut stop = Stop::at(self.place(handed.call));
         stop.has_others = has_others;
-        let trace = self.new_trace(None, stop, Some(&trail));
+        let trace = self.new_trace(None, stop, trail.as_ref());
         self.handed
             .insert((id, handed.argument, handed.input), trace);
         Some(trace)
@@ -706,7 +736,11 @@ impl<'a> Follower<'a> {
             .summaries_of(call)
             .flat_map(|summary| summary.given.keys());
         let inputs = inputs.filter(|(argument, _)| *argument == passed.number);
-        let inputs: BTreeSet<usize> = inputs.map(|&(_, input)| input).collect();
+        // The one for any input comes first.
+        let mut inputs: BTreeSet<Option<usize>> = inputs.map(|&(_, input)| input).collect();
+        if self.sites.is_source(call) {
+            inputs.insert(None);
+        }
         let mut handed: BTreeMap<usize, Marks> = BTreeMap::new();
         let mut all = others.clone();
         for input in inputs {
@@ -716,11 +750,19 @@ impl<'a> Follower<'a> {
                 argument,
                 input,
             };
-            if let Some(trace) = self.handed(id, one) {
-                let mut marks = others.clone();
-                marks.entry(Label::Source).or_insert(trace);
-                all.entry(Label::Source).or_insert(trace);
-                handed.insert(input, marks);
+            let Some(trace) = self.handed(id, one) else {
+                continue;
+            };
+            all.entry(Label::Source).or_insert(trace);
+            match input {
+                Some(input) => {
+                    let mut marks = others.clone();
+                    marks.entry(Label::Source).or_insert(trace);
+                    handed.insert(input, marks);
+                }
+                None => {
+                    others.entry(Label::Source).or_insert(trace);
+                }
             }
         }
         let here = Stop::at(self.place(passed.node));

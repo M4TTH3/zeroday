@@ -504,6 +504,10 @@ fn a_rule_can_describe_functions() {
     assert_eq!(reports(sql().cleaned_by(call("other::clean"))), 0);
     assert_eq!(reports(sql().only_passes(call("other::clean").arg(0))), 1);
     assert_eq!(reports(sql().only_passes(call("other::clean").arg(1))), 0);
+    // A constant is no function that `clean` can run.
+    let constant = "sqlx::query(&other::clean(&p.name, LIMIT));";
+    let only_the_limit = sql().only_passes(call("other::clean").arg(1));
+    assert_eq!(count(&only_the_limit, constant), 0);
     // This comes before the code of the function.
     let own = "sqlx::query(same(&p.name));";
     assert_eq!(

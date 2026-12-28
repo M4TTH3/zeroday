@@ -1285,6 +1285,21 @@ fn inputs_of_closures_have_the_type_that_the_function_says() {
             "S::each(&s, |x| { x; })",
             "u8",
         ),
+        (
+            "fn each<G: Fn(F, fn(i64)), F: Fn(u8)>(f: F) {}",
+            "each(|x| { x; })",
+            "u8",
+        ),
+        (
+            "fn each<F: Into<Box<dyn Fn(i64)>> + Fn(u8)>(f: F) {}",
+            "each(|x| { x; })",
+            "u8",
+        ),
+        (
+            "fn each(f: impl Into<Box<dyn Fn(i64)>> + Fn(u8)) {}",
+            "each(|x| { x; })",
+            "unknown",
+        ),
         // It says something else itself.
         ("fn each(f: impl Fn(u8)) {}", "each(|x: i64| { x; })", "i64"),
         // Only the compiler knows these.

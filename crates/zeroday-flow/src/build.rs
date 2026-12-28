@@ -596,15 +596,110 @@ impl<'a> Builder<'a> {
 
     /// Notes that a variable is now a function, if it is one.
     fn name_function(&mut self, var: Var, code: NodeId) {
-        let names = match self.tree.kind(code) {
-            Kind::Closure { .. } => &mut self.closures,
-            Kind::Path { .. } if !self.file.names.globals(code).is_empty() => &mut self.functions,
-            _ => return,
+        let Passed {
+            closures,
+            functions,
+            is_all,
+            ..
+        } = self.passed(code);
+        let add = |all: &mut HashMap<Var, Vec<NodeId>>, new: Vec<NodeId>| {
+            let known = all.entry(var).or_default();
+            for code in new {
+                if !known.contains(&code) {
+                    known.push(code);
+                }
+            }
         };
-        let known = names.entry(var).or_default();
-        if !known.contains(&code) {
-            known.push(code);
+        if !closures.is_empty() {
+            add(&mut self.closures, closures);
+            if !is_all {
+                // It can also be something else.
+                add(&mut self.functions, Vec::new());
+            }
         }
+        if !functions.is_empty() {
+            add(&mut self.functions, functions);
+        }
+    }
+
+    /// The closures and functions that some code can be, as in `list.map(run)` after
+    /// `let run = |x| x + 1`. They can also be in a `Box`, or at the end of a block.
+    fn passed(&mut self, code: NodeId) -> Passed {
+        /// Nobody reads a longer one either.
+        const MAX_NODES: usize = 100;
+
+        let mut passed = Passed {
+            is_all: true,
+            is_plain: true,
+            ..Passed::default()
+        };
+        let mut todo = vec![code];
+        let mut count = 0;
+        while let Some(code) = todo.pop() {
+            count += 1;
+            if count > MAX_NODES {
+                passed.is_all = false;
+                break;
+            }
+            match self.tree.kind(code) {
+                Kind::Closure { .. } => passed.closures.push(code),
+                Kind::Borrow { value, .. } | Kind::Cast { value, .. } => todo.push(*value),
+                Kind::Call { callee, args }
+                    if let [arg] = args[..]
+                        && self.is_wrapper(*callee) =>
+                {
+                    todo.push(arg);
+                }
+                Kind::Block {
+                    value: Some(value), ..
+                } => {
+                    passed.is_plain = false;
+                    todo.push(*value);
+                }
+                Kind::If {
+                    then,
+                    otherwise: Some(otherwise),
+                    ..
+                } => {
+                    passed.is_plain = false;
+                    todo.extend([*otherwise, *then]);
+                }
+                Kind::Match { arms, .. } => {
+                    passed.is_plain = false;
+                    todo.extend(arms.iter().filter_map(|&arm| match self.tree.kind(arm) {
+                        Kind::Arm { body, .. } => Some(*body),
+                        _ => None,
+                    }));
+                }
+                Kind::Path { .. } => match self.variable(code) {
+                    Some(var) => {
+                        let closures = self.closures.get(&var);
+                        let functions = self.functions.get(&var);
+                        passed.is_all &= closures.is_some() && functions.is_none();
+                        passed.closures.extend(closures.into_iter().flatten());
+                        passed.functions.extend(functions.into_iter().flatten());
+                        passed.of.push(var);
+                    }
+                    None => {
+                        passed.is_all = false;
+                        let has_name = !self.file.names.globals(code).is_empty();
+                        let name = self.tree.kind(code).name();
+                        let name = name.map_or("", |name| self.text(name));
+                        if has_name && !library::is_constant(name) {
+                            passed.functions.push(code);
+                        }
+                    }
+                },
+                _ => passed.is_all = false,
+            }
+        }
+        passed
+    }
+
+    /// Whether a function only puts something into a `Box` or `Some`.
+    fn is_wrapper(&self, callee: NodeId) -> bool {
+        let mut names = self.file.names.globals(callee).iter();
+        names.any(|name| library::is_wrapper(name))
     }
 
     fn pair_up(&self, pattern: NodeId, code: NodeId, pairs: &mut Vec<(NodeId, NodeId)>) {
@@ -832,7 +927,7 @@ impl<'a> Builder<'a> {
         };
         let closures = self.closures.get(&var).cloned().unwrap_or_default();
         let values: Vec<Value> = args.iter().map(|&arg| self.value(arg)).collect();
-        let mut results = self.run_closures(Some(var), &closures, None, |_, number| {
+        let mut results = self.run_closures(&[var], &closures, None, |_, number| {
             values.get(number).copied()
         });
         let is_all = !closures.is_empty() && !self.functions.contains_key(&var);
@@ -882,12 +977,16 @@ impl<'a> Builder<'a> {
         has_receiver: bool,
     ) -> Value {
         // A closure can get any of the others as its input, so it comes last.
-        let passed: Vec<Passed> = args.iter().map(|&(arg, _)| self.passed(arg)).collect();
+        let mut passed: Vec<Passed> = args.iter().map(|&(arg, _)| self.passed(arg)).collect();
+        for (&(arg, _), passed) in args.iter().zip(&mut passed) {
+            // Everybody can see that one.
+            passed.functions.retain(|&function| function != arg);
+        }
         let mut values: Vec<Value> = Vec::new();
         for (&(arg, known), passed) in args.iter().zip(&passed) {
             values.push(match known {
                 Some(value) => value,
-                None if !passed.closures.is_empty() => FIXED,
+                None if !passed.closures.is_empty() && passed.is_plain => FIXED,
                 None => self.value(arg),
             });
         }
@@ -905,11 +1004,22 @@ impl<'a> Builder<'a> {
             }
         }
         let mut closures = Vec::new();
-        let given: Vec<Value> = values.iter().copied().chain(extra).collect();
-        for (number, passed) in passed.iter().enumerate() {
-            if passed.closures.is_empty() {
-                continue;
-            }
+        let mut given: Vec<Value> = values.iter().copied().chain(extra).collect();
+        // `pipe(|| read(), |x| run(x))` can give the result of one to another, so
+        // those without an input come first.
+        let has_input = |&code: &NodeId| match self.tree.kind(code) {
+            Kind::Closure { params, .. } => !params.is_empty(),
+            _ => false,
+        };
+        let mut with_closures: Vec<(usize, &Passed)> = passed.iter().enumerate().collect();
+        with_closures.retain(|(_, passed)| !passed.closures.is_empty());
+        with_closures.sort_by_key(|(_, passed)| passed.closures.iter().any(has_input));
+        // Code that somebody wrote has a few at most.
+        let share_results = with_closures.len() <= MAX_TARGETS
+            && self
+                .name_of(node)
+                .is_none_or(|name| library::function(name).is_none());
+        for (number, passed) in with_closures {
             let any = match given[..] {
                 [only] => only,
                 _ => self.made_of(node, given.clone()),
@@ -927,7 +1037,7 @@ impl<'a> Builder<'a> {
                 _ => any.read_at(param),
             };
             let by = Some((node, number));
-            let results = self.run_closures(passed.of, &passed.closures, by, input);
+            let results = self.run_closures(&passed.of, &passed.closures, by, input);
             let may_run_later = self.name_of(node).is_some_and(library::may_run_later);
             if may_run_later && self.late.is_some() {
                 let used = passed
@@ -943,8 +1053,12 @@ impl<'a> Builder<'a> {
                 [result] => result,
                 _ => self.made_of(node, results),
             };
+            if share_results {
+                given.push(values[number]);
+            }
             closures.push(number);
         }
+        closures.sort_unstable();
 
         // Your own `set!(name)` can have `name = 1` in it.
         let is_open = matches!(self.tree.kind(node), Kind::Macro { path, .. }
@@ -1003,45 +1117,21 @@ impl<'a> Builder<'a> {
         Value::In(to, node)
     }
 
-    /// The closures and functions that an argument can be, as in `list.map(run)`
-    /// after `let run = |x| x + 1`.
-    fn passed(&mut self, arg: NodeId) -> Passed {
-        let mut code = arg;
-        while let Kind::Borrow { value, .. } = self.tree.kind(code) {
-            code = *value;
-        }
-        let of = match self.tree.kind(code) {
-            Kind::Closure { .. } => {
-                return Passed {
-                    closures: vec![code],
-                    ..Passed::default()
-                };
-            }
-            Kind::Path { .. } => self.variable(code),
-            _ => None,
-        };
-        let known = |all: &HashMap<Var, Vec<NodeId>>| {
-            let of = of.and_then(|var| all.get(&var));
-            of.cloned().unwrap_or_default()
-        };
-        Passed {
-            of,
-            closures: known(&self.closures),
-            functions: known(&self.functions),
-        }
-    }
-
     /// Puts the code of closures here, one after another. While we are in them,
-    /// the variable `of` that holds them has none, so that this ends. For `by`, see
+    /// the variables `of` that hold them have none, so that this ends. For `by`, see
     /// [`Builder::closure`].
     fn run_closures(
         &mut self,
-        of: Option<Var>,
+        of: &[Var],
         closures: &[NodeId],
         by: Option<(NodeId, usize)>,
         input: impl Fn(NodeId, usize) -> Option<Value>,
     ) -> Vec<Value> {
-        let known = of.and_then(|var| self.closures.insert(var, Vec::new()));
+        let known = of.iter().filter_map(|&var| {
+            let known = self.closures.insert(var, Vec::new())?;
+            Some((var, known))
+        });
+        let known: Vec<_> = known.collect();
         let mut results = Vec::new();
         for &closure in closures {
             if self.is_full_of_copies() {
@@ -1049,9 +1139,8 @@ impl<'a> Builder<'a> {
             }
             results.push(self.closure(closure, by, &input));
         }
-        if let (Some(var), Some(known)) = (of, known) {
-            self.closures.insert(var, known);
-        }
+        // The first one is right if a variable is in there twice.
+        self.closures.extend(known.into_iter().rev());
         results
     }
 
@@ -1116,7 +1205,7 @@ impl<'a> Builder<'a> {
             let value = input(param, number).unwrap_or(FIXED);
             self.bind(param, pattern, value);
             if let Some((call, argument)) = by {
-                let input = number;
+                let input = Some(number);
                 self.hand_over(
                     param,
                     pattern,
@@ -1618,10 +1707,14 @@ enum Head {
 /// What an argument can run.
 #[derive(Default)]
 struct Passed {
-    /// The variable that holds it, if there is one.
-    of: Option<Var>,
+    /// The variables that hold them.
+    of: Vec<Var>,
     closures: Vec<NodeId>,
     functions: Vec<NodeId>,
+    /// Whether it can only be one of these closures.
+    is_all: bool,
+    /// Whether there is no other code to run, as in `Box::new(|x| x + 1)`.
+    is_plain: bool,
 }
 
 #[cfg(test)]

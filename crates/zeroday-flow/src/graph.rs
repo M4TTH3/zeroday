@@ -66,8 +66,8 @@ pub struct Handed {
     pub call: NodeId,
     /// Which argument of the call is run, by number.
     pub argument: usize,
-    /// Which input of that argument gets it, by number.
-    pub input: usize,
+    /// Which input of that argument gets it, by number. `None` is any of them.
+    pub input: Option<usize>,
 }
 
 impl Action {

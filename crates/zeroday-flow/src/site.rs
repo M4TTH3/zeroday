@@ -470,6 +470,38 @@ impl<'a> Sites<'a> {
         ty.clone()
     }
 
+    /// The inputs of this function that can be functions, by number. That is
+    /// something like `impl Fn(u8)`, `Box<dyn Fn(u8)>`, or a type parameter.
+    pub fn inputs_to_call(&self) -> BTreeSet<u32> {
+        let tree = &self.file().tree;
+        let is_generic = |inside: NodeId, name: &str| {
+            let mut around = tree.around(inside);
+            around.any(|id| tree.generics(id).iter().any(|&own| tree.text(own) == name))
+        };
+        let steps = self.graph.steps().map(|(_, step)| step);
+        let inputs = steps.filter_map(|step| match (&step.action, tree.kind(step.node)) {
+            (&Action::Input(_, number), &Kind::Param { ty: Some(ty), .. }) => Some((number, ty)),
+            _ => None,
+        });
+        let callable = inputs.filter(|&(_, ty)| {
+            tree.inside(ty).any(|id| match tree.kind(id) {
+                Kind::Other { name, .. } => *name == "function_type",
+                Kind::NamedType { segments, .. } => match segments[..] {
+                    [name] => is_generic(ty, tree.text(name)),
+                    _ => false,
+                },
+                _ => false,
+            })
+        });
+        callable.map(|(number, _)| number as u32).collect()
+    }
+
+    /// Whether a call of a function gives untrusted data.
+    pub fn is_source(&self, call: NodeId) -> bool {
+        let mut sources = self.matcher.source_functions();
+        sources.any(|function| self.fits(call, None, function))
+    }
+
     /// The project's own functions that a call can go to, by number.
     pub fn own_functions(&self, call: NodeId) -> &'a [usize] {
         match self.targets.get(&call) {
@@ -499,6 +531,7 @@ impl<'a> Sites<'a> {
             matches!(tree.kind(arg), Kind::Path { .. })
                 && self.file().names.variable(arg).is_none()
                 && !self.file().names.globals(arg).is_empty()
+                && !library::is_constant(self.name(arg))
         };
         // The receiver of a method is number 0.
         let numbered = (usize::from(is_method)..).zip(args.iter().copied());

@@ -1064,6 +1064,12 @@ pub enum HeldBy {
     Both,
 }
 
+/// Whether a name is one of a constant, such as `MAX_SIZE`. Functions are never written
+/// that way.
+pub fn is_constant(name: &str) -> bool {
+    name.len() > 1 && !name.contains(char::is_lowercase)
+}
+
 /// Whether a function waits for something from somebody else, by its last name.
 pub fn receives(name: &str) -> bool {
     matches!(name, "incoming" | "next" | "poll_next" | "try_next")

@@ -119,6 +119,97 @@ fn wrappers_pass_it_on() {
     }
 }
 
+/// Another function, or one of a library, can do the last step.
+#[test]
+fn the_function_can_go_somewhere_else_with_the_data() {
+    let run = "fn a() { outer(|name| { sqlx::query(&name); }); }
+        fn with(x: String, g: impl Fn(String)) { g(x); }";
+    for (code, count) in [
+        ("fn outer(f: impl Fn(String)) { with(read(), f); }", 1),
+        ("fn outer<F: Fn(String)>(f: F) { with(read(), &f); }", 1),
+        (
+            "fn outer<F>(f: F) where F: Fn(String) { read().into_iter().for_each(f); }",
+            1,
+        ),
+        (
+            "fn outer(f: Box<dyn Fn(String)>) { Some(read()).map(f); }",
+            1,
+        ),
+        (
+            "fn outer(f: fn(String)) { inner(f); } fn inner(f: fn(String)) { with(read(), f); }",
+            1,
+        ),
+        (
+            "fn outer(f: impl Fn(String)) { with(\"a\", f); go(read()); }",
+            0,
+        ),
+        ("fn outer(f: impl Fn(String)) { go(f); go(read()); }", 0),
+    ] {
+        assert_eq!(
+            routes(&format!("{run} {code}")).routes.len(),
+            count,
+            "{code}"
+        );
+    }
+    let named = "fn a() { outer(run); } fn run(n: u8, name: String) { sqlx::query(&name); }
+        fn outer(f: impl Fn(u8, String)) { read().into_iter().enumerate().for_each(f); }";
+    assert_eq!(routes(named).routes.len(), 1);
+}
+
+/// It takes several rounds until each of them knows what the last one does.
+#[test]
+fn functions_can_call_each_other_in_a_circle() {
+    let circle = "fn a(f: impl Fn(String)) { b(f); } fn b(f: impl Fn(String)) { c(f); }
+        fn c(f: impl Fn(String)) { f(read()); if done() { a(f); } }";
+    for start in ["a", "b", "c"] {
+        let code = format!("{circle} fn go() {{ {start}(|name| {{ sqlx::query(&name); }}); }}");
+        assert_eq!(routes(&code).routes.len(), 1, "{start}");
+    }
+}
+
+#[test]
+fn functions_can_be_in_something_else() {
+    let run = "fn run(n: u8, name: String) { sqlx::query(&name); } fn go(n: u8, name: String) {}";
+    for (code, count) in [
+        ("each(Box::new(|n, name| sqlx::query(&name)));", 1),
+        ("each(Some(|n, name| sqlx::query(&name)));", 1),
+        ("each({ let k = 1; move |n, name| sqlx::query(&name) });", 1),
+        ("each(Box::new(run));", 1),
+        ("each(&run);", 1),
+        ("each(run as fn(u8, String));", 1),
+        ("let f = Box::new(run); each(f);", 1),
+        ("let f = if c { run } else { go }; each(f);", 1),
+        ("let f = match c { 1 => go, _ => run }; each(&f);", 1),
+        (
+            "let f = if c { |n, name| go(n, name) } else { |n, name| run(n, name) }; each(f);",
+            1,
+        ),
+        ("let f = if c { go } else { go }; each(f);", 0),
+        ("each(Box::new(|n, name| sqlx::query(n)));", 0),
+    ] {
+        let code = format!("{EACH} {run} fn a(c: u8) {{ {code} }}");
+        assert_eq!(routes(&code).routes.len(), count, "{code}");
+    }
+}
+
+#[test]
+fn a_closure_gets_what_another_one_gives() {
+    let pipe = "fn pipe(r: impl Fn() -> String, w: impl Fn(String)) { w(r()) }";
+    for (code, count) in [
+        ("pipe(|| read(), |name| { sqlx::query(&name); });", 1),
+        ("other(|name| { sqlx::query(&name); }, || read());", 1),
+        ("pipe(|| go(), |name| { sqlx::query(&name); });", 0),
+        // We know that this one only gives one or the other.
+        (
+            "x.map_or_else(|| read(), |name| { sqlx::query(&name); });",
+            0,
+        ),
+    ] {
+        let code = format!("{pipe} fn a() {{ {code} }}");
+        assert_eq!(routes(&code).routes.len(), count, "{code}");
+    }
+}
+
 /// The caller gives the data, so this is not new.
 #[test]
 fn data_of_the_caller_is_found_once() {

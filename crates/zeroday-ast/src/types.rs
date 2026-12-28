@@ -532,6 +532,9 @@ impl Search<'_> {
     /// The type of an input of a closure, if one of the project's own functions says
     /// so. For `each(|name| ..)`, that is the `&str` in `fn each(f: impl Fn(&str))`.
     fn closure_input(&self, param: Place) -> Option<Type> {
+        /// Real functions have far fewer.
+        const MAX_ARGS: usize = 100;
+
         let file = self.project.file(param.file);
         let tree = &file.tree;
         let closure = tree.node(param.node).parent?;
@@ -549,7 +552,7 @@ impl Search<'_> {
             Kind::MethodCall { args, .. } => (args, true),
             _ => return None,
         };
-        if args.iter().any(|&id| tree.is_conditional(id)) {
+        if args.len() > MAX_ARGS || args.iter().any(|&id| tree.is_conditional(id)) {
             return None;
         }
         let number = args.iter().position(|&id| id == arg)?;
@@ -613,18 +616,18 @@ impl Search<'_> {
         /// How much code there can be in a `where`. Real ones are far shorter.
         const MAX_NODES: usize = 1_000;
 
-        let parts = |id: NodeId, wanted: &str| match tree.kind(id) {
-            Kind::Other { name, children } if *name == wanted => Some(&children[..]),
-            _ => None,
-        };
         let mut around = vec![ty];
+        let mut is_bound = false;
         if let Kind::NamedType { segments, types } = tree.kind(ty)
             && let ([name], []) = (&segments[..], &types[..])
         {
             // `<F: Fn(u8)>` and `where F: Fn(u8)` both start with the `F`.
             let name = tree.text(*name);
             let is_about = |&id: &NodeId| match tree.kind(id) {
-                Kind::Other { children, .. } => children
+                Kind::Other {
+                    name: "type_parameter" | "where_predicate",
+                    children,
+                } => children
                     .first()
                     .is_some_and(|&first| tree.text(tree.node(first).span) == name),
                 _ => false,
@@ -632,14 +635,34 @@ impl Search<'_> {
             let extra = tree.extra(function).iter();
             let extra = extra.flat_map(|&id| tree.inside(id)).take(MAX_NODES);
             around = extra.filter(is_about).collect();
+            is_bound = true;
         }
-        // The first one is the outermost, and `fn(A, fn(B))` has another one in it.
-        let mut all = around
-            .iter()
-            .flat_map(|&id| tree.inside(id))
-            .take(MAX_NODES);
-        let function = all.find_map(|id| parts(id, "function_type"))?;
-        function.iter().find_map(|&id| parts(id, "parameters"))
+        let mut found = Vec::new();
+        let mut count = 0;
+        while let Some(id) = around.pop() {
+            count += 1;
+            match tree.kind(id) {
+                _ if count > MAX_NODES => return None,
+                // `fn(A, fn(B))` has another one in it.
+                Kind::Other {
+                    name: "function_type",
+                    children,
+                } => found.push(children),
+                // `F: Into<Box<dyn Fn(u8)>>` is no function itself.
+                Kind::NamedType { .. } if is_bound => {}
+                _ => tree.each_child(id, &mut |child| around.push(child)),
+            }
+        }
+        let [function] = found[..] else {
+            return None;
+        };
+        function.iter().find_map(|&id| match tree.kind(id) {
+            Kind::Other {
+                name: "parameters",
+                children,
+            } => Some(&children[..]),
+            _ => None,
+        })
     }
 
     /// Only the compiler knows what `T` is in a function with `<T>`, or in an `impl`
