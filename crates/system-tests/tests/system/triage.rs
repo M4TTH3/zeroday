@@ -2,6 +2,8 @@
 
 use std::fs;
 
+use serde_json::json;
+
 use crate::support::{SystemTest, read_folder};
 
 const GUARDED: &str = "\
@@ -164,15 +166,21 @@ fn api_key_is_never_written() {
 #[test]
 fn same_code_is_not_asked_again() {
     let test = handler().jev_answers("guarded", 0.95);
-    let first = test.scan().issues();
+    let first = test.scan();
+    let (issues, questions) = (first.issues(), first.manifest()["questions"].take());
+    let expected = json!({ "asked": 1, "saved": 0, "tokens": 320, "dollars": 0.0125 });
+    assert_eq!(questions, expected);
+    let line = "Questions for the AI model: 1 asked for $0.0125, 0 already answered\n";
+    assert!(first.stdout.contains(line), "{}", first.stdout);
+
+    // The second time is free.
     let second = test.scan();
-    assert_eq!(first, second.issues());
+    assert_eq!(second.issues(), issues);
     assert_eq!(test.jev_requests().len(), 1);
-    let questions = &second.manifest()["questions"];
-    assert_eq!(
-        (&questions["asked"], &questions["saved"]),
-        (&0.into(), &1.into())
-    );
+    let expected = json!({ "asked": 0, "saved": 1, "tokens": 0, "dollars": 0.0 });
+    assert_eq!(second.manifest()["questions"], expected);
+    let line = "Questions for the AI model: 0 asked, 1 already answered\n";
+    assert!(second.stdout.contains(line), "{}", second.stdout);
 }
 
 #[test]

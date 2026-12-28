@@ -10,6 +10,7 @@
 //! 5. `verdict` turns the number into a status.
 
 mod cache;
+mod cost;
 mod evidence;
 mod jev;
 mod print;
@@ -19,6 +20,7 @@ mod triage;
 mod verdict;
 
 pub use cache::Cache;
+pub use cost::Cost;
 pub use evidence::item_around;
 pub use jev::Jev;
 pub use request::{Answers, Request};
@@ -28,7 +30,16 @@ pub use verdict::Status;
 /// Something that answers questions. [`Jev`] is the real one.
 pub trait Judge: Sync {
     /// Asks all questions in a request.
-    fn ask(&self, request: &Request) -> Result<Answers, Failure>;
+    fn ask(&self, request: &Request) -> Result<Reply, Failure>;
+}
+
+/// What came back for a [`Request`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    /// The answers to all of its questions.
+    pub answers: Answers,
+    /// What they cost.
+    pub cost: Cost,
 }
 
 /// Why there is no answer.

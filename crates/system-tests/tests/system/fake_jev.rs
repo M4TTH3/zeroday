@@ -92,7 +92,8 @@ impl State {
             })
             .collect();
         let model = format!("{}-20260101", request["model"].as_str().unwrap());
-        json!({ "model": model, "answers": answers })
+        let usage = json!({ "input_tokens": 300, "output_tokens": 20, "cost": 0.0125 });
+        json!({ "model": model, "answers": answers, "usage": usage })
     }
 }
 

@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -143,6 +144,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             strict,
             cache,
         } => {
+            let start = Instant::now();
             let root = open(&folder)?;
             let settings = match no_triage {
                 true => None,
@@ -158,7 +160,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             let commits = Commits::open(&root, new_since, approved_in.as_deref())?;
             let report = scan_folder(&root, &out, &rules, &options, commits)?;
             // Nobody may be reading what we print, and that is no reason to fail.
-            let _ = print_summary(&mut io::stdout(), &report, &out, new_since);
+            let _ = print_summary(&mut io::stdout(), &report, &out, start.elapsed(), new_since);
             Ok(exit_code(&report, fail_on))
         }
         Command::CheckQuestions { rule } => {
@@ -317,12 +319,15 @@ fn print_summary(
     to: &mut impl Write,
     report: &Report,
     out: &Path,
+    time: Duration,
     new_since: Option<&str>,
 ) -> io::Result<()> {
     writeln!(
         to,
-        "Scanned {}, wrote {} to {}",
+        "Scanned {} with {} in {:.1} s, wrote {} to {}",
         count(report.files_scanned, "file"),
+        count(report.lines_scanned, "line"),
+        time.as_secs_f64(),
         count(report.issues.len(), "issue"),
         printable(&out.display().to_string())
     )?;
@@ -345,7 +350,17 @@ fn print_summary(
             one_line(&place)
         )?;
     }
-    if let Some(what) = &report.questions.failure {
+    let questions = &report.questions;
+    if questions.asked + questions.saved > 0 {
+        writeln!(
+            to,
+            "Questions for the AI model: {} asked{}, {} already answered",
+            questions.asked,
+            price(questions.dollars),
+            questions.saved
+        )?;
+    }
+    if let Some(what) = &questions.failure {
         writeln!(
             to,
             "Warning: some questions have no answer: {}",
@@ -364,6 +379,15 @@ fn print_summary(
         )?;
     }
     Ok(())
+}
+
+fn price(dollars: f64) -> String {
+    match dollars {
+        // The service did not say, or it was free.
+        0.0 => String::new(),
+        ..0.0001 => " for less than $0.0001".to_owned(),
+        _ => format!(" for ${dollars:.4}"),
+    }
 }
 
 fn count(number: usize, thing: &str) -> String {
@@ -389,6 +413,13 @@ mod tests {
     #[test]
     fn dismissed_issues_never_fail() {
         assert!(!FailOn::NeedsReview.matches(Status::Dismissed));
+    }
+
+    #[test]
+    fn small_prices_are_not_zero() {
+        assert_eq!(price(0.0), "");
+        assert_eq!(price(0.000_006), " for less than $0.0001");
+        assert_eq!(price(0.01234), " for $0.0123");
     }
 
     #[test]

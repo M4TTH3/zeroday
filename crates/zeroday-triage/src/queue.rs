@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::{Answers, Cache, Judge, Request};
+use crate::{Answers, Cache, Cost, Judge, Reply, Request};
 
 /// How many questions are open at once.
 const AT_ONCE: usize = 8;
@@ -23,6 +23,8 @@ pub struct Asked {
     pub sent: usize,
     /// How many were answered from the cache.
     pub from_cache: usize,
+    /// What the ones that were sent cost.
+    pub cost: Cost,
     /// The first thing that went wrong.
     pub failure: Option<String>,
 }
@@ -70,6 +72,7 @@ pub fn ask_all(judge: Result<&dyn Judge, &str>, cache: &Cache, requests: &[Reque
         answers: places.iter().map(|&n| answers[n].clone()).collect(),
         sent: work.sent.into_inner(),
         from_cache,
+        cost: work.cost.into_inner().unwrap_or_default(),
         failure: work.failure.into_inner().unwrap_or_default(),
     }
 }
@@ -82,6 +85,7 @@ struct Work {
     failures: AtomicUsize,
     stopped: AtomicBool,
     done: Mutex<Vec<(usize, Answers)>>,
+    cost: Mutex<Cost>,
     failure: Mutex<Option<String>>,
 }
 
@@ -94,9 +98,15 @@ impl Work {
             let request = requests[number];
             self.sent.fetch_add(1, Ordering::Relaxed);
             match judge.ask(request) {
-                Ok(answers) => {
+                Ok(Reply {
+                    answers,
+                    cost: price,
+                }) => {
                     self.failures.store(0, Ordering::Relaxed);
                     cache.save(request, &answers);
+                    if let Ok(mut cost) = self.cost.lock() {
+                        *cost += price;
+                    }
                     if let Ok(mut done) = self.done.lock() {
                         done.push((number, answers));
                     }
@@ -134,14 +144,20 @@ mod tests {
     }
 
     impl Judge for Fake {
-        fn ask(&self, request: &Request) -> Result<Answers, Failure> {
+        fn ask(&self, request: &Request) -> Result<Reply, Failure> {
             self.asked.fetch_add(1, Ordering::Relaxed);
             match request.state()["matched"].starts_with("bad") {
                 true => Err(Failure {
                     what: "no".into(),
                     is_final: self.is_final,
                 }),
-                false => Ok(Answers::from([("q".into(), 1.0)])),
+                false => Ok(Reply {
+                    answers: Answers::from([("q".into(), 1.0)]),
+                    cost: Cost {
+                        tokens: 10,
+                        dollars: 0.25,
+                    },
+                }),
             }
         }
     }
@@ -166,6 +182,7 @@ mod tests {
         let asked = ask_all(Ok(&judge), &Cache::none(), &requests);
         assert_eq!(asked.answers.iter().flatten().count(), 3);
         assert_eq!((asked.sent, judge.asked.into_inner()), (2, 2));
+        assert_eq!((asked.cost.tokens, asked.cost.dollars), (20, 0.5));
     }
 
     #[test]
@@ -178,6 +195,7 @@ mod tests {
         let asked = ask_all(Err("no key"), &cache, &requests);
         assert!(asked.answers[0].is_some());
         assert_eq!((asked.sent, asked.from_cache), (0, 1));
+        assert_eq!(asked.cost, Cost::default());
     }
 
     /// One at a time, so that the order is known.

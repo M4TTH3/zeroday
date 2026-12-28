@@ -5,7 +5,7 @@ use zeroday_sdk::{Finding, Limits, Sources, Trust};
 
 use crate::evidence::evidence;
 use crate::queue::ask_all;
-use crate::{Answers, Cache, Judge, Request, Status, verdict};
+use crate::{Answers, Cache, Cost, Judge, Request, Status, verdict};
 
 /// How to get answers.
 pub struct Triage<'a> {
@@ -37,6 +37,8 @@ pub struct Triaged {
     pub asked: usize,
     /// How many were answered from the cache.
     pub from_cache: usize,
+    /// What the requests cost.
+    pub cost: Cost,
     /// The first thing that went wrong.
     pub failure: Option<String>,
     /// The numbers of findings with too much code around them to ask about.
@@ -118,6 +120,7 @@ impl Triage<'_> {
             verdicts,
             asked: asked.sent,
             from_cache: asked.from_cache,
+            cost: asked.cost,
             failure: asked.failure,
             too_long,
         }

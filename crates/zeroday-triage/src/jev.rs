@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{Answers, Failure, Judge, Request};
+use crate::{Cost, Failure, Judge, Reply, Request};
 
 /// How often one request is tried.
 const TRIES: u32 = 4;
@@ -54,7 +54,7 @@ impl Jev {
     }
 
     /// Sends a request once. The error says if it makes sense to try again.
-    fn try_once(&self, request: &Request) -> Result<Answers, (Failure, bool)> {
+    fn try_once(&self, request: &Request) -> Result<Reply, (Failure, bool)> {
         let failed = |what: String, is_final, again| (Failure { what, is_final }, again);
         let mut response = self
             .agent
@@ -72,7 +72,7 @@ impl Jev {
         match status {
             200 => {
                 let text = text.map_err(|e| failed(format!("cut off answer: {e}"), false, true))?;
-                read_answers(&text, request).map_err(|what| failed(what, false, false))
+                read_reply(&text, request).map_err(|what| failed(what, false, false))
             }
             401 | 403 => Err(failed("the API key was refused".to_owned(), true, false)),
             402 => Err(failed(
@@ -88,13 +88,13 @@ impl Jev {
 }
 
 impl Judge for Jev {
-    fn ask(&self, request: &Request) -> Result<Answers, Failure> {
+    fn ask(&self, request: &Request) -> Result<Reply, Failure> {
         let mut pause = self.pause;
         for _ in 1..TRIES {
             match self.try_once(request) {
                 Err((_, true)) => std::thread::sleep(pause),
                 Err((failure, false)) => return Err(failure),
-                Ok(answers) => return Ok(answers),
+                Ok(reply) => return Ok(reply),
             }
             pause *= 2;
         }
@@ -104,7 +104,7 @@ impl Judge for Jev {
 
 /// Reads an answer such as `{"model": "...", "answers": {"a": {"noul": 0.9}}}`.
 /// Anything odd is an error, because a wrong answer could hide a bug.
-fn read_answers(text: &str, request: &Request) -> Result<Answers, String> {
+fn read_reply(text: &str, request: &Request) -> Result<Reply, String> {
     let json: Value = serde_json::from_str(text).map_err(|_| "the answer is not JSON")?;
     // The real name has a date at the end, as in `typesafe/jev-1.16-20261216`.
     let model = json["model"].as_str().unwrap_or_default();
@@ -114,13 +114,16 @@ fn read_answers(text: &str, request: &Request) -> Result<Answers, String> {
     if !is_ours {
         return Err(format!("another model answered: {model:?}"));
     }
-    request
+    let answers = request
         .names()
         .map(|name| match json["answers"][name]["noul"].as_f64() {
             Some(answer) if (0.0..=1.0).contains(&answer) => Ok((name.to_owned(), answer)),
             _ => Err(format!("there is no answer to {name}")),
-        })
-        .collect()
+        });
+    Ok(Reply {
+        answers: answers.collect::<Result<_, _>>()?,
+        cost: Cost::read(&json["usage"]),
+    })
 }
 
 #[cfg(test)]
@@ -131,6 +134,7 @@ mod tests {
     use zeroday_sdk::Question;
 
     use super::*;
+    use crate::Answers;
     use crate::evidence::Evidence;
 
     fn request() -> Request {
@@ -139,10 +143,11 @@ mod tests {
         Request::new("jev-1", evidence, &[question])
     }
 
-    const GOOD: &str = r#"{"model": "jev-1-2026", "answers": {"a": {"noul": 0.9}}}"#;
+    const GOOD: &str = r#"{"model": "jev-1-2026", "answers": {"a": {"noul": 0.9}},
+        "usage": {"input_tokens": 300, "output_tokens": 20, "cost": 0.5}}"#;
 
     /// Gives each reply once, and returns how many requests came in.
-    fn ask(replies: &[(u16, &str)]) -> (Result<Answers, Failure>, usize) {
+    fn ask(replies: &[(u16, &str)]) -> (Result<Reply, Failure>, usize) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
         let mut jev = Jev::new(&url, " secret\n").unwrap();
@@ -174,8 +179,10 @@ mod tests {
 
     #[test]
     fn reads_an_answer() {
-        let (answers, _) = ask(&[(200, GOOD)]);
-        assert_eq!(answers, Ok(Answers::from([("a".into(), 0.9)])));
+        let (reply, _) = ask(&[(200, GOOD)]);
+        let reply = reply.unwrap();
+        assert_eq!(reply.answers, Answers::from([("a".into(), 0.9)]));
+        assert_eq!((reply.cost.tokens, reply.cost.dollars), (320, 0.5));
     }
 
     #[test]
@@ -225,7 +232,7 @@ mod tests {
             r#"{"model": "jev-10", "answers": {"a": {"noul": 0.9}}}"#,
             r#"{"model": "other", "answers": {"a": {"noul": 0.9}}}"#,
         ] {
-            assert!(read_answers(body, &request()).is_err(), "{body}");
+            assert!(read_reply(body, &request()).is_err(), "{body}");
         }
     }
 

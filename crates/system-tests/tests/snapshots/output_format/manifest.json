@@ -1,6 +1,7 @@
 {
   "format": 1,
   "files_scanned": 2,
+  "lines_scanned": 16,
   "strict": false,
   "rule_crashed": false,
   "counts": {
@@ -14,7 +15,9 @@
   "skipped_in_tests": 0,
   "questions": {
     "asked": 0,
-    "saved": 0
+    "saved": 0,
+    "tokens": 0,
+    "dollars": 0.0
   },
   "rules": [
     {

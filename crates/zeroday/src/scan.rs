@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Status, Triage, Triaged};
 
@@ -19,6 +19,7 @@ use crate::{engine, ignore};
 /// Everything one scan found.
 pub struct Report {
     pub files_scanned: usize,
+    pub lines_scanned: usize,
     /// Whether settings that can hide a bug were ignored.
     pub strict: bool,
     pub issues: Vec<Issue>,
@@ -52,11 +53,21 @@ pub struct NewSince {
 pub struct Questions {
     /// Sent to the AI model.
     pub asked: usize,
-    /// Answered from the cache.
+    /// Answered from the cache, which is free.
     pub saved: usize,
+    /// How much text the model read and wrote.
+    pub tokens: u64,
+    /// What that cost.
+    #[serde(serialize_with = "rounded")]
+    pub dollars: f64,
     /// Why some have no answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+}
+
+/// The sum can differ in the last digits, because answers come back in any order.
+fn rounded<S: Serializer>(dollars: &f64, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_f64((dollars * 1e6).round() / 1e6)
 }
 
 /// The settings of one rule.
@@ -150,6 +161,8 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     if files_scanned == 0 {
         bail!("{}", nothing_to_scan(&problems));
     }
+    let lines = project.files().map(|(_, file)| file.tree.source().lines());
+    let lines_scanned = lines.map(Iterator::count).sum();
     let unread = project.files().flat_map(|(_, file)| unread_parts(file));
     problems.extend(unread);
 
@@ -209,6 +222,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     let issues = give_ids(rules, outcome.findings, opinions);
     Ok(Report {
         files_scanned,
+        lines_scanned,
         strict: options.strict,
         groups: groups(&issues),
         issues,
@@ -218,6 +232,8 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
         questions: Questions {
             asked: triaged.asked,
             saved: triaged.from_cache,
+            tokens: triaged.cost.tokens,
+            dollars: triaged.cost.dollars,
             failure: triaged.failure,
         },
         rules: infos,

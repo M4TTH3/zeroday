@@ -40,6 +40,20 @@ An issue looks like this:
 
 `zeroday.sarif` has everything but the last two, up to the 25,000 issues that GitHub accepts.
 
+## What a scan costs
+
+Every scan says how much it read, how long that took, and what the AI model cost:
+
+```text
+Scanned 105 files with 24509 lines in 1.5 s, wrote 163 issues to zeroday-out
+  115 open
+  29 needs_review
+  19 untriaged
+Questions for the AI model: 38 asked for $0.0018, 0 already answered
+```
+
+Answers are saved, so the next scan only asks about code that changed. The manifest has the numbers too, with `tokens` for the length of all questions and answers. Zeroday never fixes anything by itself. It reports, and you or your AI agent decide what to change.
+
 ## Many issues, one cause
 
 One place can lead to hundreds of issues, for example a function that every query goes through. Zeroday finds places that at least three issues of a rule have on their routes, and prints the largest groups:

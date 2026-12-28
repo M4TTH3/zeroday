@@ -140,6 +140,8 @@ fn scan_earlier(
         };
     };
     report.questions.asked += earlier.questions.asked;
+    report.questions.tokens += earlier.questions.tokens;
+    report.questions.dollars += earlier.questions.dollars;
     if report.questions.failure.is_none() {
         report.questions.failure = earlier.questions.failure;
     }

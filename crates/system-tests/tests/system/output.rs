@@ -50,11 +50,13 @@ fn rules_on_one_spot_keep_their_order() {
 fn summary_says_what_was_found() {
     let test = SystemTest::new().file("src/lib.rs", ONE_UNWRAP);
     let out = test.out();
-    let expected = format!(
-        "Scanned 1 file, wrote 1 issue to {}\n  1 open\n",
-        out.display()
-    );
-    assert_eq!(test.scan().stdout, expected);
+    let stdout = test.scan().stdout;
+    let (start, end) = stdout.split_once(" s, ").unwrap();
+    let lines = ONE_UNWRAP.lines().count();
+    let seconds = start.strip_prefix(&*format!("Scanned 1 file with {lines} lines in "));
+    assert!(seconds.unwrap().parse::<f64>().unwrap() < 60.0, "{stdout}");
+    let expected = format!("wrote 1 issue to {}\n  1 open\n", out.display());
+    assert_eq!(end, expected);
 }
 
 /// The part of the SARIF file with the issues.
