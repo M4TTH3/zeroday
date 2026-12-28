@@ -1144,3 +1144,84 @@ fn value_type(project: &Project, id: FileId) -> String {
     let name = |ty: Type| ty.name;
     project.type_of(place).map_or("unknown".to_owned(), name)
 }
+
+/// The type of the last statement, for a package that uses `uuid` and `web`.
+fn type_in_package(code: &str) -> String {
+    let mut app = package("", "app");
+    app.dependencies = ["uuid", "web"].map(str::to_owned).into();
+    last_value(&project_of(&[("src/lib.rs", code)], vec![app]))
+}
+
+#[test]
+fn a_star_does_not_hide_packages() {
+    for (code, expected) in [
+        (
+            "use other::*; use uuid::Uuid; fn f(x: Uuid) { x; }",
+            "uuid::Uuid",
+        ),
+        (
+            "use other::*; fn f() { use uuid::Uuid; let x: Uuid; x; }",
+            "uuid::Uuid",
+        ),
+        (
+            "use other::*; use std::sync::Arc; fn f(x: Arc<u8>) { x; }",
+            "std::sync::Arc",
+        ),
+        ("use other::*; fn f(x: uuid::Uuid) { x; }", "uuid::Uuid"),
+        (
+            "use actix_web::*; use web::Query; fn f(x: Query<u8>) { x; }",
+            "web::Query",
+        ),
+        // This `uuid` could be from `other`.
+        (
+            "use other::*; use uuid2::Uuid; fn f(x: Uuid) { x; }",
+            "unknown",
+        ),
+        ("use other::*; fn f(x: Uuid) { x; }", "unknown"),
+        // This one is from your own `a`.
+        (
+            "use a::*; mod a { pub mod uuid { pub struct Uuid; } } fn f(x: uuid::Uuid) { x; }",
+            "app::a::uuid::Uuid",
+        ),
+    ] {
+        assert_eq!(type_in_package(code), expected, "{code}");
+    }
+    // Without a `Cargo.toml`, nobody knows what a package is.
+    let code = "use other::*; use uuid::Uuid; fn f(x: Uuid) { x; }";
+    assert_eq!(last_value(&project(&[("src/lib.rs", code)])), "unknown");
+}
+
+#[test]
+fn a_star_does_not_hide_what_everyone_uses() {
+    for (code, expected) in [
+        (
+            "use actix_web::web::*; fn f(Query(x): Query<u8>) { x; }",
+            "u8",
+        ),
+        ("use a::*; use b::*; fn f(x: Query<u8>) { x.0; }", "u8"),
+        (
+            "use a::*; use b::*; fn f(x: Query<u8>) { x.into_inner(); }",
+            "u8",
+        ),
+        (
+            "use a::*; use b::*; fn f(l: Vec<Option<String>>) { for x in l { x.unwrap(); } }",
+            "String",
+        ),
+        // Your own can hold anything.
+        (
+            "use a::*; use b::*; mod a { pub struct String; } fn f(x: String) { x; }",
+            "app::a::String",
+        ),
+        (
+            "use a::*; mod a { pub struct Query<T>(Vec<T>); } fn f(x: Query<u8>) { x.0; }",
+            "Vec",
+        ),
+        (
+            "use a::*; use b::*; mod a { pub struct Query<T>(Vec<T>); } fn f(x: Query<u8>) { x.into_inner(); }",
+            "unknown",
+        ),
+        ("use a::*; use b::*; fn f(x: Other<u8>) { x.0; }", "unknown"),
+    ] {
+        assert_eq!(type_in_package(code), expected, "{code}");
+    }
+}

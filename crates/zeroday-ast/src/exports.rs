@@ -10,8 +10,8 @@ use rayon::prelude::*;
 
 use crate::modules::Home;
 use crate::names::{
-    Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Origin, Space, UNSURE,
-    join,
+    Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Origin, STAR, Space,
+    UNSURE, join,
 };
 use crate::{Kind, NodeId, Tree};
 
@@ -142,9 +142,6 @@ fn is_inside(module: &str, outer: &str) -> bool {
     let rest = module.strip_prefix(outer);
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
-
-/// What stands for the `*` in a name that may come from `use a::*`.
-const STAR: &str = "::*::";
 
 /// What became of the names of one thing.
 #[derive(Clone)]

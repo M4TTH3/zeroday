@@ -154,6 +154,9 @@ fn has<K: Borrow<str> + Eq + Hash>(
     access
 }
 
+/// What stands for the `*` in a name that may come from `use a::*`.
+pub(crate) const STAR: &str = "::*::";
+
 /// Goes in front of a full name if something else can have the same short name.
 /// `exports` then looks at the next one too, and removes the mark.
 pub(crate) const UNSURE: char = '?';
@@ -183,8 +186,13 @@ impl Surroundings<'_> {
 
     /// Whether code can use a package by this name.
     fn may_be_package(&self, name: &str) -> bool {
+        self.package.is_none() || self.is_package(name)
+    }
+
+    /// The same, but only if we are sure.
+    fn is_package(&self, name: &str) -> bool {
         matches!(name, "std" | "core" | "alloc")
-            || self.package.is_none_or(|own| {
+            || self.package.is_some_and(|own| {
                 own.dependencies.contains(name) || own.others.contains_key(name) || own.name == name
             })
     }
@@ -783,7 +791,13 @@ impl<'t> Resolver<'t> {
             } else {
                 Space::Any
             };
-            full.extend(self.full_names(&path, space).0);
+            let mut names = self.full_names(&path, space).0;
+            // With `use uuid::Uuid`, there cannot be a `use a::*` with another `uuid`.
+            // The compiler would ask which one is meant.
+            if path.len() > 1 && self.around.is_package(path[0]) {
+                names.retain(|name| !name.contains(STAR));
+            }
+            full.extend(names);
         }
         self.limit(&mut full);
         imports[index].state = State::Done(full.clone());

@@ -120,6 +120,15 @@ fn tests_are_no_visitors() {
 }
 
 #[test]
+fn names_after_a_star() {
+    let test = case("names_after_a_star", BUILT_IN).file(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\n[dependencies]\nactix-web = \"4\"\nsqlx = \"0.8\"\nuuid = \"1\"\n",
+    );
+    test.scan().assert_expected();
+}
+
+#[test]
 fn known_library_is_described() {
     check("known_library_is_described");
 }

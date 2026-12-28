@@ -34,6 +34,13 @@ const WRAPPERS: &[&str] = &[
     "State",
 ];
 
+/// Types that every file can use. A library that has its own `Vec` or `Result` means
+/// something very similar with it, and nobody makes another `u8`.
+const USUAL: &[&str] = &[
+    "Box", "Option", "Result", "String", "Vec", "bool", "char", "f32", "f64", "i128", "i16", "i32",
+    "i64", "i8", "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize",
+];
+
 /// Types that stand for the value they hold, as in `store.save()` for an
 /// `Arc<Store>`.
 const POINTERS: &[&str] = &[
@@ -331,20 +338,42 @@ impl Search<'_> {
             }
             _ => return None,
         };
-        // After `use a::*` there can be several names. We cannot tell which.
-        let name = self.project.only_name(file.names.globals(place.node))?;
+        let name = self.type_name(file, place.node)?;
         let args = self.all_written(place, types)?;
-        if let [Place { file, node }] = self.project.defined(name)[..]
+        if let [Place { file, node }] = self.project.defined(&name)[..]
             && let tree = &self.project.file(file).tree
             && let Kind::TypeAlias { ty, .. } = tree.kind(node)
         {
             let ty = self.written(Place { file, node: *ty })?;
             return self.fill_in(ty, Place { file, node }, &args);
         }
-        Some(Type {
-            name: name.clone(),
-            args,
-        })
+        Some(Type { name, args })
+    }
+
+    /// The full name of a type. After `use a::*` there can be several, and then we
+    /// can only tell sometimes.
+    fn type_name(&self, file: &File, node: NodeId) -> Option<String> {
+        let all = file.names.globals(node);
+        if let Some(name) = self.project.only_name(all) {
+            return Some(name.clone());
+        }
+        let (Kind::NamedType { segments, .. } | Kind::Path { segments, .. }) = file.tree.kind(node)
+        else {
+            return None;
+        };
+        // For `uuid::Uuid`, an `a` with a `uuid` of its own is very unlikely. Without a
+        // `Cargo.toml` we do not know if `uuid` is a package at all.
+        if segments.len() > 1
+            && file.packages.iter().all(Option::is_some)
+            && let Some(name) = self.project.only_name(file.names.certain(node))
+        {
+            return Some(name.clone());
+        }
+        // Wherever a `Query<T>` comes from, it holds a `T`.
+        let last = file.tree.text(*segments.last()?);
+        let is_usual = WRAPPERS.contains(&last) || segments.len() == 1 && USUAL.contains(&last);
+        let is_own = all.iter().any(|name| self.project.is_own(name));
+        (is_usual && !is_own).then(|| last.to_owned())
     }
 
     fn all_written(&self, place: Place, types: &[NodeId]) -> Option<Vec<Type>> {
@@ -553,13 +582,17 @@ impl Search<'_> {
                         current = current.part(index)?;
                         continue;
                     };
-                    let name = self.project.only_name(file.names.globals(*path))?;
+                    let name = &self.type_name(file, *path)?;
                     let is_ours = !self.project.defined(name).is_empty();
                     let case = self.case_of(name, &current);
+                    // The names of one `Query` can be known to a different degree.
+                    let last = name.rsplit("::").next().unwrap_or(name);
+                    let is_wrapper =
+                        !is_ours && self.is_wrapper(&current) && current.is_one_of(&[last]);
                     match name.as_str() {
                         "Some" | "Ok" => current.inside()?,
                         _ if case.is_some() => self.field_of(&current, case, &index.to_string())?,
-                        _ if current.name != *name => return None,
+                        _ if current.name != *name && !is_wrapper => return None,
                         _ if is_ours => self.field(&current, &index.to_string())?,
                         // `Path(id): Path<i64>`, which holds one value.
                         _ if parts.len() == 1 && current.args.len() == 1 => current.args.remove(0),
