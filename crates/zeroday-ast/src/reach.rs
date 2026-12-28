@@ -1,46 +1,63 @@
 //! Which packages of a project can call which.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::modules::Package;
+
+/// The largest number of packages that we look at. In a larger project, each one can
+/// use all others.
+const MAX_PACKAGES: usize = 4_000;
 
 /// What each package can use.
 #[derive(Debug, Default)]
 pub struct Reach {
-    /// For each package its own number, and those it depends on, also through
-    /// others.
-    packages: Vec<HashSet<usize>>,
+    /// For each package whether it can use each of the others, also through others.
+    /// `None` if we don't know that, and then it can use all of them.
+    packages: Vec<Option<Vec<bool>>>,
 }
 
 impl Reach {
     pub fn of(packages: &[Package]) -> Self {
-        let depends_on = |package: &Package| {
-            let names = package.dependencies.iter();
-            let names = names.map(|name| package.others.get(name).unwrap_or(name));
-            let names: HashSet<&str> = names.map(String::as_str).collect();
+        let count = packages.len();
+        if count > MAX_PACKAGES {
+            return Reach {
+                packages: vec![None; count],
+            };
+        }
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (number, package) in packages.iter().enumerate() {
             // One from somewhere else can be replaced by ours with `[patch]`. Then ours
             // is called something like `libs/pay/pay`.
-            let is_it = |other: &Package| {
-                let last = other.name.rsplit('/').next().unwrap_or_default();
-                names.contains(&*other.name) || names.contains(last)
-            };
-            let all = packages.iter().enumerate();
-            all.filter(|(_, other)| is_it(other))
-                .map(|(number, _)| number)
-                .collect()
+            let last = package.name.rsplit('/').next().unwrap_or_default();
+            for name in [&package.name, last, &package.published_as] {
+                by_name.entry(name).or_default().push(number);
+            }
+        }
+        let depends_on = |package: &Package| -> Vec<usize> {
+            let names = package.dependencies.iter();
+            let names = names.map(|name| package.others.get(name).unwrap_or(name));
+            let found = names.filter_map(|name| by_name.get(name.as_str()));
+            found.flatten().copied().collect()
         };
         let direct: Vec<Vec<usize>> = packages.iter().map(depends_on).collect();
         let all_of = |start: usize| {
-            let mut found = HashSet::from([start]);
+            let mut found = vec![false; count];
+            found[start] = true;
             let mut todo = vec![start];
             while let Some(next) = todo.pop() {
-                let new = direct[next].iter().filter(|&&other| found.insert(other));
-                todo.extend(new);
+                if packages[next].needs_unknown {
+                    return None;
+                }
+                for &other in &direct[next] {
+                    if !std::mem::replace(&mut found[other], true) {
+                        todo.push(other);
+                    }
+                }
             }
-            found
+            Some(found)
         };
         Reach {
-            packages: (0..packages.len()).map(all_of).collect(),
+            packages: (0..count).map(all_of).collect(),
         }
     }
 
@@ -50,7 +67,10 @@ impl Reach {
     pub fn is_open(&self, from: &[Option<usize>], to: &[Option<usize>]) -> bool {
         from.iter().any(|from| {
             to.iter().any(|to| match (from, to) {
-                (&Some(from), Some(to)) => self.packages[from].contains(to),
+                (&Some(from), &Some(to)) => {
+                    let known = self.packages[from].as_ref();
+                    known.is_none_or(|known| known[to])
+                }
                 _ => true,
             })
         })
@@ -81,6 +101,26 @@ mod tests {
         assert!(!open(0, 2) && !open(1, 0) && !open(1, 2));
         assert!(reach.is_open(&[Some(1), Some(2)], &[Some(0)]));
         assert!(reach.is_open(&[Some(1)], &[None]) && reach.is_open(&[None], &[Some(2)]));
+    }
+
+    #[test]
+    fn a_library_can_have_another_name() {
+        let mut db = package("db_core", &[]);
+        db.published_as = "store".to_owned();
+        let reach = Reach::of(&[package("app", &["store"]), db]);
+        assert!(reach.is_open(&[Some(0)], &[Some(1)]));
+    }
+
+    #[test]
+    fn what_we_do_not_know_is_open() {
+        let mut db = package("db", &[]);
+        db.needs_unknown = true;
+        let packages = [package("app", &["db"]), db, package("tool", &[])];
+        let reach = Reach::of(&packages);
+        assert!(reach.is_open(&[Some(0)], &[Some(2)]) && reach.is_open(&[Some(1)], &[Some(0)]));
+        assert!(!reach.is_open(&[Some(2)], &[Some(0)]));
+        let many = vec![package("a", &[]); MAX_PACKAGES + 1];
+        assert!(Reach::of(&many).is_open(&[Some(0)], &[Some(1)]));
     }
 
     #[test]

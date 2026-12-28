@@ -329,7 +329,9 @@ impl Tree {
 
     /// The same for a piece of the text.
     pub fn is_test_at(&self, span: Span) -> bool {
-        self.tests.iter().any(|test| test.contains(span))
+        // They are in order and apart, so only the last one that starts before it fits.
+        let before = self.tests.partition_point(|test| test.start <= span.start);
+        before > 0 && self.tests[before - 1].contains(span)
     }
 
     /// The parts that could not be fully read.
@@ -453,6 +455,10 @@ impl TreeBuilder {
         self.nodes.shrink_to_fit();
         self.tokens.shrink_to_fit();
         self.bodies.shrink_to_fit();
+        // One in another one says nothing new.
+        self.tests
+            .sort_by_key(|test| (test.start, std::cmp::Reverse(test.end)));
+        self.tests.dedup_by(|test, before| before.contains(*test));
         let line_starts = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1))
             .collect();

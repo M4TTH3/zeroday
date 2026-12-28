@@ -77,6 +77,11 @@ impl Manifest {
         Some(in_code(name("lib").or(name("package"))?))
     }
 
+    /// What it is called in the `Cargo.toml` of others, written as in code.
+    fn published_as(&self) -> Option<String> {
+        Some(in_code(self.table.get("package")?.get("name")?.as_str()?))
+    }
+
     /// Files where a program or library starts, with the name of each.
     fn starts(&self) -> Vec<(String, String)> {
         let text = |table: &Value, key: &str| Some(table.get(key)?.as_str()?.to_owned());
@@ -137,6 +142,8 @@ enum Source {
     Folder(String),
     /// A package from somewhere else.
     Outside(String),
+    /// The workspace that says so is not where we look for it.
+    Unknown,
 }
 
 impl<'a> Manifests<'a> {
@@ -175,6 +182,7 @@ impl<'a> Manifests<'a> {
         let name = self.names.get(manifest.folder.as_str())?.clone();
         let mut others = HashMap::new();
         let mut dependencies = HashSet::new();
+        let mut needs_unknown = false;
         let own = manifest.name()?;
         if own != name {
             others.insert(own, name.clone());
@@ -183,7 +191,9 @@ impl<'a> Manifests<'a> {
             let target = match self.source(manifest, key, value) {
                 Source::Folder(folder) => self.names.get(folder.as_str()).cloned(),
                 Source::Outside(name) => Some(name),
+                Source::Unknown => None,
             };
+            needs_unknown |= target.is_none();
             let key = in_code(key);
             dependencies.insert(key.clone());
             match target {
@@ -196,6 +206,8 @@ impl<'a> Manifests<'a> {
             name,
             others,
             dependencies,
+            published_as: manifest.published_as()?,
+            needs_unknown,
             starts: manifest.starts(),
         })
     }
@@ -203,10 +215,11 @@ impl<'a> Manifests<'a> {
     /// Where a line such as `key = { path = "../a" }` leads.
     fn source(&self, manifest: &Manifest, key: &str, value: &Value) -> Source {
         let (mut manifest, mut value) = (manifest, value);
-        if value.get("workspace").is_some()
-            && let Some((workspace, shared)) = self.workspace_value(manifest, key)
-        {
-            (manifest, value) = (workspace, shared);
+        if value.get("workspace").is_some() {
+            match self.workspace_value(manifest, key) {
+                Some(shared) => (manifest, value) = shared,
+                None => return Source::Unknown,
+            }
         }
         let text = |name: &str| value.get(name).and_then(Value::as_str);
         if let Some(path) = text("path")
@@ -314,6 +327,24 @@ mod tests {
         assert_eq!(others(0), [("our_db", "db"), ("pay", "stripe_rust")]);
         assert_eq!(others(1), [("shared", "shared_code")]);
         assert_eq!(others(2), [("sqlx", "fake/sqlx")]);
+    }
+
+    #[test]
+    fn a_dependency_can_lead_to_a_place_we_do_not_know() {
+        let package = "[package]\nname = \"db\"\n[lib]\nname = \"db_core\"\n[dependencies]\n";
+        for (line, is_unknown) in [
+            ("shared.workspace = true", true),
+            ("shared = { path = \"../link-to-shared\" }", true),
+            ("shared = { path = \"../shared\" }", false),
+            ("shared = \"1\"", false),
+        ] {
+            let found = found(&[
+                ("db/Cargo.toml", &format!("{package}{line}")),
+                ("shared/Cargo.toml", "[package]\nname = \"shared\""),
+            ]);
+            assert_eq!(found.packages[0].needs_unknown, is_unknown, "{line}");
+            assert_eq!(found.packages[0].published_as, "db");
+        }
     }
 
     #[test]

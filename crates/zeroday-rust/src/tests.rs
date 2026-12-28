@@ -495,12 +495,14 @@ fn test_code_is_marked() {
         "use tokio::test as test; #[test] fn f() { x }",
         "use rstest::{fixture, rstest}; #[rstest] fn f() { x }",
         "mod test { #[test] fn f() { x } }",
+        "#[cfg(test)] mod t { #[test] fn a() {} fn f() { x } }",
     ] {
         assert!(is_test(code), "{code}");
     }
     for code in [
         "fn f() { x }",
         "#[test] fn a() {} fn f() { x }",
+        "#[test] fn a() {} fn f() { x } #[test] fn b() {}",
         "#[cfg(not(test))] fn f() { x }",
         "#[cfg(any(test, unix))] fn f() { x }",
         "#[cfg(feature = \"test\")] fn f() { x }",

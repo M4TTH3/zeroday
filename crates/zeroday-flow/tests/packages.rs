@@ -55,6 +55,9 @@ fn a_trait_leads_to_packages_that_are_not_used() {
     assert_eq!(count(HANDLER, of_db, method), 1);
     let of_others = method.replace("db::Run", "other::Run");
     assert_eq!(count(HANDLER, "", &of_others), 1);
+    // A macro of ours made this one, so nobody can tell where it is.
+    let of_macro = method.replace("db::Run", "crate::Run");
+    assert_eq!(count(HANDLER, "", &of_macro), 1);
     // Only the tool has this trait.
     let own = format!("{of_db} {}", method.replace("db::Run", "Run"));
     assert_eq!(count(HANDLER, "", &own), 0);

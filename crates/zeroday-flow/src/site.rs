@@ -466,8 +466,8 @@ enum MadeFrom {
     Call(NodeId),
     /// This call to a method gave it, but it is not the same value.
     Method(NodeId),
-    /// That method was `build`, and this is where its builder comes from.
-    Builder(Origins),
+    /// That method was `build`, and this is its builder.
+    Builder(Value),
 }
 
 impl<'a> Sites<'a> {
@@ -940,11 +940,14 @@ impl<'a> Sites<'a> {
         let names = &self.file().names;
         let tree = &self.file().tree;
         let origins = self.origins(value, wanted.any_method);
-        let of_builders = origins.iter().filter_map(|origin| match origin {
-            MadeFrom::Builder(origins) => Some(origins),
+        let builders = origins.iter().filter_map(|origin| match origin {
+            MadeFrom::Builder(builder) => Some(self.origins(*builder, true)),
             _ => None,
         });
-        let mut all = origins.iter().chain(of_builders.flat_map(|all| all.iter()));
+        let builders: Vec<Origins> = builders.collect();
+        let mut all = origins
+            .iter()
+            .chain(builders.iter().flat_map(|all| all.iter()));
         all.any(|origin| match origin {
             MadeFrom::Type(ty) => {
                 let mut types = ty.with_target();
@@ -1017,7 +1020,7 @@ impl<'a> Sites<'a> {
                         if library::builds(self.name(step.node))
                             && let Some(&builder) = first
                         {
-                            found.push(MadeFrom::Builder(self.origins(builder, true)));
+                            found.push(MadeFrom::Builder(builder));
                         }
                     }
                 },

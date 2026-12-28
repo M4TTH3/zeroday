@@ -21,6 +21,11 @@ pub struct Package {
     pub others: HashMap<String, String>,
     /// What its code calls the packages it uses.
     pub dependencies: HashSet<String>,
+    /// What other packages call it in their `Cargo.toml`. Its `[lib]` can have
+    /// another name.
+    pub published_as: String,
+    /// Whether we could not find out where one of its dependencies leads.
+    pub needs_unknown: bool,
     /// Files where a program or library starts that are not in a usual place.
     /// Each has the name of the program, such as `bin::tool`. For the library it
     /// is empty.
