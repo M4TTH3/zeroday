@@ -242,6 +242,11 @@ impl Tree {
         name.is_some_and(|name| self.text(name) == "self")
     }
 
+    /// The first byte of each line.
+    pub fn line_starts(&self) -> &[u32] {
+        &self.line_starts
+    }
+
     /// The line a byte is on, counted from 1.
     pub fn line(&self, byte: u32) -> usize {
         self.line_starts.partition_point(|&start| start <= byte)

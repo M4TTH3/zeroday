@@ -1,0 +1,12 @@
+[package]
+name = "zeroday-scip"
+description = "Reads what the names in code refer to, from a SCIP file."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

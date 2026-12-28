@@ -7,16 +7,27 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use zeroday_ast::{Package, Project, Tree};
+use zeroday_scip::Index;
 use zeroday_sdk::Texts;
 
 use crate::crash::catch;
+use crate::index::{Used, look_up};
 use crate::packages;
 use crate::problem::Problem;
 use crate::source::{Source, is_rust};
 
+/// A project that is ready for the rules.
+pub struct Loaded {
+    pub project: Project,
+    /// Such as files that could not be read.
+    pub problems: Vec<Problem>,
+    /// What the index was good for, if there is one.
+    pub index: Option<Used>,
+}
+
 /// Reads every Rust file. `usual` is the package that files are in when there is
-/// no `Cargo.toml`. Also gives the files that could not be read.
-pub fn load(texts: &PlainTexts, usual: Option<Package>) -> (Project, Vec<Problem>) {
+/// no `Cargo.toml`.
+pub fn load(texts: &PlainTexts, usual: Option<Package>, index: Option<&Index>) -> Loaded {
     let paths = texts.source.paths().iter();
     let (rust, other): (Vec<&String>, Vec<&String>) = paths.partition(|path| is_rust(path));
     let mut found = packages::find(other.into_iter(), |path| texts.read(path));
@@ -37,7 +48,15 @@ pub fn load(texts: &PlainTexts, usual: Option<Package>) -> (Project, Vec<Problem
             Err(what) => found.problems.push(Problem { path, what }),
         }
     }
-    (Project::new(trees, found.packages), found.problems)
+    let indexed = index.map(|index| look_up(index, &trees));
+    let used = indexed.as_ref().map(|indexed| indexed.used);
+    let indexed = indexed.unwrap_or_default();
+    found.problems.extend(indexed.problems);
+    Loaded {
+        project: Project::with_known(trees, found.packages, indexed.methods),
+        problems: found.problems,
+        index: used,
+    }
 }
 
 /// A file, or why it could not be read.

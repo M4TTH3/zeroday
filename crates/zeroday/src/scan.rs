@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use serde::{Serialize, Serializer};
+use zeroday_scip::Index;
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Status, Triage, Triaged};
 
 use crate::group::{Group, groups};
+use crate::index::Used;
 use crate::issue::{Issue, Opinion, give_ids};
-use crate::load::{PlainTexts, load};
+use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
 use crate::seen::seen;
@@ -19,6 +21,8 @@ use crate::{engine, ignore};
 /// Everything one scan found.
 pub struct Report {
     pub files_scanned: usize,
+    /// What the index was good for, if there is one.
+    pub index: Option<Used>,
     pub lines_scanned: usize,
     /// Whether settings that can hide a bug were ignored.
     pub strict: bool,
@@ -145,6 +149,8 @@ impl Report {
 pub struct Options<'a> {
     /// Without this, findings with questions are `untriaged`.
     pub triage: Option<Triage<'a>>,
+    /// Knows what methods are, also where nobody wrote down the type.
+    pub index: Option<&'a Index>,
     /// Lets the AI model dismiss findings of every rule, also those on trial.
     pub trust_all: bool,
     /// Ignores settings of rules that can hide a bug.
@@ -156,7 +162,11 @@ pub struct Options<'a> {
 /// Runs every rule.
 pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Report> {
     let texts = PlainTexts::new(source);
-    let (project, mut problems) = load(&texts, None);
+    let Loaded {
+        project,
+        mut problems,
+        index,
+    } = load(&texts, None, options.index);
     let files_scanned = project.files().count();
     if files_scanned == 0 {
         bail!("{}", nothing_to_scan(&problems));
@@ -222,6 +232,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     let issues = give_ids(rules, outcome.findings, opinions);
     Ok(Report {
         files_scanned,
+        index,
         lines_scanned,
         strict: options.strict,
         groups: groups(&issues),

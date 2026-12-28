@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use zeroday_scip::Index;
 use zeroday_sdk::Plugin;
 use zeroday_triage::Status;
 
@@ -78,6 +79,12 @@ enum Command {
         /// It cannot be inside the scanned folder.
         #[arg(long, value_name = "FOLDER")]
         cache: Option<PathBuf>,
+        /// A SCIP file about this code, from `rust-analyzer scip`.
+        ///
+        /// It says what a method is where nobody wrote down the type, so there are
+        /// fewer guesses. Make a new one when the code changes.
+        #[arg(long, value_name = "FILE")]
+        index: Option<PathBuf>,
     },
     /// Try the questions of each rule on its examples.
     ///
@@ -143,6 +150,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             no_triage,
             strict,
             cache,
+            index,
         } => {
             let start = Instant::now();
             let root = open(&folder)?;
@@ -150,8 +158,10 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
                 true => None,
                 false => Some(Settings::read(cache.as_deref(), Some(repo_of(&root)))?),
             };
+            let index = index.as_deref().map(read_index).transpose()?;
             let options = Options {
                 triage: settings.as_ref().map(Settings::triage),
+                index: index.as_ref(),
                 trust_all: false,
                 strict,
                 with_comments: !strict,
@@ -290,6 +300,12 @@ fn exit_code(report: &Report, fail_on: Option<FailOn>) -> u8 {
     } else {
         0
     }
+}
+
+fn read_index(path: &Path) -> Result<Index> {
+    let index = files::read_any(path).map(|bytes| Index::read(&bytes));
+    let about = || format!("cannot read the index {}", path.display());
+    index.with_context(about)?.with_context(about)
 }
 
 fn scan_folder(

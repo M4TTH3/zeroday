@@ -1047,6 +1047,7 @@ dependencies = [
  "toml",
  "zeroday-ast",
  "zeroday-rust",
+ "zeroday-scip",
  "zeroday-sdk",
  "zeroday-triage",
 ]
@@ -1076,6 +1077,10 @@ dependencies = [
  "tree-sitter-rust",
  "zeroday-ast",
 ]
+
+[[package]]
+name = "zeroday-scip"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "zeroday-sdk"

@@ -348,7 +348,9 @@ impl Calls {
                     .is_none_or(|name| project.is_own(name) || is_of_nobody(name))
                     || methods.of_any_type.contains(method)
             };
-            let is_guessed = methods.by_name.contains_key(method) && is_unknown();
+            let is_guessed = methods.by_name.contains_key(method)
+                && project.known_method(place).is_none()
+                && is_unknown();
             let call = Call {
                 node,
                 found: self.targets(project, place),
@@ -363,6 +365,41 @@ impl Calls {
 
     /// The functions a call can go to.
     fn targets(&self, project: &Project, call: Place) -> Found {
+        let found = self.by_name(project, call);
+        match project.known_method(call) {
+            Some(known) if found.sure().is_empty() && !known.is_empty() => {
+                self.of_known(project, known)
+            }
+            _ => found,
+        }
+    }
+
+    /// The functions that another program found. For one that a trait asks for, that is
+    /// the one of every type with the trait.
+    fn of_known(&self, project: &Project, known: &[Place]) -> Found {
+        let mut all = Found::default();
+        for &place in known {
+            let file = project.file(place.file);
+            let parent = file.tree.node(place.node).parent;
+            let is_of_trait = |id| matches!(file.tree.kind(id), Kind::Interface { .. });
+            match parent.is_some_and(is_of_trait) {
+                true => {
+                    for name in file.names.globals(place.node) {
+                        all.add(self.named(project, name));
+                    }
+                }
+                false => all.add(Found {
+                    functions: self.numbers.get(&place).copied().into_iter().collect(),
+                    is_unsure: known.len() > 1,
+                    is_cut: false,
+                }),
+            }
+        }
+        all
+    }
+
+    /// The functions a call can go to, as far as we can tell from what is written.
+    fn by_name(&self, project: &Project, call: Place) -> Found {
         let found = self.through_type(project, call);
         if !found.is_empty() {
             return found;

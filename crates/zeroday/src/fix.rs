@@ -45,6 +45,7 @@ pub fn compare(
     triage: Option<Triage>,
 ) -> Result<Comparison> {
     let options = Options {
+        index: None,
         triage,
         trust_all: true,
         strict: false,

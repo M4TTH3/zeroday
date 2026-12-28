@@ -1,7 +1,8 @@
 //! Finds and reads the files of a project.
 //!
 //! The project may come from a stranger, so nothing in it is trusted. Nothing
-//! outside the folder is read, and anything skipped is listed as a problem.
+//! outside the folder is read, and anything skipped is listed as a problem. The only
+//! exception is a file that you name yourself.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -212,6 +213,11 @@ fn walk(root: &Path, problems: &mut Vec<Problem>) -> Result<Entries> {
 }
 
 /// `NotADirectory` means that a folder on the way was replaced by a file.
+/// Reads a file that somebody named in the command, wherever it is.
+pub fn read_any(path: &Path) -> std::io::Result<Vec<u8>> {
+    fs::read(path)
+}
+
 fn is_missing(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }

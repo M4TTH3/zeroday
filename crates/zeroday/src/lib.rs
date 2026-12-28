@@ -15,11 +15,11 @@
 //! A scan goes through these modules in order:
 //!
 //! 1. `files` finds the files.
-//! 2. `load` reads them.
+//! 2. `load` reads them, with what `index` says about their types.
 //! 3. `engine` runs the rules on them.
 //! 4. `zeroday-triage` asks an AI model which findings are false alarms.
 //! 5. `ignore` finds comments that ignore an issue.
-//! 6. `issue` gives each finding a steady ID.
+//! 6. `issue` gives each finding a steady ID, and `group` looks for a common cause.
 //! 7. `compare` finds out which issues are new, with what `seen` remembers.
 //! 8. `output` writes the results, with the help of `sarif`.
 //!
@@ -36,6 +36,7 @@ mod fix;
 mod git;
 mod group;
 mod ignore;
+mod index;
 mod issue;
 mod load;
 mod output;

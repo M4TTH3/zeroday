@@ -921,6 +921,10 @@ impl<'a> Sites<'a> {
     fn is_own(&self, node: NodeId) -> bool {
         let names = self.project.full_names(self.place(node));
         names.iter().any(|name| self.project.is_own(name))
+            || self
+                .project
+                .known_method(self.place(node))
+                .is_some_and(|functions| !functions.is_empty())
     }
 
     /// What comes out of a function that we cannot read.
@@ -941,6 +945,7 @@ impl<'a> Sites<'a> {
                     Some(ty) => has_many && !self.is_well_known(&ty),
                     None => {
                         self.matcher.lookalikes.contains(name)
+                            && self.project.known_method(self.place(node)).is_none()
                             || library::is_another(name, self.file(), args)
                     }
                 };

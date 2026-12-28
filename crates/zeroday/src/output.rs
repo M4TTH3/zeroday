@@ -14,6 +14,7 @@ use serde_json::Value;
 use zeroday_triage::Status;
 
 use crate::group::Group;
+use crate::index::Used;
 use crate::issue::is_id;
 use crate::problem::Problem;
 use crate::sarif::sarif;
@@ -39,6 +40,8 @@ struct Manifest<'a> {
     format: u32,
     files_scanned: usize,
     lines_scanned: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<Used>,
     strict: bool,
     rule_crashed: bool,
     counts: BTreeMap<Status, usize>,
@@ -121,6 +124,7 @@ impl OutputFolder {
             format: FORMAT,
             files_scanned: report.files_scanned,
             lines_scanned: report.lines_scanned,
+            index: report.index,
             strict: report.strict,
             rule_crashed: report.rule_crashed,
             counts: report.counts(),

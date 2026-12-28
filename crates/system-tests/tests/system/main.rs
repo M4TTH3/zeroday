@@ -10,6 +10,7 @@ mod hidden;
 mod hostile;
 mod ids;
 mod ignore;
+mod index;
 mod output;
 mod questions;
 mod rules;

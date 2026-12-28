@@ -54,6 +54,22 @@ Questions for the AI model: 38 asked for $0.0018, 0 already answered
 
 Answers are saved, so the next scan only asks about code that changed. The manifest has the numbers too, with `tokens` for the length of all questions and answers. Zeroday never fixes anything by itself. It reports, and you or your AI agent decide what to change.
 
+## Fewer guesses, with rust-analyzer
+
+Rust code often does not say which type something has. For `x.send()`, zeroday then looks into every `send` that `x` could mean, and some of those are wrong. rust-analyzer knows all types, and can write them into a file, a SCIP index:
+
+```bash
+rust-analyzer scip . --output index.scip
+cargo zeroday scan . --out zeroday-out --index index.scip
+```
+
+You do not need this, but it removes false alarms that come from a wrong guess. The manifest says under `index` how many files and methods it explains. If a file has changed since, zeroday guesses again for that file, and lists it under `problems`. So make a new index when the code changes. That takes a few seconds for a small project, and minutes for a large one.
+
+Two things to know:
+
+- rust-analyzer runs the build scripts and macros of a project, which zeroday never does. Only use it on code that you trust, and not on a pull request from a stranger.
+- Only use an index that you made. One that comes with the code can hide bugs.
+
 ## Many issues, one cause
 
 One place can lead to hundreds of issues, for example a function that every query goes through. Zeroday finds places that at least three issues of a rule have on their routes, and prints the largest groups:

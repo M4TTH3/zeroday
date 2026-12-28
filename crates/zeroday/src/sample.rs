@@ -4,7 +4,7 @@ use zeroday_ast::{Package, Unread, Why};
 use zeroday_sdk::{Finding, Sources};
 
 use crate::engine;
-use crate::load::{PlainTexts, load};
+use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, unread_parts};
 use crate::rule::Rule;
 use crate::source::Source;
@@ -20,7 +20,11 @@ pub fn try_rule<T>(
         name: "my_app".to_owned(),
         ..Package::default()
     };
-    let (project, mut problems) = load(&texts, Some(usual));
+    let Loaded {
+        project,
+        mut problems,
+        ..
+    } = load(&texts, Some(usual), None);
     // Real code often has a macro that nobody can read, or a `mod` for a file
     // that is not part of the test.
     let is_minor =

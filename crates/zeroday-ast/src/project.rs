@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::calls::Calls;
 use crate::exports::{self, Part};
+use crate::known::{KnownMethods, NameAt};
 use crate::modules::{self, Home, NO_PACKAGE, Package};
 use crate::names::{Names, Surroundings};
 use crate::reach::Reach;
@@ -95,6 +96,8 @@ pub struct Project {
     macros: HashMap<String, Vec<Place>>,
     /// Which packages can call which.
     pub(crate) reach: Reach,
+    /// The functions that a method is, for those that we were told about.
+    known: HashMap<Place, Vec<Place>>,
     calls: Calls,
 }
 
@@ -128,6 +131,15 @@ fn look_up(
 impl Project {
     /// Connects the files of a project.
     pub fn new(sources: Vec<(String, Tree)>, packages: Vec<Package>) -> Self {
+        Self::with_known(sources, packages, KnownMethods::default())
+    }
+
+    /// The same, for a project where another program can say what some methods are.
+    pub fn with_known(
+        sources: Vec<(String, Tree)>,
+        packages: Vec<Package>,
+        known: KnownMethods,
+    ) -> Self {
         let found = modules::find(&sources, &packages);
         let homes: Vec<(usize, &Home)> = found
             .homes
@@ -211,10 +223,47 @@ impl Project {
             cases,
             macros,
             reach: Reach::of(&packages),
+            known: HashMap::new(),
             calls: Calls::default(),
         };
+        project.known = project.places_of(known);
         project.calls = Calls::of(&project);
         project
+    }
+
+    /// Finds the calls and functions with these names.
+    fn places_of(&self, known: KnownMethods) -> HashMap<Place, Vec<Place>> {
+        if known.is_empty() {
+            return HashMap::new();
+        }
+        let mut functions = HashMap::new();
+        let mut calls = HashMap::new();
+        for (file, one) in self.files() {
+            for node in one.tree.nodes() {
+                let (name, found) = match one.tree.kind(node) {
+                    Kind::Function { name, .. } => (name, &mut functions),
+                    Kind::MethodCall { method, .. } => (method, &mut calls),
+                    _ => continue,
+                };
+                let at = NameAt {
+                    file: file.index(),
+                    byte: name.start,
+                };
+                found.insert(at, Place { file, node });
+            }
+        }
+        let place = |(used, defined): (NameAt, Vec<NameAt>)| {
+            let all = defined.iter().map(|at| functions.get(at).copied());
+            // Without all of them, we do not know enough.
+            Some((*calls.get(&used)?, all.collect::<Option<Vec<Place>>>()?))
+        };
+        known.into_iter().filter_map(place).collect()
+    }
+
+    /// The project's own functions that a method can be, if another program told us.
+    /// That is none for a method of a library. We only ask if we do not know it.
+    pub fn known_method(&self, call: Place) -> Option<&[Place]> {
+        self.known.get(&call).map(Vec::as_slice)
     }
 
     /// The file with this path.

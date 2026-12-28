@@ -13,6 +13,7 @@ const PROGRAM: &str = "crates/zeroday";
 const AST: &str = "crates/zeroday-ast";
 const FLOW: &str = "crates/zeroday-flow";
 const RUST: &str = "crates/zeroday-rust";
+const SCIP: &str = "crates/zeroday-scip";
 const SDK: &str = "crates/zeroday-sdk";
 
 fn main() -> std::process::ExitCode {
@@ -36,7 +37,7 @@ fn main() -> std::process::ExitCode {
         .in_files("crates/zeroday/src/rules"),
         Decision::new(
             "scan-in-order",
-            "a module may only use those after it: cli, output, sarif, compare, scan, ignore, engine, load, files, git, source, problem",
+            "a module may only use those after it: cli, output, sarif, compare, scan, group, ignore, issue, engine, load, index, files, git, source, problem, rule, seen",
         )
         .layers([
             "crate::cli",
@@ -44,23 +45,29 @@ fn main() -> std::process::ExitCode {
             "crate::sarif",
             "crate::compare",
             "crate::scan",
+            "crate::group",
             "crate::ignore",
+            "crate::issue",
             "crate::engine",
             "crate::load",
+            "crate::index",
             "crate::files",
             "crate::git",
             "crate::source",
             "crate::problem",
+            "crate::rule",
+            "crate::seen",
         ])
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, picked, follow, foreign, site, outgoing, visitors, build, shared, fixed, walk, library, route, taint, marks, graph, fields",
+            "a module may only use those after it: run, picked, follow, constants, foreign, site, outgoing, visitors, build, shared, fixed, walk, library, route, taint, marks, graph, fields",
         )
         .layers([
             "zeroday_flow::run",
             "zeroday_flow::picked",
             "zeroday_flow::follow",
+            "zeroday_flow::constants",
             "zeroday_flow::foreign",
             "zeroday_flow::site",
             "zeroday_flow::outgoing",
@@ -93,6 +100,7 @@ fn main() -> std::process::ExitCode {
         .in_files(AST)
         .in_files(FLOW)
         .in_files(RUST)
+        .in_files(SCIP)
         .in_files(SDK),
         Decision::new(
             "one-way-out",

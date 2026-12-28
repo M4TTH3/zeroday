@@ -338,7 +338,9 @@ fn spot(issue: &Value) -> Spot {
 /// Several notes on one line are separated by commas.
 fn notes(repo: &Path, kind: &str) -> Vec<Spot> {
     let mut notes = Vec::new();
-    for (path, text) in read_folder(repo) {
+    let is_text = |path: &PathBuf| path.extension().is_none_or(|end| end != "scip");
+    for path in files_in(repo).into_iter().filter(is_text) {
+        let text = fs::read_to_string(repo.join(&path)).unwrap();
         for (index, line) in text.lines().enumerate() {
             let Some((_, list)) = line.split_once(&format!(" {kind}: ")) else {
                 continue;
@@ -360,10 +362,20 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
+/// The text of every file in a folder.
+pub fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
+    let names = files_in(folder).into_iter();
+    let files = names.map(|name| {
+        let text = fs::read_to_string(folder.join(&name)).unwrap();
+        (name, text)
+    });
+    files.collect()
+}
+
 /// Every file in a folder, except what git and cargo keep for themselves. An
 /// editor also runs cargo.
-pub fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
-    let mut files = BTreeMap::new();
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
     let mut todo = vec![folder.to_owned()];
     while let Some(next) = todo.pop() {
         for entry in fs::read_dir(&next).unwrap() {
@@ -371,8 +383,7 @@ pub fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
             if path.is_dir() && !path.ends_with(".git") && !path.ends_with("target") {
                 todo.push(path);
             } else if path.is_file() && !path.ends_with("Cargo.lock") {
-                let name = path.strip_prefix(folder).unwrap().to_owned();
-                files.insert(name, fs::read_to_string(&path).unwrap());
+                files.push(path.strip_prefix(folder).unwrap().to_owned());
             }
         }
     }
@@ -380,10 +391,10 @@ pub fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
 }
 
 pub fn copy_folder(from: &Path, to: &Path) {
-    for (name, text) in read_folder(from) {
-        let target = to.join(name);
+    for name in files_in(from) {
+        let target = to.join(&name);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(target, text).unwrap();
+        fs::copy(from.join(name), target).unwrap();
     }
 }
 
