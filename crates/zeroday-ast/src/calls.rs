@@ -153,7 +153,8 @@ pub struct Calls {
     traits: HashMap<String, Vec<String>>,
     /// The types that have each trait.
     types: HashMap<String, Vec<String>>,
-    /// The methods with the same name, for all names that are not too common.
+    /// The methods with the same name that a package can use, for all names that
+    /// are not too common there.
     same_name: Vec<Vec<usize>>,
     /// The names of the methods that the project adds to types of others.
     added: HashSet<String>,
@@ -223,13 +224,8 @@ impl Calls {
                 }
             }
         }
-        let common = methods.extract_if(.., |_, same| same.len() > MAX_TARGETS);
-        let too_common: HashSet<&str> = common.map(|(name, _)| name).collect();
-        let (names, same_name): (Vec<&str>, Vec<_>) = methods.into_iter().unzip();
-        calls.same_name = same_name;
-        let names: HashMap<&str, usize> = names.into_iter().zip(0..).collect();
         let functions = calls.functions.par_iter();
-        let found: Vec<Vec<Call>> = functions
+        let found: Vec<Vec<(Call, bool)>> = functions
             .map(|function| {
                 let file = project.file(function.place.file);
                 let nodes = calls_in(file, function.place.node).into_iter();
@@ -242,7 +238,6 @@ impl Calls {
                         Kind::MethodCall { method, .. } => file.tree.text(*method),
                         _ => "",
                     };
-                    let same_name = names.get(method);
                     // A type of yours can also lead to another one with `Deref`.
                     let is_unknown = || {
                         let names = project.method_names(place);
@@ -251,20 +246,67 @@ impl Calls {
                             .is_none_or(|name| project.is_own(name) || is_of_nobody(name))
                             || of_any_type.contains(method)
                     };
-                    Call {
+                    let is_guessed = methods.contains_key(method) && is_unknown();
+                    let call = Call {
                         node,
                         found: calls.targets(project, place),
-                        same_name: same_name.copied().filter(|_| is_unknown()),
-                        is_too_common: too_common.contains(method) && is_unknown(),
-                    }
+                        same_name: None,
+                        is_too_common: false,
+                    };
+                    (call, is_guessed)
                 };
                 nodes.map(call).collect()
             })
             .collect();
-        for (function, found) in calls.functions.iter_mut().zip(found) {
-            function.calls = found;
+        // By their name, and the packages of the file that calls them.
+        let mut lists: HashMap<(&str, &[Option<usize>]), Option<usize>> = HashMap::new();
+        let mut found = found.into_iter();
+        for number in 0..calls.functions.len() {
+            let file = project.file(calls.functions[number].place.file);
+            let mut all = Vec::new();
+            for (mut call, is_guessed) in found.next().into_iter().flatten() {
+                if let Kind::MethodCall { method, .. } = file.tree.kind(call.node)
+                    && is_guessed
+                {
+                    let key = (file.tree.text(*method), &file.packages[..]);
+                    call.same_name = *lists.entry(key).or_insert_with(|| {
+                        let same = methods[key.0].iter().copied();
+                        let is_open = |&to: &usize| calls.is_open(project, key.1, to);
+                        let same: Vec<usize> = same.filter(is_open).collect();
+                        (same.len() <= MAX_TARGETS).then(|| {
+                            calls.same_name.push(same);
+                            calls.same_name.len() - 1
+                        })
+                    });
+                    call.is_too_common = call.same_name.is_none();
+                }
+                all.push(call);
+            }
+            calls.functions[number].calls = all;
         }
         calls
+    }
+
+    /// Whether code in some packages can call a method. It can also get one from a
+    /// package that it knows nothing about, if it knows the trait.
+    fn is_open(&self, project: &Project, from: &[Option<usize>], method: usize) -> bool {
+        let place = self.functions[method].place;
+        let file = project.file(place.file);
+        let is_known = |of: &File| project.reach.is_open(from, &of.packages);
+        is_known(file)
+            || file
+                .tree
+                .around(place.node)
+                .any(|id| match file.tree.kind(id) {
+                    Kind::Impl {
+                        interface: Some(interface),
+                        ..
+                    } => file.names.globals(*interface).iter().any(|name| {
+                        let mut traits = project.defined(name).iter();
+                        !project.is_own(name) || traits.any(|&at| is_known(project.file(at.file)))
+                    }),
+                    _ => false,
+                })
     }
 
     /// The functions a call can go to.

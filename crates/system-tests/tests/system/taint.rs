@@ -344,3 +344,25 @@ fn callers_of_one_sink_have_their_own_ids() {
     };
     assert_eq!(ids(around), [before]);
 }
+
+#[test]
+fn a_program_is_not_called_by_its_library() {
+    let handler = "fn f(Query(p): Query<P>, x: impl Any) { x.run(&p.name); }";
+    let method = "impl Args { pub fn run(&self, n: &str) { sqlx::query(n); } }";
+    let scan = |library: &str, program: &str| {
+        let manifest = |name: &str| format!("[package]\nname = \"{name}\"\n");
+        let uses = format!(
+            "{}[dependencies]\nweb = {{ path = \"../web\" }}",
+            manifest("tool")
+        );
+        let test = SystemTest::new()
+            .rules("sql-normal")
+            .file("web/Cargo.toml", &manifest("web"))
+            .file("web/src/lib.rs", library)
+            .file("tool/Cargo.toml", &uses)
+            .file("tool/src/main.rs", program);
+        test.scan().issues().len()
+    };
+    assert_eq!(scan(handler, method), 0);
+    assert_eq!(scan(method, handler), 1);
+}

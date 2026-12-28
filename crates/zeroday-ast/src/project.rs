@@ -11,6 +11,7 @@ use crate::calls::Calls;
 use crate::exports::{self, Part};
 use crate::modules::{self, Home, NO_PACKAGE, Package};
 use crate::names::{Names, Surroundings};
+use crate::reach::Reach;
 use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names};
 
 /// The number of a file in its [`Project`].
@@ -43,6 +44,8 @@ pub struct File {
     roots: Vec<String>,
     /// The modules it is, such as `my_app::db`.
     pub(crate) modules: Vec<String>,
+    /// The numbers of the packages it is in, or `None` for no package.
+    pub(crate) packages: Vec<Option<usize>>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
 }
@@ -88,6 +91,8 @@ pub struct Project {
     cases: HashMap<String, Vec<Place>>,
     /// Every `macro_rules`, by its name.
     macros: HashMap<String, Vec<Place>>,
+    /// Which packages can call which.
+    pub(crate) reach: Reach,
     calls: Calls,
 }
 
@@ -136,6 +141,7 @@ impl Project {
                 is_test: homes.iter().all(|home| home.is_test),
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
                 modules: homes.iter().map(|home| home.module.clone()).collect(),
+                packages: homes.iter().map(|home| home.package).collect(),
                 unread: tree.unread().to_vec(),
                 path,
                 tree,
@@ -201,6 +207,7 @@ impl Project {
             definitions,
             cases,
             macros,
+            reach: Reach::of(&packages),
             calls: Calls::default(),
         };
         project.calls = Calls::of(&project);
