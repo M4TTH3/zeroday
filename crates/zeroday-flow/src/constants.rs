@@ -57,6 +57,8 @@ impl Constants {
                     self.0.remove(var);
                 }
             }
+            // It is always new.
+            Action::Given(..) => {}
         }
     }
 

@@ -5,7 +5,9 @@ use std::ops::RangeInclusive;
 
 use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId};
 
-use crate::graph::{Action, Arrow, Block, Call, Graph, Step, StepId, Test, Value, Var, Variable};
+use crate::graph::{
+    Action, Arrow, Block, Call, Graph, Handed, Step, StepId, Test, Value, Var, Variable,
+};
 use crate::library;
 use crate::shared::SharedTypes;
 
@@ -691,7 +693,7 @@ impl<'a> Builder<'a> {
             Kind::Macro { path, args } => self.macro_call(node, *path, args),
             Kind::Closure { body, .. } => {
                 // Nobody calls it here, so nothing is known about its inputs.
-                let result = self.closure(node, |_, _| None);
+                let result = self.closure(node, None, |_, _| None);
                 self.made_of(*body, vec![result])
             }
             Kind::Async { body } => self.run_later(node, std::slice::from_ref(body)),
@@ -830,7 +832,7 @@ impl<'a> Builder<'a> {
         };
         let closures = self.closures.get(&var).cloned().unwrap_or_default();
         let values: Vec<Value> = args.iter().map(|&arg| self.value(arg)).collect();
-        let mut results = self.run_closures(Some(var), &closures, |_, number| {
+        let mut results = self.run_closures(Some(var), &closures, None, |_, number| {
             values.get(number).copied()
         });
         let is_all = !closures.is_empty() && !self.functions.contains_key(&var);
@@ -920,11 +922,12 @@ impl<'a> Builder<'a> {
                 let list = self.behind(values[0], true);
                 self.point_to(any, list);
             }
-            let results =
-                self.run_closures(passed.of, &passed.closures, |param, _| match given.len() {
-                    0 | 1 => Some(any),
-                    _ => any.read_at(param),
-                });
+            let input = |param, _| match given.len() {
+                0 | 1 => Some(any),
+                _ => any.read_at(param),
+            };
+            let by = Some((node, number));
+            let results = self.run_closures(passed.of, &passed.closures, by, input);
             let may_run_later = self.name_of(node).is_some_and(library::may_run_later);
             if may_run_later && self.late.is_some() {
                 let used = passed
@@ -975,10 +978,15 @@ impl<'a> Builder<'a> {
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
         self.shift(node, &args, &mut values, &mut changes);
         values.extend(extra);
-        let mut functions: Vec<NodeId> = passed.into_iter().flat_map(|p| p.functions).collect();
-        if let Some(Value::In(var, _)) = extra {
-            functions.extend(self.functions.get(&var).into_iter().flatten());
-        }
+        let called = match extra {
+            Some(Value::In(var, _)) => self.functions.get(&var).cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let functions = passed.into_iter().map(|passed| passed.functions);
+        let functions = functions.chain([called]).enumerate();
+        let functions =
+            functions.flat_map(|(number, all)| all.into_iter().map(move |f| (number, f)));
+        let functions = functions.collect();
         let to = self.new_value();
         self.point_to(to, targets);
         self.note(to).owner = owner;
@@ -1024,11 +1032,13 @@ impl<'a> Builder<'a> {
     }
 
     /// Puts the code of closures here, one after another. While we are in them,
-    /// the variable `of` that holds them has none, so that this ends.
+    /// the variable `of` that holds them has none, so that this ends. For `by`, see
+    /// [`Builder::closure`].
     fn run_closures(
         &mut self,
         of: Option<Var>,
         closures: &[NodeId],
+        by: Option<(NodeId, usize)>,
         input: impl Fn(NodeId, usize) -> Option<Value>,
     ) -> Vec<Value> {
         let known = of.and_then(|var| self.closures.insert(var, Vec::new()));
@@ -1037,7 +1047,7 @@ impl<'a> Builder<'a> {
             if self.is_full_of_copies() {
                 break;
             }
-            results.push(self.closure(closure, &input));
+            results.push(self.closure(closure, by, &input));
         }
         if let (Some(var), Some(known)) = (of, known) {
             self.closures.insert(var, known);
@@ -1081,8 +1091,14 @@ impl<'a> Builder<'a> {
     }
 
     /// Puts the code of a closure here. It can run any number of times. `input`
-    /// gives the value of an input, by its node and number.
-    fn closure(&mut self, node: NodeId, input: impl Fn(NodeId, usize) -> Option<Value>) -> Value {
+    /// gives the value of an input, by its node and number. If it is not called here
+    /// but passed on, `by` is the call that gets it, and the number of the argument.
+    fn closure(
+        &mut self,
+        node: NodeId,
+        by: Option<(NodeId, usize)>,
+        input: impl Fn(NodeId, usize) -> Option<Value>,
+    ) -> Value {
         let Kind::Closure { params, body, .. } = self.tree.kind(node) else {
             return FIXED;
         };
@@ -1099,6 +1115,18 @@ impl<'a> Builder<'a> {
             };
             let value = input(param, number).unwrap_or(FIXED);
             self.bind(param, pattern, value);
+            if let Some((call, argument)) = by {
+                let input = number;
+                self.hand_over(
+                    param,
+                    pattern,
+                    Handed {
+                        call,
+                        argument,
+                        input,
+                    },
+                );
+            }
         }
         let done = self.new_block();
         self.function_body(*body, result, done);
@@ -1107,6 +1135,21 @@ impl<'a> Builder<'a> {
         self.go(after, None);
         self.current = after;
         Value::In(result, node)
+    }
+
+    /// The variables in a pattern also get what a function gives to it.
+    fn hand_over(&mut self, param: NodeId, pattern: NodeId, handed: Handed) {
+        let bindings = self.tree.inside(pattern);
+        let bindings = bindings.filter(|&id| matches!(self.tree.kind(id), Kind::Binding { .. }));
+        let vars: Vec<Var> = bindings.filter_map(|id| self.variable(id)).collect();
+        if vars.is_empty() {
+            return;
+        }
+        let given = self.new_value();
+        self.step(param, Action::Given(given, handed));
+        for var in vars {
+            self.step(param, Action::Add(var, Value::In(given, param)));
+        }
     }
 
     /// The body of a closure or `async` block, which ends at `after`.
@@ -1141,7 +1184,9 @@ impl<'a> Builder<'a> {
             }
             match code {
                 Late::Async(node, bodies) => self.run_later(node, bodies),
-                Late::Closure(node, given) => self.closure(node, |param, _| given.read_at(param)),
+                Late::Closure(node, given) => {
+                    self.closure(node, None, |param, _| given.read_at(param))
+                }
                 Late::Call(node) => self.value(node),
             };
         }
@@ -1675,7 +1720,7 @@ mod tests {
             [
                 // It can run any number of times.
                 "|x| { if x { return; } go(1) } -> 1, 7",
-                "x -> 3 if not x, 2 if x",
+                "x, x, x -> 3 if not x, 2 if x",
                 " -> 5",
                 " -> 4",
                 "go(1), result -> 5",

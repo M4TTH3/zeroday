@@ -411,6 +411,8 @@ pub enum Output {
 #[derive(Clone, Debug)]
 pub struct PassedFunction {
     pub node: NodeId,
+    /// Which argument it is, by number.
+    pub number: usize,
     pub is_sink: bool,
     pub outputs: Vec<Output>,
 }
@@ -509,6 +511,14 @@ impl<'a> Sites<'a> {
         ty.clone()
     }
 
+    /// The project's own functions that a call can go to, by number.
+    pub fn own_functions(&self, call: NodeId) -> &'a [usize] {
+        match self.targets.get(&call) {
+            Some(own) if self.matcher.taint.speed != Speed::Fast => own,
+            _ => &[],
+        }
+    }
+
     /// Looks at every call.
     pub fn all(&self) -> HashMap<StepId, Rc<Site>> {
         let steps = self.graph.steps();
@@ -525,14 +535,19 @@ impl<'a> Sites<'a> {
             Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
             _ => &[],
         };
-        let is_function = |&&arg: &&NodeId| {
+        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
+        let is_function = |&(_, arg): &(usize, NodeId)| {
             matches!(tree.kind(arg), Kind::Path { .. })
                 && self.file().names.variable(arg).is_none()
                 && !self.file().names.globals(arg).is_empty()
         };
-        let passed = args.iter().filter(is_function).chain(&call.functions);
-        let passed = passed.map(|&function| PassedFunction {
+        // The receiver of a method is number 0.
+        let numbered = (usize::from(is_method)..).zip(args.iter().copied());
+        let passed = numbered.filter(is_function);
+        let passed = passed.chain(call.functions.iter().copied());
+        let passed = passed.map(|(number, function)| PassedFunction {
             node: function,
+            number,
             is_sink: !self.dangers(function, None).is_empty(),
             outputs: self.outputs(function, &[]),
         });
@@ -569,7 +584,6 @@ impl<'a> Sites<'a> {
         sinks.dedup();
         let checks = self.matcher.taint.checks.iter();
         let checks = checks.filter(|check| self.fits_for_sure(node, first, &check.function));
-        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
         let borrowed = args.iter().enumerate();
         let borrowed = borrowed
             .filter(|(_, arg)| matches!(tree.kind(**arg), Kind::Borrow { mutable: true, .. }));
@@ -668,16 +682,15 @@ impl<'a> Sites<'a> {
             let numbers = passes.flat_map(|passes| self.numbers(node, args, passes.which));
             return vec![Output::Only(numbers.collect())];
         }
-        let own = self.targets.get(&node).filter(|own| !own.is_empty());
-        match own.filter(|_| taint.speed != Speed::Fast) {
-            Some(own) if self.is_own(node) => vec![Output::Own(own.clone())],
-            Some(own) => match self.library(node) {
+        match self.own_functions(node) {
+            [] => vec![self.library(node)],
+            own if self.is_own(node) => vec![Output::Own(own.to_vec())],
+            own => match self.library(node) {
                 library @ (Output::Library(Effect::Passes) | Output::Guess) => {
-                    vec![library, Output::Maybe(own.clone())]
+                    vec![library, Output::Maybe(own.to_vec())]
                 }
-                library => vec![library, Output::Own(own.clone())],
+                library => vec![library, Output::Own(own.to_vec())],
             },
-            None => vec![self.library(node)],
         }
     }
 

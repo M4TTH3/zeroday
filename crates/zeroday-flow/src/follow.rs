@@ -17,7 +17,7 @@ use std::rc::Rc;
 use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
-use crate::graph::{Action, Call, Graph, StepId, Test, Value, Var};
+use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
 use crate::library::{self, Effect};
 use crate::route::{Stop, Trail};
 use crate::site::{Output, PassedFunction, Site, Sites};
@@ -43,6 +43,10 @@ pub struct Summary {
     pub writable: Vec<usize>,
     /// Which inputs reach a sink, and where that is.
     pub sinks: BTreeMap<(usize, Place), Trail>,
+    /// The untrusted data that it calls an input with, as in
+    /// `fn each(f: impl Fn(String)) { f(read()) }`. Has the number of the input
+    /// that is called, and which of its own inputs gets the data.
+    pub given: BTreeMap<(usize, usize), Trail>,
     /// Whether something was left out, because there was too much.
     pub is_cut: bool,
 }
@@ -53,11 +57,12 @@ impl Summary {
         self.result.keys().eq(other.result.keys())
             && self.changes.keys().eq(other.changes.keys())
             && self.sinks.keys().eq(other.sinks.keys())
+            && self.given.keys().eq(other.given.keys())
     }
 
     /// How much callers have to look at.
     pub fn len(&self) -> usize {
-        self.result.len() + self.changes.len() + self.sinks.len()
+        self.result.len() + self.changes.len() + self.sinks.len() + self.given.len()
     }
 
     /// Adds to a list that callers have to look at, if there is room.
@@ -134,6 +139,9 @@ pub struct Follower<'a> {
     /// `for w in words { q = format!("{q}{w}") }` the second round uses it again,
     /// so the loop is on the route only once.
     first: HashMap<(StepId, Var, Label), TraceId>,
+    /// The same for what a function gives to one of its arguments, by the number
+    /// of the argument and of its input.
+    handed: HashMap<(StepId, usize, usize), TraceId>,
     /// Values that are only used in one block, by its number.
     short_lived: HashMap<usize, Vec<Var>>,
     harmless: HashMap<NodeId, Harmless>,
@@ -142,7 +150,17 @@ pub struct Follower<'a> {
     /// called twice has each of its steps twice.
     seen: HashMap<(NodeId, Place, u64), StepId>,
     sinks: BTreeMap<(u32, Place), (StepId, Reached)>,
+    /// See [`Summary::given`].
+    given: BTreeMap<(u32, usize), (StepId, Handover)>,
     is_cut: bool,
+}
+
+/// How untrusted data gets to an input that is called.
+enum Handover {
+    /// This function calls it.
+    Here(TraceId),
+    /// Another function does, which gets the input from here.
+    Inside(Trail),
 }
 
 /// Whether a value cannot hold text that a visitor chose.
@@ -170,11 +188,13 @@ pub fn follow<'a>(
         lookup,
         traces: Vec::new(),
         first: HashMap::new(),
+        handed: HashMap::new(),
         short_lived: graph.short_lived(),
         harmless: HashMap::new(),
         hits: BTreeMap::new(),
         seen: HashMap::new(),
         sinks: BTreeMap::new(),
+        given: BTreeMap::new(),
         is_cut: false,
     };
     let known = walk(graph, &mut follower)?;
@@ -206,6 +226,17 @@ pub fn follow<'a>(
         let trail = follower.trail(reached.0, Some((*step, &reached.1)));
         let key = (number as usize, sink);
         Summary::add(&mut summary.sinks, key, trail, &mut is_cut);
+    }
+    for (&(number, input), (step, handover)) in &follower.given {
+        let trail = match handover {
+            Handover::Here(trace) => follower.trail(*trace, Some((*step, &None))),
+            Handover::Inside(inside) => {
+                let stop = Stop::at(follower.place(graph.step(*step).node));
+                Trail::new(vec![(stop, Some(inside.clone()))])
+            }
+        };
+        let key = (number as usize, input);
+        Summary::add(&mut summary.given, key, trail, &mut is_cut);
     }
     summary.is_cut = is_cut;
     let hits = follower.hits.iter().map(|(&(step, sink), reached)| {
@@ -415,12 +446,9 @@ impl<'a> Follower<'a> {
         var: Var,
         label: Label,
         before: Option<TraceId>,
-        mut stop: Stop,
+        stop: Stop,
         inside: Option<&Trail>,
     ) -> TraceId {
-        /// Nobody reads a route through more functions than this.
-        const MAX_THROUGH: usize = 30;
-
         if let Some(&known) = self.first.get(&(step, var, label)) {
             if let Some(before) = before {
                 self.meet(known, before);
@@ -428,6 +456,20 @@ impl<'a> Follower<'a> {
             self.meet_inside(known, None, inside);
             return known;
         }
+        let new = self.new_trace(before, stop, inside);
+        self.first.insert((step, var, label), new);
+        new
+    }
+
+    fn new_trace(
+        &mut self,
+        before: Option<TraceId>,
+        mut stop: Stop,
+        inside: Option<&Trail>,
+    ) -> TraceId {
+        /// Nobody reads a route through more functions than this.
+        const MAX_THROUGH: usize = 30;
+
         let get = |id: TraceId| &self.traces[id as usize];
         let mut before = before;
         if before.is_some_and(|id| get(id).depth == MAX_DEPTH) {
@@ -454,9 +496,7 @@ impl<'a> Follower<'a> {
             depth: before.map_or(0, |id| get(id).depth + 1),
             through,
         });
-        let new = self.traces.len() as TraceId - 1;
-        self.first.insert((step, var, label), new);
-        new
+        self.traces.len() as TraceId - 1
     }
 
     fn clear(&self, fact: &mut Fact, var: Var) {
@@ -492,8 +532,9 @@ impl<'a> Follower<'a> {
         }
         let mut came = CallOutput::default();
         self.come_out(&mut came, &given, &site);
+        self.hand_on(fact, id, node, call, &given);
         for passed in &site.passed {
-            self.run_passed(&mut came, id, passed, &given);
+            self.run_passed(&mut came, id, node, passed, &given);
         }
         for (kept, other) in came.met {
             self.meet(kept, other);
@@ -582,17 +623,105 @@ impl<'a> Follower<'a> {
         }
     }
 
-    /// A function that is an argument can get any of the others as its input.
+    /// Notes if a call gives untrusted data to something that the caller of this
+    /// function passed in. That is `run(name)`, where `run` is an input, or
+    /// `each(run)`, where `each` does it.
+    fn hand_on(&mut self, fact: &Fact, id: StepId, node: NodeId, call: &Call, given: &CallInput) {
+        let inputs_in = |value: Option<&Value>| -> Vec<u32> {
+            let Some(&Value::In(var, _)) = value else {
+                return Vec::new();
+            };
+            let marks = self.marks_of(fact, var).into_iter();
+            let inputs = marks.filter_map(|(label, _)| match label {
+                Label::Input(number) => Some(number),
+                Label::Source => None,
+            });
+            inputs.collect()
+        };
+        let mut found = Vec::new();
+        if let Kind::Call { args, .. } = self.sites.file().tree.kind(node)
+            && args.len() < call.args.len()
+        {
+            for number in inputs_in(call.args.get(args.len())) {
+                for (input, marks) in given.args[..args.len()].iter().enumerate() {
+                    if let Some(&trace) = marks.get(&Label::Source) {
+                        found.push(((number, input), Handover::Here(trace)));
+                    }
+                }
+            }
+        }
+        for summary in self.summaries_of(node) {
+            for (&(argument, input), trail) in &summary.given {
+                for number in inputs_in(call.args.get(argument)) {
+                    found.push(((number, input), Handover::Inside(trail.clone())));
+                }
+            }
+        }
+        for (key, handover) in found {
+            self.given.entry(key).or_insert((id, handover));
+        }
+    }
+
+    /// What is known about the project's own functions that a call can go to.
+    fn summaries_of(&self, call: NodeId) -> impl Iterator<Item = &'a Summary> + use<'a> {
+        let functions = self.sites.own_functions(call).iter();
+        let lookup = self.lookup;
+        functions.filter_map(move |&function| lookup(function, &FixedInputs::new()))
+    }
+
+    /// Untrusted data that a function gives to one of its arguments by itself.
+    fn handed(&mut self, id: StepId, handed: Handed) -> Option<TraceId> {
+        let key = (handed.argument, handed.input);
+        let mut trails = self
+            .summaries_of(handed.call)
+            .filter_map(|summary| summary.given.get(&key));
+        let trail = trails.next()?.clone();
+        let has_others = trails.next().is_some();
+        if let Some(&known) = self.handed.get(&(id, handed.argument, handed.input)) {
+            return Some(known);
+        }
+        let mut stop = Stop::at(self.place(handed.call));
+        stop.has_others = has_others;
+        let trace = self.new_trace(None, stop, Some(&trail));
+        self.handed
+            .insert((id, handed.argument, handed.input), trace);
+        Some(trace)
+    }
+
+    /// A function that is an argument can get any of the others as its input. It
+    /// also gets what the function that runs it gives to it.
     fn run_passed(
         &mut self,
         came: &mut CallOutput,
         id: StepId,
+        call: NodeId,
         passed: &PassedFunction,
         given: &CallInput,
     ) {
-        let mut all = Marks::new();
+        let mut others = Marks::new();
         for marks in &given.args {
-            self.merge(&mut all, marks);
+            self.merge(&mut others, marks);
+        }
+        let inputs = self
+            .summaries_of(call)
+            .flat_map(|summary| summary.given.keys());
+        let inputs = inputs.filter(|(argument, _)| *argument == passed.number);
+        let inputs: BTreeSet<usize> = inputs.map(|&(_, input)| input).collect();
+        let mut handed: BTreeMap<usize, Marks> = BTreeMap::new();
+        let mut all = others.clone();
+        for input in inputs {
+            let argument = passed.number;
+            let one = Handed {
+                call,
+                argument,
+                input,
+            };
+            if let Some(trace) = self.handed(id, one) {
+                let mut marks = others.clone();
+                marks.entry(Label::Source).or_insert(trace);
+                all.entry(Label::Source).or_insert(trace);
+                handed.insert(input, marks);
+            }
         }
         let here = Stop::at(self.place(passed.node));
         if passed.is_sink {
@@ -606,7 +735,8 @@ impl<'a> Follower<'a> {
                     let has_result = matches!(output, Output::Own(_));
                     for &function in functions {
                         if let Some(summary) = (self.lookup)(function, &FixedInputs::new()) {
-                            came.add_summary(summary, |_| Some(&all), given.stop, has_result);
+                            let marks = |number| Some(handed.get(&number).unwrap_or(&others));
+                            came.add_summary(summary, marks, given.stop, has_result);
                         }
                     }
                 }
@@ -841,6 +971,12 @@ impl Analysis for Follower<'_> {
                 self.mark(fact, id, *var, &marks, shown, None);
             }
             Action::Call(call) => self.call(fact, id, step.node, call),
+            &Action::Given(var, handed) => {
+                if let Some(trace) = self.handed(id, handed) {
+                    let marks = Marks::from([(Label::Source, trace)]);
+                    self.mark(fact, id, var, &marks, None, None);
+                }
+            }
         }
         fact.known.step(self.sites, &step.action, self.inputs);
     }

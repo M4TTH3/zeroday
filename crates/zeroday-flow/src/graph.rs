@@ -54,13 +54,27 @@ pub enum Action {
     Add(Var, Value),
     /// Runs a function, method or macro.
     Call(Call),
+    /// Gets what a function gives to a closure by itself. In
+    /// `each_line(|line| run(line))`, the lines come out of `each_line`.
+    Given(Var, Handed),
+}
+
+/// Something that a function gives to one of its arguments.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handed {
+    /// The call of the function, such as `each_line(..)`.
+    pub call: NodeId,
+    /// Which argument of the call is run, by number.
+    pub argument: usize,
+    /// Which input of that argument gets it, by number.
+    pub input: usize,
 }
 
 impl Action {
     /// Calls `visit` with every variable that it reads or changes.
     fn each_var(&self, visit: &mut impl FnMut(Var)) {
         let (values, vars): (&[Value], Vec<Var>) = match self {
-            Action::Input(var, _) => (&[], vec![*var]),
+            Action::Input(var, _) | Action::Given(var, _) => (&[], vec![*var]),
             Action::Set(var, from) => (from, vec![*var]),
             Action::Add(var, from) => (std::slice::from_ref(from), vec![*var]),
             Action::Call(call) => {
@@ -93,8 +107,9 @@ pub struct Call {
     /// The same for those that it can only change with something like a `Mutex`
     /// in them, as in `store.add(name)`.
     pub shared: Vec<(usize, Var)>,
-    /// For `run(x)` after `let run = sqlx::query`, the `sqlx::query`.
-    pub functions: Vec<NodeId>,
+    /// For `run(x)` after `let run = sqlx::query`, the `sqlx::query`. Each comes
+    /// with the number of the argument that it is.
+    pub functions: Vec<(usize, NodeId)>,
 }
 
 /// What has to be true to follow an arrow.
