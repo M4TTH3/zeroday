@@ -1,19 +1,22 @@
 [package]
 name = "zeroday"
-description = "Finds problems in Rust code and writes them as JSON"
+description = "Finds issues in Rust code and writes them as JSON"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+zeroday-ast.workspace = true
 zeroday-rust.workspace = true
+zeroday-sdk.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -12,11 +12,15 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::issue::is_id;
+use crate::issue::{Status, is_id};
 use crate::scan::{Problem, Report};
 
 /// Goes up when a change would break programs that read the output.
 const FORMAT: u32 = 1;
+
+/// The manifest while it is being written. A name nobody else uses, because we
+/// delete an old one.
+const UNFINISHED: &str = ".zeroday-unfinished.json";
 
 /// A folder that is ready for new results.
 pub struct OutputFolder {
@@ -27,7 +31,8 @@ pub struct OutputFolder {
 struct Manifest<'a> {
     format: u32,
     files_scanned: usize,
-    counts: BTreeMap<&'static str, usize>,
+    counts: BTreeMap<Status, usize>,
+    skipped_in_tests: usize,
     issues: Vec<&'a str>,
     problems: &'a [Problem],
 }
@@ -35,7 +40,17 @@ struct Manifest<'a> {
 impl OutputFolder {
     /// Creates the folder, or removes the results of the last scan from it.
     /// Files that zeroday did not write are never touched.
-    pub fn prepare(root: &Path) -> Result<Self> {
+    ///
+    /// `scanned` is the folder we scan. A link in it could lead us to change
+    /// files somewhere else.
+    pub fn prepare(root: &Path, scanned: &Path) -> Result<Self> {
+        if let Some(link) = link_in(root, scanned)? {
+            bail!(
+                "cannot use {} for the results, because {} is a link in the scanned folder",
+                root.display(),
+                link.display()
+            );
+        }
         let output = OutputFolder {
             root: root.to_owned(),
         };
@@ -83,14 +98,12 @@ impl OutputFolder {
         let manifest = Manifest {
             format: FORMAT,
             files_scanned: report.files_scanned,
-            counts: report
-                .counts()
-                .map(|(status, number)| (status.name(), number))
-                .into(),
+            counts: report.counts(),
+            skipped_in_tests: report.skipped_in_tests,
             issues: report.issues.iter().map(|issue| &*issue.id).collect(),
             problems: &report.problems,
         };
-        let unfinished = self.root.join("manifest.json.tmp");
+        let unfinished = self.root.join(UNFINISHED);
         if exists(&unfinished)? {
             fs::remove_file(&unfinished)?;
         }
@@ -117,7 +130,27 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
+/// Finds a link in the scanned folder on the way to `path`.
+fn link_in(path: &Path, scanned: &Path) -> Result<Option<PathBuf>> {
+    let path = std::path::absolute(path)?;
+    let mut parts: Vec<&Path> = path.ancestors().collect();
+    parts.reverse();
+    let is_link = |part: &&Path| {
+        let folder = part.parent().and_then(|parent| parent.canonicalize().ok());
+        part.is_symlink() && folder.is_some_and(|folder| folder.starts_with(scanned))
+    };
+    Ok(parts.into_iter().find(is_link).map(Path::to_owned))
+}
+
 fn is_our_manifest(path: &Path) -> bool {
+    /// Far more than any scan writes.
+    const MAX_SIZE: u64 = 1024 * 1024 * 1024;
+
+    // A link could lead to something endless, such as `/dev/zero`.
+    let is_normal = fs::symlink_metadata(path).is_ok_and(|d| d.is_file() && d.len() < MAX_SIZE);
+    if !is_normal {
+        return false;
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
@@ -145,9 +178,12 @@ mod tests {
 
     #[test]
     fn only_issue_files_are_recognised() {
-        assert!(is_issue_file(Path::new("issues/unwrap-8c1e0f5a2b47.json")));
-        assert!(!is_issue_file(Path::new("issues/unwrap-8c1e0f5a2b47.txt")));
-        assert!(!is_issue_file(Path::new("issues/package.json")));
+        let id = "unwrap-8c1e0f5a2b478c1e0f5a2b478c1e0f5a";
+        assert!(is_issue_file(Path::new(&format!("issues/{id}.json"))));
+        assert!(!is_issue_file(Path::new(&format!("issues/{id}.txt"))));
+        for name in ["package.json", "backup-202612271530.json"] {
+            assert!(!is_issue_file(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

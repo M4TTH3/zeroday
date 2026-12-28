@@ -1,1 +1,0 @@
-fn half_written(

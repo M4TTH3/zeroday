@@ -1,17 +1,19 @@
-//! Findings, and the steady IDs that turn them into issues.
+//! Turns findings into issues with steady IDs.
 
 use std::collections::HashMap;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use zeroday_sdk::{Finding, Plugin, Step};
 
-/// How many letters of the hash end up in an ID.
-const HASH_LENGTH: usize = 12;
+/// How many hex digits of the hash end up in an ID. Enough that nobody can make
+/// two different findings with the same ID on purpose.
+const HASH_LENGTH: usize = 32;
 
 /// What should happen with an issue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[allow(dead_code, reason = "Stage 1 only creates open issues")]
+#[allow(dead_code, reason = "some are only used once questions are asked")]
 pub enum Status {
     /// Report it.
     Open,
@@ -42,76 +44,93 @@ impl Status {
     }
 }
 
-/// Something a check found.
-#[derive(Clone)]
-pub struct Finding {
-    pub rule: &'static str,
-    pub message: &'static str,
-    pub path: String,
-    pub line: usize,
-    pub function: String,
-    pub code: String,
-    pub tokens: String,
-    pub status: Status,
-}
-
 /// A finding with an ID, as written to its own file.
 #[derive(Serialize)]
 pub struct Issue {
     pub id: String,
     pub rule: &'static str,
-    pub message: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<&'static str>,
     pub path: String,
     pub line: usize,
     pub function: String,
     pub code: String,
     pub status: Status,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<RouteStep>,
 }
 
-/// Turns findings into issues.
+#[derive(Serialize)]
+pub struct RouteStep {
+    path: String,
+    line: usize,
+    code: String,
+}
+
+impl From<Step> for RouteStep {
+    fn from(step: Step) -> Self {
+        RouteStep {
+            path: step.path,
+            line: step.line,
+            code: step.code,
+        }
+    }
+}
+
+/// Turns findings into issues. Each finding comes with the number of its rule.
 ///
 /// An ID is made from the rule, file, function and code. It leaves out the line
-/// number, so an old issue does not look new when code above it changes. If the
-/// same code appears twice in a function, each copy is counted.
-pub fn give_ids(findings: Vec<Finding>) -> Vec<Issue> {
+/// number, so an old issue does not look new when code above it changes. Copies
+/// of the same code in one function are numbered, so each gets its own ID.
+pub fn give_ids(rules: &[Box<dyn Plugin>], mut findings: Vec<(usize, Finding)>) -> Vec<Issue> {
+    // Copies are numbered from top to bottom, whatever order a rule used.
+    findings.sort_by(|(rule_a, a), (rule_b, b)| {
+        let place = |f: &Finding| (f.spot.path.clone(), f.spot.line);
+        (place(a), rule_a).cmp(&(place(b), rule_b))
+    });
     let mut seen: HashMap<String, usize> = HashMap::new();
     findings
         .into_iter()
-        .map(|finding| {
-            let parts = [
-                finding.rule,
-                &finding.path,
-                &finding.function,
-                &finding.tokens,
-            ];
+        .map(|(number, finding)| {
+            let rule = &rules[number];
+            let spot = finding.spot;
+            let parts = [rule.id(), &spot.path, &spot.function, &spot.signature];
             let copy = seen.entry(hash(&parts)).or_default();
             *copy += 1;
             let hash = hash(&[&parts[..], &[&copy.to_string()]].concat());
             Issue {
-                id: format!("{}-{}", finding.rule, &hash[..HASH_LENGTH]),
-                rule: finding.rule,
+                id: format!("{}-{}", rule.id(), &hash[..HASH_LENGTH]),
+                rule: rule.id(),
                 message: finding.message,
-                path: finding.path,
-                line: finding.line,
-                function: finding.function,
-                code: finding.code,
-                status: finding.status,
+                why: rule.why(),
+                status: match finding.questions.is_empty() {
+                    true => Status::Open,
+                    false => Status::Untriaged,
+                },
+                path: spot.path,
+                line: spot.line,
+                function: spot.function,
+                code: spot.code,
+                route: finding.route.into_iter().map(RouteStep::from).collect(),
             }
         })
         .collect()
 }
 
-/// Whether text has the shape of an ID, such as `unwrap-8c1e0f5a2b47`.
+/// Whether text has the shape of an ID, such as `unwrap-` and 32 hex digits.
 pub fn is_id(text: &str) -> bool {
     let Some((rule, hash)) = text.rsplit_once('-') else {
         return false;
     };
-    let is_rule = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     let is_hash = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    !rule.is_empty()
-        && rule.bytes().all(is_rule)
-        && hash.len() == HASH_LENGTH
-        && hash.bytes().all(is_hash)
+    is_rule_id(rule) && hash.len() == HASH_LENGTH && hash.bytes().all(is_hash)
+}
+
+/// Whether text can be the ID of a rule. It becomes part of a file name.
+pub fn is_rule_id(text: &str) -> bool {
+    let is_letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=100).contains(&text.len()) && !text.starts_with('-') && text.bytes().all(is_letter)
 }
 
 /// Hashes several texts. Each length is included, so ("ab", "c") and ("a", "bc")
@@ -128,23 +147,31 @@ fn hash(parts: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use zeroday_sdk::Spot;
 
-    fn finding(function: &str, tokens: &str, line: usize) -> Finding {
-        Finding {
-            rule: "unwrap",
-            message: "",
+    use super::*;
+    use crate::{plugins, rules::Unwrap};
+
+    fn finding(function: &str, signature: &str, line: usize) -> (usize, Finding) {
+        let spot = Spot {
             path: "src/lib.rs".into(),
             line,
+            code: signature.into(),
             function: function.into(),
-            code: tokens.into(),
-            tokens: tokens.into(),
-            status: Status::Open,
-        }
+            signature: signature.into(),
+            is_test: false,
+        };
+        let finding = Finding {
+            spot,
+            message: String::new(),
+            route: Vec::new(),
+            questions: Vec::new(),
+        };
+        (0, finding)
     }
 
-    fn ids(findings: &[Finding]) -> Vec<String> {
-        let issues = give_ids(findings.to_vec());
+    fn ids(findings: &[(usize, Finding)]) -> Vec<String> {
+        let issues = give_ids(&plugins![Unwrap], findings.to_vec());
         issues.into_iter().map(|issue| issue.id).collect()
     }
 
@@ -154,20 +181,27 @@ mod tests {
     }
 
     #[test]
-    fn the_function_and_the_code_change_the_id() {
-        let all = ids(&[
+    fn everything_else_changes_the_id() {
+        let mut other_file = finding("f", "x", 1);
+        other_file.1.spot.path = "src/main.rs".into();
+        let mut all = ids(&[
             finding("f", "x", 1),
             finding("g", "x", 1),
             finding("f", "y", 1),
+            other_file,
         ]);
-        assert!(all[0] != all[1] && all[0] != all[2] && all[1] != all[2]);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 4);
     }
 
     #[test]
-    fn copies_of_the_same_code_get_their_own_id() {
-        let two = ids(&[finding("f", "x", 1), finding("f", "x", 2)]);
-        assert_ne!(two[0], two[1]);
-        assert_eq!(two[0], ids(&[finding("f", "x", 1)])[0]);
+    fn copies_are_numbered_from_top_to_bottom() {
+        let (first, second) = (finding("f", "x", 1), finding("f", "x", 2));
+        let sorted = ids(&[first.clone(), second.clone()]);
+        assert_ne!(sorted[0], sorted[1]);
+        assert_eq!(sorted, ids(&[second, first.clone()]));
+        assert_eq!(sorted[0], ids(&[first])[0]);
     }
 
     #[test]
@@ -178,13 +212,15 @@ mod tests {
     #[test]
     fn ids_are_recognised() {
         assert!(is_id(&ids(&[finding("f", "x", 1)])[0]));
-        assert!(is_id("sql-injection-8c1e0f5a2b47"));
+        let hash = "8c1e0f5a2b478c1e0f5a2b478c1e0f5a";
+        assert!(is_id(&format!("sql-injection-{hash}")));
         for text in [
             "",
             "notes",
-            "-8c1e0f5a2b47",
-            "unwrap-8C1E0F5A2B47",
-            "../x-8c1e0f5a2b47",
+            "backup-202612271530",
+            &format!("-{hash}"),
+            &format!("../x-{hash}"),
+            &format!("unwrap-{}", hash.to_uppercase()),
         ] {
             assert!(!is_id(text), "{text}");
         }
