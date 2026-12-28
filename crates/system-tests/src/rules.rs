@@ -41,6 +41,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         rules::PathTraversal,
         rules::CommandInjection,
         rules::RequestForgery,
+        rules::ArchivePath,
         Sql("sql-fast", Taint::fast),
         Sql("sql-normal", |sql| sql),
         Sql("sql-precise", Taint::precise),

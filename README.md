@@ -96,6 +96,7 @@ These rules are built in:
 | `path-traversal` | A file whose path comes from a web request |
 | `command-injection` | Text from a web request in a command that the server runs |
 | `request-forgery` | A request that the server sends to an address with text from a web request |
+| `archive-path` | A file whose path comes out of a zip, tar or 7z file |
 | `unwrap` | Every `unwrap()`, as an example of a simple rule |
 
 ```bash

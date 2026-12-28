@@ -4,7 +4,8 @@ use serde_json::Value;
 
 use crate::support::SystemTest;
 
-const BUILT_IN: &str = "sql-injection,path-traversal,command-injection,request-forgery";
+const BUILT_IN: &str =
+    "sql-injection,path-traversal,command-injection,request-forgery,archive-path";
 
 /// A repo with one file. The fake Jev says that everything is a real bug.
 fn case(name: &str, rules: &'static str) -> SystemTest {
@@ -63,6 +64,11 @@ fn shell_command() {
 #[test]
 fn request_to_another_server() {
     check("request_to_another_server");
+}
+
+#[test]
+fn archive_with_bad_names() {
+    check("archive_with_bad_names");
 }
 
 #[test]

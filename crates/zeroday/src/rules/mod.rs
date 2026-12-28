@@ -1,11 +1,13 @@
 //! The rules that come with zeroday.
 //!
 //! Four of them follow what a visitor of a website sends, up to where it does harm.
-//! They know axum, actix-web, rocket and other web frameworks.
+//! They know axum, actix-web, rocket and other web frameworks. [`ArchivePath`] does
+//! the same with what is in a zip, tar or 7z file.
 //!
 //! [`Decision`] checks something your own team decided. [`InFiles`] says which files
 //! a rule is about.
 
+mod archive;
 mod command;
 mod decision;
 mod path;
@@ -14,6 +16,7 @@ mod scope;
 mod sql;
 mod unwrap;
 
+pub use archive::ArchivePath;
 pub use command::CommandInjection;
 pub use decision::{Decision, Syntax};
 pub use path::PathTraversal;
