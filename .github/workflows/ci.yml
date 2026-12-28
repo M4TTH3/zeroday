@@ -73,6 +73,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # What the test job saved. The key and the paths have to be the same as there.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: test-nix-${{ hashFiles('flake.lock', 'Cargo.lock') }}
       - run: cargo build -p zeroday -p system-tests
       - run: cargo run -p zeroday -- check-questions
         env:
