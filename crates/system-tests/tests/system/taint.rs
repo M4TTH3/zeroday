@@ -25,6 +25,16 @@ fn text_reaches_sql() {
 }
 
 #[test]
+fn json_keeps_the_data() {
+    check("json_keeps_the_data");
+}
+
+#[test]
+fn macros_with_keys() {
+    check("macros_with_keys");
+}
+
+#[test]
 fn number_is_clean() {
     check("number_is_clean");
 }

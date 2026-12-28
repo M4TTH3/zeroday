@@ -2,7 +2,8 @@
 //!
 //! The parser sees `format!("{}", x.unwrap())` as loose words. So we take what
 //! is between the brackets and parse it again as the arguments of a call. If
-//! that fails, we try it as a block of statements.
+//! that fails, we try it as a block of statements, and then as an object such as
+//! the one in `json!({ "a": x.unwrap() })`.
 
 use tree_sitter::{Node, Tree as Parsed};
 use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why};
@@ -26,7 +27,7 @@ impl Translator<'_> {
         let mut args = Vec::new();
         if let Some(body) = child(node, "token_tree") {
             let was_read;
-            (args, was_read) = self.macro_body(self.span(name), self.span(body));
+            (args, was_read) = self.macro_body(self.span(name), body);
             self.add_names_in_text(self.text(name), &mut args);
             if !was_read {
                 self.out.mark_unread(Unread {
@@ -52,7 +53,7 @@ impl Translator<'_> {
             return self.missing(item);
         };
         if let Some(body) = attribute.child_by_field_name("arguments") {
-            args.extend(self.macro_body(self.span(path), self.span(body)).0);
+            args.extend(self.macro_body(self.span(path), body).0);
         }
         let paths: Vec<NodeId> = match self.text(path) {
             // For `mod a { .. }` it is the folder for the modules in it.
@@ -107,7 +108,7 @@ impl Translator<'_> {
             .filter(|n| n.kind() == "macro_rule")
         {
             if let Some(body) = rule.child_by_field_name("right") {
-                let (body, was_read) = self.macro_body(self.span(name), self.span(body));
+                let (body, was_read) = self.macro_body(self.span(name), body);
                 bodies.extend(body);
                 all_read &= was_read;
             }
@@ -126,7 +127,8 @@ impl Translator<'_> {
 
     /// Reads what is between the brackets of a macro. Also says if that worked,
     /// because broken code still gives the parts that could be read.
-    fn macro_body(&mut self, name: Span, brackets: Span) -> (Vec<NodeId>, bool) {
+    fn macro_body(&mut self, name: Span, group: Node) -> (Vec<NodeId>, bool) {
+        let brackets = self.span(group);
         // Broken code may have no closing bracket.
         let body = self.source(brackets).get(1..).unwrap_or_default();
         let body = body.strip_suffix([')', ']', '}']).unwrap_or(body);
@@ -164,6 +166,15 @@ impl Translator<'_> {
                 break;
             }
         }
+        if best
+            .as_ref()
+            .is_some_and(|(p, _)| p.root_node().has_error())
+            && let Some(lists) = self.objects_as_lists(group, body)
+            && let Some(parsed) = self.parser.parse(&format!("m({lists});"))
+            && !parsed.root_node().has_error()
+        {
+            best = Some((parsed, i64::from(start) - 2));
+        }
         let Some((parsed, shift)) = best else {
             return (Vec::new(), false);
         };
@@ -179,6 +190,80 @@ impl Translator<'_> {
         self.window = window;
         self.shift = outer;
         (args, !parsed.root_node().has_error())
+    }
+
+    /// Turns the objects in `{ "a": [{ "b": x }] }` into lists, which are normal
+    /// Rust: `[ "a", [[ "b", x ]] ]`. Every letter keeps its place. Gives `None`
+    /// if there are no objects in it.
+    fn objects_as_lists(&self, group: Node, body: &str) -> Option<String> {
+        let start = self.span(group).start as usize + 1;
+        let mut lists = body.as_bytes().to_vec();
+        let mut change = |node: Node, from: u8, to: u8| {
+            let place = (self.span(node).start as usize).checked_sub(start);
+            if let Some(letter) = place.and_then(|place| lists.get_mut(place))
+                && *letter == from
+            {
+                *letter = to;
+            }
+        };
+        let mut found = false;
+        // Not a function that calls itself, because code can be nested deeply.
+        let mut groups = vec![group];
+        while let Some(inner) = groups.pop() {
+            let mut cursor = inner.walk();
+            let all: Vec<Node> = inner.children(&mut cursor).collect();
+            let [open, parts @ .., close] = &all[..] else {
+                continue;
+            };
+            let parts: Vec<Node> = parts.iter().copied().filter(|p| !is_comment(*p)).collect();
+            let entries = entries(&parts);
+            // A block such as `{ let a: u8 = 1; a }` is not an object.
+            let is_object = open.kind() != "["
+                && entries
+                    .iter()
+                    .any(|entry| self.key_and_value(entry).is_some())
+                && parts.iter().all(|part| part.kind() != ";");
+            if is_object {
+                found = true;
+                if inner != group {
+                    change(*open, b'{', b'[');
+                    change(*close, b'}', b']');
+                }
+            } else if open.kind() == "{" && inner != group {
+                continue;
+            }
+            for entry in entries {
+                let mut value = entry;
+                if is_object && let Some((colon, rest)) = self.key_and_value(entry) {
+                    change(colon, b':', b',');
+                    value = rest;
+                }
+                if let [only] = value
+                    && only.kind() == "token_tree"
+                    && !self.text(*only).starts_with('(')
+                {
+                    groups.push(*only);
+                }
+            }
+        }
+        String::from_utf8(lists).ok().filter(|_| found)
+    }
+
+    /// Splits an entry such as `"a": x` into its colon and its value. `None` for
+    /// anything that could mean something else, such as `a: u8 = 1`.
+    fn key_and_value<'e, 't>(&self, entry: &'e [Node<'t>]) -> Option<(Node<'t>, &'e [Node<'t>])> {
+        let [key, colon, value @ ..] = entry else {
+            return None;
+        };
+        let is_key = match key.kind() {
+            // As a value, `yield` would leave the function.
+            "identifier" => self.text(*key) != "yield",
+            // `(key)`
+            "token_tree" => self.text(*key).starts_with('('),
+            kind => kind.ends_with("_literal") || kind == "metavariable",
+        };
+        let is_entry = is_key && colon.kind() == ":" && value.iter().all(|p| p.kind() != "=");
+        is_entry.then_some((*colon, value))
     }
 
     fn macro_args(&mut self, root: Node) -> Vec<NodeId> {
@@ -220,13 +305,19 @@ impl Translator<'_> {
     /// text can be a format string.
     fn add_names_in_text(&mut self, macro_name: &str, args: &mut Vec<NodeId>) {
         let is_text = |arg: &&NodeId| *self.out.kind(**arg) == Kind::Literal(Literal::Text);
+        // In `error!(target: "a", "{x}")`, the first text belongs to a name.
+        let is_value = |arg: &&NodeId| {
+            let before = self.text[..self.out.span(**arg).start as usize].trim_end();
+            before.ends_with(':') && !before.ends_with("::")
+        };
         // In `assert_eq!(a, "b", "{c}")`, the first two are compared.
         let compared = match macro_name.contains("assert") {
             true if macro_name.ends_with("_eq") || macro_name.ends_with("_ne") => 2,
             true => 1,
             false => 0,
         };
-        let Some(&format) = args.iter().skip(compared).find(is_text) else {
+        let mut texts = args.iter().skip(compared).filter(is_text);
+        let Some(&format) = texts.find(|text| !is_value(text)) else {
             return;
         };
         let span = self.out.span(format);
@@ -253,6 +344,17 @@ impl Translator<'_> {
             args.push(self.out.add(path, span));
         }
     }
+}
+
+/// Splits what is in the brackets of a macro at its commas. The ones in
+/// `|a: u8, b: u8|` do not count.
+fn entries<'e, 't>(parts: &'e [Node<'t>]) -> Vec<&'e [Node<'t>]> {
+    let mut is_in_params = false;
+    let is_comma = |part: &Node| {
+        is_in_params ^= part.kind() == "|";
+        part.kind() == "," && !is_in_params
+    };
+    parts.split(is_comma).collect()
 }
 
 /// Turns `x, Some(_) if y` into a `match`, which has the same meaning. The comma

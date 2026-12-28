@@ -14,6 +14,15 @@ pub fn in_a_condition(x: Option<Option<u8>>) -> bool {
     matches!(x.unwrap(), Some(1)) // expect: unwrap
 }
 
+pub fn in_an_object(x: Option<u8>) -> Value {
+    json!({
+        "a": x.unwrap(), // expect: unwrap
+        "b": {
+            "c": [null, { "d": x.unwrap() }], // expect: unwrap
+        },
+    })
+}
+
 pub fn only_text() {
     println!("x.unwrap()");
 }

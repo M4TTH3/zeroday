@@ -1,4 +1,4 @@
-use zeroday_ast::{Kind, Tree, Why};
+use zeroday_ast::{Kind, NodeId, Tree, Unread, Why};
 
 use crate::read;
 
@@ -256,6 +256,94 @@ fn macros_are_read_like_calls() {
 }
 
 #[test]
+fn objects_in_macros_are_read_like_lists() {
+    check(&[
+        (
+            "json!({ \"a\": x.go(), key: null, (k): -1, })",
+            "Macro(Path json, List(\"a\", MethodCall go(Path x), Path key, Path null, Path k, Unary(1)))",
+        ),
+        (
+            "json!({ \"a\": { \"b\": [1, { \"c\": x.go() }] }, \"d\": {} })",
+            "Macro(Path json, List(\"a\", List(\"b\", List(1, List(\"c\", MethodCall go(Path x)))), \"d\", Block))",
+        ),
+        (
+            "json!([{ \"a\": 1 }, x])",
+            "Macro(Path json, List(List(\"a\", 1), Path x))",
+        ),
+        (
+            "doc! { \"a\": 1, /* : { */ \"b\": m!({ \"c\": x }) }",
+            "Macro(Path doc, \"a\", 1, \"b\", Macro(Path m, List(\"c\", Path x)))",
+        ),
+    ]);
+}
+
+#[test]
+fn normal_code_in_an_object_stays_as_it_is() {
+    check(&[
+        (
+            "json!({ \"a\": b::<C, D>(x), \"e\": |f: u8| f })",
+            "Macro(Path json, List(\"a\", Call(Path b(NamedType C, NamedType D), Path x), \"e\", Closure(Param(Binding f, NamedType u8), Path f)))",
+        ),
+        (
+            "json!({ \"a\": S { b: { let c: u8 = 1; c } } })",
+            "Macro(Path json, List(\"a\", New(NamedType S, Named b(Block(Let(Binding c, NamedType u8, 1), Path c)))))",
+        ),
+        (
+            "json!({ \"a\": { x.go() } })",
+            "Macro(Path json, List(\"a\", Block(MethodCall go(Path x))))",
+        ),
+        (
+            "m!(|x: u8| x)",
+            "Macro(Path m, Closure(Param(Binding x, NamedType u8), Path x))",
+        ),
+        (
+            "m!(a: 1, |x: u8, y: u8| x)",
+            "Macro(Path m, Path a, 1, Closure(Param(Binding x, NamedType u8), Param(Binding y, NamedType u8), Path x))",
+        ),
+        (
+            "m! { \"a\": |x: u8, y: u8| x }",
+            "Macro(Path m, \"a\", Closure(Param(Binding x, NamedType u8), Param(Binding y, NamedType u8), Path x))",
+        ),
+    ]);
+}
+
+/// Reading them as an object would change what the code around them means.
+#[test]
+fn macros_that_only_look_like_an_object_stay_unread() {
+    for code in [
+        "m!(a: 1, return: 0)",
+        "m!({ \"a\": { yield: 0 } })",
+        "m!(sort: String = \"name\")",
+        "m!({ \"a\" => x, \"b\": y })",
+        "m!(a: x | y, b: z)",
+        "m!(a: Vec<String>)",
+    ] {
+        let tree = tree(&format!("fn f() {{ {code}; }}"));
+        let unread = tree.unread();
+        assert!(
+            matches!(
+                unread[..],
+                [Unread {
+                    why: Why::Macro(_),
+                    ..
+                }]
+            ),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_objects_do_not_stop_the_scan() {
+    let code = format!(
+        "fn f() {{ json!({}1{}) }}",
+        "{\"a\":".repeat(20_000),
+        "}".repeat(20_000)
+    );
+    assert!(!tree(&code).unread().is_empty());
+}
+
+#[test]
 fn names_in_format_strings_are_arguments() {
     check(&[
         (
@@ -265,6 +353,14 @@ fn names_in_format_strings_are_arguments() {
         (
             "println!(\"{x}\", x = 5)",
             "Macro(Path println, \"{x}\", Named x(5))",
+        ),
+        (
+            "error!(target: \"{no}\", \"{yes}\")",
+            "Macro(Path error, Path target, \"{no}\", \"{yes}\", Path yes)",
+        ),
+        (
+            "info! { target: \"a\", \"{target}\" }",
+            "Macro(Path info, Path target, \"a\", \"{target}\", Path target)",
         ),
         (
             "println!(\"{:→w$} {:0n$}\", 1)",
@@ -296,6 +392,13 @@ fn places_inside_macros_point_at_the_file() {
     };
     assert_eq!(find("name"), 3);
     assert_eq!(find("unwrap"), 4);
+
+    let code = "fn f() {\n json!({ \"é\": {\n \"ü\": id.unwrap() } })\n}";
+    let tree = self::tree(code);
+    assert_eq!(tree.unread(), []);
+    let is_unwrap = |&id: &NodeId| tree.outline(id) == "MethodCall unwrap(Path id)";
+    let call = tree.nodes().find(is_unwrap).unwrap();
+    assert_eq!(tree.text(tree.node(call).span), "id.unwrap()");
 }
 
 #[test]
