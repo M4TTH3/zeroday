@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroday_triage::Status;
 
+use crate::group::Group;
 use crate::issue::is_id;
 use crate::problem::Problem;
 use crate::sarif::sarif;
@@ -46,6 +47,7 @@ struct Manifest<'a> {
     skipped_in_tests: usize,
     questions: &'a Questions,
     rules: &'a [RuleInfo],
+    groups: &'a [Group],
     issues: Vec<&'a str>,
     problems: &'a [Problem],
 }
@@ -125,6 +127,7 @@ impl OutputFolder {
             skipped_in_tests: report.skipped_in_tests,
             questions: &report.questions,
             rules: &report.rules,
+            groups: &report.groups,
             issues: report.issues.iter().map(|issue| &*issue.id).collect(),
             problems: &report.problems,
         };

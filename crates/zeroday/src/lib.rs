@@ -34,6 +34,7 @@ mod engine;
 mod files;
 mod fix;
 mod git;
+mod group;
 mod ignore;
 mod issue;
 mod load;

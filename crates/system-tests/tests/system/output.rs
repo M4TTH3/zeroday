@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::process::Stdio;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::ONE_UNWRAP;
 use crate::support::SystemTest;
@@ -224,4 +224,39 @@ fn linked_manifest_is_refused() {
     fs::create_dir(test.out()).unwrap();
     symlink("/dev/zero", test.out().join("manifest.json")).unwrap();
     assert_eq!(test.scan().exit_code, 2);
+}
+
+#[test]
+fn issues_with_one_cause_are_grouped() {
+    let queries = |count: usize| {
+        let query = "sqlx::query(&name).execute(&db).await;\n";
+        let code = format!(
+            "async fn f(Query(p): Query<P>, db: Db) {{
+let name = clean(&p.name);
+{}}}
+fn clean(name: &str) -> String {{ name.trim().to_owned() }}
+",
+            query.repeat(count)
+        );
+        SystemTest::new()
+            .rules("sql-injection")
+            .file("src/lib.rs", &code)
+    };
+    let test = queries(3);
+    let scan = test.scan();
+    let group = &scan.manifest()["groups"][0];
+    assert_eq!(group["rule"], "sql-injection");
+    assert_eq!(
+        (&group["path"], &group["line"]),
+        (&json!("src/lib.rs"), &json!(7))
+    );
+    assert_eq!(group["code"], "name: &str");
+    assert_eq!(group["issues"].as_array().unwrap().len(), 3);
+    let line = "3 sql-injection issues go through src/lib.rs:7\n";
+    assert!(scan.stdout.contains(line), "{}", scan.stdout);
+
+    let test = queries(2);
+    let scan = test.scan();
+    assert_eq!(scan.manifest()["groups"], json!([]));
+    assert!(!scan.stdout.contains("go through"), "{}", scan.stdout);
 }

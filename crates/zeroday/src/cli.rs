@@ -310,6 +310,9 @@ fn scan_folder(
     Ok(report)
 }
 
+/// The groups to print. The manifest has all of them.
+const MAX_GROUPS: usize = 3;
+
 fn print_summary(
     to: &mut impl Write,
     report: &Report,
@@ -331,6 +334,16 @@ fn print_summary(
     if let (Some(new), Some(commit)) = (&report.new_since, new_since) {
         let issues = count(new.issues, "issue");
         writeln!(to, "  {issues} new since {}", one_line(commit))?;
+    }
+    for group in report.groups.iter().take(MAX_GROUPS) {
+        let place = format!("{}:{}", group.path, group.line);
+        let issues = group.issues.len();
+        writeln!(
+            to,
+            "{issues} {} issues go through {}",
+            group.rule,
+            one_line(&place)
+        )?;
     }
     if let Some(what) = &report.questions.failure {
         writeln!(

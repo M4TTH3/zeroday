@@ -7,6 +7,7 @@ use serde::Serialize;
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Status, Triage, Triaged};
 
+use crate::group::{Group, groups};
 use crate::issue::{Issue, Opinion, give_ids};
 use crate::load::{PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
@@ -21,6 +22,8 @@ pub struct Report {
     /// Whether settings that can hide a bug were ignored.
     pub strict: bool,
     pub issues: Vec<Issue>,
+    /// Places that many of the issues share.
+    pub groups: Vec<Group>,
     pub problems: Vec<Problem>,
     /// Findings that were left out because they are in test code.
     pub skipped_in_tests: usize,
@@ -203,10 +206,12 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     problems.extend(outcome.problems);
     problems.extend(outcome.crashes);
     problems.sort();
+    let issues = give_ids(rules, outcome.findings, opinions);
     Ok(Report {
         files_scanned,
         strict: options.strict,
-        issues: give_ids(rules, outcome.findings, opinions),
+        groups: groups(&issues),
+        issues,
         problems,
         skipped_in_tests: outcome.skipped_in_tests,
         dropped: outcome.dropped,

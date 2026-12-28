@@ -40,6 +40,16 @@ An issue looks like this:
 
 `zeroday.sarif` has everything but the last two, up to the 25,000 issues that GitHub accepts.
 
+## Many issues, one cause
+
+One place can lead to hundreds of issues, for example a function that every query goes through. Zeroday finds places that at least three issues of a rule have on their routes, and prints the largest groups:
+
+```text
+237 sql-injection issues go through src/server.rs:190
+```
+
+The manifest lists them under `groups`, with the last step that all of them share and their IDs. Look there first. If the data is harmless at that step, or you make it safe there, all of them are gone. An issue is in one group at most, and those that are `dismissed` or `ignored` are in none.
+
 ## Ignore one issue
 
 If you know better than the rule, say why in a comment above the code, or behind it:
