@@ -13,7 +13,7 @@
 | `template` | What people copy to write their own rules |
 | `action.yml`, `action` | The GitHub Action |
 
-With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you Rust and a C compiler. With direnv, run `direnv allow` once instead.
+With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you Rust and a C compiler. With direnv, run `direnv allow` once instead. The tests in CI use the same shell, so `nix flake update` changes the version of Rust for both.
 
 ```bash
 cargo test

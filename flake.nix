@@ -25,6 +25,7 @@
             pkgs.rustfmt
             pkgs.rust-analyzer
             pkgs.git
+            pkgs.shellcheck
           ];
           # Lets rust-analyzer find the standard library.
           RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;

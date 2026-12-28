@@ -11,26 +11,27 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # The same tools as on our own computers, from flake.nix.
+    defaults:
+      run:
+        shell: nix develop --command bash -eo pipefail {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: rust
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
-          rustup default stable
-          echo "version=$(rustc -V | cut -d ' ' -f 2)" >>"$GITHUB_OUTPUT"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          key: test-nix-${{ hashFiles('flake.lock', 'Cargo.lock') }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  # These two use rustup, for other versions of Rust and because users have it.
   oldest-rust:
     runs-on: ubuntu-latest
     steps:
@@ -64,14 +65,15 @@ jobs:
     needs: test
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: nix develop --command bash -eo pipefail {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          cargo build -p zeroday -p system-tests
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: cargo build -p zeroday -p system-tests
       - run: cargo run -p zeroday -- check-questions
         env:
           ZERODAY_API_KEY: ${{ secrets.JEV_API_KEY }}
