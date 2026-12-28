@@ -1,0 +1,62 @@
+[
+  {
+    "name": "matrix",
+    "repo": "https://github.com/matrix-org/matrix-rust-sdk",
+    "advisory": "GHSA-275g-g844-73jh",
+    "kind": "sql-injection",
+    "before": "d0c01006e4808db5eb96ad5c496416f284d8bd3c^",
+    "after": "d0c01006e4808db5eb96ad5c496416f284d8bd3c",
+    "file": "crates/matrix-sdk-sqlite/src/event_cache_store.rs",
+    "functions": ["find_event_relations"],
+    "through": "compute_filters_string",
+    "what": "The relation types that a caller passes in become part of the SQL text. The input is a parameter of a library, not a web request."
+  },
+  {
+    "name": "atomic",
+    "repo": "https://github.com/ontola/atomic-server",
+    "advisory": "GHSA-8vc4-8hjq-988p",
+    "kind": "path-traversal",
+    "before": "59d067c797c946b839c9101fedff4c40171c0c61^",
+    "after": "59d067c797c946b839c9101fedff4c40171c0c61",
+    "file": "server/src/handlers/download.rs",
+    "functions": ["download_file_handler_partial"],
+    "through": "INTERNAL_ID",
+    "what": "A property that a user saved in the database earlier becomes the path of the file to send."
+  },
+  {
+    "name": "sevenz",
+    "repo": "https://github.com/hasenbanck/sevenz-rust2",
+    "advisory": "GHSA-qh76-45cr-8xrc",
+    "kind": "path-traversal",
+    "before": "ef760b61f3535ac8b93006212aef41bfebc237eb^",
+    "after": "ef760b61f3535ac8b93006212aef41bfebc237eb",
+    "file": "src/util/decompress.rs",
+    "functions": ["decompress_impl", "default_entry_extract_fn"],
+    "through": "entry.name()",
+    "what": "The name of an entry in the archive becomes the path of the file to write."
+  },
+  {
+    "name": "zip",
+    "repo": "https://github.com/zip-rs/zip2",
+    "advisory": "GHSA-hjqx-j4rw-g7xv",
+    "kind": "path-traversal",
+    "before": "09c030eab56e8db8fb3c1c33f554407b30bad8fa^",
+    "after": "09c030eab56e8db8fb3c1c33f554407b30bad8fa",
+    "file": "src/read/mod.rs",
+    "functions": ["extract_internal", "make_symlink", "make_symlink_impl"],
+    "through": "target",
+    "what": "There is a check, but links in the archive get around it. The kind of mistake that is hard to see for any tool."
+  },
+  {
+    "name": "lemmy",
+    "repo": "https://github.com/LemmyNet/lemmy",
+    "advisory": "GHSA-jvxv-2jjp-jxc3",
+    "kind": "ssrf",
+    "before": "67974ea3^",
+    "after": "67974ea3",
+    "file": "crates/routes/src/images.rs",
+    "functions": ["process_url", "adapt_request", "image", "full_res", "image_proxy"],
+    "through": "image/process.",
+    "what": "The format from the query becomes part of the address that the server asks. The advisory names a later commit, but that one only adds tests."
+  }
+]

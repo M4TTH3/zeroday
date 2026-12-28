@@ -10,6 +10,7 @@
 | `crates/zeroday` | The program: finds files, runs rules, writes results |
 | `crates/system-tests` | Runs the whole program on small repos, with a fake AI model |
 | `zeroday` | What we decided about our own code, as rules |
+| `bench` | Compares zeroday with other tools on real bugs |
 | `template` | What people copy to write their own rules |
 | `action.yml`, `action` | The GitHub Action |
 
