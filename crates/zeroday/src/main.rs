@@ -7,6 +7,7 @@ fn main() -> std::process::ExitCode {
         rules::SqlInjection,
         rules::PathTraversal,
         rules::CommandInjection,
+        rules::RequestForgery,
         rules::Unwrap,
     ])
 }

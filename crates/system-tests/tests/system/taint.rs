@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::support::SystemTest;
 
-const BUILT_IN: &str = "sql-injection,path-traversal,command-injection";
+const BUILT_IN: &str = "sql-injection,path-traversal,command-injection,request-forgery";
 
 /// A repo with one file. The fake Jev says that everything is a real bug.
 fn case(name: &str, rules: &'static str) -> SystemTest {
@@ -13,6 +13,7 @@ fn case(name: &str, rules: &'static str) -> SystemTest {
         .jev_answers("fixed_list", 0.02)
         .jev_answers("stays_inside", 0.02)
         .jev_answers("in_shell", 0.98)
+        .jev_answers("is_fixed", 0.02)
 }
 
 fn check(name: &str) {
@@ -57,6 +58,16 @@ fn file_path() {
 #[test]
 fn shell_command() {
     check("shell_command");
+}
+
+#[test]
+fn request_to_another_server() {
+    check("request_to_another_server");
+}
+
+#[test]
+fn own_requests_are_no_visitors() {
+    check("own_requests_are_no_visitors");
 }
 
 #[test]
@@ -131,11 +142,6 @@ fn names_after_a_star() {
 #[test]
 fn callbacks_get_the_data() {
     check("callbacks_get_the_data");
-}
-
-#[test]
-fn own_requests_are_no_visitors() {
-    check("own_requests_are_no_visitors");
 }
 
 #[test]

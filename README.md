@@ -95,6 +95,7 @@ These rules are built in:
 | `sql-injection` | Text from a web request that becomes part of a SQL command |
 | `path-traversal` | A file whose path comes from a web request |
 | `command-injection` | Text from a web request in a command that the server runs |
+| `request-forgery` | A request that the server sends to an address with text from a web request |
 | `unwrap` | Every `unwrap()`, as an example of a simple rule |
 
 ```bash
@@ -105,7 +106,7 @@ cargo install --git https://github.com/M4TTH3/zeroday --tag v0.1.0-alpha.1 zerod
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-You get one JSON file for each issue, with the place, the reason, and the way the data took. The first three rules know web frameworks such as axum, actix-web and rocket, and database libraries such as sqlx, diesel and rusqlite. This program only knows the built in rules. For your own, use the one from the template.
+You get one JSON file for each issue, with the place, the reason, and the way the data took. The first four rules know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq. This program only knows the built in rules. For your own, use the one from the template.
 
 ## Read more
 

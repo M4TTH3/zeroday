@@ -761,6 +761,101 @@ pub const SINKS: &[Sinks] = &[
         args: &[0],
         used_by: &[],
     },
+    // Not every client has all of these.
+    Sinks {
+        kind: "url",
+        owners: &[
+            "awc::Client",
+            "hyper::Client",
+            "hyper_util::client::legacy::Client",
+            "isahc",
+            "isahc::HttpClient",
+            "reqwest",
+            "reqwest::Client",
+            "reqwest::ClientBuilder",
+            "reqwest::blocking",
+            "reqwest::blocking::Client",
+            "reqwest::blocking::ClientBuilder",
+            "reqwest_middleware::ClientBuilder",
+            "reqwest_middleware::ClientWithMiddleware",
+            "surf",
+            "surf::Client",
+            "ureq",
+            "ureq::Agent",
+            "ureq::AgentBuilder",
+        ],
+        names: &[
+            "connect",
+            "delete",
+            "delete_async",
+            "get",
+            "get_async",
+            "head",
+            "head_async",
+            "options",
+            "patch",
+            "post",
+            "post_async",
+            "put",
+            "put_async",
+            "request_from",
+            "trace",
+            "ws",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "awc::Client",
+            "reqwest::Client",
+            "reqwest::ClientBuilder",
+            "reqwest::blocking::Client",
+            "reqwest::blocking::ClientBuilder",
+            "reqwest_middleware::ClientBuilder",
+            "reqwest_middleware::ClientWithMiddleware",
+            "surf::Client",
+            "ureq",
+            "ureq::Agent",
+            "ureq::AgentBuilder",
+        ],
+        names: &["request", "request_url"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "reqwest::Request",
+            "reqwest::blocking::Request",
+            "surf::Request",
+            "surf::RequestBuilder",
+        ],
+        names: &["new"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["http::Request", "http::request::Builder", "hyper::Request"],
+        names: &["uri"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["tokio_tungstenite", "tungstenite"],
+        names: &[
+            "connect",
+            "connect_async",
+            "connect_async_tls_with_config",
+            "connect_async_with_config",
+            "connect_with_config",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
 ];
 
 /// Packages that lend out connections of others.
@@ -881,9 +976,20 @@ pub fn runs_on(method: &str) -> bool {
     )
 }
 
-/// Types where every method gives the same value back, so that
+/// Whether every method of a type gives the same value back, so that
 /// `Command::new("ls").arg("-l")` is still a `Command`.
-pub const BUILDERS: &[&str] = &["Command", "DirBuilder", "OpenOptions", "QueryBuilder"];
+pub fn is_a_builder(ty: &str) -> bool {
+    let last = ty.rsplit("::").next().unwrap_or(ty);
+    matches!(last, "Command" | "DirBuilder" | "OpenOptions" | "QueryBuilder")
+        // Many other types are called `Request`.
+        || matches!(ty, "http::Request" | "http::request::Builder" | "hyper::Request")
+}
+
+/// Whether a method makes what the builder is for, as in
+/// `Client::builder().timeout(limit).build()`.
+pub fn builds(method: &str) -> bool {
+    matches!(method, "build" | "finish")
+}
 
 /// Web frameworks, by the first part of their names.
 const FRAMEWORKS: &[&str] = &[
@@ -1139,6 +1245,7 @@ mod tests {
             ("sql", "sqlx::query"),
             ("path", "std::fs::File::open"),
             ("shell", "std::process::Command::new"),
+            ("url", "reqwest::Client::get"),
         ];
         for sinks in SINKS {
             let (_, function) = kinds.iter().find(|(kind, _)| *kind == sinks.kind).unwrap();

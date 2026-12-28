@@ -466,6 +466,8 @@ enum MadeFrom {
     Call(NodeId),
     /// This call to a method gave it, but it is not the same value.
     Method(NodeId),
+    /// That method was `build`, and this is where its builder comes from.
+    Builder(Origins),
 }
 
 impl<'a> Sites<'a> {
@@ -821,6 +823,7 @@ impl<'a> Sites<'a> {
                 library::is_other_client(name)
                     || !self.project.is_own(name) && library::is_statement_type(owner)
             }),
+            MadeFrom::Builder(_) => false,
         });
         let start = start.and_then(|start| self.type_of(start));
         if is_other || start.is_some_and(|ty| is_other_type(&ty)) {
@@ -836,7 +839,7 @@ impl<'a> Sites<'a> {
                 {
                     false
                 }
-                MadeFrom::Method(_) => true,
+                MadeFrom::Method(_) | MadeFrom::Builder(_) => true,
                 MadeFrom::Call(node) => names(*node).all(|name| {
                     !name.contains("::")
                         || self.project.is_own(name)
@@ -928,7 +931,7 @@ impl<'a> Sites<'a> {
         let from = MadeBy {
             call: None,
             ty,
-            any_method: library::BUILDERS.contains(&last),
+            any_method: library::is_a_builder(ty),
         };
         self.comes_from(value, from)
     }
@@ -937,12 +940,17 @@ impl<'a> Sites<'a> {
         let names = &self.file().names;
         let tree = &self.file().tree;
         let origins = self.origins(value, wanted.any_method);
-        origins.iter().any(|origin| match origin {
+        let of_builders = origins.iter().filter_map(|origin| match origin {
+            MadeFrom::Builder(origins) => Some(origins),
+            _ => None,
+        });
+        let mut all = origins.iter().chain(of_builders.flat_map(|all| all.iter()));
+        all.any(|origin| match origin {
             MadeFrom::Type(ty) => {
                 let mut types = ty.with_target();
                 types.any(|ty| self.is_type(&ty.name, wanted.ty))
             }
-            MadeFrom::Method(_) => false,
+            MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
             MadeFrom::Call(node) => {
                 let mut names = names.globals(tree.name_node(*node)).iter();
                 names.any(|name| match wanted.call {
@@ -1004,7 +1012,14 @@ impl<'a> Sites<'a> {
             match is_method {
                 true => match any_method || is_same() {
                     true => todo.extend(first),
-                    false => found.push(MadeFrom::Method(step.node)),
+                    false => {
+                        found.push(MadeFrom::Method(step.node));
+                        if library::builds(self.name(step.node))
+                            && let Some(&builder) = first
+                        {
+                            found.push(MadeFrom::Builder(self.origins(builder, true)));
+                        }
+                    }
                 },
                 false => {
                     found.push(MadeFrom::Call(step.node));
