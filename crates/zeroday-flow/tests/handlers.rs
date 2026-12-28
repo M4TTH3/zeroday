@@ -182,3 +182,59 @@ fn the_entry_is_the_call_that_leads_to_the_sink() {
     assert_eq!(entries("let a = load(&p.name);"), [load("load(&p.name)")]);
     assert_eq!(entries("sqlx::query(&tidy(&p.name));"), [None]);
 }
+
+/// `http` has the same type for a request that comes in and one that goes out.
+#[test]
+fn requests_that_the_program_sends() {
+    let call = "fn start(r: R) { send(make(r)); }";
+    for body in ["Bytes", "Vec<u8>", "String", "&'static str"] {
+        let send = format!("fn send(r: &http::Request<{body}>) {{ sqlx::query(r.uri().path()); }}");
+        none_are_found(&[&format!("{send} {call}")]);
+        // Nobody calls these, so it is a framework that does.
+        let test = format!("#[test] {call}");
+        let router = "fn app(m: M) { m.insert(\"/\", send); }";
+        all_are_found(&[
+            &send,
+            &format!("{send} {test}"),
+            &format!("{send} {router}"),
+            &format!("#[http_component] {send}"),
+        ]);
+    }
+    none_are_found(&[
+        "fn send(r: hyper::Request<http_body_util::Full<Bytes>>) { sqlx::query(r.uri().path()); }",
+        "fn send(r: http::Request<reqwest::Body>) { sqlx::query(r.uri().path()); }",
+        // What is in the brackets does not count alone either.
+        "fn send(r: http::Request<axum::body::Bytes>) { sqlx::query(r.uri().path()); } fn f(r: R) { send(r); }",
+        "type Out = http::Request<Bytes>; fn send(r: &Out) { sqlx::query(r.uri().path()); } fn f(r: R) { send(r); }",
+        "type Body = Bytes; fn send(r: http::Request<Body>) { sqlx::query(r.uri().path()); } fn f(r: R) { send(r); }",
+        "impl C { fn send(&self, r: http::Request<Bytes>) { sqlx::query(r.uri().path()); } fn f(&self, r: R) { self.send(r); } }",
+    ]);
+    all_are_found(&[
+        // The body comes later here, as in HTTP/3 and WebSockets.
+        "async fn go(r: http::Request<()>, s: S) { sqlx::query(r.uri().path()); } fn f(s: S) { go(s.next(), s); }",
+        "fn f(s: S) { accept(s, |r: &http::Request<()>, x: X| { sqlx::query(r.uri().path()); }); }",
+        "fn go(r: http::Request<hyper::body::Incoming>) { sqlx::query(r.uri().path()); } fn f(r: R) { go(r); }",
+        "fn go(r: hyper::Request<hyper::Body>) { sqlx::query(r.uri().path()); } fn f(r: R) { go(r); }",
+        "fn go<B>(r: http::Request<B>) { sqlx::query(r.uri().path()); } fn f(r: R) { go(r); }",
+        "impl Service<Request<Bytes>> for App { fn call(&self, r: http::Request<Bytes>) { sqlx::query(r.uri().path()); } }
+            fn f(a: App, r: R) { a.call(r); }",
+        "fn go(r: tonic::Request<String>) { sqlx::query(&r.into_inner()); } fn f(r: R) { go(r); }",
+        "fn go(r: axum::extract::Request) { sqlx::query(r.uri().path()); } fn f(r: R) { go(r); }",
+    ]);
+}
+
+/// An answer has headers too. The caller knows whose they are.
+#[test]
+fn headers_of_an_answer() {
+    let read = "fn read(h: &http::HeaderMap) { sqlx::query(h.get(\"a\")); }";
+    all_are_found(&[
+        "fn list(h: axum::http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
+        read,
+        &format!("{read} fn list(r: HttpRequest) {{ read(r.headers()); }}"),
+        &format!("{read} fn list(h: http::HeaderMap) {{ read(&h); }}"),
+        &format!(
+            "{read} fn list(h: http::HeaderMap) {{ read(&h); }} fn f() {{ read(&ask().headers()); }}"
+        ),
+    ]);
+    none_are_found(&[&format!("{read} fn f() {{ read(ask().headers()); }}")]);
+}

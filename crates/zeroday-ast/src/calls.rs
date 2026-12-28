@@ -480,6 +480,27 @@ impl Calls {
         })
     }
 
+    /// The functions that others call by themselves, and do not only pass on as in
+    /// `list.map(f)`. `is_wanted` says which callers count. If a call can go to
+    /// several, each of them is in here.
+    pub fn called_directly(
+        &self,
+        project: &Project,
+        is_wanted: impl Fn(Place) -> bool,
+    ) -> HashSet<Place> {
+        let callers = self.functions.iter().filter(|from| is_wanted(from.place));
+        let targets = callers.flat_map(|from| {
+            let tree = &project.file(from.place.file).tree;
+            let is_call = |call: &&Call| {
+                let kind = tree.kind(call.node);
+                matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. })
+            };
+            from.calls.iter().filter(is_call)
+        });
+        let targets = targets.flat_map(|call| &call.found.functions);
+        targets.map(|&to| self.functions[to].place).collect()
+    }
+
     /// The shortest circle of calls through `start`. `follow` says which
     /// functions may be on the way.
     fn circle(&self, start: usize, follow: impl Fn(usize) -> bool) -> Option<Vec<Place>> {

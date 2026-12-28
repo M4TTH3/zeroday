@@ -941,6 +941,40 @@ pub fn is_from_a_visitor(ty: &str) -> bool {
     REQUESTS.contains(&name) && (is_known || framework.is_none()) || name == "Message" && is_known
 }
 
+/// Who has a value of a type from the `http` crate, which servers and clients
+/// share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HeldBy {
+    /// Only a client.
+    Client,
+    /// A server or a client.
+    Both,
+}
+
+/// `None` if the type is only for servers. `body` is the `T` of a `Request<T>`.
+pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
+    let ends = |full: &str| {
+        let (path, name) = full.rsplit_once("::").unwrap_or(("", full));
+        let package = path.split("::").next().unwrap_or_default();
+        (package.to_owned(), name.to_owned())
+    };
+    let (package, name) = ends(ty);
+    if !matches!(&*package, "" | "axum" | "http" | "hyper") {
+        return None;
+    }
+    if matches!(&*name, "HeaderMap" | "Uri") {
+        return Some(HeldBy::Both);
+    }
+    let (from, body) = ends(body.filter(|_| name == "Request")?);
+    match &*body {
+        "Empty" | "Full" => Some(HeldBy::Client),
+        "Body" if from == "reqwest" => Some(HeldBy::Client),
+        // The whole body is there. Most servers read it bit by bit.
+        "Bytes" | "String" | "Vec" | "str" => Some(HeldBy::Both),
+        _ => None,
+    }
+}
+
 /// Whether the last name of an input's type says that its data is from the server
 /// itself, whatever is in it.
 pub fn is_from_the_server(name: &str) -> bool {
