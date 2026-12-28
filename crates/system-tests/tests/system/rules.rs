@@ -34,6 +34,30 @@ fn layer_rule() {
 }
 
 #[test]
+fn a_decision_about_nothing_is_a_problem() {
+    let test = SystemTest::fixture("layers")
+        .rules("typo")
+        .file("tests/web.rs", "")
+        .file(
+            "src/bin/tool/main.rs",
+            "mod old; pub use old as older; macro_rules! old_log { () => {} }",
+        )
+        .file("src/bin/tool/old.rs", "pub enum Level { Low }");
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 0);
+    assert_eq!(
+        scan.problems(),
+        [
+            r#". in_files("src/handler") in rule typo matches nothing it could check. Is it a typo?"#,
+            r#". in_files("tests") in rule typo matches nothing it could check. Is it a typo?"#,
+            r#". layers("crate::bd") in rule typo matches nothing it could check. Is it a typo?"#,
+            r#". no_use("crate::bd") in rule typo matches nothing it could check. Is it a typo?"#,
+            r#". strict_layers("crate::sevrices") in rule typo matches nothing it could check. Is it a typo?"#,
+        ]
+    );
+}
+
+#[test]
 fn recursion_is_reported_once() {
     let test = SystemTest::fixture("recursion").rules("no-recursion");
     test.scan().assert_expected();

@@ -1,8 +1,9 @@
+use zeroday::plugins;
+use zeroday::rules::{self, Decision};
 use zeroday::sdk::{
     Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust, call,
     input_of_type, parse_to_number, web_request_params,
 };
-use zeroday::{plugins, rules};
 
 use crate::snippets::Snippets;
 
@@ -51,11 +52,36 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         UnwrapInTests,
         RawQuery,
         StripeInPayments,
-        Layers,
-        HandlerNames,
-        NoRecursion,
+        Decision::new("layers", "handlers must go through a service")
+            .why("docs/decisions/007-layers.md")
+            .strict_layers(["crate::handlers", "crate::services", "crate::db"]),
+        Decision::new(
+            "handler-names",
+            "types in src/handlers must end with Handler"
+        )
+        .type_names("Handler$")
+        .in_files("src/handlers"),
+        Decision::new("no-recursion", "recursion is not allowed, use a loop").no_recursion(),
+        Decision::new("typo", "this checks nothing")
+            .no_recursion()
+            .no_use("crate::bd")
+            .no_use("not_used_here")
+            // These are there, but nobody uses them.
+            .no_call("crate::old_log!")
+            .no_call("crate::old::Level::Low")
+            .no_use("crate::older")
+            .layers(["crate::handlers", "crate::bd"])
+            .strict_layers(["crate::handlers", "crate::sevrices"])
+            .in_files("src/handlers")
+            .in_files("src/handler")
+            .in_files("tests"),
         TellingRecursion,
-        CheckPermission,
+        Decision::new(
+            "check-permission",
+            "every handler has to check the permission"
+        )
+        .must_call("check_permission")
+        .in_files("src/handlers"),
         ApprovedOrders,
         NoDropTable,
         Broken,
@@ -204,57 +230,6 @@ impl Plugin for StripeInPayments {
     }
 }
 
-struct Layers;
-
-impl Plugin for Layers {
-    fn id(&self) -> &'static str {
-        "layers"
-    }
-
-    fn why(&self) -> Option<&'static str> {
-        Some("docs/decisions/007-layers.md")
-    }
-
-    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        if cx.path().starts_with("src/handlers") {
-            for usage in cx.uses_of("crate::db") {
-                out.report(usage, "handlers must go through a service");
-            }
-        }
-    }
-}
-
-struct HandlerNames;
-
-impl Plugin for HandlerNames {
-    fn id(&self) -> &'static str {
-        "handler-names"
-    }
-
-    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        for item in cx.types() {
-            if cx.path().starts_with("src/handlers") && !item.name().ends_with("Handler") {
-                out.report(item, "types in src/handlers must end with Handler");
-            }
-        }
-    }
-}
-
-struct NoRecursion;
-
-impl Plugin for NoRecursion {
-    fn id(&self) -> &'static str {
-        "no-recursion"
-    }
-
-    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
-        for circle in cx.call_loops() {
-            out.report(circle.first(), "recursion is not allowed, use a loop")
-                .route(&circle);
-        }
-    }
-}
-
 /// Puts whole files into its message.
 struct TellingRecursion;
 
@@ -268,24 +243,6 @@ impl Plugin for TellingRecursion {
         let all = files.collect::<Vec<_>>().join(" ");
         for circle in cx.call_loops() {
             out.report(circle.first(), all.clone()).route(&circle);
-        }
-    }
-}
-
-struct CheckPermission;
-
-impl Plugin for CheckPermission {
-    fn id(&self) -> &'static str {
-        "check-permission"
-    }
-
-    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        for function in cx.functions() {
-            if cx.path().starts_with("src/handlers")
-                && !cx.project().reaches(function, "check_permission")
-            {
-                out.report(function, "every handler has to check the permission");
-            }
         }
     }
 }

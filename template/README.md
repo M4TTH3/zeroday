@@ -21,14 +21,16 @@ This runs the rules listed in `src/main.rs`, and scans the code of the rules too
 
 ## Add a rule
 
+If your team decided something about its code, such as "no recursion", add a `Decision` to the list in `src/main.rs`. The README of zeroday shows what it can check. For anything else:
+
 1. Copy `src/rules/no_exit.rs` and change it.
 2. Add it to `src/rules/mod.rs`, and to the list in `src/main.rs`.
 3. Test it with `cargo test --manifest-path zeroday/Cargo.toml`.
 
-To see everything a rule can use:
+To see everything a rule or a `Decision` can use:
 
 ```bash
-cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday-sdk
+cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
 ```
 
 An AI agent can do this for you with [these instructions](.claude/skills/write-zeroday-rule/SKILL.md). Read them too if you want to ask the AI model, or try a rule on a bug you fixed.

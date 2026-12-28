@@ -9,7 +9,7 @@ use crate::support::SystemTest;
 
 #[test]
 fn output_format() {
-    let test = SystemTest::fixture("output_format").rules("unwrap,layers,no-recursion");
+    let test = SystemTest::fixture("output_format").rules("unwrap,raw-query,no-recursion");
     let scan = test.scan();
     assert_eq!(scan.exit_code, 0, "{}", scan.stderr);
     scan.assert_snapshot("output_format");

@@ -148,8 +148,7 @@ impl Texts for PlainTexts<'_> {
 
     fn read(&self, path: &str) -> Option<String> {
         match self.source.read(path) {
-            // A file with a few odd bytes is still searched.
-            Ok(bytes) => Some(String::from_utf8_lossy(&bytes?).into_owned()),
+            Ok(bytes) => Some(text_of(&bytes?)),
             Err(what) => {
                 let path = path.to_owned();
                 let mut problems = self.problems.lock().ok()?;
@@ -157,5 +156,33 @@ impl Texts for PlainTexts<'_> {
                 None
             }
         }
+    }
+}
+
+/// The text in a file. A few odd bytes are fine. Files from Windows can start
+/// with a mark, which also says if they use two bytes for each letter.
+fn text_of(bytes: &[u8]) -> String {
+    let (letter, rest): (fn([u8; 2]) -> u16, _) = match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => return String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => (u16::from_le_bytes, rest),
+        [0xFE, 0xFF, rest @ ..] => (u16::from_be_bytes, rest),
+        _ => return String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let letters = rest.as_chunks().0.iter().map(|&pair| letter(pair));
+    char::decode_utf16(letters)
+        .map(|letter| letter.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_from_windows_is_read() {
+        assert_eq!(text_of(b"\xFF\xFEd\0r\0"), "dr");
+        assert_eq!(text_of(b"\xFE\xFF\0d\0r"), "dr");
+        assert_eq!(text_of(b"\xEF\xBB\xBFdr"), "dr");
+        assert_eq!(text_of(b"dr\xFF"), "dr\u{FFFD}");
     }
 }

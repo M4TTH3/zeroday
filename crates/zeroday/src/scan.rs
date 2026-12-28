@@ -192,10 +192,10 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
 fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (rule, notes) in rules.iter().zip(notes) {
-        for (setting, name) in &notes.unused {
+        for (setting, value) in &notes.unused {
             let id = rule.id;
             problems.push(Problem::anywhere(format!(
-                "the setting {setting} of rule {id} names {name}, which nobody uses here"
+                "{setting}({value:?}) in rule {id} matches nothing it could check. Is it a typo?"
             )));
         }
         if notes.is_cut {

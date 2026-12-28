@@ -57,7 +57,7 @@ An issue looks like this:
 }
 ```
 
-- `id` comes from the rule, the file, the function name and the reported code. If a route goes into another function, the call that leads there and the function around it count too. It stays the same when the code moves in its file, and when only comments or formatting change.
+- `id` stays the same when the code moves in its file, and when only comments or formatting change. It changes with the rule, the file, the function name, the reported code, or the calls that lead to it.
 - `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
 - `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said. A step has a `path`, `line` and `code`, and sometimes a `note`, for example if zeroday had to guess.
 
@@ -74,27 +74,7 @@ In a git repo, every `.rs` file that git tracks, and new ones it does not ignore
 
 - **Test code**, which includes the folders `tests`, `benches` and `examples`, is read, but issues in it are dropped unless a rule asks for them. The manifest counts them as `skipped_in_tests`.
 - **Macros** such as `println!("{}", x.unwrap())` are read too, if what is inside looks like normal Rust.
-- **Anything that was not fully read** is listed in the manifest under `problems`. This includes broken code, links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through.
-
-## In CI
-
-With your own rules, run this from the top of your repo:
-
-```bash
-cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out --fail-on open
-```
-
-CI needs a copy of zeroday at the path in `zeroday/Cargo.toml`, and `ZERODAY_API_KEY`. Without the key, issues with a question are `untriaged`, and `--fail-on open` fails on them.
-
-With only the built in rules, `zeroday scan . --out zeroday-out --fail-on open` is enough. It also fails on every `unwrap()`.
-
-| Exit code | Meaning |
-|---|---|
-| 0 | Passed. Without `--fail-on`, issues do not fail a scan |
-| 1 | `--fail-on` found something |
-| 2 | An error, such as a rule that crashed. Do not trust the results |
-
-`--fail-on open` also counts `untriaged`, and `--fail-on needs_review` counts all three. Code that could not be read does not fail a scan, so look at `problems` if you scan code you do not trust.
+- **Anything that was not fully read** is listed in the manifest under `problems`. This includes broken code, symbolic links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through.
 
 ## What leaves your machine
 
@@ -110,29 +90,76 @@ Text that looks like a password or key is replaced first, in the results too. Wi
 
 Copy the [template](template) into your repo as a folder called `zeroday` and follow its README. Your rules are compiled into your own copy of the scanner. The list in its `src/main.rs` says which rules run, and you can remove the built in ones there.
 
-A rule is a small Rust type. This one says that only `src/payments` may use Stripe:
+### Check what your team decided
+
+Many rules need no code of their own. Add a `Decision` to the list, with a name and what people should do instead:
+
+```rust,no_run
+use zeroday::plugins;
+use zeroday::rules::{Decision, SqlInjection, Syntax};
+
+fn main() -> std::process::ExitCode {
+    zeroday::run(plugins![
+        SqlInjection,
+        Decision::new("no-database-in-handlers", "call a service instead")
+            .no_use("sqlx")
+            .no_use("crate::db")
+            .in_files("src/handlers"),
+        Decision::new("one-place-for-settings", "read settings in src/config")
+            .no_call("std::env::var")
+            .except_in("src/config"),
+        Decision::new("simple-loops", "use a for loop, which has an end")
+            .no_recursion()
+            .no_syntax(Syntax::Loop)
+            .no_syntax(Syntax::While),
+    ])
+}
+```
+
+| What you decided | How to check it |
+|---|---|
+| A library or module that some code may not use | `no_use("sqlx")`, or `no_use("crate::db")` for your own |
+| Which module may use which | `layers`, from top to bottom. None may use one above it. With `strict_layers`, only the one right below |
+| No recursion, `while`, `unsafe` and so on | `no_recursion`, `no_syntax` |
+| Functions, methods or macros nobody should call | `no_call("println!")` |
+| A function everybody has to call | `must_call("check_permission")` |
+| How things are named, and how long functions are | `type_names("Handler$")`, `function_names`, `max_function_lines` |
+| Text that should not be in some files | `no_text("DROP TABLE")` |
+
+`in_files("src/handlers")` and `except_in` say which files count. `why` links to the reason, and `with_tests` also checks test code.
+
+If a folder, a layer or a name that starts with `crate::` does not exist, the scan still passes, but the manifest says so under `problems`. A typo in the name of a library is not noticed.
+
+### Write a rule in Rust
+
+For anything else, a rule is a small Rust type. In this one, only functions that delete something have to check the permission:
 
 ```rust
-use zeroday::sdk::{Findings, Plugin, ProjectCx};
+use zeroday::sdk::{FileCx, Findings, Plugin};
 
-struct StripeInPayments;
+struct DeleteNeedsPermission;
 
-impl Plugin for StripeInPayments {
+impl Plugin for DeleteNeedsPermission {
     fn id(&self) -> &'static str {
-        "stripe-in-payments"
+        "delete-needs-permission"
     }
 
-    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
-        for usage in cx.uses_of("stripe") {
-            if !usage.file().starts_with("src/payments") {
-                out.report(usage, "only payments may use Stripe");
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        for function in cx.functions() {
+            let deletes = function.name().starts_with("delete_");
+            if deletes && !cx.project().reaches(function, "check_permission") {
+                out.report(function, "check the permission before you delete something");
             }
         }
     }
 }
 ```
 
-A rule can look at calls, imports, names, types, recursion, and plain text in any file. `cargo doc --open -p zeroday-sdk` shows everything.
+A rule can look at calls, imports, names, types, recursion, and plain text in any file. To see everything, also for a `Decision`:
+
+```bash
+cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
+```
 
 ### Follow data
 
@@ -182,6 +209,26 @@ A bad question could hide a real bug, so a new rule is **on trial** and cannot d
 Answers are saved in `~/.cache/zeroday`, and deleted after 30 days without use. A question is only asked again if the question, the model or the code changes. Comments and formatting do not count.
 
 `ZERODAY_MODEL` picks another version of the model, and `ZERODAY_API_URL` another address. The limits above were tested with `typesafe/jev-1.16`.
+
+## In CI
+
+With your own rules, run this from the top of your repo:
+
+```bash
+cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out --fail-on open
+```
+
+CI needs a copy of zeroday at the path in `zeroday/Cargo.toml`. If your rules ask the AI model, it also needs `ZERODAY_API_KEY`. Without it, those issues are `untriaged`, and `--fail-on open` fails on them. A `Decision` never asks.
+
+With only the built in rules, `zeroday scan . --out zeroday-out --fail-on open` is enough. It also fails on every `unwrap()`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Passed. Without `--fail-on`, issues do not fail a scan |
+| 1 | `--fail-on` found something |
+| 2 | An error, such as a rule that crashed. Do not trust the results |
+
+`--fail-on open` also counts `untriaged`, and `--fail-on needs_review` counts all three. Code that could not be read does not fail a scan, so look at `problems` if you scan code you do not trust.
 
 ## Working on zeroday
 

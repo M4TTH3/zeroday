@@ -15,7 +15,11 @@ If nothing in the code tells the bad from the good, it will not make a good rule
 
 ## 2. Write the rule
 
-Copy `zeroday/src/rules/no_exit.rs`, then add the new rule to `zeroday/src/rules/mod.rs` and `zeroday/src/main.rs`.
+Use a `Decision` from `zeroday::rules` if the rule bans something, or is about who may use what, a function everybody has to call, a name, or a length. It only needs an entry in `zeroday/src/main.rs`. `crates/zeroday/src/rules/decision.rs` in your copy of zeroday explains every check.
+
+Then go to step 3. If no commit broke the decision, only scan the repo. Look at `problems` in the manifest too, which lists folders, layers and names that do not exist.
+
+For anything else, copy `zeroday/src/rules/no_exit.rs`, then add the new rule to `zeroday/src/rules/mod.rs` and `zeroday/src/main.rs`.
 
 It may report too much, but it must not miss anything. Write the tests first, with `check(Rule).file(path, code).finds(count)`.
 
