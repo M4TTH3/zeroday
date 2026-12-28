@@ -147,6 +147,28 @@ fn the_route_starts_where_the_data_does() {
     let found = routes(code);
     let stops = found.routes[0].stops.iter();
     let lines = stops.map(|stop| tree.line(tree.node(stop.place.node).span.start));
-    // The call of `each`, what happens in there, and then the closure.
-    assert_eq!(lines.collect::<Vec<_>>(), [2, 7, 8, 3]);
+    // What happens in `each`, its call, and then the closure.
+    assert_eq!(lines.collect::<Vec<_>>(), [7, 8, 2, 3]);
+}
+
+/// Also if the middle is left out.
+#[test]
+fn a_long_route_shows_where_it_starts() {
+    for count in [0, 100] {
+        let more = |number| format!("let x = go(x, {number});\n");
+        let more: String = (0..count).map(more).collect();
+        let code = format!(
+            "fn a() {{ let x = outer();\n {more} sqlx::query(x); }}
+            fn outer() -> String {{ inner() }}
+            fn inner() -> String {{
+                read()
+            }}"
+        );
+        let tree = zeroday_rust::read(code.clone());
+        let found = routes(&code);
+        let stops = &found.routes[0].stops;
+        let first = tree.node(stops[0].place.node).span;
+        assert_eq!(tree.text(first), "read()", "{count}");
+        assert_eq!(stops.iter().any(|stop| stop.is_after_gap), count > 0);
+    }
 }

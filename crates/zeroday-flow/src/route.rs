@@ -53,7 +53,8 @@ pub struct Route {
 #[derive(Clone, Debug)]
 pub struct Trail(Arc<Steps>);
 
-/// Each stop, with what happens in the function that is called there.
+/// Each stop, with what happens in the function that is called there. If the first
+/// one has something inside, that is where the data comes from.
 #[derive(Debug)]
 struct Steps(Vec<(Stop, Option<Trail>)>);
 
@@ -133,9 +134,15 @@ impl Trail {
                 Part::Stop(stop) => found.push(stop),
                 Part::Trail(Trail(steps)) => {
                     let start = todo.len();
-                    for (stop, inside) in &steps.0 {
-                        todo.push(Part::Stop(*stop));
-                        todo.extend(inside.as_ref().map(Part::Trail));
+                    for (index, (stop, inside)) in steps.0.iter().enumerate() {
+                        let inside = inside.as_ref().map(Part::Trail);
+                        // For `let name = read();`, the data starts inside of `read`.
+                        let (first, second) = match (index, inside) {
+                            (0, Some(inside)) => (inside, Some(Part::Stop(*stop))),
+                            (_, inside) => (Part::Stop(*stop), inside),
+                        };
+                        todo.push(first);
+                        todo.extend(second);
                     }
                     if !is_backwards {
                         todo[start..].reverse();
