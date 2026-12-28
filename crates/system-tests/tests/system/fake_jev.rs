@@ -1,0 +1,114 @@
+//! A small local server that pretends to be Jev and counts questions.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+/// The key the tests use. It must never show up in a file.
+pub const KEY: &str = "test-key-for-the-fake-model";
+
+#[derive(Clone, Default)]
+pub struct FakeJev {
+    url: String,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    /// A question, a text that has to be in the request, and the answer.
+    answers: Vec<(&'static str, &'static str, f64)>,
+    is_down: bool,
+    requests: Vec<Value>,
+}
+
+impl FakeJev {
+    pub fn start() -> Self {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let jev = FakeJev {
+            url: format!("http://{}/", server.local_addr().unwrap()),
+            state: Arc::default(),
+        };
+        let worker = jev.clone();
+        std::thread::spawn(move || {
+            for stream in server.incoming().flatten() {
+                worker.reply(stream);
+            }
+        });
+        jev
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Later answers win over earlier ones.
+    pub fn answer(&self, question: &'static str, code: &'static str, answer: f64) {
+        let mut state = self.state.lock().unwrap();
+        state.answers.insert(0, (question, code, answer));
+    }
+
+    pub fn go_down(&self) {
+        self.state.lock().unwrap().is_down = true;
+    }
+
+    /// Everything that was asked so far.
+    pub fn requests(&self) -> Vec<Value> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    fn reply(&self, mut stream: TcpStream) {
+        let Some(request) = read_request(&mut stream) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        state.requests.push(request.clone());
+        let (status, body) = match state.is_down {
+            true => (401, json!({})),
+            false => (200, state.answer_to(&request)),
+        };
+        let body = body.to_string();
+        let length = body.len();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} x\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        );
+    }
+}
+
+impl State {
+    fn answer_to(&self, request: &Value) -> Value {
+        let seen = request["state"].to_string();
+        let names = request["questions"].as_object().unwrap().keys();
+        let answers: serde_json::Map<String, Value> = names
+            .map(|name| {
+                let fits = |(question, code, _): &&(&str, &str, f64)| {
+                    question == name && seen.contains(code)
+                };
+                let known = self.answers.iter().find(fits);
+                let (.., answer) = known.unwrap_or_else(|| panic!("no answer to {name}"));
+                (name.clone(), json!({ "noul": answer }))
+            })
+            .collect();
+        let model = format!("{}-20260101", request["model"].as_str().unwrap());
+        json!({ "model": model, "answers": answers })
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Value> {
+    let mut seen = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let size = stream.read(&mut buffer).ok().filter(|&size| size > 0)?;
+        seen.extend_from_slice(&buffer[..size]);
+        let text = String::from_utf8_lossy(&seen);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        assert!(head.contains(&format!("Bearer {KEY}")), "{head}");
+        if let Ok(json) = serde_json::from_str(body) {
+            return Some(json);
+        }
+    }
+}

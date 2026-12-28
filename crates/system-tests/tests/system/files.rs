@@ -131,10 +131,9 @@ fn sparse_checkout_is_listed() {
 #[test]
 fn file_in_a_merge_conflict_is_scanned_once() {
     let test = SystemTest::new().file("src/lib.rs", "fn a() {}\n");
-    let commit = |message| {
-        let who = ["-c", "user.name=test", "-c", "user.email=test@localhost"];
-        test.git(&[&who[..], &["commit", "--quiet", "-am", message]].concat());
-    };
+    test.git(&["config", "user.name", "test"]);
+    test.git(&["config", "user.email", "test@localhost"]);
+    let commit = |message| test.git(&["commit", "--quiet", "-am", message]);
     test.git(&["add", "."]);
     commit("one");
     test.git(&["checkout", "--quiet", "-b", "other"]);
@@ -143,9 +142,9 @@ fn file_in_a_merge_conflict_is_scanned_once() {
     test.git(&["checkout", "--quiet", "-"]);
     test.write("src/lib.rs", "fn c() {}\n");
     commit("three");
-    let mut merge = std::process::Command::new("git");
-    merge.arg("-C").arg(test.repo()).args(["merge", "other"]);
-    assert!(!merge.output().unwrap().status.success());
+    test.git_fails(&["merge", "other"]);
+    let conflict = fs::read_to_string(test.repo().join("src/lib.rs")).unwrap();
+    assert!(conflict.contains("<<<<<<<"), "{conflict}");
 
     test.write("src/lib.rs", ONE_UNWRAP);
     assert_eq!(test.scan().issues().len(), 1);

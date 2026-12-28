@@ -1,24 +1,27 @@
 use zeroday_ast::{FileId, Kind, Place, Project};
 
-use crate::text::{self, TextHit, Texts};
-use crate::{Code, Route};
+use crate::text::{self, TextHit};
+use crate::{Code, Route, Sources};
 
 /// The whole project, for rules that need more than one file.
 #[derive(Clone, Copy)]
 pub struct ProjectCx<'a> {
-    project: &'a Project,
-    texts: &'a dyn Texts,
+    sources: &'a Sources<'a>,
 }
 
 impl<'a> ProjectCx<'a> {
-    /// Only the scanner needs this.
-    pub fn new(project: &'a Project, texts: &'a dyn Texts) -> Self {
-        ProjectCx { project, texts }
+    #[doc(hidden)]
+    pub fn new(sources: &'a Sources<'a>) -> Self {
+        ProjectCx { sources }
+    }
+
+    fn project(self) -> &'a Project {
+        self.sources.project()
     }
 
     /// Every Rust file.
     pub fn files(self) -> impl Iterator<Item = FileCx<'a>> {
-        let files = self.project.files();
+        let files = self.project().files();
         files.map(move |(file, _)| FileCx { all: self, file })
     }
 
@@ -34,41 +37,65 @@ impl<'a> ProjectCx<'a> {
 
     /// Recursion. Each result is a circle of calls that leads back to its start.
     ///
-    /// Only sure calls are followed, such as `f()`, `Type::f()` and `self.f()`.
-    /// Recursion through `other.f()` can be missed.
+    /// Calls are followed if we know where they go. That is not the case for
+    /// `x.f()` when the type of `x` is not written down or is a trait.
     pub fn call_loops(self) -> Vec<Route<'a>> {
-        let circles = self.project.calls().loops().into_iter();
+        let circles = self.project().calls().loops().into_iter();
         circles
-            .map(|calls| Route::new(self.project, calls))
+            .map(|calls| Route::new(self.sources, calls))
             .collect()
     }
 
     /// Whether a function ends up calling something with this name, directly or
-    /// through other functions of the project.
+    /// through other functions of the project. It can miss calls, just like
+    /// [`ProjectCx::call_loops`]. Macros do not count.
+    ///
+    /// # Panics
+    ///
+    /// If `function` is not a function.
     pub fn reaches(self, function: Code<'a>, name: &str) -> bool {
         self.route_to(function, name).is_some()
     }
 
-    /// The calls that lead from a function to something with this name.
+    /// The calls that lead from a function to something with this name. Works
+    /// like [`ProjectCx::reaches`].
+    ///
+    /// # Panics
+    ///
+    /// If `function` is not a function.
     pub fn route_to(self, function: Code<'a>, name: &str) -> Option<Route<'a>> {
+        assert!(
+            matches!(function.kind(), Kind::Function { .. }),
+            "this is not a function: {}",
+            function.outline()
+        );
         let wanted = |place: Place| {
             let call = Code {
-                project: self.project,
+                sources: self.sources,
                 place,
             };
             call.is_named(name) || call.name() == name
         };
-        let calls = self.project.calls().find(function.place, wanted)?;
-        Some(Route::new(self.project, calls))
+        let find = || self.project().calls().leading_to(wanted);
+        let leads = self.sources.leads_to(name, find);
+        let calls = leads.get()?.route(function.place)?;
+        Some(Route::new(self.sources, calls))
     }
 
     /// Every place a text appears, in any kind of file.
     ///
-    /// `files` says which files, such as `migrations/*.sql` or `**/*.toml`.
-    /// `pattern` is a [regular expression](https://docs.rs/regex). A mistake in
-    /// either one is a panic, and shows up as a crashed rule.
+    /// `files` says which files, such as `migrations/*.sql`, or `**/*.toml` for
+    /// all folders. `pattern` is a [regular expression][1]. In it, `^` and `$`
+    /// are the ends of the whole file, or of a line after `(?m)`.
+    ///
+    /// # Panics
+    ///
+    /// If there is a mistake in `files` or `pattern`. The scan goes on with the
+    /// other rules, and fails at the end.
+    ///
+    /// [1]: https://docs.rs/regex/latest/regex/#syntax
     pub fn find_text(self, files: &str, pattern: &str) -> Vec<TextHit> {
-        text::find(self.project, self.texts, files, pattern)
+        text::find(self.sources, files, pattern)
     }
 }
 
@@ -87,15 +114,14 @@ impl<'a> FileCx<'a> {
 
     /// Its path from the top of the project, such as `src/main.rs`.
     pub fn path(self) -> &'a str {
-        &self.all.project.file(self.file).path
+        &self.all.project().file(self.file).path
     }
 
     /// The whole file as code. Use this for anything unusual.
     pub fn code(self) -> Code<'a> {
-        let project = self.all.project;
-        let node = project.file(self.file).tree.root();
+        let node = self.all.project().file(self.file).tree.root();
         Code {
-            project,
+            sources: self.all.sources,
             place: Place {
                 file: self.file,
                 node,
@@ -103,8 +129,7 @@ impl<'a> FileCx<'a> {
         }
     }
 
-    /// Every call to a method with this name, such as `unwrap`. This goes by
-    /// name only, because the type is often not known.
+    /// Every `x.name()`, whatever the type of `x` is.
     pub fn method_calls(self, name: &str) -> Vec<Code<'a>> {
         self.find(|code| matches!(code.kind(), Kind::MethodCall { .. }) && code.name() == name)
     }
@@ -114,6 +139,9 @@ impl<'a> FileCx<'a> {
     ///
     /// The end of the full name has to match, so `query` finds it too. Start
     /// with `crate::` for a function of your own project.
+    ///
+    /// `Store::clean` also finds `x.clean()`, but only if somebody wrote down
+    /// that `x` is a `Store`. Use [`FileCx::method_calls`] to find all of them.
     pub fn calls(self, name: &str) -> Vec<Code<'a>> {
         self.find(|code| {
             matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. })
@@ -121,8 +149,8 @@ impl<'a> FileCx<'a> {
         })
     }
 
-    /// Every use of a macro, such as `println`. Names work like in
-    /// [`FileCx::calls`].
+    /// Every use of a macro, such as `println`, without the `!`. Names work like
+    /// in [`FileCx::calls`].
     pub fn macros(self, name: &str) -> Vec<Code<'a>> {
         self.find(|code| matches!(code.kind(), Kind::Macro { .. }) && code.is_named(name))
     }
@@ -130,19 +158,31 @@ impl<'a> FileCx<'a> {
     /// Every place that uses a library or module, such as `stripe` or
     /// `crate::db`, with or without an import line.
     ///
-    /// What comes in through an import is reported at the import only.
+    /// The start of the full name has to match. What comes in through an import
+    /// is reported at the import only.
     pub fn uses_of(self, name: &str) -> Vec<Code<'a>> {
-        let project = self.all.project;
+        let project = self.all.project();
         let names = &project.file(self.file).names;
         self.find(|code| {
-            matches!(
-                code.kind(),
-                Kind::Path { .. } | Kind::NamedType { .. } | Kind::Import { .. }
-            ) && !names.is_through_import(code.place.node)
-                && code
-                    .full_names()
-                    .iter()
-                    .any(|full| project.name_starts_with(full, name))
+            let (Kind::Path { segments, .. }
+            | Kind::NamedType { segments, .. }
+            | Kind::Import { path: segments, .. }) = code.kind()
+            else {
+                return false;
+            };
+            if names.is_through_import(code.place.node) {
+                return false;
+            }
+            // In `load()` after `use crate::db::*`, nobody wrote `crate::db`.
+            let written: Vec<&str> = segments.iter().map(|&part| code.text_of(part)).collect();
+            let written = written.join("::");
+            let was_left_out = |full: &str| {
+                let start = full.strip_suffix(written.as_str());
+                let start = start.and_then(|start| start.strip_suffix("::"));
+                start.is_some_and(|start| project.name_starts_with(start, name))
+            };
+            let mut all = names.globals(code.place.node).iter();
+            all.any(|full| project.name_starts_with(full, name) && !was_left_out(full))
         })
     }
 
@@ -161,18 +201,8 @@ impl<'a> FileCx<'a> {
         self.code().inside().filter(|&code| wanted(code)).collect()
     }
 
-    /// Whether some code is only compiled for tests.
-    pub fn is_test_code(self, code: Code<'a>) -> bool {
-        code.is_test()
-    }
-
-    /// The type of a value, or `None` if nobody wrote it down.
-    pub fn type_of(self, code: Code<'a>) -> Option<zeroday_ast::Type> {
-        code.type_of()
-    }
-
-    /// Like [`ProjectCx::reaches`].
-    pub fn reaches(self, function: Code<'a>, name: &str) -> bool {
-        self.all.reaches(function, name)
+    /// Every comment, from top to bottom. `//` starts a new one on each line.
+    pub fn comments(self) -> Vec<TextHit> {
+        text::comments(self.all.sources, self.file)
     }
 }

@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
+use zeroday_triage::Status;
 
-use crate::issue::{Status, is_id};
-use crate::scan::{Problem, Report};
+use crate::issue::is_id;
+use crate::scan::{Problem, Questions, Report, RuleInfo};
 
 /// Goes up when a change would break programs that read the output.
 const FORMAT: u32 = 1;
@@ -33,6 +34,8 @@ struct Manifest<'a> {
     files_scanned: usize,
     counts: BTreeMap<Status, usize>,
     skipped_in_tests: usize,
+    questions: &'a Questions,
+    rules: &'a [RuleInfo],
     issues: Vec<&'a str>,
     problems: &'a [Problem],
 }
@@ -100,6 +103,8 @@ impl OutputFolder {
             files_scanned: report.files_scanned,
             counts: report.counts(),
             skipped_in_tests: report.skipped_in_tests,
+            questions: &report.questions,
+            rules: &report.rules,
             issues: report.issues.iter().map(|issue| &*issue.id).collect(),
             problems: &report.problems,
         };

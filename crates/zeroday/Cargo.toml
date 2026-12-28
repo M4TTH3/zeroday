@@ -10,6 +10,7 @@ publish.workspace = true
 zeroday-ast.workspace = true
 zeroday-rust.workspace = true
 zeroday-sdk.workspace = true
+zeroday-triage.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true

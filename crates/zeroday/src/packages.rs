@@ -1,57 +1,335 @@
-//! Finds the Rust packages in a project, to know what `crate` means in a file.
+//! Finds the Rust packages in a project, to know what `crate` and the names of
+//! other packages mean in a file.
 
-use zeroday_ast::Package;
+use std::collections::{HashMap, HashSet};
+
+use toml::{Table, Value};
+use zeroday_ast::{Package, clean_path};
+
+use crate::scan::Problem;
+
+/// The packages of a project, and what is wrong with them.
+#[derive(Default)]
+pub struct Found {
+    pub packages: Vec<Package>,
+    pub problems: Vec<Problem>,
+}
 
 /// Reads every `Cargo.toml`. `read` gives the text of a file.
 pub fn find<'a>(
     paths: impl Iterator<Item = &'a String>,
     read: impl Fn(&str) -> Option<String>,
-) -> Vec<Package> {
-    paths
-        .filter_map(|path| {
-            let folder = path.strip_suffix("Cargo.toml")?;
-            if !folder.is_empty() && !folder.ends_with('/') {
-                return None;
-            }
-            Some(Package {
+) -> Found {
+    let mut found = Found::default();
+    let mut manifests = Vec::new();
+    for path in paths {
+        let Some(folder) = path.strip_suffix("Cargo.toml") else {
+            continue;
+        };
+        if !folder.is_empty() && !folder.ends_with('/') {
+            continue;
+        }
+        let Some(text) = read(path) else {
+            continue;
+        };
+        match text.parse() {
+            Ok(table) => manifests.push(Manifest {
                 folder: folder.trim_end_matches('/').to_owned(),
-                name: name(&read(path)?)?,
-            })
-        })
-        .collect()
+                table,
+            }),
+            Err(_) => found.problems.push(Problem {
+                path: path.clone(),
+                what: "is not valid, so names in this package can be wrong".to_owned(),
+            }),
+        }
+    }
+    // The package at the top gets its own name first.
+    manifests.sort_by_cached_key(|one| (one.folder.len(), one.folder.clone()));
+    let all = Manifests::of(&manifests);
+    for manifest in &manifests {
+        found.problems.extend(manifest.problems());
+        found.packages.extend(all.package(manifest));
+    }
+    found
 }
 
-/// The name code uses for a package. `my-app` is `my_app` in code.
-fn name(manifest: &str) -> Option<String> {
-    let manifest: toml::Table = manifest.parse().ok()?;
-    let name = |table: &str| manifest.get(table)?.get("name")?.as_str();
-    let name = name("lib").or(name("package"))?;
-    Some(name.replace('-', "_"))
+/// A `Cargo.toml`.
+struct Manifest {
+    folder: String,
+    table: Table,
+}
+
+/// Parts of a package that can have files of their own, and what the modules in
+/// them start with.
+const TARGETS: [(&str, &str); 4] = [
+    ("bin", "bin"),
+    ("test", "tests"),
+    ("bench", "benches"),
+    ("example", "examples"),
+];
+
+impl Manifest {
+    /// What code calls this package. `my-app` is `my_app` in code.
+    fn name(&self) -> Option<String> {
+        let name = |table: &str| self.table.get(table)?.get("name")?.as_str();
+        // Without `[package]` it only lists other packages.
+        self.table.get("package")?;
+        Some(in_code(name("lib").or(name("package"))?))
+    }
+
+    /// Files where a program or library starts, with the name of each.
+    fn starts(&self) -> Vec<(String, String)> {
+        let text = |table: &Value, key: &str| Some(table.get(key)?.as_str()?.to_owned());
+        let mut starts = Vec::new();
+        if let Some(path) = self.table.get("lib").and_then(|lib| text(lib, "path")) {
+            starts.push((path, String::new()));
+        }
+        if let Some(path) = self.table.get("package").and_then(|own| text(own, "build")) {
+            starts.push((path, "build".to_owned()));
+        }
+        for (key, folder) in TARGETS {
+            let targets = self.table.get(key).and_then(Value::as_array);
+            for target in targets.into_iter().flatten() {
+                if let (Some(path), Some(name)) = (text(target, "path"), text(target, "name")) {
+                    starts.push((path, format!("{folder}::{}", in_code(&name))));
+                }
+            }
+        }
+        starts
+    }
+
+    fn problems(&self) -> Vec<Problem> {
+        let starts = self.starts().into_iter();
+        let odd = starts.filter(|(path, _)| !path.ends_with(".rs"));
+        odd.map(|(path, _)| Problem {
+            path: match self.folder.is_empty() {
+                true => "Cargo.toml".to_owned(),
+                false => format!("{}/Cargo.toml", self.folder),
+            },
+            what: format!("uses {path}, which is not a .rs file, so it was not scanned"),
+        })
+        .collect()
+    }
+
+    /// Everything this package depends on. Later ones replace earlier ones.
+    fn dependencies(&self) -> impl Iterator<Item = (&String, &Value)> {
+        let targets = self.table.get("target").and_then(Value::as_table);
+        let kinds = ["dev-dependencies", "build-dependencies", "dependencies"];
+        kinds.into_iter().flat_map(move |kind| {
+            let targets = targets.into_iter().flat_map(Table::values);
+            let special = targets.filter_map(move |target| target.get(kind));
+            let all = special.chain(self.table.get(kind));
+            all.filter_map(Value::as_table).flatten()
+        })
+    }
+}
+
+/// All packages, with what they call each other.
+struct Manifests<'a> {
+    all: &'a [Manifest],
+    /// The full name of the package in each folder.
+    names: HashMap<&'a str, String>,
+}
+
+/// Where a dependency leads.
+enum Source {
+    /// A folder of the project.
+    Folder(String),
+    /// A package from somewhere else.
+    Outside(String),
+}
+
+impl<'a> Manifests<'a> {
+    fn of(all: &'a [Manifest]) -> Self {
+        let mut manifests = Manifests {
+            all,
+            names: HashMap::new(),
+        };
+        // A package here can have the same name as one from somewhere else. They
+        // are not the same, so ours gets another name.
+        let mut taken: HashSet<String> = ["std", "core", "alloc", "proc_macro", "test"]
+            .map(str::to_owned)
+            .into();
+        for manifest in all {
+            for (key, value) in manifest.dependencies() {
+                if let Source::Outside(name) = manifests.source(manifest, key, value) {
+                    taken.insert(name);
+                }
+            }
+        }
+        for manifest in all {
+            let Some(name) = manifest.name() else {
+                continue;
+            };
+            let is_top = manifest.folder.is_empty();
+            let name = match taken.insert(name.clone()) || is_top {
+                true => name,
+                false => format!("{}/{name}", manifest.folder),
+            };
+            manifests.names.insert(&manifest.folder, name);
+        }
+        manifests
+    }
+
+    fn package(&self, manifest: &Manifest) -> Option<Package> {
+        let name = self.names.get(manifest.folder.as_str())?.clone();
+        let mut others = HashMap::new();
+        let own = manifest.name()?;
+        if own != name {
+            others.insert(own, name.clone());
+        }
+        for (key, value) in manifest.dependencies() {
+            let target = match self.source(manifest, key, value) {
+                Source::Folder(folder) => self.names.get(folder.as_str()).cloned(),
+                Source::Outside(name) => Some(name),
+            };
+            let key = in_code(key);
+            match target {
+                Some(target) if target != key => others.insert(key, target),
+                _ => others.remove(&key),
+            };
+        }
+        Some(Package {
+            folder: manifest.folder.clone(),
+            name,
+            others,
+            starts: manifest.starts(),
+        })
+    }
+
+    /// Where a line such as `key = { path = "../a" }` leads.
+    fn source(&self, manifest: &Manifest, key: &str, value: &Value) -> Source {
+        let (mut manifest, mut value) = (manifest, value);
+        if value.get("workspace").is_some()
+            && let Some((workspace, shared)) = self.workspace_value(manifest, key)
+        {
+            (manifest, value) = (workspace, shared);
+        }
+        let text = |name: &str| value.get(name).and_then(Value::as_str);
+        if let Some(path) = text("path")
+            && let Some(folder) = clean_path(&format!("{}/{path}", manifest.folder))
+        {
+            return Source::Folder(folder);
+        }
+        Source::Outside(in_code(text("package").unwrap_or(key)))
+    }
+
+    /// The same line in the closest `[workspace.dependencies]` above.
+    fn workspace_value(&self, manifest: &Manifest, key: &str) -> Option<(&'a Manifest, &'a Value)> {
+        let is_above = |other: &&Manifest| {
+            let rest = manifest.folder.strip_prefix(other.folder.as_str());
+            rest.is_some_and(|rest| {
+                other.folder.is_empty() || matches!(rest.chars().next(), None | Some('/'))
+            })
+        };
+        let above = self.all.iter().rev().filter(is_above);
+        let workspace = above
+            .into_iter()
+            .find(|other| other.table.contains_key("workspace"))?;
+        let value = workspace
+            .table
+            .get("workspace")?
+            .get("dependencies")?
+            .get(key)?;
+        Some((workspace, value))
+    }
+}
+
+fn in_code(name: &str) -> String {
+    name.replace('-', "_")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn found(files: &[(&str, &str)]) -> Found {
+        let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
+        find(paths.iter(), |path| {
+            let file = files.iter().find(|(own, _)| *own == path)?;
+            Some(file.1.to_owned())
+        })
+    }
+
     #[test]
     fn packages_have_a_folder_and_a_name() {
-        let paths = [
-            "Cargo.toml",
-            "a/Cargo.toml",
-            "b/Cargo.toml",
-            "my-Cargo.toml",
+        let found = found(&[
+            ("Cargo.toml", "[workspace]"),
+            ("a/Cargo.toml", "[package]\nname = \"my-app\""),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\n[lib]\nname = \"core_b\"",
+            ),
+            ("my-Cargo.toml", "[package]\nname = \"no\""),
+        ]);
+        let names = found.packages.iter().map(|p| (&*p.folder, &*p.name));
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            [("a", "my_app"), ("b", "core_b")]
+        );
+    }
+
+    #[test]
+    fn dependencies_can_have_another_name() {
+        let found = found(&[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"app\"
+                [workspace.dependencies]\nshared = { path = \"libs/shared\" }
+                [dependencies]\npay = { package = \"stripe-rust\", version = \"1\" }
+                sqlx = \"0.8\"\nour-db = { path = \"db\" }
+                [dev-dependencies]\nsqlx = { path = \"fake\" }",
+            ),
+            (
+                "db/Cargo.toml",
+                "[package]\nname = \"db\"\n[target.'cfg(unix)'.dependencies]\nshared.workspace = true",
+            ),
+            (
+                "libs/shared/Cargo.toml",
+                "[package]\nname = \"shared-code\"",
+            ),
+            ("fake/Cargo.toml", "[package]\nname = \"sqlx\""),
+            ("other/Cargo.toml", "[package]\nname = \"std\""),
+            ("other/db/Cargo.toml", "[package]\nname = \"db\""),
+        ]);
+        let names: Vec<_> = found.packages.iter().map(|p| &*p.name).collect();
+        let expected = [
+            "app",
+            "db",
+            "fake/sqlx",
+            "other/std",
+            "other/db/db",
+            "shared_code",
         ];
-        let paths: Vec<String> = paths.map(str::to_owned).to_vec();
-        let found = find(paths.iter(), |path| {
-            let text = match path {
-                "Cargo.toml" => "[workspace]",
-                "a/Cargo.toml" => "[package]\nname = \"my-app\"",
-                "b/Cargo.toml" => "[package]\nname = \"b\"\n[lib]\nname = \"core_b\"",
-                _ => "[package]\nname = \"no\"",
-            };
-            Some(text.to_owned())
-        });
-        let found: Vec<_> = found.iter().map(|p| (&*p.folder, &*p.name)).collect();
-        assert_eq!(found, [("a", "my_app"), ("b", "core_b")]);
+        assert_eq!(names, expected);
+        let others = |index: usize| {
+            let others = found.packages[index].others.iter();
+            let mut others: Vec<_> = others.map(|(a, b)| (&**a, &**b)).collect();
+            others.sort();
+            others
+        };
+        assert_eq!(others(0), [("our_db", "db"), ("pay", "stripe_rust")]);
+        assert_eq!(others(1), [("shared", "shared_code")]);
+        assert_eq!(others(2), [("sqlx", "fake/sqlx")]);
+    }
+
+    #[test]
+    fn programs_can_start_anywhere() {
+        let found = found(&[(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\n[lib]\npath = \"src/lib.txt\"
+            [[bin]]\nname = \"my-tool\"\npath = \"tool.rs\"",
+        )]);
+        let starts = &found.packages[0].starts;
+        assert_eq!(starts[0], ("src/lib.txt".to_owned(), String::new()));
+        assert_eq!(starts[1], ("tool.rs".to_owned(), "bin::my_tool".to_owned()));
+        assert_eq!(found.problems.len(), 1);
+        assert!(found.problems[0].what.contains("src/lib.txt"));
+    }
+
+    #[test]
+    fn a_broken_manifest_is_a_problem() {
+        let found = found(&[("a/Cargo.toml", "[package")]);
+        assert_eq!(found.problems[0].path, "a/Cargo.toml");
     }
 }

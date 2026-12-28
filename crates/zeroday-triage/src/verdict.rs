@@ -1,0 +1,130 @@
+use serde::Serialize;
+use zeroday_sdk::{Limits, Question, Trust};
+
+use crate::Answers;
+
+/// What should happen with an issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Report it.
+    Open,
+    /// Nobody is sure yet, so a person or an agent should look.
+    NeedsReview,
+    /// A false alarm.
+    Dismissed,
+    /// There was a question about it, and no answer. Treated like `Open`.
+    Untriaged,
+}
+
+impl Status {
+    /// Every status.
+    pub const ALL: [Status; 4] = [
+        Status::Open,
+        Status::NeedsReview,
+        Status::Dismissed,
+        Status::Untriaged,
+    ];
+
+    /// The name used in the output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Status::Open => "open",
+            Status::NeedsReview => "needs_review",
+            Status::Dismissed => "dismissed",
+            Status::Untriaged => "untriaged",
+        }
+    }
+}
+
+/// Turns answers into a status.
+///
+/// A finding is only dismissed if every question says so. If they disagree,
+/// somebody has to look.
+pub fn status(questions: &[Question], answers: &Answers, limits: Limits, trust: Trust) -> Status {
+    let mut sureness = Vec::new();
+    for question in questions {
+        let Some(&yes) = answers.get(question.name()) else {
+            return Status::Untriaged;
+        };
+        // How sure Jev is that this is a false alarm.
+        sureness.push(match question.safe_answer() {
+            true => yes,
+            false => 1.0 - yes,
+        });
+    }
+    if sureness.iter().all(|&sure| sure >= limits.dismiss) {
+        match trust {
+            Trust::Trusted => Status::Dismissed,
+            Trust::Trial => Status::NeedsReview,
+        }
+    } else if sureness.iter().all(|&sure| sure <= limits.report) {
+        Status::Open
+    } else {
+        Status::NeedsReview
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(answers: &[(&str, f64)], trust: Trust) -> Status {
+        let questions = [Question::new("a", "", true), Question::new("b", "", false)];
+        let answers = answers.iter().map(|&(name, p)| (name.to_owned(), p));
+        let count = answers.len();
+        let limits = Limits::new();
+        status(
+            &questions[..count.max(1)],
+            &answers.collect(),
+            limits,
+            trust,
+        )
+    }
+
+    #[test]
+    fn one_answer_is_compared_with_the_limits() {
+        for (answer, expected) in [
+            (1.0, Status::Dismissed),
+            (0.8, Status::Dismissed),
+            (0.79, Status::NeedsReview),
+            (0.31, Status::NeedsReview),
+            (0.3, Status::Open),
+            (0.0, Status::Open),
+        ] {
+            assert_eq!(with(&[("a", answer)], Trust::Trusted), expected, "{answer}");
+        }
+    }
+
+    #[test]
+    fn trial_never_dismisses() {
+        assert_eq!(with(&[("a", 1.0)], Trust::Trial), Status::NeedsReview);
+        assert_eq!(with(&[("a", 0.0)], Trust::Trial), Status::Open);
+    }
+
+    #[test]
+    fn all_answers_have_to_agree() {
+        // For question b, a no means that it is safe.
+        let both = |a, b| with(&[("a", a), ("b", b)], Trust::Trusted);
+        assert_eq!(both(0.9, 0.1), Status::Dismissed);
+        assert_eq!(both(0.9, 0.9), Status::NeedsReview);
+        assert_eq!(both(0.1, 0.9), Status::Open);
+        assert_eq!(both(0.9, 0.5), Status::NeedsReview);
+    }
+
+    #[test]
+    fn missing_answer_is_untriaged() {
+        assert_eq!(with(&[], Trust::Trusted), Status::Untriaged);
+        assert_eq!(
+            with(&[("a", 0.9), ("x", 0.1)], Trust::Trusted),
+            Status::Untriaged
+        );
+    }
+
+    #[test]
+    fn names_match_the_json() {
+        for status in Status::ALL {
+            assert_eq!(serde_json::to_value(status).unwrap(), status.name());
+        }
+    }
+}

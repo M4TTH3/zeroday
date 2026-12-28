@@ -24,16 +24,28 @@
 //! For anything the methods here do not cover, [`Code::kind`] gives direct
 //! access to the tree. [`Code::outline`] shows what the tree of some code looks
 //! like.
+//!
+//! The `zeroday` crate has all of this as `zeroday::sdk`, so a rule only needs
+//! that one. Test it with `zeroday::check`.
 
 mod code;
 mod context;
+mod example;
 mod findings;
+mod limits;
 mod plugin;
+#[doc(hidden)]
+pub mod secrets;
+mod sources;
 mod text;
 
 pub use code::{Code, Route};
 pub use context::{FileCx, ProjectCx};
-pub use findings::{Finding, Findings, Question, Spot, Step};
-pub use plugin::Plugin;
+pub use example::Example;
+pub use findings::{Finding, Findings, Found, Question, Spot, Step};
+pub use limits::Limits;
+pub use plugin::{Plugin, Trust};
+#[doc(hidden)]
+pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
-pub use zeroday_ast::{Kind, Literal, NodeId, Type};
+pub use zeroday_ast::{Kind, Literal, NodeId, Span, Type};

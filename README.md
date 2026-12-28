@@ -5,13 +5,13 @@ A static analysis tool for Rust. It reads your code without running it and write
 Most tools like this either miss bugs or drown you in false alarms. zeroday splits the job:
 
 1. **Rules** look for anything suspicious. They are plain Rust code, and they may report too much.
-2. **A cheap AI model** answers yes or no questions about each issue and clears the false alarms. Answers are saved, so nothing is asked twice.
+2. **A cheap AI model** answers a yes or no question about each find and clears the false alarms. Answers are saved, so nothing is asked twice.
 
-**Status:** early. Rules work, and you can write your own. The AI step comes next, and then following data through code.
+**Status:** early. Rules and the AI step work, and you can write your own. Following data through code comes next.
 
 ## Try it
 
-You need git, Rust 1.95 or newer, and a C compiler. With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you all three. With direnv, run `direnv allow` once instead.
+You need git, Rust 1.95 or newer, and a C compiler. With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you Rust and the compiler. With direnv, run `direnv allow` once instead.
 
 ```bash
 cargo install --path crates/zeroday
@@ -21,13 +21,19 @@ cargo install --path crates/zeroday
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-This runs the one built in rule, which reports `unwrap()`. It is mostly useful as an example.
+This runs the one built in rule, which reports every `unwrap()`. It is mostly an example. The point is to write your own.
 
 ## Write your own rules
+
+Copy the [template](template) into your repo as a folder called `zeroday` and follow its README. Your rules are compiled into your own copy of the scanner.
 
 A rule is a small Rust type. This one says that only `src/payments` may use Stripe:
 
 ```rust
+use zeroday::sdk::{Findings, Plugin, ProjectCx};
+
+struct StripeInPayments;
+
 impl Plugin for StripeInPayments {
     fn id(&self) -> &'static str {
         "stripe-in-payments"
@@ -43,13 +49,34 @@ impl Plugin for StripeInPayments {
 }
 ```
 
-To start, copy the [template](template) into your repo as a folder called `zeroday` and follow its README. Your rules are compiled into your own copy of the scanner.
-
 A rule can look at calls, imports, names, types, recursion, and plain text in any file. `cargo doc --open -p zeroday-sdk` shows everything.
+
+## Ask the AI model
+
+Some false alarms need judgment. A rule can add a question to what it reports:
+
+```rust,ignore
+out.report(call, "unwrap can crash while serving a request")
+    .dismiss_if_yes("guarded", "Does `function` make sure that the value in `matched` is present?");
+```
+
+The model is [Jev](https://docs.typesafe.ai), reached through [OpenRouter](https://openrouter.ai). To use it, set a key:
+
+```bash
+export ZERODAY_API_KEY=...
+```
+
+It answers with a number from 0 for no to 1 for yes. At 0.8 or more the issue above is dismissed, and at 0.3 or less it stays open. Anything between needs a review. A rule can be stricter.
+
+A bad question could hide a real bug, so a new rule is **on trial** and cannot dismiss anything. To trust it, give it examples of real bugs and safe code, and run `check-questions`. The template explains how.
+
+**What is sent:** the reported code, the function around it and the constants that function uses, all without comments. For files that are not Rust, the 20 lines above and below. Text that looks like a password or key is replaced first, in the results too. Nothing is sent with `--no-triage`, without a key, or for rules without questions.
+
+Answers are saved in `~/.cache/zeroday`. The same code is only asked about again when it changes.
 
 ## What you get
 
-```
+```text
 zeroday-out/
   manifest.json    the summary, with a list of all issues
   issues/          one file for each issue
@@ -70,18 +97,16 @@ An issue looks like this:
 }
 ```
 
-- `id` stays the same when the code around the issue changes. It changes when the reported code, its function or its file does.
-- `function` is the function around the code, with its type and modules. It is empty at the top of a file.
-- `why` and `route` are only there if the rule gives them. They hold the reason for the rule, and the calls that lead to the issue.
+- `id` stays the same when the code around the issue changes. It changes with the reported code itself, its function name or its file.
+- `function` is empty for code outside of functions.
+- `why`, `route` and `answers` are only there if the rule has them. They hold the reason for the rule, the calls that lead to the issue, and what the model said.
 
 | Status | Meaning |
 |---|---|
 | `open` | Should be fixed |
-| `untriaged` | There is a question about it that nobody answered yet |
-| `needs_review` | The AI model was not sure, so somebody should look |
+| `untriaged` | The rule has a question, but nobody answered it. Treat it as open |
+| `needs_review` | The model was not sure, or the rule is on trial, so somebody should look |
 | `dismissed` | A false alarm |
-
-The last two only appear once the AI step is built.
 
 ## What is scanned
 
@@ -93,8 +118,10 @@ In a git repo, every `.rs` file that git tracks, and new ones it does not ignore
 
 ## In CI
 
+With your own rules, run this from the top of your repo:
+
 ```bash
-zeroday scan . --out /tmp/zeroday-out --fail-on open
+cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out --fail-on open
 ```
 
 | Exit code | Meaning |
@@ -112,16 +139,17 @@ zeroday scan . --out /tmp/zeroday-out --fail-on open
 | `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
 | `crates/zeroday-rust` | Turns Rust code into that tree |
 | `crates/zeroday-sdk` | What rules are written with |
+| `crates/zeroday-triage` | Asks the AI model, and saves its answers |
 | `crates/zeroday` | The program: finds files, runs rules, writes results |
-| `crates/system-tests` | Runs the whole program on small repos |
+| `crates/system-tests` | Runs the whole program on small repos, with a fake AI model |
 
 ```bash
 cargo test
 ```
 
-The system tests matter most. Each has a small repo in `crates/system-tests/tests/fixtures`, where a note says what should be found on that line:
+The system tests matter most. Many scan a small repo from `crates/system-tests/tests/fixtures`, where a note says what should be found on that line:
 
-```rust
+```rust,ignore
 id.unwrap() // expect: unwrap
 ```
 
@@ -129,4 +157,10 @@ A missing issue fails the test, and so does one without a note. If you change th
 
 ```bash
 UPDATE_SNAPSHOTS=1 cargo test output_format
+```
+
+After a change to what the model gets to see, try the real one on 55 small examples. This needs a key and costs less than a cent:
+
+```bash
+RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests -- check-questions
 ```

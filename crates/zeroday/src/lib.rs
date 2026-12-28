@@ -17,18 +17,25 @@
 //! 1. `files` finds the files.
 //! 2. `scan` reads them.
 //! 3. `engine` runs the rules.
-//! 4. `issue` gives each finding a steady ID.
-//! 5. `output` writes the results.
+//! 4. `zeroday-triage` asks an AI model which findings are false alarms.
+//! 5. `issue` gives each finding a steady ID.
+//! 6. `output` writes the results.
+//!
+//! `questions` and `fix` try out rules, and are not part of a scan.
 
 mod check;
 mod cli;
 mod engine;
 mod files;
+mod fix;
+mod git;
 mod issue;
 mod output;
 mod packages;
+mod questions;
 pub mod rules;
 mod scan;
+mod settings;
 
 pub use check::{Check, check};
 pub use cli::run;
@@ -41,3 +48,8 @@ macro_rules! plugins {
         Vec::from([$(Box::new($rule) as Box<dyn $crate::sdk::Plugin>),*])
     };
 }
+
+/// Tests the code in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct Readme;

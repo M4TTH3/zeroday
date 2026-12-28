@@ -1,0 +1,41 @@
+//! Clears false alarms by asking a small AI model called Jev.
+//!
+//! Jev answers yes or no questions with a number from 0 to 1. [`Triage`] takes
+//! each finding through these steps:
+//!
+//! 1. `evidence` collects the code Jev needs to see.
+//! 2. `request` turns it into a question, always in the same form.
+//! 3. `cache` looks for a saved answer.
+//! 4. `jev` asks, if there is none.
+//! 5. `verdict` turns the number into a status.
+
+mod cache;
+mod evidence;
+mod jev;
+mod print;
+mod queue;
+mod request;
+mod triage;
+mod verdict;
+
+pub use cache::Cache;
+pub use evidence::Evidence;
+pub use jev::Jev;
+pub use request::{Answers, Request};
+pub use triage::{Case, Triage, Triaged, Verdict};
+pub use verdict::Status;
+
+/// Something that answers questions. [`Jev`] is the real one.
+pub trait Judge: Sync {
+    /// Asks all questions in a request.
+    fn ask(&self, request: &Request) -> Result<Answers, Failure>;
+}
+
+/// Why there is no answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// What went wrong.
+    pub what: String,
+    /// Whether every other question would fail too, as with a wrong key.
+    pub is_final: bool,
+}

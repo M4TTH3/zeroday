@@ -1,6 +1,6 @@
 use zeroday::sdk::{FileCx, Findings, Plugin};
 
-/// Only `main.rs` may stop the program.
+/// Only `src/main.rs` may stop the program.
 pub struct NoExit;
 
 impl Plugin for NoExit {
@@ -9,7 +9,7 @@ impl Plugin for NoExit {
     }
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        if cx.path().ends_with("main.rs") {
+        if cx.path() == "src/main.rs" {
             return;
         }
         for call in cx.calls("std::process::exit") {

@@ -8,6 +8,21 @@
     "untriaged": 0
   },
   "skipped_in_tests": 0,
+  "questions": {
+    "asked": 0,
+    "saved": 0
+  },
+  "rules": [
+    {
+      "id": "unwrap"
+    },
+    {
+      "id": "layers"
+    },
+    {
+      "id": "no-recursion"
+    }
+  ],
   "issues": [
     "unwrap-8532686e68d7d37f9cf8d29e39d283bf"
   ],

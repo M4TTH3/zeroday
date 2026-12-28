@@ -1,0 +1,237 @@
+//! Writes code in one fixed layout.
+//!
+//! The layout does not depend on how the code was formatted, and comments are
+//! left out. So Jev is not asked again when only those change, and a comment
+//! cannot talk Jev into anything.
+
+use std::ops::Range;
+
+use zeroday_ast::{Span, Tree};
+use zeroday_sdk::secrets;
+
+/// Writes the code in `span`. The code in `marked` gets `>>>` and `<<<` around
+/// it.
+pub fn print(tree: &Tree, span: Span, marked: Option<Span>, secrets: &[Range<usize>]) -> String {
+    let tokens = tree.tokens(span);
+    let inside = marked.map(|marked| tree.tokens(marked)).unwrap_or_default();
+    let mut printer = Printer::default();
+    let mut hidden_to = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        let range = token.start as usize..token.end as usize;
+        if range.end <= hidden_to {
+            continue; // Part of a secret that was already replaced.
+        }
+        // A comma before a closing bracket comes and goes with line breaks.
+        let next = tokens.get(index + 1).map(|next| tree.text(*next));
+        let is_extra = tree.text(*token) == "," && matches!(next, Some(")" | "]" | "}" | ">"));
+        if !is_extra {
+            let text = secrets::hide(tree.source(), range, secrets);
+            let secret = secrets.iter().find(|s| s.contains(&(token.start as usize)));
+            hidden_to = secret.map_or(hidden_to, |secret| secret.end);
+            // Nobody but us may write a mark.
+            let text = text.replace(">>>", "> > >").replace("<<<", "< < <");
+            printer.token(&text, next, inside.first() == Some(token));
+        }
+        if inside.last() == Some(token) {
+            // A statement ends with a new line, which goes after the mark.
+            let end = printer.text.trim_end().len();
+            printer.text.insert_str(end, "<<<");
+        }
+    }
+    printer.text.trim_end().to_owned()
+}
+
+#[derive(Default)]
+struct Printer {
+    text: String,
+    /// The brackets we are in.
+    open: Vec<String>,
+    last: String,
+    /// Whether a value could end here. Tells `a - b` from `f(-b)`.
+    after_value: bool,
+    /// Whether the last sign belongs to what follows, as in `-b`.
+    is_prefix: bool,
+    /// Whether we are between the `|` of a closure.
+    in_closure: bool,
+    /// Whether we are in the brackets of `#[...]`, by how many are open.
+    attribute: Option<usize>,
+}
+
+impl Printer {
+    fn token(&mut self, token: &str, next: Option<&str>, is_marked: bool) {
+        let closes = matches!(token, ")" | "]" | "}");
+        if closes {
+            self.open.pop();
+        }
+        if token == "}" && self.last != "{" {
+            self.new_line();
+        }
+        if self.wants_space(token) && !self.text.ends_with([' ', '\n']) && !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        if is_marked {
+            self.text.push_str(">>>");
+        } else if self.text.ends_with(">>") && token.starts_with('>') {
+            self.text.push(' '); // `Vec<Vec<Vec<u8>>>` must not look like a mark.
+        }
+        self.text.push_str(token);
+        if matches!(token, "(" | "[" | "{") {
+            if token == "[" && self.last == "#" || self.last == "!" && self.attribute.is_some() {
+                self.attribute = Some(self.open.len());
+            }
+            self.open.push(token.to_owned());
+        }
+
+        let was_value = self.after_value;
+        self.is_prefix = !was_value && matches!(token, "-" | "*" | "&" | "!" | "&&")
+            || matches!(token, "#" | "$" | "'");
+        if token == "|" {
+            self.is_prefix = !was_value && !self.in_closure;
+            self.in_closure = self.is_prefix;
+        }
+        self.after_value = is_value(token);
+        self.last = token.to_owned();
+
+        let in_block = self.open.last().is_none_or(|bracket| bracket == "{");
+        // Each arm of a `match` gets its own line.
+        let line = self.text.rsplit('\n').next().unwrap_or_default();
+        let ends_arm = token == "," && in_block && (line.contains("=>") || line.trim() == "},");
+        let stays = matches!(next, Some("," | ";" | ")" | "]" | "." | "?" | "else" | "}"));
+        let ends_attribute = token == "]" && self.attribute == Some(self.open.len());
+        if ends_attribute {
+            self.attribute = None;
+        }
+        if token == "{" && next != Some("}")
+            || (token == ";" && in_block || ends_arm) && next != Some("}")
+            || token == "}" && in_block && !stays
+            || ends_attribute
+        {
+            self.new_line();
+        }
+    }
+
+    fn new_line(&mut self) {
+        if !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        let depth = self.open.iter().filter(|bracket| *bracket == "{").count();
+        self.text.push_str(&"    ".repeat(depth));
+    }
+
+    fn wants_space(&self, token: &str) -> bool {
+        let last = self.last.as_str();
+        if self.is_prefix
+            || matches!(
+                token,
+                "," | ";" | "." | ")" | "]" | "?" | ":" | "::" | ".." | "..="
+            )
+            || matches!(last, "(" | "[" | "." | "::" | "<" | ".." | "..=")
+        {
+            return false;
+        }
+        match token {
+            "(" | "[" => !self.after_value && last != "!" && last != ">",
+            "!" => !self.after_value,
+            "<" => !self.after_value && last != "impl",
+            ">" => false,
+            "}" => last != "{",
+            "|" => !self.in_closure,
+            _ => true,
+        }
+    }
+}
+
+/// Whether a value can end with this token.
+fn is_value(token: &str) -> bool {
+    const KEYWORDS: [&str; 20] = [
+        "as", "break", "const", "dyn", "else", "fn", "for", "if", "impl", "in", "let", "loop",
+        "match", "move", "mut", "ref", "return", "static", "where", "while",
+    ];
+    let is_word = token.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '"' | '\''));
+    is_word && !KEYWORDS.contains(&token) || matches!(token, ")" | "]" | "?" | "}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all(code: &str) -> String {
+        let tree = zeroday_rust::read(code.to_owned());
+        assert_eq!(tree.unread(), [], "{code}");
+        let span = tree.node(tree.root()).span;
+        print(&tree, span, None, &secrets::find(code))
+    }
+
+    #[test]
+    fn looks_like_normal_code() {
+        let code = r#"#[get("/a")]
+pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<User, Error> {
+    let x: [u8; 4] = [-1, *y, !z, a - b, a * b];
+    if !cache.contains_key(&id) && x[0] <= 4 {
+        return Err(Error::new("a, b {id}"));
+    } else {
+        println!("{}", 'a');
+    }
+    let y = <Id as Show<u8>>::show(&id);
+    match f(id)? {
+        Some(n) if n > 5 => Point {
+            x: 1, y: 2
+        },
+        _ => {}
+    };
+    list.iter().map(|x| x + 1).filter(|&(a, _)| a == 1 || true);
+    for i in 0..10 {
+        x += i as u8;
+    }
+    Ok(cache.get(&id).unwrap().clone())
+}"#;
+        assert_eq!(all(code), code.replace("n > 5", "n> 5"));
+    }
+
+    #[test]
+    fn formatting_and_comments_do_not_matter() {
+        let one = "fn f(a: u8, b: u8) -> u8 { x.get(a, b).unwrap() // safe\n }";
+        let two = "/// Safe.\nfn f(\n    a: u8,\n    b: u8,\n) -> u8 {\n    x\n        .get(a, /* yes */ b)\n        .unwrap()\n}";
+        assert_eq!(all(one), all(two));
+    }
+
+    /// Marks the last place that has this text.
+    fn marked(code: &str, text: &str) -> String {
+        let tree = zeroday_rust::read(code.to_owned());
+        let start = code.rfind(text).unwrap() as u32;
+        let end = start + text.len() as u32;
+        let span = tree.node(tree.root()).span;
+        print(&tree, span, Some(Span { start, end }), &[])
+    }
+
+    #[test]
+    fn exact_spot_is_marked() {
+        assert_eq!(
+            marked("fn f() { a.unwrap(); a.unwrap(); }", "a.unwrap()"),
+            "fn f() {\n    a.unwrap();\n    >>>a.unwrap()<<<;\n}"
+        );
+    }
+
+    #[test]
+    fn marks_do_not_change_the_lines() {
+        assert_eq!(
+            marked("fn f() { let a = 1; let b = 2; b }", "let b = 2;"),
+            "fn f() {\n    let a = 1;\n    >>>let b = 2;<<<\n    b\n}"
+        );
+    }
+
+    #[test]
+    fn code_cannot_write_a_mark() {
+        let result = all("fn f(x: A<B<C<D<u8>>>>) { g(\">>>a<<<\"); a << b >> c; }");
+        assert!(
+            !result.contains(">>>") && !result.contains("<<<"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn secrets_are_hidden() {
+        let result = all("fn f() { let password = \"Winter2024!\"; }");
+        assert!(result.contains("password = \"<hidden, 11"), "{result}");
+    }
+}

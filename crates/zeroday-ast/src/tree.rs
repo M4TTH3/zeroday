@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::Kind;
 
 /// The number of a node in its [`Tree`].
@@ -29,8 +31,19 @@ pub struct Node {
     pub span: Span,
     /// The node around it. Only the whole file has none.
     pub parent: Option<NodeId>,
-    /// Children that `kind` has no place for, such as attributes.
-    pub extra: Vec<NodeId>,
+    /// Which list of extra children it has. Most nodes have the empty one.
+    extra: u32,
+}
+
+/// Words in front of a definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Marks {
+    /// `pub`, but not `pub(crate)`.
+    pub public: bool,
+    /// `async fn`
+    pub asynchronous: bool,
+    /// `unsafe fn`, `unsafe impl` or `unsafe trait`
+    pub not_safe: bool,
 }
 
 /// A part of the file that could not be fully read.
@@ -55,6 +68,10 @@ pub enum Why {
     TooSlow,
     /// The code loads more code from a file that is not a `.rs` file.
     OtherFile,
+    /// The file of a `mod name;` is not in the project.
+    NotFound,
+    /// There are far too many imports to look up every name.
+    TooManyNames,
 }
 
 /// Longer signatures are cut off.
@@ -68,9 +85,13 @@ const MAX_SIGNATURE: usize = 4000;
 pub struct Tree {
     text: String,
     nodes: Vec<Node>,
+    extras: Vec<Vec<NodeId>>,
+    marks: HashMap<NodeId, Marks>,
+    generics: HashMap<NodeId, Vec<Span>>,
     root: NodeId,
     line_starts: Vec<u32>,
     tokens: Vec<Span>,
+    comments: Vec<Span>,
     bodies: Vec<Span>,
     tests: Vec<Span>,
     unread: Vec<Unread>,
@@ -97,6 +118,26 @@ impl Tree {
         &self.node(id).kind
     }
 
+    /// Children that the kind has no place for, such as attributes.
+    pub fn extra(&self, id: NodeId) -> &[NodeId] {
+        &self.extras[self.node(id).extra as usize]
+    }
+
+    /// The words in front of a definition.
+    pub fn marks(&self, id: NodeId) -> Marks {
+        self.marks.get(&id).copied().unwrap_or_default()
+    }
+
+    /// The `T` in `fn f<T>()`.
+    pub fn generics(&self, id: NodeId) -> &[Span] {
+        self.generics.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every comment, from top to bottom.
+    pub fn comments(&self) -> &[Span] {
+        &self.comments
+    }
+
     /// The text of a span.
     pub fn text(&self, span: Span) -> &str {
         &self.text[span.start as usize..span.end as usize]
@@ -121,14 +162,30 @@ impl Tree {
 
     /// Calls `visit` with every direct child.
     pub fn each_child(&self, id: NodeId, visit: &mut dyn FnMut(NodeId)) {
-        let node = self.node(id);
-        node.extra.iter().for_each(|&child| visit(child));
-        node.kind.each_child(visit);
+        self.extra(id).iter().for_each(|&child| visit(child));
+        self.kind(id).each_child(visit);
     }
 
     /// The nodes around this one, from the inside out.
     pub fn around(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         std::iter::successors(self.node(id).parent, |&id| self.node(id).parent)
+    }
+
+    /// The smallest node that has a span in it.
+    pub fn node_at(&self, span: Span) -> NodeId {
+        let mut found = self.root;
+        loop {
+            let mut next = None;
+            self.each_child(found, &mut |child| {
+                if self.node(child).span.contains(span) {
+                    next = Some(child);
+                }
+            });
+            match next {
+                Some(child) => found = child,
+                None => return found,
+            }
+        }
     }
 
     /// Whether this is exactly `self`.
@@ -152,16 +209,20 @@ impl Tree {
         self.line_starts.partition_point(|&start| start <= byte)
     }
 
+    /// The words and signs in a span, without spaces and comments. A text such
+    /// as `"a b"` is one token.
+    pub fn tokens(&self, span: Span) -> &[Span] {
+        let first = self.tokens.partition_point(|t| t.start < span.start);
+        let count = self.tokens[first..].partition_point(|t| t.end <= span.end);
+        &self.tokens[first..first + count]
+    }
+
     /// The code in a form that stays the same when only its formatting, its
     /// comments or the inside of a body changes. Used to recognise a finding.
     pub fn signature(&self, span: Span) -> String {
         let mut result = String::new();
-        let first = self.tokens.partition_point(|t| t.start < span.start);
         let mut skip_to = 0;
-        for &token in self.tokens[first..]
-            .iter()
-            .take_while(|t| t.end <= span.end)
-        {
+        for &token in self.tokens(span) {
             if token.start < skip_to {
                 continue;
             }
@@ -243,7 +304,11 @@ impl Tree {
 #[derive(Default)]
 pub struct TreeBuilder {
     nodes: Vec<Node>,
+    extras: Vec<Vec<NodeId>>,
+    marks: HashMap<NodeId, Marks>,
+    generics: HashMap<NodeId, Vec<Span>>,
     tokens: Vec<Span>,
+    comments: Vec<Span>,
     bodies: Vec<Span>,
     tests: Vec<Span>,
     unread: Vec<Unread>,
@@ -258,17 +323,42 @@ impl TreeBuilder {
             kind,
             span,
             parent: None,
-            extra: Vec::new(),
+            extra: 0,
         });
         id
     }
 
     /// Adds children that the node's kind has no place for.
     pub fn attach(&mut self, id: NodeId, extra: Vec<NodeId>) {
+        if extra.is_empty() {
+            return;
+        }
         for &child in &extra {
             self.nodes[child.0 as usize].parent = Some(id);
         }
-        self.nodes[id.0 as usize].extra.extend(extra);
+        if self.extras.is_empty() {
+            self.extras.push(Vec::new()); // The list for all nodes without any.
+        }
+        let list = &mut self.nodes[id.0 as usize].extra;
+        if *list == 0 {
+            *list = self.extras.len() as u32;
+            self.extras.push(Vec::new());
+        }
+        self.extras[*list as usize].extend(extra);
+    }
+
+    /// Notes the words in front of a definition.
+    pub fn mark(&mut self, id: NodeId, marks: Marks) {
+        if marks != Marks::default() {
+            self.marks.insert(id, marks);
+        }
+    }
+
+    /// Notes the names of type parameters.
+    pub fn generics(&mut self, id: NodeId, names: Vec<Span>) {
+        if !names.is_empty() {
+            self.generics.insert(id, names);
+        }
     }
 
     /// The kind of a node that was already added.
@@ -286,6 +376,11 @@ impl TreeBuilder {
         self.tokens.push(span);
     }
 
+    /// Adds a comment. They have to come in order.
+    pub fn comment(&mut self, span: Span) {
+        self.comments.push(span);
+    }
+
     /// Adds the body of a function, type or block. They have to come in order.
     pub fn body(&mut self, span: Span) {
         self.bodies.push(span);
@@ -301,17 +396,38 @@ impl TreeBuilder {
         self.unread.push(unread);
     }
 
+    /// How many parts could not be fully read so far.
+    pub fn unread_count(&self) -> usize {
+        self.unread.len()
+    }
+
+    /// Forgets the parts after the first `count`.
+    pub fn forget_unread(&mut self, count: usize) {
+        self.unread.truncate(count);
+    }
+
     /// Finishes the tree. `root` is the node for the whole file.
-    pub fn finish(self, root: NodeId, text: String) -> Tree {
+    pub fn finish(mut self, root: NodeId, text: String) -> Tree {
+        if self.extras.is_empty() {
+            self.extras.push(Vec::new());
+        }
+        // A project can have millions of nodes, so the spare room adds up.
+        self.nodes.shrink_to_fit();
+        self.tokens.shrink_to_fit();
+        self.bodies.shrink_to_fit();
         let line_starts = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1))
             .collect();
         Tree {
             text,
             nodes: self.nodes,
+            extras: self.extras,
+            marks: self.marks,
+            generics: self.generics,
             root,
             line_starts,
             tokens: self.tokens,
+            comments: self.comments,
             bodies: self.bodies,
             tests: self.tests,
             unread: self.unread,

@@ -1,0 +1,23 @@
+[package]
+name = "zeroday-triage"
+description = "Asks a small AI model which findings are false alarms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeroday-ast.workspace = true
+zeroday-sdk.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+zeroday-rust.workspace = true
+
+[lints]
+workspace = true

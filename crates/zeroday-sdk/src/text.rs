@@ -1,8 +1,15 @@
+use std::ops::Range;
+
 use globset::GlobBuilder;
 use regex::Regex;
-use zeroday_ast::{Project, Span};
+use zeroday_ast::{FileId, Place, Span};
 
-/// Files as plain text. The scanner reads them only when a rule asks.
+use crate::code::shorten;
+use crate::findings::place_name;
+use crate::{Code, Sources, secrets};
+
+/// Files as plain text.
+#[doc(hidden)]
 pub trait Texts: Sync {
     /// The paths of all files in the project.
     fn paths(&self) -> &[String];
@@ -11,14 +18,18 @@ pub trait Texts: Sync {
     fn read(&self, path: &str) -> Option<String>;
 }
 
-/// A place where a text was found.
+/// A piece of text, such as a comment or a match in a settings file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextHit {
     pub(crate) file: String,
     pub(crate) line: usize,
     pub(crate) matched: String,
-    pub(crate) whole_line: String,
+    /// The same without secrets, cut off if it is long.
+    pub(crate) shown: String,
+    pub(crate) function: String,
+    pub(crate) signature: String,
     pub(crate) is_test: bool,
+    pub(crate) range: Range<usize>,
 }
 
 impl TextHit {
@@ -38,7 +49,7 @@ impl TextHit {
     }
 }
 
-pub fn find(project: &Project, texts: &dyn Texts, files: &str, pattern: &str) -> Vec<TextHit> {
+pub fn find(sources: &Sources, files: &str, pattern: &str) -> Vec<TextHit> {
     let glob = GlobBuilder::new(files)
         // `a/*.sql` does not go into folders of `a`. `a/**/*.sql` does.
         .literal_separator(true)
@@ -48,28 +59,89 @@ pub fn find(project: &Project, texts: &dyn Texts, files: &str, pattern: &str) ->
     let pattern = Regex::new(pattern).unwrap_or_else(|error| panic!("bad text pattern: {error}"));
 
     let mut hits = Vec::new();
-    for path in texts.paths().iter().filter(|path| glob.is_match(path)) {
-        let Some(text) = texts.read(path) else {
+    for path in sources.texts().paths().iter().filter(|p| glob.is_match(p)) {
+        let Some(text) = sources.texts().read(path) else {
             continue;
         };
-        let code = project.find(path);
-        let (mut line, mut counted) = (1, 0);
-        for found in pattern.find_iter(&text) {
-            line += text[counted..found.start()].matches('\n').count();
-            counted = found.start();
-            let start = text[..found.start()].rfind('\n').map_or(0, |at| at + 1);
-            let span = Span {
-                start: found.start() as u32,
-                end: found.end() as u32,
-            };
-            hits.push(TextHit {
-                is_test: code.is_some_and(|code| code.is_test_at(span)),
-                file: path.clone(),
-                line,
-                matched: found.as_str().to_owned(),
-                whole_line: text[start..].lines().next().unwrap_or("").to_owned(),
-            });
+        let mut found = pattern
+            .find_iter(&text)
+            .map(|found| found.range())
+            .peekable();
+        if found.peek().is_none() {
+            continue;
         }
+        let file = File {
+            path,
+            text: &text,
+            secrets: &secrets::find(&text),
+            code: sources.project().find(path).map(|file| (sources, file)),
+        };
+        hits.extend(file.hits(found));
     }
     hits
+}
+
+pub fn comments(sources: &Sources, id: FileId) -> Vec<TextHit> {
+    let code = sources.project().file(id);
+    let file = File {
+        path: &code.path,
+        text: code.tree.source(),
+        secrets: sources.secrets(id),
+        code: Some((sources, id)),
+    };
+    let comments = code.tree.comments().iter();
+    file.hits(comments.map(|c| c.start as usize..c.end as usize))
+        .collect()
+}
+
+struct File<'a> {
+    path: &'a str,
+    text: &'a str,
+    secrets: &'a [Range<usize>],
+    /// The same file as a tree, if it is Rust.
+    code: Option<(&'a Sources<'a>, FileId)>,
+}
+
+impl File<'_> {
+    /// Turns places into hits. They have to be in order.
+    fn hits(&self, places: impl Iterator<Item = Range<usize>>) -> impl Iterator<Item = TextHit> {
+        let (mut line, mut counted) = (1, 0);
+        places.map(move |range| {
+            line += self.text[counted..range.start].matches('\n').count();
+            counted = range.start;
+            let around = self.code.map(|(sources, file)| {
+                let tree = &sources.project().file(file).tree;
+                let node = tree.node_at(Span {
+                    start: range.start as u32,
+                    end: range.end as u32,
+                });
+                let place = Place { file, node };
+                Code { sources, place }
+            });
+            TextHit {
+                file: self.path.to_owned(),
+                line,
+                matched: self.text[range.clone()].to_owned(),
+                shown: shorten(self.text, range.clone(), self.secrets),
+                function: around.map_or(String::new(), place_name),
+                signature: line_around(self.text, range.start, self.secrets),
+                is_test: around.is_some_and(Code::is_test),
+                range,
+            }
+        })
+    }
+}
+
+/// The line around a match, without the spaces that come and go with layout. A
+/// new match on another line does not change it, so it is good for an ID.
+fn line_around(text: &str, at: usize, secrets: &[Range<usize>]) -> String {
+    /// How much to look at on each side. Some files are one endless line.
+    const MAX_LENGTH: usize = 2_000;
+
+    let first = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    let last = text[at..].find('\n').map_or(text.len(), |end| at + end);
+    let start = text.floor_char_boundary(first.max(at.saturating_sub(MAX_LENGTH)));
+    let end = text.floor_char_boundary(last.min(at + MAX_LENGTH));
+    let line = secrets::hide(text, start..end, secrets);
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }

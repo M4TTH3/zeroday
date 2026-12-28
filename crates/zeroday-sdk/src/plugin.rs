@@ -1,4 +1,4 @@
-use crate::{FileCx, Findings, ProjectCx};
+use crate::{Example, FileCx, Findings, Limits, ProjectCx};
 
 /// A rule. Implement `check_file`, `check_project` or both.
 ///
@@ -25,4 +25,34 @@ pub trait Plugin: Send + Sync {
     fn why(&self) -> Option<&'static str> {
         None
     }
+
+    /// How sure the AI model has to be. Only for rules with questions.
+    fn limits(&self) -> Limits {
+        Limits::new()
+    }
+
+    /// Whether the AI model may dismiss findings of this rule.
+    ///
+    /// A new rule is on trial. It cannot dismiss anything yet, because a bad
+    /// question would hide real bugs.
+    fn trust(&self) -> Trust {
+        Trust::Trial
+    }
+
+    /// Real bugs and safe code, to see if the questions work. The command
+    /// `check-questions` tries them.
+    fn examples(&self) -> Vec<Example> {
+        Vec::new()
+    }
+}
+
+/// Whether the AI model may dismiss findings of a rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// What it would dismiss goes to `needs_review`.
+    Trial,
+    /// It may dismiss. Only choose this when `check-questions` dismissed none
+    /// of your examples of real bugs, and there are plenty of them. Each question
+    /// needs at least one.
+    Trusted,
 }

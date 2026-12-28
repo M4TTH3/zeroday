@@ -3,10 +3,12 @@ use crate::{NodeId, Span};
 /// What a piece of code is.
 ///
 /// Every language is translated into these, so a rule works on all of them.
-/// Before adding a kind, check that it also means something in Python and
-/// JavaScript. If it does not, leave it as `Other`.
 ///
-/// Names are spans. Use [`Tree::text`](crate::Tree::text) to read them.
+/// `Code::at` turns a [`NodeId`] into code, and `Code::text_of` turns a [`Span`],
+/// such as a name or sign, into text. Words such as `pub` and `async` are not in
+/// here, see `Code::is_public` and the like.
+// Before adding a kind, check that it also means something in Python and
+// JavaScript. If it does not, leave it as `Other`.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 #[allow(missing_docs, reason = "the examples explain most of them")]
@@ -34,12 +36,15 @@ pub enum Kind {
         result: Option<NodeId>,
         body: Option<NodeId>,
     },
-    /// One parameter of a function or closure.
+    /// One parameter of a function or closure, also `self`. With `mutable` the
+    /// function can change a value of its caller, as in `list: &mut Vec<u8>`.
     Param {
         pattern: NodeId,
         ty: Option<NodeId>,
+        mutable: bool,
     },
-    /// A struct, enum or class. Its parts are `FieldDef` or `Variant`.
+    /// A struct, enum or class. The parts of an enum are `Variant`, and those
+    /// of the others `FieldDef`.
     TypeDef {
         name: Span,
         parts: Vec<NodeId>,
@@ -77,7 +82,8 @@ pub enum Kind {
         ty: Option<NodeId>,
         value: Option<NodeId>,
     },
-    /// `#[route("/")]` in Rust, or a decorator.
+    /// `#[route("/")]` in Rust, or a decorator. It is a child of what it is
+    /// written above.
     Attribute {
         path: NodeId,
         args: Vec<NodeId>,
@@ -150,7 +156,8 @@ pub enum Kind {
     },
 
     // Expressions
-    /// A variable or a longer name such as `sqlx::query`.
+    /// A variable or a longer name such as `sqlx::query`. In `::sqlx::query` the
+    /// first part is empty.
     Path {
         segments: Vec<Span>,
         types: Vec<NodeId>,
@@ -190,7 +197,7 @@ pub enum Kind {
         of: NodeId,
         index: NodeId,
     },
-    /// A list or tuple.
+    /// `[a, b]` or `(a, b)`
     List {
         items: Vec<NodeId>,
     },
@@ -213,8 +220,8 @@ pub enum Kind {
         value: NodeId,
         ty: NodeId,
     },
-    /// `x?`, which leaves the function on an error.
-    Try {
+    /// `x?`, which leaves the function if `x` is an error.
+    OrReturn {
         value: NodeId,
     },
     Await {
@@ -231,9 +238,11 @@ pub enum Kind {
     },
 
     // Patterns
-    /// Creates a variable. `inner` is set for `name @ pattern`.
+    /// Creates a variable. `mutable` is set for `mut name`, and `inner` for
+    /// `name @ pattern`.
     Binding {
         name: Span,
+        mutable: bool,
         inner: Option<NodeId>,
     },
     /// Takes a value apart, such as `(a, b)` or `Some(x)`.
@@ -254,7 +263,11 @@ pub enum Kind {
         types: Vec<NodeId>,
     },
 
-    /// Anything else. Its children are still translated.
+    /// Anything else. What is in it is still translated.
+    ///
+    /// These names will stay the same: `unsafe`, `range`, `extern`, `impl` and
+    /// `dyn` for types such as `dyn Show`, and `macro_rules`. The others come
+    /// from the parser and may change.
     Other {
         name: &'static str,
         children: Vec<NodeId>,
@@ -288,7 +301,7 @@ impl Kind {
                 body,
                 ..
             } => all(&[params, result.as_slice(), body.as_slice()]),
-            Kind::Param { pattern, ty } => all(&[&[*pattern], ty.as_slice()]),
+            Kind::Param { pattern, ty, .. } => all(&[&[*pattern], ty.as_slice()]),
             Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => all(&[parts]),
             Kind::FieldDef { ty, .. } | Kind::TypeAlias { ty, .. } => all(&[&[*ty]]),
             Kind::Impl {
@@ -347,7 +360,7 @@ impl Kind {
             | Kind::Field { of: value, .. }
             | Kind::Unary { value, .. }
             | Kind::Borrow { value, .. }
-            | Kind::Try { value }
+            | Kind::OrReturn { value }
             | Kind::Await { value } => all(&[&[*value]]),
             Kind::Index { of, index } => all(&[&[*of, *index]]),
             Kind::Binary { left, right, .. } => all(&[&[*left, *right]]),

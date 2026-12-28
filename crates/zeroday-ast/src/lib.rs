@@ -7,15 +7,18 @@
 //! all files.
 
 mod calls;
+mod exports;
 mod kind;
+mod modules;
 mod names;
 mod project;
 mod tree;
 mod types;
 
-pub use calls::Calls;
+pub use calls::{Calls, Leads};
 pub use kind::{Kind, Literal};
-pub use names::{Definition, Meaning, Module, Names, VariableId};
-pub use project::{File, FileId, Package, Place, Project};
-pub use tree::{Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
+pub use modules::{Package, clean_path};
+pub use names::{Meaning, Names, VariableId};
+pub use project::{File, FileId, Place, Project};
+pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 pub use types::Type;

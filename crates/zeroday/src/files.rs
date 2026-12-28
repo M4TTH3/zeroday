@@ -7,19 +7,15 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-use crate::scan::Problem;
+use crate::git;
+use crate::scan::{Problem, Source};
 
 /// Bigger files are skipped. Real code stays far below this.
-const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
-
-/// Git normally needs less than a second. Some `.gitignore` files take forever.
-const GIT_TIME_LIMIT: Duration = Duration::from_secs(60);
+pub const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
+pub const TOO_BIG: &str = "is larger than 5 MB";
 
 /// The files of a project.
 #[derive(Debug, Default, PartialEq)]
@@ -63,15 +59,29 @@ pub fn find(root: &Path) -> Result<Found> {
     Ok(found)
 }
 
+/// A folder on disk.
+pub struct Folder<'a> {
+    pub root: &'a Path,
+    pub paths: Vec<String>,
+}
+
+impl Source for Folder<'_> {
+    fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        read(self.root, path)
+    }
+}
+
 /// Whether a path is a Rust file.
 pub fn is_rust(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    path.to_ascii_lowercase().ends_with(".rs")
 }
 
 /// Reads a file. Gives `None` if it was deleted.
-pub fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
+fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
     let full = root.join(path);
     let failed = |error: std::io::Error| format!("could not be read: {error}");
     let data = match fs::symlink_metadata(&full) {
@@ -92,7 +102,7 @@ pub fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
         .and_then(|file| file.take(MAX_FILE_SIZE + 1).read_to_end(&mut bytes))
         .map_err(failed)?;
     if bytes.len() as u64 > MAX_FILE_SIZE {
-        return Err("is larger than 5 MB".into());
+        return Err(TOO_BIG.into());
     }
     Ok(Some(bytes))
 }
@@ -117,6 +127,11 @@ pub fn printable(text: &str) -> String {
     result
 }
 
+/// The same for a text that has to stay on one line, such as a file name.
+pub fn one_line(text: &str) -> String {
+    printable(text).replace('\n', "\\n")
+}
+
 const LINK: &str = "is a link, and links are not followed";
 const NESTED_REPO: &str = "is a separate git repo, so scan it on its own";
 
@@ -135,7 +150,12 @@ fn look_at(root: &Path, path: &Path, tag: char) -> Entry {
     if !path.components().all(is_normal) {
         return Entry::Skipped("is outside of the folder");
     }
-    let name = name.trim_end_matches('/').replace('\\', "/");
+    let name = name.trim_end_matches('/');
+    let name = match cfg!(windows) {
+        true => name.replace('\\', "/"),
+        // Here it can be part of a name.
+        false => name.to_owned(),
+    };
     let full = root.join(path);
     let Ok(data) = fs::symlink_metadata(&full) else {
         return match tag == LEFT_OUT && is_rust(&name) {
@@ -159,29 +179,16 @@ fn look_at(root: &Path, path: &Path, tag: char) -> Entry {
 }
 
 fn ask_git(root: &Path, problems: &mut Vec<Problem>) -> Result<Entries> {
-    let mut command = Command::new("git");
-    command
-        // Settings in the scanned repo could make git run a program, or hide
-        // files from us.
-        .args(["-c", "core.fsmonitor=false"])
-        .args(["-c", "safe.bareRepository=explicit"])
-        .args(["-c", "core.ignoreCase=false"])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z", "-t"])
-        .args(["--cached", "--others", "--exclude-standard"]);
-    // Set when we run from a git hook, where they may point to another repo.
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-        command.env_remove(name);
-    }
-    let output = run(command, GIT_TIME_LIMIT)?;
-    let said = printable(String::from_utf8_lossy(&output.errors).trim());
-    if !output.worked {
-        bail!("git could not list the files: {said}");
-    }
-    if let Some(line) = said.lines().next() {
+    let args = [
+        "ls-files",
+        "-z",
+        "-t",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    let output = git::run(root, &args).context("cannot list the files")?;
+    if let Some(line) = output.errors.lines().next() {
         problems.push(Problem {
             path: ".".to_owned(),
             what: format!("git had trouble: {line}"),
@@ -193,44 +200,6 @@ fn ask_git(root: &Path, problems: &mut Vec<Problem>) -> Result<Entries> {
         .filter(|entry| entry.len() > 2)
         .map(|entry| (path_from(&entry[2..]), char::from(entry[0])))
         .collect())
-}
-
-struct Output {
-    worked: bool,
-    text: Vec<u8>,
-    errors: Vec<u8>,
-}
-
-/// Runs a program, and stops it if it takes too long.
-fn run(mut command: Command, limit: Duration) -> Result<Output> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("cannot run git, which lists the files to scan")?;
-    let read_all = |mut from: Box<dyn Read + Send>| {
-        let (send, receive) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = from.read_to_end(&mut bytes).map(|_| bytes);
-            // Nobody listens any more if the time was up.
-            let _ = send.send(result);
-        });
-        receive
-    };
-    let text = read_all(Box::new(child.stdout.take().context("no output")?));
-    let errors = read_all(Box::new(child.stderr.take().context("no output")?));
-    let Ok(text) = text.recv_timeout(limit) else {
-        child.kill()?;
-        child.wait()?;
-        bail!("git took more than a minute to list the files");
-    };
-    Ok(Output {
-        worked: child.wait()?.success(),
-        text: text?,
-        errors: errors.recv()??,
-    })
 }
 
 #[cfg(unix)]
@@ -295,15 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn a_program_that_hangs_is_stopped() {
-        let mut command = Command::new("sleep");
-        command.arg("30");
-        let start = std::time::Instant::now();
-        assert!(run(command, Duration::from_millis(50)).is_err());
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
-
-    #[test]
     fn paths_that_leave_the_folder_are_skipped() {
         let (_keep, root) = folder();
         for path in ["../a.rs", "/etc/a.rs", "a/../../b.rs"] {
@@ -337,6 +297,7 @@ mod tests {
 
     #[test]
     fn control_letters_are_made_visible() {
-        assert_eq!(printable("a\u{1b}[2Jé"), "a\\u{1b}[2Jé");
+        assert_eq!(printable("a\u{1b}[2Jé\n"), "a\\u{1b}[2Jé\n");
+        assert_eq!(one_line("a\n::error"), "a\\n::error");
     }
 }

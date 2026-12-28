@@ -1,8 +1,37 @@
-use zeroday::sdk::{FileCx, Findings, Kind, Plugin, ProjectCx};
+use zeroday::sdk::{Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Trust};
 use zeroday::{plugins, rules};
 
+use crate::snippets::Snippets;
+
 pub fn all() -> Vec<Box<dyn Plugin>> {
-    plugins![
+    let ask = |id| UnwrapInHandler {
+        id,
+        limits: Limits::new(),
+        trust: Trust::Trusted,
+        examples: true,
+    };
+    let strict = Limits::new().dismiss_at(0.95);
+    let careless = Limits::new().dismiss_at(0.6);
+    let mut all = plugins![
+        ask("unwrap-in-handler"),
+        ask("two-questions"),
+        UnwrapInHandler {
+            limits: strict,
+            ..ask("strict-unwrap")
+        },
+        UnwrapInHandler {
+            limits: careless,
+            ..ask("careless-unwrap")
+        },
+        UnwrapInHandler {
+            trust: Trust::Trial,
+            ..ask("trial-unwrap")
+        },
+        UnwrapInHandler {
+            examples: false,
+            ..ask("blindly-trusted")
+        },
+        HardCodedKey,
         rules::Unwrap,
         UnwrapInTests,
         RawQuery,
@@ -15,7 +44,11 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         NoDropTable,
         Broken,
         TooMuch,
-    ]
+        WrongExamples,
+    ];
+    let snippets = Snippets::all().into_iter();
+    all.extend(snippets.map(|rule| Box::new(rule) as Box<dyn Plugin>));
+    all
 }
 
 /// Like the built in rule, but it also wants to see tests.
@@ -127,7 +160,9 @@ impl Plugin for CheckPermission {
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
         for function in cx.functions() {
-            if cx.path().starts_with("src/handlers") && !cx.reaches(function, "check_permission") {
+            if cx.path().starts_with("src/handlers")
+                && !cx.project().reaches(function, "check_permission")
+            {
                 out.report(function, "every handler has to check the permission");
             }
         }
@@ -194,5 +229,98 @@ impl Plugin for TooMuch {
         for _ in 0..1_200 {
             out.report(cx.code(), "again");
         }
+    }
+}
+
+/// Asks if an unwrap in a handler is safe. The variants test the settings.
+struct UnwrapInHandler {
+    id: &'static str,
+    limits: Limits,
+    trust: Trust,
+    examples: bool,
+}
+
+impl Plugin for UnwrapInHandler {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    fn trust(&self) -> Trust {
+        self.trust
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        let bug = Example::bug("guarded", "fn bad() { m.get(&k).unwrap(); }");
+        let safe = Example::safe(
+            "guarded",
+            "fn good() { if m.contains_key(&k) { m.get(&k).unwrap(); } }",
+        );
+        match self.examples {
+            true => vec![bug, safe]
+                .into_iter()
+                .map(|example| example.in_file("src/handlers/user.rs"))
+                .collect(),
+            false => Vec::new(),
+        }
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        if !cx.path().starts_with("src/handlers") {
+            return;
+        }
+        for call in cx.method_calls("unwrap") {
+            let finding = out.report(call, "unwrap can crash while serving a request");
+            finding.dismiss_if_yes(
+                "guarded",
+                "Does `function` make sure that the value in `matched` is present before \
+                 unwrapping it, so that this unwrap can never panic?",
+            );
+            if self.id == "two-questions" {
+                finding.dismiss_if_no("reachable", "Can a request reach this code?");
+            }
+        }
+    }
+}
+
+struct HardCodedKey;
+
+impl Plugin for HardCodedKey {
+    fn id(&self) -> &'static str {
+        "hard-coded-key"
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        for text in cx.find(|code| matches!(code.kind(), Kind::Literal(Literal::Text))) {
+            out.report(text, format!("{} looks like a key", text.text()))
+                .dismiss_if_no("real", "Is the string in `matched` a real key?");
+        }
+    }
+}
+
+/// Its examples do not fit what it does.
+struct WrongExamples;
+
+impl Plugin for WrongExamples {
+    fn id(&self) -> &'static str {
+        "wrong-examples"
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        for call in cx.method_calls("unwrap") {
+            out.report(call, "unwrap")
+                .dismiss_if_yes("guarded", "Is it fine?");
+        }
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        vec![
+            Example::bug("guarded", "fn nothing_to_report() {}"),
+            Example::bug("gaurded", "fn wrong_name() { x.unwrap(); }"),
+            Example::bug("guarded", "fn does_not_parse( { x.unwrap(); }"),
+        ]
     }
 }

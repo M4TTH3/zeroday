@@ -14,6 +14,9 @@ use crate::translate::Translator;
 /// to be a limit.
 const MAX_LEVELS: usize = 16;
 
+/// How often all of a file can be open at once because of macros in macros.
+const MAX_COPIES: usize = 3;
+
 impl Translator<'_> {
     pub fn macro_call(&mut self, node: Node) -> NodeId {
         let Some(name) = node.child_by_field_name("macro") else {
@@ -24,7 +27,7 @@ impl Translator<'_> {
         if let Some(body) = child(node, "token_tree") {
             let was_read;
             (args, was_read) = self.macro_body(self.span(name), self.span(body));
-            self.add_names_in_text(&mut args);
+            self.add_names_in_text(self.text(name), &mut args);
             if !was_read {
                 self.out.mark_unread(Unread {
                     span: self.span(node),
@@ -32,7 +35,7 @@ impl Translator<'_> {
                 });
             }
         }
-        if self.text(name) == "include" {
+        if self.text(name).ends_with("include") {
             self.note_other_file(node, &args);
         }
         let path = self.any(name);
@@ -51,21 +54,39 @@ impl Translator<'_> {
         if let Some(body) = attribute.child_by_field_name("arguments") {
             args.extend(self.macro_body(self.span(path), self.span(body)).0);
         }
-        if self.text(path) == "path" {
-            self.note_other_file(item, &args);
+        let paths: Vec<NodeId> = match self.text(path) {
+            "path" => args.clone(),
+            // `cfg_attr(unix, path = "unix.rs")`
+            "cfg_attr" => args
+                .iter()
+                .filter_map(|&arg| self.given_path(arg))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !paths.is_empty() {
+            self.note_other_file(item, &paths);
         }
         let path = self.any(path);
         self.add(item, Kind::Attribute { path, args })
     }
 
-    /// `include!("code.txt")` loads code from a file we do not scan.
-    fn note_other_file(&mut self, node: Node, args: &[NodeId]) {
-        let is_other = args.iter().any(|&arg| {
-            let text = self.source(self.out.span(arg));
-            *self.out.kind(arg) == Kind::Literal(Literal::Text)
-                && !text.trim_end_matches(['"', '#']).ends_with(".rs")
-        });
-        if is_other {
+    /// The `"a.rs"` in `path = "a.rs"`.
+    fn given_path(&self, arg: NodeId) -> Option<NodeId> {
+        match self.out.kind(arg) {
+            Kind::Named { name, value } if self.source(*name) == "path" => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// `include!("code.txt")` loads code from a file we do not scan. So may
+    /// anything that is not simply the name of a `.rs` file.
+    fn note_other_file(&mut self, node: Node, paths: &[NodeId]) {
+        let is_rust = |path: &NodeId| {
+            let text = self.source(self.out.span(*path));
+            *self.out.kind(*path) == Kind::Literal(Literal::Text)
+                && text.trim_end_matches(['"', '#']).ends_with(".rs")
+        };
+        if !paths.iter().all(is_rust) {
             self.out.mark_unread(Unread {
                 span: self.span(node),
                 why: Why::OtherFile,
@@ -73,18 +94,49 @@ impl Translator<'_> {
         }
     }
 
+    /// Reads what each rule of a `macro_rules!` turns into. `$x` stands for
+    /// something else each time, so this finds less than in normal code.
+    pub fn macro_rules(&mut self, node: Node) -> NodeId {
+        let name = node.child_by_field_name("name").unwrap_or(node);
+        let mut bodies = Vec::new();
+        let mut all_read = true;
+        let unread_before = self.out.unread_count();
+        for rule in children(node)
+            .into_iter()
+            .filter(|n| n.kind() == "macro_rule")
+        {
+            if let Some(body) = rule.child_by_field_name("right") {
+                let (body, was_read) = self.macro_body(self.span(name), self.span(body));
+                bodies.extend(body);
+                all_read &= was_read;
+            }
+        }
+        // One note for all of it is enough.
+        if !all_read || self.out.unread_count() > unread_before {
+            self.out.forget_unread(unread_before);
+            self.out.mark_unread(Unread {
+                span: self.span(node),
+                why: Why::Macro(self.span(name)),
+            });
+        }
+        let kind = crate::translate::other(node, bodies);
+        self.add(node, kind)
+    }
+
     /// Reads what is between the brackets of a macro. Also says if that worked,
     /// because broken code still gives the parts that could be read.
     fn macro_body(&mut self, name: Span, brackets: Span) -> (Vec<NodeId>, bool) {
-        let inside = Span {
-            start: brackets.start + 1,
-            end: (brackets.end - 1).max(brackets.start + 1),
-        };
-        let body = self.source(inside);
+        // Broken code may have no closing bracket.
+        let body = self.source(brackets).get(1..).unwrap_or_default();
+        let body = body.strip_suffix([')', ']', '}']).unwrap_or(body);
+        let start = brackets.start + 1;
         if body.trim().is_empty() {
             return (Vec::new(), true);
         }
-        if self.macro_level == MAX_LEVELS {
+        // Every level is parsed again, and the parsed code takes a lot of
+        // memory.
+        let max_open = self.text.len() * MAX_COPIES + 64 * 1024;
+        if self.macro_level == MAX_LEVELS || self.open + body.len() > max_open {
             return (Vec::new(), false);
         }
 
@@ -102,7 +154,7 @@ impl Translator<'_> {
             };
             let is_good = !parsed.root_node().has_error();
             if is_good || best.is_none() {
-                best = Some((parsed, i64::from(inside.start) - before.len() as i64));
+                best = Some((parsed, i64::from(start) - before.len() as i64));
             }
             if is_good {
                 break;
@@ -112,9 +164,15 @@ impl Translator<'_> {
             return (Vec::new(), false);
         };
         let outer = std::mem::replace(&mut self.shift, shift);
+        let start = start as usize;
+        let window = std::mem::replace(&mut self.window, start..start + body.len());
+        let size = body.len();
         self.macro_level += 1;
+        self.open += size;
         let args = self.macro_args(parsed.root_node());
+        self.open -= size;
         self.macro_level -= 1;
+        self.window = window;
         self.shift = outer;
         (args, !parsed.root_node().has_error())
     }
@@ -156,9 +214,15 @@ impl Translator<'_> {
 
     /// Adds the variables in a text such as `"hello {name}"`. Only the first
     /// text can be a format string.
-    fn add_names_in_text(&mut self, args: &mut Vec<NodeId>) {
+    fn add_names_in_text(&mut self, macro_name: &str, args: &mut Vec<NodeId>) {
         let is_text = |arg: &&NodeId| *self.out.kind(**arg) == Kind::Literal(Literal::Text);
-        let Some(&format) = args.iter().find(is_text) else {
+        // In `assert_eq!(a, "b", "{c}")`, the first two are compared.
+        let compared = match macro_name.contains("assert") {
+            true if macro_name.ends_with("_eq") || macro_name.ends_with("_ne") => 2,
+            true => 1,
+            false => 0,
+        };
+        let Some(&format) = args.iter().skip(compared).find(is_text) else {
             return;
         };
         let span = self.out.span(format);
@@ -235,11 +299,14 @@ fn names_in_text(text: &str) -> Vec<(usize, &str)> {
         }
         let style_start = close - style.len();
         for (dollar, _) in style.match_indices('$') {
-            let start = style[..dollar]
-                .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-                .map_or(0, |at| at + 1);
-            if is_name(&style[start..dollar]) {
-                names.push((style_start + start, &style[start..dollar]));
+            let before = &style[..dollar];
+            let is_part = |c: char| c.is_alphanumeric() || c == '_';
+            let start = before.trim_end_matches(is_part).len();
+            // The zero in `{:0width$}` is not part of the name.
+            let digits = |c: char| c.is_ascii_digit();
+            let start = before.len() - before[start..].trim_start_matches(digits).len();
+            if is_name(&before[start..]) {
+                names.push((style_start + start, &before[start..]));
             }
         }
     }

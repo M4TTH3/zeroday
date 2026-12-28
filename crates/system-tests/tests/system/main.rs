@@ -2,13 +2,18 @@
 #![cfg(unix)]
 
 mod exit_code;
+mod fake_jev;
 mod files;
+mod fix;
+mod hidden;
 mod hostile;
 mod ids;
 mod output;
+mod questions;
 mod rules;
 mod support;
 mod template;
+mod triage;
 
 /// A file with one issue.
 const ONE_UNWRAP: &str = "fn first(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";

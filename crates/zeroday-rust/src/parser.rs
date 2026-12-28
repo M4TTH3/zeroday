@@ -6,10 +6,6 @@ use std::time::{Duration, Instant};
 
 use tree_sitter::{Language, Node, ParseOptions, ParseState, Tree};
 
-/// How long one file may take. Real files need less than a second, but some odd
-/// code takes hours.
-const TIME_LIMIT: Duration = Duration::from_secs(10);
-
 /// The Rust grammar.
 pub static RUST: LazyLock<Language> = LazyLock::new(|| tree_sitter_rust::LANGUAGE.into());
 
@@ -20,11 +16,8 @@ pub struct Parser {
 }
 
 impl Parser {
-    pub fn new() -> Self {
-        Parser::with_limit(TIME_LIMIT)
-    }
-
-    fn with_limit(limit: Duration) -> Self {
+    /// Some odd code would take hours, so all parsing for one file has a limit.
+    pub fn with_limit(limit: Duration) -> Self {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&RUST)

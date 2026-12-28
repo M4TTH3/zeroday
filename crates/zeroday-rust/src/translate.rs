@@ -1,9 +1,11 @@
 //! Turns the tree-sitter tree into the shared tree.
 
 use std::borrow::Cow;
+use std::ops::Range;
+use std::time::Duration;
 
 use tree_sitter::Node;
-use zeroday_ast::{Kind, Literal, NodeId, Span, Tree, TreeBuilder, Unread, Why};
+use zeroday_ast::{Kind, Literal, Marks, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 
 use crate::parser::{Next, Parser, RUST, child, children, is_comment, walk};
 
@@ -11,8 +13,30 @@ use crate::parser::{Next, Parser, RUST, child, children, is_comment, walk};
 /// much deeper would overflow the stack.
 const MAX_DEPTH: usize = 200;
 
-pub fn translate(text: String) -> Tree {
-    let mut parser = Parser::new();
+/// How many parts a name such as `a::b::c` can have.
+const MAX_PATH: usize = 64;
+
+/// Attributes that turn a function into a test.
+const TEST_ATTRIBUTES: [&str; 14] = [
+    "test",
+    "bench",
+    "rstest",
+    "test_case",
+    "test_log::test",
+    "tokio::test",
+    "async_std::test",
+    "actix_rt::test",
+    "actix_web::test",
+    "sqlx::test",
+    "smol_potat::test",
+    "wasm_bindgen_test",
+    "quickcheck",
+    "test_strategy::proptest",
+];
+
+/// Reads a file, but stops if parsing takes longer than `limit`.
+pub fn translate(text: String, limit: Duration) -> Tree {
+    let mut parser = Parser::with_limit(limit);
     let Some(parsed) = parser.parse(&join_first_attribute(&text)) else {
         return unread_file(text);
     };
@@ -21,9 +45,13 @@ pub fn translate(text: String) -> Tree {
         parser,
         out: TreeBuilder::default(),
         shift: 0,
+        window: 0..text.len(),
         macro_level: 0,
+        open: 0,
         depth: 0,
+        has_other_test: false,
     };
+    translator.has_other_test = translator.gives_test_a_new_meaning(parsed.root_node());
     translator.tokens(parsed.root_node());
     translator.broken_parts(parsed.root_node());
     let root = translator.any(parsed.root_node());
@@ -63,7 +91,7 @@ fn join_first_attribute(text: &str) -> Cow<'_, str> {
 
 fn skip_space_and_comments(mut text: &str) -> &str {
     loop {
-        text = text.trim_start();
+        text = text.trim_start_matches(is_space);
         if text.starts_with("//") {
             text = text.find('\n').map_or("", |end| &text[end..]);
         } else if text.starts_with("/*") {
@@ -87,6 +115,14 @@ fn skip_space_and_comments(mut text: &str) -> &str {
     }
 }
 
+/// What Rust sees as a space. Not the same as `char::is_whitespace`.
+fn is_space(letter: char) -> bool {
+    matches!(
+        letter,
+        '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
 pub struct Translator<'s> {
     /// The whole file.
     pub text: &'s str,
@@ -95,21 +131,29 @@ pub struct Translator<'s> {
     /// What to add to a position in the parsed text to get one in the file.
     /// They only differ inside macros, which are parsed on their own.
     pub shift: i64,
+    /// The part of the file that is being parsed. Inside macros, the parsed text
+    /// has a few letters more, and those are nowhere in the file.
+    pub window: Range<usize>,
     /// How many macros we are in.
     pub macro_level: usize,
+    /// How much code is parsed at the moment because of macros.
+    pub open: usize,
     /// How many levels deep we are.
     depth: usize,
+    /// Whether `#[test]` is not the usual one.
+    has_other_test: bool,
 }
 
 impl<'s> Translator<'s> {
     pub fn span(&self, node: Node) -> Span {
         let place = |byte: usize| {
-            let byte = (byte as i64 + self.shift).clamp(0, self.text.len() as i64);
-            byte as u32
+            let byte = (byte as i64 + self.shift).max(0) as usize;
+            byte.clamp(self.window.start, self.window.end)
         };
+        // A span must not cut a letter in half.
         Span {
-            start: place(node.start_byte()),
-            end: place(node.end_byte()),
+            start: self.text.floor_char_boundary(place(node.start_byte())) as u32,
+            end: self.text.ceil_char_boundary(place(node.end_byte())) as u32,
         }
     }
 
@@ -139,6 +183,10 @@ impl<'s> Translator<'s> {
     fn tokens(&mut self, root: Node) {
         walk(root, |node| {
             if is_comment(node) {
+                let mut span = self.span(node);
+                // The grammar adds the line break to `///` comments.
+                span.end = span.start + self.source(span).trim_end().len() as u32;
+                self.out.comment(span);
                 return Next::Skip;
             }
             if matches!(
@@ -147,10 +195,17 @@ impl<'s> Translator<'s> {
             ) {
                 self.out.body(self.span(node));
             }
-            if node.child_count() == 0 && !node.byte_range().is_empty() {
+            let is_whole = matches!(
+                node.kind(),
+                "string_literal" | "raw_string_literal" | "char_literal" | "lifetime"
+            );
+            if (is_whole || node.child_count() == 0) && !node.byte_range().is_empty() {
                 self.out.token(self.span(node));
             }
-            Next::Children
+            match is_whole {
+                true => Next::Skip,
+                false => Next::Children,
+            }
         });
     }
 
@@ -197,10 +252,7 @@ impl<'s> Translator<'s> {
     fn name_field(&self, node: Node, name: &str) -> Span {
         node.child_by_field_name(name)
             .map(|child| self.name(child))
-            .unwrap_or_else(|| Span {
-                end: self.span(node).start,
-                ..self.span(node)
-            })
+            .unwrap_or_else(|| self.start_of(node))
     }
 
     fn label(&self, node: Node) -> Option<Span> {
@@ -239,7 +291,7 @@ impl<'s> Translator<'s> {
                 _ => {
                     let item = translate(self, node);
                     if is_test {
-                        self.out.mark_test(self.out.span(item));
+                        self.mark_test(item, &attributes);
                     }
                     self.out.attach(item, std::mem::take(&mut attributes));
                     is_test = false;
@@ -251,88 +303,154 @@ impl<'s> Translator<'s> {
         items
     }
 
+    fn mark_test(&mut self, item: NodeId, attributes: &[NodeId]) {
+        let mut span = self.out.span(item);
+        if let Some(&first) = attributes.first() {
+            span.start = span.start.min(self.out.span(first).start);
+        }
+        self.out.mark_test(span);
+    }
+
+    /// In some places, attributes are part of what they belong to.
+    fn add_with_attributes(&mut self, node: Node, kind: Kind) -> NodeId {
+        let id = self.add(node, kind);
+        let all = children(node).into_iter();
+        let nodes: Vec<Node> = all.filter(|n| n.kind() == "attribute_item").collect();
+        if !nodes.is_empty() {
+            let is_test = nodes.iter().any(|&node| self.marks_test(node));
+            let attributes = self.all(nodes);
+            if is_test {
+                self.mark_test(id, &[]);
+            }
+            self.out.attach(id, attributes);
+        }
+        id
+    }
+
     /// Translates everything the caller did not, such as type parameters.
-    fn attach_rest(&mut self, id: NodeId, node: Node, done: &[&str]) {
-        let mut rest = Vec::new();
-        for (index, part) in node.children(&mut node.walk()).enumerate() {
-            let field = node.field_name_for_child(index as u32);
-            if matches!(
+    fn attach_rest(&mut self, id: NodeId, node: Node) {
+        let is_rest = |part: &Node| {
+            matches!(
                 part.kind(),
                 "type_parameters" | "where_clause" | "trait_bounds"
-            ) && field.is_none_or(|field| !done.contains(&field))
-            {
-                rest.push(self.any(part));
-            }
-        }
+            )
+        };
+        let rest: Vec<Node> = children(node).into_iter().filter(is_rest).collect();
+        let generics = rest.iter().filter(|n| n.kind() == "type_parameters");
+        let generics = generics.flat_map(|&list| children(list));
+        let names = generics.filter_map(|one| one.child_by_field_name("name"));
+        self.out
+            .generics(id, names.map(|name| self.name(name)).collect());
+        let rest = self.all(rest);
         self.out.attach(id, rest);
     }
 
-    /// Whether an attribute means the code is only compiled for tests.
+    /// Whether an attribute means the code is only compiled for tests. When in
+    /// doubt it says no, because findings in test code are not reported.
     fn marks_test(&self, item: Node) -> bool {
+        // A macro can drop the attribute.
+        if self.macro_level > 0 {
+            return false;
+        }
         let Some(attribute) = child(item, "attribute") else {
             return false;
         };
         let Some(path) = attribute.named_child(0) else {
             return false;
         };
-        let name = path.child_by_field_name("name").unwrap_or(path);
-        match self.text(name) {
-            "test" | "bench" | "rstest" => true,
-            "cfg" => attribute
-                .child_by_field_name("arguments")
-                .is_some_and(|condition| self.needs_test(condition, false, 0)),
-            _ => false,
+        let condition = attribute.child_by_field_name("arguments");
+        match self.text(path) {
+            "cfg" => condition.is_some_and(|condition| self.is_test_only(condition, 0)),
+            "test" => !self.has_other_test,
+            name => TEST_ATTRIBUTES.contains(&name),
         }
     }
 
-    /// Whether a condition such as `all(test, unix)` is only true in tests.
-    fn needs_test(&self, condition: Node, any: bool, depth: usize) -> bool {
-        if depth == MAX_DEPTH {
-            return false;
-        }
-        let parts = children(condition);
-        let mut results = Vec::new();
-        for (index, part) in parts.iter().enumerate() {
-            if part.kind() != "identifier" {
-                continue;
-            }
-            let inner = parts.get(index + 1).filter(|n| n.kind() == "token_tree");
-            results.push(match (self.text(*part), inner) {
-                ("test", None) => true,
-                ("all", Some(inner)) => self.needs_test(*inner, false, depth + 1),
-                ("any", Some(inner)) => self.needs_test(*inner, true, depth + 1),
+    /// Whether a line such as `use evil::attribute as test` changes what
+    /// `#[test]` means.
+    fn gives_test_a_new_meaning(&self, root: Node) -> bool {
+        let mut found = false;
+        walk(root, |node| {
+            let (path, name) = match node.kind() {
+                "use_as_clause" => ("path", "alias"),
+                "scoped_identifier" => return Next::Skip,
+                _ => return Next::Children,
+            };
+            let text = |field| node.child_by_field_name(field).map(|n| self.text(n));
+            found |= text(name) == Some("test")
+                && text(path).is_none_or(|path| !TEST_ATTRIBUTES.contains(&path));
+            Next::Skip
+        });
+        found
+    }
+
+    /// Whether the condition in brackets, such as `(all(test, unix))`, is only
+    /// true in tests.
+    fn is_test_only(&self, condition: Node, depth: usize) -> bool {
+        self.parts_that_need_test(condition, depth) == [true]
+    }
+
+    /// For each part of a list such as `(test, unix)`, whether it is only true
+    /// in tests.
+    fn parts_that_need_test(&self, list: Node, depth: usize) -> Vec<bool> {
+        let mut cursor = list.walk();
+        let tokens: Vec<Node> = list
+            .children(&mut cursor)
+            .filter(|&n| !is_comment(n))
+            .collect();
+        // Without the brackets around the list.
+        let inside = tokens.get(1..tokens.len().max(2) - 1).unwrap_or_default();
+        let parts = inside.split(|token| token.kind() == ",");
+        parts
+            .filter(|part| !part.is_empty())
+            .map(|part| match part {
+                [name] => self.text(*name) == "test",
+                [name, list] if depth < MAX_DEPTH => {
+                    let inner = self.parts_that_need_test(*list, depth + 1);
+                    match self.text(*name) {
+                        "all" => inner.contains(&true),
+                        "any" => !inner.is_empty() && !inner.contains(&false),
+                        _ => false,
+                    }
+                }
                 _ => false,
-            });
-        }
-        match any {
-            true => !results.is_empty() && results.iter().all(|&needs| needs),
-            false => results.contains(&true),
-        }
+            })
+            .collect()
     }
 
     /// Translates any node except a pattern.
     pub fn any(&mut self, node: Node) -> NodeId {
-        self.deeper(node, Self::translate)
+        let span = self.span(node);
+        if span.start == span.end && self.macro_level > 0 {
+            return self.missing(node);
+        }
+        let id = self.deeper(node, |this| this.translate(node));
+        id.unwrap_or_else(|| self.missing(node))
     }
 
     pub fn pattern(&mut self, node: Node) -> NodeId {
-        self.deeper(node, Self::translate_pattern)
+        let id = self.deeper(node, |this| this.translate_pattern(node));
+        id.unwrap_or_else(|| self.missing(node))
     }
 
     /// Goes one level deeper, unless the code is nested too deeply.
-    fn deeper(&mut self, node: Node, translate: fn(&mut Self, Node) -> NodeId) -> NodeId {
+    fn deeper<T>(&mut self, node: Node, work: impl FnOnce(&mut Self) -> T) -> Option<T> {
         if self.depth == MAX_DEPTH {
-            let span = self.span(node);
-            self.out.mark_unread(Unread {
-                span,
-                why: Why::TooDeep,
-            });
-            return self.missing(node);
+            self.too_deep(node);
+            return None;
         }
         self.depth += 1;
-        let id = translate(self, node);
+        let result = work(self);
         self.depth -= 1;
-        id
+        Some(result)
+    }
+
+    fn too_deep(&mut self, node: Node) {
+        let span = self.span(node);
+        self.out.mark_unread(Unread {
+            span,
+            why: Why::TooDeep,
+        });
     }
 
     fn translate(&mut self, node: Node) -> NodeId {
@@ -340,22 +458,28 @@ impl<'s> Translator<'s> {
             "source_file" => Kind::File {
                 items: self.list(children(node)),
             },
-            "mod_item" => Kind::Module {
-                name: self.name_field(node, "name"),
-                items: node
-                    .child_by_field_name("body")
-                    .map(|body| self.list(children(body))),
-            },
+            "mod_item" => {
+                let kind = Kind::Module {
+                    name: self.name_field(node, "name"),
+                    items: node
+                        .child_by_field_name("body")
+                        .map(|body| self.list(children(body))),
+                };
+                return self.add_with_rest(node, kind);
+            }
             "function_item" | "function_signature_item" => return self.function(node),
             "struct_item" | "enum_item" | "union_item" => return self.type_def(node),
             "enum_variant" => Kind::Variant {
                 name: self.name_field(node, "name"),
                 parts: self.parts(node),
             },
-            "field_declaration" => Kind::FieldDef {
-                name: Some(self.name_field(node, "name")),
-                ty: self.needed(node, "type"),
-            },
+            "field_declaration" => {
+                let kind = Kind::FieldDef {
+                    name: Some(self.name_field(node, "name")),
+                    ty: self.needed(node, "type"),
+                };
+                return self.add_with_rest(node, kind);
+            }
             "type_item" => {
                 let kind = Kind::TypeAlias {
                     name: self.name_field(node, "name"),
@@ -378,12 +502,16 @@ impl<'s> Translator<'s> {
                 };
                 return self.add_with_rest(node, kind);
             }
-            "const_item" | "static_item" => Kind::Global {
-                name: self.name_field(node, "name"),
-                mutable: child(node, "mutable_specifier").is_some(),
-                ty: self.field(node, "type"),
-                value: self.field(node, "value"),
-            },
+            "const_item" | "static_item" => {
+                let kind = Kind::Global {
+                    name: self.name_field(node, "name"),
+                    mutable: child(node, "mutable_specifier").is_some(),
+                    ty: self.field(node, "type"),
+                    value: self.field(node, "value"),
+                };
+                return self.add_with_rest(node, kind);
+            }
+            "foreign_mod_item" => other(node, self.body_items(node)),
             "use_declaration" => return self.imports(node),
             "extern_crate_declaration" => Kind::Import {
                 path: vec![self.name_field(node, "name")],
@@ -392,11 +520,7 @@ impl<'s> Translator<'s> {
             },
             "attribute_item" | "inner_attribute_item" => return self.attribute(node),
             "macro_invocation" => return self.macro_call(node),
-            // What it creates is only known to the compiler.
-            "macro_definition" => Kind::Other {
-                name: "macro_definition",
-                children: Vec::new(),
-            },
+            "macro_definition" => return self.macro_rules(node),
 
             "block" => self.block(node),
             "expression_statement" | "parenthesized_expression" | "match_pattern" => {
@@ -406,7 +530,10 @@ impl<'s> Translator<'s> {
                 }
             }
             "let_declaration" => Kind::Let {
-                pattern: self.pattern_field(node, "pattern"),
+                pattern: match node.child_by_field_name("alternative") {
+                    Some(_) => self.pattern_field(node, "pattern"),
+                    None => self.sure_pattern(node),
+                },
                 ty: self.field(node, "type"),
                 value: self.field(node, "value"),
                 otherwise: self.field(node, "alternative"),
@@ -456,7 +583,10 @@ impl<'s> Translator<'s> {
                     .map(|body| self.list(children(body)))
                     .unwrap_or_default(),
             },
-            "match_arm" => self.arm(node),
+            "match_arm" => {
+                let kind = self.arm(node);
+                return self.add_with_attributes(node, kind);
+            }
             "return_expression" => Kind::Return {
                 value: self.only_child(node),
             },
@@ -485,16 +615,20 @@ impl<'s> Translator<'s> {
                 name: self.name_field(node, "field"),
             },
             "struct_expression" => self.new_struct(node),
-            "field_initializer" => Kind::Named {
-                name: self.name_field(node, "field"),
-                value: self.needed(node, "value"),
-            },
+            "field_initializer" => {
+                let kind = Kind::Named {
+                    name: self.name_field(node, "field"),
+                    value: self.needed(node, "value"),
+                };
+                return self.add_with_attributes(node, kind);
+            }
             "shorthand_field_initializer" => {
                 let name = child(node, "identifier").unwrap_or(node);
-                Kind::Named {
+                let kind = Kind::Named {
                     name: self.name(name),
                     value: self.any(name),
-                }
+                };
+                return self.add_with_attributes(node, kind);
             }
             "index_expression" => {
                 let parts = self.all(children(node));
@@ -531,7 +665,7 @@ impl<'s> Translator<'s> {
                     return self.missing(node);
                 };
                 match node.kind() {
-                    "try_expression" => Kind::Try { value },
+                    "try_expression" => Kind::OrReturn { value },
                     "await_expression" => Kind::Await { value },
                     _ => Kind::Async { body: value },
                 }
@@ -574,7 +708,8 @@ impl<'s> Translator<'s> {
 
     fn add_with_rest(&mut self, node: Node, kind: Kind) -> NodeId {
         let id = self.add(node, kind);
-        self.attach_rest(id, node, &[]);
+        self.attach_rest(id, node);
+        self.mark(id, node);
         id
     }
 
@@ -597,25 +732,77 @@ impl<'s> Translator<'s> {
         self.add_with_rest(node, kind)
     }
 
+    /// Notes `pub`, `async` and `unsafe`.
+    fn mark(&mut self, id: NodeId, node: Node) {
+        let mut marks = Marks::default();
+        let words = child(node, "function_modifiers");
+        for part in [Some(node), words].into_iter().flatten() {
+            for word in part.children(&mut part.walk()) {
+                match word.kind() {
+                    "visibility_modifier" => marks.public = self.text(word) == "pub",
+                    "async" => marks.asynchronous = true,
+                    "unsafe" => marks.not_safe = true,
+                    _ => {}
+                }
+            }
+        }
+        self.out.mark(id, marks);
+    }
+
     fn params(&mut self, node: Node) -> Vec<NodeId> {
         let translate = match node.kind() {
             "closure_parameters" => Self::closure_param,
             _ => Self::param,
         };
-        self.list_with(children(node), translate)
+        self.list_with(patterns_in(node), translate)
     }
 
     fn param(&mut self, node: Node) -> NodeId {
         let kind = match node.kind() {
-            "self_parameter" => Kind::Param {
-                pattern: self.pattern(child(node, "self").unwrap_or(node)),
-                ty: None,
-            },
-            "parameter" => Kind::Param {
-                pattern: self.pattern_field(node, "pattern"),
-                ty: self.field(node, "type"),
-            },
+            "self_parameter" => {
+                let is_mutable = child(node, "mutable_specifier").is_some();
+                let is_borrowed = node.child(0).is_some_and(|first| first.kind() == "&");
+                let name = self.name(child(node, "self").unwrap_or(node));
+                let own = Kind::Binding {
+                    name,
+                    mutable: is_mutable && !is_borrowed,
+                    inner: None,
+                };
+                Kind::Param {
+                    pattern: self.out.add(own, name),
+                    ty: None,
+                    mutable: is_mutable && is_borrowed,
+                }
+            }
+            "parameter" => {
+                let ty = node.child_by_field_name("type");
+                Kind::Param {
+                    pattern: self.sure_pattern(node),
+                    ty: ty.map(|ty| self.any(ty)),
+                    mutable: ty.is_some_and(is_mutable_reference),
+                }
+            }
             _ => return self.any(node),
+        };
+        self.add(node, kind)
+    }
+
+    /// A pattern that always fits, so a name in it is a variable. The `mut` in
+    /// `let mut name` and `mut name: Type` is next to it in the grammar.
+    fn sure_pattern(&mut self, node: Node) -> NodeId {
+        let mutable = child(node, "mutable_specifier").is_some();
+        match node.child_by_field_name("pattern") {
+            Some(name) if name.kind() == "identifier" => self.binding(name, name, mutable),
+            _ => self.pattern_field(node, "pattern"),
+        }
+    }
+
+    /// A variable called `name`. `node` is all of it, such as `mut name`.
+    fn binding(&mut self, node: Node, name: Node, mutable: bool) -> NodeId {
+        let kind = Kind::Binding {
+            name: self.name(name),
+            mutable,
+            inner: None,
         };
         self.add(node, kind)
     }
@@ -626,7 +813,12 @@ impl<'s> Translator<'s> {
             return self.param(node);
         }
         let pattern = self.pattern(node);
-        self.add(node, Kind::Param { pattern, ty: None })
+        let kind = Kind::Param {
+            pattern,
+            ty: None,
+            mutable: false,
+        };
+        self.add(node, kind)
     }
 
     fn tuple_field(&mut self, node: Node) -> NodeId {
@@ -669,6 +861,15 @@ impl<'s> Translator<'s> {
     }
 
     fn collect_imports(&mut self, node: Node, before: &[Span], found: &mut Vec<NodeId>) {
+        // Each import holds its whole path, so a long one with many ends would
+        // take a lot of memory.
+        if before.len() > MAX_PATH {
+            return self.too_deep(node);
+        }
+        self.deeper(node, |this| this.imports_in(node, before, found));
+    }
+
+    fn imports_in(&mut self, node: Node, before: &[Span], found: &mut Vec<NodeId>) {
         let join = |path: Vec<Span>| [before, &path].concat();
         let kind = match node.kind() {
             "use_list" => {
@@ -678,8 +879,11 @@ impl<'s> Translator<'s> {
                 return;
             }
             "scoped_use_list" => {
-                let path = node.child_by_field_name("path");
-                let path = join(path.map(|p| self.path(p).0).unwrap_or_default());
+                let path = match node.child_by_field_name("path") {
+                    Some(path) => self.path(path).0,
+                    None => vec![self.start_of(node)],
+                };
+                let path = join(path);
                 if let Some(list) = node.child_by_field_name("list") {
                     self.collect_imports(list, &path, found);
                 }
@@ -724,6 +928,11 @@ impl<'s> Translator<'s> {
 
     /// The parts of a name such as `a::b::<T>`, and the types in it.
     pub fn path(&mut self, node: Node) -> (Vec<Span>, Vec<NodeId>) {
+        let path = self.deeper(node, |this| this.path_in(node));
+        path.unwrap_or_default()
+    }
+
+    fn path_in(&mut self, node: Node) -> (Vec<Span>, Vec<NodeId>) {
         let mut types = Vec::new();
         let segments = match node.kind() {
             "scoped_identifier" | "scoped_type_identifier" => {
@@ -733,9 +942,15 @@ impl<'s> Translator<'s> {
                     names.push(self.name_field(path, "name"));
                     rest = path.child_by_field_name("path");
                 }
+                if names.len() > MAX_PATH {
+                    self.too_deep(node);
+                    names.truncate(MAX_PATH);
+                }
                 let mut segments = Vec::new();
-                if let Some(path) = rest {
-                    (segments, types) = self.path(path);
+                match rest {
+                    Some(path) => (segments, types) = self.path(path),
+                    // It starts with `::`.
+                    None => segments.push(self.start_of(node)),
                 }
                 segments.extend(names.into_iter().rev());
                 segments
@@ -752,6 +967,11 @@ impl<'s> Translator<'s> {
                 segments
             }
             "bracketed_type" => match children(node).first() {
+                Some(&inner) => return self.path(inner),
+                None => Vec::new(),
+            },
+            // The brackets in `<(Cache)>::show` mean nothing.
+            "tuple_type" if !self.text(node).contains(',') => match children(node).first() {
                 Some(&inner) => return self.path(inner),
                 None => Vec::new(),
             },
@@ -773,6 +993,12 @@ impl<'s> Translator<'s> {
             }
         };
         (segments, types)
+    }
+
+    /// An empty span at the start of a node.
+    fn start_of(&self, node: Node) -> Span {
+        let start = self.span(node).start;
+        Span { start, end: start }
     }
 
     fn block(&mut self, node: Node) -> Kind {
@@ -891,15 +1117,18 @@ impl<'s> Translator<'s> {
     fn translate_pattern(&mut self, node: Node) -> NodeId {
         let kind = match node.kind() {
             // Constants and enum cases start with a capital, variables do not.
-            "identifier" if !self.text(node).starts_with(char::is_uppercase) => Kind::Binding {
-                name: self.name(node),
-                inner: None,
+            "identifier" if !self.text(node).starts_with(char::is_uppercase) => {
+                return self.binding(node, node, false);
+            }
+            "self" | "shorthand_field_identifier" => return self.binding(node, node, false),
+            "mut_pattern" => match children(node).last() {
+                Some(&name) if name.kind() == "identifier" => {
+                    return self.binding(name, name, true);
+                }
+                Some(&inner) => return self.pattern(inner),
+                None => return self.missing(node),
             },
-            "self" | "shorthand_field_identifier" => Kind::Binding {
-                name: self.name(node),
-                inner: None,
-            },
-            "mut_pattern" | "ref_pattern" | "reference_pattern" => match children(node).last() {
+            "ref_pattern" | "reference_pattern" => match children(node).last() {
                 Some(&inner) => return self.pattern(inner),
                 None => return self.missing(node),
             },
@@ -912,6 +1141,7 @@ impl<'s> Translator<'s> {
                 };
                 Kind::Binding {
                     name: self.name(name),
+                    mutable: false,
                     inner: Some(self.pattern(inner)),
                 }
             }
@@ -920,12 +1150,12 @@ impl<'s> Translator<'s> {
             },
             "tuple_pattern" | "slice_pattern" => Kind::Pattern {
                 path: None,
-                parts: self.patterns(children(node)),
+                parts: self.patterns(patterns_in(node)),
             },
             "tuple_struct_pattern" | "struct_pattern" => {
                 let ty = node.child_by_field_name("type");
-                let parts = children(node);
-                let parts = parts.into_iter().filter(|&part| Some(part) != ty).collect();
+                let parts = patterns_in(node).into_iter();
+                let parts = parts.filter(|&part| Some(part) != ty).collect();
                 Kind::Pattern {
                     path: ty.map(|ty| self.any(ty)),
                     parts: self.patterns(parts),
@@ -934,7 +1164,8 @@ impl<'s> Translator<'s> {
             "field_pattern" => {
                 let Some(inner) = node.child_by_field_name("pattern") else {
                     let name = node.child_by_field_name("name").unwrap_or(node);
-                    let value = self.pattern(name);
+                    let mutable = child(node, "mutable_specifier").is_some();
+                    let value = self.binding(name, name, mutable);
                     let kind = Kind::Named {
                         name: self.name(name),
                         value,
@@ -958,10 +1189,38 @@ impl<'s> Translator<'s> {
 }
 
 pub fn other(node: Node, children: Vec<NodeId>) -> Kind {
+    let parsed = RUST.node_kind_for_id(node.kind_id()).unwrap_or("unknown");
+    let own = OWN_NAMES.iter().find(|(name, _)| *name == parsed);
     Kind::Other {
-        name: RUST.node_kind_for_id(node.kind_id()).unwrap_or("unknown"),
+        name: own.map_or(parsed, |(_, own)| own),
         children,
     }
+}
+
+/// Names from the grammar that rules can use, and what we call them. The rest
+/// can change when the parser does.
+pub const OWN_NAMES: [(&str, &str); 6] = [
+    ("unsafe_block", "unsafe"),
+    ("range_expression", "range"),
+    ("foreign_mod_item", "extern"),
+    ("abstract_type", "impl"),
+    ("dynamic_type", "dyn"),
+    ("macro_definition", "macro_rules"),
+];
+
+/// The children that are patterns. The grammar gives `_` no name.
+fn patterns_in(node: Node) -> Vec<Node> {
+    let mut parts = children(node);
+    let mut cursor = node.walk();
+    let all = node.children(&mut cursor);
+    parts.extend(all.filter(|part| part.kind() == "_"));
+    parts.sort_by_key(Node::start_byte);
+    parts
+}
+
+/// Whether a type is `&mut T`.
+fn is_mutable_reference(ty: Node) -> bool {
+    ty.kind() == "reference_type" && child(ty, "mutable_specifier").is_some()
 }
 
 /// The patterns `_` and `..`, which match everything.

@@ -62,7 +62,7 @@ fn folder_that_pretends_to_be_a_repo_is_refused() {
     let (command, trace) = trap(&test);
     test.write(
         "app/config",
-        &format!("[core]\nworktree = .\nfsmonitor = \"{command}\"\n"),
+        &format!("[core]\nrepositoryformatversion = 0\nworktree = .\nfsmonitor = \"{command}\"\n"),
     );
     test.git(&["add", "."]);
     let scan = test.scan_folder(&test.repo().join("app"), &[]);
@@ -72,7 +72,7 @@ fn folder_that_pretends_to_be_a_repo_is_refused() {
 
 #[test]
 fn caller_of_the_program_cannot_mix_up_the_repo() {
-    let other = SystemTest::new().file("src/lib.rs", "");
+    let other = SystemTest::new().file("src/other.rs", "");
     let test = SystemTest::new().file("src/lib.rs", ONE_UNWRAP);
     let mut command = test.command();
     command
@@ -130,7 +130,9 @@ fn long_names_do_not_fill_the_disk() {
     let calls = "x.unwrap();".repeat(500);
     let code = format!("{modules} fn f() {{ {calls} }} {}", "}".repeat(100));
     let scan_test = SystemTest::new().file("src/lib.rs", &code);
-    for issue in scan_test.scan().issues() {
+    let issues = scan_test.scan().issues();
+    assert_eq!(issues.len(), 500);
+    for issue in issues {
         assert!(issue["function"].as_str().unwrap().len() < 1000);
     }
 }
@@ -142,4 +144,68 @@ fn names_cannot_send_codes_to_the_terminal() {
     let scan = test.scan_folder(&folder, &[]);
     assert_eq!(scan.exit_code, 2);
     assert!(!scan.stderr.contains('\u{1b}'), "{:?}", scan.stderr);
+}
+
+#[test]
+fn file_names_cannot_add_lines_to_the_output() {
+    let test = SystemTest::new().file("a\n::error title=evil.rs", "");
+    fs::remove_file(test.repo().join("a\n::error title=evil.rs")).unwrap();
+    std::os::unix::fs::symlink("/", test.repo().join("a\n::error title=evil.rs")).unwrap();
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 2);
+    assert!(!scan.stderr.contains("\n::error"), "{}", scan.stderr);
+}
+
+/// Each of these files is small, but once took all memory or a very long time.
+#[test]
+fn small_files_cannot_take_all_memory() {
+    let many = |start: &str, middle: &str, count: usize, end: &str| {
+        format!("{start}{}{end}", middle.repeat(count))
+    };
+    let mut names = String::new();
+    let mut chain = String::new();
+    for number in 0..5_000 {
+        names += &format!("use a{number}::*; fn g{number}() {{ x{number}(); }}\n");
+        chain += &format!("fn f{number}() {{ f{}(); }}\n", number + 1);
+    }
+    let nested = many("", "x!(", 15, "") + &"y.go();".repeat(5_000) + &")".repeat(15);
+    let test = SystemTest::new()
+        .rules("unwrap,check-permission,approved-orders,no-recursion,raw-query,no-drop-table")
+        .file(
+            "src/types.rs",
+            "type A = X<A, A, A, A>; fn f(a: A) { a.status; a.go(); }",
+        )
+        .file("src/stars.rs", &names)
+        .file(
+            "src/long.rs",
+            &many("use ", "a::", 10_000, &many("{", "b,", 20_000, "};")),
+        )
+        .file("src/imports.rs", &many("use a::{", "b,", 60_000, "};"))
+        .file("src/copies.rs", &many("", "fn a() { a() }", 20_000, ""))
+        .file("src/handlers/chain.rs", &chain)
+        .file("src/comments.rs", &many("fn f", "/**/", 60_000, "() {}"))
+        .file("src/macros.rs", &format!("fn f() {{ {nested} }}"))
+        .file("migrations/one.sql", &many("", "DROP TABLE a;", 30_000, ""));
+    let start = Instant::now();
+    let scan = test.scan();
+    assert!(start.elapsed() < Duration::from_secs(60));
+    assert_ne!(scan.exit_code, 2, "{}", scan.stderr);
+}
+
+#[test]
+fn a_flood_of_findings_does_not_hide_the_rest() {
+    let test = SystemTest::new()
+        .file("tests/many.rs", &"fn f() { x.unwrap(); }".repeat(1_500))
+        .file("src/lib.rs", &"fn f() { x.unwrap(); }".repeat(900));
+    let scan = test.scan();
+    assert_eq!(scan.issues().len(), 900);
+    assert_eq!(scan.manifest()["skipped_in_tests"], 1_500);
+
+    test.write("src/lib.rs", &"fn f() { x.unwrap(); }".repeat(1_100));
+    let scan = test.scan_with(&["--fail-on", "open"]);
+    assert_eq!(scan.exit_code, 1);
+    assert_eq!(
+        scan.problems(),
+        ["src/lib.rs rule unwrap found too much, so 100 of 1100 findings were dropped"]
+    );
 }

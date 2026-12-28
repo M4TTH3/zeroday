@@ -3,15 +3,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::Value;
 use tempfile::TempDir;
+
+use crate::fake_jev::{FakeJev, KEY};
 
 /// A small git repo to scan, in its own temporary folder.
 pub struct SystemTest {
     folder: TempDir,
     rules: &'static str,
+    jev: FakeJev,
 }
 
 /// What one scan did. It borrows the test, because the results are deleted
@@ -32,6 +35,7 @@ impl SystemTest {
         let test = SystemTest {
             folder: tempfile::tempdir().unwrap(),
             rules: "unwrap",
+            jev: FakeJev::start(),
         };
         fs::create_dir(test.repo()).unwrap();
         fs::create_dir(test.home()).unwrap();
@@ -54,6 +58,27 @@ impl SystemTest {
         self
     }
 
+    /// What the fake Jev says to a question.
+    pub fn jev_answers(self, question: &'static str, answer: f64) -> Self {
+        self.jev_answers_code(question, "", answer)
+    }
+
+    /// The same, but only if this text is part of the code it sees.
+    pub fn jev_answers_code(self, question: &'static str, code: &'static str, answer: f64) -> Self {
+        self.jev.answer(question, code, answer);
+        self
+    }
+
+    pub fn jev_is_down(self) -> Self {
+        self.jev.go_down();
+        self
+    }
+
+    /// Everything the fake Jev was asked.
+    pub fn jev_requests(&self) -> Vec<Value> {
+        self.jev.requests()
+    }
+
     pub fn file(self, path: &str, text: &str) -> Self {
         self.write(path, text);
         self
@@ -73,6 +98,11 @@ impl SystemTest {
         self.folder.path().join("out")
     }
 
+    /// Where answers are saved.
+    pub fn cache(&self) -> PathBuf {
+        self.home().join("zeroday")
+    }
+
     /// A folder next to the repo, which a scan must never touch.
     pub fn outside(&self, name: &str) -> PathBuf {
         self.folder.path().join(name)
@@ -87,11 +117,19 @@ impl SystemTest {
     }
 
     pub fn git_in(&self, folder: &Path, args: &[&str]) {
-        let mut git = Command::new("git");
-        git.arg("-C").arg(folder).args(args);
-        let result = self.clean(&mut git).output().unwrap();
+        let result = self.run_git(folder, args);
         let errors = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "git {args:?} failed: {errors}");
+    }
+
+    pub fn git_fails(&self, args: &[&str]) {
+        assert!(!self.run_git(&self.repo(), args).status.success());
+    }
+
+    fn run_git(&self, folder: &Path, args: &[&str]) -> Output {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(folder).args(args);
+        self.clean(&mut git).output().unwrap()
     }
 
     /// Hides the settings of whoever runs the tests. Without this, running them
@@ -104,6 +142,8 @@ impl SystemTest {
             .env("HOME", self.home())
             .env("XDG_CONFIG_HOME", self.home())
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            // The temporary folder can be in a git repo too.
+            .env("GIT_CEILING_DIRECTORIES", self.folder.path())
     }
 
     pub fn scan(&self) -> Scan<'_> {
@@ -122,11 +162,28 @@ impl SystemTest {
 
     /// `zeroday scan`, for tests that need unusual arguments.
     pub fn command(&self) -> Command {
+        self.zeroday("scan")
+    }
+
+    /// Any command, such as `check-rule`.
+    pub fn zeroday(&self, name: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_system-tests"));
         self.clean(&mut command)
             .env("RULES", self.rules)
-            .arg("scan");
+            .env("XDG_CACHE_HOME", self.home())
+            .env("ZERODAY_API_KEY", KEY)
+            .env("ZERODAY_API_URL", self.jev.url())
+            .arg(name);
         command
+    }
+
+    /// Saves everything in the repo as a commit, with a tag of this name.
+    pub fn commit(&self, name: &str) {
+        self.git(&["config", "user.name", "test"]);
+        self.git(&["config", "user.email", "test@localhost"]);
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--message", name]);
+        self.git(&["tag", name]);
     }
 
     pub fn run(&self, command: &mut Command) -> Scan<'_> {
@@ -268,7 +325,7 @@ fn read_json(path: &Path) -> Value {
 }
 
 /// Every file in a folder, except what git keeps for itself.
-fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
+pub fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
     let mut files = BTreeMap::new();
     let mut todo = vec![folder.to_owned()];
     while let Some(next) = todo.pop() {

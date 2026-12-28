@@ -1,15 +1,36 @@
-use zeroday_ast::{File, Kind, NodeId, Place, Project, Span, Type};
+use std::ops::Range;
 
-/// A piece of code, such as a call or a function.
+use zeroday_ast::{File, Kind, NodeId, Place, Span, Type};
+
+use crate::{Sources, secrets};
+
+/// A piece of code, such as a call or a function. Two are equal if they are the
+/// same place in the same file.
 #[derive(Clone, Copy)]
 pub struct Code<'a> {
-    pub(crate) project: &'a Project,
+    pub(crate) sources: &'a Sources<'a>,
     pub(crate) place: Place,
 }
 
 impl<'a> Code<'a> {
     pub(crate) fn source(self) -> &'a File {
-        self.project.file(self.place.file)
+        self.sources.project().file(self.place.file)
+    }
+
+    /// The bytes in the file it takes up.
+    pub(crate) fn range(self) -> Range<usize> {
+        let Span { start, end } = self.span();
+        start as usize..end as usize
+    }
+
+    /// Where the secrets in its file are.
+    pub(crate) fn secrets(self) -> &'a [Range<usize>] {
+        self.sources.secrets(self.place.file)
+    }
+
+    /// Its text without any secrets, cut off if it is long.
+    pub(crate) fn shown(self) -> String {
+        shorten(self.source().tree.source(), self.range(), self.secrets())
     }
 
     pub(crate) fn span(self) -> Span {
@@ -39,37 +60,73 @@ impl<'a> Code<'a> {
         tree.line(end.saturating_sub(1).max(start)) - tree.line(start) + 1
     }
 
-    /// The code as it was written.
+    /// The code as it was written, without the attributes above it.
     pub fn text(self) -> &'a str {
         self.source().tree.text(self.span())
     }
 
-    /// Its name, such as the method in `a.b()` or the name of a function.
-    /// Empty if it has none.
-    pub fn name(self) -> &'a str {
-        let name = self.kind().name();
-        name.map_or("", |name| self.source().tree.text(name))
+    /// The text of a name or sign in [`Code::kind`], such as the `op` of a
+    /// `Binary`.
+    pub fn text_of(self, span: Span) -> &'a str {
+        self.source().tree.text(span)
     }
 
-    /// The full names this may refer to, such as `sqlx::query`. Empty for a
-    /// variable. There can be several after an import such as `use sqlx::*`.
-    pub fn full_names(self) -> &'a [String] {
-        let node = match self.kind() {
+    /// Its name without what comes before it, so `b` for `a.b()`, `a::b()` and
+    /// `fn b()`. Empty if it has none.
+    pub fn name(self) -> &'a str {
+        let kind = self.source().tree.kind(self.name_node());
+        kind.name().map_or("", |name| self.text_of(name))
+    }
+
+    /// The full names this may have, such as `sqlx::query` for a call, or
+    /// `my_app::db::save` for a function of your own.
+    ///
+    /// There can be several after an import such as `use sqlx::*`. Empty for a
+    /// variable, and for `x.method()` if the type of `x` is not known.
+    pub fn full_names(self) -> Vec<String> {
+        match self.kind() {
+            Kind::MethodCall { .. } => self.sources.project().method_names(self.place),
+            _ => self.source().names.globals(self.name_node()).to_vec(),
+        }
+    }
+
+    /// The part that holds the name.
+    fn name_node(self) -> NodeId {
+        match self.kind() {
             Kind::Call { callee, .. } => *callee,
             Kind::Macro { path, .. } | Kind::Attribute { path, .. } => *path,
             Kind::New { ty, .. } => *ty,
             _ => self.place.node,
-        };
-        self.source().names.globals(node)
+        }
+    }
+
+    /// The functions of this project that a call goes to. Empty if we do not
+    /// know, or if it is in a library.
+    pub fn targets(self) -> Vec<Code<'a>> {
+        let project = self.sources.project();
+        let places = project.calls().definitions(project, self.place).into_iter();
+        places.map(|place| Code { place, ..self }).collect()
     }
 
     /// What it is. A match on this gives numbers for the parts, which
     /// [`Code::at`] turns into code again.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind};
+    ///
+    /// /// The condition of an `if`.
+    /// fn condition(code: Code) -> Option<Code> {
+    ///     match code.kind() {
+    ///         Kind::If { condition, .. } => Some(code.at(*condition)),
+    ///         _ => None,
+    ///     }
+    /// }
+    /// ```
     pub fn kind(self) -> &'a Kind {
         self.source().tree.kind(self.place.node)
     }
 
-    /// Another piece of code in the same file.
+    /// The code with this number, which comes from [`Code::kind`].
     pub fn at(self, node: NodeId) -> Code<'a> {
         let place = Place { node, ..self.place };
         Code { place, ..self }
@@ -81,7 +138,7 @@ impl<'a> Code<'a> {
         Some(self.at(parent))
     }
 
-    /// The function it is in.
+    /// The function it is in. Closures do not count.
     pub fn function(self) -> Option<Code<'a>> {
         self.around()
             .find(|code| matches!(code.kind(), Kind::Function { .. }))
@@ -99,14 +156,38 @@ impl<'a> Code<'a> {
         tree.inside(self.place.node).map(move |id| self.at(id))
     }
 
-    /// The arguments of a call or macro. Empty for anything else.
+    /// The arguments of a call, macro or attribute. Empty for anything else.
     pub fn args(self) -> Vec<Code<'a>> {
         match self.kind() {
-            Kind::Call { args, .. } | Kind::MethodCall { args, .. } | Kind::Macro { args, .. } => {
-                args.iter().map(|&arg| self.at(arg)).collect()
-            }
+            Kind::Call { args, .. }
+            | Kind::MethodCall { args, .. }
+            | Kind::Macro { args, .. }
+            | Kind::Attribute { args, .. } => args.iter().map(|&arg| self.at(arg)).collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// The attributes above a definition, such as `#[derive(Debug)]`.
+    pub fn attributes(self) -> Vec<Code<'a>> {
+        let extra = self.source().tree.extra(self.place.node).iter();
+        let is_attribute = |code: &Code| matches!(code.kind(), Kind::Attribute { .. });
+        extra.map(|&id| self.at(id)).filter(is_attribute).collect()
+    }
+
+    /// Whether a definition is `pub`. No for `pub(crate)`.
+    pub fn is_public(self) -> bool {
+        self.source().tree.marks(self.place.node).public
+    }
+
+    /// Whether a function is `async`.
+    pub fn is_async(self) -> bool {
+        self.source().tree.marks(self.place.node).asynchronous
+    }
+
+    /// Whether a function or trait is `unsafe`. A block is `Other` in
+    /// [`Code::kind`].
+    pub fn is_unsafe(self) -> bool {
+        self.source().tree.marks(self.place.node).not_safe
     }
 
     /// The `a` in `a.b()`.
@@ -120,7 +201,7 @@ impl<'a> Code<'a> {
     /// Its type, or `None` if nobody wrote it down. Only the compiler knows the
     /// type of something like `db.first()`.
     pub fn type_of(self) -> Option<Type> {
-        self.project.type_of(self.place)
+        self.sources.project().type_of(self.place)
     }
 
     /// Whether it is only compiled for tests.
@@ -129,15 +210,36 @@ impl<'a> Code<'a> {
     }
 
     /// The tree as one line of text, such as `Field name(Path p)` for `p.name`.
+    /// Print this in a test to see what a rule has to look for.
     pub fn outline(self) -> String {
         self.source().tree.outline(self.place.node)
     }
 
     pub(crate) fn is_named(self, wanted: &str) -> bool {
-        let mut names = self.full_names().iter();
-        names.any(|name| self.project.name_ends_with(name, wanted))
+        let project = self.sources.project();
+        let fits = |name: &String| project.name_ends_with(name, wanted);
+        match self.kind() {
+            // Finding the type takes longer than comparing the name.
+            Kind::MethodCall { .. } => {
+                wanted.ends_with(self.name()) && self.full_names().iter().any(fits)
+            }
+            _ => self
+                .source()
+                .names
+                .globals(self.name_node())
+                .iter()
+                .any(fits),
+        }
     }
 }
+
+impl PartialEq for Code<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.place == other.place
+    }
+}
+
+impl Eq for Code<'_> {}
 
 impl std::fmt::Debug for Code<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -145,15 +247,16 @@ impl std::fmt::Debug for Code<'_> {
     }
 }
 
-/// Calls that lead from one function to another.
+/// Calls that lead from one function to another. A function that is passed on,
+/// as in `list.map(f)`, counts as a call.
 #[derive(Clone, Debug)]
 pub struct Route<'a> {
     calls: Vec<Code<'a>>,
 }
 
 impl<'a> Route<'a> {
-    pub(crate) fn new(project: &'a Project, calls: Vec<Place>) -> Self {
-        let code = |place| Code { project, place };
+    pub(crate) fn new(sources: &'a Sources<'a>, calls: Vec<Place>) -> Self {
+        let code = |place| Code { sources, place };
         Route {
             calls: calls.into_iter().map(code).collect(),
         }
@@ -167,5 +270,16 @@ impl<'a> Route<'a> {
     /// Every call, in order.
     pub fn calls(&self) -> &[Code<'a>] {
         &self.calls
+    }
+}
+
+/// The text of `part` without any secrets. Long text is cut off.
+pub(crate) fn shorten(text: &str, part: Range<usize>, secrets: &[Range<usize>]) -> String {
+    const MAX_LENGTH: usize = 200;
+
+    let end = text[part.clone()].char_indices().nth(MAX_LENGTH);
+    match end {
+        Some((end, _)) => secrets::hide(text, part.start..part.start + end, secrets) + "...",
+        None => secrets::hide(text, part, secrets),
     }
 }

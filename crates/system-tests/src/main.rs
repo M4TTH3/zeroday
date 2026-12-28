@@ -3,6 +3,7 @@
 //! `RULES=no-recursion,unwrap` picks which ones to run.
 
 mod rules;
+mod snippets;
 
 use std::process::ExitCode;
 

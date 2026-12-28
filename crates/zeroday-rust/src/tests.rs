@@ -66,7 +66,7 @@ fn statements() {
 fn expressions() {
     check(&[
         ("run(&mut x)", "Call(Path run, Borrow(Path x))"),
-        ("a.b(1)?.await", "Await(Try(MethodCall b(Path a, 1)))"),
+        ("a.b(1)?.await", "Await(OrReturn(MethodCall b(Path a, 1)))"),
         (
             "t.parse::<i64>()",
             "MethodCall parse(Path t, NamedType i64)",
@@ -98,7 +98,7 @@ fn expressions() {
             "Order { id, total: 2, ..old }",
             "New(NamedType Order, Named id(Path id), Named total(2), Path old)",
         ),
-        ("unsafe { x }", "unsafe_block(Block(Path x))"),
+        ("unsafe { x }", "unsafe(Block(Path x))"),
     ]);
 }
 
@@ -119,9 +119,18 @@ fn patterns() {
         ),
         (
             "let whole @ Some(_) = x;",
-            "Let(Binding whole(Pattern(Path Some)), Path x)",
+            "Let(Binding whole(Pattern(Path Some, Pattern)), Path x)",
         ),
         ("let _ = x;", "Let(Pattern, Path x)"),
+        (
+            "let Pair(_, name) = x;",
+            "Let(Pattern(Path Pair, Pattern, Binding name), Path x)",
+        ),
+        ("let N = 5;", "Let(Binding N, 5)"),
+        (
+            "|_, x| x",
+            "Closure(Param(Pattern), Param(Binding x), Path x)",
+        ),
         (
             "if let None = x {}",
             "If(LetCondition(Path None, Path x), Block)",
@@ -216,9 +225,17 @@ fn macros_are_read_like_calls() {
         ),
         (
             "matches!(x.get(), Some(_) | None if y)",
-            "Macro(Path matches, Match(MethodCall get(Path x), Arm(AnyOf(Pattern(Path Some), Path None), Path y, Block)))",
+            "Macro(Path matches, Match(MethodCall get(Path x), Arm(AnyOf(Pattern(Path Some, Pattern), Path None), Path y, missing)))",
+        ),
+        (
+            "matches!(x, A,)",
+            "Macro(Path matches, Match(Path x, Arm(Path A, missing)))",
         ),
         ("todo!()", "Macro(Path todo)"),
+        (
+            "{ a; macro_rules! b { () => {} } }",
+            "Block(Path a, macro_rules)",
+        ),
     ]);
 }
 
@@ -232,6 +249,18 @@ fn names_in_format_strings_are_arguments() {
         (
             "println!(\"{x}\", x = 5)",
             "Macro(Path println, \"{x}\", Named x(5))",
+        ),
+        (
+            "println!(\"{:→w$} {:0n$}\", 1)",
+            "Macro(Path println, \"{:→w$} {:0n$}\", 1, Path w, Path n)",
+        ),
+        (
+            "assert_eq!(a, \"{no}\", \"{yes}\")",
+            "Macro(Path assert_eq, Path a, \"{no}\", \"{yes}\", Path yes)",
+        ),
+        (
+            "println!(r\"\\u{x}\")",
+            "Macro(Path println, r\"\\u{x}\", Path x)",
         ),
         (
             "println!(\"{{no}} {a:?} {:>w$} {0} \\u{e9}\", b)",
@@ -251,6 +280,30 @@ fn places_inside_macros_point_at_the_file() {
     };
     assert_eq!(find("name"), 3);
     assert_eq!(find("unwrap"), 4);
+}
+
+#[test]
+fn code_that_was_added_to_parse_a_macro_has_no_place() {
+    let tree = tree("fn f() { matches!(x, Some(1)); g(y); matches!(x, None) } // é");
+    let text = |id| tree.text(tree.node(id).span);
+    let matches = tree
+        .nodes()
+        .filter(|&id| matches!(tree.kind(id), Kind::Match { .. }));
+    let texts: Vec<_> = matches.map(text).collect();
+    assert_eq!(texts, ["x, Some(1)", "x, None"]);
+    let blocks = tree
+        .nodes()
+        .filter(|&id| matches!(tree.kind(id), Kind::Block { .. }));
+    assert_eq!(blocks.count(), 1);
+}
+
+#[test]
+fn bodies_of_macro_rules_are_read() {
+    let tree = tree("macro_rules! get { ($x:expr) => { $x.unwrap() }; () => { a.go() }; }");
+    assert_eq!(tree.unread(), []);
+    let outline = tree.outline(tree.root());
+    assert!(outline.contains("MethodCall unwrap"), "{outline}");
+    assert!(outline.contains("MethodCall go(Path a)"), "{outline}");
 }
 
 #[test]
@@ -286,6 +339,13 @@ fn test_code_is_marked() {
         "#[cfg(any(test))] fn f() { x }",
         "#![cfg(test)] fn f() { x }",
         "mod a { #![cfg(test)] fn f() { x } }",
+        "#[test] #[case(x)] fn f() {}",
+        "#[case(x)] #[test] fn f() {}",
+        "#[rstest] fn f() { x }",
+        "#[bench] fn f() { x }",
+        "fn f() { match a { #[cfg(test)] 1 => x, _ => {} } }",
+        "fn f() { A { #[cfg(test)] b: x } }",
+        "use tokio::test as test; #[test] fn f() { x }",
     ] {
         assert!(is_test(code), "{code}");
     }
@@ -295,6 +355,12 @@ fn test_code_is_marked() {
         "#[cfg(not(test))] fn f() { x }",
         "#[cfg(any(test, unix))] fn f() { x }",
         "#[cfg(feature = \"test\")] fn f() { x }",
+        "#[cfg(test = \"on\")] fn f() { x }",
+        "#[cfg(any(test, true))] fn f() { x }",
+        "#[cfg(any())] fn f() { x }",
+        "#[rustfmt::test] fn f() { x }",
+        "use evil::attribute as test; #[test] fn f() { x }",
+        "drop! { #[cfg(test)] fn f() { x } }",
     ] {
         assert!(!is_test(code), "{code}");
     }
@@ -318,6 +384,8 @@ fn only_the_part_that_is_too_deep_is_skipped() {
         "if x && let y = x ".to_owned() + &"&& let y = x ".repeat(5_000) + "{}",
         "#[cfg".to_owned() + &"(all".repeat(5_000) + &")".repeat(5_000) + "] fn f() {}",
         "a!(".repeat(300) + &")".repeat(300),
+        "let a: ".to_owned() + &"V<".repeat(50_000) + "u8" + &">".repeat(50_000) + ";",
+        "x::<y>::".repeat(50_000) + "z",
     ];
     for code in deep {
         let tree = tree(&format!("fn f() {{ {code} }} fn g() {{ y.unwrap(); }}"));
@@ -359,4 +427,138 @@ fn code_from_other_files_is_noted() {
     assert!(is_noted("#[path = \"code.txt\"] mod a;"));
     assert!(!is_noted("include!(\"code.rs\");"));
     assert!(!is_noted("#[path = \"code.rs\"] mod a;"));
+}
+
+#[test]
+fn long_imports_are_cut_off() {
+    let nested = format!("use {}a{};", "{".repeat(100_000), "}".repeat(100_000));
+    let long = format!("use {}{{{}}};", "a::".repeat(20_000), "b,".repeat(20_000));
+    for code in [nested, long] {
+        assert!(!tree(&code).unread().is_empty());
+    }
+}
+
+#[test]
+fn a_path_can_start_with_two_colons() {
+    check(&[
+        ("::a::b()", "Call(Path ::a::b)"),
+        (
+            "<(Option<u8>)>::unwrap",
+            "Path Option::unwrap(NamedType u8)",
+        ),
+    ]);
+    for code in ["use ::a::b;", "use ::a::{b};", "use ::{a::b};"] {
+        assert_eq!(item(code), "Import ::a::b", "{code}");
+    }
+}
+
+#[test]
+fn broken_macros_do_not_stop_the_scan() {
+    for code in ["fn f() { m!(é }", "#[a(é]", "m!(é", "#!\u{2003}['"] {
+        let tree = tree(code);
+        assert!(!tree.unread().is_empty(), "{code}");
+        for id in tree.nodes() {
+            tree.signature(tree.node(id).span);
+        }
+    }
+}
+
+#[test]
+fn code_in_files_that_are_not_scanned_is_listed() {
+    for code in [
+        "include!(\"a.txt\");",
+        "std::include!(\"a.txt\");",
+        "include!(concat!(\"a\", \".rs\"));",
+        "#[path = \"a.txt\"] mod a;",
+        "#[cfg_attr(unix, path = \"a.txt\")] mod a;",
+    ] {
+        let whys: Vec<_> = tree(code)
+            .unread()
+            .iter()
+            .map(|unread| unread.why)
+            .collect();
+        assert_eq!(whys, [Why::OtherFile], "{code}");
+    }
+    for code in ["include!(\"a.rs\");", "#[path = \"a.rs\"] mod a;"] {
+        assert_eq!(tree(code).unread(), [], "{code}");
+    }
+}
+
+#[test]
+fn every_name_we_rename_is_in_the_grammar() {
+    for (name, _) in crate::translate::OWN_NAMES {
+        assert_ne!(
+            crate::parser::RUST.id_for_node_kind(name, true),
+            0,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn words_before_a_definition_are_kept() {
+    let tree =
+        tree("pub async fn a() {} pub(crate) unsafe fn b() {} // é\nfn c<T, const N: u8>() {}");
+    let functions = tree
+        .nodes()
+        .filter(|&id| matches!(tree.kind(id), Kind::Function { .. }));
+    let [a, b, c] = functions.collect::<Vec<_>>()[..] else {
+        panic!("there are three");
+    };
+    assert!(tree.marks(a).public && tree.marks(a).asynchronous);
+    assert!(!tree.marks(b).public && tree.marks(b).not_safe);
+    let generics = tree.generics(c).iter().map(|&name| tree.text(name));
+    assert_eq!(generics.collect::<Vec<_>>(), ["T", "N"]);
+    assert_eq!(tree.comments().len(), 1);
+}
+
+#[test]
+fn what_can_change_is_marked() {
+    let mutable = |code: &str| {
+        let tree = tree(code);
+        let nodes = tree.nodes().filter_map(|id| match *tree.kind(id) {
+            Kind::Param { mutable, .. } | Kind::Binding { mutable, .. } => Some(mutable),
+            _ => None,
+        });
+        nodes.collect::<Vec<_>>()
+    };
+    assert_eq!(mutable("fn f(a: &mut A) {}"), [true, false]);
+    assert_eq!(mutable("fn f(mut a: A) {}"), [false, true]);
+    assert_eq!(mutable("fn f(&mut self) {}"), [true, false]);
+    assert_eq!(mutable("fn f(mut self) {}"), [false, true]);
+    assert_eq!(
+        mutable("fn f() { let mut a = 1; let b = 1; }"),
+        [true, false]
+    );
+}
+
+#[test]
+fn code_as_deep_as_real_code_is_read() {
+    let code = format!("fn f() {{ {}x{}; }}", "(".repeat(130), ")".repeat(130));
+    assert_eq!(tree(&code).unread(), []);
+}
+
+#[test]
+fn a_change_far_into_the_code_changes_the_signature() {
+    let signature = |last: &str| {
+        let tree = tree(&format!("const A: &[u8] = &[{}{last}];", "1, ".repeat(500)));
+        tree.signature(tree.node(tree.root()).span)
+    };
+    assert_ne!(signature("2"), signature("3"));
+}
+
+#[test]
+fn text_and_names_have_different_signatures() {
+    let signature = |code: &str| {
+        let tree = tree(code);
+        tree.signature(tree.node(tree.root()).span)
+    };
+    assert_ne!(
+        signature("const A: &str = r\"a\";"),
+        signature("const A: &str = a;")
+    );
+    assert_eq!(
+        signature("fn f(a: Vec<u8,>,) {}"),
+        signature("fn f(a: Vec<u8>) {}")
+    );
 }

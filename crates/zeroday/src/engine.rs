@@ -1,12 +1,13 @@
 //! Runs the rules.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
 use rayon::prelude::*;
-use zeroday_ast::{Project, Span, Tree, Why};
-use zeroday_sdk::{FileCx, Finding, Findings, Plugin, ProjectCx, Texts};
+use zeroday_ast::{Span, Tree, Unread, Why};
+use zeroday_sdk::{FileCx, Finding, Findings, Found, Plugin, ProjectCx, Sources};
 
 use crate::scan::Problem;
 
@@ -21,9 +22,11 @@ pub struct Outcome {
     pub problems: Vec<Problem>,
     /// How many findings were left out because they are in test code.
     pub skipped_in_tests: usize,
+    /// How many were left out because there were too many.
+    pub dropped: usize,
 }
 
-/// How much one rule can find in one file, and in the project as a whole. More
+/// How much one rule can find in one file, and in all of them together. More
 /// than this is a mistake in the rule, or somebody trying to fill the disk.
 const MAX_IN_FILE: usize = 1_000;
 const MAX_IN_PROJECT: usize = 10_000;
@@ -39,16 +42,20 @@ pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 }
 
 /// Runs every rule on every file. If a rule crashes, the others go on.
-pub fn run_rules(rules: &[Box<dyn Plugin>], project: &Project, texts: &dyn Texts) -> Outcome {
+pub fn run_rules(rules: &[&dyn Plugin], sources: &Sources) -> Outcome {
     let mut outcome = Outcome::default();
-    let cx = ProjectCx::new(project, texts);
+    let cx = ProjectCx::new(sources);
     let files: Vec<FileCx> = cx.files().collect();
     for (number, rule) in rules.iter().enumerate() {
         let mut runs: Vec<Run> = files
             .par_iter()
-            .map(|file| Run::of(file.path(), MAX_IN_FILE, |out| rule.check_file(file, out)))
+            .map(|file| {
+                Run::of(*rule, file.path(), MAX_IN_FILE, |out| {
+                    rule.check_file(file, out)
+                })
+            })
             .collect();
-        runs.push(Run::of(".", MAX_IN_PROJECT, |out| {
+        runs.push(Run::of(*rule, ".", MAX_IN_PROJECT, |out| {
             rule.check_project(&cx, out)
         }));
 
@@ -64,44 +71,77 @@ pub fn run_rules(rules: &[Box<dyn Plugin>], project: &Project, texts: &dyn Texts
                 what: format!("rule {} crashed{times}: {message}", rule.id()),
             });
         }
-        for run in runs.iter().filter(|run| run.dropped > 0) {
-            let (kept, dropped) = (run.findings.len(), run.dropped);
-            outcome.problems.push(Problem {
-                path: run.path.to_owned(),
-                what: format!(
-                    "rule {} found too much here, so {dropped} of {} findings were dropped",
-                    rule.id(),
-                    kept + dropped
-                ),
-            });
+        let mut room = MAX_IN_PROJECT;
+        for mut run in runs {
+            let kept = run.found.findings.len().min(room);
+            room -= kept;
+            run.found.dropped += run.found.findings.split_off(kept).len();
+            outcome.skipped_in_tests += run.found.in_tests;
+            outcome.dropped += run.found.dropped;
+            if run.found.dropped > 0 {
+                outcome.problems.push(Problem {
+                    path: run.path.to_owned(),
+                    what: format!(
+                        "rule {} found too much, so {} of {} findings were dropped",
+                        rule.id(),
+                        run.found.dropped,
+                        kept + run.found.dropped
+                    ),
+                });
+            }
+            let findings = run.found.findings.into_iter();
+            outcome
+                .findings
+                .extend(findings.map(|finding| (number, finding)));
         }
-        for finding in runs.into_iter().flat_map(|run| run.findings) {
-            match finding.spot.is_test && !rule.include_tests() {
-                true => outcome.skipped_in_tests += 1,
-                false => outcome.findings.push((number, finding)),
+    }
+    hide_secrets(&mut outcome.findings, sources);
+    outcome
+}
+
+/// A message can say anything, so secrets are searched for in all of it. The
+/// code of a finding never has any.
+fn hide_secrets(findings: &mut [(usize, Finding)], sources: &Sources) {
+    let mut files: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (number, (_, finding)) in findings.iter().enumerate() {
+        let steps = finding.steps().iter().map(|step| step.path());
+        for path in steps.chain([finding.path()]) {
+            let numbers = files.entry(path.to_owned()).or_default();
+            if numbers.last() != Some(&number) {
+                numbers.push(number);
             }
         }
     }
-    outcome
+    for (path, numbers) in files {
+        let Some(file) = sources.open(&path) else {
+            continue;
+        };
+        for number in numbers {
+            let finding = &mut findings[number].1;
+            finding.set_message(file.hide_in(finding.message()));
+        }
+    }
 }
 
 /// What one rule did with one file, or with the whole project.
 struct Run<'a> {
     path: &'a str,
-    findings: Vec<Finding>,
-    dropped: usize,
+    found: Found,
     crash: Option<String>,
 }
 
 impl<'a> Run<'a> {
-    fn of(path: &'a str, limit: usize, rule: impl FnOnce(&mut Findings)) -> Self {
-        let mut out = Findings::with_limit(limit);
-        let crash = catch(|| rule(&mut out)).err();
-        let (findings, dropped) = out.finish();
+    fn of(
+        rule: &dyn Plugin,
+        path: &'a str,
+        limit: usize,
+        check: impl FnOnce(&mut Findings),
+    ) -> Self {
+        let mut out = Findings::new(limit, rule.include_tests());
+        let crash = catch(|| check(&mut out)).err();
         Run {
             path,
-            findings,
-            dropped,
+            found: out.finish(),
             crash,
         }
     }
@@ -113,7 +153,7 @@ thread_local! {
 }
 
 /// Runs something that may panic. Gives the message instead of printing it.
-fn catch(work: impl FnOnce()) -> Result<(), String> {
+pub fn catch<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let usual = std::panic::take_hook();
@@ -135,24 +175,29 @@ fn catch(work: impl FnOnce()) -> Result<(), String> {
 }
 
 /// Says which parts of a file could not be fully read.
-pub fn describe_unread(tree: &Tree) -> Vec<String> {
+pub fn describe_unread(tree: &Tree, unread: &[Unread]) -> Vec<String> {
     let mut broken: Vec<(usize, usize)> = Vec::new();
     let mut deep = Vec::new();
     let mut other = Vec::new();
+    let mut missing = Vec::new();
     let mut problems = Vec::new();
     let mut macros = Vec::new();
     let lines = |span: Span| {
         let last = span.end.saturating_sub(1).max(span.start);
         (tree.line(span.start), tree.line(last))
     };
-    for unread in tree.unread() {
+    for unread in unread {
         match unread.why {
             Why::Macro(name) => {
                 macros.push(format!("{} on line {}", tree.text(name), lines(name).0));
             }
             Why::TooDeep => deep.push(format!("line {}", lines(unread.span).0)),
             Why::OtherFile => other.push(format!("line {}", lines(unread.span).0)),
+            Why::NotFound => missing.push(format!("line {}", lines(unread.span).0)),
             Why::TooSlow => problems.push("took too long to read".to_owned()),
+            Why::TooManyNames => {
+                problems.push("has too many imports to look up every name".to_owned());
+            }
             Why::Syntax => {
                 let (first, last) = lines(unread.span);
                 match broken.last_mut() {
@@ -173,6 +218,7 @@ pub fn describe_unread(tree: &Tree) -> Vec<String> {
         ("could not fully read the macro", macros),
         ("code is nested too deeply on", deep),
         ("loads code that is not in a .rs file on", other),
+        ("uses a module without a file on", missing),
     ] {
         if !places.is_empty() {
             problems.push(format!("{what} {}", list(places)));
@@ -197,7 +243,8 @@ mod tests {
     use super::*;
 
     fn unread(code: &str) -> Vec<String> {
-        describe_unread(&zeroday_rust::read(code.to_owned()))
+        let tree = zeroday_rust::read(code.to_owned());
+        describe_unread(&tree, tree.unread())
     }
 
     #[test]
