@@ -421,3 +421,32 @@ fn a_method_can_be_a_source() {
         assert_eq!(look(&taint, &code).routes.len(), 1, "{code}");
     }
 }
+
+#[test]
+fn select_runs_one_of_its_branches() {
+    let run = "sqlx::query";
+    all_are_found(&[
+        &format!("f {{ select! {{ a = go(&p.name) => {run}(a), else => x() }} }}"),
+        &format!(
+            "f {{ tokio::select! {{ Some(a) = go(&p.name) => {{ {run}(&a); }} _ = b => {{}} }} }}"
+        ),
+        &format!("f {{ select! {{ _ = b => {{ {run}(&p.name) }} }} }}"),
+        &format!("f {{ let a = select! {{ _ = b => 1, a = go(&p.name) => a }}; {run}(a) }}"),
+        &format!(
+            "f {{ let mut a = 1; select! {{ _ = b => a = p.name, _ = c => {{}} }} {run}(a) }}"
+        ),
+        &format!(
+            "f {{ loop {{ select! {{ a = go(&p.name) => break {run}(a), _ = b => continue }} }} }}"
+        ),
+        &format!("f {{ select! {{ recv(p.name) -> a => {run}(a), default => x() }} }}"),
+    ]);
+    none_are_found(&[
+        // One branch knows nothing of the other.
+        &format!("f {{ select! {{ a = go(&p.name) => x(a), a = b => {run}(a) }} }}"),
+        &format!(
+            "f {{ let mut a = 1; select! {{ _ = b => {{ a = p.name; }} _ = c => {{ {run}(a) }} }} }}"
+        ),
+        &format!("f {{ let a = select! {{ a = go(&p.name) => 1, b = c => b }}; {run}(a) }}"),
+        &format!("f {{ select! {{ a = go(&p.id) => {{ let n: i64 = a; {run}(n) }} }} }}"),
+    ]);
+}

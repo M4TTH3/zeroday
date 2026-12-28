@@ -130,8 +130,8 @@ mod tests {
         assert_eq!(unread("fn f() {}"), Vec::<String>::new());
         assert_eq!(unread("fn f() { let x = 1 }"), ["could not read line 1"]);
         assert_eq!(
-            unread("fn f() {\n select! { a = b => c }\n}"),
-            ["could not fully read the macro select on line 2"]
+            unread("fn f() {\n choose! { a = b => c }\n}"),
+            ["could not fully read the macro choose on line 2"]
         );
         let deep = format!("fn f() {{ {}x{} }}", "(".repeat(300), ")".repeat(300));
         let result = with_big_stacks(|| unread(&deep));

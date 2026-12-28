@@ -2,6 +2,7 @@
 
 mod macros;
 mod parser;
+mod select;
 mod translate;
 
 use std::time::Duration;

@@ -507,13 +507,74 @@ fn both_sides_of_cfg_if_are_read() {
 
 #[test]
 fn a_macro_with_its_own_grammar_is_listed() {
-    let tree = tree("fn f() { select! { a = b.go() => { c.unwrap(); } } }");
+    let tree = tree("fn f() { choose! { a = b.go() => { c.unwrap(); } } }");
     assert_eq!(tree.unread().len(), 1);
     let Why::Macro(name) = tree.unread()[0].why else {
         panic!("{:?}", tree.unread());
     };
-    assert_eq!(tree.text(name), "select");
+    assert_eq!(tree.text(name), "choose");
     assert!(tree.outline(tree.root()).contains("MethodCall unwrap"));
+}
+
+#[test]
+fn select_has_branches() {
+    let see = |body: &str| {
+        let tree = tree(&format!("fn f() {{ tokio::select! {{ {body} }} }}"));
+        assert_eq!(tree.unread(), [], "{body}");
+        let is_macro = |id: &NodeId| matches!(tree.kind(*id), Kind::Macro { .. });
+        let node = tree.nodes().find(is_macro).unwrap();
+        let Kind::Macro { args, .. } = tree.kind(node) else {
+            unreachable!()
+        };
+        let outlines = args.iter().map(|&arg| tree.outline(arg));
+        for id in tree.inside(node) {
+            if let Kind::Path { segments, .. } = tree.kind(id) {
+                let name = segments.last().map(|&name| tree.text(name));
+                assert!(name.is_some_and(|name| body.contains(name) || name == "select"));
+            }
+        }
+        outlines.collect::<Vec<_>>()
+    };
+    let normal = |code: &str| {
+        let tree = tree(&format!("fn f() {{ {code} }}"));
+        let is_it = |id: &NodeId| matches!(tree.kind(*id), Kind::If { .. } | Kind::Match { .. });
+        let node = tree.nodes().find(is_it).unwrap();
+        tree.outline(node)
+    };
+    // Between the branches there can be a comma or not.
+    for body in [
+        "a = b.go() => c.unwrap(), Some(d) = e => { g(d) }",
+        "a = b.go() => c.unwrap(), Some(d) = e => { g(d) },",
+        "biased; a = b.go() => c.unwrap(), /* é */ Some(d) = e => { g(d) }",
+    ] {
+        let found = see(body);
+        assert_eq!(found.len(), 2, "{body}");
+        assert_eq!(
+            found[1],
+            normal("if let Some(d) = e { { g(d) } }"),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        see("a = b(), if c => d, else => e")[0],
+        normal("if let a = b() && c { d }")
+    );
+    assert_eq!(see("_ = a => b, else => c.unwrap()").len(), 2);
+    assert_eq!(see("default(t) => b, complete => c").len(), 2);
+    let found = see("recv(a) -> b => c(b), default => d");
+    assert_eq!(found[0], normal("match (a) { b => c(b) }"));
+    // Not broken, only something else.
+    for code in [
+        "a",
+        "a =>",
+        "=> b",
+        "a = => b",
+        "a b -> => c",
+        "é = 1 => \"",
+        "a -> b => c",
+    ] {
+        tree(&format!("fn f() {{ select! {{ {code} }} }}"));
+    }
 }
 
 #[test]

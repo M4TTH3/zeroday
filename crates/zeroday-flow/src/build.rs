@@ -1671,6 +1671,9 @@ impl<'a> Builder<'a> {
         if matches!(name, Some("stream" | "try_stream")) {
             return self.run_later(node, args);
         }
+        if name == Some("select") {
+            return self.one_of(node, args);
+        }
         if name.is_none() {
             // It can have a `break` or `return` in it.
             let function = self.exits.iter().rposition(|exit| exit.is_function);
@@ -1689,6 +1692,25 @@ impl<'a> Builder<'a> {
             _ => {}
         }
         value
+    }
+
+    /// Runs one of several pieces of code.
+    fn one_of(&mut self, node: NodeId, all: &[NodeId]) -> Value {
+        let result = self.new_value();
+        self.set(node, result, Vec::new());
+        let after = self.new_block();
+        for &code in all {
+            let other = self.new_block();
+            self.go(other, None);
+            self.split(None);
+            let value = self.value(code);
+            self.add(node, result, value);
+            self.go(after, None);
+            self.current = other;
+        }
+        self.go(after, None);
+        self.current = after;
+        Value::In(result, node, Path::WHOLE)
     }
 
     /// Code in an `async` block or in `stream! { yield x; }`. It may never run to

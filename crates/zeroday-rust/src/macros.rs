@@ -5,6 +5,8 @@
 //! that fails, we try it as a block of statements, and then as an object such as
 //! the one in `json!({ "a": x.unwrap() })`.
 
+use std::ops::Range;
+
 use tree_sitter::{Node, Tree as Parsed};
 use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why};
 
@@ -143,6 +145,11 @@ impl Translator<'_> {
             return (Vec::new(), false);
         }
 
+        if self.source(name).ends_with("select")
+            && let Some(branches) = self.select(group)
+        {
+            return (branches, true);
+        }
         let changed = match self.source(name).ends_with("cfg_if") {
             true => self.without_conditions(group, body),
             false => self.without_marks(group, body),
@@ -183,18 +190,33 @@ impl Translator<'_> {
         let Some((parsed, shift)) = best else {
             return (Vec::new(), false);
         };
+        let place = start as usize..start as usize + body.len();
+        let is_log = writes_a_log(self.source(name));
+        let args = self.macro_part(parsed.root_node(), shift, place, is_log);
+        (args, !parsed.root_node().has_error())
+    }
+
+    /// Translates some code of a macro that was parsed again. `place` is where it is in
+    /// the file, and `shift` how far away that is. For `is_log`, see
+    /// [`Translator::macro_args`].
+    pub fn macro_part(
+        &mut self,
+        root: Node,
+        shift: i64,
+        place: Range<usize>,
+        is_log: bool,
+    ) -> Vec<NodeId> {
+        let size = place.len();
         let outer = std::mem::replace(&mut self.shift, shift);
-        let start = start as usize;
-        let window = std::mem::replace(&mut self.window, start..start + body.len());
-        let size = body.len();
+        let window = std::mem::replace(&mut self.window, place);
         self.macro_level += 1;
         self.open += size;
-        let args = self.macro_args(parsed.root_node(), writes_a_log(self.source(name)));
+        let args = self.macro_args(root, is_log);
         self.open -= size;
         self.macro_level -= 1;
         self.window = window;
         self.shift = outer;
-        (args, !parsed.root_node().has_error())
+        args
     }
 
     /// `if #[cfg(unix)] { a() } else { b() }` is no Rust. Turns it into `if c { a() } ..`,
