@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "files_scanned": 2,
+  "counts": {
+    "dismissed": 0,
+    "needs_review": 0,
+    "open": 1,
+    "untriaged": 0
+  },
+  "issues": [
+    "unwrap-8532686e68d7"
+  ],
+  "problems": [
+    {
+      "path": "src/broken.rs",
+      "what": "could not read line 1"
+    }
+  ]
+}
