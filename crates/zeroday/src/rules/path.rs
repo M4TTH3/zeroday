@@ -25,7 +25,8 @@ impl Plugin for PathTraversal {
             // Only that of `Path`. An uploaded file also has a `file_name`, but
             // the visitor chose that one.
             .cleaned_by(call("std::path::Path::file_name"))
-            .cleaned_by(call("std::path::PathBuf::file_name"));
+            .cleaned_by(call("std::path::PathBuf::file_name"))
+            .cleaned_by(call("sanitize_filename::sanitize"));
         for route in cx.taint(path) {
             out.report_route(&route, "the path of this file comes from a request")
                 .dismiss_if_yes("stays_inside", STAYS_INSIDE);
@@ -158,6 +159,26 @@ mod tests {
                 std::fs::read(Path::new("files").join(name));
             }"#;
         check(PathTraversal).file("src/lib.rs", code).finds(0);
+    }
+
+    #[test]
+    fn a_sanitized_name_is_safe() {
+        for (clean, count) in [
+            ("sanitize_filename::sanitize(&p.file)", 0),
+            // Its options can turn off what we need.
+            ("sanitize_filename::sanitize_with_options(&p.file, o)", 1),
+            ("sanitize(&p.file)", 1),
+        ] {
+            let code = format!("fn f(Query(p): Query<Params>) {{ std::fs::read({clean}); }}");
+            check(PathTraversal).file("src/lib.rs", &code).finds(count);
+        }
+    }
+
+    #[test]
+    fn links_count_too() {
+        let code = "use std::os::unix::fs::symlink;
+        fn f(Query(p): Query<Params>) { symlink(&p.to, \"a\"); symlink(\"a\", &p.from); }";
+        check(PathTraversal).file("src/lib.rs", code).finds(2);
     }
 
     #[test]

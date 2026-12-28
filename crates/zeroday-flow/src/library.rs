@@ -688,7 +688,14 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "path",
-        owners: &["async_std::fs", "fs_err", "std::fs", "tokio::fs"],
+        owners: &[
+            "async_std::fs",
+            "fs_err",
+            "std::fs",
+            "std::os::unix::fs",
+            "std::os::windows::fs",
+            "tokio::fs",
+        ],
         names: &[
             "copy",
             "hard_link",
