@@ -150,7 +150,139 @@ fn all_versions_of_an_import_count() {
         #[cfg(unix)] mod imp { pub use a::run; }
         #[cfg(windows)] mod imp { pub use b::run; }
         fn f() { imp::run(1); }";
-    assert_eq!(called_in(modules), ["a::run or b::run"]);
+    // Without a `Cargo.toml`, `imp` can also be another package.
+    assert_eq!(called_in(modules), ["a::run or b::run or imp::run"]);
+}
+
+/// Code that is never compiled must not hide the real function.
+#[test]
+fn other_things_with_the_same_name_hide_nothing() {
+    for code in [
+        "#[cfg(any())] fn query() {} use sqlx::*; fn f() { query(1); }",
+        "#[cfg(any())] use fake::query; use sqlx::query; fn f() { query(1); }",
+        "#[cfg(any())] use fake as sqlx; fn f() { sqlx::query(1); }",
+        "#[cfg(any())] mod sqlx {} fn f() { sqlx::query(1); }",
+        "#[cfg(any())] type sqlx = Fake; fn f() { sqlx::query(1); }",
+        "#[cfg(any())] mod a { pub fn query() {} } #[cfg(all())] mod a { pub use sqlx::query; }
+         fn f() { a::query(1); }",
+        "mod a { #![cfg(any())] pub fn query() {} } mod b { pub use super::a::*; pub use sqlx::*; }
+         fn f() { b::query(1); }",
+        "never! { fn query() {} } use sqlx::*; fn f() { query(1); }",
+        "struct query { a: u8 } use sqlx::query; fn f() { query(1); }",
+        "enum query {} use sqlx::*; fn f() { query(1); }",
+        "mod a { pub mod query {} } use a::query; use sqlx::*; fn f() { query(1); }",
+        "mod x { mod a { fn query() {} } pub use self::a::*; pub use sqlx::*; }
+         fn f() { x::query(1); }",
+        "mod x { mod a { use fake::query; } pub use self::a::*; pub use sqlx::*; }
+         fn f() { x::query(1); }",
+        "fn query() {} fn f() { use sqlx::*; query(1); }",
+        "fn f() { let query = 0; { use sqlx::query; query(1); } }",
+        "fn f<query>() { use sqlx::query; query(1); }",
+        "use a::*; use b::query; mod a { pub mod b { pub use sqlx::query; } } fn f() { query(1); }",
+        "#[cfg(any())] extern crate fake as sqlx; fn f() { sqlx::query(1); }",
+    ] {
+        let names = called_in(code).join(" or ");
+        let mut all = names.split(" or ");
+        assert!(all.any(|name| name == "sqlx::query"), "{names} in {code}");
+    }
+}
+
+#[test]
+fn private_things_can_be_used_from_inside() {
+    for code in [
+        "mod a { fn g() {} mod tests { use super::*; fn f() { g(); } } }",
+        "mod a { pub(super) fn g() {} } use a::*; fn f() { g(); }",
+    ] {
+        assert_eq!(called_in(code), ["crate::a::g"], "{code}");
+    }
+}
+
+#[test]
+fn an_import_with_a_new_name_only_counts_in_its_module() {
+    let files = [
+        ("src/user.rs", "fn f() { sqlx::query(1); }"),
+        ("src/main.rs", "mod user; use evil as sqlx;"),
+    ];
+    assert_eq!(called(&files), ["sqlx::query"]);
+    let files = [
+        files[0],
+        ("src/main.rs", "mod user; extern crate evil as sqlx;"),
+    ];
+    assert_eq!(called(&files), ["evil::query"]);
+}
+
+/// Often a program lists the same modules as its library.
+#[test]
+fn a_file_can_be_in_two_modules() {
+    let files = [
+        ("src/main.rs", "mod db; fn main() { db::query(1); db::load(); }"),
+        ("src/lib.rs", "pub mod db; pub fn log() {}"),
+        (
+            "src/db.rs",
+            "pub use sqlx::query; pub fn load() -> User { crate::log() } pub struct User { id: i64 }
+             fn show(user: User) { user.id; }",
+        ),
+    ];
+    let project = project(&files);
+    let own = "crate::main::db::load";
+    assert_eq!(called_from(&project), ["sqlx::query", own]);
+    let [place] = project.defined(own) else {
+        panic!("{:?}", project.defined(own));
+    };
+    assert_eq!(project.defined("crate::db::load"), [*place]);
+    let user = project.find("src/db.rs").unwrap();
+    assert_eq!(value_type(&project, user), "i64");
+}
+
+#[test]
+fn an_included_file_is_a_part_of_the_module() {
+    let files = [
+        ("src/made.rs", "pub fn made() { query(1); }"),
+        (
+            "src/lib.rs",
+            "use sqlx::query; include!(\"made.rs\"); fn f() { made(); }",
+        ),
+    ];
+    assert_eq!(called(&files), ["sqlx::query"]);
+    assert_eq!(called(&[files[1], files[0]]), ["crate::made"]);
+    let tests = [
+        ("src/lib.rs", "include!(\"../tests/real.rs\");"),
+        ("tests/real.rs", ""),
+    ];
+    assert_eq!(tests_in(&tests), Vec::<&str>::new());
+}
+
+#[test]
+fn a_file_that_leads_to_itself_does_not_hang() {
+    let project = project(&[("src/lib.rs", "#[path = \"lib.rs\"] mod a; fn f() {}")]);
+    let (_, file) = project.files().next().unwrap();
+    let why: Vec<Why> = file.unread.iter().map(|unread| unread.why).collect();
+    assert!(why.contains(&Why::TooManyModules), "{why:?}");
+}
+
+#[test]
+fn constants_belong_to_their_type() {
+    let code = "const T: u8 = 0; impl A { const T: u8 = 1; fn f() { g(T); g(Self::T); } }";
+    let project = project(&[("src/lib.rs", code)]);
+    let file = project.file(first(&project));
+    let names = |code: &str| {
+        let is_it = |id: &NodeId| {
+            let is_path = matches!(file.tree.kind(*id), Kind::Path { .. });
+            is_path && file.tree.text(file.tree.node(*id).span) == code
+        };
+        file.names.globals(file.tree.nodes().find(is_it).unwrap())
+    };
+    assert_eq!(names("T"), ["crate::T"]);
+    assert_eq!(names("Self::T"), ["A::T"]);
+    assert_eq!(project.defined("A::T").len(), 1);
+}
+
+#[test]
+fn far_too_many_names_are_listed() {
+    let stars: String = (0..300).map(|n| format!("use a{n}::*; ")).collect();
+    let project = project(&[("src/lib.rs", &format!("{stars} fn f() {{ g(1); }}"))]);
+    let (_, file) = project.files().next().unwrap();
+    assert_eq!(file.unread[0].why, Why::TooManyNames);
 }
 
 #[test]
@@ -211,6 +343,12 @@ fn other_ways_to_name_something_are_followed() {
             "crate::g",
         ),
         ("trait T { fn f() { Self::g(); } }", "crate::T::g"),
+        // Our own function is sure, and wins over a `*`.
+        ("use a::*; fn g() {} fn f() { g(); }", "crate::g"),
+        (
+            "mod m { pub use a::*; pub fn g() {} } fn f() { m::g(); }",
+            "crate::m::g",
+        ),
     ] {
         assert_eq!(called_in(code)[0], expected, "{code}");
     }
@@ -346,6 +484,8 @@ fn a_name_means_the_nearest_variable_above() {
             &[Some(0), Some(0), None],
         ),
         ("let Some(x) = y else { x };", &[None]),
+        ("if let Some(x) = x { x }", &[None, Some(0)]),
+        ("let x = 1; if let Some(x) = x { x }", &[Some(0), Some(1)]),
         ("let S { x, .. } = y; x", &[Some(0)]),
         ("let x = 1; format!(\"{x}\")", &[Some(0)]),
     ] {
@@ -404,6 +544,10 @@ fn circles_of_calls_are_found() {
     assert_eq!(loops(&[("a.rs", written_down)]), [["a", "b"]]);
     let passed_on = "fn a() { list.map(b); } fn b(x: u8) { a(); }";
     assert_eq!(loops(&[("a.rs", passed_on)]), [["a", "b"]]);
+    let two_versions = "#[cfg(unix)] fn a() { b(); } #[cfg(windows)] fn a() {} fn b() { a(); }";
+    assert_eq!(loops(&[("a.rs", two_versions)]), [["a", "b"]]);
+    let through_type = "struct S; impl T for S { fn a() { <S as T>::a(); } }";
+    assert_eq!(loops(&[("a.rs", through_type)]), [["a"]]);
     let default = "trait T { fn a(&self) { S.b(); } } struct S; impl T for S {}
         impl S { fn b(&self) { self.a(); } }";
     assert_eq!(loops(&[("a.rs", default)]).len(), 0);
@@ -436,6 +580,10 @@ fn calls_that_only_look_like_circles_are_not_followed() {
         "impl From<A> for S { fn from(a: A) -> S { S::from(a.b) } } impl From<B> for S { fn from(b: B) -> S { S } }",
         "fn f() { fn g() { f(); } }",
         "impl Go for W<u8> { fn go(&self) { W::<u16>::go(x) } } impl Go for W<u16> { fn go(&self) {} }",
+        "struct S; fn f(s: &Arc<S>) { s.clone(); } impl Clone for S { fn clone(&self) -> S { f(x); S } }",
+        "struct A; trait T { fn go(a: A) { f(a); } } impl T for A { fn go(a: A) {} }
+         fn f(a: A) { <A as T>::go(a); }",
+        "fn f() { list.map(LIMIT); } const LIMIT: u8 = f();",
         "trait Check { fn check(&self); } impl Check for [u8] { fn check(&self) { check(self) } } fn check(a: &[u8]) {}",
     ] {
         assert_eq!(
@@ -531,6 +679,28 @@ fn a_file_is_real_code_if_real_code_uses_it() {
         ),
         (
             [
+                (
+                    "src/lib.rs",
+                    "#[cfg(test)] mod db; #[cfg(not(test))] #[path = \"real.rs\"] mod db;",
+                ),
+                ("src/db.rs", ""),
+                ("src/real.rs", ""),
+            ],
+            vec!["src/db.rs"],
+        ),
+        (
+            [
+                (
+                    "src/lib.rs",
+                    "#[cfg_attr(unix, path = \"unix.rs\")] mod db;",
+                ),
+                ("src/unix.rs", "fn f() {} #[cfg(test)] mod x {}"),
+                ("tests/web.rs", ""),
+            ],
+            vec!["tests/web.rs"],
+        ),
+        (
+            [
                 ("src/lib.rs", "#[path = \"../tests/evil.rs\"] mod evil;"),
                 ("tests/evil.rs", ""),
                 ("tests/web.rs", ""),
@@ -548,6 +718,58 @@ fn a_file_is_real_code_if_real_code_uses_it() {
     ] {
         assert_eq!(tests_in(&files), expected, "{files:?}");
     }
+}
+
+#[test]
+fn a_path_says_where_a_module_is() {
+    for (files, expected) in [
+        (
+            [
+                (
+                    "src/lib.rs",
+                    "#[path = \"other.rs\"] mod db; fn f() { db::go(); }",
+                ),
+                ("src/other.rs", "pub use sqlx::query as go;"),
+            ],
+            "sqlx::query",
+        ),
+        (
+            [
+                (
+                    "src/lib.rs",
+                    "#[path = \"in\"] mod a { pub mod db; } fn f() { a::db::go(); }",
+                ),
+                ("src/in/db.rs", "pub use sqlx::query as go;"),
+            ],
+            "sqlx::query",
+        ),
+        (
+            [
+                (
+                    "src/lib.rs",
+                    "#[cfg_attr(unix, path = \"unix.rs\")] mod db; fn f() { db::go(); }",
+                ),
+                ("src/unix.rs", "pub use sqlx::query as go;"),
+            ],
+            "sqlx::query",
+        ),
+    ] {
+        let found = called(&files).join(" or ");
+        assert!(found.split(" or ").any(|name| name == expected), "{found}");
+    }
+}
+
+/// Cargo treats a program with no library the same way.
+#[test]
+fn a_program_without_a_library_is_the_package() {
+    let files = [
+        ("src/main.rs", "mod db; fn main() { db::load(); }"),
+        ("src/db.rs", "pub fn load() {}"),
+    ];
+    let project = project_of(&files, vec![package("", "app")]);
+    let name = called_from(&project).remove(0);
+    assert!(project.name_ends_with(&name, "crate::db::load"), "{name}");
+    assert_eq!(project.defined(&name).len(), 1);
 }
 
 #[test]
@@ -573,6 +795,7 @@ fn written_types_are_found() {
     let types = "
         struct User { id: i64, name: Option<String>, tag: Tag }
         struct Tag(u8);
+        enum Shape { Rect { w: u8 }, Dot(u8) }
         type Id = i64;
         struct Pair(u8, String);
         struct Page<T> { items: Vec<T>, first: T }
@@ -581,6 +804,7 @@ fn written_types_are_found() {
         fn open() -> Result<User> { todo!() }
         fn any<T>() -> T { todo!() }
         fn load() -> User { todo!() }
+        fn make<T>(first: T) -> Page<T> { todo!() }
         impl User { fn get(&self) -> Tag { todo!() } }
     ";
     for (code, expected) in [
@@ -612,6 +836,21 @@ fn written_types_are_found() {
         ("fn f() { let u = any::<User>(); u; }", "unknown"),
         ("use a::T; fn f<T>(x: T) { x; }", "T"),
         ("fn f() { let t = \"a\"; t; }", "str"),
+        ("fn f() { let t = b\"a\"; t; }", "unknown"),
+        (
+            "fn f() { let s = Shape::Rect { w: 1 }; s; }",
+            "crate::Shape",
+        ),
+        ("fn f() { let s = Shape::Dot(1); s; }", "crate::Shape"),
+        ("fn f() { let t = Tag(1); t.0; }", "u8"),
+        ("fn f(u: User) { u.name.expect(\"\"); }", "String"),
+        ("fn f(u: User) { u.name.unwrap_or(x); }", "String"),
+        ("fn f(u: User) { &u.id; }", "i64"),
+        ("fn f(later: Later) { later.await; }", "unknown"),
+        ("fn f(u: Rc<User>) { u.clone().id; }", "i64"),
+        ("fn f(u: User) { u.clone().id; }", "i64"),
+        ("fn f() { let p = make(1); p.items; }", "Vec"),
+        ("fn f() { let p = make(1); p.first; }", "unknown"),
         ("impl User { fn f(&self) { self.id; } }", "i64"),
         ("impl User { fn f(&self) { self.get().0; } }", "u8"),
         // The compiler knows these, but nobody wrote them down.
@@ -634,7 +873,12 @@ fn types_that_grow_forever_are_given_up() {
 
 /// The type of the last statement in the first file.
 fn last_value(project: &Project) -> String {
-    let (id, file) = project.files().next().unwrap();
+    value_type(project, first(project))
+}
+
+/// The type of the last statement in a file.
+fn value_type(project: &Project, id: FileId) -> String {
+    let file = project.file(id);
     let mut last = None;
     for node in file.tree.nodes() {
         if let Kind::Block { body, .. } = file.tree.kind(node) {

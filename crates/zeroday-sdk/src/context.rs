@@ -42,13 +42,16 @@ impl<'a> ProjectCx<'a> {
     pub fn call_loops(self) -> Vec<Route<'a>> {
         let circles = self.project().calls().loops().into_iter();
         circles
-            .map(|calls| Route::new(self.sources, calls))
+            .map(|calls| Route::of_calls(self.sources, calls))
             .collect()
     }
 
     /// Whether a function ends up calling something with this name, directly or
     /// through other functions of the project. It can miss calls, just like
     /// [`ProjectCx::call_loops`]. Macros do not count.
+    ///
+    /// Names work like in [`FileCx::calls`], but a single name such as `save`
+    /// also matches every method called that, whatever its type.
     ///
     /// # Panics
     ///
@@ -79,7 +82,7 @@ impl<'a> ProjectCx<'a> {
         let find = || self.project().calls().leading_to(wanted);
         let leads = self.sources.leads_to(name, find);
         let calls = leads.get()?.route(function.place)?;
-        Some(Route::new(self.sources, calls))
+        Some(Route::of_calls(self.sources, calls))
     }
 
     /// Every place a text appears, in any kind of file.
@@ -87,6 +90,9 @@ impl<'a> ProjectCx<'a> {
     /// `files` says which files, such as `migrations/*.sql`, or `**/*.toml` for
     /// all folders. `pattern` is a [regular expression][1]. In it, `^` and `$`
     /// are the ends of the whole file, or of a line after `(?m)`.
+    ///
+    /// The whole line is part of the issue ID, so any change to it makes a new
+    /// issue.
     ///
     /// # Panics
     ///
@@ -140,12 +146,16 @@ impl<'a> FileCx<'a> {
     /// The end of the full name has to match, so `query` finds it too. Start
     /// with `crate::` for a function of your own project.
     ///
+    /// A function that is passed on counts as called. For `list.map(exit)` this
+    /// gives the name `exit`, which has no [`Code::args`].
+    ///
     /// `Store::clean` also finds `x.clean()`, but only if somebody wrote down
     /// that `x` is a `Store`. Use [`FileCx::method_calls`] to find all of them.
     pub fn calls(self, name: &str) -> Vec<Code<'a>> {
-        self.find(|code| {
-            matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. })
-                && code.is_named(name)
+        self.find(|code| match code.kind() {
+            Kind::Call { .. } | Kind::MethodCall { .. } => code.is_named(name),
+            Kind::Path { .. } => code.is_named(name) && code.is_passed_on(),
+            _ => false,
         })
     }
 

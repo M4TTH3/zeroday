@@ -42,6 +42,9 @@ impl Status {
 /// A finding is only dismissed if every question says so. If they disagree,
 /// somebody has to look.
 pub fn status(questions: &[Question], answers: &Answers, limits: Limits, trust: Trust) -> Status {
+    /// `1.0 - 0.7` is a tiny bit more than 0.3 on a computer.
+    const CLOSE: f64 = 1e-9;
+
     let mut sureness = Vec::new();
     for question in questions {
         let Some(&yes) = answers.get(question.name()) else {
@@ -53,12 +56,12 @@ pub fn status(questions: &[Question], answers: &Answers, limits: Limits, trust: 
             false => 1.0 - yes,
         });
     }
-    if sureness.iter().all(|&sure| sure >= limits.dismiss) {
+    if sureness.iter().all(|&sure| sure >= limits.dismiss - CLOSE) {
         match trust {
             Trust::Trusted => Status::Dismissed,
             Trust::Trial => Status::NeedsReview,
         }
-    } else if sureness.iter().all(|&sure| sure <= limits.report) {
+    } else if sureness.iter().all(|&sure| sure <= limits.report + CLOSE) {
         Status::Open
     } else {
         Status::NeedsReview
@@ -93,6 +96,22 @@ mod tests {
             (0.0, Status::Open),
         ] {
             assert_eq!(with(&[("a", answer)], Trust::Trusted), expected, "{answer}");
+        }
+    }
+
+    /// `1.0 - 0.7` is a bit more than 0.3.
+    #[test]
+    fn a_no_has_the_same_limits() {
+        for (answer, expected) in [
+            (0.2, Status::Dismissed),
+            (0.21, Status::NeedsReview),
+            (0.69, Status::NeedsReview),
+            (0.7, Status::Open),
+        ] {
+            let questions = [Question::new("b", "", false)];
+            let answers = Answers::from([("b".to_owned(), answer)]);
+            let status = status(&questions, &answers, Limits::new(), Trust::Trusted);
+            assert_eq!(status, expected, "{answer}");
         }
     }
 

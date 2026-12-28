@@ -75,6 +75,8 @@ fn question_without_an_example_dismisses_nothing() {
         problem.contains("two-questions") && problem.contains("reachable"),
         "{problem}"
     );
+    let rule = &scan.manifest()["rules"][0];
+    assert_eq!(rule["untested_questions"][0], "reachable");
 }
 
 #[test]
@@ -225,6 +227,90 @@ fn cache_inside_the_repo_is_not_used() {
     assert_eq!(test.scan().issues()[0]["status"], "open");
 }
 
+/// The repo is not trusted, even if only one of its folders is scanned.
+#[test]
+fn cache_beside_the_scanned_folder_is_not_used() {
+    let test = handler();
+    test.git(&["init", "-q"]);
+    let inside = test.repo().join("cache");
+    let args = ["--cache", inside.to_str().unwrap()];
+    let scan = test.scan_folder(&test.repo().join("src"), &args);
+    assert_eq!(scan.exit_code, 2);
+    assert!(scan.stderr.contains("inside the repo"), "{}", scan.stderr);
+
+    let mut command = test.zeroday("check-questions");
+    command
+        .current_dir(test.repo().join("src"))
+        .env("XDG_CACHE_HOME", test.repo());
+    let result = test.run(&mut command);
+    assert_eq!(result.exit_code, 2);
+    assert!(
+        result.stderr.contains("inside the repo"),
+        "{}",
+        result.stderr
+    );
+}
+
+/// Else a comment could remove a `!` from what Jev sees.
+#[test]
+fn comment_cannot_change_the_code_jev_sees() {
+    let code = "fn f() { if /*://:*/!/*@*/m.is_empty() { m.get(&k).unwrap(); } }";
+    let test = handler().jev_answers("guarded", 0.5);
+    test.write("src/handlers/user.rs", code);
+    test.scan();
+    let seen = test.jev_requests()[0]["state"]["function"].to_string();
+    assert!(seen.contains("if !m.is_empty() {"), "{seen}");
+}
+
+/// A route can lead through other files, and a rule can print any of them.
+#[test]
+fn secrets_of_all_files_on_the_route_are_hidden() {
+    const SECRET: &str = "q7Vx2mLr90TzKd4WbN8sYcE1";
+    let test = SystemTest::new()
+        .rules("telling-recursion")
+        .file("src/lib.rs", "mod b; pub fn a() { b::b(); }")
+        .file(
+            "src/b.rs",
+            &format!("pub fn b() {{ crate::a(); }} const KEY: &str = \"{SECRET}\";"),
+        );
+    test.scan().issues();
+    for (path, text) in read_folder(&test.out()) {
+        assert!(!text.contains(SECRET), "{}", path.display());
+    }
+}
+
+#[test]
+fn an_empty_key_is_no_key() {
+    let test = handler().jev_answers("guarded", 0.95);
+    let mut command = test.command();
+    command.arg(test.repo()).arg("--out").arg(test.out());
+    // A folder for the cache has to be a full path, else it would depend on
+    // where we start.
+    command
+        .env("ZERODAY_API_KEY", " ")
+        .env("XDG_CACHE_HOME", "here")
+        .current_dir(test.repo());
+    let scan = test.run(&mut command);
+    assert!(scan.stdout.contains("is not set"), "{}", scan.stdout);
+    assert!(!test.repo().join("here").exists());
+}
+
+#[test]
+fn old_answers_are_deleted_by_a_scan() {
+    let test = handler().jev_answers("guarded", 0.95);
+    test.scan();
+    let saved = read_folder(&test.cache()).into_keys().next().unwrap();
+    let file = fs::File::options()
+        .append(true)
+        .open(test.cache().join(saved))
+        .unwrap();
+    let month = std::time::Duration::from_secs(31 * 24 * 60 * 60);
+    file.set_modified(std::time::SystemTime::now() - month)
+        .unwrap();
+    test.scan();
+    assert_eq!(test.jev_requests().len(), 2);
+}
+
 #[test]
 fn jev_down_is_untriaged() {
     let test = handler().jev_answers("guarded", 0.95).jev_is_down();
@@ -269,7 +355,13 @@ fn too_long_function_is_left_to_a_person() {
         &format!("{}    cache", "    work(1);\n".repeat(2000)),
     );
     test.write("src/handlers/user.rs", &long);
-    assert_eq!(test.scan().issues()[0]["status"], "needs_review");
+    let scan = test.scan_with(&["--fail-on", "open"]);
+    assert_eq!(scan.exit_code, 1, "{}", scan.stdout);
+    assert_eq!(scan.issues()[0]["status"], "untriaged");
+    assert_eq!(
+        scan.problems(),
+        ["src/handlers/user.rs has too much code to ask the AI model about line 2005"]
+    );
     assert_eq!(test.jev_requests().len(), 0);
 }
 
@@ -285,4 +377,11 @@ fn manifest_lists_limits_and_trust() {
     assert_eq!(rules[0]["trust"], "trusted");
     assert_eq!(rules[0]["bugs_tested"], 1);
     assert_eq!(rules[1]["trust"], "trial");
+
+    test.write("src/lib.rs", "fn f() { go(\"a\"); }");
+    let test = test.rules("hard-coded-key").jev_answers("real", 0.9);
+    let rule = &test.scan().manifest()["rules"][0];
+    assert_eq!(rule["dismiss_at"], 0.8);
+    assert_eq!(rule["trust"], "trial");
+    assert_eq!(rule["bugs_tested"], 0);
 }

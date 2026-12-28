@@ -4,10 +4,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rayon::prelude::*;
-use zeroday_sdk::{Example, Finding, Plugin, Sources, Trust};
-use zeroday_triage::{Case, Status, Triage};
+use zeroday_sdk::{Example, Finding, Sources, Trust};
+use zeroday_triage::{Cache, Case, Status, Triage};
 
 use crate::check::{Files, try_rule};
+use crate::rule::Rule;
+
+const BROKEN: &str = "broken example";
 
 /// How one question did.
 #[derive(Debug, Default)]
@@ -28,9 +31,14 @@ impl Card {
         self.bugs_dismissed > 0 || self.broken > 0
     }
 
+    /// The examples that do not fit the rule.
+    pub fn broken_notes(&self) -> impl Iterator<Item = &String> {
+        self.notes.iter().filter(|note| note.starts_with(BROKEN))
+    }
+
     fn add_broken(&mut self, about: &str, what: &str) {
         self.broken += 1;
-        self.notes.push(format!("broken example, {what}: {about}"));
+        self.notes.push(format!("{BROKEN}, {what}: {about}"));
     }
 
     fn add(&mut self, example: &Example, about: &str, result: Outcome) {
@@ -93,47 +101,67 @@ enum Trouble {
     NoAnswer(String),
 }
 
-/// Tries every example. Gives one card for each question, by rule and name.
-///
-/// # Errors
-///
-/// If there is no answer to a question.
-pub fn try_all(
-    rules: &[&dyn Plugin],
-    triage: &Triage,
-) -> Result<BTreeMap<(&'static str, &'static str), Card>, String> {
-    let examples = rules.iter().flat_map(|&rule| {
-        let examples = rule.examples().into_iter();
-        let examples = examples.enumerate();
-        examples.map(move |(number, example)| (rule, describe(number, &example), example))
+/// What came out of trying all examples.
+pub struct Tried {
+    /// One for each question, by rule and name.
+    pub cards: BTreeMap<(&'static str, &'static str), Card>,
+    /// Why some have no answer.
+    pub failure: Option<String>,
+}
+
+/// Tries every example.
+pub fn try_all(rules: &[Rule], triage: &Triage) -> Tried {
+    let examples = rules.iter().flat_map(|rule| {
+        let examples = rule.examples.iter().enumerate();
+        examples.map(move |(number, example)| (rule, describe(number, example), example))
     });
-    let examples: Vec<(&dyn Plugin, String, Example)> = examples.collect();
+    let examples: Vec<(&Rule, String, &Example)> = examples.collect();
     let results: Vec<_> = examples
         .par_iter()
-        .map(|(rule, _, example)| try_one(*rule, example, triage))
+        .map(|(rule, _, example)| try_one(rule, example, triage))
         .collect();
 
-    let mut cards: BTreeMap<_, Card> = BTreeMap::new();
+    let mut tried = Tried {
+        cards: BTreeMap::new(),
+        failure: None,
+    };
     for ((rule, about, example), result) in examples.iter().zip(results) {
-        let card = cards.entry((rule.id(), example.question)).or_default();
+        let card = tried.cards.entry((rule.id, example.question)).or_default();
         match result {
             Ok(outcome) => card.add(example, about, outcome),
             Err(Trouble::Broken(what)) => card.add_broken(about, &what),
-            Err(Trouble::NoAnswer(what)) => return Err(what),
+            Err(Trouble::NoAnswer(what)) => tried.failure = Some(what),
         }
     }
-    Ok(cards)
+    tried
 }
 
-fn try_one(rule: &dyn Plugin, example: &Example, triage: &Triage) -> Result<Outcome, Trouble> {
+/// The examples that the rule does not ask their question about.
+pub fn broken(rule: &Rule) -> Vec<String> {
+    let nobody = Triage {
+        judge: Err("nobody is asked"),
+        model: "",
+        cache: &Cache::none(),
+    };
+    let examples = rule.examples.iter().enumerate();
+    let broken = examples.filter_map(|(number, example)| match try_one(rule, example, &nobody) {
+        Err(Trouble::Broken(what)) => Some(format!("{what}: {}", describe(number, example))),
+        _ => None,
+    });
+    broken.collect()
+}
+
+fn try_one(rule: &Rule, example: &Example, triage: &Triage) -> Result<Outcome, Trouble> {
     let mut files = Files::default();
     files.add(example.path, example.code);
-    let ask = |sources: &Sources, findings| ask(rule, example, triage, sources, findings);
+    let rule = Rule::read(rule.plugin).map_err(|what| Trouble::Broken(what.to_string()))?;
+    let ask =
+        |rule: &Rule, sources: &Sources, findings| ask(rule, example, triage, sources, findings);
     try_rule(rule, &files, ask).unwrap_or_else(|what| Err(Trouble::Broken(what)))
 }
 
 fn ask(
-    rule: &dyn Plugin,
+    rule: &Rule,
     example: &Example,
     triage: &Triage,
     sources: &Sources,
@@ -145,11 +173,15 @@ fn ask(
     findings.retain(|finding| !finding.questions().is_empty());
     let cases = findings.iter().map(|finding| Case {
         finding,
-        limits: rule.limits(),
+        limits: rule.limits,
         // On trial nothing is dismissed, but we want to know if it would be.
         trust: Trust::Trusted,
     });
     let triaged = triage.run(sources, &cases.collect::<Vec<_>>());
+    if !triaged.too_long.is_empty() {
+        let what = "there is too much code to ask about it";
+        return Err(Trouble::Broken(what.to_owned()));
+    }
     if let Some(what) = triaged.failure {
         return Err(Trouble::NoAnswer(what));
     }
@@ -163,14 +195,10 @@ fn ask(
             example.question
         ))
     })?;
-    match verdict.answers.get(example.question) {
-        Some(&answer) => Ok(Outcome {
-            is_dismissed: verdict.status == Status::Dismissed,
-            answer,
-        }),
-        None if verdict.status == Status::Untriaged => Err(Trouble::NoAnswer(
-            "some questions have no answer".to_owned(),
-        )),
-        None => Err(Trouble::Broken("it is too long to ask about".to_owned())),
-    }
+    let answer = verdict.answers.get(example.question);
+    let missing = || Trouble::NoAnswer("some questions have no answer".to_owned());
+    Ok(Outcome {
+        is_dismissed: verdict.status == Status::Dismissed,
+        answer: *answer.ok_or_else(missing)?,
+    })
 }

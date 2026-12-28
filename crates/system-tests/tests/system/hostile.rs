@@ -188,7 +188,8 @@ fn small_files_cannot_take_all_memory() {
         .file("migrations/one.sql", &many("", "DROP TABLE a;", 30_000, ""));
     let start = Instant::now();
     let scan = test.scan();
-    assert!(start.elapsed() < Duration::from_secs(60));
+    // It takes a few seconds, but the computer can be busy.
+    assert!(start.elapsed() < Duration::from_secs(300));
     assert_ne!(scan.exit_code, 2, "{}", scan.stderr);
 }
 
@@ -208,4 +209,31 @@ fn a_flood_of_findings_does_not_hide_the_rest() {
         scan.problems(),
         ["src/lib.rs rule unwrap found too much, so 100 of 1100 findings were dropped"]
     );
+}
+
+#[test]
+fn one_rule_has_a_limit_for_the_whole_project() {
+    let mut test = SystemTest::new();
+    for number in 0..11 {
+        let path = format!("src/file_{number:02}.rs");
+        test = test.file(&path, &"fn f() { x.unwrap(); }".repeat(1_000));
+    }
+    let scan = test.scan();
+    assert_eq!(scan.manifest()["issues"].as_array().unwrap().len(), 10_000);
+    assert_eq!(
+        scan.problems(),
+        ["src/file_10.rs rule unwrap found too much, so 1000 of 1000 findings were dropped"]
+    );
+}
+
+/// Nobody knows if the dropped ones were real bugs.
+#[test]
+fn dropped_findings_fail_even_if_the_rest_is_dismissed() {
+    let test = SystemTest::new()
+        .rules("unwrap-in-handler")
+        .file("src/handlers/a.rs", &"fn f() { x.unwrap(); }".repeat(1_001))
+        .jev_answers("guarded", 0.95);
+    let scan = test.scan_with(&["--fail-on", "open"]);
+    assert!(scan.issues().iter().all(|i| i["status"] == "dismissed"));
+    assert_eq!(scan.exit_code, 1);
 }

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use zeroday_ast::Kind;
+use zeroday_ast::{Kind, Place};
 
 use crate::{Code, Route, TextHit, secrets};
 
@@ -48,8 +48,9 @@ impl Findings {
     ///     .dismiss_if_yes("guarded", "Is the value always present?");
     /// ```
     ///
-    /// Only the first 1,000 in a file are kept, and the first 10,000 from
-    /// `check_project`. Passwords and keys in the code are hidden.
+    /// A rule can report 1,000 findings in one file and 10,000 in total. The rest
+    /// are dropped, and the manifest says so. Passwords and keys in the code are
+    /// hidden.
     pub fn report(&mut self, at: impl Into<Spot>, message: impl Into<String>) -> &mut Finding {
         let finding = Finding {
             spot: at.into(),
@@ -92,7 +93,15 @@ impl Finding {
     /// false alarm. `name` identifies the question within the rule.
     ///
     /// The question can say `matched` for the reported code and `function` for
-    /// the function around it. For plain text, `nearby` has the lines around it.
+    /// the function around it, or all functions on its
+    /// [route](Finding::route). They are sent without comments. A [`TextHit`] has
+    /// `nearby` in place of `function`, with the 20 lines above and below.
+    ///
+    /// With several questions, all of them have to say that it is a false alarm.
+    ///
+    /// # Panics
+    ///
+    /// If another question of this finding has the same name.
     pub fn dismiss_if_yes(&mut self, name: &'static str, question: &'static str) -> &mut Self {
         self.ask(name, question, true)
     }
@@ -104,22 +113,30 @@ impl Finding {
     }
 
     fn ask(&mut self, name: &'static str, text: &'static str, safe_answer: bool) -> &mut Self {
+        let is_new = self.questions.iter().all(|known| known.name() != name);
+        assert!(is_new, "two questions are called {name}");
         self.questions.push(Question::new(name, text, safe_answer));
         self
     }
 
-    /// Adds the calls that lead to the problem. Some are left out if there are
-    /// more than 50.
+    /// Adds the way to the problem. Some steps are left out if there are more
+    /// than 50.
+    ///
+    /// The questions are then about every function on the route, and `function`
+    /// has all of them.
     pub fn route(&mut self, route: &Route) -> &mut Self {
         const MAX_STEPS: usize = 50;
 
-        let calls = route.calls();
-        let last = calls.len().saturating_sub(1).max(MAX_STEPS - 1);
-        let shown = calls.iter().take(MAX_STEPS - 1).chain(calls.get(last));
-        self.route.extend(shown.map(|&call| Step {
-            path: call.file().to_owned(),
-            line: call.line(),
-            code: call.shown(),
+        let steps = route.steps();
+        let last = steps.len().saturating_sub(1).max(MAX_STEPS - 1);
+        let numbered = steps.iter().enumerate();
+        let shown = numbered.filter(|(number, _)| *number < MAX_STEPS - 1 || *number == last);
+        self.route.extend(shown.map(|(_, &step)| Step {
+            place: step.place,
+            path: step.file().to_owned(),
+            line: step.line(),
+            code: step.shown(),
+            function: place_name(step),
         }));
         self
     }
@@ -150,7 +167,7 @@ impl Finding {
         &self.message
     }
 
-    /// The calls that lead to it.
+    /// The way to it.
     pub fn steps(&self) -> &[Step] {
         &self.route
     }
@@ -164,6 +181,12 @@ impl Finding {
     #[doc(hidden)]
     pub fn signature(&self) -> &str {
         &self.spot.signature
+    }
+
+    /// The code it is about. `None` for a [`TextHit`].
+    #[doc(hidden)]
+    pub fn place(&self) -> Option<Place> {
+        self.spot.place
     }
 
     /// The bytes in the file it takes up.
@@ -218,15 +241,22 @@ impl Question {
     }
 }
 
-/// One call on the way to a problem.
+/// One step on the way to a problem.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
+    place: Place,
     path: String,
     line: usize,
     code: String,
+    function: String,
 }
 
 impl Step {
+    #[doc(hidden)]
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
     /// The path of the file.
     pub fn path(&self) -> &str {
         &self.path
@@ -241,6 +271,11 @@ impl Step {
     pub fn code(&self) -> &str {
         &self.code
     }
+
+    /// The function it is in, named like [`Finding::function`].
+    pub fn function(&self) -> &str {
+        &self.function
+    }
 }
 
 /// Where a finding is. Made from [`Code`] or a [`TextHit`].
@@ -252,6 +287,8 @@ pub struct Spot {
     function: String,
     signature: String,
     is_test: bool,
+    /// `None` for a piece of text.
+    place: Option<Place>,
     range: Range<usize>,
 }
 
@@ -265,6 +302,7 @@ impl From<Code<'_>> for Spot {
             function: place_name(code),
             signature: hide_all(code, tree.signature(code.span())),
             is_test: code.is_test(),
+            place: Some(code.place),
             range: code.range(),
         }
     }
@@ -279,6 +317,7 @@ impl From<TextHit> for Spot {
             function: hit.function,
             signature: hit.signature,
             is_test: hit.is_test,
+            place: None,
             range: hit.range,
         }
     }

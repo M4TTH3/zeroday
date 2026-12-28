@@ -15,7 +15,8 @@ pub trait Plugin: Send + Sync {
     /// Checks the project as a whole. Called once.
     fn check_project(&self, _cx: &ProjectCx, _out: &mut Findings) {}
 
-    /// Whether to report findings in test code. They are dropped by default.
+    /// Whether to report findings in test code. They are dropped by default. The
+    /// folders `tests`, `benches` and `examples` count as test code.
     fn include_tests(&self) -> bool {
         false
     }

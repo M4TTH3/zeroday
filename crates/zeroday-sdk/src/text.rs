@@ -14,7 +14,7 @@ pub trait Texts: Sync {
     /// The paths of all files in the project.
     fn paths(&self) -> &[String];
 
-    /// Reads a file. Gives `None` if it is not text.
+    /// Reads a file. Gives `None` if it is gone or cannot be read.
     fn read(&self, path: &str) -> Option<String>;
 }
 
@@ -70,11 +70,15 @@ pub fn find(sources: &Sources, files: &str, pattern: &str) -> Vec<TextHit> {
         if found.peek().is_none() {
             continue;
         }
+        let code = sources.project().find(path);
         let file = File {
             path,
             text: &text,
-            secrets: &secrets::find(&text),
-            code: sources.project().find(path).map(|file| (sources, file)),
+            secrets: &match code {
+                Some(file) => sources.secrets(file).to_vec(),
+                None => secrets::find(&text),
+            },
+            code: code.map(|file| (sources, file)),
         };
         hits.extend(file.hits(found));
     }
@@ -136,12 +140,14 @@ impl File<'_> {
 /// new match on another line does not change it, so it is good for an ID.
 fn line_around(text: &str, at: usize, secrets: &[Range<usize>]) -> String {
     /// How much to look at on each side. Some files are one endless line.
-    const MAX_LENGTH: usize = 2_000;
+    const MAX_LENGTH: usize = 500;
 
-    let first = text[..at].rfind('\n').map_or(0, |end| end + 1);
-    let last = text[at..].find('\n').map_or(text.len(), |end| at + end);
-    let start = text.floor_char_boundary(first.max(at.saturating_sub(MAX_LENGTH)));
-    let end = text.floor_char_boundary(last.min(at + MAX_LENGTH));
+    let first = text.floor_char_boundary(at.saturating_sub(MAX_LENGTH));
+    let last = text.floor_char_boundary(at + MAX_LENGTH);
+    let start = text[first..at]
+        .rfind('\n')
+        .map_or(first, |end| first + end + 1);
+    let end = text[at..last].find('\n').map_or(last, |end| at + end);
     let line = secrets::hide(text, start..end, secrets);
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }

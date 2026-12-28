@@ -33,6 +33,17 @@ fn issues_are_sorted_by_file_and_line() {
     assert!(places.is_sorted(), "{places:?}");
 }
 
+/// Two rules can report the same spot. The order is the one in `main.rs`.
+#[test]
+fn rules_on_one_spot_keep_their_order() {
+    let test = SystemTest::new()
+        .rules("unwrap-in-tests,unwrap")
+        .file("src/lib.rs", ONE_UNWRAP);
+    let first = test.scan().ids();
+    assert!(first[0].starts_with("unwrap-in-tests-"), "{first:?}");
+    assert_eq!(test.scan().ids(), first);
+}
+
 #[test]
 fn summary_says_what_was_found() {
     let test = SystemTest::new().file("src/lib.rs", ONE_UNWRAP);

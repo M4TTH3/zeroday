@@ -3,5 +3,5 @@
 use zeroday::{plugins, rules};
 
 fn main() -> std::process::ExitCode {
-    zeroday::run(plugins![rules::Unwrap])
+    zeroday::run(plugins![rules::Unwrap,])
 }

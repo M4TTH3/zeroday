@@ -9,27 +9,66 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use zeroday_ast::{Span, Tree};
 
-/// Finds every secret in the text of a file, from top to bottom.
+use crate::named;
+
+/// Finds every secret in a text, from top to bottom.
 pub fn find(text: &str) -> Vec<Range<usize>> {
-    let mut found: Vec<Range<usize>> = Vec::new();
-    for pattern in KNOWN.iter().chain([&*NAMED]) {
-        for groups in pattern.captures_iter(text) {
-            // The secret is the last group, or everything if there is none.
-            let last = groups.iter().flatten().last();
-            found.extend(last.map(|group| group.range()));
-        }
-    }
-    found.retain(|range| {
-        let value = &text[range.clone()];
-        value.contains(|c: char| c.is_ascii_digit() || "!@#$%^&*".contains(c))
-            || value.starts_with("-----")
-    });
+    // The secret is the last group, or everything if there is none.
+    let value = |pattern: &Regex| -> Vec<Range<usize>> {
+        let groups = pattern.captures_iter(text);
+        groups
+            .filter_map(|groups| Some(groups.iter().flatten().last()?.range()))
+            .collect()
+    };
+    let mut found: Vec<Range<usize>> = SURE.iter().flat_map(value).collect();
+    let likely = LIKELY.iter().flat_map(value);
+    found.extend(likely.filter(|range| is_like_a_secret(&text[range.clone()])));
     found.extend(RUN.find_iter(text).map(|m| m.range()).filter(|range| {
         let mut parts = text[range.clone()].split(['-', '_', '.']);
         is_uuid(&text[range.clone()]) || parts.any(looks_random)
     }));
+    merge(found)
+}
 
+/// Finds every secret in a Rust file.
+///
+/// A secret is always a part of one text, number or comment. So nobody can write
+/// a comment that makes the code after it look like a secret.
+pub fn find_in_code(tree: &Tree) -> Vec<Range<usize>> {
+    let tokens = tree.tokens(tree.node(tree.root()).span);
+    let mut found = Vec::new();
+    for range in find(tree.source()) {
+        if let Some(token) = piece_at(tokens, range.start) {
+            let is_value = tree.text(token).contains(['"', '\''])
+                || tree.text(token).starts_with(|c: char| c.is_ascii_digit());
+            if is_value {
+                found.push(range.start..range.end.min(token.end as usize));
+            }
+            continue;
+        }
+        let comments = tree.comments();
+        let first = comments.partition_point(|span| span.end as usize <= range.start);
+        let hidden = comments[first..].iter();
+        let hidden = hidden.take_while(|span| (span.start as usize) < range.end);
+        found
+            .extend(hidden.map(|span| {
+                range.start.max(span.start as usize)..range.end.min(span.end as usize)
+            }));
+    }
+    found.extend(named::find(tree));
+    merge(found)
+}
+
+/// The one with this byte in it.
+fn piece_at(pieces: &[Span], at: usize) -> Option<Span> {
+    let index = pieces.partition_point(|span| span.end as usize <= at);
+    let piece = pieces.get(index)?;
+    (piece.start as usize <= at).then_some(*piece)
+}
+
+fn merge(mut found: Vec<Range<usize>>) -> Vec<Range<usize>> {
     found.sort_by_key(|range| (range.start, range.end));
     let mut merged: Vec<Range<usize>> = Vec::new();
     for range in found {
@@ -39,6 +78,16 @@ pub fn find(text: &str) -> Vec<Range<usize>> {
         }
     }
     merged
+}
+
+/// Whether a value that is given to a password or key is a real one. A plain
+/// word is most likely an example.
+pub(crate) fn is_like_a_secret(value: &str) -> bool {
+    let letters = value.as_bytes().windows(2);
+    let changes =
+        letters.filter(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase());
+    value.contains(|c: char| c.is_ascii_digit() || "!@#$%^&*".contains(c))
+        || value.len() >= 16 && !value.contains([' ', '_', '-', '.', '/']) && changes.count() >= 4
 }
 
 /// What is shown in place of a secret, such as `<hidden, 24 letters and digits>`.
@@ -84,37 +133,44 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("the pattern is valid")
 }
 
-/// Kinds of keys with a form of their own.
-static KNOWN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+/// These are secrets, whatever is in them.
+static SURE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^-]*(?:-----END [A-Z ]*PRIVATE KEY-----)?",
         // The password in `postgres://user:password@host`.
-        r#"://[^\s:/@"']*:([^\s@"']+)@"#,
+        r#"://[^\s:/@"']*:([^\s"']+)@"#,
         r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        r"\b(?:gh[a-z]_|github_pat_|glpat-|npm_|xox[a-z]-|[sr]k[-_]|AIza)[\w-]{16,}",
         r"\beyJ[\w-]+\.[\w-]+\.[\w-]*",
-        r"(?i)\b(?:bearer|basic) ([\w.~+/=-]{8,})",
+        // In SQL.
+        r"(?i)\b(?:password|identified\s+by)\s+'([^'\n]+)'",
     ]
     .map(pattern)
     .into()
 });
 
-/// A quoted value that is given to something named like a secret, as in
-/// `password = "..."`, `"token": "..."` or `.password("...")`. In settings files
-/// the quotes may be missing.
-static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r#"(?ix)
-        (?: pass(?:word|wd|phrase)? | pwd | secret | token | credential | auth
-          | (?:api|access|private|signing|encryption) _? key | \b key )
-        \w* ["']?
+/// The name of something that holds a secret.
+const NAME: &str = r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|credential|auth
+    |(?:api|access|private|signing|encryption)_?key|\bkey)";
+
+/// These are only secrets if they do not look like plain words.
+static LIKELY: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let named = format!(
+        // Given to something with such a name, as in `password = "..."`,
+        // `"token": "..."` or `.password("...")`.
+        r#"(?ix) {NAME} \w* \\?["']?
         (?: \s* : \s* &? (?:'\w+\s+)? \w+ )?    # a type, as in `KEY: &str`
-        \s* (?: = | : | => | \( | , ) \s*
-        (?: b? r? \#* "([^"\n]{6,}?)" | '([^'\n]{6,}?)' )
-        | (?m: ^ \s* (?:export\s+)? \w* (?: PASS | PWD | SECRET | TOKEN | KEY ) \w*
-          \s* [=:] \s* ([^\s"'(){};,<>]{6,}) \s* $ )
-        "#,
-    )
+        \s* (?: ={{1,3}} | : | => | \( | , ) \s*
+        (?: b? r? \#* \\?"([^"\\\n]{{6,}}) | '([^'\n]{{6,}}?)' )"#
+    );
+    // Without quotes, as in `?api_key=...` or `Server=db;Password=...;`.
+    let bare = format!(r#"(?ix) {NAME} \w* = ([^\s&;"'<>(){{}}]{{6,}})"#);
+    let settings = r#"(?mi: ^ \s* (?:export\s+)? [\w.-]* (?: PASS | PWD | SECRET | TOKEN | KEY ) [\w.-]*
+        \s* [=:] \s* ([^\s"'(){};,<>]{6,}) \s* $ )"#;
+    let known = r"\b(?:gh[a-z]_|github_pat_|glpat-|npm_|xox[a-z]-|[sr]k[-_]|AIza)[\w-]{16,}";
+    let header = r"(?i)\b(?:bearer|basic) ([\w.~+/=-]{8,})";
+    [&named, &bare, &format!("(?x){settings}"), known, header]
+        .map(pattern)
+        .into()
 });
 
 /// Letters and digits in one piece.
@@ -193,6 +249,27 @@ mod tests {
             let result = hidden(text);
             assert!(!result.contains(secret), "{result}");
             assert!(result.contains("<hidden, "), "{result}");
+        }
+    }
+
+    #[test]
+    fn secrets_in_settings_and_text_are_hidden() {
+        for (text, secret) in [
+            (r#"{\"password\":\"Winter2024\"}"#, "Winter2024"),
+            ("Server=db;Password=Winter2024!;", "Winter2024!"),
+            ("https://a.b/c?api_key=Winter2024&d=e", "Winter2024"),
+            ("postgres://app:hunterpassword@db", "hunterpassword"),
+            ("postgres://app:p@ssw0rdK1@db", "ssw0rdK1"),
+            ("CREATE USER a PASSWORD 'hunterpass'", "hunterpass"),
+            ("CREATE USER a IDENTIFIED BY 'hunter!'", "hunter!"),
+            (
+                "API_TOKEN = \"qVxmLrTzKdWbNsYcEqVxmLrT\"",
+                "qVxmLrTzKdWbNsYcEqVxmLrT",
+            ),
+            ("password == \"Winter2024\"", "Winter2024"),
+        ] {
+            let result = hidden(text);
+            assert!(!result.contains(secret), "{result}");
         }
     }
 

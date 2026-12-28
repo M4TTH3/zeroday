@@ -45,8 +45,8 @@ fn rule_that_finds_the_bug_passes() {
 fn rule_needs_both_sides() {
     let test = versions(BUG, &format!("{BUG}// Fixed.\n"));
     let result = check(&test, "unwrap", "before", "after");
-    assert_says(&result, 1, "does not find what was fixed");
-    assert_says(&result, 1, "1 other issue in both versions");
+    assert_says(&result, 1, "Nothing that the rule reports went away");
+    assert_says(&result, 1, "1 issue in both versions");
 
     // The bug moved to another function, so the rule still reports the fix.
     let test = versions(BUG, "fn b(x: Option<u8>) { x.unwrap(); }");
@@ -70,6 +70,60 @@ fn question_can_tell_the_versions_apart() {
     test.commit("after");
     let result = check(&test, "trial-unwrap", "before", "after");
     assert_says(&result, 0, "quiet about the fix");
+}
+
+#[test]
+fn question_without_an_answer_is_an_error() {
+    let bug = "fn f() { m.get(&k).unwrap(); }";
+    let test = SystemTest::new()
+        .rules("trial-unwrap")
+        .file("src/handlers/user.rs", bug)
+        .jev_is_down();
+    test.commit("before");
+    test.write("src/handlers/user.rs", "fn f() {}");
+    test.commit("after");
+    let result = check(&test, "trial-unwrap", "before", "after");
+    assert_eq!(result.exit_code, 2, "{}", result.stdout);
+    assert!(result.stderr.contains("have no answer"));
+
+    let mut command = test.zeroday("check-rule");
+    command.arg("trial-unwrap").arg(test.repo());
+    command.args(["--before", "before", "--after", "after"]);
+    let result = test.run(command.env("XDG_CACHE_HOME", test.repo()));
+    assert_eq!(result.exit_code, 2);
+    assert!(result.stderr.contains("inside the repo"));
+}
+
+/// The bug could still be there, where the rule does not look.
+#[test]
+fn fix_that_cannot_be_checked_is_an_error() {
+    let test = versions(BUG, "fn a(x: Option<u8>) { x.unwrap( }");
+    let result = check(&test, "unwrap", "before", "after");
+    assert_says(&result, 2, "Warning: src/lib.rs could not read line 1");
+    assert!(result.stderr.contains("could not be checked"));
+
+    let test = versions(BUG, "mod a;");
+    std::os::unix::fs::symlink("lib.rs", test.repo().join("src/a.rs")).unwrap();
+    test.commit("link");
+    let result = check(&test, "unwrap", "before", "link");
+    assert_says(&result, 2, "Warning: src/a.rs is a link");
+}
+
+#[test]
+fn old_problems_do_not_matter() {
+    let broken = "fn b( {\n";
+    let test = versions(&format!("{BUG}{broken}"), &format!("{FIX}\n\n{broken}"));
+    let result = check(&test, "unwrap", "before", "after");
+    assert_says(&result, 0, "Warning: src/lib.rs could not read line 5");
+}
+
+#[test]
+fn crash_is_an_error() {
+    let test = versions(BUG, FIX).rules("broken");
+    test.write("src/odd_1.rs", "");
+    test.commit("odd");
+    let result = check(&test, "broken", "before", "odd");
+    assert_says(&result, 2, "Warning: src/odd_1.rs rule broken crashed");
 }
 
 #[test]

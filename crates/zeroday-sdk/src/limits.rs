@@ -4,8 +4,8 @@ pub struct Limits {
     /// A finding is dismissed if the model is at least this sure that it is a
     /// false alarm.
     pub dismiss: f64,
-    /// A finding is reported if the model is at most this sure. Anything
-    /// between the two needs a review.
+    /// A finding is `open` if the model is at most this sure. Anything between
+    /// the two is `needs_review`.
     pub report: f64,
 }
 
@@ -13,7 +13,7 @@ impl Limits {
     /// Below this, real bugs would be dismissed too.
     pub const LOWEST_DISMISS: f64 = 0.7;
 
-    /// Dismiss at 0.8, report at 0.3.
+    /// Dismissed at 0.8, open at 0.3.
     pub fn new() -> Self {
         Limits {
             dismiss: 0.8,
@@ -27,7 +27,7 @@ impl Limits {
         Limits { dismiss, ..self }
     }
 
-    /// Changes when a finding is reported.
+    /// Changes when a finding is `open`.
     pub fn report_at(self, report: f64) -> Self {
         Limits { report, ..self }
     }

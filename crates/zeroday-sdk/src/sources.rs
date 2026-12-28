@@ -63,8 +63,8 @@ impl<'a> Sources<'a> {
 
     /// Where the secrets in a Rust file are.
     pub fn secrets(&self, file: FileId) -> &[Range<usize>] {
-        let text = self.project.file(file).tree.source();
-        self.secrets[file.index()].get_or_init(|| secrets::find(text))
+        let tree = &self.project.file(file).tree;
+        self.secrets[file.index()].get_or_init(|| secrets::find_in_code(tree))
     }
 
     /// Opens any file. This is slow for files that are not Rust.
@@ -96,5 +96,23 @@ impl Opened<'_> {
             false => text,
         };
         secrets.into_iter().fold(text.to_owned(), hide)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_in_another_secret_is_hidden() {
+        let text = "abcdef abc";
+        let file = Opened {
+            text: text.into(),
+            secrets: vec![0..6, 7..10].into(),
+        };
+        assert_eq!(
+            file.hide_in("abcdef and abc"),
+            "<hidden, 6 letters> and <hidden, 3 letters>"
+        );
     }
 }

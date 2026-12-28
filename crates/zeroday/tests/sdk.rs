@@ -1,7 +1,7 @@
 //! Checks every method a rule can use.
 
 use zeroday::check;
-use zeroday::sdk::{Code, FileCx, Finding, Findings, Kind, Plugin, TextHit};
+use zeroday::sdk::{Code, Example, FileCx, Finding, Findings, Kind, Plugin, TextHit};
 
 /// A rule made from a function, which runs on `src/lib.rs`.
 struct Rule<F>(F);
@@ -52,6 +52,16 @@ fn functions(
     };
     let findings = run(&[("src/lib.rs", code)], rule);
     findings.iter().map(|f| f.message().to_owned()).collect()
+}
+
+#[test]
+fn functions_that_are_passed_on_count_as_called() {
+    let code = "use std::process::exit; fn f() { a.map(exit); let g = exit; exit(1); }
+        #[exit] fn exit_all() { std::process::exit!(); if let exit(x) = y {} }";
+    assert_eq!(
+        found(code, |cx| cx.calls("exit")),
+        ["exit", "exit", "exit(1)"]
+    );
 }
 
 #[test]
@@ -220,6 +230,79 @@ fn calls_lead_to_functions() {
 }
 
 #[test]
+fn the_shortest_way_is_shown() {
+    let code = "fn a() { b(); d(); } fn b() { c(); } fn c() { d(); } fn d() { x.save(); }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        let function = cx.functions()[0];
+        let route = cx.project().route_to(function, "save").unwrap();
+        out.report(function, "").route(&route);
+    });
+    let steps = findings[0].steps().iter();
+    assert_eq!(
+        steps.map(|step| step.code()).collect::<Vec<_>>(),
+        ["d()", "x.save()"]
+    );
+}
+
+#[test]
+fn long_code_is_cut() {
+    let code = format!("fn f() {{ go({}); }}", "é, ".repeat(300));
+    let shown = found(&code, |cx| cx.calls("go")).remove(0);
+    assert!(shown.starts_with("go(é, é, "), "{shown}");
+    assert!((200..210).contains(&shown.chars().count()), "{shown}");
+}
+
+#[test]
+#[should_panic(expected = "two questions are called safe")]
+fn two_questions_need_two_names() {
+    run(&[("src/lib.rs", "fn f() {}")], |cx, out| {
+        let finding = out.report(cx.functions()[0], "");
+        finding.dismiss_if_yes("safe", "Is it safe?");
+        finding.dismiss_if_yes("safe", "Is it really safe?");
+    });
+}
+
+#[test]
+fn a_variable_knows_where_it_was_created() {
+    let code = "fn f(Path(id): Path<u8>, n: u64) { let (a, b) = g(); for x in l { x; }
+        if let Some(y) = m { y; } a; b; id; n; f; }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        for name in cx.find(|code| matches!(code.kind(), Kind::Path { .. })) {
+            if let Some(made) = name.created_by() {
+                out.report(name, made.text());
+            }
+        }
+    });
+    let made: Vec<_> = findings.iter().map(|f| (f.code(), f.message())).collect();
+    let pair = "let (a, b) = g();";
+    let expected = [
+        ("x", "for x in l { x; }"),
+        ("y", "let Some(y) = m"),
+        ("a", pair),
+        ("b", pair),
+        ("id", "Path(id): Path<u8>"),
+        ("n", "n: u64"),
+    ];
+    assert_eq!(made, expected);
+}
+
+#[test]
+fn parameters_and_fields_have_a_type() {
+    let code = "const N: u8 = 1; struct S { id: i64 } fn f(p: &Store, Path(s): Path<String>) {}";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        for code in cx.find(|_| true) {
+            if let (Kind::Param { .. } | Kind::FieldDef { .. } | Kind::Global { .. }, Some(ty)) =
+                (code.kind(), code.type_of())
+            {
+                out.report(code, ty.name);
+            }
+        }
+    });
+    let types: Vec<&str> = findings.iter().map(Finding::message).collect();
+    assert_eq!(types, ["u8", "i64", "Store", "Path"]);
+}
+
+#[test]
 #[should_panic(expected = "this is not a function")]
 fn only_functions_lead_somewhere() {
     found("fn f() {}", |cx| {
@@ -332,9 +415,48 @@ mod the_check_itself {
     }
 
     #[test]
-    #[should_panic(expected = "Cargo.toml is not valid")]
+    #[should_panic(expected = "Cargo.toml: is not valid")]
     fn fails_if_the_manifest_is_broken() {
         unwraps().file("Cargo.toml", "[").finds(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "src/more.rs: code is nested too deeply on line 1")]
+    fn fails_if_code_was_not_read() {
+        let deep = format!("fn f() {{ {}x{}; }}", "(".repeat(300), ")".repeat(300));
+        unwraps().file("src/more.rs", &deep).finds(0);
+    }
+
+    /// Asks one question, and has the examples it is given.
+    struct Asks(Vec<Example>);
+
+    impl Plugin for Asks {
+        fn id(&self) -> &'static str {
+            "asks"
+        }
+
+        fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+            for call in cx.method_calls("unwrap") {
+                out.report(call, "").dismiss_if_yes("safe", "Is it safe?");
+            }
+        }
+
+        fn examples(&self) -> Vec<Example> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn examples_can_be_checked_without_a_key() {
+        let bug = Example::bug("safe", "fn f() { x.unwrap(); }");
+        check(Asks(vec![bug])).examples_fit();
+    }
+
+    #[test]
+    #[should_panic(expected = "the rule does not ask save about it: example 1, fn f()")]
+    fn a_wrong_example_fails() {
+        let bug = Example::bug("save", "fn f() { x.unwrap(); }");
+        check(Asks(vec![bug])).examples_fit();
     }
 
     #[test]

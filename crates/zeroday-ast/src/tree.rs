@@ -40,6 +40,8 @@ pub struct Node {
 pub struct Marks {
     /// `pub`, but not `pub(crate)`.
     pub public: bool,
+    /// Any `pub` that lets other modules use it, such as `pub(crate)`.
+    pub shared: bool,
     /// `async fn`
     pub asynchronous: bool,
     /// `unsafe fn`, `unsafe impl` or `unsafe trait`
@@ -72,6 +74,8 @@ pub enum Why {
     NotFound,
     /// There are far too many imports to look up every name.
     TooManyNames,
+    /// The file is a part of far too many modules to look at each.
+    TooManyModules,
 }
 
 /// Longer signatures are cut off.
@@ -143,6 +147,11 @@ impl Tree {
         &self.text[span.start as usize..span.end as usize]
     }
 
+    /// How many nodes there are.
+    pub fn size(&self) -> usize {
+        self.nodes.len()
+    }
+
     /// Every node, from top to bottom.
     pub fn nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.inside(self.root)
@@ -185,6 +194,16 @@ impl Tree {
                 Some(child) => found = child,
                 None => return found,
             }
+        }
+    }
+
+    /// The part that holds the name of something, such as `a::b` in `a::b(1)`.
+    pub fn name_node(&self, id: NodeId) -> NodeId {
+        match self.kind(id) {
+            Kind::Call { callee, .. } => *callee,
+            Kind::Macro { path, .. } | Kind::Attribute { path, .. } => *path,
+            Kind::New { ty, .. } => *ty,
+            _ => id,
         }
     }
 

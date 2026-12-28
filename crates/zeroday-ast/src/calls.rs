@@ -57,11 +57,6 @@ struct Lead {
 }
 
 impl Leads {
-    /// Whether a function leads to a wanted call.
-    pub fn has(&self, function: Place) -> bool {
-        self.starts.contains_key(&function)
-    }
-
     /// The calls that lead from a function to the wanted one.
     pub fn route(&self, function: Place) -> Option<Vec<Place>> {
         let first = self.next.get(self.starts.get(&function)?);
@@ -134,19 +129,44 @@ impl Calls {
 
     /// The functions a call can go to.
     fn targets(&self, project: &Project, call: Place) -> Vec<usize> {
-        let file = project.file(call.file);
-        let names = match file.tree.kind(call.node) {
-            Kind::Call { callee, .. } => file.names.globals(*callee).to_vec(),
-            Kind::MethodCall { .. } => project.method_names(call),
-            _ => file.names.globals(call.node).to_vec(),
-        };
+        let found = self.through_type(project, call);
+        if !found.is_empty() {
+            return found;
+        }
+        let names = project.full_names(call);
         // A type hides what it points to, so the first name that fits is it.
-        let of_method = matches!(file.tree.kind(call.node), Kind::MethodCall { .. });
+        let kind = project.file(call.file).tree.kind(call.node);
+        let of_method = matches!(kind, Kind::MethodCall { .. });
         let mut targets = names.iter().map(|name| self.named(project, name));
         match of_method {
             true => targets.find(|found| !found.is_empty()).unwrap_or_default(),
-            false => targets.flatten().collect(),
+            false => {
+                let mut found: Vec<usize> = targets.flatten().collect();
+                found.sort_unstable();
+                found.dedup();
+                found
+            }
         }
+    }
+
+    /// For `<Cache as Show>::show(x)`, the `show` that `Cache` has.
+    fn through_type(&self, project: &Project, call: Place) -> Vec<usize> {
+        let file = project.file(call.file);
+        let tree = &file.tree;
+        let name = tree.name_node(call.node);
+        let Kind::Path { segments, types } = tree.kind(name) else {
+            return Vec::new();
+        };
+        let (Some(&method), Some(&ty)) = (segments.last(), types.last()) else {
+            return Vec::new();
+        };
+        if segments.len() < 2 || !tree.text(tree.node(name).span).starts_with('<') {
+            return Vec::new();
+        }
+        let owners = file.names.globals(ty).iter();
+        let names = owners.map(|owner| format!("{owner}::{}", tree.text(method)));
+        let mut found = names.map(|name| self.named(project, &name));
+        found.find(|found| !found.is_empty()).unwrap_or_default()
     }
 
     /// Where the functions are that a call can go to. Only the project's own.
@@ -205,23 +225,34 @@ impl Calls {
     /// Circles of functions that call each other. Each group of functions that
     /// can reach one another gives one circle, as the calls that make it.
     pub fn loops(&self) -> Vec<Vec<Place>> {
-        let mut circles = Vec::new();
-        let mut done = vec![false; self.functions.len()];
-        let groups = self.groups();
-        for start in 0..self.functions.len() {
-            if std::mem::replace(&mut done[start], true) {
-                continue;
-            }
-            let in_group = |other: usize| groups[other] == groups[start];
-            let circle = self.circle(start, in_group);
-            if let Some(circle) = circle {
-                for other in (start..done.len()).filter(|&other| in_group(other)) {
-                    done[other] = true;
-                }
-                circles.push(circle);
-            }
-        }
-        circles
+        let mut groups = self.groups();
+        groups.sort();
+        let circle = |group: &Vec<usize>| {
+            let is_member = |other: usize| group.binary_search(&other).is_ok();
+            self.circle(group[0], is_member)
+        };
+        groups.iter().filter_map(circle).collect()
+    }
+
+    /// Every function with a body, in groups that can reach each other. A group
+    /// comes after all others it calls.
+    pub fn in_order(&self) -> Vec<Vec<Place>> {
+        let place = |number: usize| self.functions[number].place;
+        let groups = self.groups().into_iter();
+        groups
+            .map(|group| group.into_iter().map(place).collect())
+            .collect()
+    }
+
+    /// The calls in a function, each with the functions it can go to. A function
+    /// that is passed on counts as called.
+    pub fn targets_of(&self, function: Place) -> impl Iterator<Item = (NodeId, Vec<Place>)> {
+        let number = self.numbers.get(&function);
+        let calls = number.into_iter().flat_map(|&n| &self.functions[n].calls);
+        calls.map(|call| {
+            let targets = call.targets.iter().map(|&to| self.functions[to].place);
+            (call.node, targets.collect())
+        })
     }
 
     /// Finds which functions lead to a wanted call, and how.
@@ -299,9 +330,9 @@ impl Calls {
         None
     }
 
-    /// Gives every function a group number. Functions that can reach each other
-    /// get the same one. This is Tarjan's algorithm, without calling itself.
-    fn groups(&self) -> Vec<usize> {
+    /// Puts functions that can reach each other in one group. A group comes after
+    /// all others it calls. This is Tarjan's algorithm, without calling itself.
+    fn groups(&self) -> Vec<Vec<usize>> {
         const NONE: usize = usize::MAX;
         let count = self.functions.len();
         let targets: Vec<Vec<usize>> = self
@@ -311,7 +342,8 @@ impl Calls {
             .collect();
         let mut order = vec![NONE; count];
         let mut lowest = vec![0; count];
-        let mut group = vec![NONE; count];
+        let mut is_done = vec![false; count];
+        let mut groups = Vec::new();
         let mut open = Vec::new();
         let mut next = 0;
         for root in 0..count {
@@ -327,7 +359,7 @@ impl Calls {
                 }
                 if step > 0 {
                     let child = targets[function][step - 1];
-                    if group[child] == NONE {
+                    if !is_done[child] {
                         lowest[function] = lowest[function].min(lowest[child]);
                     }
                 }
@@ -337,16 +369,15 @@ impl Calls {
                         work.push((child, 0));
                     }
                 } else if lowest[function] == order[function] {
-                    while let Some(member) = open.pop() {
-                        group[member] = function;
-                        if member == function {
-                            break;
-                        }
-                    }
+                    let start = open.iter().rposition(|&member| member == function);
+                    let mut group = open.split_off(start.unwrap_or_default());
+                    group.iter().for_each(|&member| is_done[member] = true);
+                    group.sort_unstable();
+                    groups.push(group);
                 }
             }
         }
-        group
+        groups
     }
 }
 

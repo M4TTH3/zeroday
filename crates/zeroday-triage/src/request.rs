@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zeroday_sdk::Question;
 
-use crate::Evidence;
+use crate::evidence::Evidence;
 
 /// The answer to each question, by name. 0 means no and 1 means yes.
 pub type Answers = BTreeMap<String, f64>;
@@ -14,8 +14,12 @@ pub type Answers = BTreeMap<String, f64>;
 ///
 /// This goes before the question. After it, safe code was cleared less often.
 /// Without the part on secrets, a real password looked like a placeholder.
-fn explain(state: &BTreeMap<&'static str, String>) -> String {
+fn explain(evidence: &Evidence) -> String {
+    let state = &evidence.state;
     let mut text = String::new();
+    if evidence.has_route {
+        text += "`function` has every function on the way to `matched`, in order. ";
+    }
     if let Some(name) = state.keys().find(|name| **name != "matched") {
         text += &format!("In `{name}`, the code in `matched` is between >>> and <<<. ");
     }
@@ -35,8 +39,8 @@ pub struct Request {
 
 impl Request {
     /// Asks questions about the evidence.
-    pub fn new(model: &str, evidence: Evidence, questions: &[Question]) -> Self {
-        let start = explain(&evidence.0);
+    pub(crate) fn new(model: &str, evidence: Evidence, questions: &[Question]) -> Self {
+        let start = explain(&evidence);
         let question = |q: &Question| {
             let text = format!("{start}{}", q.text());
             // `noul` is Jev's name for a yes or no question.
@@ -44,7 +48,7 @@ impl Request {
         };
         Request {
             model: model.to_owned(),
-            state: evidence.0,
+            state: evidence.state,
             questions: questions.iter().map(question).collect(),
         }
     }
@@ -55,7 +59,8 @@ impl Request {
     }
 
     /// What Jev gets to see.
-    pub fn state(&self) -> &BTreeMap<&'static str, String> {
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &BTreeMap<&'static str, String> {
         &self.state
     }
 
@@ -71,9 +76,20 @@ impl Request {
 
     /// A short code that is only the same for exactly the same request.
     pub fn fingerprint(&self) -> String {
-        let hash = Sha256::digest(self.to_json());
-        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+        hash(&self.to_json())
     }
+
+    /// Whether these are answers to exactly these questions.
+    pub(crate) fn accepts(&self, answers: &Answers) -> bool {
+        self.names().eq(answers.keys())
+            && answers.values().all(|answer| (0.0..=1.0).contains(answer))
+    }
+}
+
+/// A short code for a text, with 64 letters and digits.
+pub(crate) fn hash(text: &str) -> String {
+    let hash = Sha256::digest(text);
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -82,7 +98,7 @@ mod tests {
 
     #[test]
     fn only_what_is_there_is_explained() {
-        let explain = |name, code: &str| explain(&BTreeMap::from([(name, code.to_owned())]));
+        let explain = |name, code: &str| explain(&Evidence::of([(name, code.to_owned())]));
         assert_eq!(explain("matched", "a"), "");
         assert!(explain("nearby", "a").starts_with("In `nearby`, "));
         assert!(!explain("nearby", "a").contains("secret"));

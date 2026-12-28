@@ -1,5 +1,3 @@
-//! The rules that come with zeroday.
-
 use zeroday_sdk::{Code, FileCx, Findings, Kind, Plugin};
 
 /// Reports every `x.unwrap()`, and every `Option::unwrap`.

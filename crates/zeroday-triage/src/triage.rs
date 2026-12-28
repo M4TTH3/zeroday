@@ -39,6 +39,8 @@ pub struct Triaged {
     pub from_cache: usize,
     /// The first thing that went wrong.
     pub failure: Option<String>,
+    /// The numbers of findings with too much code around them to ask about.
+    pub too_long: Vec<usize>,
 }
 
 /// What we think of one finding.
@@ -64,17 +66,17 @@ impl Triaged {
     /// Leaves every finding with a question untriaged.
     pub fn without_asking(cases: &[Case]) -> Self {
         Triaged {
-            verdicts: undecided(cases, Status::Untriaged),
+            verdicts: undecided(cases),
             ..Triaged::default()
         }
     }
 }
 
-/// Findings without questions are open. The others get `status`.
-fn undecided(cases: &[Case], status: Status) -> Vec<Verdict> {
+/// Findings without questions are open. Nobody knows about the others.
+fn undecided(cases: &[Case]) -> Vec<Verdict> {
     let status_of = |case: &Case| match case.finding.questions().is_empty() {
         true => Status::Open,
-        false => status,
+        false => Status::Untriaged,
     };
     cases
         .iter()
@@ -85,11 +87,19 @@ fn undecided(cases: &[Case], status: Status) -> Vec<Verdict> {
 impl Triage<'_> {
     /// Decides about every finding.
     pub fn run(&self, sources: &Sources, cases: &[Case]) -> Triaged {
-        // It stays like this if there is too much code to ask about.
-        let mut verdicts = undecided(cases, Status::NeedsReview);
-
-        let (numbers, requests): (Vec<usize>, Vec<Request>) =
-            self.requests(sources, cases).into_iter().unzip();
+        let mut verdicts = undecided(cases);
+        let mut numbers = Vec::new();
+        let mut requests = Vec::new();
+        let mut too_long = Vec::new();
+        for (number, request) in self.requests(sources, cases) {
+            match request {
+                Some(request) => {
+                    numbers.push(number);
+                    requests.push(request);
+                }
+                None => too_long.push(number),
+            }
+        }
         let asked = ask_all(self.judge, self.cache, &requests);
         for (number, answers) in numbers.into_iter().zip(asked.answers) {
             let case = cases[number];
@@ -109,11 +119,13 @@ impl Triage<'_> {
             asked: asked.sent,
             from_cache: asked.from_cache,
             failure: asked.failure,
+            too_long,
         }
     }
 
-    /// A request for every finding we can ask about, with its number.
-    fn requests(&self, sources: &Sources, cases: &[Case]) -> Vec<(usize, Request)> {
+    /// A request for every finding with a question, with its number. It is
+    /// `None` if there is too much code.
+    fn requests(&self, sources: &Sources, cases: &[Case]) -> Vec<(usize, Option<Request>)> {
         // By file, so that each is only opened once.
         let mut files: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (number, case) in cases.iter().enumerate() {
@@ -123,11 +135,11 @@ impl Triage<'_> {
         }
         let ask = |(path, numbers): (&str, Vec<usize>)| {
             let opened = sources.open(path)?;
-            let requests = numbers.into_iter().filter_map(|number| {
+            let requests = numbers.into_iter().map(|number| {
                 let finding = cases[number].finding;
-                let evidence = evidence(sources, finding, &opened)?;
-                let request = Request::new(self.model, evidence, finding.questions());
-                Some((number, request))
+                let evidence = evidence(sources, finding, &opened);
+                let request = |evidence| Request::new(self.model, evidence, finding.questions());
+                (number, evidence.map(request))
             });
             Some(requests.collect::<Vec<_>>())
         };

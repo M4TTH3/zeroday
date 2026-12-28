@@ -58,6 +58,14 @@ fn statements() {
         ),
         ("while a { break; }", "While(Path a, Block(Break))"),
         ("loop { break 1; }", "Loop(Block(Break(1)))"),
+        ("'a: loop { break 'a; }", "Loop(Block(Break))"),
+        ("loop { break &x; }", "Loop(Block(Break(Borrow(Path x))))"),
+        ("loop { break 'a -x; }", "Loop(Block(Break(Unary(Path x))))"),
+        ("loop { break (x); }", "Loop(Block(Break(Path x)))"),
+        (
+            "loop { break (x, y); }",
+            "Loop(Block(Break(List(Path x, Path y))))",
+        ),
         ("return x;", "Return(Path x)"),
     ]);
 }
@@ -346,6 +354,8 @@ fn test_code_is_marked() {
         "fn f() { match a { #[cfg(test)] 1 => x, _ => {} } }",
         "fn f() { A { #[cfg(test)] b: x } }",
         "use tokio::test as test; #[test] fn f() { x }",
+        "use rstest::{fixture, rstest}; #[rstest] fn f() { x }",
+        "mod test { #[test] fn f() { x } }",
     ] {
         assert!(is_test(code), "{code}");
     }
@@ -360,6 +370,11 @@ fn test_code_is_marked() {
         "#[cfg(any())] fn f() { x }",
         "#[rustfmt::test] fn f() { x }",
         "use evil::attribute as test; #[test] fn f() { x }",
+        "use evil::{test}; #[test] fn f() { x }",
+        "use evil::rstest; #[rstest] fn f() { x }",
+        "use evil as tokio; #[tokio::test] fn f() { x }",
+        "extern crate evil as tokio; #[tokio::test] fn f() { x }",
+        "mod tokio { pub use evil::test; } #[tokio::test] fn f() { x }",
         "drop! { #[cfg(test)] fn f() { x } }",
     ] {
         assert!(!is_test(code), "{code}");
@@ -479,7 +494,11 @@ fn code_in_files_that_are_not_scanned_is_listed() {
             .collect();
         assert_eq!(whys, [Why::OtherFile], "{code}");
     }
-    for code in ["include!(\"a.rs\");", "#[path = \"a.rs\"] mod a;"] {
+    for code in [
+        "include!(\"a.rs\");",
+        "#[path = \"a.rs\"] mod a;",
+        "#[path = \"a\"] /* a */ #[cfg(x)] mod a {}",
+    ] {
         assert_eq!(tree(code).unread(), [], "{code}");
     }
 }

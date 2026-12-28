@@ -39,12 +39,21 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Layers,
         HandlerNames,
         NoRecursion,
+        TellingRecursion,
         CheckPermission,
         ApprovedOrders,
         NoDropTable,
         Broken,
         TooMuch,
         WrongExamples,
+        OneExample(
+            "many-findings",
+            "fn f() { a.unwrap(); b.unwrap(); c.unwrap(); }".into()
+        ),
+        OneExample(
+            "long-example",
+            format!("fn f() {{ a.unwrap(); {} }}", "b.go();".repeat(3_000))
+        ),
     ];
     let snippets = Snippets::all().into_iter();
     all.extend(snippets.map(|rule| Box::new(rule) as Box<dyn Plugin>));
@@ -147,6 +156,23 @@ impl Plugin for NoRecursion {
         for circle in cx.call_loops() {
             out.report(circle.first(), "recursion is not allowed, use a loop")
                 .route(&circle);
+        }
+    }
+}
+
+/// Puts whole files into its message.
+struct TellingRecursion;
+
+impl Plugin for TellingRecursion {
+    fn id(&self) -> &'static str {
+        "telling-recursion"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let files = cx.files().map(|file| file.code().text());
+        let all = files.collect::<Vec<_>>().join(" ");
+        for circle in cx.call_loops() {
+            out.report(circle.first(), all.clone()).route(&circle);
         }
     }
 }
@@ -322,5 +348,25 @@ impl Plugin for WrongExamples {
             Example::bug("gaurded", "fn wrong_name() { x.unwrap(); }"),
             Example::bug("guarded", "fn does_not_parse( { x.unwrap(); }"),
         ]
+    }
+}
+
+/// A rule with one bug as an example.
+struct OneExample(&'static str, String);
+
+impl Plugin for OneExample {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        for call in cx.method_calls("unwrap") {
+            out.report(call, "unwrap")
+                .dismiss_if_yes("fine", "Is it fine?");
+        }
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        vec![Example::bug("fine", self.1.clone().leak())]
     }
 }

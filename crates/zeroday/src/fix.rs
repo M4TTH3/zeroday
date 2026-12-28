@@ -1,13 +1,15 @@
 //! Tries a rule on the code before and after a real fix.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::Result;
-use zeroday_sdk::Plugin;
 use zeroday_triage::{Status, Triage};
 
 use crate::issue::Issue;
-use crate::scan::{Options, Source, scan};
+use crate::load::Source;
+use crate::problem::Problem;
+use crate::rule::Rule;
+use crate::scan::{Options, scan};
 
 /// How a rule did on a fix.
 pub struct Comparison {
@@ -19,6 +21,12 @@ pub struct Comparison {
     pub same: usize,
     /// Why some questions have no answer.
     pub failure: Option<String>,
+    /// What could not be checked in one of the versions.
+    pub problems: BTreeSet<Problem>,
+    /// Whether more is unchecked after the fix than before. A bug could be in
+    /// there.
+    pub is_less_checked: bool,
+    pub rule_crashed: bool,
 }
 
 impl Comparison {
@@ -31,7 +39,7 @@ impl Comparison {
 /// Compares what a rule finds in two versions of the code. What the AI model
 /// dismisses does not count, even for a rule on trial.
 pub fn compare(
-    rule: &dyn Plugin,
+    rule: Rule,
     before: &dyn Source,
     after: &dyn Source,
     triage: Option<Triage>,
@@ -40,10 +48,18 @@ pub fn compare(
         triage,
         trust_all: true,
     };
+    let rules = [rule];
     let (before, after) = (
-        scan(before, &[rule], &options)?,
-        scan(after, &[rule], &options)?,
+        scan(before, &rules, &options)?,
+        scan(after, &rules, &options)?,
     );
+    let known: HashSet<_> = before.problems.iter().map(without_lines).collect();
+    let is_less_checked = after
+        .problems
+        .iter()
+        .any(|problem| !known.contains(&without_lines(problem)));
+    let rule_crashed = before.rule_crashed || after.rule_crashed;
+    let problems = before.problems.into_iter().chain(after.problems).collect();
     let failure = before.questions.failure.or(after.questions.failure);
     let count = |issues: Vec<Issue>| -> Vec<Issue> {
         let counts = |issue: &Issue| issue.status != Status::Dismissed;
@@ -62,5 +78,14 @@ pub fn compare(
         new: after.into_iter().filter(|i| !old.contains(&i.id)).collect(),
         same,
         failure,
+        problems,
+        is_less_checked,
+        rule_crashed,
     })
+}
+
+/// A problem without the numbers in it, since a fix moves lines around.
+fn without_lines(problem: &Problem) -> (String, String) {
+    let what = problem.what.replace(|c: char| c.is_ascii_digit(), "");
+    (problem.path.clone(), what)
 }

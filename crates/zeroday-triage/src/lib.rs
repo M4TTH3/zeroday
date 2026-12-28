@@ -19,7 +19,6 @@ mod triage;
 mod verdict;
 
 pub use cache::Cache;
-pub use evidence::Evidence;
 pub use jev::Jev;
 pub use request::{Answers, Request};
 pub use triage::{Case, Triage, Triaged, Verdict};

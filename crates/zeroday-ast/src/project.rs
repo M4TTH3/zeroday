@@ -8,9 +8,10 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 
 use crate::calls::Calls;
-use crate::modules::{self, NO_PACKAGE, Package};
-use crate::names::Names;
-use crate::{NodeId, Span, Tree, Unread, Why, exports};
+use crate::exports::{self, Part};
+use crate::modules::{self, Home, NO_PACKAGE, Package};
+use crate::names::{Names, Surroundings};
+use crate::{Kind, NodeId, Span, Tree, Unread, Why};
 
 /// The number of a file in its [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,8 +39,8 @@ pub struct File {
     pub names: Names,
     /// What could not be found or looked up in it.
     pub unread: Vec<Unread>,
-    /// What `crate` means in it.
-    root: String,
+    /// What `crate` can mean in it.
+    roots: Vec<String>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
 }
@@ -80,33 +81,52 @@ impl Project {
     /// Connects the files of a project.
     pub fn new(sources: Vec<(String, Tree)>, packages: Vec<Package>) -> Self {
         let found = modules::find(&sources, &packages);
-        let no_others = HashMap::new();
-        let mut files: Vec<File> = sources
-            .into_par_iter()
-            .zip(found.homes)
-            .map(|((path, tree), home)| {
-                let others = home
-                    .package
-                    .map_or(&no_others, |package| &packages[package].others);
-                File {
-                    names: Names::of(&tree, &home.module, &home.root, others),
-                    is_test: home.is_test,
-                    root: home.root,
-                    unread: Vec::new(),
-                    path,
-                    tree,
-                }
+        let homes: Vec<(usize, &Home)> = found
+            .homes
+            .iter()
+            .enumerate()
+            .flat_map(|(file, homes)| homes.iter().map(move |home| (file, home)))
+            .collect();
+        let look_up = |&(file, home): &(usize, _)| {
+            let tree: &Tree = &sources[file].1;
+            let home: &Home = home;
+            let package = home.package.map(|package| &packages[package]);
+            let (names, modules) = Names::of(tree, Surroundings { home, package });
+            (Part { tree, home, names }, modules)
+        };
+        let (mut parts, modules): (Vec<Part>, Vec<_>) = homes.par_iter().map(look_up).unzip();
+        exports::follow(&mut parts, modules);
+
+        let mut names: Vec<Option<Names>> = sources.iter().map(|_| None).collect();
+        let found_names = parts.into_iter().map(|part| part.names);
+        for ((file, _), more) in homes.iter().zip(found_names) {
+            match &mut names[*file] {
+                Some(names) => names.add(more),
+                empty => *empty = Some(more),
+            }
+        }
+        let files = sources.into_iter().zip(names).zip(&found.homes);
+        let mut files: Vec<File> = files
+            .map(|(((path, tree), names), homes)| File {
+                names: names.unwrap_or_default(),
+                is_test: homes.iter().all(|home| home.is_test),
+                roots: homes.iter().map(|home| home.root.clone()).collect(),
+                unread: tree.unread().to_vec(),
+                path,
+                tree,
             })
             .collect();
         for (file, span) in found.missing {
             let why = Why::NotFound;
             files[file].unread.push(Unread { span, why });
         }
-        let mut names: Vec<_> = files
-            .iter_mut()
-            .map(|file| (&file.tree, file.root.as_str(), &mut file.names))
-            .collect();
-        exports::follow(&mut names);
+        for file in found.in_too_many {
+            let file = &mut files[file];
+            file.unread.push(Unread {
+                span: file.tree.node(file.tree.root()).span,
+                why: Why::TooManyModules,
+            });
+        }
 
         let mut definitions: HashMap<String, Vec<Place>> = HashMap::new();
         for (index, file) in files.iter_mut().enumerate() {
@@ -129,7 +149,7 @@ impl Project {
         let paths = files.iter().map(|file| file.path.clone());
         let mut project = Project {
             paths: paths.zip((0..).map(FileId::new)).collect(),
-            roots: files.iter().map(|file| file.root.clone()).collect(),
+            roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
             files,
             definitions,
             calls: Calls::default(),
@@ -162,6 +182,35 @@ impl Project {
     /// example one for each operating system.
     pub fn defined(&self, full_name: &str) -> &[Place] {
         self.definitions.get(full_name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The full names a call, macro, definition or name may have, such as
+    /// `sqlx::query`. Empty for `x.f()` if the type of `x` is not known.
+    pub fn full_names(&self, at: Place) -> Vec<String> {
+        let file = self.file(at.file);
+        match file.tree.kind(at.node) {
+            Kind::MethodCall { .. } => self.method_names(at),
+            _ => {
+                let names = file.names.globals(file.tree.name_node(at.node));
+                names.to_vec()
+            }
+        }
+    }
+
+    /// Whether one of the full names ends with `wanted`.
+    pub fn is_named(&self, at: Place, wanted: &str) -> bool {
+        let file = self.file(at.file);
+        let fits = |name: &String| self.name_ends_with(name, wanted);
+        match file.tree.kind(at.node) {
+            // Finding the type takes longer than comparing the name.
+            Kind::MethodCall { method, .. } => {
+                wanted.ends_with(file.tree.text(*method)) && self.method_names(at).iter().any(fits)
+            }
+            _ => {
+                let names = file.names.globals(file.tree.name_node(at.node));
+                names.iter().any(fits)
+            }
+        }
     }
 
     /// Whether a full name ends with `wanted`, so `sqlx::query` is found by

@@ -1,6 +1,7 @@
 //! Turns the tree-sitter tree into the shared tree.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -49,9 +50,9 @@ pub fn translate(text: String, limit: Duration) -> Tree {
         macro_level: 0,
         open: 0,
         depth: 0,
-        has_other_test: false,
+        other_names: HashSet::new(),
     };
-    translator.has_other_test = translator.gives_test_a_new_meaning(parsed.root_node());
+    translator.other_names = translator.other_names(parsed.root_node());
     translator.tokens(parsed.root_node());
     translator.broken_parts(parsed.root_node());
     let root = translator.any(parsed.root_node());
@@ -140,8 +141,8 @@ pub struct Translator<'s> {
     pub open: usize,
     /// How many levels deep we are.
     depth: usize,
-    /// Whether `#[test]` is not the usual one.
-    has_other_test: bool,
+    /// Names such as `test` that are not the usual ones in this file.
+    other_names: HashSet<String>,
 }
 
 impl<'s> Translator<'s> {
@@ -361,24 +362,59 @@ impl<'s> Translator<'s> {
         let condition = attribute.child_by_field_name("arguments");
         match self.text(path) {
             "cfg" => condition.is_some_and(|condition| self.is_test_only(condition, 0)),
-            "test" => !self.has_other_test,
-            name => TEST_ATTRIBUTES.contains(&name),
+            name => {
+                let start = name.split("::").next().unwrap_or(name);
+                TEST_ATTRIBUTES.contains(&name) && !self.other_names.contains(start)
+            }
         }
     }
 
-    /// Whether a line such as `use evil::attribute as test` changes what
-    /// `#[test]` means.
-    fn gives_test_a_new_meaning(&self, root: Node) -> bool {
-        let mut found = false;
+    /// Names of test attributes that mean something else in this file, as after
+    /// `use evil::attribute as test`.
+    fn other_names(&self, root: Node) -> HashSet<String> {
+        let mut found = HashSet::new();
+        let mut note = |path: &str, name: &str| {
+            let is_test = TEST_ATTRIBUTES
+                .iter()
+                .any(|test| test.split("::").next() == Some(name));
+            // `use rstest::rstest` and `use tokio` are fine.
+            let is_usual = path == name
+                || path.split("::").all(|part| part == name)
+                || TEST_ATTRIBUTES.contains(&path);
+            if is_test && !is_usual {
+                found.insert(name.to_owned());
+            }
+        };
+        let text = |node: Node, field| node.child_by_field_name(field).map(|n| self.text(n));
         walk(root, |node| {
             let (path, name) = match node.kind() {
-                "use_as_clause" => ("path", "alias"),
-                "scoped_identifier" => return Next::Skip,
+                "use_as_clause" => (text(node, "path"), text(node, "alias")),
+                "extern_crate_declaration" => (text(node, "name"), text(node, "alias")),
+                "scoped_identifier" => (Some(self.text(node)), text(node, "name")),
+                // `use evil::{test}`
+                "scoped_use_list" => {
+                    let path = text(node, "path").unwrap_or_default();
+                    let list = node.child_by_field_name("list").map(children);
+                    for part in list.into_iter().flatten() {
+                        if part.kind() == "identifier" {
+                            note(&format!("{path}::{}", self.text(part)), self.text(part));
+                        }
+                    }
+                    return Next::Children;
+                }
+                // `mod test` does not change `#[test]`, but `mod tokio` changes
+                // `#[tokio::test]`.
+                "mod_item" => {
+                    if let Some(name) = text(node, "name").filter(|name| *name != "test") {
+                        note("a module", name);
+                    }
+                    return Next::Children;
+                }
                 _ => return Next::Children,
             };
-            let text = |field| node.child_by_field_name(field).map(|n| self.text(n));
-            found |= text(name) == Some("test")
-                && text(path).is_none_or(|path| !TEST_ATTRIBUTES.contains(&path));
+            if let (Some(path), Some(name)) = (path, name) {
+                note(path, name);
+            }
             Next::Skip
         });
         found
@@ -513,11 +549,14 @@ impl<'s> Translator<'s> {
             }
             "foreign_mod_item" => other(node, self.body_items(node)),
             "use_declaration" => return self.imports(node),
-            "extern_crate_declaration" => Kind::Import {
-                path: vec![self.name_field(node, "name")],
-                alias: node.child_by_field_name("alias").map(|n| self.name(n)),
-                star: false,
-            },
+            "extern_crate_declaration" => {
+                let kind = Kind::Import {
+                    path: vec![self.name_field(node, "name")],
+                    alias: node.child_by_field_name("alias").map(|n| self.name(n)),
+                    star: false,
+                };
+                return self.add_with_rest(node, kind);
+            }
             "attribute_item" | "inner_attribute_item" => return self.attribute(node),
             "macro_invocation" => return self.macro_call(node),
             "macro_definition" => return self.macro_rules(node),
@@ -647,10 +686,13 @@ impl<'s> Translator<'s> {
                 },
                 _ => return self.missing(node),
             },
-            "binary_expression" => Kind::Binary {
-                left: self.needed(node, "left"),
-                op: self.name_field(node, "operator"),
-                right: self.needed(node, "right"),
+            "binary_expression" => match self.break_with_sign(node) {
+                Some(kind) => kind,
+                None => Kind::Binary {
+                    left: self.needed(node, "left"),
+                    op: self.name_field(node, "operator"),
+                    right: self.needed(node, "right"),
+                },
             },
             "reference_expression" => Kind::Borrow {
                 mutable: child(node, "mutable_specifier").is_some(),
@@ -739,7 +781,11 @@ impl<'s> Translator<'s> {
         for part in [Some(node), words].into_iter().flatten() {
             for word in part.children(&mut part.walk()) {
                 match word.kind() {
-                    "visibility_modifier" => marks.public = self.text(word) == "pub",
+                    "visibility_modifier" => {
+                        let word = self.text(word);
+                        marks.public = word == "pub";
+                        marks.shared = !word.contains("self");
+                    }
                     "async" => marks.asynchronous = true,
                     "unsafe" => marks.not_safe = true,
                     _ => {}
@@ -850,6 +896,9 @@ impl<'s> Translator<'s> {
         let mut found = Vec::new();
         if let Some(argument) = node.child_by_field_name("argument") {
             self.collect_imports(argument, &[], &mut found);
+        }
+        for &import in &found {
+            self.mark(import, node);
         }
         match found[..] {
             [only] => only,
@@ -1056,12 +1105,51 @@ impl<'s> Translator<'s> {
         }
     }
 
+    /// The grammar reads `break &x` as if it was `a & x`.
+    fn break_with_sign(&mut self, node: Node) -> Option<Kind> {
+        let left = node.child_by_field_name("left")?;
+        let op = node.child_by_field_name("operator")?;
+        if left.kind() != "break_expression" || !matches!(op.kind(), "&" | "&&" | "*" | "-") {
+            return None;
+        }
+        let value = self.needed(node, "right");
+        let kind = match op.kind() {
+            "&" | "&&" => Kind::Borrow {
+                mutable: false,
+                value,
+            },
+            _ => Kind::Unary {
+                op: self.span(op),
+                value,
+            },
+        };
+        let span = Span {
+            start: self.span(op).start,
+            end: self.span(node).end,
+        };
+        let value = Some(self.out.add(kind, span));
+        let label = self.label(left);
+        Some(Kind::Break { label, value })
+    }
+
     fn call(&mut self, node: Node) -> Kind {
         let args = node.child_by_field_name("arguments");
         let Some(mut callee) = node.child_by_field_name("function") else {
             let children = self.all(children(node));
             return other(node, children);
         };
+        // The grammar reads `break (x)` as if it was `f(x)`.
+        if let (Some(args), "break_expression") = (args, callee.kind()) {
+            let items = self.list(children(args));
+            let value = match items[..] {
+                [item] => item,
+                _ => self.add(args, Kind::List { items }),
+            };
+            return Kind::Break {
+                label: self.label(callee),
+                value: Some(value),
+            };
+        }
         let mut types = Vec::new();
         let whole = callee;
         if callee.kind() == "generic_function"

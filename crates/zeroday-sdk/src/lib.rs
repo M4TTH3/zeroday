@@ -33,18 +33,21 @@ mod context;
 mod example;
 mod findings;
 mod limits;
+mod named;
 mod plugin;
+mod route;
 #[doc(hidden)]
 pub mod secrets;
 mod sources;
 mod text;
 
-pub use code::{Code, Route};
+pub use code::Code;
 pub use context::{FileCx, ProjectCx};
 pub use example::Example;
 pub use findings::{Finding, Findings, Found, Question, Spot, Step};
 pub use limits::Limits;
 pub use plugin::{Plugin, Trust};
+pub use route::Route;
 #[doc(hidden)]
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};

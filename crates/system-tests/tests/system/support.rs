@@ -1,6 +1,6 @@
 //! Runs the program on a small repo, the way a user would.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -135,8 +135,10 @@ impl SystemTest {
     /// Hides the settings of whoever runs the tests. Without this, running them
     /// from a git hook could change the wrong repo.
     fn clean<'c>(&self, command: &'c mut Command) -> &'c mut Command {
-        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-            command.env_remove(name);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
         }
         command
             .env("HOME", self.home())
@@ -253,10 +255,13 @@ impl Scan<'_> {
         assert_eq!(self.exit_code, 0, "{}", self.stderr);
     }
 
-    /// Checks that issues and `expect:` notes match exactly, both ways.
+    /// Checks that issues and `expect:` notes match exactly, both ways. If there
+    /// are `route:` notes for a rule, they have to match the routes too.
     pub fn assert_expected(&self) {
-        let mut found: Vec<Spot> = self.issues().iter().map(spot).collect();
-        let mut missed = notes(&self.test.repo());
+        let issues = self.issues();
+        self.assert_routes(&issues);
+        let mut found: Vec<Spot> = issues.iter().map(spot).collect();
+        let mut missed = notes(&self.test.repo(), "expect");
         assert!(!missed.is_empty(), "no expect notes in this repo");
         // Take away one note for each issue, so doubles count too.
         found.retain(|issue| match missed.iter().position(|note| note == issue) {
@@ -271,6 +276,30 @@ impl Scan<'_> {
             "missed: {missed:#?}\nnot expected: {found:#?}"
         );
         assert_eq!(self.problems(), Vec::<String>::new());
+    }
+
+    /// The last step of a route has no note, because it is the issue itself.
+    fn assert_routes(&self, issues: &[Value]) {
+        let place = |(path, line, rule, _): Spot| (path, line, rule);
+        let notes = notes(&self.test.repo(), "route").into_iter();
+        let expected: BTreeSet<_> = notes.map(place).collect();
+        let rules: BTreeSet<_> = expected.iter().map(|(.., rule)| rule.clone()).collect();
+        let mut found = BTreeSet::new();
+        for issue in issues {
+            let (path, line, rule, _) = spot(issue);
+            if !rules.contains(&rule) {
+                continue;
+            }
+            let steps = issue["route"].as_array().unwrap().iter();
+            let steps = steps.map(|step| {
+                let path = step["path"].as_str().unwrap().to_owned();
+                (path, step["line"].as_u64().unwrap() as usize, rule.clone())
+            });
+            let mut steps: Vec<_> = steps.collect();
+            assert_eq!(steps.pop(), Some((path, line, rule)), "it ends elsewhere");
+            found.extend(steps);
+        }
+        assert_eq!(found, expected, "the route is wrong");
     }
 
     /// Compares the whole output folder with a saved copy.
@@ -300,11 +329,11 @@ fn spot(issue: &Value) -> Spot {
 
 /// Reads notes such as `// expect: unwrap` or `-- expect: unwrap dismissed`.
 /// Several notes on one line are separated by commas.
-fn notes(repo: &Path) -> Vec<Spot> {
+fn notes(repo: &Path, kind: &str) -> Vec<Spot> {
     let mut notes = Vec::new();
     for (path, text) in read_folder(repo) {
         for (index, line) in text.lines().enumerate() {
-            let Some((_, list)) = line.split_once(" expect: ") else {
+            let Some((_, list)) = line.split_once(&format!(" {kind}: ")) else {
                 continue;
             };
             for note in list.split(',') {

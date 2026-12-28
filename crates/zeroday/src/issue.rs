@@ -4,8 +4,10 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use zeroday_sdk::{Finding, Plugin, Step};
+use zeroday_sdk::{Finding, Step};
 use zeroday_triage::{Answers, Status, Verdict};
+
+use crate::rule::Rule;
 
 /// How many hex digits of the hash end up in an ID. Enough that nobody can make
 /// two different findings with the same ID on purpose.
@@ -51,11 +53,11 @@ impl From<&Step> for RouteStep {
 /// Turns findings into issues. Each finding comes with the number of its rule,
 /// and `verdicts` has what we think of each.
 ///
-/// An ID is made from the rule, file, function and code. It leaves out the line
-/// number, so an old issue does not look new when code above it changes. Copies
+/// An ID is made from the rule, file, function and code, and from the function
+/// where its route starts if that is another one. It leaves out the line number, so an old issue does not look new when code above it changes. Copies
 /// of the same code in one function are numbered, so each gets its own ID.
 pub fn give_ids(
-    rules: &[&dyn Plugin],
+    rules: &[Rule],
     findings: Vec<(usize, Finding)>,
     verdicts: Vec<Verdict>,
 ) -> Vec<Issue> {
@@ -70,20 +72,24 @@ pub fn give_ids(
         .into_iter()
         .map(|((number, finding), verdict)| {
             let rule = &rules[number];
-            let parts = [
-                rule.id(),
+            let mut parts = vec![
+                rule.id,
                 finding.path(),
                 finding.function(),
                 finding.signature(),
             ];
+            let start = finding.steps().first();
+            let start = start.map(|step| [step.path(), step.function()]);
+            let own = [finding.path(), finding.function()];
+            parts.extend(start.filter(|start| *start != own).into_iter().flatten());
             let copy = seen.entry(hash(&parts)).or_default();
             *copy += 1;
             let hash = hash(&[&parts[..], &[&copy.to_string()]].concat());
             Issue {
-                id: format!("{}-{}", rule.id(), &hash[..HASH_LENGTH]),
-                rule: rule.id(),
+                id: format!("{}-{}", rule.id, &hash[..HASH_LENGTH]),
+                rule: rule.id,
                 message: finding.message().to_owned(),
-                why: rule.why(),
+                why: rule.plugin.why(),
                 status: verdict.status,
                 answers: verdict.answers,
                 path: finding.path().to_owned(),
@@ -135,7 +141,7 @@ mod tests {
 
     fn give(findings: Vec<(usize, Finding)>) -> Vec<String> {
         let verdicts = vec![Verdict::without_answers(Status::Open); findings.len()];
-        let issues = give_ids(&[&Unwrap], findings, verdicts).into_iter();
+        let issues = give_ids(&[Rule::read(&Unwrap).unwrap()], findings, verdicts).into_iter();
         issues.map(|issue| issue.id).collect()
     }
 

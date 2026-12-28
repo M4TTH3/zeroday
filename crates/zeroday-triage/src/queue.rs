@@ -31,18 +31,17 @@ pub struct Asked {
 /// sent once.
 pub fn ask_all(judge: Result<&dyn Judge, &str>, cache: &Cache, requests: &[Request]) -> Asked {
     let mut numbers: HashMap<String, usize> = HashMap::new();
-    let mut different: Vec<(&Request, String)> = Vec::new();
+    let mut different: Vec<&Request> = Vec::new();
     let mut places = Vec::new();
     for request in requests {
-        let print = request.fingerprint();
-        let number = *numbers.entry(print.clone()).or_insert_with(|| {
-            different.push((request, print));
+        let number = *numbers.entry(request.fingerprint()).or_insert_with(|| {
+            different.push(request);
             different.len() - 1
         });
         places.push(number);
     }
 
-    let saved = different.iter().map(|(_, print)| cache.load(print));
+    let saved = different.iter().map(|request| cache.load(request));
     let mut answers: Vec<Option<Answers>> = saved.collect();
     let is_open = |&number: &usize| answers[number].is_none();
     let open: Vec<usize> = (0..different.len()).filter(is_open).collect();
@@ -87,23 +86,17 @@ struct Work {
 }
 
 impl Work {
-    fn run(
-        &self,
-        judge: &dyn Judge,
-        cache: &Cache,
-        todo: &[usize],
-        requests: &[(&Request, String)],
-    ) {
+    fn run(&self, judge: &dyn Judge, cache: &Cache, todo: &[usize], requests: &[&Request]) {
         while !self.stopped.load(Ordering::Relaxed) {
             let Some(&number) = todo.get(self.next.fetch_add(1, Ordering::Relaxed)) else {
                 return;
             };
-            let (request, print) = &requests[number];
+            let request = requests[number];
             self.sent.fetch_add(1, Ordering::Relaxed);
             match judge.ask(request) {
                 Ok(answers) => {
                     self.failures.store(0, Ordering::Relaxed);
-                    cache.save(print, &answers);
+                    cache.save(request, &answers);
                     if let Ok(mut done) = self.done.lock() {
                         done.push((number, answers));
                     }
@@ -131,7 +124,8 @@ mod tests {
     use zeroday_sdk::Question;
 
     use super::*;
-    use crate::{Evidence, Failure};
+    use crate::Failure;
+    use crate::evidence::Evidence;
 
     /// Says yes to everything but `bad`, and counts.
     struct Fake {
@@ -161,7 +155,7 @@ mod tests {
 
     fn request(code: String) -> Request {
         let question = Question::new("q", "?", true);
-        let evidence = Evidence([("matched", code)].into());
+        let evidence = Evidence::of([("matched", code)]);
         Request::new("m", evidence, &[question])
     }
 
@@ -177,7 +171,7 @@ mod tests {
     #[test]
     fn saved_answers_are_used() {
         let folder = tempfile::tempdir().unwrap();
-        let cache = Cache::at(folder.path());
+        let cache = Cache::at(folder.path(), "");
         let requests = [request("a".into())];
         assert_eq!(ask_all(Err("no key"), &cache, &requests).answers, [None]);
         ask_all(Ok(&fake(false)), &cache, &requests);
@@ -186,10 +180,45 @@ mod tests {
         assert_eq!((asked.sent, asked.from_cache), (0, 1));
     }
 
+    /// One at a time, so that the order is known.
+    #[test]
+    fn an_answer_in_between_means_that_jev_is_up() {
+        let judge = fake(false);
+        let codes = (1..=30).map(|n| match n % MAX_FAILURES {
+            0 => format!("good {n}"),
+            _ => format!("bad {n}"),
+        });
+        let requests: Vec<_> = codes.map(request).collect();
+        let requests: Vec<_> = requests.iter().collect();
+        let work = Work::default();
+        let todo: Vec<usize> = (0..30).collect();
+        work.run(&judge, &Cache::none(), &todo, &requests);
+        assert_eq!(judge.asked.into_inner(), 30);
+        assert_eq!(work.done.into_inner().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_scan_has_a_limit() {
+        let judge = fake(false);
+        let requests: Vec<_> = (0..=MAX_REQUESTS).map(|n| request(n.to_string())).collect();
+        let asked = ask_all(Ok(&judge), &Cache::none(), &requests);
+        assert_eq!(asked.sent, MAX_REQUESTS);
+        assert_eq!(asked.answers.iter().flatten().count(), MAX_REQUESTS);
+        assert!(asked.failure.unwrap().contains("at most 20000"));
+    }
+
+    #[test]
+    fn the_first_failure_is_shown() {
+        let work = Work::default();
+        work.fail("first".to_owned());
+        work.fail("second".to_owned());
+        assert_eq!(work.failure.into_inner().unwrap().unwrap(), "first");
+    }
+
     #[test]
     fn failures_are_not_saved_and_stop_the_rest() {
         let folder = tempfile::tempdir().unwrap();
-        let cache = Cache::at(folder.path());
+        let cache = Cache::at(folder.path(), "");
         let requests: Vec<_> = (0..100).map(|n| request(format!("bad {n}"))).collect();
         for (is_final, most) in [(true, AT_ONCE), (false, AT_ONCE + MAX_FAILURES)] {
             let judge = fake(is_final);

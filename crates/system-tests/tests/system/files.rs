@@ -179,16 +179,37 @@ fn file_that_cannot_be_read_is_listed() {
     fs::write(test.repo().join("src/bytes.rs"), b"\xff\xfe").unwrap();
     let locked = test.repo().join("src/locked.rs");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o0)).unwrap();
-    if fs::read(&locked).is_ok() {
-        return; // Nothing is locked for root.
-    }
+    // Nothing is locked for root.
+    let is_root = fs::read(&locked).is_ok();
 
     let scan = test.scan();
-    assert_eq!(scan.manifest()["files_scanned"], 1);
     let problems = scan.problems();
-    assert_eq!(problems.len(), 2, "{problems:?}");
     assert_eq!(problems[0], "src/bytes.rs is not valid text");
-    assert!(problems[1].starts_with("src/locked.rs could not be read"));
+    if !is_root {
+        assert_eq!(scan.manifest()["files_scanned"], 1);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[1].starts_with("src/locked.rs could not be read"));
+    }
+}
+
+/// A rule that searches for text would miss it.
+#[test]
+fn text_file_that_cannot_be_read_is_listed() {
+    let test = SystemTest::new()
+        .rules("no-drop-table")
+        .file("src/lib.rs", "")
+        .file("migrations/1.sql", "")
+        .file("other.sql", "");
+    let paths = ["migrations/1.sql", "other.sql"].map(|path| test.repo().join(path));
+    for path in &paths {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap();
+    }
+    let is_root = fs::read(&paths[0]).is_ok();
+    let problems = test.scan().problems();
+    if !is_root {
+        assert_eq!(problems.len(), 1, "nobody searched in the other one");
+        assert!(problems[0].starts_with("migrations/1.sql could not be read"));
+    }
 }
 
 #[test]
@@ -225,6 +246,18 @@ fn code_loaded_from_other_files_is_listed() {
         test.scan().problems(),
         ["src/lib.rs loads code that is not in a .rs file on line 1"]
     );
+}
+
+#[test]
+fn included_file_is_scanned_as_a_part_of_the_module() {
+    let test = SystemTest::new()
+        .rules("raw-query")
+        .file(
+            "src/lib.rs",
+            "use sqlx::query; include!(\"../tests/more.rs\");",
+        )
+        .file("tests/more.rs", "fn load() { query(1); }");
+    assert_eq!(test.scan().issues().len(), 1);
 }
 
 #[test]

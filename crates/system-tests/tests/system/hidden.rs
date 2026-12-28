@@ -136,7 +136,7 @@ fn code_that_is_not_scanned_is_listed() {
             "#[cfg_attr(all(), path = \"a.txt\")] mod a;",
             "loads code that is not in a .rs file on line 1",
         ),
-        ("mod a;", "uses a module without a file on line 1"),
+        ("mod a;", "needs a file that is not here on line 1"),
     ] {
         let test = SystemTest::new().file("src/lib.rs", code);
         let problems = test.scan().problems();

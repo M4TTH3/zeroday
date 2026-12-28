@@ -14,7 +14,8 @@ use serde_json::Value;
 use zeroday_triage::Status;
 
 use crate::issue::is_id;
-use crate::scan::{Problem, Questions, Report, RuleInfo};
+use crate::problem::Problem;
+use crate::scan::{Questions, Report, RuleInfo};
 
 /// Goes up when a change would break programs that read the output.
 const FORMAT: u32 = 1;
@@ -44,12 +45,12 @@ impl OutputFolder {
     /// Creates the folder, or removes the results of the last scan from it.
     /// Files that zeroday did not write are never touched.
     ///
-    /// `scanned` is the folder we scan. A link in it could lead us to change
+    /// `repo` has the code we do not trust. A link in it could lead us to change
     /// files somewhere else.
-    pub fn prepare(root: &Path, scanned: &Path) -> Result<Self> {
-        if let Some(link) = link_in(root, scanned)? {
+    pub fn prepare(root: &Path, repo: &Path) -> Result<Self> {
+        if let Some(link) = link_in(root, repo)? {
             bail!(
-                "cannot use {} for the results, because {} is a link in the scanned folder",
+                "cannot use {} for the results, because {} is a link in the repo",
                 root.display(),
                 link.display()
             );
@@ -135,14 +136,14 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-/// Finds a link in the scanned folder on the way to `path`.
-fn link_in(path: &Path, scanned: &Path) -> Result<Option<PathBuf>> {
+/// Finds a link in the repo on the way to `path`.
+fn link_in(path: &Path, repo: &Path) -> Result<Option<PathBuf>> {
     let path = std::path::absolute(path)?;
     let mut parts: Vec<&Path> = path.ancestors().collect();
     parts.reverse();
     let is_link = |part: &&Path| {
         let folder = part.parent().and_then(|parent| parent.canonicalize().ok());
-        part.is_symlink() && folder.is_some_and(|folder| folder.starts_with(scanned))
+        part.is_symlink() && folder.is_some_and(|folder| folder.starts_with(repo))
     };
     Ok(parts.into_iter().find(is_link).map(Path::to_owned))
 }

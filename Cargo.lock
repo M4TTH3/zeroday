@@ -1065,6 +1065,7 @@ dependencies = [
  "globset",
  "regex",
  "zeroday-ast",
+ "zeroday-rust",
 ]
 
 [[package]]

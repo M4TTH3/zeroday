@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::git;
-use crate::scan::{Problem, Source};
+use crate::load::Source;
+use crate::problem::Problem;
 
 /// Bigger files are skipped. Real code stays far below this.
 pub const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
@@ -59,15 +60,31 @@ pub fn find(root: &Path) -> Result<Found> {
     Ok(found)
 }
 
+/// The repo a folder is in. That is the outermost one, since a repo can be part
+/// of another. A repo in the home folder does not count, because everything the
+/// user has is in there.
+pub fn repo_around(folder: &Path) -> Option<&Path> {
+    let home = std::env::home_dir();
+    let folders = folder.ancestors();
+    folders
+        .take_while(|folder| Some(*folder) != home.as_deref())
+        .filter(|folder| fs::symlink_metadata(folder.join(".git")).is_ok())
+        .last()
+}
+
 /// A folder on disk.
 pub struct Folder<'a> {
     pub root: &'a Path,
-    pub paths: Vec<String>,
+    pub found: Found,
 }
 
 impl Source for Folder<'_> {
     fn paths(&self) -> &[String] {
-        &self.paths
+        &self.found.files
+    }
+
+    fn skipped(&self) -> &[Problem] {
+        &self.found.problems
     }
 
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
@@ -108,7 +125,7 @@ fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// The path as text. Bytes that are not text are written like `\xFF`.
-fn name_of(path: &Path) -> String {
+pub fn name_of(path: &Path) -> String {
     match path.to_str() {
         Some(name) => name.trim_end_matches('/').to_owned(),
         None => format!("{path:?}").trim_matches('"').to_owned(),
@@ -132,8 +149,9 @@ pub fn one_line(text: &str) -> String {
     printable(text).replace('\n', "\\n")
 }
 
-const LINK: &str = "is a link, and links are not followed";
-const NESTED_REPO: &str = "is a separate git repo, so scan it on its own";
+pub const LINK: &str = "is a link, and links are not followed";
+pub const NESTED_REPO: &str = "is a separate git repo, so scan it on its own";
+pub const ODD_NAME: &str = "has a name that is not valid text";
 
 enum Entry {
     File(String),
@@ -143,7 +161,7 @@ enum Entry {
 
 fn look_at(root: &Path, path: &Path, tag: char) -> Entry {
     let Some(name) = path.to_str() else {
-        return Entry::Skipped("has a name that is not valid text");
+        return Entry::Skipped(ODD_NAME);
     };
     // A damaged git index can name files outside of the repo.
     let is_normal = |part| matches!(part, Component::Normal(_));
@@ -203,13 +221,13 @@ fn ask_git(root: &Path, problems: &mut Vec<Problem>) -> Result<Entries> {
 }
 
 #[cfg(unix)]
-fn path_from(bytes: &[u8]) -> PathBuf {
+pub fn path_from(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     std::ffi::OsStr::from_bytes(bytes).into()
 }
 
 #[cfg(not(unix))]
-fn path_from(bytes: &[u8]) -> PathBuf {
+pub fn path_from(bytes: &[u8]) -> PathBuf {
     String::from_utf8_lossy(bytes).into_owned().into()
 }
 
@@ -253,6 +271,18 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().canonicalize().unwrap();
         (folder, path)
+    }
+
+    #[test]
+    fn the_outermost_repo_counts() {
+        let (_keep, root) = folder();
+        let inside = root.join("a/b/c");
+        fs::create_dir_all(&inside).unwrap();
+        assert_eq!(repo_around(&inside), None);
+        fs::write(root.join("a/b/.git"), "").unwrap();
+        assert_eq!(repo_around(&inside), Some(&*root.join("a/b")));
+        fs::create_dir(root.join("a/.git")).unwrap();
+        assert_eq!(repo_around(&inside), Some(&*root.join("a")));
     }
 
     #[test]

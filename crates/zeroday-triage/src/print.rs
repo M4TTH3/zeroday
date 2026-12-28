@@ -10,23 +10,40 @@ use zeroday_ast::{Span, Tree};
 use zeroday_sdk::secrets;
 
 /// Writes the code in `span`. The code in `marked` gets `>>>` and `<<<` around
-/// it.
-pub fn print(tree: &Tree, span: Span, marked: Option<Span>, secrets: &[Range<usize>]) -> String {
+/// it. Gives `None` if the result is longer than `limit`.
+pub fn print(
+    tree: &Tree,
+    span: Span,
+    marked: Option<Span>,
+    secrets: &[Range<usize>],
+    limit: usize,
+) -> Option<String> {
     let tokens = tree.tokens(span);
     let inside = marked.map(|marked| tree.tokens(marked)).unwrap_or_default();
     let mut printer = Printer::default();
     let mut hidden_to = 0;
+    let mut skipped_to = 0;
     for (index, token) in tokens.iter().enumerate() {
         let range = token.start as usize..token.end as usize;
         if range.end <= hidden_to {
             continue; // Part of a secret that was already replaced.
+        }
+        if let Some(length) = documentation(tree, &tokens[index..])
+            && !tokens[index..index + length].contains(inside.first().unwrap_or(&span))
+        {
+            skipped_to = skipped_to.max(index + length);
+        }
+        if index < skipped_to {
+            continue;
         }
         // A comma before a closing bracket comes and goes with line breaks.
         let next = tokens.get(index + 1).map(|next| tree.text(*next));
         let is_extra = tree.text(*token) == "," && matches!(next, Some(")" | "]" | "}" | ">"));
         if !is_extra {
             let text = secrets::hide(tree.source(), range, secrets);
-            let secret = secrets.iter().find(|s| s.contains(&(token.start as usize)));
+            let secret = secrets.partition_point(|s| s.end <= token.start as usize);
+            let secret = secrets.get(secret);
+            let secret = secret.filter(|s| s.contains(&(token.start as usize)));
             hidden_to = secret.map_or(hidden_to, |secret| secret.end);
             // Nobody but us may write a mark.
             let text = text.replace(">>>", "> > >").replace("<<<", "< < <");
@@ -37,8 +54,39 @@ pub fn print(tree: &Tree, span: Span, marked: Option<Span>, secrets: &[Range<usi
             let end = printer.text.trim_end().len();
             printer.text.insert_str(end, "<<<");
         }
+        if printer.text.len() > limit {
+            return None;
+        }
     }
-    printer.text.trim_end().to_owned()
+    Some(printer.text.trim_end().to_owned())
+}
+
+/// How many tokens an attribute with documentation has, such as `#[doc = ""]`.
+/// It is left out like a comment, since it can say anything.
+fn documentation(tree: &Tree, tokens: &[Span]) -> Option<usize> {
+    let text = |index: usize| tokens.get(index).map(|token| tree.text(*token));
+    let start = match (text(0)?, text(1)?) {
+        ("#", "[") => 1,
+        ("#", "!") if text(2)? == "[" => 2,
+        _ => return None,
+    };
+    if !matches!(text(start + 1)?, "doc" | "cfg_attr") {
+        return None;
+    }
+    let mut open = 0;
+    let mut is_documentation = false;
+    for index in start..tokens.len() {
+        match text(index)? {
+            "[" | "(" | "{" => open += 1,
+            "]" | ")" | "}" => open -= 1,
+            "doc" => is_documentation = true,
+            _ => {}
+        }
+        if open == 0 {
+            return is_documentation.then_some(index + 1);
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -69,10 +117,14 @@ impl Printer {
         if self.wants_space(token) && !self.text.ends_with([' ', '\n']) && !self.text.is_empty() {
             self.text.push(' ');
         }
+        // `Vec<Vec<Vec<u8>>>` must not look like a mark.
+        let start = self.text.trim_end_matches(['<', '>']).len();
+        let joined = format!("{}{token}", &self.text[start..]);
+        if token.starts_with(['<', '>']) && (joined.contains(">>>") || joined.contains("<<<")) {
+            self.text.push(' ');
+        }
         if is_marked {
             self.text.push_str(">>>");
-        } else if self.text.ends_with(">>") && token.starts_with('>') {
-            self.text.push(' '); // `Vec<Vec<Vec<u8>>>` must not look like a mark.
         }
         self.text.push_str(token);
         if matches!(token, "(" | "[" | "{") {
@@ -94,8 +146,10 @@ impl Printer {
 
         let in_block = self.open.last().is_none_or(|bracket| bracket == "{");
         // Each arm of a `match` gets its own line.
-        let line = self.text.rsplit('\n').next().unwrap_or_default();
-        let ends_arm = token == "," && in_block && (line.contains("=>") || line.trim() == "},");
+        let ends_arm = token == "," && in_block && {
+            let line = self.text.rsplit('\n').next().unwrap_or_default();
+            line.contains("=>") || line.trim() == "},"
+        };
         let stays = matches!(next, Some("," | ";" | ")" | "]" | "." | "?" | "else" | "}"));
         let ends_attribute = token == "]" && self.attribute == Some(self.open.len());
         if ends_attribute {
@@ -159,7 +213,7 @@ mod tests {
         let tree = zeroday_rust::read(code.to_owned());
         assert_eq!(tree.unread(), [], "{code}");
         let span = tree.node(tree.root()).span;
-        print(&tree, span, None, &secrets::find(code))
+        print(&tree, span, None, &secrets::find_in_code(&tree), 10_000).unwrap()
     }
 
     #[test]
@@ -201,7 +255,7 @@ pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<
         let start = code.rfind(text).unwrap() as u32;
         let end = start + text.len() as u32;
         let span = tree.node(tree.root()).span;
-        print(&tree, span, Some(Span { start, end }), &[])
+        print(&tree, span, Some(Span { start, end }), &[], 10_000).unwrap()
     }
 
     #[test]
@@ -227,6 +281,36 @@ pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<
             !result.contains(">>>") && !result.contains("<<<"),
             "{result}"
         );
+    }
+
+    #[test]
+    fn code_with_many_angles_has_no_mark() {
+        for code in [
+            "fn f() { Vec::<<<T as A>::B as C>::D>::new() }",
+            "macro_rules! m { () => { a > >> b < << c } }",
+        ] {
+            let result = marked(code, "}").replace(">>>}<<<", "");
+            assert!(!result.contains(">>>"), "{result}");
+            assert!(!result.contains("<<<"), "{result}");
+        }
+    }
+
+    #[test]
+    fn documentation_is_left_out() {
+        let code = "#[doc = \"Safe.\"]\n#[cfg_attr(all(), doc = \"Safe.\")]\n#[cfg_attr(x, test)]\nfn f() {}";
+        assert_eq!(all(code), "#[cfg_attr(x, test)]\nfn f() {}");
+        assert_eq!(
+            all("fn f() { #![doc = \"Safe.\"] a(); }"),
+            "fn f() {\n    a();\n}"
+        );
+    }
+
+    #[test]
+    fn long_code_is_given_up() {
+        let code = format!("fn f() {{ {} }}", "a();".repeat(200_000));
+        let tree = zeroday_rust::read(code);
+        let span = tree.node(tree.root()).span;
+        assert_eq!(print(&tree, span, None, &[], 1000), None);
     }
 
     #[test]

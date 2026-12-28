@@ -1,22 +1,22 @@
 //! The command line.
 
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use zeroday_sdk::{Limits, Plugin, Trust};
+use zeroday_sdk::Plugin;
 use zeroday_triage::Status;
 
 use crate::files::{self, Folder, one_line, printable};
 use crate::git::Commit;
-use crate::issue::is_rule_id;
 use crate::output::OutputFolder;
+use crate::questions::{self, Tried};
+use crate::rule::Rule;
 use crate::scan::{self, Options, Report};
 use crate::settings::Settings;
-use crate::{engine, fix, questions};
+use crate::{engine, fix};
 
 const FAILED: u8 = 1;
 const ERROR: u8 = 2;
@@ -51,11 +51,15 @@ enum Command {
         /// Do not ask the AI model, so no code leaves this machine.
         #[arg(long)]
         no_triage: bool,
-        /// Where to save answers, such as ~/.cache/zeroday.
+        /// Where to save the answers of the AI model. Normally ~/.cache/zeroday.
+        ///
+        /// It cannot be inside the scanned folder.
         #[arg(long, value_name = "FOLDER")]
         cache: Option<PathBuf>,
     },
     /// Try the questions of each rule on its examples.
+    ///
+    /// This asks the AI model, so it needs ZERODAY_API_KEY.
     ///
     /// Exits with 1 if a question hides a real bug, or if a rule does not
     /// report one of its own examples.
@@ -107,8 +111,7 @@ impl FailOn {
 /// See [`plugins!`](crate::plugins) for how to make the list.
 pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
     let command = Args::parse().command;
-    let rules: Vec<&dyn Plugin> = rules.iter().map(|rule| &**rule).collect();
-    let result = check_rules(&rules).and_then(|()| match command {
+    let result = Rule::read_all(&rules).and_then(|rules| match command {
         Command::Scan {
             folder,
             out,
@@ -119,7 +122,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             let root = open(&folder)?;
             let settings = match no_triage {
                 true => None,
-                false => Some(Settings::read(cache.as_deref(), Some(&root))?),
+                false => Some(Settings::read(cache.as_deref(), Some(repo_of(&root)))?),
             };
             let report = scan_folder(&root, &out, &rules, settings.as_ref())?;
             // Nobody may be reading what we print, and that is no reason to fail.
@@ -128,7 +131,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
         }
         Command::CheckQuestions { rule } => {
             let rules = match rule {
-                Some(id) => vec![find_rule(&rules, &id)?],
+                Some(id) => vec![find_rule(rules, &id)?],
                 None => rules,
             };
             check_questions(&rules)
@@ -138,7 +141,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             before,
             after,
             folder,
-        } => check_rule(find_rule(&rules, &rule)?, &open(&folder)?, &before, &after),
+        } => check_rule(find_rule(rules, &rule)?, &open(&folder)?, &before, &after),
     });
     result.map_or_else(
         |error| {
@@ -160,16 +163,32 @@ fn open(folder: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn find_rule<'a>(rules: &[&'a dyn Plugin], id: &str) -> Result<&'a dyn Plugin> {
-    let rule = rules.iter().find(|rule| rule.id() == id);
-    rule.copied()
+/// The code that belongs to a folder and that we do not trust.
+fn repo_of(root: &Path) -> &Path {
+    files::repo_around(root).unwrap_or(root)
+}
+
+fn find_rule<'a>(rules: Vec<Rule<'a>>, id: &str) -> Result<Rule<'a>> {
+    let mut rules = rules.into_iter();
+    rules
+        .find(|rule| rule.id == id)
         .with_context(|| format!("there is no rule called {id}"))
 }
 
-fn check_questions(rules: &[&dyn Plugin]) -> Result<u8> {
-    let settings = Settings::read(None, None)?;
-    let cards = engine::with_big_stacks(|| questions::try_all(rules, &settings.triage()));
-    let cards = cards.map_err(|what| anyhow!("cannot try the questions: {what}"))?;
+fn check_questions(rules: &[Rule]) -> Result<u8> {
+    // The rules can be in the repo they are for.
+    let here = std::env::current_dir()?.canonicalize()?;
+    let settings = Settings::read(None, files::repo_around(&here))?;
+    let Tried { cards, failure } =
+        engine::with_big_stacks(|| questions::try_all(rules, &settings.triage()));
+    if let Some(what) = failure {
+        for ((rule, question), card) in &cards {
+            for note in card.broken_notes() {
+                println!("{rule}, {question}: {note}");
+            }
+        }
+        bail!("cannot try the questions: {what}");
+    }
     if cards.is_empty() {
         println!("There are no examples to try");
     }
@@ -180,8 +199,8 @@ fn check_questions(rules: &[&dyn Plugin]) -> Result<u8> {
     Ok(if is_bad { FAILED } else { 0 })
 }
 
-fn check_rule(rule: &dyn Plugin, root: &Path, before: &str, after: &str) -> Result<u8> {
-    let settings = Settings::read(None, Some(root))?;
+fn check_rule(rule: Rule, root: &Path, before: &str, after: &str) -> Result<u8> {
+    let settings = Settings::read(None, Some(repo_of(root)))?;
     let (old, new) = (Commit::open(root, before)?, Commit::open(root, after)?);
     let result =
         engine::with_big_stacks(|| fix::compare(rule, &old, &new, Some(settings.triage())))?;
@@ -191,17 +210,27 @@ fn check_rule(rule: &dyn Plugin, root: &Path, before: &str, after: &str) -> Resu
             println!("{}", one_line(&line));
         }
     }
+    for problem in &result.problems {
+        let line = format!("Warning: {} {}", problem.path, problem.what);
+        println!("{}", one_line(&line));
+    }
+    if result.rule_crashed {
+        bail!("the rule crashed");
+    }
     if let Some(what) = &result.failure {
-        println!("Warning: some questions have no answer: {what}");
+        bail!("some questions have no answer: {what}");
+    }
+    if result.is_less_checked {
+        bail!("the fix has code that could not be checked, so nobody knows if it is quiet");
     }
     if result.same > 0 {
-        println!("{} in both versions", count(result.same, "other issue"));
+        println!("{} in both versions", count(result.same, "issue"));
     }
     println!(
         "{}",
         match (result.gone.is_empty(), result.new.is_empty()) {
             (false, true) => "The rule finds the bug, and is quiet about the fix",
-            (true, _) => "The rule does not find what was fixed",
+            (true, _) => "Nothing that the rule reports went away with the fix",
             (false, false) => "The rule finds the bug, but also reports the fix",
         }
     );
@@ -221,54 +250,22 @@ fn exit_code(report: &Report, fail_on: Option<FailOn>) -> u8 {
     }
 }
 
-/// Finds mistakes in the rules before anything runs.
-fn check_rules(rules: &[&dyn Plugin]) -> Result<()> {
-    let mut seen = HashSet::new();
-    for rule in rules {
-        let id = rule.id();
-        // The ID becomes part of file names.
-        if !is_rule_id(id) {
-            bail!("the rule ID {id:?} can only have lowercase letters, digits and dashes");
-        }
-        if !seen.insert(id) {
-            bail!("two rules have the ID {id}");
-        }
-        if !rule.limits().are_valid() {
-            bail!(
-                "the limits of {id} are not allowed. It has to dismiss at {} to 1, and report \
-                 below that",
-                Limits::LOWEST_DISMISS
-            );
-        }
-        let has_bugs = rule.examples().iter().any(|example| example.is_bug);
-        if rule.trust() == Trust::Trusted && !has_bugs {
-            bail!("{id} is trusted, but it has no examples of real bugs");
-        }
-    }
-    Ok(())
-}
-
 fn scan_folder(
     root: &Path,
     out: &Path,
-    rules: &[&dyn Plugin],
+    rules: &[Rule],
     settings: Option<&Settings>,
 ) -> Result<Report> {
-    let output = OutputFolder::prepare(out, root)?;
+    let output = OutputFolder::prepare(out, repo_of(root))?;
     let found = files::find(root)?;
-    let source = Folder {
-        root,
-        paths: found.files,
-    };
+    let source = Folder { root, found };
     let options = Options {
         triage: settings.map(Settings::triage),
         trust_all: false,
     };
     let scan = || scan::scan(&source, rules, &options);
-    let mut report =
+    let report =
         engine::with_big_stacks(scan).with_context(|| format!("cannot scan {}", root.display()))?;
-    report.problems.extend(found.problems);
-    report.problems.sort();
     output.write(&report)?;
     Ok(report)
 }
@@ -315,7 +312,6 @@ fn count(number: usize, thing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::Unwrap;
 
     #[test]
     fn untriaged_counts_as_open() {
@@ -337,20 +333,5 @@ mod tests {
     fn counts_read_like_words() {
         assert_eq!(count(1, "file"), "1 file");
         assert_eq!(count(0, "file"), "0 files");
-    }
-
-    #[test]
-    fn rule_ids_are_checked() {
-        struct Named(&'static str);
-        impl Plugin for Named {
-            fn id(&self) -> &'static str {
-                self.0
-            }
-        }
-        assert!(check_rules(&[&Unwrap, &Named("no-exit2")]).is_ok());
-        assert!(check_rules(&[&Unwrap, &Unwrap]).is_err());
-        for id in ["", "../x", "No", "a b", "-a"] {
-            assert!(check_rules(&[&Named(id)]).is_err(), "{id}");
-        }
     }
 }

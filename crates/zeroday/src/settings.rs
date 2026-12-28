@@ -15,19 +15,19 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Reads the settings. `scanned` is the folder we scan, if there is one.
-    pub fn read(cache: Option<&Path>, scanned: Option<&Path>) -> Result<Self> {
+    /// Reads the settings. `repo` is the code we do not trust, if there is any.
+    pub fn read(cache: Option<&Path>, repo: Option<&Path>) -> Result<Self> {
         let setting = |name| env::var(name).ok().filter(|value| !value.trim().is_empty());
         let url = setting("ZERODAY_API_URL").unwrap_or_else(|| Jev::URL.to_owned());
         let jev = setting("ZERODAY_API_KEY").map(|key| Jev::new(&url, &key));
         let folder = cache.map(Path::to_owned).or_else(usual_folder);
         let cache = match folder {
-            Some(folder) if scanned.is_some_and(|scanned| is_inside(&folder, scanned)) => bail!(
-                "saved answers cannot be in {}, because that is inside the scanned folder and \
-                 anybody could add a fake one. Choose another folder with --cache",
+            Some(folder) if repo.is_some_and(|repo| is_inside(&folder, repo)) => bail!(
+                "saved answers cannot be in {}, because that is inside the repo and anybody could \
+                 add a fake one. Choose another folder with --cache or XDG_CACHE_HOME",
                 folder.display()
             ),
-            Some(folder) => Cache::at(&folder),
+            Some(folder) => Cache::at(&folder, &url),
             None => Cache::none(),
         };
         cache.clean();
@@ -63,14 +63,14 @@ fn usual_folder() -> Option<PathBuf> {
     Some(caches.join("zeroday"))
 }
 
-/// Whether a folder is in `scanned`, also if it does not exist yet or a link
+/// Whether a folder is in a repo, also if it does not exist yet or a link
 /// leads there.
-fn is_inside(folder: &Path, scanned: &Path) -> bool {
+fn is_inside(folder: &Path, repo: &Path) -> bool {
     let Ok(folder) = std::path::absolute(folder) else {
         return true;
     };
     let real = folder.ancestors().find_map(|part| part.canonicalize().ok());
-    folder.starts_with(scanned) || real.is_none_or(|real| real.starts_with(scanned))
+    folder.starts_with(repo) || real.is_none_or(|real| real.starts_with(repo))
 }
 
 #[cfg(test)]

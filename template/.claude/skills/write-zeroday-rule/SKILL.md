@@ -21,14 +21,21 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 
 | You need | Use |
 |---|---|
-| Calls to a function, under any import name | `cx.calls("sqlx::query")` |
+| Calls to a function, under any import name, also if it is passed on | `cx.calls("sqlx::query")` |
 | Calls to a method, whatever the type | `cx.method_calls("unwrap")` |
 | Every use of a library or module | `cx.uses_of("stripe")` |
-| Recursion, or what a function ends up calling | `cx.call_loops()`, `cx.reaches(function, name)` |
+| Recursion | `cx.call_loops()` |
+| What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
+| Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
+| The function around some code, or its arguments | `code.function()`, `code.args()` |
+| The type of a value, if somebody wrote it down | `code.type_of()` |
+| Where a variable comes from | `code.created_by()` |
 | Anything else | `cx.find(...)` with `code.kind()`. `code.outline()` shows how code looks as a tree |
 
-`call_loops`, `reaches` and `find_text` need `check_project`. Use `check_file` for the rest.
+All of it is documented in the source. In your copy of zeroday, read `crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `crates/zeroday-ast/src/kind.rs` for every `Kind`.
+
+`call_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
 
 Run the tests:
 
@@ -58,12 +65,13 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model only sees `matched`, which is the reported code, and `function`, which is the code around it. In files that are not Rust it sees `nearby` instead of `function`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `.route(..)`, it is every function on the way. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters are not sent, and the issue stays `untriaged`.
 
 - Ask one thing that can be answered from that code alone.
 - Name `matched` and `function` in the question.
 - Ask for the fact that makes it safe, not whether it is a bug.
 - Use `dismiss_if_no` if a no means it is safe.
+- With several questions, all of them have to say that it is safe.
 - The model is good at seeing whether a check is there. It is bad at numbers, such as being off by one or whether a value fits in a `u8`. Do not ask about those.
 - Secrets are replaced with text such as `<hidden, 24 letters and digits>`, so do not ask whether something looks like a placeholder.
 
@@ -81,6 +89,17 @@ fn examples(&self) -> Vec<Example> {
 }
 ```
 
+Add a test that every example fits the rule. It needs no key:
+
+```rust
+#[test]
+fn examples_fit() {
+    check(MyRule).examples_fit();
+}
+```
+
+Then see what the model says:
+
 ```bash
 Z check-questions --rule my-rule
 ```
@@ -95,3 +114,11 @@ Small changes in wording matter a lot, so keep a few examples aside and add them
 ## 6. Leave it on trial
 
 A new rule cannot dismiss anything. What it would dismiss gets the status `needs_review`. Tell the user how many examples it has and how they went, and let them decide when to return `Trust::Trusted` from `trust`. Ten real bugs with none dismissed is a good start.
+
+```rust
+fn trust(&self) -> Trust {
+    Trust::Trusted
+}
+```
+
+Import `Trust` and `Example` from `zeroday::sdk`. Each question needs an example of a real bug, or the rule still cannot dismiss anything.

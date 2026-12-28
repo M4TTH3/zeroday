@@ -34,16 +34,19 @@ impl Jev {
             .iter()
             .any(|start| url.starts_with(start) && !url.contains('@'));
         if !url.starts_with("https://") && !is_local {
-            return Err("the address of the AI model has to start with https://".to_owned());
+            return Err("ZERODAY_API_URL has to start with https://".to_owned());
         }
-        let config = ureq::Agent::config_builder()
+        let mut config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             // Another address must not get the key or the code.
-            .max_redirects(0)
-            .build();
+            .max_redirects(0);
+        if is_local {
+            // A proxy would see the key.
+            config = config.proxy(None);
+        }
         Ok(Jev {
-            agent: config.into(),
+            agent: config.build().into(),
             url: url.to_owned(),
             key: key.trim().to_owned(),
             pause: Duration::from_secs(1),
@@ -128,11 +131,11 @@ mod tests {
     use zeroday_sdk::Question;
 
     use super::*;
-    use crate::Evidence;
+    use crate::evidence::Evidence;
 
     fn request() -> Request {
         let question = Question::new("a", "?", true);
-        let evidence = Evidence([("matched", "x".to_owned())].into());
+        let evidence = Evidence::of([("matched", "x".to_owned())]);
         Request::new("jev-1", evidence, &[question])
     }
 
@@ -192,6 +195,22 @@ mod tests {
     fn wrong_key_is_final() {
         let (answers, _) = ask(&[(401, "")]);
         assert!(answers.unwrap_err().is_final);
+    }
+
+    #[test]
+    fn every_reply_means_the_same_each_time() {
+        for (status, tries, is_final) in [
+            (302, 1, false),
+            (400, 1, false),
+            (402, 1, true),
+            (403, 1, true),
+            (404, 1, true),
+            (408, 4, false),
+        ] {
+            let replies = vec![(status, "x"); tries];
+            let (answers, _) = ask(&replies);
+            assert_eq!(answers.unwrap_err().is_final, is_final, "{status}");
+        }
     }
 
     #[test]

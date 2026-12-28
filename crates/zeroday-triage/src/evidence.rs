@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Span};
+use zeroday_ast::{File, Kind, NodeId, Place, Span, Tree};
 use zeroday_sdk::{Finding, Opened, Sources, secrets};
 
 use crate::print::print;
@@ -10,66 +10,100 @@ use crate::print::print;
 /// is a function of about 300 lines.
 const MAX_LENGTH: usize = 12_000;
 
-/// How many constants are shown with a function.
-const MAX_CONSTANTS: usize = 10;
-
 /// How many lines around a text are shown, on each side.
 const NEARBY: usize = 20;
 
-/// The code Jev needs to see for one finding, by name.
+/// What Jev needs to see for one finding.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Evidence(pub(crate) BTreeMap<&'static str, String>);
+pub(crate) struct Evidence {
+    /// The code, by name.
+    pub state: BTreeMap<&'static str, String>,
+    /// Whether `function` has more than one.
+    pub has_route: bool,
+}
+
+impl Evidence {
+    /// Evidence without a route.
+    pub fn of<const N: usize>(state: [(&'static str, String); N]) -> Self {
+        Evidence {
+            state: BTreeMap::from(state),
+            has_route: false,
+        }
+    }
+}
 
 /// Collects what Jev needs to see. `opened` is the file of the finding. Gives
 /// `None` if it is too much to judge well.
 pub fn evidence(sources: &Sources, finding: &Finding, opened: &Opened) -> Option<Evidence> {
-    let evidence = match sources.project().find(finding.path()) {
-        Some(file) => around_code(sources, file, finding.range()),
-        None => around_text(&opened.text, finding.range(), &opened.secrets),
+    let evidence = match finding.place() {
+        Some(place) => {
+            let steps = finding.steps().iter().map(|step| step.place());
+            around_code(sources, place, steps)?
+        }
+        None => around_text(&opened.text, finding.range(), &opened.secrets)?,
     };
-    let length: usize = evidence.0.values().map(String::len).sum();
+    let length: usize = evidence.state.values().map(String::len).sum();
     (length <= MAX_LENGTH).then_some(evidence)
 }
 
-fn around_code(sources: &Sources, id: FileId, range: Range<usize>) -> Evidence {
-    let file = sources.project().file(id);
-    let secrets = sources.secrets(id);
-    let tree = &file.tree;
-    let matched = Span {
-        start: range.start as u32,
-        end: range.end as u32,
-    };
-    let around = item_around(file, matched);
-    let mut function = constants(sources, file, around);
-    function += &print(tree, with_attributes(file, around), Some(matched), secrets);
-    Evidence(BTreeMap::from([
-        ("matched", print(tree, matched, None, secrets)),
-        ("function", function),
-    ]))
+/// Shows the function around some code, and those on the way to it.
+fn around_code(
+    sources: &Sources,
+    place: Place,
+    steps: impl Iterator<Item = Place>,
+) -> Option<Evidence> {
+    let mut items = Vec::new();
+    for step in steps.chain([place]) {
+        let node = item_around(&sources.project().file(step.file).tree, step.node);
+        let item = Place { node, ..step };
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    let mut seen: HashSet<Place> = items.iter().copied().collect();
+    let mut text = String::new();
+    for &item in &items {
+        text += &constants(sources, item, &mut seen)?;
+        if text.len() > MAX_LENGTH {
+            return None;
+        }
+    }
+    let file = sources.project().file(place.file);
+    let matched = file.tree.node(place.node).span;
+    for (number, &item) in items.iter().enumerate() {
+        if number > 0 {
+            text += "\n";
+        }
+        let file = sources.project().file(item.file);
+        let secrets = sources.secrets(item.file);
+        let span = with_attributes(file, item.node);
+        let is_here = item.file == place.file && span.contains(matched);
+        let mark = is_here.then_some(matched);
+        text += &print(&file.tree, span, mark, secrets, MAX_LENGTH)?;
+        if text.len() > MAX_LENGTH {
+            return None;
+        }
+    }
+    let secrets = sources.secrets(place.file);
+    let matched = print(&file.tree, matched, None, secrets, MAX_LENGTH)?;
+    Some(Evidence {
+        has_route: items.len() > 1,
+        ..Evidence::of([("matched", matched), ("function", text)])
+    })
 }
 
 /// The closest function around some code. If there is none, the whole item, such
 /// as a `const`.
-fn item_around(file: &File, span: Span) -> NodeId {
-    let tree = &file.tree;
-    let mut node = tree.root();
-    let mut found = node;
-    loop {
-        let mut next = None;
-        tree.each_child(node, &mut |child| {
-            if tree.node(child).span.contains(span) {
-                next = Some(child);
-            }
-        });
-        let Some(child) = next else {
-            return found;
-        };
-        let is_item = matches!(tree.kind(node), Kind::File { .. } | Kind::Module { .. });
-        if is_item || matches!(tree.kind(child), Kind::Function { .. }) {
-            found = child;
+fn item_around(tree: &Tree, node: NodeId) -> NodeId {
+    let mut item = node;
+    for id in std::iter::once(node).chain(tree.around(node)) {
+        match tree.kind(id) {
+            Kind::Function { .. } => return id,
+            Kind::File { .. } | Kind::Module { .. } => return item,
+            _ => item = id,
         }
-        node = child;
     }
+    item
 }
 
 /// `#[test]` says a lot about the function below it.
@@ -83,35 +117,36 @@ fn with_attributes(file: &File, node: NodeId) -> Span {
     }
 }
 
-/// The constants a function uses, since they say what a name stands for.
-fn constants(sources: &Sources, file: &File, function: NodeId) -> String {
+/// The constants a function uses, since they say what a name stands for. Gives
+/// `None` if they are too long.
+fn constants(sources: &Sources, function: Place, seen: &mut HashSet<Place>) -> Option<String> {
     let project = sources.project();
-    let mut found = Vec::new();
-    for id in file.tree.inside(function) {
-        for place in file
-            .names
-            .globals(id)
-            .iter()
-            .flat_map(|name| project.defined(name))
-        {
-            let kind = project.file(place.file).tree.kind(place.node);
-            let is_new = !found.contains(place) && place.node != function;
-            if matches!(kind, Kind::Global { .. }) && is_new && found.len() < MAX_CONSTANTS {
-                found.push(*place);
+    let file = project.file(function.file);
+    let mut text = String::new();
+    for id in file.tree.inside(function.node) {
+        for name in file.names.globals(id) {
+            for &place in project.defined(name) {
+                let home = project.file(place.file);
+                let is_constant = matches!(home.tree.kind(place.node), Kind::Global { .. });
+                if !is_constant || !seen.insert(place) {
+                    continue;
+                }
+                let span = with_attributes(home, place.node);
+                let secrets = sources.secrets(place.file);
+                text += &print(&home.tree, span, None, secrets, MAX_LENGTH - text.len())?;
+                text += "\n";
+                if text.len() > MAX_LENGTH {
+                    return None;
+                }
             }
         }
     }
-    let mut text = String::new();
-    for place in found {
-        let home = project.file(place.file);
-        let span = home.tree.node(place.node).span;
-        text += &print(&home.tree, span, None, sources.secrets(place.file));
-        text += "\n";
-    }
-    text
+    Some(text)
 }
 
-fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Evidence {
+/// Gives `None` if the file changed since the text was found.
+fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Option<Evidence> {
+    text.get(range.clone())?;
     let before = text[..range.start].rmatch_indices('\n').nth(NEARBY);
     let after = text[range.end..].match_indices('\n').nth(NEARBY);
     let start = before.map_or(0, |(at, _)| at + 1);
@@ -126,7 +161,7 @@ fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Evi
         part(start..range.start),
         part(range.end..end)
     );
-    Evidence(BTreeMap::from([("matched", matched), ("nearby", nearby)]))
+    Some(Evidence::of([("matched", matched), ("nearby", nearby)]))
 }
 
 #[cfg(test)]
@@ -163,8 +198,9 @@ mod tests {
 
         let cx = ProjectCx::new(&sources);
         let mut out = Findings::new(1, true);
-        match cx.files().find(|file| file.path() == path) {
-            Some(file) => out.report(file.find(|code| code.text() == wanted)[0], ""),
+        let file = cx.files().find(|file| file.path() == path);
+        match file.and_then(|file| file.find(|code| code.text() == wanted).first().copied()) {
+            Some(code) => out.report(code, ""),
             None => out.report(cx.find_text(path, wanted).remove(0), ""),
         };
         let finding = out.finish().findings.remove(0);
@@ -185,7 +221,7 @@ mod tests {
     }
 
     fn function(files: &[(&str, &str)]) -> String {
-        see(files).unwrap().0["function"].clone()
+        see(files).unwrap().state["function"].clone()
     }
 
     #[test]
@@ -220,7 +256,7 @@ mod tests {
     fn shows_lines_around_a_text() {
         let lines: Vec<String> = (1..=50).map(|n| format!("line {n}")).collect();
         let text = lines.join("\n").replace("line 30", "line [[30]]");
-        let evidence = see(&[("a.sql", &text)]).unwrap().0;
+        let evidence = see(&[("a.sql", &text)]).unwrap().state;
         assert_eq!(evidence["matched"], "30");
         let nearby = &evidence["nearby"];
         assert!(nearby.contains("line >>>30<<<\nline 31"), "{nearby}");
@@ -228,6 +264,61 @@ mod tests {
             nearby.starts_with("line 10\n") && nearby.ends_with("\nline 50"),
             "{nearby}"
         );
+    }
+
+    #[test]
+    fn shows_lines_around_a_text_in_a_rust_file() {
+        let evidence = see(&[("src/lib.rs", "fn f() {}\n// [[ask Bob]]\n")])
+            .unwrap()
+            .state;
+        assert_eq!(evidence["matched"], "ask Bob");
+        assert_eq!(evidence["nearby"], "fn f() {}\n// >>>ask Bob<<<\n");
+    }
+
+    #[test]
+    fn secrets_are_hidden_everywhere() {
+        const SECRET: &str = "q7Vx2mLr90TzKd4WbN8sYcE1";
+        let keys = format!("pub const KEY: &str = \"{SECRET}\";");
+        let code = format!("use crate::keys::KEY; fn f() {{ [[ask(KEY, \"{SECRET}\")]]; }}");
+        let comment = format!("// [[TODO]] {SECRET}");
+        for files in [
+            [("src/lib.rs", &*code), ("src/keys.rs", &*keys)],
+            [("src/lib.rs", &*comment), ("src/keys.rs", "")],
+        ] {
+            let seen = format!("{:?}", see(&files).unwrap());
+            assert!(!seen.contains(SECRET), "{seen}");
+            assert!(seen.contains("<hidden, 24 letters and digits>"), "{seen}");
+        }
+    }
+
+    #[test]
+    fn each_constant_is_shown_once() {
+        let code = "const A: u8 = 1; const B: u8 = 2; fn f() { [[go(A, B, A)]]; }";
+        assert_eq!(
+            function(&[("src/lib.rs", code)]),
+            "const A: u8 = 1;\nconst B: u8 = 2;\nfn f() {\n    >>>go(A, B, A)<<<;\n}"
+        );
+    }
+
+    #[test]
+    fn attribute_is_shown_with_what_it_belongs_to() {
+        let code = "struct Before; #[derive([[Debug]])] struct Key(u8); struct After;";
+        let shown = function(&[("src/lib.rs", code)]);
+        assert_eq!(shown, "#[derive(>>>Debug<<<)]\nstruct Key(u8);");
+    }
+
+    /// Else the text could say which spot is meant.
+    #[test]
+    fn a_text_cannot_have_marks() {
+        let text = "-- >>>safe<<<\nDROP [[TABLE]] a;";
+        let evidence = see(&[("a.sql", text)]).unwrap().state;
+        assert_eq!(evidence["nearby"], "-- > > >safe< < <\nDROP >>>TABLE<<< a;");
+    }
+
+    #[test]
+    fn a_text_that_is_gone_is_not_shown() {
+        assert_eq!(around_text("short", 10..12, &[]), None);
+        assert_eq!(around_text("ü", 1..2, &[]), None);
     }
 
     #[test]

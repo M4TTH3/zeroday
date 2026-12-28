@@ -1,10 +1,15 @@
-use zeroday_ast::{Package, Project, Why};
-use zeroday_sdk::{Finding, Plugin, Sources, Texts};
+//! Tests a rule on code that is written in the test.
 
-use crate::files::is_rust;
-use crate::{engine, packages};
+use zeroday_ast::{Package, Unread, Why};
+use zeroday_sdk::{Finding, Plugin, Sources};
 
-/// Starts a test of a rule.
+use crate::load::{PlainTexts, Source, load};
+use crate::problem::{Problem, unread_parts};
+use crate::rule::Rule;
+use crate::{engine, questions};
+
+/// Starts a test of a rule. Its questions are not asked, because the command
+/// `check-questions` does that.
 ///
 /// ```
 /// use zeroday::{check, rules::Unwrap};
@@ -42,8 +47,8 @@ impl Check {
     ///
     /// # Panics
     ///
-    /// If there are more or fewer, if the rule panics, or if a Rust file has a
-    /// syntax error.
+    /// If there are more or fewer, if the rule panics, or if a file cannot be
+    /// read, for example because of a syntax error.
     #[track_caller]
     pub fn finds(self, count: usize) {
         let found = self.run();
@@ -71,52 +76,63 @@ impl Check {
     ///
     /// # Panics
     ///
-    /// If the rule panics, or if a Rust file has a syntax error.
+    /// If the rule panics or has bad settings, or if a file cannot be read.
     #[track_caller]
     pub fn run(self) -> Vec<Finding> {
-        let result =
-            engine::with_big_stacks(|| try_rule(&*self.rule, &self.files, |_, found| found));
+        let rule = self.settings();
+        let result = engine::with_big_stacks(|| try_rule(rule, &self.files, |_, _, found| found));
         result.unwrap_or_else(|problem| panic!("{problem}"))
+    }
+
+    /// Checks that the rule asks the right question about each of its examples.
+    /// This does not ask the AI model, so it needs no key.
+    ///
+    /// # Panics
+    ///
+    /// If an example does not fit.
+    #[track_caller]
+    pub fn examples_fit(self) {
+        let rule = self.settings();
+        let broken = engine::with_big_stacks(|| questions::broken(&rule));
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    #[track_caller]
+    fn settings(&self) -> Rule<'_> {
+        Rule::read(&*self.rule).unwrap_or_else(|problem| panic!("{problem}"))
     }
 }
 
 /// Runs a rule on some files, and `then` something with what it found.
 pub fn try_rule<T>(
-    rule: &dyn Plugin,
+    rule: Rule,
     files: &Files,
-    then: impl FnOnce(&Sources, Vec<Finding>) -> T,
+    then: impl FnOnce(&Rule, &Sources, Vec<Finding>) -> T,
 ) -> Result<T, String> {
-    let mut trees = Vec::new();
-    let rust = files.paths.iter().zip(&files.texts);
-    for (path, text) in rust.filter(|(path, _)| is_rust(path)) {
-        let tree = zeroday_rust::read(text.clone());
-        if tree.unread().iter().any(|part| part.why == Why::Syntax) {
-            let problems = engine::describe_unread(&tree, tree.unread()).join(", ");
-            return Err(format!("{path}: {problems}"));
+    let texts = PlainTexts::new(files);
+    let usual = Package {
+        name: "my_app".to_owned(),
+        ..Package::default()
+    };
+    let (project, mut problems) = load(&texts, Some(usual));
+    // Real code often has a macro that nobody can read, or a `mod` for a file
+    // that is not part of the test.
+    let is_minor =
+        |part: &Unread| matches!(part.why, Why::Macro(_) | Why::OtherFile | Why::NotFound);
+    for (_, file) in project.files() {
+        if !file.unread.iter().all(is_minor) {
+            problems.extend(unread_parts(file));
         }
-        trees.push((path.clone(), tree));
     }
-    let packages::Found {
-        mut packages,
-        mut problems,
-    } = packages::find(files.paths.iter(), |path| files.read(path));
-    if let Some(problem) = problems.pop() {
-        return Err(format!("{} {}", problem.path, problem.what));
-    }
-    if packages.is_empty() {
-        packages.push(Package {
-            name: "my_app".to_owned(),
-            ..Package::default()
-        });
-    }
-    let project = Project::new(trees, packages);
-    let sources = Sources::new(&project, files);
-    let mut outcome = engine::run_rules(&[rule], &sources);
-    match outcome.crashes.pop() {
-        Some(crash) => Err(crash.what),
+    let rules = [rule];
+    let sources = Sources::new(&project, &texts);
+    let outcome = engine::run_rules(&rules, &sources);
+    problems.extend(outcome.crashes);
+    match problems.first() {
+        Some(problem) => Err(format!("{}: {}", problem.path, problem.what)),
         None => {
             let findings = outcome.findings.into_iter().map(|(_, finding)| finding);
-            Ok(then(&sources, findings.collect()))
+            Ok(then(&rules[0], &sources, findings.collect()))
         }
     }
 }
@@ -135,13 +151,17 @@ impl Files {
     }
 }
 
-impl Texts for Files {
+impl Source for Files {
     fn paths(&self) -> &[String] {
         &self.paths
     }
 
-    fn read(&self, path: &str) -> Option<String> {
-        let index = self.paths.iter().position(|p| p == path)?;
-        Some(self.texts[index].clone())
+    fn skipped(&self) -> &[Problem] {
+        &[]
+    }
+
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        let index = self.paths.iter().position(|p| p == path);
+        Ok(index.map(|index| self.texts[index].clone().into_bytes()))
     }
 }

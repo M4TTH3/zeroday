@@ -11,5 +11,8 @@ zeroday-ast.workspace = true
 globset.workspace = true
 regex.workspace = true
 
+[dev-dependencies]
+zeroday-rust.workspace = true
+
 [lints]
 workspace = true

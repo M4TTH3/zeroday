@@ -1,0 +1,173 @@
+//! Reads and connects the files of a project.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+use zeroday_ast::{Package, Project, Tree};
+use zeroday_sdk::Texts;
+
+use crate::engine::catch;
+use crate::files::is_rust;
+use crate::packages;
+use crate::problem::Problem;
+
+/// Where the files come from.
+pub trait Source: Sync {
+    /// The path of every file, sorted.
+    fn paths(&self) -> &[String];
+
+    /// What is there but was not listed, such as links.
+    fn skipped(&self) -> &[Problem];
+
+    /// Reads a file. Gives `None` if it was deleted.
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Reads every Rust file. `usual` is the package that files are in when there is
+/// no `Cargo.toml`. Also gives the files that could not be read.
+pub fn load(texts: &PlainTexts, usual: Option<Package>) -> (Project, Vec<Problem>) {
+    let paths = texts.source.paths().iter();
+    let (rust, other): (Vec<&String>, Vec<&String>) = paths.partition(|path| is_rust(path));
+    let mut found = packages::find(other.into_iter(), |path| texts.read(path));
+    if found.packages.is_empty() {
+        found.packages.extend(usual);
+    }
+    found.problems.extend_from_slice(texts.source.skipped());
+    let mut trees = Vec::new();
+    let (files, left_out) = read_rust(texts.source, rust);
+    if left_out > 0 {
+        found.problems.push(Problem::anywhere(format!(
+            "there are more than 200 MB of Rust code, so {left_out} files were not read"
+        )));
+    }
+    for (path, result) in files {
+        match result {
+            Ok(tree) => trees.push((path, tree)),
+            Err(what) => found.problems.push(Problem { path, what }),
+        }
+    }
+    (Project::new(trees, found.packages), found.problems)
+}
+
+/// A file, or why it could not be read.
+type Parsed = (String, Result<Tree, String>);
+
+/// Reads and parses files. Leaves out those that were deleted. Also gives the
+/// number of files there was no room for.
+fn read_rust(source: &dyn Source, paths: Vec<&String>) -> (Vec<Parsed>, usize) {
+    /// Parsing takes about 90 times the size of a file in memory, so big files
+    /// are parsed one after another.
+    const BIG: usize = 512 * 1024;
+    /// No repo we know has half of this, and it needs about 10 GB.
+    const MAX_TOTAL: usize = 200 * 1024 * 1024;
+
+    let read = |path: &String| {
+        let text = source
+            .read(path)
+            .transpose()?
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "is not valid text".to_owned()));
+        Some((path.clone(), text))
+    };
+    let mut texts: Vec<(String, Result<String, String>)> = Vec::new();
+    let mut total = 0;
+    let mut left_out = 0;
+    for paths in paths.chunks(64) {
+        if total > MAX_TOTAL {
+            left_out += paths.len();
+            continue;
+        }
+        let first = texts.len();
+        texts.par_extend(paths.par_iter().copied().filter_map(read));
+        let lengths = texts[first..].iter().flat_map(|(_, text)| text);
+        total += lengths.map(String::len).sum::<usize>();
+    }
+    let is_big = |text: &Result<String, String>| text.as_ref().is_ok_and(|text| text.len() > BIG);
+    let (big, small): (Vec<_>, Vec<_>) = texts.into_iter().partition(|(_, text)| is_big(text));
+
+    let clock = Clock::default();
+    let parse = |(path, text): (String, Result<String, String>)| {
+        let tree = text.and_then(|text| {
+            let limit = clock.limit();
+            let start = Instant::now();
+            let tree = catch(|| zeroday_rust::read_with_limit(text, limit));
+            clock.add(start.elapsed());
+            tree.map_err(|what| format!("could not be read, which is a bug in zeroday: {what}"))
+        });
+        (path, tree)
+    };
+    let (mut trees, more): (Vec<_>, Vec<_>) = rayon::join(
+        || big.into_iter().map(parse).collect(),
+        || small.into_par_iter().map(parse).collect(),
+    );
+    trees.extend(more);
+    trees.sort_by(|a, b| a.0.cmp(&b.0));
+    (trees, left_out)
+}
+
+/// Keeps many slow files from taking forever.
+#[derive(Default)]
+struct Clock {
+    /// How long slow files took together, in milliseconds.
+    slow: AtomicU64,
+}
+
+impl Clock {
+    /// How long the next file may take. Real files need less than a second.
+    fn limit(&self) -> Duration {
+        const MAX_SLOW: u64 = 60_000;
+
+        match self.slow.load(Ordering::Relaxed) < MAX_SLOW {
+            true => Duration::from_secs(10),
+            false => Duration::from_secs(1),
+        }
+    }
+
+    fn add(&self, time: Duration) {
+        if time > Duration::from_secs(1) {
+            self.slow
+                .fetch_add(time.as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Reads files when a rule asks for their text.
+pub struct PlainTexts<'a> {
+    source: &'a dyn Source,
+    problems: Mutex<BTreeSet<Problem>>,
+}
+
+impl<'a> PlainTexts<'a> {
+    pub fn new(source: &'a dyn Source) -> Self {
+        PlainTexts {
+            source,
+            problems: Mutex::default(),
+        }
+    }
+
+    /// The files that could not be read.
+    pub fn problems(self) -> BTreeSet<Problem> {
+        self.problems.into_inner().unwrap_or_default()
+    }
+}
+
+impl Texts for PlainTexts<'_> {
+    fn paths(&self) -> &[String] {
+        self.source.paths()
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        match self.source.read(path) {
+            // A file with a few odd bytes is still searched.
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes?).into_owned()),
+            Err(what) => {
+                let path = path.to_owned();
+                let mut problems = self.problems.lock().ok()?;
+                problems.insert(Problem { path, what });
+                None
+            }
+        }
+    }
+}

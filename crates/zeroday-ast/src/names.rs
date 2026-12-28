@@ -6,8 +6,12 @@
 //! After `use a::*`, any `b` may be `a::b`. That is written as `a::*::b` until
 //! `exports` has seen all files and knows what `a` has.
 
+use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
+use crate::modules::{Home, Package};
 use crate::{Kind, NodeId, Span, Tree};
 
 /// How many full names one name can have. Real code has a few at most.
@@ -18,6 +22,9 @@ pub(crate) const MAX_LENGTH: usize = 1_000;
 
 /// How many `use a::*` lines are looked at for one name.
 const MAX_STARS: usize = 256;
+
+/// How many full names one file can have. A normal one has a few thousand.
+const MAX_IN_FILE: usize = 500_000;
 
 /// The number of a variable in its file. Two variables with the same name have
 /// different numbers.
@@ -45,45 +52,140 @@ pub(crate) enum Space {
     Any,
 }
 
+/// Whether a module has something.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Has {
+    #[default]
+    No,
+    /// It has a `#[cfg]`, or a macro makes it. So the search has to go on, or
+    /// code that is never compiled could hide the real thing.
+    Maybe,
+    Yes,
+}
+
+/// Who can use something in a module.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Access {
+    /// The module itself, and all modules in it.
+    pub inside: Has,
+    /// Everybody else.
+    pub outside: Has,
+}
+
+impl Access {
+    /// Adds another thing with the same name.
+    fn add(&mut self, other: Access) {
+        self.inside = self.inside.max(other.inside);
+        self.outside = self.outside.max(other.outside);
+    }
+}
+
+/// Something that a module imports.
+#[derive(Clone, Debug)]
+pub(crate) struct Passed {
+    /// Its full name.
+    pub name: String,
+    pub access: Access,
+}
+
 /// What a module gives to code that uses it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Module {
-    pub types: HashSet<String>,
-    pub values: HashSet<String>,
+    pub types: HashMap<String, Access>,
+    pub values: HashMap<String, Access>,
     /// The cases of its enums, such as `Shape::Circle`.
     pub cases: HashSet<String>,
     /// For `type A = b::C`, the full names of `b::C`.
     pub aliases: HashMap<String, Vec<String>>,
-    /// Things it imports, each with its full names.
-    pub imports: HashMap<String, Vec<String>>,
+    pub imports: HashMap<String, Vec<Passed>>,
     /// Modules it imports everything from.
-    pub stars: Vec<String>,
+    pub stars: Vec<Passed>,
     /// Other packages that were given a new name for all files.
-    pub crates: HashMap<String, String>,
+    pub crates: HashMap<String, Vec<String>>,
 }
 
+/// Modules by their full name.
+pub(crate) type Modules = HashMap<String, Module>;
+
 impl Module {
-    pub fn has(&self, name: &str, space: Space) -> bool {
-        match space {
-            Space::Type => self.types.contains(name),
-            Space::Value => self.values.contains(name),
-            Space::Any => self.types.contains(name) || self.values.contains(name),
-            Space::Macro => false,
-        }
+    pub fn has(&self, name: &str, space: Space) -> Access {
+        has(&self.types, &self.values, name, space)
     }
 
     pub fn add(&mut self, other: Module) {
-        self.types.extend(other.types);
-        self.values.extend(other.values);
+        for (all, more) in [
+            (&mut self.types, other.types),
+            (&mut self.values, other.values),
+        ] {
+            for (name, access) in more {
+                all.entry(name).or_default().add(access);
+            }
+        }
         self.cases.extend(other.cases);
         self.stars.extend(other.stars);
-        self.crates.extend(other.crates);
-        for (name, full) in other.imports {
-            self.imports.entry(name).or_default().extend(full);
+        for (all, more) in [
+            (&mut self.aliases, other.aliases),
+            (&mut self.crates, other.crates),
+        ] {
+            for (name, full) in more {
+                all.entry(name).or_default().extend(full);
+            }
         }
-        for (name, full) in other.aliases {
-            self.aliases.entry(name).or_default().extend(full);
+        for (name, passed) in other.imports {
+            self.imports.entry(name).or_default().extend(passed);
         }
+    }
+}
+
+fn has<K: Borrow<str> + Eq + Hash>(
+    types: &HashMap<K, Access>,
+    values: &HashMap<K, Access>,
+    name: &str,
+    space: Space,
+) -> Access {
+    let mut access = Access::default();
+    if matches!(space, Space::Type | Space::Any) {
+        access.add(types.get(name).copied().unwrap_or_default());
+    }
+    if matches!(space, Space::Value | Space::Any) {
+        access.add(values.get(name).copied().unwrap_or_default());
+    }
+    access
+}
+
+/// Goes in front of a full name if something else can have the same short name.
+/// `exports` then looks at the next one too, and removes the mark.
+pub(crate) const UNSURE: char = '?';
+
+fn marked(name: String, has: Has) -> String {
+    match has == Has::Yes || name.starts_with(UNSURE) {
+        true => name,
+        false => format!("{UNSURE}{name}"),
+    }
+}
+
+/// Where a file belongs, and what its code can use.
+#[derive(Clone, Copy)]
+pub(crate) struct Surroundings<'a> {
+    pub home: &'a Home,
+    pub package: Option<&'a Package>,
+}
+
+impl Surroundings<'_> {
+    /// What we call a package that has the name `name` in this code.
+    fn package<'n>(&'n self, name: &'n str) -> &'n str {
+        let others = self.package.map(|package| &package.others);
+        others
+            .and_then(|others| others.get(name))
+            .map_or(name, String::as_str)
+    }
+
+    /// Whether code can use a package by this name.
+    fn may_be_package(&self, name: &str) -> bool {
+        matches!(name, "std" | "core" | "alloc")
+            || self.package.is_none_or(|own| {
+                own.dependencies.contains(name) || own.others.contains_key(name) || own.name == name
+            })
     }
 }
 
@@ -96,37 +198,57 @@ pub struct Names {
     definitions: Vec<NodeId>,
     /// Every `impl Trait for Type`.
     impls: Vec<NodeId>,
-    pub(crate) modules: HashMap<String, Module>,
     /// Names that are short because of an import in this file.
     through_import: HashSet<NodeId>,
     variables: Vec<NodeId>,
+    /// The modules written inside this file, from the outside in.
+    modules: Vec<(Span, String)>,
     /// Whether some names were left out because there are far too many.
     pub(crate) too_many: bool,
 }
 
 impl Names {
-    /// Looks up every name in a file. `module` is the module the file is, and
-    /// `root` is the one `crate` refers to. `others` has the packages that code
-    /// calls something else than we do.
-    pub(crate) fn of(
-        tree: &Tree,
-        module: &str,
-        root: &str,
-        others: &HashMap<String, String>,
-    ) -> Self {
+    /// Looks up every name in a file. Also gives what each module has.
+    pub(crate) fn of(tree: &Tree, around: Surroundings) -> (Self, Modules) {
         let mut resolver = Resolver {
             tree,
-            root,
-            others,
+            around,
+            left: Cell::new(MAX_IN_FILE),
             names: Names::default(),
+            modules: Modules::new(),
             scopes: Vec::new(),
             own_types: Vec::new(),
         };
         let Kind::File { items } = tree.kind(tree.root()) else {
-            return resolver.names;
+            return (resolver.names, resolver.modules);
         };
-        resolver.module(module.to_owned(), items);
-        resolver.names
+        let is_sure = !around.home.is_conditional;
+        resolver.module(around.home.module.clone(), items, is_sure);
+        resolver.names.too_many |= resolver.left.get() == 0;
+        (resolver.names, resolver.modules)
+    }
+
+    /// Adds what the names are if the file is another module too.
+    pub(crate) fn add(&mut self, other: Names) {
+        for (id, meaning) in other.meanings {
+            if let Some(Meaning::Global(known)) = self.meanings.get_mut(&id)
+                && let Meaning::Global(names) = meaning
+            {
+                let new = names.into_iter().filter(|name| !known.contains(name));
+                let new: Vec<String> = new.collect();
+                known.extend(new);
+            }
+        }
+        self.too_many |= other.too_many;
+    }
+
+    /// The module some code is in, if that is written in this file.
+    pub(crate) fn module_at(&self, span: Span) -> Option<usize> {
+        self.modules.iter().rposition(|(own, _)| own.contains(span))
+    }
+
+    pub(crate) fn module_name(&self, index: usize) -> &str {
+        &self.modules[index].1
     }
 
     /// What a node refers to, if it is a name we know something about.
@@ -182,12 +304,14 @@ struct Scope<'t> {
     is_function: bool,
     /// Type parameters such as `T`.
     generics: Vec<&'t str>,
-    types: HashSet<&'t str>,
-    values: HashSet<&'t str>,
+    types: HashMap<&'t str, Access>,
+    values: HashMap<&'t str, Access>,
     /// For `type A = b::C`, the parts of `b::C`.
-    aliases: HashMap<&'t str, &'t [Span]>,
-    imports: HashMap<&'t str, Vec<String>>,
-    stars: Vec<String>,
+    aliases: HashMap<&'t str, Vec<&'t [Span]>>,
+    imports: HashMap<&'t str, Vec<Passed>>,
+    stars: Vec<Passed>,
+    /// For `extern crate a as b`, the `b`.
+    crates: Vec<&'t str>,
     variables: HashMap<&'t str, VariableId>,
 }
 
@@ -197,7 +321,14 @@ struct Import<'t> {
     /// What it is called here. `None` for `use a::*`.
     name: Option<&'t str>,
     path: Vec<&'t str>,
+    access: Access,
     state: State,
+}
+
+/// A definition or import in a scope.
+struct Item {
+    id: NodeId,
+    access: Access,
 }
 
 enum State {
@@ -208,9 +339,11 @@ enum State {
 
 struct Resolver<'t> {
     tree: &'t Tree,
-    root: &'t str,
-    others: &'t HashMap<String, String>,
+    around: Surroundings<'t>,
+    /// How many more full names there is room for.
+    left: Cell<usize>,
     names: Names,
+    modules: Modules,
     scopes: Vec<Scope<'t>>,
     /// The full names of `Self`, from the outside in.
     own_types: Vec<Vec<String>>,
@@ -229,47 +362,80 @@ impl<'t> Resolver<'t> {
         self.scopes.last().map_or("", |scope| &scope.prefix)
     }
 
-    fn module(&mut self, path: String, items: &[NodeId]) {
+    /// `is_sure` is false if the module is not always compiled.
+    fn module(&mut self, path: String, items: &[NodeId], is_sure: bool) {
         self.scopes.push(Scope {
             prefix: path.clone(),
             is_module: true,
             ..Scope::default()
         });
         self.define(items);
-        let mut module = self.describe_module(items);
-        if path == self.root {
-            // `extern crate a as b` works in all files.
-            let renamed = |(name, full): (&String, &Vec<String>)| match &full[..] {
-                [one] if one != name && !one.contains("::") => Some((name.clone(), one.clone())),
-                _ => None,
+        if self.around.home.is_in_parts {
+            // The other files of this module can have the names we need.
+            let access = Access {
+                inside: Has::Yes,
+                outside: Has::No,
             };
-            module.crates = module.imports.iter().filter_map(renamed).collect();
+            let name = self.around.home.module.clone();
+            self.top().stars.push(Passed { name, access });
         }
-        self.names.modules.entry(path).or_default().add(module);
+        // `#![cfg(unix)]` is in the module it is about.
+        let is_sure = is_sure && !items.iter().any(|&item| self.is_condition(item));
+        let module = self.describe_module(&path, items, is_sure);
+        self.modules.entry(path).or_default().add(module);
 
         self.all(items);
         self.scopes.pop();
     }
 
     /// What the module of the current scope gives to other code.
-    fn describe_module(&self, items: &[NodeId]) -> Module {
+    fn describe_module(&self, path: &str, items: &[NodeId], is_sure: bool) -> Module {
         let mut module = Module::default();
         let Some(scope) = self.scopes.last() else {
             return module;
         };
-        let owned = |names: &HashSet<&str>| names.iter().map(|&name| name.to_owned()).collect();
+        let seen = |access: Access| match is_sure {
+            true => access,
+            false => Access {
+                outside: access.outside.min(Has::Maybe),
+                ..access
+            },
+        };
+        let pass = |passed: &Passed| Passed {
+            name: passed.name.clone(),
+            access: seen(passed.access),
+        };
+        let owned = |names: &HashMap<&str, Access>| {
+            let names = names.iter();
+            names
+                .map(|(&name, &access)| (name.to_owned(), seen(access)))
+                .collect()
+        };
         module.types = owned(&scope.types);
         module.values = owned(&scope.values);
-        module.stars = scope.stars.clone();
-        for (&name, full) in &scope.imports {
-            module.imports.insert(name.to_owned(), full.clone());
+        module.stars = scope.stars.iter().map(pass).collect();
+        for (&name, passed) in &scope.imports {
+            let passed = passed.iter().map(pass).collect();
+            module.imports.insert(name.to_owned(), passed);
         }
-        for (&name, target) in &scope.aliases {
-            let full = self.full_names(&self.texts(target), Space::Type).0;
+        for (&name, targets) in &scope.aliases {
+            let full = |target: &&[Span]| self.full_names(&self.texts(target), Space::Type).0;
+            let full = targets.iter().flat_map(full).collect();
             module.aliases.insert(name.to_owned(), full);
         }
-        for item in self.found_in_all(items) {
-            if let Kind::TypeDef { name, parts } = self.tree.kind(item) {
+        if path == self.around.home.root {
+            // `extern crate a as b` works in all files.
+            for &name in &scope.crates {
+                let passed = scope.imports.get(name).into_iter().flatten();
+                let mut full: Vec<String> = passed.clone().map(|one| one.name.clone()).collect();
+                if !passed.into_iter().any(|one| one.access.inside == Has::Yes) {
+                    full.push(name.to_owned());
+                }
+                module.crates.insert(name.to_owned(), full);
+            }
+        }
+        for Item { id, .. } in self.found_in_all(items) {
+            if let Kind::TypeDef { name, parts } = self.tree.kind(id) {
                 for &part in parts {
                     if let Kind::Variant { name: case, .. } = self.tree.kind(part) {
                         let case = join(self.text(*name), &[self.text(*case)]);
@@ -279,6 +445,33 @@ impl<'t> Resolver<'t> {
             }
         }
         module
+    }
+
+    /// Whether this is an attribute such as `#[cfg(unix)]`.
+    fn is_condition(&self, id: NodeId) -> bool {
+        let text = |id: NodeId| self.text(self.tree.node(id).span);
+        match self.tree.kind(id) {
+            Kind::Attribute { path, .. } => match text(*path) {
+                "cfg" => true,
+                "cfg_attr" => text(id).contains("cfg("),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Who can use something. `outer` is what has its attributes, such as the
+    /// whole `use a::{b, c}`.
+    fn access(&self, id: NodeId, outer: NodeId, in_macro: bool) -> Access {
+        let tree = self.tree;
+        let mut extras = tree.extra(id).iter().chain(tree.extra(outer));
+        let inside = match in_macro || extras.any(|&extra| self.is_condition(extra)) {
+            true => Has::Maybe,
+            false => Has::Yes,
+        };
+        let is_shared = in_macro || tree.marks(id).shared;
+        let outside = if is_shared { inside } else { Has::No };
+        Access { inside, outside }
     }
 
     fn scope(&mut self, is_function: bool, inside: impl FnOnce(&mut Self)) {
@@ -310,7 +503,7 @@ impl<'t> Resolver<'t> {
     fn define(&mut self, items: &[NodeId]) {
         let tree = self.tree;
         let mut imports = Vec::new();
-        for id in self.found_in_all(items) {
+        for Item { id, access } in self.found_in_all(items) {
             let kind = tree.kind(id);
             if let Kind::Import { path, alias, star } = kind {
                 let path = self.texts(path);
@@ -319,34 +512,43 @@ impl<'t> Resolver<'t> {
                     (Some(alias), _) => Some(self.text(*alias)),
                     (None, _) => path.last().copied(),
                 };
-                let state = State::New;
+                let mut words = tree.tokens(tree.node(id).span).iter().take(5);
+                let is_crate = words.any(|&word| tree.text(word) == "extern");
+                if let Some(name) = name
+                    && is_crate
+                    && path != [name]
+                {
+                    self.top().crates.push(name);
+                }
                 imports.push(Import {
                     id,
                     name,
                     path,
-                    state,
+                    access,
+                    state: State::New,
                 });
                 continue;
             }
             let Some(name) = kind.name().map(|name| self.text(name)) else {
                 continue;
             };
-            let is_value = matches!(
-                kind,
-                Kind::Function { .. } | Kind::Global { .. } | Kind::TypeDef { .. }
-            );
+            let is_value = match kind {
+                Kind::Function { .. } | Kind::Global { .. } => true,
+                Kind::TypeDef { parts, .. } => self.is_value(id, parts),
+                _ => false,
+            };
             let is_type = !matches!(kind, Kind::Function { .. } | Kind::Global { .. });
             let scope = self.top();
             if is_value {
-                scope.values.insert(name);
+                scope.values.entry(name).or_default().add(access);
             }
             if is_type {
-                scope.types.insert(name);
+                scope.types.entry(name).or_default().add(access);
             }
             if let Kind::TypeAlias { ty, .. } = kind
                 && let Kind::NamedType { segments, .. } = tree.kind(*ty)
             {
-                scope.aliases.insert(name, segments);
+                scope.aliases.entry(name).or_default().push(segments);
             }
         }
 
@@ -365,28 +567,46 @@ impl<'t> Resolver<'t> {
                 .map(|&index| self.import(&mut imports, &by_name, index, 0))
                 .collect();
             for (index, full) in group.into_iter().zip(found) {
-                let Import { id, name, .. } = imports[index];
+                let Import {
+                    id, name, access, ..
+                } = imports[index];
                 let scope = self.top();
                 let list = match name {
                     Some(name) => scope.imports.entry(name).or_default(),
                     None => &mut scope.stars,
                 };
-                list.extend(full.clone());
+                let passed = full.iter().cloned();
+                list.extend(passed.map(|name| Passed { name, access }));
                 self.names.meanings.insert(id, Meaning::Global(full));
             }
         }
     }
 
-    fn found_in_all(&self, items: &[NodeId]) -> Vec<NodeId> {
+    /// Whether a type is also a function or value, as with `struct Id(u8);` and
+    /// `struct Id;`.
+    fn is_value(&self, id: NodeId, parts: &[NodeId]) -> bool {
+        let is_unnamed =
+            |&part: &NodeId| matches!(self.tree.kind(part), Kind::FieldDef { name: None, .. });
+        match parts.is_empty() {
+            true => self.text(self.tree.node(id).span).ends_with(';'),
+            false => parts.iter().all(is_unnamed),
+        }
+    }
+
+    fn found_in_all(&self, items: &[NodeId]) -> Vec<Item> {
         let mut found = Vec::new();
-        items
-            .iter()
-            .for_each(|&item| self.find_in(item, &mut found));
+        for &item in items {
+            self.find_in(item, false, &mut found);
+        }
         found
     }
 
     /// The definitions and imports in a statement.
-    fn find_in(&self, item: NodeId, found: &mut Vec<NodeId>) {
+    fn find_in(&self, item: NodeId, in_macro: bool, found: &mut Vec<Item>) {
+        let new = |id| Item {
+            id,
+            access: self.access(id, item, in_macro),
+        };
         match self.tree.kind(item) {
             Kind::Import { .. }
             | Kind::Function { .. }
@@ -394,7 +614,7 @@ impl<'t> Resolver<'t> {
             | Kind::TypeAlias { .. }
             | Kind::Interface { .. }
             | Kind::Global { .. }
-            | Kind::Module { .. } => found.push(item),
+            | Kind::Module { .. } => found.push(new(item)),
             // `use a::{b, c}` and `extern "C" { fn a(); }`
             Kind::Other { children, .. } => {
                 let is_name = |id: &&NodeId| {
@@ -404,17 +624,19 @@ impl<'t> Resolver<'t> {
                         Kind::Import { .. } | Kind::Function { .. } | Kind::Global { .. }
                     )
                 };
-                found.extend(children.iter().filter(is_name));
+                found.extend(children.iter().filter(is_name).map(|&id| new(id)));
             }
             // Macros such as `cfg_rt! { mod a; }` pass on what is in them.
             Kind::Macro { args, .. } => {
                 for &arg in args {
                     match self.tree.kind(arg) {
                         Kind::Block { body, .. } => {
-                            body.iter().for_each(|&item| self.find_in(item, found));
+                            for &item in body {
+                                self.find_in(item, true, found);
+                            }
                         }
                         Kind::Module { .. } | Kind::Import { .. } | Kind::Function { .. } => {
-                            found.push(arg);
+                            self.find_in(arg, true, found);
                         }
                         _ => {}
                     }
@@ -446,26 +668,35 @@ impl<'t> Resolver<'t> {
         let path = std::mem::take(&mut imports[index].path);
         // In `use a::a`, the first `a` is something else.
         let is_own_name = imports[index].name == path.first().copied();
-        let is_defined =
-            path.len() > 1 && path.first().is_some_and(|a| self.top().types.contains(a));
+        let is_defined = path.len() > 1
+            && path.first().is_some_and(|a| {
+                has(&self.top().types, &HashMap::new(), a, Space::Type).inside == Has::Yes
+            });
         let others = path.first().and_then(|first| by_name.get(first));
         let mut full = Vec::new();
+        let mut is_sure = false;
         if let Some(others) = others
             && !is_own_name
             && !is_defined
         {
             for &other in others.iter().take(MAX_NAMES) {
                 let start = self.import(imports, by_name, other, depth + 1);
-                full.extend(start.iter().map(|start| join(start, &path[1..])));
+                let has = imports[other].access.inside;
+                is_sure |= has == Has::Yes && !start.is_empty();
+                full.extend(
+                    start
+                        .iter()
+                        .map(|start| marked(join(start, &path[1..]), has)),
+                );
             }
         }
-        if full.is_empty() {
+        if !is_sure {
             let space = if path.len() > 1 {
                 Space::Type
             } else {
                 Space::Any
             };
-            full = self.full_names(&path, space).0;
+            full.extend(self.full_names(&path, space).0);
         }
         self.limit(&mut full);
         imports[index].state = State::Done(full.clone());
@@ -497,52 +728,77 @@ impl<'t> Resolver<'t> {
             return (names, false);
         }
         let first_space = if rest.is_empty() { space } else { Space::Type };
-        let mut guesses = Vec::new();
+        let is_type = matches!(first_space, Space::Type | Space::Any);
+        let mut names: Vec<String> = Vec::new();
+        // Everything but guesses, which come from a `*`.
+        let mut was_found = false;
+        let mut is_import = false;
         for scope in self.scopes.iter().rev() {
-            if scope.generics.contains(&first) {
-                return (vec![path.join("::")], false);
+            if is_type && scope.generics.contains(&first) {
+                names.push(path.join("::"));
+                return (names, is_import);
             }
-            if !rest.is_empty()
-                && depth < MAX_DEPTH
-                && let Some(target) = scope.aliases.get(first)
-            {
-                let target = self.texts(target);
-                let (names, _) = self.full_names_at(&target, Space::Type, depth + 1);
-                return (names.iter().map(|name| join(name, rest)).collect(), false);
+            let here = has(&scope.types, &scope.values, first, first_space).inside;
+            if here != Has::No {
+                was_found = true;
+                match scope.aliases.get(first) {
+                    Some(targets) if !rest.is_empty() && depth < MAX_DEPTH => {
+                        for target in targets {
+                            let target = self.texts(target);
+                            let found = self.full_names_at(&target, Space::Type, depth + 1).0;
+                            let full = found.iter().map(|name| marked(join(name, rest), here));
+                            names.extend(full);
+                        }
+                    }
+                    _ => names.push(marked(join(&scope.prefix, path), here)),
+                }
+                if here == Has::Yes {
+                    self.count(&mut names);
+                    return (names, is_import);
+                }
             }
-            let is_here = match first_space {
-                Space::Type => scope.types.contains(first),
-                Space::Value => scope.values.contains(first),
-                Space::Any => scope.types.contains(first) || scope.values.contains(first),
-                Space::Macro => false,
-            };
-            if is_here {
-                return (vec![join(&scope.prefix, path)], false);
+            if let Some(passed) = scope.imports.get(first) {
+                is_import |= !was_found;
+                was_found = true;
+                let full = passed.iter();
+                names.extend(full.map(|one| marked(join(&one.name, rest), one.access.inside)));
             }
-            if let Some(names) = scope.imports.get(first) {
-                return (names.iter().map(|name| join(name, rest)).collect(), true);
-            }
-            let stars = scope.stars.iter().take(MAX_STARS - guesses.len());
-            guesses.extend(stars.map(|star| join(star, &[&["*"], path].concat())));
-            if scope.is_module {
+            let stars = scope.stars.iter().take(MAX_STARS).map(|star| {
+                let name = join(&star.name, &[&["*"], path].concat());
+                marked(name, star.access.inside)
+            });
+            names.extend(stars);
+            if scope.is_module || self.left.get() < names.len() {
                 break;
             }
         }
-        let mut names = vec![match rest.is_empty() {
-            true => first.to_owned(),
-            false => self.outside(path),
-        }];
-        names.extend(guesses);
-        (names, false)
+        // It can still be another package, or something that is always there.
+        let last = match rest.is_empty() {
+            true => (!was_found).then(|| first.to_owned()),
+            false => {
+                let may_be_package = !was_found || self.around.may_be_package(first);
+                let has = if was_found { Has::Maybe } else { Has::Yes };
+                may_be_package.then(|| marked(self.outside(path), has))
+            }
+        };
+        let last = last.filter(|name| !names.contains(name));
+        names.extend(last);
+        self.count(&mut names);
+        (names, is_import)
+    }
+
+    /// Keeps one file from filling the memory with names.
+    fn count(&self, names: &mut Vec<String>) {
+        self.left.set(self.left.get().saturating_sub(names.len()));
+        if self.left.get() == 0 {
+            names.truncate(1);
+        }
     }
 
     /// The full name of something in another package.
     fn outside(&self, path: &[&str]) -> String {
         match path.split_first() {
-            Some((&first, rest)) => {
-                let start = self.others.get(first).map_or(first, String::as_str);
-                join(start, rest)
-            }
+            Some((&first, rest)) => join(self.around.package(first), rest),
             None => String::new(),
         }
     }
@@ -551,7 +807,7 @@ impl<'t> Resolver<'t> {
     fn after_keyword(&self, path: &[&str]) -> Option<Vec<String>> {
         let (&first, mut rest) = path.split_first()?;
         let mut start = match first {
-            "crate" => self.root.to_owned(),
+            "crate" => self.around.home.root.clone(),
             "self" | "super" => {
                 let module = self.scopes.iter().rev().find(|scope| scope.is_module);
                 module.map_or(String::new(), |scope| scope.prefix.clone())
@@ -601,12 +857,19 @@ impl<'t> Resolver<'t> {
         self.scopes.last_mut().expect("a file always has a scope")
     }
 
-    fn find_variable(&self, name: &str) -> Option<VariableId> {
+    /// The variable a name means. `is_called` is for `name(1)`.
+    fn find_variable(&self, name: &str, is_called: bool) -> Option<VariableId> {
         for scope in self.scopes.iter().rev() {
             if let Some(&variable) = scope.variables.get(name) {
                 return Some(variable);
             }
-            if scope.is_function || scope.is_module {
+            // `{ use a::name; name(1) }` does not call the variable outside. If
+            // nothing is called, `a::name` is more likely a module.
+            let is_sure = |access: &Access| access.inside == Has::Yes;
+            let imports = scope.imports.get(name).into_iter().flatten();
+            let is_hidden = scope.values.get(name).is_some_and(is_sure)
+                || is_called && imports.map(|one| &one.access).any(is_sure);
+            if is_hidden || scope.is_function || scope.is_module {
                 break;
             }
         }
@@ -664,7 +927,10 @@ impl<'t> Resolver<'t> {
             Kind::Module { name, items } => {
                 if let Some(items) = items {
                     let path = join(self.prefix(), &[self.text(*name)]);
-                    self.module(path, items);
+                    let span = tree.node(id).span;
+                    self.names.modules.push((span, path.clone()));
+                    let is_sure = self.access(id, id, false).inside == Has::Yes;
+                    self.module(path, items, is_sure);
                 }
             }
             Kind::Function {
@@ -673,10 +939,7 @@ impl<'t> Resolver<'t> {
                 result,
                 body,
             } => {
-                let owners = match self.is_in_type(id) {
-                    true => self.own_types.last().cloned().unwrap_or_default(),
-                    false => vec![self.prefix().to_owned()],
-                };
+                let owners = self.owners(id);
                 let full = self.record(id, &owners, *name);
                 self.generic_scope(id, |this| {
                     this.scope(true, |this| {
@@ -688,7 +951,8 @@ impl<'t> Resolver<'t> {
                 });
             }
             Kind::Global { name, .. } => {
-                self.record(id, &[self.prefix().to_owned()], *name);
+                let owners = self.owners(id);
+                self.record(id, &owners, *name);
                 self.children(id);
             }
             Kind::TypeDef { name, .. }
@@ -781,8 +1045,12 @@ impl<'t> Resolver<'t> {
             Kind::Closure { .. } => self.scope(false, |this| this.children(id)),
             Kind::Path { segments, types } => {
                 self.all(types);
+                let parent = tree.node(id).parent.map(|parent| tree.kind(parent));
+                let is_called = matches!(parent, Some(Kind::Call { callee, .. }) if *callee == id);
                 match segments[..] {
-                    [name] if let Some(variable) = self.find_variable(self.text(name)) => {
+                    [name]
+                        if let Some(variable) = self.find_variable(self.text(name), is_called) =>
+                    {
                         self.names.meanings.insert(id, Meaning::Variable(variable));
                     }
                     _ => self.global(id, segments, Space::Value),
@@ -823,11 +1091,15 @@ impl<'t> Resolver<'t> {
         self.all(&children);
     }
 
-    /// Whether a function belongs to a type or trait.
-    fn is_in_type(&self, function: NodeId) -> bool {
-        let parent = self.tree.node(function).parent;
-        let kind = parent.map(|parent| self.tree.kind(parent));
-        matches!(kind, Some(Kind::Impl { .. } | Kind::Interface { .. }))
+    /// What a function or constant belongs to. A type, a trait or a module.
+    fn owners(&self, id: NodeId) -> Vec<String> {
+        let parent = self.tree.node(id).parent;
+        match parent.map(|parent| self.tree.kind(parent)) {
+            Some(Kind::Impl { .. } | Kind::Interface { .. }) => {
+                self.own_types.last().cloned().unwrap_or_default()
+            }
+            _ => vec![self.prefix().to_owned()],
+        }
     }
 }
 

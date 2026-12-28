@@ -13,6 +13,10 @@ pub struct Code<'a> {
 }
 
 impl<'a> Code<'a> {
+    pub(crate) fn new(sources: &'a Sources<'a>, place: Place) -> Self {
+        Code { sources, place }
+    }
+
     pub(crate) fn source(self) -> &'a File {
         self.sources.project().file(self.place.file)
     }
@@ -74,7 +78,8 @@ impl<'a> Code<'a> {
     /// Its name without what comes before it, so `b` for `a.b()`, `a::b()` and
     /// `fn b()`. Empty if it has none.
     pub fn name(self) -> &'a str {
-        let kind = self.source().tree.kind(self.name_node());
+        let tree = &self.source().tree;
+        let kind = tree.kind(tree.name_node(self.place.node));
         kind.name().map_or("", |name| self.text_of(name))
     }
 
@@ -84,20 +89,7 @@ impl<'a> Code<'a> {
     /// There can be several after an import such as `use sqlx::*`. Empty for a
     /// variable, and for `x.method()` if the type of `x` is not known.
     pub fn full_names(self) -> Vec<String> {
-        match self.kind() {
-            Kind::MethodCall { .. } => self.sources.project().method_names(self.place),
-            _ => self.source().names.globals(self.name_node()).to_vec(),
-        }
-    }
-
-    /// The part that holds the name.
-    fn name_node(self) -> NodeId {
-        match self.kind() {
-            Kind::Call { callee, .. } => *callee,
-            Kind::Macro { path, .. } | Kind::Attribute { path, .. } => *path,
-            Kind::New { ty, .. } => *ty,
-            _ => self.place.node,
-        }
+        self.sources.project().full_names(self.place)
     }
 
     /// The functions of this project that a call goes to. Empty if we do not
@@ -198,13 +190,14 @@ impl<'a> Code<'a> {
         }
     }
 
-    /// Its type, or `None` if nobody wrote it down. Only the compiler knows the
-    /// type of something like `db.first()`.
+    /// The type of a value, variable or field. `None` if nobody wrote it down,
+    /// because only the compiler knows the type of something like `db.first()`.
     pub fn type_of(self) -> Option<Type> {
         self.sources.project().type_of(self.place)
     }
 
-    /// Whether it is only compiled for tests.
+    /// Whether it is test code. That includes the folders `tests`, `benches` and
+    /// `examples`.
     pub fn is_test(self) -> bool {
         self.source().is_test(self.place.node)
     }
@@ -215,21 +208,33 @@ impl<'a> Code<'a> {
         self.source().tree.outline(self.place.node)
     }
 
-    pub(crate) fn is_named(self, wanted: &str) -> bool {
-        let project = self.sources.project();
-        let fits = |name: &String| project.name_ends_with(name, wanted);
-        match self.kind() {
-            // Finding the type takes longer than comparing the name.
-            Kind::MethodCall { .. } => {
-                wanted.ends_with(self.name()) && self.full_names().iter().any(fits)
-            }
-            _ => self
-                .source()
-                .names
-                .globals(self.name_node())
-                .iter()
-                .any(fits),
-        }
+    /// Whether this name is used as a value, and not to call or build something.
+    pub(crate) fn is_passed_on(self) -> bool {
+        let is_this = |node: NodeId| node == self.place.node;
+        self.parent().is_some_and(|parent| match parent.kind() {
+            Kind::Call { callee: name, .. }
+            | Kind::Macro { path: name, .. }
+            | Kind::Attribute { path: name, .. }
+            | Kind::Pattern {
+                path: Some(name), ..
+            } => !is_this(*name),
+            _ => true,
+        })
+    }
+
+    /// Whether one of its [full names](Code::full_names) ends with `wanted`, so
+    /// `query` and `sqlx::query` both fit `sqlx::query(...)`.
+    pub fn is_named(self, wanted: &str) -> bool {
+        self.sources.project().is_named(self.place, wanted)
+    }
+
+    /// Where a variable was created, which is a `Let`, `Param`, `For`, `Arm` or
+    /// `LetCondition` in [`Code::kind`]. `None` if it is not a variable.
+    pub fn created_by(self) -> Option<Code<'a>> {
+        let names = &self.source().names;
+        let binding = names.created_at(names.variable(self.place.node)?);
+        let mut around = self.at(binding).around();
+        around.find(|code| !matches!(code.kind(), Kind::Pattern { .. } | Kind::Named { .. }))
     }
 }
 
@@ -244,32 +249,6 @@ impl Eq for Code<'_> {}
 impl std::fmt::Debug for Code<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}:{} {}", self.file(), self.line(), self.text())
-    }
-}
-
-/// Calls that lead from one function to another. A function that is passed on,
-/// as in `list.map(f)`, counts as a call.
-#[derive(Clone, Debug)]
-pub struct Route<'a> {
-    calls: Vec<Code<'a>>,
-}
-
-impl<'a> Route<'a> {
-    pub(crate) fn new(sources: &'a Sources<'a>, calls: Vec<Place>) -> Self {
-        let code = |place| Code { sources, place };
-        Route {
-            calls: calls.into_iter().map(code).collect(),
-        }
-    }
-
-    /// The first call.
-    pub fn first(&self) -> Code<'a> {
-        self.calls[0]
-    }
-
-    /// Every call, in order.
-    pub fn calls(&self) -> &[Code<'a>] {
-        &self.calls
     }
 }
 

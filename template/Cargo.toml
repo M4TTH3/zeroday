@@ -4,7 +4,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# Change this to where your copy of zeroday is.
+# Change this to the crates/zeroday folder in your copy of zeroday.
 zeroday = { path = "../../zeroday/crates/zeroday" }
 
 # Keeps the rules apart from the workspace of your own code.

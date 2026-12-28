@@ -67,6 +67,26 @@ fn examples_that_do_not_fit_the_rule_fail() {
     assert_eq!(test.jev_requests().len(), 0);
 }
 
+/// An example can have several findings, and one wrong answer hides a bug.
+#[test]
+fn the_worst_answer_of_an_example_counts() {
+    let test = SystemTest::new()
+        .rules("many-findings")
+        .jev_answers("fine", 0.02)
+        .jev_answers_code("fine", ">>>b.unwrap()<<<", 0.95);
+    let result = check(&test);
+    assert_eq!(result.exit_code, 1, "{}", result.stderr);
+    assert!(result.stdout.contains("hidden bug, answer 0.95: example 1"));
+}
+
+#[test]
+fn too_long_example_is_broken() {
+    let test = SystemTest::new().rules("long-example");
+    let result = check(&test);
+    assert_eq!(result.exit_code, 1, "{}", result.stderr);
+    assert!(result.stdout.contains("too much code"), "{}", result.stdout);
+}
+
 #[test]
 fn no_answer_is_an_error() {
     let test = answers(0.02, 0.95).jev_is_down();
@@ -77,6 +97,18 @@ fn no_answer_is_an_error() {
         "{}",
         result.stderr
     );
+}
+
+/// So somebody who writes a rule without a key still learns about them.
+#[test]
+fn wrong_examples_are_shown_without_an_answer() {
+    let test = answers(0.02, 0.95)
+        .rules("unwrap-in-handler,wrong-examples")
+        .jev_is_down();
+    let result = check(&test);
+    assert_eq!(result.exit_code, 2, "{}", result.stdout);
+    let note = "wrong-examples, guarded: broken example, the rule does not ask guarded about it";
+    assert!(result.stdout.contains(note), "{}", result.stdout);
 }
 
 #[test]

@@ -15,13 +15,13 @@
 //! A scan goes through these modules in order:
 //!
 //! 1. `files` finds the files.
-//! 2. `scan` reads them.
-//! 3. `engine` runs the rules.
+//! 2. `load` reads them.
+//! 3. `engine` runs the rules on them.
 //! 4. `zeroday-triage` asks an AI model which findings are false alarms.
 //! 5. `issue` gives each finding a steady ID.
 //! 6. `output` writes the results.
 //!
-//! `questions` and `fix` try out rules, and are not part of a scan.
+//! `scan` does all but the first and the last. `questions` and `fix` try out rules, and are not part of a scan.
 
 mod check;
 mod cli;
@@ -30,9 +30,12 @@ mod files;
 mod fix;
 mod git;
 mod issue;
+mod load;
 mod output;
 mod packages;
+mod problem;
 mod questions;
+mod rule;
 pub mod rules;
 mod scan;
 mod settings;

@@ -7,7 +7,7 @@
 use tree_sitter::{Node, Tree as Parsed};
 use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why};
 
-use crate::parser::{child, children};
+use crate::parser::{child, children, is_comment};
 use crate::translate::Translator;
 
 /// Macros can be inside each other. Each level is parsed again, so there has
@@ -55,7 +55,8 @@ impl Translator<'_> {
             args.extend(self.macro_body(self.span(path), self.span(body)).0);
         }
         let paths: Vec<NodeId> = match self.text(path) {
-            "path" => args.clone(),
+            // For `mod a { .. }` it is the folder for the modules in it.
+            "path" if !is_before_a_body(item) => args.clone(),
             // `cfg_attr(unix, path = "unix.rs")`
             "cfg_attr" => args
                 .iter()
@@ -316,4 +317,13 @@ fn names_in_text(text: &str) -> Vec<(usize, &str)> {
 fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_alphabetic() || c == '_')
         && text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Whether an attribute belongs to a module with its code in the same file.
+fn is_before_a_body(attribute: Node) -> bool {
+    let next = std::iter::successors(attribute.next_named_sibling(), Node::next_named_sibling);
+    let mut others = next.filter(|n| n.kind() != "attribute_item" && !is_comment(*n));
+    others
+        .next()
+        .is_some_and(|item| item.kind() == "mod_item" && item.child_by_field_name("body").is_some())
 }

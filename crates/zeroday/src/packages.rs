@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use toml::{Table, Value};
 use zeroday_ast::{Package, clean_path};
 
-use crate::scan::Problem;
+use crate::problem::Problem;
 
 /// The packages of a project, and what is wrong with them.
 #[derive(Default)]
@@ -161,10 +161,10 @@ impl<'a> Manifests<'a> {
             let Some(name) = manifest.name() else {
                 continue;
             };
-            let is_top = manifest.folder.is_empty();
-            let name = match taken.insert(name.clone()) || is_top {
-                true => name,
-                false => format!("{}/{name}", manifest.folder),
+            let name = match (taken.insert(name.clone()), &*manifest.folder) {
+                (true, _) => name,
+                (false, "") => format!("./{name}"),
+                (false, folder) => format!("{folder}/{name}"),
             };
             manifests.names.insert(&manifest.folder, name);
         }
@@ -174,6 +174,7 @@ impl<'a> Manifests<'a> {
     fn package(&self, manifest: &Manifest) -> Option<Package> {
         let name = self.names.get(manifest.folder.as_str())?.clone();
         let mut others = HashMap::new();
+        let mut dependencies = HashSet::new();
         let own = manifest.name()?;
         if own != name {
             others.insert(own, name.clone());
@@ -184,6 +185,7 @@ impl<'a> Manifests<'a> {
                 Source::Outside(name) => Some(name),
             };
             let key = in_code(key);
+            dependencies.insert(key.clone());
             match target {
                 Some(target) if target != key => others.insert(key, target),
                 _ => others.remove(&key),
@@ -193,6 +195,7 @@ impl<'a> Manifests<'a> {
             folder: manifest.folder.clone(),
             name,
             others,
+            dependencies,
             starts: manifest.starts(),
         })
     }
