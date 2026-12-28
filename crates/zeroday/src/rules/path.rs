@@ -26,6 +26,9 @@ impl Plugin for PathTraversal {
             // the visitor chose that one.
             .cleaned_by(call("std::path::Path::file_name"))
             .cleaned_by(call("std::path::PathBuf::file_name"))
+            // There is never a `/` in it.
+            .cleaned_by(call("std::path::Path::extension"))
+            .cleaned_by(call("std::path::PathBuf::extension"))
             .cleaned_by(call("sanitize_filename::sanitize"));
         for route in cx.taint(path) {
             out.report_route(&route, "the path of this file comes from a request")
@@ -175,9 +178,29 @@ mod tests {
     }
 
     #[test]
+    fn only_the_end_of_a_name_is_safe() {
+        for (part, count) in [
+            ("Path::new(&p.file).extension()", 0),
+            ("PathBuf::from(&p.file).extension()", 0),
+            // For `...` that is `..`.
+            ("Path::new(&p.file).file_stem()", 1),
+            ("p.file.extension()", 1),
+        ] {
+            let code = format!(
+                "use std::path::{{Path, PathBuf}};
+                fn f(Query(p): Query<Params>) {{ std::fs::read(format!(\"a.{{}}\", {part})); }}"
+            );
+            check(PathTraversal).file("src/lib.rs", &code).finds(count);
+        }
+    }
+
+    #[test]
     fn links_count_too() {
         let code = "use std::os::unix::fs::symlink;
         fn f(Query(p): Query<Params>) { symlink(&p.to, \"a\"); symlink(\"a\", &p.from); }";
+        check(PathTraversal).file("src/lib.rs", code).finds(2);
+        let code = "use std::os::windows::fs::{symlink_dir, symlink_file};
+        fn f(Query(p): Query<Params>) { symlink_dir(&p.to, \"a\"); symlink_file(\"a\", &p.from); }";
         check(PathTraversal).file("src/lib.rs", code).finds(2);
     }
 

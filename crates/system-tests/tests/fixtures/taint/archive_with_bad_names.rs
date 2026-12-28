@@ -18,3 +18,19 @@ pub fn unpack_safely(mut archive: zip::ZipArchive<File>, to: &Path) -> Result<()
     }
     Ok(())
 }
+
+pub fn unpack_tar(mut archive: tar::Archive<File>, to: &Path) -> Result<(), Error> {
+    for entry in archive.entries()? { // route: archive-path
+        let mut entry = entry?; // route: archive-path
+        entry.unpack(to.join(entry.path()?))?; // expect: archive-path
+    }
+    Ok(())
+}
+
+pub fn unpack_7z(data: File, to: &Path) -> Result<(), Error> {
+    let mut archive = sevenz_rust2::ArchiveReader::new(data, Password::empty())?; // route: archive-path
+    archive.for_each_entries(|entry, reader| { // route: archive-path
+        std::io::copy(reader, &mut File::create(to.join(entry.name()))?)?; // expect: archive-path
+        Ok(true)
+    })
+}
