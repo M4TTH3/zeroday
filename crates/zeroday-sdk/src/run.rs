@@ -9,13 +9,13 @@ pub struct RuleRun {
     notes: Mutex<Notes>,
 }
 
-/// What a scan has to say about the dataflow of one rule.
+/// What a scan has to say about one rule.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notes {
     /// Settings that can hide a bug.
     pub settings: BTreeSet<String>,
-    /// Settings with a name from the project that nobody uses, and the name.
-    pub unused: BTreeSet<(&'static str, &'static str)>,
+    /// Settings with a value that matches nothing in the project, and the value.
+    pub unused: BTreeSet<(String, String)>,
     /// The path and line of each function with too much in it.
     pub too_long: BTreeSet<(String, usize)>,
     /// Names that too many functions have to follow data into each of them.

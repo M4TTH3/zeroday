@@ -4,12 +4,14 @@
 //! `sqlx::query`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::modules::Home;
 use crate::names::{
-    Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Space, UNSURE, join,
+    Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Origin, Space, UNSURE,
+    join,
 };
 use crate::{Kind, NodeId, Tree};
 
@@ -31,7 +33,7 @@ pub fn follow(parts: &mut [Part], found: Vec<Modules>) {
         let crates = modules.get(&part.home.root).map(|module| &module.crates);
         let mut meanings = std::mem::take(&mut part.names.meanings);
         // The same names come up again and again in a file.
-        let mut done: HashMap<(Vec<String>, Space, Option<usize>), Vec<String>> = HashMap::new();
+        let mut done: HashMap<(Vec<String>, Space, Option<usize>), Followed> = HashMap::new();
         let mut search = Search {
             modules: &modules,
             crates,
@@ -44,20 +46,32 @@ pub fn follow(parts: &mut [Part], found: Vec<Modules>) {
             let Meaning::Global(full) = meaning else {
                 continue;
             };
-            let can_change =
-                full.len() > 1 || full.iter().any(|name| needs_work(name, &modules, crates));
+            let is_star = matches!(part.tree.kind(id), Kind::Import { star: true, .. });
+            let can_change = is_star
+                || full.len() > 1
+                || full.iter().any(|name| needs_work(name, &modules, crates));
             if !can_change || is_named_by_its_place(part.tree, id) {
                 continue;
             }
-            let module = part.names.module_at(part.tree.node(id).span);
-            let key = (std::mem::take(full), space_of(part.tree, id), module);
-            if let Some(known) = done.get(&key) {
-                full.clone_from(known);
-                continue;
-            }
+            let module = part.names.module_at(part.tree, id);
             let from = module.map_or(&*part.home.module, |index| part.names.module_name(index));
-            *full = search.all(&key.0, key.1, from);
-            done.insert(key, full.clone());
+            let key = (std::mem::take(full), space_of(part.tree, id), module);
+            let followed = match done.get(&key) {
+                Some(known) => known.clone(),
+                None => {
+                    let followed = search.all(&key.0, key.1, from);
+                    done.insert(key, followed.clone());
+                    followed
+                }
+            };
+            if is_star {
+                let brings = outside_stars(&followed.full, from, &modules);
+                part.names.brings.insert(id, brings);
+            }
+            if let Some(origin) = followed.origin {
+                part.names.origins.insert(id, origin);
+            }
+            *full = followed.full;
         }
         part.names.meanings = meanings;
         part.names.too_many |= search.too_many;
@@ -93,8 +107,53 @@ fn is_named_by_its_place(tree: &Tree, id: NodeId) -> bool {
     }
 }
 
+/// Other packages that everything comes from after `use a::*`, because `a` has a
+/// `pub use b::*`.
+fn outside_stars(names: &[String], from: &str, modules: &Modules) -> Vec<String> {
+    const MAX_MODULES: usize = 200;
+
+    let mut found = Vec::new();
+    let mut seen: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut todo: Vec<&str> = seen.iter().copied().collect();
+    while let Some(path) = todo.pop() {
+        let Some(module) = modules.get(path) else {
+            continue;
+        };
+        for star in &module.stars {
+            let is_visible = match is_inside(from, path) {
+                true => star.access.inside != Has::No,
+                false => star.access.outside != Has::No,
+            };
+            let name = star.name.trim_start_matches(UNSURE);
+            if !is_visible || seen.len() == MAX_MODULES || !seen.insert(name) {
+                continue;
+            }
+            match modules.contains_key(name) || split_at_module(name, modules).is_some() {
+                true => todo.push(name),
+                false => found.push(name.replace(STAR, "::")),
+            }
+        }
+    }
+    found
+}
+
+/// Whether a module is `outer` or in it.
+fn is_inside(module: &str, outer: &str) -> bool {
+    let rest = module.strip_prefix(outer);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
 /// What stands for the `*` in a name that may come from `use a::*`.
 const STAR: &str = "::*::";
+
+/// What became of the names of one thing.
+#[derive(Clone)]
+struct Followed {
+    /// The full names.
+    full: Vec<String>,
+    /// `None` if the full names are all there is to say.
+    origin: Option<Arc<Origin>>,
+}
 
 /// What kind of thing the name of a node is.
 fn space_of(tree: &Tree, id: NodeId) -> Space {
@@ -121,7 +180,14 @@ struct Found {
     sure: Vec<String>,
     /// These may be right. They come from a `use a::*` of another package, or
     /// are not always compiled.
-    maybe: Vec<String>,
+    maybe: Vec<Maybe>,
+}
+
+struct Maybe {
+    name: String,
+    /// Whether it comes from a `use a::*` of another package. We do not know what
+    /// is in there.
+    is_guess: bool,
 }
 
 impl Found {
@@ -140,7 +206,11 @@ impl Found {
     /// The same, but not more sure than `has`.
     fn at_most(mut self, has: Has) -> Self {
         if has != Has::Yes {
-            self.maybe.append(&mut self.sure);
+            let sure = self.sure.drain(..).map(|name| Maybe {
+                name,
+                is_guess: false,
+            });
+            self.maybe.extend(sure);
         }
         self
     }
@@ -150,11 +220,14 @@ impl Found {
     }
 
     /// Everything that was found, the sure ones first.
-    fn all(self) -> Vec<String> {
-        let mut all = self.sure;
-        all.extend(self.maybe);
+    fn all(self) -> Vec<Maybe> {
+        let sure = self.sure.into_iter().map(|name| Maybe {
+            name,
+            is_guess: false,
+        });
+        let mut all: Vec<Maybe> = sure.chain(self.maybe).collect();
         let mut seen = HashSet::new();
-        all.retain(|name| seen.insert(name.clone()));
+        all.retain(|maybe| seen.insert(maybe.name.clone()));
         all
     }
 }
@@ -175,22 +248,48 @@ struct Search<'a> {
 impl Search<'_> {
     /// Follows all names something can have. `from` is the module they are used
     /// in.
-    fn all(&mut self, names: &[String], space: Space, from: &str) -> Vec<String> {
+    fn all(&mut self, names: &[String], space: Space, from: &str) -> Followed {
         self.steps = 0;
-        let mut all = self.names(names, space, from).all();
+        let mut found = Found::default();
+        let mut origin = Origin::default();
+        for name in names {
+            let one = self.names(std::slice::from_ref(name), space, from);
+            if !one.sure.is_empty() || one.maybe.iter().any(|maybe| !maybe.is_guess) {
+                origin.written.push(as_written(name));
+            }
+            found.add(one);
+            if !found.sure.is_empty() {
+                break;
+            }
+        }
+        let mut all = found.all();
         if all.is_empty() {
             // It is in code that we do not have.
             let first = names.iter().find(|name| !name.contains(STAR));
-            all.extend(first.or(names.first()).map(|name| {
-                let name = name.trim_start_matches(UNSURE);
-                name.replace(STAR, "::")
+            let first = first.or(names.first()).map(|name| as_written(name));
+            all.extend(first.clone().map(|(name, _)| Maybe {
+                name,
+                is_guess: false,
             }));
+            origin.written.extend(first);
         }
         let count = all.len();
-        all.retain(|name| name.len() < MAX_LENGTH);
+        all.retain(|maybe| maybe.name.len() < MAX_LENGTH);
         self.too_many |= all.len() < count || count > MAX_NAMES;
         all.truncate(MAX_NAMES);
-        all
+        origin.written.truncate(MAX_NAMES);
+        let certain = all.iter().filter(|maybe| !maybe.is_guess);
+        origin.certain = certain.map(|maybe| maybe.name.clone()).collect();
+        let full: Vec<String> = all.into_iter().map(|maybe| maybe.name).collect();
+        let written = origin.written.iter();
+        let is_plain = origin.certain == full
+            && written
+                .map(|(name, star)| star.is_none().then_some(name))
+                .eq(full.iter().map(Some));
+        Followed {
+            full,
+            origin: (!is_plain).then(|| origin.into()),
+        }
     }
 
     /// Follows one name after the other, until one is sure.
@@ -208,7 +307,10 @@ impl Search<'_> {
             };
             if one.is_empty() && !name.contains(STAR) && !self.is_something_else(name) {
                 // A macro may have made it.
-                found.maybe.push(name.to_owned());
+                found.maybe.push(Maybe {
+                    name: name.to_owned(),
+                    is_guess: false,
+                });
             }
             found.add(one.at_most(has));
             if !found.sure.is_empty() {
@@ -271,17 +373,17 @@ impl Search<'_> {
         };
         // Private things do not come through a `*`. If somebody names one that
         // we think is private, we are wrong about that.
-        let is_inside =
-            from == path || from.strip_prefix(path).is_some_and(|f| f.starts_with("::"));
+        let is_inside = is_inside(from, path);
         let seen = |access: Access| match is_inside {
             true => access.inside,
             false if is_guess => access.outside,
             false => access.outside.max(access.inside.min(Has::Maybe)),
         };
-        let space = if rest.is_empty() { space } else { Space::Type };
+        // In `db::load`, the `db` is a module even if `load` is a function.
+        let item_space = if rest.is_empty() { space } else { Space::Type };
 
         let mut found = Found::default();
-        let here = seen(module.has(item, space));
+        let here = seen(module.has(item, item_space));
         if here != Has::No {
             let one = match module.aliases.get(item) {
                 Some(targets) if !rest.is_empty() => {
@@ -341,7 +443,7 @@ impl Search<'_> {
             let stars = self.through_star(star, start, Space::Type, from).all();
             let mut found = Found::default();
             for star in stars {
-                found.add(self.through_star(&star, rest, space, from));
+                found.add(self.through_star(&star.name, rest, space, from));
             }
             return found;
         }
@@ -376,10 +478,19 @@ impl Search<'_> {
         Found {
             sure: Vec::new(),
             maybe: starts
-                .map(|start| join(&format!("{start}{}", &star[first.len()..]), &[rest]))
+                .map(|start| Maybe {
+                    name: join(&format!("{start}{}", &star[first.len()..]), &[rest]),
+                    is_guess: true,
+                })
                 .collect(),
         }
     }
+}
+
+/// A name without its marks, and how long the part before the `*` is.
+fn as_written(name: &str) -> (String, Option<usize>) {
+    let name = name.trim_start_matches(UNSURE);
+    (name.replace(STAR, "::"), name.find(STAR))
 }
 
 /// The parts of `app::db::query::x`.

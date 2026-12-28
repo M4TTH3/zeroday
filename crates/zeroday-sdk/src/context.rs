@@ -33,6 +33,20 @@ impl<'a> ProjectCx<'a> {
         files.map(move |(file, _)| FileCx { all: self, file })
     }
 
+    /// The path of every file, of any kind.
+    pub fn paths(self) -> &'a [String] {
+        self.sources.texts().paths()
+    }
+
+    /// Lists a setting of the rule under `problems` in the manifest, because its
+    /// value matches nothing in this project. It could be a typo, and then the
+    /// rule would miss things without telling anybody.
+    pub fn note_unused(self, setting: &str, value: &str) {
+        self.run.note(|notes| {
+            notes.unused.insert((setting.to_owned(), value.to_owned()));
+        });
+    }
+
     /// Like [`FileCx::calls`], in every file.
     pub fn calls(self, name: &str) -> Vec<Code<'a>> {
         self.files().flat_map(|file| file.calls(name)).collect()
@@ -48,7 +62,19 @@ impl<'a> ProjectCx<'a> {
     /// Calls are followed if we know where they go. That is not the case for
     /// `x.f()` when the type of `x` is not written down or is a trait.
     pub fn call_loops(self) -> Vec<Route<'a>> {
-        let circles = self.project().calls().loops().into_iter();
+        self.call_loops_through(|_| true)
+    }
+
+    /// Like [`ProjectCx::call_loops`], but only circles with a function that
+    /// `wanted` accepts. Each starts in one of those.
+    pub fn call_loops_through(self, wanted: impl Fn(Code<'a>) -> bool) -> Vec<Route<'a>> {
+        // Findings in test code are dropped, so a circle only starts there if all
+        // of it is test code.
+        let rank = |place| {
+            let function = Code::new(self.sources, place);
+            wanted(function).then(|| function.is_test())
+        };
+        let circles = self.project().calls().loops(rank).into_iter();
         circles
             .map(|calls| Route::of_calls(self.sources, calls))
             .collect()
@@ -131,7 +157,9 @@ impl<'a> ProjectCx<'a> {
         });
         self.run.note(|notes| {
             notes.settings.extend(outcome.settings);
-            notes.unused.extend(outcome.unused);
+            let unused = outcome.unused.iter();
+            let owned = |(setting, value): &(&str, &str)| (setting.to_string(), value.to_string());
+            notes.unused.extend(unused.map(owned));
             notes.too_long.extend(too_long);
             notes.common_names.extend(outcome.common_names);
             notes.is_cut |= outcome.is_cut;
@@ -157,7 +185,7 @@ impl<'a> ProjectCx<'a> {
     /// other rules, and fails at the end.
     ///
     /// [1]: https://docs.rs/regex/latest/regex/#syntax
-    pub fn find_text(self, files: &str, pattern: &str) -> Vec<TextHit> {
+    pub fn find_text(self, files: &str, pattern: &str) -> Vec<TextHit<'a>> {
         text::find(self.sources, files, pattern)
     }
 }
@@ -228,32 +256,12 @@ impl<'a> FileCx<'a> {
     /// Every place that uses a library or module, such as `stripe` or
     /// `crate::db`, with or without an import line.
     ///
-    /// The start of the full name has to match. What comes in through an import
-    /// is reported at the import only.
+    /// The start of the full name has to match. If `web` has `pub use axum::Json`,
+    /// then `crate::web::Json` is a use of `web` and of `axum`. What comes in
+    /// through an import is reported at the import only.
     pub fn uses_of(self, name: &str) -> Vec<Code<'a>> {
-        let project = self.all.project();
-        let names = &project.file(self.file).names;
-        self.find(|code| {
-            let (Kind::Path { segments, .. }
-            | Kind::NamedType { segments, .. }
-            | Kind::Import { path: segments, .. }) = code.kind()
-            else {
-                return false;
-            };
-            if names.is_through_import(code.place.node) {
-                return false;
-            }
-            // In `load()` after `use crate::db::*`, nobody wrote `crate::db`.
-            let written: Vec<&str> = segments.iter().map(|&part| code.text_of(part)).collect();
-            let written = written.join("::");
-            let was_left_out = |full: &str| {
-                let start = full.strip_suffix(written.as_str());
-                let start = start.and_then(|start| start.strip_suffix("::"));
-                start.is_some_and(|start| project.name_starts_with(start, name))
-            };
-            let mut all = names.globals(code.place.node).iter();
-            all.any(|full| project.name_starts_with(full, name) && !was_left_out(full))
-        })
+        let uses = self.all.project().uses_of(self.file, name).into_iter();
+        uses.map(|node| self.code().at(node)).collect()
     }
 
     /// Every function and method, including those that are only declared.
@@ -272,7 +280,7 @@ impl<'a> FileCx<'a> {
     }
 
     /// Every comment, from top to bottom. `//` starts a new one on each line.
-    pub fn comments(self) -> Vec<TextHit> {
+    pub fn comments(self) -> Vec<TextHit<'a>> {
         text::comments(self.all.sources, self.file)
     }
 }

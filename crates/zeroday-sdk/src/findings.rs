@@ -361,17 +361,18 @@ impl From<Code<'_>> for Spot {
     }
 }
 
-impl From<TextHit> for Spot {
+impl From<TextHit<'_>> for Spot {
     fn from(hit: TextHit) -> Self {
+        let around = hit.code();
         Spot {
-            path: hit.file,
-            line: hit.line,
-            code: hit.shown,
-            function: hit.function,
-            signature: hit.signature,
-            is_test: hit.is_test,
+            path: hit.file().to_owned(),
+            line: hit.line(),
+            code: hit.shown(),
+            function: around.map_or(String::new(), place_name),
+            signature: hit.signature(),
+            is_test: around.is_some_and(Code::is_test),
             place: None,
-            range: hit.range,
+            range: hit.range(),
         }
     }
 }

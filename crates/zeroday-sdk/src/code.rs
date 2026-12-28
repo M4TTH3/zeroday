@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use zeroday_ast::{File, Kind, NodeId, Place, Span, Type};
@@ -124,6 +125,11 @@ impl<'a> Code<'a> {
         Code { place, ..self }
     }
 
+    /// Whether it is in this module, such as `crate::db`, or in one inside it.
+    pub fn is_in(self, module: &str) -> bool {
+        self.sources.project().is_in(self.place, module)
+    }
+
     /// The code directly around it.
     pub fn parent(self) -> Option<Code<'a>> {
         let parent = self.source().tree.node(self.place.node).parent?;
@@ -159,6 +165,14 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Whether the name in the code is for something in this module, such as
+    /// `crate::web`. For `crate::web::Json` that is so even if `web` only passes on
+    /// `axum::Json`, and [`FileCx::uses_of`](crate::FileCx::uses_of) also finds the
+    /// use of `axum`.
+    pub fn is_written_in(self, module: &str) -> bool {
+        self.sources.project().is_written_in(self.place, module)
+    }
+
     /// The attributes above a definition, such as `#[derive(Debug)]`.
     pub fn attributes(self) -> Vec<Code<'a>> {
         let extra = self.source().tree.extra(self.place.node).iter();
@@ -171,13 +185,13 @@ impl<'a> Code<'a> {
         self.source().tree.marks(self.place.node).public
     }
 
-    /// Whether a function is `async`.
+    /// Whether a function or closure is `async`.
     pub fn is_async(self) -> bool {
         self.source().tree.marks(self.place.node).asynchronous
     }
 
-    /// Whether a function or trait is `unsafe`. A block is `Other` in
-    /// [`Code::kind`].
+    /// Whether a function, trait, `impl` or `extern` block is `unsafe`. A plain
+    /// `unsafe` block is `Other` in [`Code::kind`].
     pub fn is_unsafe(self) -> bool {
         self.source().tree.marks(self.place.node).not_safe
     }
@@ -210,6 +224,9 @@ impl<'a> Code<'a> {
 
     /// Whether this name is used as a value, and not to call or build something.
     pub(crate) fn is_passed_on(self) -> bool {
+        if self.sources.project().is_word_in_attribute(self.place) {
+            return false;
+        }
         let is_this = |node: NodeId| node == self.place.node;
         self.parent().is_some_and(|parent| match parent.kind() {
             Kind::Call { callee: name, .. }
@@ -245,6 +262,12 @@ impl PartialEq for Code<'_> {
 }
 
 impl Eq for Code<'_> {}
+
+impl Hash for Code<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.place.hash(state);
+    }
+}
 
 impl std::fmt::Debug for Code<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

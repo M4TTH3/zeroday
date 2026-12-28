@@ -7,12 +7,16 @@
 //!
 //! A function that is passed on, as in `list.map(f)`, counts as called.
 
+mod leads;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rayon::prelude::*;
 
 use crate::project::{File, Place, Project};
 use crate::{Kind, NodeId};
+
+pub use leads::Leads;
 
 /// One call in a function.
 #[derive(Clone, Debug)]
@@ -90,30 +94,6 @@ impl Function {
             };
             (place, call.found.sure())
         })
-    }
-}
-
-/// The ways to some wanted calls.
-#[derive(Debug)]
-pub struct Leads {
-    starts: HashMap<Place, usize>,
-    next: HashMap<usize, Lead>,
-}
-
-/// The next step on the way to a wanted call.
-#[derive(Debug)]
-struct Lead {
-    call: Place,
-    /// The function it goes to. `None` if the call itself is wanted.
-    then: Option<usize>,
-}
-
-impl Leads {
-    /// The calls that lead from a function to the wanted one.
-    pub fn route(&self, function: Place) -> Option<Vec<Place>> {
-        let first = self.next.get(self.starts.get(&function)?);
-        let steps = std::iter::successors(first, |lead| self.next.get(&lead.then?));
-        Some(steps.map(|lead| lead.call).collect())
     }
 }
 
@@ -391,13 +371,18 @@ impl Calls {
 
     /// Circles of functions that call each other. Each group of functions that
     /// can reach one another gives one circle, as the calls that make it.
-    pub fn loops(&self) -> Vec<Vec<Place>> {
+    ///
+    /// It starts in the function with the lowest `rank`. A group without any
+    /// rank is left out.
+    pub fn loops<R: Ord>(&self, rank: impl Fn(Place) -> Option<R>) -> Vec<Vec<Place>> {
         let mut groups = self.groups(|_, call| call.found.sure());
         groups.iter_mut().for_each(|group| group.sort_unstable());
         groups.sort();
         let circle = |group: &Vec<usize>| {
             let is_member = |other: usize| group.binary_search(&other).is_ok();
-            self.circle(group[0], is_member)
+            let ranked = |&member: &usize| Some((rank(self.functions[member].place)?, member));
+            let (_, start) = group.iter().filter_map(ranked).min()?;
+            self.circle(start, is_member)
         };
         groups.iter().filter_map(circle).collect()
     }
@@ -450,53 +435,6 @@ impl Calls {
                     || call.is_too_common && call.found.is_empty() && can_guess(),
             }
         })
-    }
-
-    /// Finds which functions lead to a wanted call, and how.
-    pub fn leading_to(&self, wanted: impl Fn(Place) -> bool) -> Leads {
-        // Not in parallel, because rules wait for this. A waiting thread could
-        // get a part of this work and wait for itself.
-        let functions = self.functions.iter();
-        let direct: Vec<Option<Place>> = functions
-            .map(|function| {
-                let mut places = function.places().map(|(place, _)| place);
-                places.find(|&place| wanted(place))
-            })
-            .collect();
-        let mut callers: Vec<Vec<(usize, Place)>> = vec![Vec::new(); self.functions.len()];
-        for (number, function) in self.functions.iter().enumerate() {
-            for (place, targets) in function.places() {
-                for &target in targets {
-                    callers[target].push((number, place));
-                }
-            }
-        }
-        // Go backwards from the wanted calls, so the shortest way comes first.
-        let mut next: HashMap<usize, Lead> = HashMap::new();
-        let mut todo = VecDeque::new();
-        for (number, place) in direct.into_iter().enumerate() {
-            if let Some(call) = place {
-                next.insert(number, Lead { call, then: None });
-                todo.push_back(number);
-            }
-        }
-        while let Some(function) = todo.pop_front() {
-            for &(caller, call) in &callers[function] {
-                next.entry(caller).or_insert_with(|| {
-                    todo.push_back(caller);
-                    Lead {
-                        call,
-                        then: Some(function),
-                    }
-                });
-            }
-        }
-        let numbers = self.numbers.iter();
-        let starts = numbers.filter(|(_, number)| next.contains_key(number));
-        Leads {
-            starts: starts.map(|(&place, &number)| (place, number)).collect(),
-            next,
-        }
     }
 
     /// The shortest circle of calls through `start`. `follow` says which

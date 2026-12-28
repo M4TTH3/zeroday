@@ -40,6 +40,9 @@ const POINTERS: &[&str] = &[
     "Arc", "Box", "Deref", "DerefMut", "Lazy", "LazyCell", "LazyLock", "Rc", GUARD,
 ];
 
+/// Types that hold many values of one type.
+const LISTS: &[&str] = &["BTreeSet", "BinaryHeap", "HashSet", "Vec", "VecDeque"];
+
 /// Types that hold one value and lend it out, as in `list.lock()`.
 const LOCKS: &[&str] = &["Mutex", "RefCell", "RwLock"];
 
@@ -387,30 +390,37 @@ impl Search<'_> {
 
     /// For a case such as `Shape::Circle`, the type `Shape`.
     fn enum_of(&self, name: &str) -> Option<Type> {
-        let (owner, case) = name.rsplit_once("::")?;
-        let [place] = self.project.defined(owner)[..] else {
-            return None;
-        };
-        let tree = &self.project.file(place.file).tree;
-        let Kind::TypeDef { parts, .. } = tree.kind(place.node) else {
-            return None;
-        };
-        let is_it = |&part: &NodeId| match tree.kind(part) {
-            Kind::Variant { name, .. } => tree.text(*name) == case,
-            _ => false,
-        };
-        parts.iter().any(is_it).then(|| Type::plain(owner))
+        let (owner, _) = name.rsplit_once("::")?;
+        let is_one = self.project.defined(owner).len() == 1;
+        (is_one && !self.project.cases(name).is_empty()).then(|| Type::plain(owner))
     }
 
     /// The type of a field, if the type it is in is part of the project. `None` if
     /// it depends on a `#[cfg]`.
     fn field(&self, owner: &Type, name: &str) -> Option<Type> {
+        self.field_of(owner, None, name)
+    }
+
+    /// The same for a field of `case`, if the type is an enum.
+    fn field_of(&self, owner: &Type, case: Option<&str>, name: &str) -> Option<Type> {
         let [place] = self.project.defined(&owner.name)[..] else {
             return None;
         };
         let tree = &self.project.file(place.file).tree;
         let Kind::TypeDef { parts, .. } = tree.kind(place.node) else {
             return None;
+        };
+        let parts = match case {
+            None => parts,
+            Some(case) => {
+                let [case] = self.project.cases(&format!("{}::{case}", owner.name))[..] else {
+                    return None;
+                };
+                match tree.kind(case.node) {
+                    Kind::Variant { parts, .. } if !tree.is_conditional(case.node) => parts,
+                    _ => return None,
+                }
+            }
         };
         let number: Option<usize> = name.parse().ok();
         if number.is_some() && parts.iter().any(|&part| tree.is_conditional(part)) {
@@ -479,6 +489,14 @@ impl Search<'_> {
                     value: Some(value), ..
                 }
                 | Kind::LetCondition { value, .. } => self.value(at(*value))?,
+                Kind::Arm { .. } => {
+                    let outer = file.tree.node(around).parent?;
+                    let Kind::Match { on, .. } = file.tree.kind(outer) else {
+                        return None;
+                    };
+                    self.value(at(*on))?
+                }
+                Kind::For { over, .. } => self.each(at(*over))?,
                 Kind::Param { ty: None, .. } if file.tree.is_self_name(binding) => {
                     return self.own_type(file, around);
                 }
@@ -493,13 +511,33 @@ impl Search<'_> {
         None
     }
 
+    /// The type of the values that a `for` goes through.
+    fn each(&self, over: Place) -> Option<Type> {
+        let tree = &self.project.file(over.file).tree;
+        let list = match tree.kind(over.node) {
+            Kind::MethodCall {
+                receiver, method, ..
+            } if matches!(tree.text(*method), "iter" | "iter_mut" | "into_iter") => *receiver,
+            _ => over.node,
+        };
+        let ty = self.value(Place { node: list, ..over })?;
+        // Your own `Vec` or `Data` can hold anything.
+        let is_known = |ty: &&Type| self.project.defined(&ty.name).is_empty();
+        let mut types = ty.with_target().take_while(is_known);
+        let list = types.find(|ty| ty.is_one_of(LISTS))?;
+        list.args.first().filter(|item| item.is_known()).cloned()
+    }
+
     /// Follows a pattern from the outside in, down to one variable.
     fn take_apart(&self, file: &File, whole: Type, steps_out: &[NodeId]) -> Option<Type> {
         let mut current = whole;
         for pair in steps_out.windows(2).rev() {
             let (inner, outer) = (pair[0], pair[1]);
             current = match file.tree.kind(outer) {
-                Kind::Named { name, .. } => self.field(&current, file.tree.text(*name))?,
+                Kind::Named { name, .. } => {
+                    let case = self.case_around(file, outer, &current);
+                    self.field_of(&current, case, file.tree.text(*name))?
+                }
                 // The parts of `User { id }` are handled one step further in.
                 Kind::Pattern { .. } if matches!(file.tree.kind(inner), Kind::Named { .. }) => {
                     current
@@ -517,8 +555,10 @@ impl Search<'_> {
                     };
                     let name = self.project.only_name(file.names.globals(*path))?;
                     let is_ours = !self.project.defined(name).is_empty();
+                    let case = self.case_of(name, &current);
                     match name.as_str() {
                         "Some" | "Ok" => current.inside()?,
+                        _ if case.is_some() => self.field_of(&current, case, &index.to_string())?,
                         _ if current.name != *name => return None,
                         _ if is_ours => self.field(&current, &index.to_string())?,
                         // `Path(id): Path<i64>`, which holds one value.
@@ -530,6 +570,23 @@ impl Search<'_> {
             };
         }
         Some(current)
+    }
+
+    /// The `Circle` of `Shape::Circle`, if `ty` is `Shape`.
+    fn case_of<'n>(&self, name: &'n str, ty: &Type) -> Option<&'n str> {
+        let (owner, case) = name.rsplit_once("::")?;
+        (owner == ty.name && self.enum_of(name).is_some()).then_some(case)
+    }
+
+    /// The same for the pattern that a named part is in.
+    fn case_around<'n>(&self, file: &'n File, part: NodeId, ty: &Type) -> Option<&'n str> {
+        let Kind::Pattern {
+            path: Some(path), ..
+        } = file.tree.kind(file.tree.node(part).parent?)
+        else {
+            return None;
+        };
+        self.case_of(self.project.only_name(file.names.globals(*path))?, ty)
     }
 
     /// What `self` is in a method.

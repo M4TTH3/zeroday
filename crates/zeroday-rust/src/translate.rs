@@ -547,7 +547,10 @@ impl<'s> Translator<'s> {
                 };
                 return self.add_with_rest(node, kind);
             }
-            "foreign_mod_item" => other(node, self.body_items(node)),
+            "foreign_mod_item" => {
+                let kind = other(node, self.body_items(node));
+                return self.add_marked(node, kind);
+            }
             "use_declaration" => return self.imports(node),
             "extern_crate_declaration" => {
                 let kind = Kind::Import {
@@ -716,14 +719,17 @@ impl<'s> Translator<'s> {
                     _ => Kind::Async { body: value },
                 }
             }
-            "closure_expression" => Kind::Closure {
-                params: node
-                    .child_by_field_name("parameters")
-                    .map(|params| self.params(params))
-                    .unwrap_or_default(),
-                result: self.field(node, "return_type"),
-                body: self.needed(node, "body"),
-            },
+            "closure_expression" => {
+                let kind = Kind::Closure {
+                    params: node
+                        .child_by_field_name("parameters")
+                        .map(|params| self.params(params))
+                        .unwrap_or_default(),
+                    result: self.field(node, "return_type"),
+                    body: self.needed(node, "body"),
+                };
+                return self.add_marked(node, kind);
+            }
 
             "type_identifier"
             | "primitive_type"
@@ -753,8 +759,13 @@ impl<'s> Translator<'s> {
     }
 
     fn add_with_rest(&mut self, node: Node, kind: Kind) -> NodeId {
-        let id = self.add(node, kind);
+        let id = self.add_marked(node, kind);
         self.attach_rest(id, node);
+        id
+    }
+
+    fn add_marked(&mut self, node: Node, kind: Kind) -> NodeId {
+        let id = self.add(node, kind);
         self.mark(id, node);
         id
     }

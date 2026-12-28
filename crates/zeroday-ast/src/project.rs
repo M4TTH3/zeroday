@@ -11,7 +11,7 @@ use crate::calls::Calls;
 use crate::exports::{self, Part};
 use crate::modules::{self, Home, NO_PACKAGE, Package};
 use crate::names::{Names, Surroundings};
-use crate::{Kind, NodeId, Span, Tree, Unread, Why};
+use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names};
 
 /// The number of a file in its [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,6 +41,8 @@ pub struct File {
     pub unread: Vec<Unread>,
     /// What `crate` can mean in it.
     roots: Vec<String>,
+    /// The modules it is, such as `my_app::db`.
+    modules: Vec<String>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
 }
@@ -74,9 +76,38 @@ pub struct Project {
     /// What `crate` can mean.
     roots: HashSet<String>,
     definitions: HashMap<String, Vec<Place>>,
+    /// The cases of every enum, such as `my_app::Shape::Circle`.
+    cases: HashMap<String, Vec<Place>>,
     /// Every `macro_rules`, by its name.
     macros: HashMap<String, Vec<Place>>,
     calls: Calls,
+}
+
+/// What the names in each file mean. A file can be several modules.
+fn look_up(
+    sources: &[(String, Tree)],
+    packages: &[Package],
+    homes: &[(usize, &Home)],
+) -> Vec<Option<Names>> {
+    let one = |&(file, home): &(usize, _)| {
+        let tree: &Tree = &sources[file].1;
+        let home: &Home = home;
+        let package = home.package.map(|package| &packages[package]);
+        let (names, modules) = Names::of(tree, Surroundings { home, package });
+        (Part { tree, home, names }, modules)
+    };
+    let (mut parts, modules): (Vec<Part>, Vec<_>) = homes.par_iter().map(one).unzip();
+    exports::follow(&mut parts, modules);
+
+    let mut names: Vec<Option<Names>> = sources.iter().map(|_| None).collect();
+    let found = parts.into_iter().map(|part| part.names);
+    for ((file, _), more) in homes.iter().zip(found) {
+        match &mut names[*file] {
+            Some(names) => names.add(more),
+            empty => *empty = Some(more),
+        }
+    }
+    names
 }
 
 impl Project {
@@ -89,30 +120,14 @@ impl Project {
             .enumerate()
             .flat_map(|(file, homes)| homes.iter().map(move |home| (file, home)))
             .collect();
-        let look_up = |&(file, home): &(usize, _)| {
-            let tree: &Tree = &sources[file].1;
-            let home: &Home = home;
-            let package = home.package.map(|package| &packages[package]);
-            let (names, modules) = Names::of(tree, Surroundings { home, package });
-            (Part { tree, home, names }, modules)
-        };
-        let (mut parts, modules): (Vec<Part>, Vec<_>) = homes.par_iter().map(look_up).unzip();
-        exports::follow(&mut parts, modules);
-
-        let mut names: Vec<Option<Names>> = sources.iter().map(|_| None).collect();
-        let found_names = parts.into_iter().map(|part| part.names);
-        for ((file, _), more) in homes.iter().zip(found_names) {
-            match &mut names[*file] {
-                Some(names) => names.add(more),
-                empty => *empty = Some(more),
-            }
-        }
+        let names = look_up(&sources, &packages, &homes);
         let files = sources.into_iter().zip(names).zip(&found.homes);
         let mut files: Vec<File> = files
             .map(|(((path, tree), names), homes)| File {
                 names: names.unwrap_or_default(),
                 is_test: homes.iter().all(|home| home.is_test),
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
+                modules: homes.iter().map(|home| home.module.clone()).collect(),
                 unread: tree.unread().to_vec(),
                 path,
                 tree,
@@ -131,6 +146,7 @@ impl Project {
         }
 
         let mut definitions: HashMap<String, Vec<Place>> = HashMap::new();
+        let mut cases: HashMap<String, Vec<Place>> = HashMap::new();
         let mut macros: HashMap<String, Vec<Place>> = HashMap::new();
         for (index, file) in files.iter_mut().enumerate() {
             if file.names.too_many {
@@ -157,6 +173,15 @@ impl Project {
                 let place = at(node);
                 for name in file.names.globals(node) {
                     definitions.entry(name.clone()).or_default().push(place);
+                    let Kind::TypeDef { parts, .. } = file.tree.kind(node) else {
+                        continue;
+                    };
+                    for &part in parts {
+                        if let Kind::Variant { name: case, .. } = file.tree.kind(part) {
+                            let full = format!("{name}::{}", file.tree.text(*case));
+                            cases.entry(full).or_default().push(at(part));
+                        }
+                    }
                 }
             }
         }
@@ -166,6 +191,7 @@ impl Project {
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
             files,
             definitions,
+            cases,
             macros,
             calls: Calls::default(),
         };
@@ -199,6 +225,11 @@ impl Project {
         self.definitions.get(full_name).map_or(&[], Vec::as_slice)
     }
 
+    /// Every case of an enum with this full name.
+    pub fn cases(&self, full_name: &str) -> &[Place] {
+        self.cases.get(full_name).map_or(&[], Vec::as_slice)
+    }
+
     /// Every `macro_rules` in the project with this name.
     pub fn macros(&self, name: &str) -> &[Place] {
         self.macros.get(name).map_or(&[], Vec::as_slice)
@@ -218,6 +249,15 @@ impl Project {
         packages.any(|name| name == NO_PACKAGE || self.roots.contains(name))
     }
 
+    /// Whether some code is in a module such as `crate::db`, or in one inside it.
+    pub fn is_in(&self, at: Place, module: &str) -> bool {
+        let file = self.file(at.file);
+        let inner = file.names.module_at(&file.tree, at.node);
+        let inner = inner.map(|index| file.names.module_name(index));
+        let mut all = file.modules.iter().map(String::as_str).chain(inner);
+        all.any(|own| self.name_starts_with(own, module))
+    }
+
     /// The full names a call, macro, definition or name may have, such as
     /// `sqlx::query`. Empty for `x.f()` if the type of `x` is not known.
     pub fn full_names(&self, at: Place) -> Vec<String> {
@@ -231,18 +271,21 @@ impl Project {
         }
     }
 
-    /// Whether one of the full names ends with `wanted`.
+    /// Whether one of the full names ends with `wanted`. The name in the code
+    /// counts too, if a `pub use` leads from there to the real one.
     pub fn is_named(&self, at: Place, wanted: &str) -> bool {
         let file = self.file(at.file);
-        let fits = |name: &String| self.name_ends_with(name, wanted);
+        let fits = |name: &str| self.name_ends_with(name, wanted);
         match file.tree.kind(at.node) {
             // Finding the type takes longer than comparing the name.
             Kind::MethodCall { method, .. } => {
-                wanted.ends_with(file.tree.text(*method)) && self.method_names(at).iter().any(fits)
+                wanted.ends_with(file.tree.text(*method))
+                    && self.method_names(at).iter().any(|name| fits(name))
             }
             _ => {
-                let names = file.names.globals(file.tree.name_node(at.node));
-                names.iter().any(fits)
+                let node = file.tree.name_node(at.node);
+                file.names.globals(node).iter().any(|name| fits(name))
+                    || file.names.written(node).any(|written| fits(written.name))
             }
         }
     }
@@ -250,27 +293,44 @@ impl Project {
     /// Whether a full name ends with `wanted`, so `sqlx::query` is found by
     /// `query` and `sqlx::query`. A `wanted` that starts with `crate` has to
     /// match a whole name in one of the project's own packages, and `std` is
-    /// always the real one.
+    /// always the real one, also if it is called `core`.
     pub fn name_ends_with(&self, full_name: &str, wanted: &str) -> bool {
+        let wanted = &*std_names::without_core(wanted);
         match self.own_name(full_name, wanted) {
             Some((name, wanted)) => name == wanted,
-            None if wanted.starts_with("std::") => full_name == wanted,
+            None if wanted.starts_with("std::") => std_names::is_same(full_name, wanted),
             None => match full_name.strip_suffix(wanted) {
-                Some(before) => before.is_empty() || before.ends_with("::"),
+                // A package can be called `folder/name`, see below.
+                Some(before) => {
+                    before.is_empty() || before.ends_with("::") || before.ends_with('/')
+                }
                 None => false,
             },
         }
     }
 
     /// Whether a full name is `wanted` or something in it, so `stripe` finds
-    /// `stripe::Charge`.
+    /// `stripe::Charge`. `crate` finds everything in the project.
+    ///
+    /// If the project has a package with the same name as one from outside, it is
+    /// called `folder/name`. Then both count.
     pub fn name_starts_with(&self, full_name: &str, wanted: &str) -> bool {
-        let (name, wanted) = self
-            .own_name(full_name, wanted)
-            .unwrap_or((full_name, wanted));
-        match name.strip_prefix(wanted) {
+        let wanted = &*std_names::without_core(wanted);
+        if wanted == "crate" {
+            return self.roots.contains(full_name) || self.is_own(full_name);
+        }
+        let is_in = |name: &str, wanted: &str| match name.strip_prefix(wanted) {
             Some(after) => after.is_empty() || after.starts_with("::"),
             None => false,
+        };
+        match self.own_name(full_name, wanted) {
+            Some((name, wanted)) => is_in(name, wanted),
+            None if wanted.starts_with("std::") => is_in(&std_names::usual(full_name), wanted),
+            None => {
+                let first = full_name.split("::").next().unwrap_or(full_name);
+                let folder = first.rfind('/').map_or(0, |end| end + 1);
+                is_in(full_name, wanted) || folder > 0 && is_in(&full_name[folder..], wanted)
+            }
         }
     }
 

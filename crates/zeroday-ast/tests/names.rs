@@ -510,7 +510,7 @@ fn a_macro_is_not_a_variable() {
 /// The circles of calls, as the names of the functions the calls are in.
 fn loops(files: &[(&str, &str)]) -> Vec<Vec<String>> {
     let project = project(files);
-    let circles = project.calls().loops().into_iter();
+    let circles = project.calls().loops(|_| Some(())).into_iter();
     circles
         .map(|circle| circle.iter().map(|&call| caller(&project, call)).collect())
         .collect()
@@ -1017,6 +1017,110 @@ fn own_names_and_macros_are_known() {
 fn types_that_grow_forever_are_given_up() {
     let code = "type A = X<A, A, A, A>; fn f(x: A) { x; } struct P<T>(X<T, T>);";
     assert_eq!(last_value(&project(&[("src/lib.rs", code)])), "unknown");
+}
+
+#[test]
+fn the_parts_of_an_enum_have_types() {
+    let types = "
+        enum Db {
+            Both(u8, String),
+            Rect { w: i64, h: bool },
+            #[cfg(unix)] Os(u8),
+            #[cfg(windows)] Os(String),
+            #[cfg(unix)] One(u8),
+            Some(#[cfg(unix)] u8, String),
+            Child(Box<Db>),
+        }
+        enum Other { Both(bool, char) }
+    ";
+    for (code, expected) in [
+        ("fn f(d: Db) { match d { Db::Both(a, b) => { a; } } }", "u8"),
+        (
+            "fn f(d: &Db) { match d { Db::Both(a, b) => { b; } } }",
+            "String",
+        ),
+        (
+            "fn f(d: Db) { match d { Db::Both(.., b) => { b; } } }",
+            "unknown",
+        ),
+        (
+            "fn f(d: Db) { match d { Db::Rect { h, .. } => { h; } } }",
+            "bool",
+        ),
+        (
+            "fn f(d: Db) { match d { Db::Rect { w: n, .. } => { n; } } }",
+            "i64",
+        ),
+        ("fn f(d: Db) { if let Db::Both(a, _) = d { a; } }", "u8"),
+        ("fn f(d: Db) { match d { Db::Child(c) => { c; } } }", "Box"),
+        (
+            "impl Db { fn f(&self) { match self { Self::Both(_, b) => { b; } } } }",
+            "String",
+        ),
+        // The case of another enum, or no case at all.
+        (
+            "fn f(d: Db) { match d { Other::Both(a, _) => { a; } } }",
+            "unknown",
+        ),
+        (
+            "fn f(d: Db) { match d { Db::Gone(a) => { a; } } }",
+            "unknown",
+        ),
+        // This depends on the computer.
+        ("fn f(d: Db) { match d { Db::Os(x) => { x; } } }", "unknown"),
+        (
+            "fn f(d: Db) { match d { Db::One(x) => { x; } } }",
+            "unknown",
+        ),
+        (
+            "fn f(d: Db) { match d { Db::Some(_, x) => { x; } } }",
+            "unknown",
+        ),
+    ] {
+        let project = project(&[("src/lib.rs", &format!("{types}{code}"))]);
+        let found = last_value(&project);
+        assert_eq!(found.trim_start_matches("crate::"), expected, "{code}");
+    }
+}
+
+#[test]
+fn what_a_loop_goes_through_has_a_type() {
+    for (code, expected) in [
+        ("fn f(l: Vec<u8>) { for x in l { x; } }", "u8"),
+        ("fn f(l: &Vec<u8>) { for x in l { x; } }", "u8"),
+        ("fn f(l: Vec<u8>) { for x in &l { x; } }", "u8"),
+        ("fn f(l: Vec<u8>) { for x in l.iter() { x; } }", "u8"),
+        ("fn f(l: Vec<u8>) { for x in l.iter_mut() { x; } }", "u8"),
+        ("fn f(l: Vec<u8>) { for x in l.into_iter() { x; } }", "u8"),
+        ("fn f(l: Arc<Vec<u8>>) { for x in l.iter() { x; } }", "u8"),
+        ("fn f(l: VecDeque<u8>) { for x in l { x; } }", "u8"),
+        ("fn f(l: HashSet<u8>) { for x in l { x; } }", "u8"),
+        // These give something else.
+        (
+            "fn f(l: Vec<u8>) { for x in l.chunks(2) { x; } }",
+            "unknown",
+        ),
+        (
+            "fn f(l: Vec<u8>) { for x in l.iter().enumerate() { x; } }",
+            "unknown",
+        ),
+        ("fn f(l: HashMap<u8, i64>) { for x in l { x; } }", "unknown"),
+        ("fn f(l: Other<u8>) { for x in l { x; } }", "unknown"),
+        (
+            "struct Vec<K, V>(K, V); fn f(l: Vec<u8, i64>) { for x in l { x; } }",
+            "unknown",
+        ),
+        (
+            "struct Data<T> { one: T, all: Vec<Bad> } fn f(l: Data<Vec<u8>>) { for x in l.iter() { x; } }",
+            "unknown",
+        ),
+    ] {
+        assert_eq!(
+            last_value(&project(&[("src/lib.rs", code)])),
+            expected,
+            "{code}"
+        );
+    }
 }
 
 /// The type of the last statement in the first file.

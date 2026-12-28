@@ -10,6 +10,7 @@ use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use crate::modules::{Home, Package};
 use crate::{Kind, NodeId, Span, Tree};
@@ -189,6 +190,35 @@ impl Surroundings<'_> {
     }
 }
 
+/// How the full names of one thing were found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Origin {
+    /// The names before `pub use` was followed. If one comes from `use a::*`,
+    /// this also has how long the `a` is.
+    pub written: Vec<(String, Option<usize>)>,
+    /// The full names without those that are a guess, because a `use b::*` of
+    /// another package may have them.
+    pub certain: Vec<String>,
+}
+
+impl Origin {
+    fn of(names: &[String]) -> Self {
+        Origin {
+            written: names.iter().map(|name| (name.clone(), None)).collect(),
+            certain: names.to_vec(),
+        }
+    }
+}
+
+/// A full name the way the file has it. For `use crate::web::Json` that is
+/// `crate::web::Json`, even if `web` only passes on `axum::Json`.
+#[derive(Clone, Copy)]
+pub(crate) struct Written<'a> {
+    pub name: &'a str,
+    /// The `a` of the `use a::*` that it comes from.
+    pub star: Option<&'a str>,
+}
+
 /// What the names in one file refer to.
 #[derive(Debug, Default)]
 pub struct Names {
@@ -198,6 +228,10 @@ pub struct Names {
     definitions: Vec<NodeId>,
     /// Every `impl Trait for Type`.
     impls: Vec<NodeId>,
+    /// How the names were found, if that is not clear from the names.
+    pub(crate) origins: HashMap<NodeId, Arc<Origin>>,
+    /// For a `use a::*`, other packages that `a` has a `pub use b::*` for.
+    pub(crate) brings: HashMap<NodeId, Vec<String>>,
     /// Names that are short because of an import in this file.
     through_import: HashSet<NodeId>,
     variables: Vec<NodeId>,
@@ -205,8 +239,10 @@ pub struct Names {
     otherwise: HashMap<VariableId, VariableId>,
     /// Every `macro_rules`.
     macros: Vec<NodeId>,
-    /// The modules written inside this file, from the outside in.
-    modules: Vec<(Span, String)>,
+    /// The full names of the modules written inside this file.
+    modules: Vec<String>,
+    /// Which of those each `mod` is.
+    module_numbers: HashMap<NodeId, usize>,
     /// Whether some names were left out because there are far too many.
     pub(crate) too_many: bool,
 }
@@ -238,21 +274,41 @@ impl Names {
             if let Some(Meaning::Global(known)) = self.meanings.get_mut(&id)
                 && let Meaning::Global(names) = meaning
             {
+                let (own, more) = (self.origins.get(&id), other.origins.get(&id));
+                if own.is_some() || more.is_some() {
+                    let all = |origin: Option<&Arc<Origin>>, names: &[String]| {
+                        origin.map_or_else(|| Origin::of(names), |origin| (**origin).clone())
+                    };
+                    let mut origin = all(own, known);
+                    let more = all(more, &names);
+                    origin.written.extend(more.written);
+                    origin.certain.extend(more.certain);
+                    self.origins.insert(id, origin.into());
+                }
                 let new = names.into_iter().filter(|name| !known.contains(name));
                 let new: Vec<String> = new.collect();
                 known.extend(new);
             }
         }
+        for (id, names) in other.brings {
+            self.brings.entry(id).or_default().extend(names);
+        }
         self.too_many |= other.too_many;
     }
 
     /// The module some code is in, if that is written in this file.
-    pub(crate) fn module_at(&self, span: Span) -> Option<usize> {
-        self.modules.iter().rposition(|(own, _)| own.contains(span))
+    pub(crate) fn module_at(&self, tree: &Tree, id: NodeId) -> Option<usize> {
+        let span = tree.node(id).span;
+        let mut around = std::iter::once(id).chain(tree.around(id));
+        // An attribute above a module is not inside it.
+        around.find_map(|id| {
+            let number = self.module_numbers.get(&id)?;
+            tree.node(id).span.contains(span).then_some(*number)
+        })
     }
 
     pub(crate) fn module_name(&self, index: usize) -> &str {
-        &self.modules[index].1
+        &self.modules[index]
     }
 
     /// What a node refers to, if it is a name we know something about.
@@ -276,6 +332,30 @@ impl Names {
         }
     }
 
+    /// The full names the way the file has them.
+    pub(crate) fn written(&self, id: NodeId) -> impl Iterator<Item = Written<'_>> {
+        let origin = self.origins.get(&id);
+        let known = origin.into_iter().flat_map(|origin| &origin.written);
+        let known = known.map(|(name, star)| Written {
+            name,
+            star: star.map(|end| &name[..end]),
+        });
+        let same = if origin.is_none() {
+            self.globals(id)
+        } else {
+            &[]
+        };
+        known.chain(same.iter().map(|name| Written { name, star: None }))
+    }
+
+    /// The full names without guesses.
+    pub(crate) fn certain(&self, id: NodeId) -> &[String] {
+        match self.origins.get(&id) {
+            Some(origin) => &origin.certain,
+            None => self.globals(id),
+        }
+    }
+
     /// The node that creates a variable.
     pub fn created_at(&self, variable: VariableId) -> NodeId {
         self.variables[variable.0 as usize]
@@ -288,7 +368,7 @@ impl Names {
     }
 
     /// Whether the name is only this short because of an import in the file.
-    pub fn is_through_import(&self, id: NodeId) -> bool {
+    pub(crate) fn is_through_import(&self, id: NodeId) -> bool {
         self.through_import.contains(&id)
     }
 
@@ -810,7 +890,8 @@ impl<'t> Resolver<'t> {
     fn after_keyword(&self, path: &[&str]) -> Option<Vec<String>> {
         let (&first, mut rest) = path.split_first()?;
         let mut start = match first {
-            "crate" => self.around.home.root.clone(),
+            // `$crate` is how a macro says it.
+            "crate" | "$crate" => self.around.home.root.clone(),
             "self" | "super" => {
                 let module = self.scopes.iter().rev().find(|scope| scope.is_module);
                 module.map_or(String::new(), |scope| scope.prefix.clone())
@@ -949,8 +1030,9 @@ impl<'t> Resolver<'t> {
             Kind::Module { name, items } => {
                 if let Some(items) = items {
                     let path = join(self.prefix(), &[self.text(*name)]);
-                    let span = tree.node(id).span;
-                    self.names.modules.push((span, path.clone()));
+                    let number = self.names.modules.len();
+                    self.names.module_numbers.insert(id, number);
+                    self.names.modules.push(path.clone());
                     let is_sure = self.access(id, id, false).inside == Has::Yes;
                     self.module(path, items, is_sure);
                 }

@@ -42,9 +42,9 @@ pub struct Marks {
     pub public: bool,
     /// Any `pub` that lets other modules use it, such as `pub(crate)`.
     pub shared: bool,
-    /// `async fn`
+    /// `async fn` or `async || x`
     pub asynchronous: bool,
-    /// `unsafe fn`, `unsafe impl` or `unsafe trait`
+    /// `unsafe fn`, `unsafe impl`, `unsafe trait` or `unsafe extern`
     pub not_safe: bool,
 }
 

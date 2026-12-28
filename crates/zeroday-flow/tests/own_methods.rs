@@ -13,6 +13,11 @@ fn own_methods_with_familiar_names() {
             match s { Store::Disk(d) => d.get(&p.name), Store::No => {} } }",
         "struct Svc<S: Store> { store: S } impl<S: Store> Svc<S> {
             fn page(&self, Query(p): Query<P>) { self.store.get(&p.name) } }",
+        "#[cfg(unix)] struct Quiet; impl Quiet { fn get(&self, k: &str) {} }
+            enum Store { #[cfg(unix)] One(Quiet), #[cfg(windows)] One(Disk) }
+            fn f(Query(p): Query<P>, s: Store) { match s { Store::One(x) => x.get(&p.name) } }",
+        "struct Quiet; impl Quiet { fn get(&self, k: &str) {} } struct Data<T> { one: T, all: Vec<Disk> }
+            fn f(Query(p): Query<P>, d: Data<Vec<Quiet>>) { for x in d.iter() { x.get(&p.name); } }",
         // `App` leads to a `Disk` with `Deref`.
         "struct App(Arc<Disk>); fn f(app: App, Query(p): Query<P>) { app.get(&p.name); }",
         // Nobody says where these types come from.
