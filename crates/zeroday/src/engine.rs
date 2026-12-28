@@ -52,7 +52,7 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome 
             is_strict,
             with_tests,
         });
-        let cx = ProjectCx::new(sources, &run);
+        let cx = ProjectCx::new(sources, &run, rule.plugin);
         let files = cx.files().filter(|file| rule.covers(file.path()));
         let files: Vec<FileCx> = files.collect();
         let mut runs: Vec<Run> = files

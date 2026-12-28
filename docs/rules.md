@@ -45,11 +45,11 @@ fn main() -> std::process::ExitCode {
 
 If a folder in `in_files`, a layer or a name that starts with `crate::` does not exist, or if your settings leave out every file, the scan still passes, but the manifest says so under `problems`. A typo in the name of a library is not noticed.
 
-Any other rule can have `in_files` and `except_in` too, after you import `InFiles`. To leave out a folder for all of them, put `leave_out` around the list. The code in it is still read, so a rule can follow data through it:
+Any other rule can have `in_files` and `except_in` too, after you import `Adjust`. To leave out a folder for all of them, put `leave_out` around the list. The code in it is still read, so a rule can follow data through it:
 
 ```rust,no_run
 use zeroday::plugins;
-use zeroday::rules::{InFiles, SqlInjection, Unwrap, leave_out};
+use zeroday::rules::{Adjust, SqlInjection, Unwrap, leave_out};
 
 fn main() -> std::process::ExitCode {
     zeroday::run(leave_out("src/generated", plugins![
@@ -118,7 +118,67 @@ It reports too much on purpose. For example, it does not notice when a check mak
 
 It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name in the packages that this code can use, unless the value clearly comes from somewhere else. With more than 16 of them it looks into none, and `problems` says so.
 
-You can also say what your own functions do, with `.cleaned_by(call("crate::escape"))` or `.trusted_check("crate::is_allowed")`. If that is wrong, it hides bugs. So the manifest lists these settings, and `scan --strict` ignores them.
+### Say what is dangerous in your project
+
+Each of these can be a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
+
+| What you mean | How to say it |
+|---|---|
+| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. Add `.arg(0)` for one of its arguments |
+| A method, whatever type has it | `method("execute")` |
+| A field | `field("crate::User::email")` |
+| Anything else | `any_of(code)`, with code that you find yourself |
+
+These can only be a `source`:
+
+| What you mean | How to say it |
+|---|---|
+| What a visitor of a website sends | `web_request_params()` |
+| An input with some type | `input_of_type("crate::web::SignedJson")` |
+| The inputs of functions that you find yourself | `inputs_of(functions)` |
+| Everything that others can give to your library | `public_inputs()` |
+
+With `any_of` and `inputs_of`, a name is not the limit. This one finds what the tools of an AI agent get, and the address of a user, if it ends up in a log:
+
+```rust
+use zeroday::sdk::{Kind, ProjectCx, Taint, any_of, field, inputs_of};
+
+fn leaks(cx: &ProjectCx) -> Taint {
+    // Every function with `#[tool]` above it.
+    let tools = cx.find(|code| code.attributes().iter().any(|a| a.is_named("tool")));
+    // Every `info!`, `warn!` and `error!` that is not in `src/audit`.
+    let logs = cx.find(|code| {
+        let is_macro = matches!(code.kind(), Kind::Macro { .. });
+        let is_log = is_macro && ["info", "warn", "error"].contains(&code.name());
+        is_log && !code.is_in("crate::audit")
+    });
+    Taint::new()
+        .source(inputs_of(tools))
+        .source(field("crate::User::email"))
+        .sink(any_of(logs))
+}
+```
+
+`.trusted_check("crate::is_allowed")` is for a function that says whether a value is fine.
+
+If you call something safe that is not, it hides bugs. So the manifest lists `cleaned_by`, `trusted_check` and some others, and `scan --strict` ignores them.
+
+### Add to a rule that is already there
+
+You can tell a built-in rule about your own code too, and any other rule that follows data:
+
+```rust,no_run
+use zeroday::plugins;
+use zeroday::rules::{Adjust, ArchivePath, SqlInjection};
+use zeroday::sdk::call;
+
+fn main() -> std::process::ExitCode {
+    zeroday::run(plugins![
+        ArchivePath.with_taint(|_, taint| taint.cleaned_by(call("crate::files::safe_join"))),
+        SqlInjection.with_taint(|_, taint| taint.sink(call("crate::db::run_raw").arg(0))),
+    ])
+}
+```
 
 ## Ask the AI model
 

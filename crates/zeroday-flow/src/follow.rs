@@ -18,7 +18,7 @@ use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Path};
-use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
+use crate::graph::{self, Action, Call, Graph, Handed, StepId, Test, Value, Var};
 use crate::library::{self, Effect};
 use crate::marks::{Label, Mark, Marked};
 use crate::route::{Stop, Trail};
@@ -423,12 +423,18 @@ impl<'a> Follower<'a> {
             let Action::Call(call) = &self.graph.step(step).action else {
                 return None;
             };
-            if !library::is_a_view(self.name_of(step)) {
+            if self.runs(step) && !library::is_a_view(self.name_of(step)) {
                 return None;
             }
             value = *call.args.first()?;
         }
         None
+    }
+
+    /// Whether a step runs something, and is not only there because of a rule.
+    fn runs(&self, step: StepId) -> bool {
+        let node = self.graph.step(step).node;
+        graph::runs(self.sites.file().tree.kind(node))
     }
 
     /// The last name of what a step calls.
@@ -552,6 +558,10 @@ impl<'a> Follower<'a> {
         let Some(site) = self.calls.get(&id).cloned() else {
             return;
         };
+        // Somebody checked `user.name` before, and reads it again.
+        if !self.runs(id) && call.args.iter().any(|&arg| self.is_safe(fact, arg)) {
+            return;
+        }
         let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
         let is_text = is_macro || self.name_of(id) == "to_string";
         let args = call.args.iter().map(|&arg| self.read(fact, arg, is_text));
@@ -911,7 +921,9 @@ impl<'a> Follower<'a> {
             if !site.checked.is_empty() {
                 return Some((step, is_yes));
             }
-            is_yes = is_yes == library::says_the_same(self.name_of(step))?;
+            if self.runs(step) {
+                is_yes = is_yes == library::says_the_same(self.name_of(step))?;
+            }
             let Action::Call(call) = &self.graph.step(step).action else {
                 return None;
             };

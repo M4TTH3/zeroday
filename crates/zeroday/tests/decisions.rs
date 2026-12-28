@@ -667,7 +667,7 @@ fn finds_long_circles_and_those_deeper_inside() {
 /// The circle starts in `a`, but what counts is that `b` is part of it.
 #[test]
 fn a_circle_counts_if_any_part_of_it_is_in_the_files() {
-    use zeroday::rules::InFiles;
+    use zeroday::rules::Adjust;
 
     let files = |rule: Box<dyn zeroday::sdk::Plugin>| {
         let check = check(rule)
@@ -686,7 +686,7 @@ fn a_circle_counts_if_any_part_of_it_is_in_the_files() {
             files(Box::new(circles().in_files("src/b.rs"))),
             ["src/b.rs"]
         );
-        let except = InFiles::except_in(circles(), "src/a.rs");
+        let except = Adjust::except_in(circles(), "src/a.rs");
         assert_eq!(files(Box::new(except)), ["src/b.rs"]);
     }
 }
@@ -734,7 +734,7 @@ fn a_circle_in_the_library_and_the_program_is_reported_once() {
 
 #[test]
 fn rules_can_be_for_some_files_only() {
-    use zeroday::rules::{InFiles, SqlInjection, Unwrap, leave_out};
+    use zeroday::rules::{Adjust, SqlInjection, Unwrap, leave_out};
 
     let run = |rule: Box<dyn zeroday::sdk::Plugin>| {
         let code = "fn f() { x.unwrap(); }";

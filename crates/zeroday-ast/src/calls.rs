@@ -533,6 +533,31 @@ impl Calls {
         })
     }
 
+    /// Every call that can go to one of these functions, and whether it does for sure.
+    /// `can_guess` is for [`Calls::targets_of`].
+    pub fn callers_of(
+        &self,
+        functions: &HashSet<Place>,
+        can_guess: impl Fn(Place) -> bool,
+    ) -> Vec<(Place, bool)> {
+        let is_wanted = |to: &usize| functions.contains(&self.functions[*to].place);
+        let mut found = Vec::new();
+        for from in &self.functions {
+            for call in &from.calls {
+                let place = Place {
+                    node: call.node,
+                    ..from.place
+                };
+                let is_sure = call.found.sure().iter().any(is_wanted);
+                let mut all = self.functions_of(call, || can_guess(place)).iter();
+                if is_sure || all.any(is_wanted) {
+                    found.push((place, is_sure));
+                }
+            }
+        }
+        found
+    }
+
     /// The functions that others call by themselves, and that nobody passes on as in
     /// `router.get(f)`. Has the calls for each. One of a function to itself does not
     /// count. `is_wanted` says which callers do. If a call can go to several, each of

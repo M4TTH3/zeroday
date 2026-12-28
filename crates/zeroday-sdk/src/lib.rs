@@ -21,7 +21,9 @@
 //! }
 //! ```
 //!
-//! To follow data from one place to another, use [`ProjectCx::taint`].
+//! To follow data from one place to another, use [`ProjectCx::taint`]. If the name of a
+//! function is not enough to say what you mean, look for the code with
+//! [`ProjectCx::find`] and use [`any_of`].
 //!
 //! For anything the methods here do not cover, [`Code::kind`] gives direct
 //! access to the tree. [`Code::outline`] shows what the tree of some code looks
@@ -30,6 +32,7 @@
 //! The `zeroday` crate has all of this as `zeroday::sdk`, so a rule only needs
 //! that one. Test it with `zeroday::check`.
 
+mod any_of;
 mod code;
 mod context;
 mod example;
@@ -45,6 +48,7 @@ pub mod secrets;
 mod sources;
 mod text;
 
+pub use any_of::{any_of, inputs_of};
 pub use code::Code;
 pub use context::{FileCx, ProjectCx};
 pub use example::Example;
@@ -63,6 +67,6 @@ pub use zeroday_ast::{Kind, Literal, NodeId, Span, Type};
 #[doc(hidden)]
 pub use zeroday_flow::Options;
 pub use zeroday_flow::{
-    Argument, Cleaner, Function, Source, Taint, call, input_of_type, method, parse_to_number,
-    web_request_params,
+    Argument, Cleaner, Function, Source, Taint, call, field, input_of_type, method,
+    parse_to_number, public_inputs, web_request_params,
 };

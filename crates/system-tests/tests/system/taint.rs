@@ -309,6 +309,36 @@ fn data_goes_through_files() {
     assert!(scan.problems().is_empty(), "{:?}", scan.problems());
 }
 
+/// A rule can look for code by itself, and somebody else can add to that.
+#[test]
+fn a_rule_can_find_its_own_data() {
+    let test = SystemTest::fixture("own_data").rules("own-data");
+    let scan = test.scan();
+    scan.assert_expected();
+    assert!(scan.problems().is_empty(), "{:?}", scan.problems());
+    let settings = &scan.manifest()["rules"][0]["settings"];
+    assert_eq!(
+        settings.to_string(),
+        r#"["cleaned_by crate::text::escape"]"#
+    );
+    assert_eq!(test.scan_with(&["--strict"]).issues().len(), 3);
+}
+
+#[test]
+fn settings_for_data_that_do_nothing_are_problems() {
+    let test = SystemTest::fixture("own_data").rules("own-data-typo,no-data");
+    let scan = test.scan();
+    let typo = |setting: &str| {
+        format!(". {setting} in rule own-data-typo matches nothing it could check. Is it a typo?")
+    };
+    let expected = [
+        typo(r#"cleaned_by("any_of")"#),
+        typo(r#"source("crate::User::boi")"#),
+        ". with_taint changes nothing in rule no-data, because it follows no data".to_owned(),
+    ];
+    assert_eq!(scan.problems(), expected);
+}
+
 /// Jev would not see all functions on the way.
 #[test]
 fn a_route_with_a_gap_is_not_asked_about() {

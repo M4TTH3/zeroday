@@ -1,8 +1,8 @@
 use zeroday::plugins;
-use zeroday::rules::{self, Decision, InFiles};
+use zeroday::rules::{self, Adjust, Decision};
 use zeroday::sdk::{
-    Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust, call,
-    input_of_type, parse_to_number, web_request_params,
+    Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust, any_of,
+    call, field, input_of_type, inputs_of, parse_to_number, web_request_params,
 };
 
 use crate::snippets::Snippets;
@@ -49,6 +49,18 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Sql("sql-check", |sql| sql.trusted_check("crate::is_allowed")),
         TrustedSql,
         OwnNames,
+        Handlers("own-data").with_taint(|_, taint| {
+            taint
+                .source(field("crate::User::bio"))
+                .cleaned_by(call("crate::text::escape"))
+        }),
+        // Nobody has these.
+        Handlers("own-data-typo").with_taint(|cx, taint| {
+            taint
+                .source(field("crate::User::boi"))
+                .cleaned_by(any_of(cx.calls("crate::text::excape")))
+        }),
+        UnwrapInTests("no-data").with_taint(|_, taint| taint),
         Busy("busy-fast", Taint::fast),
         Busy("busy-normal", |taint| taint),
         Busy("busy-precise", Taint::precise),
@@ -190,6 +202,25 @@ impl Plugin for OwnNames {
             .trusted_check("crate::text::is_word");
         for route in cx.taint(sql) {
             out.report_route(&route, "text from a request in SQL");
+        }
+    }
+}
+
+/// What a function with `#[get(..)]` gets must not end up in a page.
+struct Handlers(&'static str);
+
+impl Plugin for Handlers {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let handlers = cx.find(|code| code.attributes().iter().any(|a| a.is_named("get")));
+        let pages = Taint::new()
+            .source(inputs_of(handlers))
+            .sink(field("crate::Page::html"));
+        for route in cx.taint(pages) {
+            out.report_route(&route, "text from outside in a page");
         }
     }
 }

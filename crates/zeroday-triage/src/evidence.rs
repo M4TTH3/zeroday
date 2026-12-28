@@ -208,9 +208,17 @@ fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Opt
 #[cfg(test)]
 mod tests {
     use zeroday_ast::{Package, Project};
-    use zeroday_sdk::{Findings, ProjectCx, RuleRun, Texts};
+    use zeroday_sdk::{Findings, Plugin, ProjectCx, RuleRun, Texts};
 
     use super::*;
+
+    struct NoRule;
+
+    impl Plugin for NoRule {
+        fn id(&self) -> &'static str {
+            "none"
+        }
+    }
 
     /// The evidence for the code between `[[` and `]]` in the first file.
     fn see(files: &[(&str, &str)]) -> Option<Evidence> {
@@ -238,7 +246,7 @@ mod tests {
         let sources = Sources::new(&project, &texts);
 
         let run = RuleRun::default();
-        let cx = ProjectCx::new(&sources, &run);
+        let cx = ProjectCx::new(&sources, &run, &NoRule);
         let mut out = Findings::new(1, true, &|_| true);
         let file = cx.files().find(|file| file.path() == path);
         match file.and_then(|file| file.find(|code| code.text() == wanted).first().copied()) {

@@ -23,6 +23,10 @@ pub struct Notes {
     pub common_names: BTreeSet<String>,
     /// Whether there were too many routes to keep all of them.
     pub is_cut: bool,
+    /// Whether it follows data.
+    pub follows_data: bool,
+    /// Whether it does not, but somebody changed how.
+    pub has_unused_taint: bool,
     /// Whether it looks for text, and so at more than the Rust files.
     pub reads_text: bool,
     /// Whether its settings leave out every file it could look at.

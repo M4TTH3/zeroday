@@ -8,11 +8,11 @@ use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
 use crate::fields::{Fields, Path};
-use crate::graph::{Action, Call, Graph, StepId, Value, Var};
+use crate::graph::{self, Action, Call, Graph, StepId, Value, Var};
 use crate::library::{self, Effect, SINKS};
 use crate::outgoing::{self, Outgoing};
 use crate::shared::SharedTypes;
-use crate::taint::{Argument, Clean, Function, Origin, Speed, Taint, Which};
+use crate::taint::{Argument, Called, Clean, Function, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
 
 /// Finds what a rule named.
@@ -20,6 +20,10 @@ pub struct Matcher<'a> {
     pub taint: &'a Taint,
     /// Dangerous functions, by the last part of their name.
     sinks: HashMap<&'static str, Vec<Danger>>,
+    /// The dangerous code that the rule found by itself.
+    picked_sinks: Vec<&'a Argument>,
+    /// All code that the rule found by itself, if it does not call anything.
+    pub picked: HashSet<Place>,
     /// Whether a sink is about where a request goes.
     is_about_urls: bool,
     /// Whether numbers are safe.
@@ -54,8 +58,17 @@ impl<'a> Matcher<'a> {
         let mut kinds = HashSet::new();
         // Whether every sink is a path that we know.
         let mut is_about_paths = true;
+        let mut picked_sinks = Vec::new();
         for sink in &taint.sinks {
-            let name = sink.function.name;
+            let (name, is_method) = match sink.function.called {
+                Called::Name(name) => (name, false),
+                Called::Method(name) => (name, true),
+                _ => {
+                    picked_sinks.push(sink);
+                    is_about_paths = false;
+                    continue;
+                }
+            };
             let last = name.rsplit("::").next().unwrap_or(name);
             sinks.entry(last).or_default().push(Danger {
                 owner: None,
@@ -63,7 +76,7 @@ impl<'a> Matcher<'a> {
                 used_by: Vec::new(),
             });
             let mut is_path = false;
-            if !sink.function.is_method {
+            if !is_method {
                 let known = SINKS.iter().filter(|known| {
                     let is_it = |owner: &&str| fits_end(&format!("{owner}::{last}"), name);
                     known.names.contains(&last) && known.owners.iter().any(is_it)
@@ -92,6 +105,8 @@ impl<'a> Matcher<'a> {
         let mut matcher = Matcher {
             taint,
             sinks,
+            picked_sinks,
+            picked: picked_values(project, taint),
             is_about_urls: kinds.contains("url"),
             numbers_are_clean: taint.cleaners.iter().any(|c| c.0 == Clean::Numbers),
             dangerous_macros: HashSet::new(),
@@ -128,8 +143,10 @@ impl<'a> Matcher<'a> {
                                 .push(name);
                         }
                         Kind::Call { args, .. } => {
-                            let dangers = self.dangers_by_name(project, Place { file, node: id });
-                            let mut dangers = dangers.into_iter().map(|danger| match danger {
+                            let call = Place { file, node: id };
+                            let dangers = self.dangers_by_name(project, call).into_iter();
+                            let dangers = dangers.chain(self.picked_dangers(call));
+                            let mut dangers = dangers.map(|danger| match danger {
                                 Which::Number(number) => args.get(number).is_some_and(has_input),
                                 Which::All | Which::Receiver => args.iter().any(has_input),
                             });
@@ -188,7 +205,7 @@ impl<'a> Matcher<'a> {
     /// Whether a function or closure input holds untrusted data.
     pub fn is_source(&self, project: &Project, param: Place) -> bool {
         let file = project.file(param.file);
-        if self.visitors.has_input(param) {
+        if self.visitors.has_input(param) || self.is_picked_source(param) {
             return true;
         }
         let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
@@ -198,7 +215,7 @@ impl<'a> Matcher<'a> {
             self.taint.sources.iter().any(|source| match source.0 {
                 Origin::WebRequest => library::is_from_a_visitor(name),
                 Origin::InputOfType(ty) => project.name_ends_with(name, ty),
-                Origin::Function(_) => false,
+                Origin::Function(_) | Origin::PublicInputs => false,
             })
         };
         // It can also be in another type, such as `Option<Query<Params>>` or
@@ -258,13 +275,26 @@ impl<'a> Matcher<'a> {
     pub fn may_be_source(&self, project: &Project, call: Place) -> bool {
         let tree = &project.file(call.file).tree;
         self.source_functions()
-            .any(|function| match tree.kind(call.node) {
+            .any(|function| match (tree.kind(call.node), &function.called) {
                 // The type can depend on how the value was made.
-                Kind::MethodCall { method, .. } if !function.is_method => {
-                    function.name.rsplit("::").next() == Some(tree.text(*method))
+                (Kind::MethodCall { method, .. }, Called::Name(name)) => {
+                    name.rsplit("::").next() == Some(tree.text(*method))
                 }
                 _ => may_be(project, call, function),
             })
+    }
+
+    /// Whether the rule found this code by itself, and says that it is untrusted.
+    pub fn is_picked_source(&self, code: Place) -> bool {
+        let mut picked = self.source_functions().filter_map(Function::picked);
+        picked.any(|picked| picked.has(code))
+    }
+
+    /// The dangerous arguments of code that the rule found by itself.
+    fn picked_dangers(&self, code: Place) -> impl Iterator<Item = Which> {
+        let sinks = self.picked_sinks.iter();
+        let sinks = sinks.filter(move |sink| sink.function.picked().is_some_and(|p| p.has(code)));
+        sinks.map(|sink| sink.which)
     }
 
     fn source_functions(&self) -> impl Iterator<Item = &Function> {
@@ -351,14 +381,36 @@ fn fits_end(full: &str, end: &str) -> bool {
     before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
 }
 
+/// The code that a rule found by itself, and that does not call anything. Its value
+/// needs a step of its own.
+fn picked_values(project: &Project, taint: &Taint) -> HashSet<Place> {
+    let picked = taint
+        .functions()
+        .filter_map(|(_, function)| function.picked());
+    let places = picked.flat_map(|picked| picked.sure.iter().chain(&picked.maybe));
+    let is_value = |place: &&Place| {
+        let file = project.file(place.file);
+        match file.tree.kind(place.node) {
+            // `list.map(run)` calls it, and a constant is a value.
+            Kind::Path { .. } => {
+                file.names.variable(place.node).is_some()
+                    || project.calls().definitions(project, **place).is_empty()
+            }
+            Kind::Param { .. } => false,
+            code => !graph::runs(code),
+        }
+    };
+    places.filter(is_value).copied().collect()
+}
+
 /// Whether the name of a call fits, without looking at [`Function::after`].
 pub fn may_be(project: &Project, call: Place, function: &Function) -> bool {
-    match project.file(call.file).tree.kind(call.node) {
-        Kind::MethodCall { method, .. } if function.is_method => {
-            project.file(call.file).tree.text(*method) == function.name
-        }
-        Kind::MethodCall { .. } | Kind::Call { .. } | Kind::Path { .. } => {
-            !function.is_method && project.is_named(call, function.name)
+    let tree = &project.file(call.file).tree;
+    match (tree.kind(call.node), &function.called) {
+        (_, Called::Picked(picked)) => picked.has(call),
+        (Kind::MethodCall { method, .. }, Called::Method(name)) => tree.text(*method) == *name,
+        (Kind::MethodCall { .. } | Kind::Call { .. } | Kind::Path { .. }, Called::Name(name)) => {
+            project.is_named(call, name)
         }
         _ => false,
     }
@@ -549,6 +601,9 @@ impl<'a> Sites<'a> {
 
     fn site(&self, node: NodeId, call: &Call) -> Site {
         let tree = &self.file().tree;
+        if !graph::runs(tree.kind(node)) {
+            return self.picked(node);
+        }
         let args: &[NodeId] = match tree.kind(node) {
             Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
             _ => &[],
@@ -638,6 +693,29 @@ impl<'a> Sites<'a> {
         }
     }
 
+    /// The value of code that a rule found by itself.
+    fn picked(&self, node: NodeId) -> Site {
+        let place = self.place(node);
+        let mut checks = self.matcher.taint.checks.iter();
+        let is_checked = checks.any(|check| self.fits_for_sure(node, None, &check.function));
+        let is_sink = self.matcher.picked_dangers(place).next().is_some();
+        Site {
+            outputs: match self.outcome_by_rule(node, &[]) {
+                Some(output) => vec![output],
+                None => vec![Output::Library(Effect::Passes)],
+            },
+            sinks: is_sink.then_some(0).into_iter().collect(),
+            checked: is_checked.then_some(0).into_iter().collect(),
+            passed: Vec::new(),
+            keeps_fields: true,
+            places: Vec::new(),
+            is_shown: false,
+            borrowed: HashSet::new(),
+            keeps_commands: false,
+            kept: Vec::new(),
+        }
+    }
+
     /// See [`Site::places`].
     fn places(&self, node: NodeId, count: usize) -> Vec<Path> {
         let place = Place {
@@ -715,6 +793,7 @@ impl<'a> Sites<'a> {
                 .names
                 .globals(self.file().tree.name_node(step.node));
             match self.file().tree.kind(step.node) {
+                code if !graph::runs(code) => todo.extend(call.args.first()),
                 Kind::MethodCall { .. } if library::only_shows(self.name(step.node)) => {
                     todo.extend(call.args.first());
                 }
@@ -791,8 +870,8 @@ impl<'a> Sites<'a> {
         name.map_or("", |name| tree.text(name))
     }
 
-    /// What can come out of a function. `args` is empty if it is passed on.
-    fn outputs(&self, node: NodeId, args: &[Value]) -> Vec<Output> {
+    /// What comes out of some code, if the rule says so.
+    fn outcome_by_rule(&self, node: NodeId, args: &[Value]) -> Option<Output> {
         let taint = self.matcher.taint;
         let first = args.first().copied();
         let is_cleaner = |clean: &Clean| match clean {
@@ -800,18 +879,26 @@ impl<'a> Sites<'a> {
             Clean::Numbers => false,
         };
         if taint.cleaners.iter().any(|c| is_cleaner(&c.0)) {
-            return vec![Output::Library(Effect::Clean)];
+            return Some(Output::Library(Effect::Clean));
         }
         let mut sources = self.matcher.source_functions();
         if sources.any(|function| self.fits(node, first, function)) {
-            return vec![Output::Source];
+            return Some(Output::Source);
         }
         let passes = taint.passes.iter();
         let passes = passes.filter(|passes| self.fits_for_sure(node, first, &passes.function));
         let mut passes = passes.peekable();
         if passes.peek().is_some() {
             let numbers = passes.flat_map(|passes| self.numbers(node, args, passes.which));
-            return vec![Output::Only(numbers.collect())];
+            return Some(Output::Only(numbers.collect()));
+        }
+        None
+    }
+
+    /// What can come out of a function. `args` is empty if it is passed on.
+    fn outputs(&self, node: NodeId, args: &[Value]) -> Vec<Output> {
+        if let Some(output) = self.outcome_by_rule(node, args) {
+            return vec![output];
         }
         match self.own_functions(node) {
             [] => vec![self.library(node)],
@@ -899,6 +986,12 @@ impl<'a> Sites<'a> {
 
     /// The dangerous arguments of a function.
     fn dangers(&self, node: NodeId, first: Option<Value>) -> Vec<Which> {
+        let mut found = self.dangers_by_name(node, first);
+        found.extend(self.matcher.picked_dangers(self.place(node)));
+        found
+    }
+
+    fn dangers_by_name(&self, node: NodeId, first: Option<Value>) -> Vec<Which> {
         if self.matcher.sinks.is_empty() {
             return Vec::new();
         }
@@ -1035,26 +1128,35 @@ impl<'a> Sites<'a> {
         if !self.fits(node, first, function) {
             return false;
         }
-        if function.is_method {
+        let place = self.place(node);
+        match &function.called {
             // `impl Entry for ZipFile` can have a `file_name` of its own.
-            return self.own_functions(node).is_empty()
-                && !self.is_own(node)
-                && !self.project.calls().is_added(function.name);
+            Called::Method(name) => {
+                self.own_functions(node).is_empty()
+                    && !self.is_own(node)
+                    && !self.project.calls().is_added(name)
+            }
+            Called::Name(name) => {
+                let names = self.project.full_names(place);
+                name.starts_with("crate::")
+                    || !self.is_own(node)
+                    || names.iter().any(|own| own == name)
+            }
+            Called::Picked(picked) => picked.sure.contains(&place),
+            Called::Field(_) | Called::AnyOf(_) | Called::InputsOf(_) => false,
         }
-        let names = self.project.full_names(self.place(node));
-        function.name.starts_with("crate::")
-            || !self.is_own(node)
-            || names.iter().any(|name| name == function.name)
     }
 
     /// Whether a call is what a rule named. `first` is its first argument.
     fn fits(&self, node: NodeId, first: Option<Value>, function: &Function) -> bool {
         let place = self.place(node);
+        let is_of_type = |name: &str| {
+            let (owner, name) = name.rsplit_once("::")?;
+            Some(self.name(node) == name && self.is_a(first?, owner))
+        };
         let is_it = may_be(self.project, place, function)
-            || match (self.file().tree.kind(node), function.name.rsplit_once("::")) {
-                (Kind::MethodCall { .. }, Some((owner, name))) if !function.is_method => {
-                    self.name(node) == name && first.is_some_and(|first| self.is_a(first, owner))
-                }
+            || match (self.file().tree.kind(node), &function.called) {
+                (Kind::MethodCall { .. }, Called::Name(name)) => is_of_type(name) == Some(true),
                 _ => false,
             };
         is_it
@@ -1149,7 +1251,12 @@ impl<'a> Sites<'a> {
                 continue;
             };
             let step = self.graph.step(step);
-            let is_method = matches!(self.file().tree.kind(step.node), Kind::MethodCall { .. });
+            let code = self.file().tree.kind(step.node);
+            if !graph::runs(code) {
+                todo.extend(step.action.values());
+                continue;
+            }
+            let is_method = matches!(code, Kind::MethodCall { .. });
             let is_same = || {
                 let known = library::function(self.name(step.node));
                 matches!(known, Some(Effect::Passes | Effect::First))

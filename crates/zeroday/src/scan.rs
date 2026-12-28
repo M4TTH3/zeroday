@@ -238,6 +238,12 @@ fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
                 "the settings of rule {id} leave out every file it could check"
             )));
         }
+        if notes.has_unused_taint {
+            let id = rule.id;
+            problems.push(Problem::anywhere(format!(
+                "with_taint changes nothing in rule {id}, because it follows no data"
+            )));
+        }
         if notes.is_cut {
             let id = rule.id;
             problems.push(Problem::anywhere(format!(

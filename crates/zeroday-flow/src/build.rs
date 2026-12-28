@@ -27,11 +27,13 @@ const MAX_VALUES_WITH_COPIES: usize = 200_000;
 const MAX_TARGETS: usize = 20;
 
 impl Graph {
-    /// Makes the graph of a function. Gives `None` if it is far too long.
+    /// Makes the graph of a function. Gives `None` if it is far too long. The values of
+    /// the code in `picked` get a step of their own.
     pub fn of(
         project: &Project,
         fields: &Fields,
         shared_types: &SharedTypes,
+        picked: &HashSet<Place>,
         function: Place,
     ) -> Option<Graph> {
         let file_id = function.file;
@@ -41,6 +43,7 @@ impl Graph {
             project,
             fields,
             shared_types,
+            picked,
             file_id,
             file,
             tree: &file.tree,
@@ -166,6 +169,7 @@ struct Builder<'a> {
     project: &'a Project,
     fields: &'a Fields,
     shared_types: &'a SharedTypes,
+    picked: &'a HashSet<Place>,
     file_id: FileId,
     file: &'a File,
     tree: &'a Tree,
@@ -681,6 +685,7 @@ impl<'a> Builder<'a> {
     fn bind(&mut self, step: NodeId, pattern: NodeId, value: Value) {
         match self.tree.kind(pattern) {
             Kind::Binding { inner, .. } => {
+                let value = self.if_picked(pattern, value);
                 if let Some(var) = self.variable(pattern) {
                     if let Value::In(from, _, part) = value
                         && self.is_ref_mut(pattern)
@@ -722,6 +727,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Named { name, value: part } => {
                 let value = value.part(self.fields.part(self.text(*name)));
+                let value = self.if_picked(pattern, value);
                 self.bind(step, *part, value);
             }
             _ => {}
@@ -962,8 +968,41 @@ impl<'a> Builder<'a> {
     fn value(&mut self, node: NodeId) -> Value {
         match self.is_full() {
             true => FIXED,
-            false => self.value_of(node),
+            false => {
+                let value = self.value_of(node);
+                match self.tree.kind(node) {
+                    // It is about what is written there.
+                    Kind::Assign { .. } => value,
+                    _ => self.if_picked(node, value),
+                }
+            }
         }
+    }
+
+    /// Gives a value a step of its own if a rule asks for this code.
+    fn if_picked(&mut self, node: NodeId, value: Value) -> Value {
+        let place = Place {
+            file: self.file_id,
+            node,
+        };
+        if self.picked.is_empty() || !self.picked.contains(&place) {
+            return value;
+        }
+        let to = self.new_value();
+        let targets = self.targets(value);
+        self.point_to(to, targets);
+        self.note(to).owner = self.owner_of(value);
+        let call = Action::Call(Call {
+            to,
+            args: vec![value],
+            closures: Vec::new(),
+            changes: Vec::new(),
+            shared: Vec::new(),
+            functions: Vec::new(),
+        });
+        let step = self.step(node, call);
+        self.vars[to.0 as usize].call = Some(step);
+        Value::In(to, node, Path::WHOLE)
     }
 
     /// Like [`Builder::value`], for a line that may not always be compiled.
@@ -1125,6 +1164,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Assign { target, op, value } => {
                 let from = self.value(*value);
+                let from = self.if_picked(node, from);
                 if let Some(var) = self.variable(*target) {
                     self.name_function(var, *value);
                 }
@@ -1945,6 +1985,7 @@ impl<'a> Builder<'a> {
     }
 
     fn assign(&mut self, node: NodeId, target: NodeId, from: Value, is_added: bool) {
+        let from = self.if_picked(target, from);
         match self.tree.kind(target) {
             Kind::List { items } => {
                 let is_tuple = self.is_tuple(target);
@@ -1967,7 +2008,9 @@ impl<'a> Builder<'a> {
                     Some((call, receiver)) => {
                         self.add_call(call, vec![(receiver, None)], Some(from), true)
                     }
-                    None => self.value(target),
+                    None if self.is_full() => FIXED,
+                    // Nothing reads it here, so it is not like other picked code.
+                    None => self.value_of(target),
                 };
                 for (var, part) in self.behind(place, true) {
                     self.step(node, Action::Add(var, part.all_of_it(), from));
@@ -2071,7 +2114,14 @@ mod tests {
             node: function,
         };
         let fields = Fields::of(&project);
-        let graph = Graph::of(&project, &fields, &SharedTypes::default(), place).unwrap();
+        let graph = Graph::of(
+            &project,
+            &fields,
+            &SharedTypes::default(),
+            &HashSet::new(),
+            place,
+        )
+        .unwrap();
         let text = |node: NodeId| match file.tree.kind(node) {
             Kind::Function { .. } | Kind::Block { .. } => "result",
             _ => file.tree.text(file.tree.node(node).span),

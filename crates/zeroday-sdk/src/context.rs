@@ -4,23 +4,25 @@ use zeroday_ast::{FileId, Kind, Place, Project};
 use zeroday_flow::Taint;
 
 use crate::text::{self, TextHit};
-use crate::{Code, Route, RuleRun, Sources};
+use crate::{Code, Plugin, Route, RuleRun, Sources};
 
 /// The whole project, for rules that need more than one file.
 #[derive(Clone, Copy)]
 pub struct ProjectCx<'a> {
     sources: &'a Sources<'a>,
     run: &'a RuleRun,
+    rule: &'a dyn Plugin,
     /// Whether it came from a [`FileCx`].
     is_of_file: bool,
 }
 
 impl<'a> ProjectCx<'a> {
     #[doc(hidden)]
-    pub fn new(sources: &'a Sources<'a>, run: &'a RuleRun) -> Self {
+    pub fn new(sources: &'a Sources<'a>, run: &'a RuleRun, rule: &'a dyn Plugin) -> Self {
         ProjectCx {
             sources,
             run,
+            rule,
             is_of_file: false,
         }
     }
@@ -57,6 +59,23 @@ impl<'a> ProjectCx<'a> {
     /// Like [`FileCx::uses_of`], in every file.
     pub fn uses_of(self, name: &str) -> Vec<Code<'a>> {
         self.files().flat_map(|file| file.uses_of(name)).collect()
+    }
+
+    /// All code in the project that `wanted` accepts.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind, ProjectCx};
+    ///
+    /// /// Every function with `#[handler]`.
+    /// fn handlers<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     cx.find(|code| {
+    ///         let has_it = || code.attributes().iter().any(|a| a.is_named("handler"));
+    ///         matches!(code.kind(), Kind::Function { .. }) && has_it()
+    ///     })
+    /// }
+    /// ```
+    pub fn find(self, wanted: impl Fn(Code<'a>) -> bool) -> Vec<Code<'a>> {
+        self.files().flat_map(|file| file.find(&wanted)).collect()
     }
 
     /// Recursion. Each result is a circle of calls that leads back to its start.
@@ -174,6 +193,8 @@ impl<'a> ProjectCx<'a> {
             !self.is_of_file,
             "call taint in check_project, not for each file"
         );
+        self.run.note(|notes| notes.follows_data = true);
+        let taint = self.rule.adjust_taint(&self, taint);
         let outcome = zeroday_flow::find_routes(self.project(), &taint, self.run.options());
         let too_long = outcome.skipped.into_iter().map(|place| {
             let function = Code::new(self.sources, place);
@@ -212,6 +233,14 @@ impl<'a> ProjectCx<'a> {
     pub fn find_text(self, files: &str, pattern: &str) -> Vec<TextHit<'a>> {
         self.run.note(|notes| notes.reads_text = true);
         text::find(self.sources, files, pattern)
+    }
+
+    /// Lists that somebody changed the [`Taint`] of a rule that has none. Call it at the
+    /// end.
+    #[doc(hidden)]
+    pub fn note_unused_taint(self) {
+        self.run
+            .note(|notes| notes.has_unused_taint = !notes.follows_data);
     }
 
     /// The path of every file that the rule can report something in, as far as it

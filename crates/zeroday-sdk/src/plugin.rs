@@ -1,3 +1,5 @@
+use zeroday_flow::Taint;
+
 use crate::{Example, FileCx, Findings, Limits, ProjectCx};
 
 /// A rule. Implement `check_file`, `check_project` or both.
@@ -17,10 +19,17 @@ pub trait Plugin: Send + Sync {
 
     /// Whether the rule is about a file. Findings in other files are dropped, and
     /// [`check_file`](Plugin::check_file) is not called for them. To change it, use
-    /// `in_files` and `except_in` from `zeroday::rules::InFiles`.
+    /// `in_files` and `except_in` from `zeroday::rules::Adjust`.
     #[doc(hidden)]
     fn covers(&self, _path: &str) -> bool {
         true
+    }
+
+    /// Changes what the rule gives to [`ProjectCx::taint`]. To do that, use
+    /// `with_taint` from `zeroday::rules::Adjust`.
+    #[doc(hidden)]
+    fn adjust_taint(&self, _cx: &ProjectCx, taint: Taint) -> Taint {
+        taint
     }
 
     /// Whether to report findings in test code. They are dropped by default. The
@@ -84,6 +93,10 @@ impl<P: Plugin + ?Sized> Plugin for Box<P> {
 
     fn covers(&self, path: &str) -> bool {
         (**self).covers(path)
+    }
+
+    fn adjust_taint(&self, cx: &ProjectCx, taint: Taint) -> Taint {
+        (**self).adjust_taint(cx, taint)
     }
 
     fn include_tests(&self) -> bool {

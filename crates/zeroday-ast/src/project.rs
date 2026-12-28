@@ -48,6 +48,8 @@ pub struct File {
     pub(crate) packages: Vec<Option<usize>>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
+    /// Whether other packages can use what is in it.
+    is_library: bool,
 }
 
 impl File {
@@ -139,6 +141,7 @@ impl Project {
             .map(|(((path, tree), names), homes)| File {
                 names: names.unwrap_or_default(),
                 is_test: homes.iter().all(|home| home.is_test),
+                is_library: homes.iter().any(|home| home.is_library),
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
                 modules: homes.iter().map(|home| home.module.clone()).collect(),
                 packages: homes.iter().map(|home| home.package).collect(),
@@ -254,6 +257,48 @@ impl Project {
     pub fn all_macros(&self) -> impl Iterator<Item = (&str, &[Place])> {
         let macros = self.macros.iter();
         macros.map(|(name, places)| (name.as_str(), places.as_slice()))
+    }
+
+    /// Every function and method that other packages can call. A method of a trait counts
+    /// if the trait or the type is `pub`. We do not look at the modules around it.
+    pub fn public_functions(&self) -> Vec<Place> {
+        let files = self.files().filter(|(_, file)| file.is_library);
+        let found = files.flat_map(|(id, file)| {
+            let functions = file.names.definitions().iter().copied();
+            let public = functions.filter(move |&node| self.is_public_function(id, node));
+            public.map(move |node| Place { file: id, node })
+        });
+        found.collect()
+    }
+
+    fn is_public_function(&self, file: FileId, node: NodeId) -> bool {
+        let File { tree, names, .. } = self.file(file);
+        if !matches!(tree.kind(node), Kind::Function { .. }) {
+            return false;
+        }
+        let is_public = |place: &Place| self.file(place.file).tree.marks(place.node).public;
+        // A type of a library is public, and so is one that we know nothing about.
+        let is_open = |ty: NodeId| {
+            let own = names.globals(ty).iter().flat_map(|name| self.defined(name));
+            let mut own = own.peekable();
+            own.peek().is_none() || own.any(is_public)
+        };
+        match tree
+            .node(node)
+            .parent
+            .map(|parent| (parent, tree.kind(parent)))
+        {
+            Some((parent, Kind::Interface { .. })) => tree.marks(parent).public,
+            Some((
+                _,
+                Kind::Impl {
+                    target,
+                    interface: Some(interface),
+                    ..
+                },
+            )) => is_open(*target) && is_open(*interface),
+            _ => tree.marks(node).public,
+        }
     }
 
     /// Whether a full name is for something in one of the project's own packages.

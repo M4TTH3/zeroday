@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::NodeId;
+use zeroday_ast::{Kind, NodeId};
 
 use crate::fields::Path;
 
@@ -206,6 +206,15 @@ pub struct Graph {
     pub keeps_fields: HashSet<NodeId>,
     pub(crate) steps: Vec<Step>,
     pub(crate) vars: Vec<Variable>,
+}
+
+/// Whether code runs something. A [`Call`] can also be for other code, if a rule asks
+/// for it. Then its only argument is the value of that code.
+pub fn runs(code: &Kind) -> bool {
+    matches!(
+        code,
+        Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. }
+    )
 }
 
 impl Graph {

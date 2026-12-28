@@ -11,6 +11,7 @@ use crate::fields::Fields;
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
 use crate::graph::Graph;
+use crate::picked;
 use crate::route::{Route, Trail};
 use crate::site::{Matcher, Sites, may_be};
 use crate::taint::{Function, Origin, Speed, Taint, call};
@@ -71,6 +72,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
         true => &taint.clone().strict(),
         false => taint,
     };
+    let used = &picked::find(project, used.clone());
     let matcher = Matcher::new(project, used);
     let mut outcome = Outcome {
         settings: taint.risky_settings(),
@@ -115,7 +117,7 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
             Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Path { .. } => {
                 matcher.may_be_source(project, place(*node))
             }
-            _ => false,
+            _ => matcher.is_picked_source(place(*node)),
         };
         let functions = file.tree.nodes().filter(is_source).filter_map(move |node| {
             let mut around = file.tree.around(node);
@@ -132,17 +134,25 @@ fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, &'static str)>
     let functions = taint.functions().flat_map(|(setting, function)| {
         let after = function.after.map(call);
         let all = [Some(function.clone()), after].into_iter().flatten();
-        all.map(move |function| (setting, function.name, Named::Function(function)))
+        all.map(move |function| (setting, function.label(), Named::Function(function)))
     });
     let types = taint.sources.iter().filter_map(|source| match source.0 {
         Origin::InputOfType(ty) => Some(("source", ty, Named::Type(ty))),
-        Origin::Function(_) | Origin::WebRequest => None,
+        Origin::Function(_) | Origin::WebRequest | Origin::PublicInputs => None,
     });
-    let own = functions
-        .chain(types)
-        .filter(|(_, name, _)| name.starts_with("crate::"));
+    let own = functions.chain(types).filter(|(_, name, named)| {
+        // A rule can only have found code of this project.
+        let is_picked = matches!(named, Named::Function(function)
+                if function.picked().is_some() && !name.contains("::"));
+        is_picked || name.starts_with("crate::")
+    });
     let files: Vec<_> = project.files().collect();
     let is_used = |named: &Named| {
+        if let Named::Function(function) = named
+            && let Some(picked) = function.picked()
+        {
+            return !picked.is_empty();
+        }
         files.par_iter().any(|&(id, file)| {
             file.tree.nodes().any(|node| match named {
                 Named::Function(function) => may_be(project, Place { file: id, node }, function),
@@ -327,6 +337,7 @@ impl<'a> Work<'a> {
             self.project,
             &self.matcher.fields,
             &self.matcher.shared_types,
+            &self.matcher.picked,
             self.functions[number].place,
         )
     }

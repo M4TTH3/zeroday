@@ -95,6 +95,16 @@ impl Type {
         })
     }
 
+    /// This type and all types in it, so `Option<Store>` also gives `Store`.
+    pub fn with_parts(&self) -> impl Iterator<Item = &Type> {
+        let mut todo = vec![self];
+        std::iter::from_fn(move || {
+            let ty = todo.pop()?;
+            todo.extend(&ty.args);
+            Some(ty)
+        })
+    }
+
     /// One part of a tuple, by number.
     fn part(mut self, number: usize) -> Option<Type> {
         let is_it = self.name == TUPLE && number < self.args.len();

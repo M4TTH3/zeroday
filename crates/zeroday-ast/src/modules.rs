@@ -42,6 +42,8 @@ pub struct Home {
     pub module: String,
     /// What `crate` means in it.
     pub root: String,
+    /// Whether it is part of a library, so that other packages can use it.
+    pub is_library: bool,
     /// Whether it is only compiled for tests.
     pub is_test: bool,
     /// The number of its package, or `None` if it is in no package.
@@ -129,18 +131,7 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
     for (file, start, package) in starts {
         let (name, _) = describe(package);
         let is_alone = start.name == MAIN && !with_library.contains(&package);
-        let root = match start.name.is_empty() || is_alone {
-            true => name.to_owned(),
-            false => format!("{name}::{}", start.name),
-        };
-        let home = Home {
-            module: root.clone(),
-            root,
-            is_test: start.is_test,
-            package,
-            is_conditional: false,
-            is_in_parts: false,
-        };
+        let home = Home::of_start(&start, is_alone, name, package);
         finder.follow(file, home, folder_of(&files[file].0).to_owned());
     }
 
@@ -207,6 +198,25 @@ impl Start {
 const TEST_FOLDERS: [&str; 3] = ["tests", "benches", "examples"];
 
 impl Home {
+    /// The one of a file where a program or library starts. `is_alone` is set for a
+    /// program without a library.
+    fn of_start(start: &Start, is_alone: bool, name: &str, package: Option<usize>) -> Self {
+        let is_library = start.name.is_empty();
+        let root = match is_library || is_alone {
+            true => name.to_owned(),
+            false => format!("{name}::{}", start.name),
+        };
+        Home {
+            module: root.clone(),
+            root,
+            is_library,
+            is_test: start.is_test,
+            package,
+            is_conditional: false,
+            is_in_parts: false,
+        }
+    }
+
     /// A guess for a file that no `mod` leads to. `path` starts at the package.
     fn by_path(path: &str, package_name: &str, package: Option<usize>) -> Self {
         let path = path.strip_suffix(".rs").unwrap_or(path);
@@ -228,6 +238,7 @@ impl Home {
         Home {
             module: join(parts),
             root: join(&parts[..own_program]),
+            is_library: false,
             is_test: own_program == 2,
             package,
             is_conditional: false,
@@ -500,6 +511,7 @@ mod tests {
             let expected = Home {
                 module: module.into(),
                 root: root.into(),
+                is_library: false,
                 is_test,
                 package: None,
                 is_conditional: false,
