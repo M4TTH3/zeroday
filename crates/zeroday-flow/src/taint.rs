@@ -184,7 +184,7 @@ pub(crate) enum Speed {
 /// `trusted_check`, `only_passes`, `fast`, `unknown_is_clean` and
 /// `without_library_data`. The manifest lists them, and `scan --strict` ignores
 /// them. In them, a function of your own project needs its full name, such as
-/// `crate::db::escape`.
+/// `crate::db::escape`. `method("escape")` is never one of your own.
 #[derive(Clone, Debug, Default)]
 pub struct Taint {
     pub(crate) sources: Vec<Source>,

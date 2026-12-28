@@ -883,14 +883,19 @@ impl<'a> Sites<'a> {
     /// functions has to have its full name there, so nobody can add another one
     /// that fits by accident.
     fn fits_for_sure(&self, node: NodeId, first: Option<Value>, function: &Function) -> bool {
-        self.fits(node, first, function)
-            && (function.is_method
-                || function.name.starts_with("crate::")
-                || !self.is_own(node)
-                || {
-                    let names = self.project.full_names(self.place(node));
-                    names.iter().any(|name| name == function.name)
-                })
+        if !self.fits(node, first, function) {
+            return false;
+        }
+        if function.is_method {
+            // `impl Entry for ZipFile` can have a `file_name` of its own.
+            return self.own_functions(node).is_empty()
+                && !self.is_own(node)
+                && !self.project.calls().is_added(function.name);
+        }
+        let names = self.project.full_names(self.place(node));
+        function.name.starts_with("crate::")
+            || !self.is_own(node)
+            || names.iter().any(|name| name == function.name)
     }
 
     /// Whether a call is what a rule named. `first` is its first argument.
