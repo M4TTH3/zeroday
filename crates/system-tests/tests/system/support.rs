@@ -1,0 +1,298 @@
+//! Runs the program on a small repo, the way a user would.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+/// A small git repo to scan, in its own temporary folder.
+pub struct SystemTest {
+    folder: TempDir,
+    rules: &'static str,
+}
+
+/// What one scan did. It borrows the test, because the results are deleted
+/// with it.
+pub struct Scan<'a> {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    test: &'a SystemTest,
+}
+
+/// A file, a line, a rule and a status. Notes and issues are compared like this.
+type Spot = (String, usize, String, String);
+
+impl SystemTest {
+    /// An empty repo. Add files with `file`.
+    pub fn new() -> Self {
+        let test = SystemTest {
+            folder: tempfile::tempdir().unwrap(),
+            rules: "unwrap",
+        };
+        fs::create_dir(test.repo()).unwrap();
+        fs::create_dir(test.home()).unwrap();
+        test.git(&["init", "--quiet"]);
+        test
+    }
+
+    /// A copy of a folder from `tests/fixtures`.
+    pub fn fixture(name: &str) -> Self {
+        let test = SystemTest::new();
+        copy_folder(&tests().join("fixtures").join(name), &test.repo());
+        test.git(&["add", "."]);
+        test
+    }
+
+    /// Which rules to run, by ID, with commas in between. The default is
+    /// `unwrap`.
+    pub fn rules(mut self, rules: &'static str) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    pub fn file(self, path: &str, text: &str) -> Self {
+        self.write(path, text);
+        self
+    }
+
+    pub fn write(&self, path: &str, text: &str) {
+        let path = self.repo().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    pub fn repo(&self) -> PathBuf {
+        self.folder.path().join("repo")
+    }
+
+    pub fn out(&self) -> PathBuf {
+        self.folder.path().join("out")
+    }
+
+    /// A folder next to the repo, which a scan must never touch.
+    pub fn outside(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.folder.path().join("home")
+    }
+
+    pub fn git(&self, args: &[&str]) {
+        self.git_in(&self.repo(), args);
+    }
+
+    pub fn git_in(&self, folder: &Path, args: &[&str]) {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(folder).args(args);
+        let result = self.clean(&mut git).output().unwrap();
+        let errors = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "git {args:?} failed: {errors}");
+    }
+
+    /// Hides the settings of whoever runs the tests. Without this, running them
+    /// from a git hook could change the wrong repo.
+    fn clean<'c>(&self, command: &'c mut Command) -> &'c mut Command {
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            command.env_remove(name);
+        }
+        command
+            .env("HOME", self.home())
+            .env("XDG_CONFIG_HOME", self.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+    }
+
+    pub fn scan(&self) -> Scan<'_> {
+        self.scan_with(&[])
+    }
+
+    pub fn scan_with(&self, args: &[&str]) -> Scan<'_> {
+        self.scan_folder(&self.repo(), args)
+    }
+
+    pub fn scan_folder(&self, folder: &Path, args: &[&str]) -> Scan<'_> {
+        let mut command = self.command();
+        command.arg(folder).arg("--out").arg(self.out()).args(args);
+        self.run(&mut command)
+    }
+
+    /// `zeroday scan`, for tests that need unusual arguments.
+    pub fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_system-tests"));
+        self.clean(&mut command)
+            .env("RULES", self.rules)
+            .arg("scan");
+        command
+    }
+
+    pub fn run(&self, command: &mut Command) -> Scan<'_> {
+        let result = command.output().unwrap();
+        Scan {
+            exit_code: result.status.code().expect("the program was killed"),
+            stdout: String::from_utf8(result.stdout).unwrap(),
+            stderr: String::from_utf8(result.stderr).unwrap(),
+            test: self,
+        }
+    }
+}
+
+impl Scan<'_> {
+    /// Every issue, in the order of the manifest. Also checks that the manifest
+    /// and the issue files agree.
+    pub fn issues(&self) -> Vec<Value> {
+        assert_ne!(self.exit_code, 2, "{}", self.stderr);
+        let manifest = self.manifest();
+        let ids = manifest["issues"].as_array().unwrap().iter();
+        let ids: Vec<&str> = ids.map(|id| id.as_str().unwrap()).collect();
+
+        let mut listed: Vec<_> = ids.iter().map(|id| format!("{id}.json")).collect();
+        listed.sort();
+        assert_eq!(listed, self.issue_files(), "the manifest is wrong");
+
+        let folder = self.test.out().join("issues");
+        let read = |id: &&str| read_json(&folder.join(format!("{id}.json")));
+        ids.iter().map(read).collect()
+    }
+
+    /// The ID of every issue, in the order of the manifest.
+    pub fn ids(&self) -> Vec<String> {
+        let issues = self.issues();
+        let id = |issue: &Value| issue["id"].as_str().unwrap().to_owned();
+        issues.iter().map(id).collect()
+    }
+
+    /// The name of every file in the `issues` folder.
+    pub fn issue_files(&self) -> Vec<String> {
+        let folder = fs::read_dir(self.test.out().join("issues")).unwrap();
+        let mut names: Vec<_> = folder
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn manifest(&self) -> Value {
+        read_json(&self.test.out().join("manifest.json"))
+    }
+
+    /// Each problem as `path what`.
+    pub fn problems(&self) -> Vec<String> {
+        let manifest = self.manifest();
+        let problems = manifest["problems"].as_array().unwrap().iter();
+        let text = |p: &Value, key: &str| p[key].as_str().unwrap().to_owned();
+        problems
+            .map(|p| format!("{} {}", text(p, "path"), text(p, "what")))
+            .collect()
+    }
+
+    /// Checks that the scan worked and has nothing to report.
+    pub fn assert_quiet(&self) {
+        assert_eq!(self.issues(), Vec::<Value>::new());
+        assert_eq!(self.problems(), Vec::<String>::new());
+        assert_eq!(self.exit_code, 0, "{}", self.stderr);
+    }
+
+    /// Checks that issues and `expect:` notes match exactly, both ways.
+    pub fn assert_expected(&self) {
+        let mut found: Vec<Spot> = self.issues().iter().map(spot).collect();
+        let mut missed = notes(&self.test.repo());
+        assert!(!missed.is_empty(), "no expect notes in this repo");
+        // Take away one note for each issue, so doubles count too.
+        found.retain(|issue| match missed.iter().position(|note| note == issue) {
+            Some(index) => {
+                missed.remove(index);
+                false
+            }
+            None => true,
+        });
+        assert!(
+            found.is_empty() && missed.is_empty(),
+            "missed: {missed:#?}\nnot expected: {found:#?}"
+        );
+        assert_eq!(self.problems(), Vec::<String>::new());
+    }
+
+    /// Compares the whole output folder with a saved copy.
+    /// Run the tests with `UPDATE_SNAPSHOTS=1` to save a new one.
+    pub fn assert_snapshot(&self, name: &str) {
+        let saved = tests().join("snapshots").join(name);
+        if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+            if saved.exists() {
+                fs::remove_dir_all(&saved).unwrap();
+            }
+            copy_folder(&self.test.out(), &saved);
+        }
+        let (new, old) = (read_folder(&self.test.out()), read_folder(&saved));
+        for (path, text) in &new {
+            let old = old.get(path).map_or("", String::as_str);
+            assert_eq!(text, old, "{} changed", path.display());
+        }
+        assert_eq!(new.len(), old.len(), "a file is gone");
+    }
+}
+
+fn spot(issue: &Value) -> Spot {
+    let text = |key: &str| issue[key].as_str().unwrap().to_owned();
+    let line = issue["line"].as_u64().unwrap() as usize;
+    (text("path"), line, text("rule"), text("status"))
+}
+
+/// Reads notes such as `// expect: unwrap` or `-- expect: unwrap dismissed`.
+/// Several notes on one line are separated by commas.
+fn notes(repo: &Path) -> Vec<Spot> {
+    let mut notes = Vec::new();
+    for (path, text) in read_folder(repo) {
+        for (index, line) in text.lines().enumerate() {
+            let Some((_, list)) = line.split_once(" expect: ") else {
+                continue;
+            };
+            for note in list.split(',') {
+                let mut words = note.split_whitespace();
+                let rule = words.next().expect("a note needs a rule").to_owned();
+                let status = words.next().unwrap_or("open").to_owned();
+                let path = path.to_str().unwrap().to_owned();
+                notes.push((path, index + 1, rule, status));
+            }
+        }
+    }
+    notes
+}
+
+fn read_json(path: &Path) -> Value {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Every file in a folder, except what git keeps for itself.
+fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+    let mut todo = vec![folder.to_owned()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() && !path.ends_with(".git") {
+                todo.push(path);
+            } else if path.is_file() {
+                let name = path.strip_prefix(folder).unwrap().to_owned();
+                files.insert(name, fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+pub fn copy_folder(from: &Path, to: &Path) {
+    for (name, text) in read_folder(from) {
+        let target = to.join(name);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, text).unwrap();
+    }
+}
+
+fn tests() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+}

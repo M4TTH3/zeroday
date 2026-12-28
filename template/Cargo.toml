@@ -1,0 +1,11 @@
+[package]
+name = "rules"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Change this to where your copy of zeroday is.
+zeroday = { path = "../../zeroday/crates/zeroday" }
+
+# Keeps the rules apart from the workspace of your own code.
+[workspace]

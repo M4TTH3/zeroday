@@ -9,6 +9,7 @@ rust-version = "1.95"
 publish = false
 
 [workspace.dependencies]
+zeroday = { path = "crates/zeroday" }
 zeroday-ast = { path = "crates/zeroday-ast" }
 zeroday-rust = { path = "crates/zeroday-rust" }
 zeroday-sdk = { path = "crates/zeroday-sdk" }

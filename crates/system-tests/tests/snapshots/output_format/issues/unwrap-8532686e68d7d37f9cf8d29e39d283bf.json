@@ -1,0 +1,10 @@
+{
+  "id": "unwrap-8532686e68d7d37f9cf8d29e39d283bf",
+  "rule": "unwrap",
+  "message": "unwrap panics if the value is None or Err",
+  "path": "src/main.rs",
+  "line": 9,
+  "function": "Cache::show",
+  "code": "self.get(id).unwrap()",
+  "status": "open"
+}

@@ -1,0 +1,1 @@
+-- Never write DROP TABLE in a migration.

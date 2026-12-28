@@ -525,6 +525,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-tests"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zeroday",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

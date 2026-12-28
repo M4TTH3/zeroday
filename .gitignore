@@ -3,3 +3,4 @@
 result
 target/
 zeroday-out/
+/template/Cargo.lock

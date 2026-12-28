@@ -1,0 +1,121 @@
+//! What rules can find.
+
+use crate::ONE_UNWRAP;
+use crate::support::SystemTest;
+
+#[test]
+fn finds_unwrap() {
+    SystemTest::fixture("unwrap").scan().assert_expected();
+}
+
+#[test]
+fn finds_calls_inside_macros() {
+    SystemTest::fixture("macros").scan().assert_expected();
+}
+
+#[test]
+fn finds_calls_under_any_import_name() {
+    let test = SystemTest::fixture("imports").rules("raw-query");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn only_payments_may_use_stripe() {
+    let test = SystemTest::fixture("payments").rules("stripe-in-payments");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn layer_rule() {
+    let test = SystemTest::fixture("layers").rules("layers");
+    let scan = test.scan();
+    scan.assert_expected();
+    assert_eq!(scan.issues()[0]["why"], "docs/decisions/007-layers.md");
+}
+
+#[test]
+fn recursion_is_reported_once() {
+    let test = SystemTest::fixture("recursion").rules("no-recursion");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn recursion_comes_with_its_route() {
+    let test = SystemTest::fixture("recursion").rules("no-recursion");
+    let issue = &test.scan().issues()[0];
+    let route: Vec<_> = issue["route"].as_array().unwrap().iter().collect();
+    assert_eq!(route.len(), 2, "{route:?}");
+    assert_eq!(route[0]["code"], "check(node)");
+    assert_eq!(route[1]["code"], "visit(child)");
+    assert_eq!(route[1]["line"], 12);
+}
+
+#[test]
+fn naming_rule() {
+    let test = SystemTest::fixture("names").rules("handler-names");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn check_is_found_through_a_helper() {
+    let test = SystemTest::fixture("permission").rules("check-permission");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn rule_can_use_the_tree() {
+    let test = SystemTest::fixture("orders").rules("approved-orders");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn text_in_another_file() {
+    let test = SystemTest::fixture("text").rules("no-drop-table");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn test_code_is_skipped_unless_a_rule_wants_it() {
+    let test = SystemTest::fixture("tests").rules("unwrap,unwrap-in-tests");
+    let scan = test.scan();
+    scan.assert_expected();
+    assert_eq!(scan.manifest()["skipped_in_tests"], 5);
+}
+
+#[test]
+fn two_rules_can_report_the_same_code() {
+    let test = SystemTest::new()
+        .rules("unwrap,unwrap-in-tests")
+        .file("src/lib.rs", ONE_UNWRAP);
+    assert_eq!(test.scan().issues().len(), 2);
+}
+
+#[test]
+fn crashing_rule_fails_the_scan() {
+    let test = SystemTest::new()
+        .rules("broken,unwrap")
+        .file("src/lib.rs", ONE_UNWRAP)
+        .file("src/odd_1.rs", "")
+        .file("src/odd_2.rs", "");
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 2);
+    assert_eq!(scan.issue_files().len(), 1, "other rules go on");
+    let problems = scan.problems();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let start = "src/odd_1.rs rule broken crashed 2 times, first here: \
+                 I did not expect src/odd_1.rs at ";
+    assert!(problems[0].starts_with(start), "{problems:?}");
+    assert!(scan.stdout.contains("a rule crashed"), "{}", scan.stdout);
+}
+
+#[test]
+fn one_rule_cannot_fill_the_disk() {
+    let test = SystemTest::new().rules("too-much").file("src/lib.rs", "");
+    let scan = test.scan();
+    assert_eq!(scan.issues().len(), 1000);
+    assert!(
+        scan.problems()[0].contains("200 of 1200"),
+        "{:?}",
+        scan.problems()
+    );
+}
