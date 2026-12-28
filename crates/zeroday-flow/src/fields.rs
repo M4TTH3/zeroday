@@ -1,0 +1,485 @@
+//! Which part of a value something is about, such as the `name` in `user.name`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rayon::prelude::*;
+use zeroday_ast::{File, Kind, NodeId, Project};
+
+/// How many names a path can have. After that, it is about everything below.
+const MAX_PARTS: usize = 3;
+
+/// The longest tuple that is taken apart.
+const MAX_TUPLE: usize = 16;
+
+/// One step into a value, such as `.name` or `.0`. The number of a [`Known`] part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Part(u32);
+
+/// The way from a value to a part of it, such as `.user.name`. An empty one is the
+/// value itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Path {
+    parts: [Part; MAX_PARTS],
+    len: u8,
+    /// Whether it is about something in there, but we do not know what.
+    is_vague: bool,
+}
+
+impl Path {
+    /// The value itself.
+    pub const WHOLE: Path = Path {
+        parts: [Part(0); MAX_PARTS],
+        len: 0,
+        is_vague: false,
+    };
+
+    /// Comes after all others when they are sorted.
+    pub const LAST: Path = Path {
+        parts: [Part(u32::MAX); MAX_PARTS],
+        len: u8::MAX,
+        is_vague: true,
+    };
+
+    /// Something in a value.
+    pub const VAGUE: Path = Path {
+        is_vague: true,
+        ..Path::WHOLE
+    };
+
+    pub fn of(part: Part) -> Path {
+        let mut path = Path::WHOLE;
+        path.parts[0] = part;
+        path.len = 1;
+        path
+    }
+
+    pub fn is_vague(&self) -> bool {
+        self.is_vague
+    }
+
+    /// The first few parts, with everything in there.
+    pub fn first(self, count: usize) -> Path {
+        if self.parts().len() <= count {
+            return self;
+        }
+        let first = self.parts().iter().take(count);
+        first
+            .fold(Path::WHOLE, |path, &part| path.then(Path::of(part)))
+            .then(Path::VAGUE)
+    }
+
+    /// Replaces the last parts.
+    pub fn ending_with(mut self, last: &[Part]) -> Path {
+        let start = usize::from(self.len).saturating_sub(last.len());
+        for (place, &part) in self.parts[start..].iter_mut().zip(last) {
+            *place = part;
+        }
+        self
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.parts[..usize::from(self.len)]
+    }
+
+    /// Goes further into the value.
+    pub fn then(mut self, next: Path) -> Path {
+        for &part in next.parts() {
+            if self.is_vague {
+                return self;
+            }
+            match self.parts.get_mut(usize::from(self.len)) {
+                Some(place) => {
+                    *place = part;
+                    self.len += 1;
+                }
+                None => self.is_vague = true,
+            }
+        }
+        self.is_vague |= next.is_vague;
+        self
+    }
+
+    /// Everything at this place, for where something is written.
+    pub fn all_of_it(self) -> Path {
+        Path {
+            is_vague: false,
+            ..self
+        }
+    }
+
+    fn after(&self, count: usize) -> Path {
+        let mut rest = Path::WHOLE;
+        for &part in &self.parts()[count..] {
+            rest = rest.then(Path::of(part));
+        }
+        rest.is_vague = self.is_vague;
+        rest
+    }
+}
+
+/// What a part of a value has to do with the one that is read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Meeting {
+    /// They are about different parts.
+    Apart,
+    /// One is in the other. Has what is left of the way to the first one, and of the way
+    /// to the one that is read. Both are vague if we cannot tell.
+    Together(Path, Path),
+}
+
+/// A name, with the ones next to it.
+struct Known {
+    name: u32,
+    /// The number of a set of names that belong to the same type. Two of those are never
+    /// the same place.
+    siblings: u32,
+}
+
+/// The names of all fields in the project.
+#[derive(Default)]
+pub struct Fields {
+    names: HashMap<String, u32>,
+    parts: Vec<Known>,
+    siblings: Vec<HashSet<u32>>,
+    /// The part for a name if we do not know the type, by the number of the name.
+    plain: Vec<Part>,
+    /// The names that only some types have next to each other.
+    unsure: HashSet<u32>,
+    /// The parts of each type, by its full name.
+    types: HashMap<String, HashMap<u32, Part>>,
+    /// For tuples of each length, the parts.
+    tuples: Vec<Vec<Part>>,
+    /// Types that turn into something else by themselves, by their full names. That is
+    /// what `Deref`, `Future` and `Iterator` do.
+    changing: HashSet<String>,
+}
+
+/// Traits that make one value out of another without a call that we can see.
+const CHANGING: &[&str] = &[
+    "Deref",
+    "DerefMut",
+    "Future",
+    "Index",
+    "IndexMut",
+    "IntoFuture",
+    "IntoIterator",
+    "Iterator",
+    "Stream",
+];
+
+impl Fields {
+    pub fn of(project: &Project) -> Self {
+        let files: Vec<_> = project.files().collect();
+        let found = files.par_iter().map(|(_, file)| Found::in_file(file));
+        let found: Vec<Found> = found.collect();
+        let mut fields = Fields::default();
+        // Number 0 is for names that nobody has.
+        fields.siblings.push(HashSet::new());
+        fields.parts.push(Known {
+            name: 0,
+            siblings: 0,
+        });
+        fields.plain.push(Part(0));
+        fields.names.insert(String::new(), 0);
+        for length in 0..=MAX_TUPLE {
+            let names = (0..length).map(|number| number.to_string());
+            let names: BTreeSet<u32> = names.map(|name| fields.name(&name)).collect();
+            // In the order of the numbers.
+            let parts: BTreeMap<u32, Part> = fields.new_type(&names).into_iter().collect();
+            fields.tuples.push(parts.into_values().collect());
+        }
+        let mut types: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for file in &found {
+            fields.changing.extend(file.changing.iter().cloned());
+            for name in &file.used {
+                fields.name(name);
+            }
+            for (ty, names) in &file.types {
+                let known = types.entry(ty).or_default();
+                known.extend(names.iter().map(String::as_str));
+            }
+        }
+        for (ty, names) in types {
+            let names: BTreeSet<u32> = names.into_iter().map(|name| fields.name(name)).collect();
+            let parts = fields.new_type(&names);
+            fields.types.insert(ty.to_owned(), parts);
+        }
+        fields.find_plain_ones();
+        fields
+    }
+
+    /// The number of a name.
+    fn name(&mut self, name: &str) -> u32 {
+        if let Some(&known) = self.names.get(name) {
+            return known;
+        }
+        let number = self.names.len() as u32;
+        self.names.insert(name.to_owned(), number);
+        number
+    }
+
+    fn new_type(&mut self, names: &BTreeSet<u32>) -> HashMap<u32, Part> {
+        let siblings = self.siblings.len() as u32;
+        self.siblings.push(names.iter().copied().collect());
+        let parts = names
+            .iter()
+            .map(|&name| (name, self.new_part(name, siblings)));
+        parts.collect()
+    }
+
+    fn new_part(&mut self, name: u32, siblings: u32) -> Part {
+        self.parts.push(Known { name, siblings });
+        Part(self.parts.len() as u32 - 1)
+    }
+
+    /// Without the type, only names that are next to each other in every type count as
+    /// different places.
+    fn find_plain_ones(&mut self) {
+        let mut common: Vec<Option<HashSet<u32>>> = vec![None; self.names.len()];
+        let mut unsure = HashSet::new();
+        for siblings in &self.siblings {
+            // `struct Id(u64)` has no second field, and says nothing about pairs.
+            for &name in siblings.iter().filter(|_| siblings.len() > 1) {
+                match &mut common[name as usize] {
+                    Some(known) => {
+                        let before = known.len();
+                        known.retain(|other| siblings.contains(other));
+                        if known.len() != before || siblings.len() != before {
+                            unsure.insert(name);
+                        }
+                    }
+                    none => *none = Some(siblings.clone()),
+                }
+            }
+        }
+        self.unsure = unsure;
+        self.plain.clear();
+        for (name, siblings) in common.into_iter().enumerate() {
+            let number = self.siblings.len() as u32;
+            self.siblings.push(siblings.unwrap_or_default());
+            let part = self.new_part(name as u32, number);
+            self.plain.push(part);
+        }
+    }
+
+    /// The part with a name, in a value of any type.
+    pub fn part(&self, name: &str) -> Path {
+        match self.names.get(name) {
+            Some(&name) => Path::of(self.plain[name as usize]),
+            None => Path::VAGUE,
+        }
+    }
+
+    /// Whether the type decides which other parts are apart from this one.
+    pub fn is_unsure(&self, name: &str) -> bool {
+        self.names
+            .get(name)
+            .is_some_and(|name| self.unsure.contains(name))
+    }
+
+    /// The part with a name, in one of these types.
+    pub fn part_of<'a>(&self, mut types: impl Iterator<Item = &'a String>, name: &str) -> Path {
+        let number = self.names.get(name);
+        let part = number.and_then(|name| types.find_map(|ty| self.types.get(ty)?.get(name)));
+        part.map_or_else(|| self.part(name), |&part| Path::of(part))
+    }
+
+    /// One part of a tuple with this many. That can also be a `struct Pair(A, B)`.
+    pub fn in_tuple(&self, number: usize, length: usize) -> Path {
+        // There is no difference between `(a,)` and the first one of more.
+        let part = self
+            .tuples
+            .get(length.max(2))
+            .and_then(|parts| parts.get(number));
+        part.map_or(Path::VAGUE, |&part| Path::of(part))
+    }
+
+    pub fn has_changing_types(&self) -> bool {
+        !self.changing.is_empty()
+    }
+
+    /// Whether a type turns into something else, as in `(*guard).name`.
+    pub fn is_changing(&self, ty: &str) -> bool {
+        self.changing.contains(ty)
+    }
+
+    /// Whether a way says nothing that the other one does not say too. Without an end,
+    /// that one is about everything in there.
+    pub fn is_in(&self, inner: Path, outer: Path) -> bool {
+        let name = |part: &Part| self.parts[part.0 as usize].name;
+        let mut pairs = inner.parts().iter().zip(outer.parts());
+        let (length, longer) = (outer.parts().len(), inner.parts().len());
+        pairs.all(|(a, b)| name(a) == name(b))
+            && match outer.is_vague {
+                true => length <= longer,
+                false => length == longer && !inner.is_vague,
+            }
+    }
+
+    /// Compares the part `held` with the part `read` of the same value.
+    pub fn meet(&self, held: Path, read: Path) -> Meeting {
+        for (&one, &two) in held.parts().iter().zip(read.parts()) {
+            let (one, two) = (&self.parts[one.0 as usize], &self.parts[two.0 as usize]);
+            if one.name == two.name && one.name != 0 {
+                continue;
+            }
+            // `guard.name` can also be the `name` of what is in the `guard`. So it is only
+            // another part if the type that has the first one has it too.
+            return match self.siblings[one.siblings as usize].contains(&two.name) {
+                true => Meeting::Apart,
+                false => Meeting::Together(Path::VAGUE, Path::VAGUE),
+            };
+        }
+        let shared = held.parts().len().min(read.parts().len());
+        let rest = match read.is_vague {
+            true => Path::VAGUE,
+            false => held.after(shared),
+        };
+        Meeting::Together(rest, read.after(shared))
+    }
+}
+
+/// What one file says about fields.
+#[derive(Default)]
+struct Found {
+    /// Names of fields that somebody uses or defines.
+    used: BTreeSet<String>,
+    /// Each type or case of an enum, with some of its fields.
+    types: Vec<(String, Vec<String>)>,
+    changing: Vec<String>,
+}
+
+impl Found {
+    fn in_file(file: &File) -> Self {
+        let tree = &file.tree;
+        let mut found = Found::default();
+        let text = |span| tree.text(span).to_owned();
+        let names_of = |nodes: &[NodeId]| {
+            let names = nodes.iter().filter_map(|&node| match *tree.kind(node) {
+                Kind::Named { name, .. }
+                | Kind::FieldDef {
+                    name: Some(name), ..
+                } => Some(text(name)),
+                _ => None,
+            });
+            names.collect::<Vec<_>>()
+        };
+        for node in tree.nodes() {
+            match tree.kind(node) {
+                Kind::Field { name, .. } => {
+                    found.used.insert(text(*name));
+                }
+                Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => {
+                    let names = names_of(parts);
+                    let types = file.names.globals(tree.name_node(node)).iter();
+                    found
+                        .types
+                        .extend(types.map(|ty| (ty.clone(), names.clone())));
+                    found.used.extend(names);
+                }
+                Kind::New { ty, fields, .. } => {
+                    let names = names_of(fields);
+                    let types = file.names.globals(*ty).iter();
+                    found
+                        .types
+                        .extend(types.map(|ty| (ty.clone(), names.clone())));
+                    found.used.extend(names);
+                }
+                Kind::Pattern {
+                    path: Some(_),
+                    parts,
+                } => found.used.extend(names_of(parts)),
+                Kind::Impl {
+                    interface, target, ..
+                } => {
+                    let is_it = interface.and_then(|of| tree.kind(of).name());
+                    let is_it = is_it.is_some_and(|name| CHANGING.contains(&tree.text(name)));
+                    if is_it {
+                        found
+                            .changing
+                            .extend(file.names.globals(*target).iter().cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(code: &str) -> Fields {
+        let tree = zeroday_rust::read(code.to_owned());
+        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        Fields::of(&project)
+    }
+
+    #[test]
+    fn a_path_has_an_end() {
+        let fields = fields("struct A { a: B, b: B, c: B, d: B }");
+        let path = |names: &[&str]| {
+            let parts = names.iter().map(|name| fields.part(name));
+            parts.fold(Path::WHOLE, Path::then)
+        };
+        assert_eq!(path(&["a", "b", "c"]).parts().len(), 3);
+        let long = path(&["a", "b", "c", "d"]);
+        assert!(long.is_vague() && long.parts() == path(&["a", "b", "c"]).parts());
+        assert_eq!(long.first(1), path(&["a"]).then(Path::VAGUE));
+        assert!(fields.is_in(long, path(&["a", "b"]).then(Path::VAGUE)));
+        assert!(!fields.is_in(path(&["a", "b"]), path(&["a"])));
+    }
+
+    #[test]
+    fn fields_of_one_type_are_apart() {
+        let fields = fields(
+            "struct User { name: A, id: B, team: Team } struct Team { name: A, size: C }
+             fn f() { x.other; }",
+        );
+        let meet = |a: &str, b: &str| fields.meet(fields.part(a), fields.part(b));
+        let unknown = Meeting::Together(Path::VAGUE, Path::VAGUE);
+        assert_eq!(meet("id", "team"), Meeting::Apart);
+        // Not every type with a `name` has an `id`, so it needs the type.
+        assert!(fields.is_unsure("name") && !fields.is_unsure("id"));
+        assert_eq!(meet("name", "id"), unknown);
+        let user = fields.types.keys().find(|name| name.ends_with("User"));
+        let user = fields.part_of(user.into_iter(), "name");
+        assert_eq!(fields.meet(user, fields.part("id")), Meeting::Apart);
+        assert_eq!(fields.meet(user, fields.part("size")), unknown);
+        // Nobody defines this one.
+        assert_eq!(meet("id", "other"), unknown);
+        assert_eq!(
+            meet("id", "id"),
+            Meeting::Together(Path::WHOLE, Path::WHOLE)
+        );
+    }
+
+    #[test]
+    fn a_part_is_in_the_whole() {
+        let fields = fields("struct User { name: A, id: B }");
+        let name = fields.part("name");
+        let meet = |held, read| fields.meet(held, read);
+        assert_eq!(
+            meet(Path::WHOLE, name),
+            Meeting::Together(Path::WHOLE, name)
+        );
+        assert_eq!(
+            meet(name, Path::WHOLE),
+            Meeting::Together(name, Path::WHOLE)
+        );
+        let unknown = Meeting::Together(Path::VAGUE, Path::VAGUE);
+        assert_eq!(meet(name, Path::VAGUE), unknown);
+    }
+
+    #[test]
+    fn places_in_a_tuple_are_apart() {
+        let fields = fields("");
+        let [first, second] = [0, 1].map(|number| fields.in_tuple(number, 2));
+        assert_eq!(fields.meet(first, second), Meeting::Apart);
+        // After `(a, b) = pair` we do not know how many there are.
+        assert_eq!(fields.meet(first, fields.part("1")), Meeting::Apart);
+        assert!(fields.in_tuple(20, 30).is_vague());
+    }
+}

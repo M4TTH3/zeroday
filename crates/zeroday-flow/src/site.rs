@@ -7,6 +7,7 @@ use std::rc::Rc;
 use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
+use crate::fields::{Fields, Path};
 use crate::graph::{Action, Call, Graph, StepId, Value, Var};
 use crate::library::{self, Effect, SINKS};
 use crate::outgoing::{self, Outgoing};
@@ -30,6 +31,7 @@ pub struct Matcher<'a> {
     lookalikes: HashSet<&'a str>,
     visitors: Visitors,
     pub shared_types: SharedTypes,
+    pub fields: Fields,
     /// Whether the project uses a database.
     has_database: bool,
     outgoing: Outgoing,
@@ -96,6 +98,7 @@ impl<'a> Matcher<'a> {
             has_database: library::databases().any(|name| is_mentioned(project, name)),
             lookalikes: lookalikes(project),
             shared_types: SharedTypes::of(project),
+            fields: Fields::of(project),
             outgoing: Outgoing::default(),
             visitors: match taint.sources.iter().any(|s| s.0 == Origin::WebRequest) {
                 true => Visitors::of(project, is_about_paths),
@@ -399,6 +402,11 @@ pub struct Site {
     /// The arguments that it says are safe, by number.
     pub checked: Vec<usize>,
     pub passed: Vec<PassedFunction>,
+    /// Whether what comes out has the same fields as what goes in, as in
+    /// `pair.clone()`.
+    pub keeps_fields: bool,
+    /// For `Pair(a, b)` of your own, the place of each argument in the result.
+    pub places: Vec<Path>,
     /// Whether it is worth a stop on a route. `x.to_string()` is not.
     pub is_shown: bool,
     /// The arguments that come as `&mut x`, by number.
@@ -574,7 +582,7 @@ impl<'a> Sites<'a> {
         }
         // `client.get(url).query(&[("name", name)])` is for a web page.
         let is_list = |number: usize| match call.args.get(number) {
-            Some(&Value::In(_, node)) => {
+            Some(&Value::In(_, node, _)) => {
                 let node = match *tree.kind(node) {
                     Kind::Borrow { value, .. } => value,
                     _ => node,
@@ -615,6 +623,8 @@ impl<'a> Sites<'a> {
             passed.clear();
         }
         Site {
+            keeps_fields: self.graph.keeps_fields.contains(&node),
+            places: self.places(node, call.args.len()),
             outputs,
             keeps_commands,
             sinks,
@@ -626,6 +636,34 @@ impl<'a> Sites<'a> {
             kept: self.kept(node, &call.args, &borrowed),
             borrowed,
         }
+    }
+
+    /// See [`Site::places`].
+    fn places(&self, node: NodeId, count: usize) -> Vec<Path> {
+        let place = Place {
+            file: self.file_id,
+            node,
+        };
+        // An imported C function can look the same, as in `RegCloseKey(key)`.
+        let is_case = |place: &Place| {
+            let tree = &self.project.file(place.file).tree;
+            matches!(
+                tree.kind(place.node),
+                Kind::TypeDef { .. } | Kind::Variant { .. }
+            )
+        };
+        let is_it = matches!(self.file().tree.kind(node), Kind::Call { .. }) && {
+            let names = self.project.full_names(place);
+            let places = |name: &String| {
+                let defined = self.project.defined(name).iter();
+                defined.chain(self.project.cases(name))
+            };
+            let mut places = names.iter().flat_map(places);
+            places.next().is_some_and(is_case) && places.all(is_case)
+        };
+        let numbers = 0..if is_it { count } else { 0 };
+        let places = numbers.map(|number| self.matcher.fields.in_tuple(number, count));
+        places.collect()
     }
 
     /// The arguments of a `format!` that can change where an address leads. An escaped
@@ -651,7 +689,7 @@ impl<'a> Sites<'a> {
         let mut seen = HashSet::new();
         let mut todo = vec![value];
         while let Some(value) = todo.pop() {
-            let Value::In(var, _) = value else {
+            let Value::In(var, ..) = value else {
                 continue;
             };
             if !seen.insert(var) {
@@ -694,11 +732,11 @@ impl<'a> Sites<'a> {
         let mut all = HashSet::new();
         for (_, step) in self.graph.steps() {
             match &step.action {
-                Action::Add(var, _) => {
+                Action::Add(var, ..) => {
                     all.insert(*var);
                 }
                 Action::Call(call) if !library::only_shows(self.name(step.node)) => {
-                    all.extend(call.changes.iter().map(|&(_, var)| var));
+                    all.extend(call.changes.iter().map(|change| change.var));
                 }
                 _ => {}
             }
@@ -727,7 +765,7 @@ impl<'a> Sites<'a> {
         // `db.fetch_into(&mut list)` still changes the list.
         let can_change = |number: usize| {
             borrowed.contains(&number)
-                || matches!(args[number], Value::In(var, _) if self.graph.var(var).is_seen_by_caller)
+                || matches!(args[number], Value::In(var, ..) if self.graph.var(var).is_seen_by_caller)
         };
         let numbers = 0..args.len();
         numbers
@@ -897,7 +935,7 @@ impl<'a> Sites<'a> {
     fn may_be_lent(&self, call: NodeId, value: Value, packages: &[&str]) -> bool {
         let tree = &self.file().tree;
         let node = match (value, tree.kind(call)) {
-            (Value::In(_, node), _) => Some(node),
+            (Value::In(_, node, _), _) => Some(node),
             // A `static` has no variable.
             (_, Kind::MethodCall { receiver, .. }) => Some(*receiver),
             _ => None,
@@ -1080,7 +1118,7 @@ impl<'a> Sites<'a> {
         /// Real code needs about ten steps for a long chain of methods.
         const MAX_STEPS: usize = 100;
 
-        let Value::In(var, node) = value else {
+        let Value::In(var, node, _) = value else {
             return Rc::default();
         };
         if let Some(known) = self.origins.borrow().get(&(var, node, any_method)) {
@@ -1090,7 +1128,7 @@ impl<'a> Sites<'a> {
         let mut seen = HashSet::new();
         let mut todo = vec![value];
         while let Some(value) = todo.pop() {
-            let Value::In(var, node) = value else {
+            let Value::In(var, node, _) = value else {
                 continue;
             };
             if let Some(ty) = self.type_of(node) {
@@ -1157,8 +1195,8 @@ impl<'a> Sites<'a> {
     fn all_values(&self) -> HashMap<Var, Vec<Value>> {
         let mut all: HashMap<Var, Vec<Value>> = HashMap::new();
         for (_, step) in self.graph.steps() {
-            if let Action::Set(var, from) = &step.action {
-                all.entry(*var).or_default().extend(from);
+            if let Action::Set(var, _) | Action::Make(var, _) = &step.action {
+                all.entry(*var).or_default().extend(step.action.values());
             }
         }
         all

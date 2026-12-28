@@ -1,0 +1,183 @@
+//! Parts of a value: the fields of structs and the places in tuples.
+
+mod support;
+
+use support::{all_are_found, none_are_found};
+
+const TYPES: &str = "
+    struct P { name: String, sort: String }
+    struct User { name: String, id: String }
+    struct Team { lead: User, title: String }
+    struct Pair(String, String);
+    struct Only(String);
+    enum Way { Two(String, String), Named { name: String, id: String }, None }
+    struct Guard { user: User }
+    impl std::ops::Deref for Guard { type Target = User; fn deref(&self) -> &User { &self.user } }
+    impl User {
+        fn new(name: String, id: String) -> User { User { name, id } }
+        fn rename(&mut self, to: String) { self.name = to; }
+        fn name(&self) -> &str { &self.name }
+        fn id(&self) -> &str { &self.id }
+        fn with_id(mut self, id: String) -> Self { self.id = id; self }
+        fn search(&self) { sqlx::query(&self.id); }
+    }
+    fn split(a: String, b: String) -> (String, String) { (a, b) }
+    fn swap(pair: (String, String)) -> (String, String) { (pair.1, pair.0) }
+    fn fill(user: &mut User, with: String) { user.id = with; }
+";
+
+fn with_types(bodies: &[&str]) -> Vec<String> {
+    let codes = bodies.iter().map(|body| format!("{TYPES} f {{ {body} }}"));
+    codes.collect()
+}
+
+#[track_caller]
+fn found(bodies: &[&str]) {
+    let codes = with_types(bodies);
+    all_are_found(&codes.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+#[track_caller]
+fn not_found(bodies: &[&str]) {
+    let codes = with_types(bodies);
+    none_are_found(&codes.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+#[test]
+fn another_field_is_not_untrusted() {
+    not_found(&[
+        "let u = User { name: p.name, id: x() }; sqlx::query(&u.id);",
+        "let User { id, .. } = User { name: p.name, id: x() }; sqlx::query(&id);",
+        "let mut u = User { name: x(), id: x() }; u.name = p.name; sqlx::query(&u.id);",
+        "let t = Team { lead: User { name: p.name, id: x() }, title: x() }; sqlx::query(&t.lead.id);",
+        "let t = Team { lead: User { name: p.name, id: x() }, title: x() }; sqlx::query(&t.title);",
+        "let u = User { name: p.name, id: x() }; let u = u.clone(); sqlx::query(&u.id);",
+        "let u = Some(User { name: p.name, id: x() }); if let Some(u) = u { sqlx::query(&u.id); }",
+        "let u = Arc::new(Mutex::new(User { name: p.name, id: x() })); sqlx::query(&u.lock().unwrap().id);",
+        "let (a, b) = (p.name, x()); sqlx::query(&b);",
+        "let pair = (p.name, x()); sqlx::query(&pair.1);",
+        "let (mut a, mut b) = (x(), x()); (a, b) = (p.name, x()); sqlx::query(&b);",
+        "let Pair(a, b) = Pair(p.name, x()); sqlx::query(&b);",
+        "let w = Way::Two(p.name, x()); if let Way::Two(a, b) = w { sqlx::query(&b); }",
+        "let w = Way::Named { name: p.name, id: x() }; if let Way::Named { id, .. } = w { sqlx::query(&id); }",
+        "let all = vec![User { name: p.name, id: x() }]; for u in &all { sqlx::query(&u.id); }",
+        "let all = vec![(p.name, x())]; for (a, b) in all { sqlx::query(&b); }",
+        "let all = vec![(p.name, x())]; all.iter().for_each(|(a, b)| { sqlx::query(b); });",
+    ]);
+}
+
+#[test]
+fn the_same_field_is_untrusted() {
+    found(&[
+        "let u = User { name: p.name, id: x() }; sqlx::query(&u.name);",
+        "let u = User { name: p.name, id: x() }; sqlx::query(&u);",
+        "let User { name, .. } = User { name: p.name, id: x() }; sqlx::query(&name);",
+        "let User { name: other, .. } = User { name: p.name, id: x() }; sqlx::query(&other);",
+        "let mut u = User { name: x(), id: x() }; u.name = p.name; sqlx::query(&u.name);",
+        "let mut u = User { name: x(), id: x() }; u.name.push_str(&p.name); sqlx::query(&u.name);",
+        "let mut u = User { name: x(), id: x() }; u.name += &p.name; sqlx::query(&u.name);",
+        "let mut u = User { name: x(), id: x() }; write!(u.name, \"{}\", p.name); sqlx::query(&u.name);",
+        "let t = Team { lead: User { name: p.name, id: x() }, title: x() }; sqlx::query(&t.lead.name);",
+        "let t = Team { lead: User { name: p.name, id: x() }, title: x() }; let l = t.lead; sqlx::query(&l.name);",
+        "let mut t = old(); t.lead.name = p.name; let l = &t.lead; sqlx::query(&l.name);",
+        "let mut t = old(); t.lead = User { name: p.name, id: x() }; sqlx::query(&t.lead.name);",
+        "let u = User { id: x(), ..User { name: p.name, id: x() } }; sqlx::query(&u.name);",
+        "let (a, b) = (x(), p.name); sqlx::query(&b);",
+        "let pair = (x(), p.name); sqlx::query(&pair.1);",
+        "let (.., b) = (x(), x(), p.name); sqlx::query(&b);",
+        "let (a, .., b) = (x(), x(), p.name); sqlx::query(&b);",
+        "let ((a, b), c) = ((x(), p.name), x()); sqlx::query(&b);",
+        "let [a, b] = [x(), p.name]; sqlx::query(&b);",
+        "let list = [x(), p.name]; sqlx::query(&list[1]);",
+        "let (mut a, mut b) = (x(), x()); (a, b) = (x(), p.name); sqlx::query(&b);",
+        "let Pair(a, b) = Pair(x(), p.name); sqlx::query(&b);",
+        "let pair = Pair(x(), p.name); sqlx::query(&pair.1);",
+        "let Only(a) = Only(p.name); sqlx::query(&a);",
+        "let only = Only(p.name); sqlx::query(&only.0);",
+        "let w = Way::Two(x(), p.name); if let Way::Two(a, b) = w { sqlx::query(&b); }",
+        "let w = Way::Named { name: p.name, id: x() }; if let Way::Named { name, .. } = w { sqlx::query(&name); }",
+        "let all = vec![(x(), p.name)]; for (a, b) in all { sqlx::query(&b); }",
+        "let all = vec![(x(), p.name)]; all.iter().for_each(|(a, b)| { sqlx::query(b); });",
+    ]);
+}
+
+#[test]
+fn a_reference_to_a_field_writes_to_it() {
+    found(&[
+        "let mut u = old(); let n = &mut u.name; n.push_str(&p.name); sqlx::query(&u.name);",
+        "let mut u = old(); let n = &mut u.name; *n = p.name; sqlx::query(&u.name);",
+        "let mut u = old(); let r = &mut u; r.name = p.name; sqlx::query(&u.name);",
+        "let mut u = old(); let User { name, .. } = &mut u; *name = p.name; sqlx::query(&u.name);",
+        "let mut u = old(); let (a, b) = (&mut u.name, x()); a.push_str(&p.name); sqlx::query(&u.name);",
+        "let mut u = old(); let r = &mut u; let n = &mut r.name; *n = p.name; sqlx::query(&u.name);",
+        "let mut t = old(); let l = &mut t.lead; l.name = p.name; sqlx::query(&t.lead.name);",
+        "let mut u = old(); std::mem::swap(&mut u.name, &mut p.name); sqlx::query(&u.name);",
+    ]);
+    not_found(&[
+        "let mut u = User { name: x(), id: x() }; let n = &mut u.name; n.push_str(&p.name); sqlx::query(&u.id);",
+        "let mut u = User { name: x(), id: x() }; let r = &mut u; r.name = p.name; sqlx::query(&u.id);",
+    ]);
+}
+
+#[test]
+fn functions_know_which_part_they_change() {
+    found(&[
+        "let u = User::new(p.name, x()); sqlx::query(&u.name);",
+        "let u = User::new(p.name, x()); sqlx::query(u.name());",
+        "let mut u = User::new(x(), x()); u.rename(p.name); sqlx::query(&u.name);",
+        "let mut u = User::new(x(), x()); u.rename(p.name); sqlx::query(u.name());",
+        "let u = User::new(x(), x()).with_id(p.name); sqlx::query(&u.id);",
+        "let u = User::new(x(), x()).with_id(p.name); u.search();",
+        "let mut u = User::new(x(), x()); fill(&mut u, p.name); sqlx::query(&u.id);",
+        "let (a, b) = split(x(), p.name); sqlx::query(&b);",
+        "let (a, b) = swap((x(), p.name)); sqlx::query(&a);",
+        "let (a, b) = swap(split(p.name, x())); sqlx::query(&b);",
+    ]);
+    not_found(&[
+        "let u = User::new(p.name, x()); sqlx::query(&u.id);",
+        "let u = User::new(p.name, x()); sqlx::query(u.id());",
+        "let u = User::new(p.name, x()); u.search();",
+        "let mut u = User::new(x(), x()); u.rename(p.name); sqlx::query(&u.id);",
+        "let u = User::new(x(), x()).with_id(p.name); sqlx::query(u.name());",
+        "let mut u = User::new(x(), x()); fill(&mut u, p.name); sqlx::query(&u.name);",
+        "let (a, b) = split(p.name, x()); sqlx::query(&b);",
+        "let (a, b) = swap((x(), p.name)); sqlx::query(&b);",
+    ]);
+}
+
+/// If the value is not what it looks like, all of it counts.
+#[test]
+fn an_unknown_form_takes_all_parts() {
+    found(&[
+        // `Deref` leads to the user in the guard.
+        "let g = Guard { user: User { name: p.name, id: x() } }; sqlx::query(&g.name);",
+        "let mut g = old_guard(); g.name = p.name; sqlx::query(&g.user.name);",
+        // A map has pairs, and gives their second part.
+        "let m: HashMap<_, _> = [(x(), p.name)].into_iter().collect(); sqlx::query(&m[\"a\"]);",
+        "let m: HashMap<_, _> = [(x(), p.name)].into_iter().collect(); sqlx::query(m.get(\"a\").unwrap());",
+        "let m: HashMap<_, _> = [(x(), p.name)].into_iter().collect(); for v in m.values() { sqlx::query(v); }",
+        // These put pairs around the values, or take them apart.
+        "for (n, u) in vec![p.name].iter().enumerate() { sqlx::query(u); }",
+        "for (a, b) in one.iter().zip(vec![p.name]) { sqlx::query(b); }",
+        "let (a, b): (Vec<_>, Vec<_>) = vec![(x(), p.name)].into_iter().unzip(); sqlx::query(&b[0]);",
+        "let (a, b) = p.name.split_once(',').unwrap(); sqlx::query(b);",
+        // Something of others can do anything.
+        "let u = other::change(User { name: p.name, id: x() }); sqlx::query(&u.id);",
+        "let u: Other = User { name: p.name, id: x() }.into(); sqlx::query(&u.id);",
+        "let s = serde_json::to_string(&User { name: p.name, id: x() }).unwrap(); sqlx::query(&s);",
+        "let s = format!(\"{:?}\", User { name: p.name, id: x() }); sqlx::query(&s);",
+        // This is a C function and not a struct with two parts.
+        "let mut v = vec![0; 3]; crate::win::RegQueryValue(&p.name, &mut v); sqlx::query(&v);",
+        // Deeper than we go.
+        "let mut a = old(); a.b.c.d.e = p.name; sqlx::query(&a.b.c.d.e);",
+        "let mut a = old(); a.b.c.d.e = p.name; let c = a.b.c; sqlx::query(&c.d.e);",
+    ]);
+}
+
+#[test]
+fn a_new_value_replaces_the_old_one() {
+    not_found(&[
+        "let mut u = User { name: p.name, id: x() }; u = User { name: x(), id: x() }; sqlx::query(&u.name);",
+        "let mut pair = (p.name, x()); pair = (x(), x()); sqlx::query(&pair.0);",
+    ]);
+}

@@ -17,32 +17,26 @@ use std::rc::Rc;
 use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
+use crate::fields::{Fields, Path};
 use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
 use crate::library::{self, Effect};
+use crate::marks::{Label, Mark, Marked};
 use crate::route::{Stop, Trail};
 use crate::site::{Output, PassedFunction, Site, Sites};
 use crate::walk::{Analysis, walk};
-
-/// Where marked data comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Label {
-    /// Something that a rule calls untrusted.
-    Source,
-    /// An input of the function, by number.
-    Input(u32),
-}
 
 /// What callers have to know about a function.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
     /// What reaches the result, and how.
-    pub result: BTreeMap<Label, Trail>,
-    /// What is written to an input, such as `list: &mut Vec<u8>`.
-    pub changes: BTreeMap<(Label, usize), Trail>,
+    pub result: Marked<(), Trail>,
+    /// What is written to an input, such as `list: &mut Vec<u8>`, by its number.
+    pub changes: Marked<usize, Trail>,
     /// Which inputs it can write to, also if it writes nothing that matters.
     pub writable: Vec<usize>,
-    /// Which inputs reach a sink, and where that is.
-    pub sinks: BTreeMap<(usize, Place), Trail>,
+    /// Which inputs reach a sink, and where that is. The mark says which part of the
+    /// input does.
+    pub sinks: Marked<(usize, Place), Trail>,
     /// The untrusted data that it calls an input with, as in
     /// `fn each(f: impl Fn(String)) { f(read()) }`. Has the number of the input
     /// that is called, and which of its own inputs gets the data. That is `None` if
@@ -55,9 +49,9 @@ pub struct Summary {
 impl Summary {
     /// Whether two summaries say the same, apart from the routes.
     pub fn is_like(&self, other: &Self) -> bool {
-        self.result.keys().eq(other.result.keys())
-            && self.changes.keys().eq(other.changes.keys())
-            && self.sinks.keys().eq(other.sinks.keys())
+        self.result.is_like(&other.result)
+            && self.changes.is_like(&other.changes)
+            && self.sinks.is_like(&other.sinks)
             && self.given.keys().eq(other.given.keys())
     }
 
@@ -66,14 +60,32 @@ impl Summary {
         self.result.len() + self.changes.len() + self.sinks.len() + self.given.len()
     }
 
-    /// Adds to a list that callers have to look at, if there is room.
-    fn add<K: Ord>(list: &mut BTreeMap<K, Trail>, key: K, trail: Trail, is_cut: &mut bool) {
-        /// Each caller copies all of this, so there has to be a limit.
+    /// Adds what an earlier look at the same function found. This way it only ever says
+    /// more, so functions that call each other come to rest.
+    pub fn add_earlier(&mut self, earlier: Summary, fields: &Fields) {
+        for (of, mark, trail) in earlier.result.iter() {
+            self.result.put(of, mark, trail.clone(), fields);
+        }
+        for (of, mark, trail) in earlier.changes.iter() {
+            self.changes.put(of, mark, trail.clone(), fields);
+        }
+        for (of, mark, trail) in earlier.sinks.iter() {
+            self.sinks.put(of, mark, trail.clone(), fields);
+        }
+        for (key, trail) in earlier.given {
+            self.given.entry(key).or_insert(trail);
+        }
+    }
+
+    /// Leaves out what is too much. Each caller copies all of this.
+    fn limit(&mut self, fields: &Fields) {
         const MAX: usize = 200;
 
-        match list.len() < MAX {
-            true => drop(list.insert(key, trail)),
-            false => *is_cut = true,
+        self.is_cut |= self.changes.limit(MAX, fields)
+            | self.sinks.limit(MAX, fields)
+            | (self.given.len() > MAX);
+        while self.given.len() > MAX {
+            self.given.pop_last();
         }
     }
 }
@@ -110,7 +122,7 @@ struct Trace {
 }
 
 /// The marks of one value.
-type Marks = BTreeMap<Label, TraceId>;
+type Marks = BTreeMap<Mark, TraceId>;
 
 /// A mark that reaches a sink, and how that goes on in the function that is
 /// called.
@@ -119,7 +131,7 @@ type Reached = (TraceId, Option<Trail>);
 /// What is known at one point of a function.
 #[derive(Clone, Default)]
 pub struct Fact {
-    marks: BTreeMap<(Var, Label), TraceId>,
+    marks: Marked<Var, TraceId>,
     /// Values that passed a check, such as `p.name`.
     safe: BTreeSet<(Var, String)>,
     pub known: Constants,
@@ -139,7 +151,7 @@ pub struct Follower<'a> {
     /// The trace each step made for a mark the first time. In
     /// `for w in words { q = format!("{q}{w}") }` the second round uses it again,
     /// so the loop is on the route only once.
-    first: HashMap<(StepId, Var, Label), TraceId>,
+    first: HashMap<(StepId, Var, Mark), TraceId>,
     /// The same for what a function gives to one of its arguments, by the number
     /// of the argument and of its input.
     handed: HashMap<(StepId, usize, Option<usize>), TraceId>,
@@ -150,7 +162,8 @@ pub struct Follower<'a> {
     /// The same by the code, with the hash of the way there. A closure that is
     /// called twice has each of its steps twice.
     seen: HashMap<(NodeId, Place, u64), StepId>,
-    sinks: BTreeMap<(u32, Place), (StepId, Reached)>,
+    /// The same for each input. The mark says which part of it.
+    sinks: Marked<(u32, Place), Rc<(StepId, Reached)>>,
     /// See [`Summary::given`].
     given: BTreeMap<(u32, Option<usize>), (StepId, Handover)>,
     /// The inputs of this function that can be functions themselves, by number.
@@ -196,18 +209,21 @@ pub fn follow<'a>(
         harmless: HashMap::new(),
         hits: BTreeMap::new(),
         seen: HashMap::new(),
-        sinks: BTreeMap::new(),
+        sinks: Marked::default(),
         given: BTreeMap::new(),
         can_be_called: sites.inputs_to_call(),
         is_cut: false,
     };
     let known = walk(graph, &mut follower)?;
-    let mut summary = Summary::default();
-    let mut is_cut = follower.is_cut || sites.is_cut.get();
+    let fields = &sites.matcher.fields;
+    let mut summary = Summary {
+        is_cut: follower.is_cut || sites.is_cut.get(),
+        ..Summary::default()
+    };
     if let Some(end) = graph.end.and_then(|end| known[end].as_ref()) {
-        for (label, trace) in follower.marks_of(end, graph.result) {
+        for (mark, &trace) in end.marks.of(graph.result) {
             let trail = follower.trail(trace, None);
-            Summary::add(&mut summary.result, label, trail, &mut is_cut);
+            summary.result.put((), mark, trail, fields);
         }
         for (_, step) in graph.steps() {
             let Action::Input(var, number) = step.action else {
@@ -217,19 +233,22 @@ pub fn follow<'a>(
                 continue;
             }
             summary.writable.push(number);
-            for (label, trace) in follower.marks_of(end, var) {
-                if label != Label::Input(number as u32) {
+            for (mark, &trace) in end.marks.of(var) {
+                // It was already there before.
+                let old = Mark::new(Label::Input(number as u32));
+                if !old.covers(mark, fields) {
                     let trail = follower.trail(trace, None);
-                    let key = (label, number);
-                    Summary::add(&mut summary.changes, key, trail, &mut is_cut);
+                    summary.changes.put(number, mark, trail, fields);
                 }
             }
         }
     }
-    for (&(number, sink), (step, reached)) in &follower.sinks {
+    for ((number, sink), mark, way) in follower.sinks.iter() {
+        let (step, reached) = &**way;
         let trail = follower.trail(reached.0, Some((*step, &reached.1)));
-        let key = (number as usize, sink);
-        Summary::add(&mut summary.sinks, key, trail, &mut is_cut);
+        summary
+            .sinks
+            .put((number as usize, sink), mark, trail, fields);
     }
     for (&(number, input), (step, handover)) in &follower.given {
         let trail = match handover {
@@ -239,10 +258,9 @@ pub fn follow<'a>(
                 Trail::new(vec![(stop, Some(inside.clone()))])
             }
         };
-        let key = (number as usize, input);
-        Summary::add(&mut summary.given, key, trail, &mut is_cut);
+        summary.given.insert((number as usize, input), trail);
     }
-    summary.is_cut = is_cut;
+    summary.limit(fields);
     let hits = follower.hits.iter().map(|(&(step, sink), reached)| {
         let trail = follower.trail(reached.0, Some((step, &reached.1)));
         ((step, sink), trail)
@@ -303,24 +321,32 @@ impl<'a> Follower<'a> {
 
     // Marks
 
-    fn marks_of(&self, fact: &Fact, var: Var) -> Vec<(Label, TraceId)> {
-        let marks = fact
-            .marks
-            .range((var, Label::Source)..=(var, Label::Input(u32::MAX)));
-        marks.map(|(&(_, label), &trace)| (label, trace)).collect()
+    fn fields(&self) -> &'a Fields {
+        &self.sites.matcher.fields
     }
 
     /// The marks of a value, unless it is safe. `is_text` is set if it is about to
     /// become text, because `3` in a text is no longer a letter.
     fn read(&mut self, fact: &Fact, value: Value, is_text: bool) -> Marks {
-        let Value::In(var, node) = value else {
+        let Value::In(var, node, part) = value else {
             return Marks::new();
         };
-        let marks = self.marks_of(fact, var);
+        let marks: Vec<_> = fact
+            .marks
+            .of(var)
+            .map(|(mark, &trace)| (mark, trace))
+            .collect();
         if marks.is_empty() || self.is_safe(fact, value) || self.is_harmless(node, is_text) {
             return Marks::new();
         }
-        marks.into_iter().collect()
+        let mut found = Marks::new();
+        for (mark, trace) in marks {
+            if let Some(mark) = mark.read(part, self.fields()) {
+                let kept = *found.entry(mark).or_insert(trace);
+                self.meet(kept, trace);
+            }
+        }
+        found
     }
 
     fn read_all(&mut self, fact: &Fact, values: &[Value]) -> Marks {
@@ -333,8 +359,8 @@ impl<'a> Follower<'a> {
     }
 
     fn merge(&mut self, into: &mut Marks, other: &Marks) {
-        for (&label, &trace) in other {
-            let kept = *into.entry(label).or_insert(trace);
+        for (&mark, &trace) in other {
+            let kept = *into.entry(mark).or_insert(trace);
             self.meet(kept, trace);
         }
     }
@@ -380,7 +406,7 @@ impl<'a> Follower<'a> {
         let tree = &self.sites.file().tree;
         let mut value = value;
         for _ in 0..MAX_CALLS {
-            let Value::In(var, mut node) = value else {
+            let Value::In(var, mut node, _) = value else {
                 return None;
             };
             while let Kind::Borrow { value, .. }
@@ -410,24 +436,35 @@ impl<'a> Follower<'a> {
         self.sites.name(self.graph.step(step).node)
     }
 
-    /// Puts marks on a variable. With `stop`, this becomes a new step of the
-    /// route.
+    /// Puts marks on a variable, or on a part of it. With `stop`, this becomes a new
+    /// step of the route.
     fn mark(
         &mut self,
         fact: &mut Fact,
         step: StepId,
-        var: Var,
+        (var, part): (Var, Path),
         marks: &Marks,
         stop: Option<Stop>,
         inside: Option<&Trail>,
     ) {
-        for (&label, &before) in marks {
+        for (&mark, &before) in marks {
+            let mark = mark.inside(part);
             let trace = match stop {
-                Some(stop) => self.trace(step, var, label, Some(before), stop, inside),
+                Some(stop) => self.trace(step, var, mark, Some(before), stop, inside),
                 None => before,
             };
-            let kept = *fact.marks.entry((var, label)).or_insert(trace);
-            self.meet(kept, trace);
+            self.put(fact, var, mark, trace);
+        }
+    }
+
+    /// Adds a mark, and says whether it is new.
+    fn put(&mut self, fact: &mut Fact, var: Var, mark: Mark, trace: TraceId) -> bool {
+        match fact.marks.put(var, mark, trace, self.fields()) {
+            Some(kept) => {
+                self.meet(kept, trace);
+                false
+            }
+            None => true,
         }
     }
 
@@ -437,25 +474,24 @@ impl<'a> Follower<'a> {
         fact: &mut Fact,
         step: StepId,
         var: Var,
-        label: Label,
+        mark: Mark,
         stop: Stop,
         inside: Option<&Trail>,
     ) {
-        let trace = self.trace(step, var, label, None, stop, inside);
-        let kept = *fact.marks.entry((var, label)).or_insert(trace);
-        self.meet(kept, trace);
+        let trace = self.trace(step, var, mark, None, stop, inside);
+        self.put(fact, var, mark, trace);
     }
 
     fn trace(
         &mut self,
         step: StepId,
         var: Var,
-        label: Label,
+        mark: Mark,
         before: Option<TraceId>,
         stop: Stop,
         inside: Option<&Trail>,
     ) -> TraceId {
-        if let Some(&known) = self.first.get(&(step, var, label)) {
+        if let Some(&known) = self.first.get(&(step, var, mark)) {
             if let Some(before) = before {
                 self.meet(known, before);
             }
@@ -463,7 +499,7 @@ impl<'a> Follower<'a> {
             return known;
         }
         let new = self.new_trace(before, stop, inside);
-        self.first.insert((step, var, label), new);
+        self.first.insert((step, var, mark), new);
         new
     }
 
@@ -506,9 +542,7 @@ impl<'a> Follower<'a> {
     }
 
     fn clear(&self, fact: &mut Fact, var: Var) {
-        for (label, _) in self.marks_of(fact, var) {
-            fact.marks.remove(&(var, label));
-        }
+        fact.marks.clear(var);
         no_longer_safe(fact, var);
     }
 
@@ -521,7 +555,7 @@ impl<'a> Follower<'a> {
         let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
         let is_text = is_macro || self.name_of(id) == "to_string";
         let args = call.args.iter().map(|&arg| self.read(fact, arg, is_text));
-        let changes = call.changes.iter().map(|&(number, _)| number);
+        let changes = call.changes.iter().map(|change| change.argument);
         let changes = changes.filter(|number| !site.kept.contains(number));
         let given = CallInput {
             args: args.collect(),
@@ -536,7 +570,7 @@ impl<'a> Follower<'a> {
                 self.reach(id, marks, given.stop.place, None);
             }
         }
-        let mut came = CallOutput::default();
+        let mut came = CallOutput::new(self.fields());
         self.come_out(&mut came, &given, &site);
         self.hand_on(fact, id, node, call, &given);
         for passed in &site.passed {
@@ -553,20 +587,24 @@ impl<'a> Follower<'a> {
                 .sinks
                 .iter()
                 .filter_map(|&number| given.args.get(number));
-            let kept: HashSet<Label> = commands.flat_map(|marks| marks.keys().copied()).collect();
+            let kept = commands.flat_map(|marks| marks.keys().map(|mark| mark.vague()));
+            let kept: HashSet<Mark> = kept.collect();
             for (marks, ..) in &mut came.result {
-                marks.retain(|label, _| !kept.contains(label));
+                marks.retain(|mark, _| !kept.contains(&mark.vague()));
             }
         }
         for (marks, stop, inside) in &came.result {
-            self.mark(fact, id, call.to, marks, *stop, inside.as_ref());
+            let to = (call.to, Path::WHOLE);
+            self.mark(fact, id, to, marks, *stop, inside.as_ref());
         }
-        for (stop, inside) in &came.sources {
-            self.mark_new(fact, id, call.to, Label::Source, *stop, inside.as_ref());
+        for (at, stop, inside) in &came.sources {
+            let mark = Mark::new(Label::Source).inside(*at);
+            self.mark_new(fact, id, call.to, mark, *stop, inside.as_ref());
         }
         let shared = call.shared.iter().map(|change| (change, false));
         let changes = call.changes.iter().map(|change| (change, came.is_open));
-        for (&(number, var), is_open) in changes.chain(shared) {
+        for (change, is_open) in changes.chain(shared) {
+            let (number, var, part) = (change.argument, change.var, change.part);
             // Who knows what `mix(&mut name)` does to a name that was checked.
             if is_open || came.writable.contains(&number) || site.borrowed.contains(&number) {
                 no_longer_safe(fact, var);
@@ -574,18 +612,20 @@ impl<'a> Follower<'a> {
             for (marks, stop, inside) in came.changes.get(&number).into_iter().flatten() {
                 if !marks.is_empty() {
                     no_longer_safe(fact, var);
-                    self.mark(fact, id, var, marks, Some(*stop), inside.as_ref());
+                    self.mark(fact, id, (var, part), marks, Some(*stop), inside.as_ref());
                 }
             }
-            for inside in came.source_changes.get(&number).into_iter().flatten() {
+            for (at, inside) in came.source_changes.get(&number).into_iter().flatten() {
                 no_longer_safe(fact, var);
-                self.mark_new(fact, id, var, Label::Source, given.stop, Some(inside));
+                let mark = Mark::new(Label::Source).inside(*at).inside(part);
+                self.mark_new(fact, id, var, mark, given.stop, Some(inside));
             }
         }
     }
 
     /// Works out what comes out of a call.
     fn come_out(&self, came: &mut CallOutput, given: &CallInput, site: &Site) {
+        came.keeps_fields = site.keeps_fields;
         let all: Vec<usize> = (0..given.args.len()).collect();
         let guess = Stop {
             guess: Some(given.stop.place.node),
@@ -594,7 +634,7 @@ impl<'a> Follower<'a> {
         let shown = site.is_shown.then_some(given.stop);
         for output in &site.outputs {
             match output {
-                Output::Source => came.sources.push((given.stop, None)),
+                Output::Source => came.sources.push((Path::WHOLE, given.stop, None)),
                 Output::Only(from) => came.add(given, from, Some(given.stop)),
                 Output::Own(functions) | Output::Maybe(functions) => {
                     let has_result = matches!(output, Output::Own(_));
@@ -611,6 +651,9 @@ impl<'a> Follower<'a> {
                             }
                         }
                     }
+                }
+                Output::Library(Effect::Passes) if !site.places.is_empty() => {
+                    came.put(given, &site.places, shown);
                 }
                 Output::Library(Effect::Passes) => came.add(given, &all, shown),
                 Output::Library(Effect::Clean) => {}
@@ -649,11 +692,12 @@ impl<'a> Follower<'a> {
         }
         // The inputs of this function that each argument can be.
         let inputs_in = |value: &Value| -> Vec<u32> {
-            let &Value::In(var, _) = value else {
+            let &Value::In(var, _, part) = value else {
                 return Vec::new();
             };
-            let marks = self.marks_of(fact, var).into_iter();
-            let inputs = marks.filter_map(|(label, _)| match label {
+            let marks = fact.marks.of(var);
+            let marks = marks.filter_map(|(mark, _)| mark.read(part, self.fields()));
+            let inputs = marks.filter_map(|mark| match mark.label {
                 Label::Input(number) => Some(number),
                 Label::Source => None,
             });
@@ -670,7 +714,7 @@ impl<'a> Follower<'a> {
             let stop = Stop::at(self.place(node));
             self.new_trace(None, stop, None)
         });
-        let source = |number: usize| given.args[number].get(&Label::Source).copied();
+        let source = |number: usize| source_in(&given.args[number]);
         let mut add = |key, handover: &dyn Fn() -> Handover| {
             self.given.entry(key).or_insert_with(|| (id, handover()));
         };
@@ -742,7 +786,8 @@ impl<'a> Follower<'a> {
     ) {
         let mut others = Marks::new();
         for marks in &given.args {
-            self.merge(&mut others, marks);
+            // It can get any part of them.
+            self.merge(&mut others, &vague(marks));
         }
         let inputs = self
             .summaries_of(call)
@@ -765,15 +810,16 @@ impl<'a> Follower<'a> {
             let Some(trace) = self.handed(id, one) else {
                 continue;
             };
-            all.entry(Label::Source).or_insert(trace);
+            let source = Mark::new(Label::Source);
+            all.entry(source).or_insert(trace);
             match input {
                 Some(input) => {
                     let mut marks = others.clone();
-                    marks.entry(Label::Source).or_insert(trace);
+                    marks.entry(source).or_insert(trace);
                     handed.insert(input, marks);
                 }
                 None => {
-                    others.entry(Label::Source).or_insert(trace);
+                    others.entry(source).or_insert(trace);
                 }
             }
         }
@@ -784,7 +830,7 @@ impl<'a> Follower<'a> {
         }
         for output in &passed.outputs {
             match output {
-                Output::Source => came.sources.push((here, None)),
+                Output::Source => came.sources.push((Path::WHOLE, here, None)),
                 Output::Own(functions) | Output::Maybe(functions) => {
                     let has_result = matches!(output, Output::Own(_));
                     for &function in functions {
@@ -808,33 +854,35 @@ impl<'a> Follower<'a> {
     /// Marked data gets to a sink. `inside` is how that goes on in the function
     /// that is called.
     fn reach(&mut self, id: StepId, marks: &Marks, sink: Place, inside: Option<&Trail>) {
-        for (&label, &trace) in marks {
+        for (&Mark { label, from, .. }, &trace) in marks {
             let hash = self.traces[trace as usize].hash;
             let key = (self.graph.step(id).node, sink, hash);
             let known = match label {
                 Label::Source => {
                     let same = self.hits.get(&(id, sink));
                     let copy = || self.hits.get(&(*self.seen.get(&key)?, sink));
-                    same.or_else(copy)
-                }
-                Label::Input(number) => self.sinks.get(&(number, sink)).map(|(_, known)| known),
-            };
-            if let Some((known, shown)) = known {
-                let (known, shown) = (*known, shown.as_ref().map(Trail::id));
-                self.meet(known, trace);
-                self.meet_inside(known, shown, inside);
-                continue;
-            }
-            let reached = (trace, inside.cloned());
-            match label {
-                Label::Source if self.hits.len() == MAX_HITS => self.is_cut = true,
-                Label::Source => {
-                    self.hits.insert((id, sink), reached);
-                    self.seen.insert(key, id);
+                    let known = same.or_else(copy);
+                    known.map(|(known, inside)| (*known, inside.as_ref().map(Trail::id)))
                 }
                 Label::Input(number) => {
-                    self.sinks.insert((number, sink), (id, reached));
+                    let mark = Mark::new(Label::Source).inside(from);
+                    let way = Rc::new((id, (trace, inside.cloned())));
+                    let known = self.sinks.put((number, sink), mark, way, self.fields());
+                    let Some(known) = known else {
+                        continue;
+                    };
+                    let (known, inside) = &known.1;
+                    Some((*known, inside.as_ref().map(Trail::id)))
                 }
+            };
+            if let Some((known, shown)) = known {
+                self.meet(known, trace);
+                self.meet_inside(known, shown, inside);
+            } else if self.hits.len() == MAX_HITS {
+                self.is_cut = true;
+            } else {
+                self.hits.insert((id, sink), (trace, inside.cloned()));
+                self.seen.insert(key, id);
             }
         }
     }
@@ -844,7 +892,7 @@ impl<'a> Follower<'a> {
     fn is_about_the_answer(&self, tested: Value, check: StepId) -> bool {
         let answer = self.sites.type_of(self.graph.step(check).node);
         let has_bool = answer.is_some_and(|ty| ty.args.first().is_some_and(is_bool));
-        let Value::In(_, node) = tested else {
+        let Value::In(_, node, _) = tested else {
             return !has_bool;
         };
         !has_bool || self.sites.type_of(node).is_some_and(|ty| is_bool(&ty))
@@ -867,7 +915,7 @@ impl<'a> Follower<'a> {
             let Action::Call(call) = &self.graph.step(step).action else {
                 return None;
             };
-            let Some(&Value::In(next, _)) = call.args.first() else {
+            let Some(&Value::In(next, ..)) = call.args.first() else {
                 return None;
             };
             var = next;
@@ -887,16 +935,31 @@ struct CallInput<'a> {
     stop: Stop,
 }
 
+/// The same marks for something that can look different.
+fn vague(marks: &Marks) -> Marks {
+    let marks = marks.iter();
+    marks.map(|(mark, &trace)| (mark.vague(), trace)).collect()
+}
+
+/// Untrusted data anywhere in a value.
+fn source_in(marks: &Marks) -> Option<TraceId> {
+    let mut marks = marks.iter();
+    let found = marks.find(|(mark, _)| mark.label == Label::Source);
+    found.map(|(_, &trace)| trace)
+}
+
 /// What comes out of one call.
-#[derive(Default)]
-struct CallOutput {
+struct CallOutput<'a> {
+    fields: &'a Fields,
+    /// Whether the result has the same fields as what goes in.
+    keeps_fields: bool,
     /// Marks of the result, with the step to show and what happens in it.
     result: Vec<(Marks, Option<Stop>, Option<Trail>)>,
-    /// Where the result is untrusted, whatever goes in.
-    sources: Vec<(Stop, Option<Trail>)>,
+    /// The parts of the result that are untrusted, whatever goes in.
+    sources: Vec<(Path, Stop, Option<Trail>)>,
     /// Marks of the arguments that are changed, by number.
     changes: HashMap<usize, Vec<(Marks, Stop, Option<Trail>)>>,
-    source_changes: HashMap<usize, Vec<Trail>>,
+    source_changes: HashMap<usize, Vec<(Path, Trail)>>,
     /// Sinks in the function that is called.
     sinks: Vec<(Marks, Place, Trail)>,
     /// Pairs of traces that lead to the same place. See [`Follower::meet`].
@@ -907,16 +970,46 @@ struct CallOutput {
     is_open: bool,
 }
 
-impl CallOutput {
+impl<'a> CallOutput<'a> {
+    fn new(fields: &'a Fields) -> Self {
+        CallOutput {
+            fields,
+            keeps_fields: false,
+            result: Vec::new(),
+            sources: Vec::new(),
+            changes: HashMap::new(),
+            source_changes: HashMap::new(),
+            sinks: Vec::new(),
+            met: Vec::new(),
+            writable: HashSet::new(),
+            is_open: false,
+        }
+    }
+
+    /// Each argument gets its own place in the result.
+    fn put(&mut self, given: &CallInput, places: &[Path], shown: Option<Stop>) {
+        for (marks, &place) in given.args.iter().zip(places) {
+            let marks = marks.iter().map(|(mark, &trace)| match place.is_vague() {
+                true => (mark.vague(), trace),
+                false => (mark.inside(place), trace),
+            });
+            self.result.push((marks.collect(), shown, None));
+        }
+    }
+
     /// The arguments `from` reach the result, and any argument that the call can
     /// change.
     fn add(&mut self, given: &CallInput, from: &[usize], shown: Option<Stop>) {
         // For each mark, the first two arguments that have it. One of them is
         // not the argument that is changed.
-        let mut holders: BTreeMap<Label, Vec<(usize, TraceId)>> = BTreeMap::new();
+        let mut holders: BTreeMap<Mark, Vec<(usize, TraceId)>> = BTreeMap::new();
         for &number in from {
-            for (&label, &trace) in given.args.get(number).into_iter().flatten() {
-                let holders = holders.entry(label).or_default();
+            for (&mark, &trace) in given.args.get(number).into_iter().flatten() {
+                let mark = match self.keeps_fields {
+                    true => mark,
+                    false => mark.vague(),
+                };
+                let holders = holders.entry(mark).or_default();
                 if let Some(&(_, first)) = holders.first() {
                     self.met.push((first, trace));
                 }
@@ -925,12 +1018,12 @@ impl CallOutput {
                 }
             }
         }
-        let first = holders.iter().map(|(&label, all)| (label, all[0].1));
+        let first = holders.iter().map(|(&mark, all)| (mark, all[0].1));
         self.result.push((first.collect(), shown, None));
         for &to in &given.changes {
-            let others = holders.iter().filter_map(|(&label, all)| {
+            let others = holders.iter().filter_map(|(&mark, all)| {
                 let other = all.iter().find(|(number, _)| *number != to)?;
-                Some((label, other.1))
+                Some((mark, other.1))
             });
             let stop = shown.unwrap_or(given.stop);
             let change = (others.collect(), stop, None);
@@ -947,29 +1040,44 @@ impl CallOutput {
         stop: Stop,
         has_result: bool,
     ) {
-        let marks = |number: u32| marks(number as usize).cloned().unwrap_or_default();
-        for (&label, trail) in &summary.result {
+        // What is in the part `from` of an input, and goes to the part `at`.
+        let fields = self.fields;
+        let marks = |number: usize, from: Path, at: Path| {
+            let mut found = Marks::new();
+            for (mark, &trace) in marks(number).into_iter().flatten() {
+                if let Some(mark) = mark.read(from, fields) {
+                    found.entry(mark.inside(at)).or_insert(trace);
+                }
+            }
+            found
+        };
+        for (_, Mark { label, from, at }, trail) in summary.result.iter() {
             let trail = trail.clone();
             match label {
-                Label::Source => self.sources.push((stop, Some(trail))),
+                Label::Source => self.sources.push((at, stop, Some(trail))),
                 Label::Input(_) if !has_result => {}
-                Label::Input(from) => self.result.push((marks(from), Some(stop), Some(trail))),
+                Label::Input(number) => {
+                    let marks = marks(number as usize, from, at);
+                    self.result.push((marks, Some(stop), Some(trail)));
+                }
             }
         }
-        for (&(label, to), trail) in &summary.changes {
+        for (to, Mark { label, from, at }, trail) in summary.changes.iter() {
             match label {
                 Label::Source => {
                     let known = self.source_changes.entry(to).or_default();
-                    known.push(trail.clone());
+                    known.push((at, trail.clone()));
                 }
-                Label::Input(from) => {
-                    let change = (marks(from), stop, Some(trail.clone()));
+                Label::Input(number) => {
+                    let marks = marks(number as usize, from, at);
+                    let change = (marks, stop, Some(trail.clone()));
                     self.changes.entry(to).or_default().push(change);
                 }
             }
         }
-        for (&(input, sink), trail) in &summary.sinks {
-            self.sinks.push((marks(input as u32), sink, trail.clone()));
+        for ((input, sink), mark, trail) in summary.sinks.iter() {
+            let marks = marks(input, mark.at, Path::WHOLE);
+            self.sinks.push((marks, sink, trail.clone()));
         }
         self.writable.extend(&summary.writable);
     }
@@ -1004,31 +1112,41 @@ impl Analysis for Follower<'_> {
                     true => Label::Source,
                     false => Label::Input(number as u32),
                 };
-                self.mark_new(fact, id, var, label, stop, None);
+                self.mark_new(fact, id, var, Mark::new(label), stop, None);
             }
             Action::Set(var, from) => {
                 let marks = self.read_all(fact, from);
                 self.clear(fact, *var);
                 // A value without a name is no step of its own.
                 let shown = graph.var(*var).is_named.then_some(stop);
-                self.mark(fact, id, *var, &marks, shown, None);
+                self.mark(fact, id, (*var, Path::WHOLE), &marks, shown, None);
                 if is_source {
-                    self.mark_new(fact, id, *var, Label::Source, stop, None);
+                    self.mark_new(fact, id, *var, Mark::new(Label::Source), stop, None);
                 }
             }
-            Action::Add(var, from) => {
+            Action::Make(var, parts) => {
+                let parts = parts.iter();
+                let parts: Vec<_> = parts
+                    .map(|&(at, value)| (at, self.read(fact, value, false)))
+                    .collect();
+                self.clear(fact, *var);
+                for (at, marks) in parts {
+                    self.mark(fact, id, (*var, at), &marks, None, None);
+                }
+            }
+            Action::Add(var, part, from) => {
                 let marks = self.read(fact, *from, false);
                 if !marks.is_empty() {
                     no_longer_safe(fact, *var);
                 }
                 let shown = graph.var(*var).is_named.then_some(stop);
-                self.mark(fact, id, *var, &marks, shown, None);
+                self.mark(fact, id, (*var, *part), &marks, shown, None);
             }
             Action::Call(call) => self.call(fact, id, step.node, call),
             &Action::Given(var, handed) => {
                 if let Some(trace) = self.handed(id, handed) {
-                    let marks = Marks::from([(Label::Source, trace)]);
-                    self.mark(fact, id, var, &marks, None, None);
+                    let marks = Marks::from([(Mark::new(Label::Source), trace)]);
+                    self.mark(fact, id, (var, Path::WHOLE), &marks, None, None);
                 }
             }
         }
@@ -1037,12 +1155,8 @@ impl Analysis for Follower<'_> {
 
     fn join(&mut self, into: &mut Fact, other: Fact) -> bool {
         let mut is_new = false;
-        for (key, trace) in other.marks {
-            let kept = *into.marks.entry(key).or_insert_with(|| {
-                is_new = true;
-                trace
-            });
-            self.meet(kept, trace);
+        for (var, mark, &trace) in other.marks.iter() {
+            is_new |= self.put(into, var, mark, trace);
         }
         let before = into.safe.len();
         into.safe.retain(|safe| other.safe.contains(safe));
@@ -1068,7 +1182,7 @@ impl Analysis for Follower<'_> {
         if !fact.known.branch(self.sites, test) {
             return false;
         }
-        if let Value::In(var, _) = test.value
+        if let Value::In(var, ..) = test.value
             && let Some((step, is_yes)) = self.check_behind(var)
             && is_yes == test.yes
             && self.is_about_the_answer(test.value, step)

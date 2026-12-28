@@ -1,12 +1,13 @@
 //! Cuts a function into simple steps.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId};
 
+use crate::fields::{Fields, Meeting, Path};
 use crate::graph::{
-    Action, Arrow, Block, Call, Graph, Handed, Step, StepId, Test, Value, Var, Variable,
+    Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var, Variable,
 };
 use crate::library;
 use crate::shared::SharedTypes;
@@ -27,12 +28,18 @@ const MAX_TARGETS: usize = 20;
 
 impl Graph {
     /// Makes the graph of a function. Gives `None` if it is far too long.
-    pub fn of(project: &Project, shared_types: &SharedTypes, function: Place) -> Option<Graph> {
+    pub fn of(
+        project: &Project,
+        fields: &Fields,
+        shared_types: &SharedTypes,
+        function: Place,
+    ) -> Option<Graph> {
         let file_id = function.file;
         let file = project.file(file_id);
         let function = function.node;
         let mut builder = Builder {
             project,
+            fields,
             shared_types,
             file_id,
             file,
@@ -49,6 +56,7 @@ impl Graph {
             late: Some(Vec::new()),
             values: 0,
             is_cut: false,
+            same_fields: HashSet::new(),
         };
         let result = builder.new_value();
         if let Kind::Function { params, body, .. } = file.tree.kind(function) {
@@ -93,9 +101,53 @@ struct Note {
     /// `list: &mut Vec<u8>`.
     belongs_to_caller: bool,
     /// What it points to, as in `let r = &mut name`.
-    targets: Vec<Var>,
+    targets: Vec<Link>,
     /// What it may be a part of, as in `let first = list.get_mut(0)`.
-    owner: Option<Var>,
+    owner: Option<Link>,
+}
+
+/// Another place that changes with a variable, or with a part of it. After
+/// `let w = Worker { list: &mut user.names }`, that is so for `w.list` and
+/// `user.names`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Link {
+    /// The part of the variable.
+    at: Path,
+    /// The other variable, and the part of that.
+    to: Var,
+    part: Path,
+}
+
+impl Link {
+    /// Both are the same as a whole.
+    fn whole(to: Var) -> Self {
+        Link {
+            at: Path::WHOLE,
+            to,
+            part: Path::WHOLE,
+        }
+    }
+
+    /// The same for somebody who only has a part of the variable.
+    fn read(self, part: Path, fields: &Fields) -> Option<Link> {
+        match fields.meet(self.at, part) {
+            Meeting::Apart => None,
+            Meeting::Together(rest, beyond) => Some(Link {
+                at: rest.all_of_it(),
+                to: self.to,
+                part: self.part.then(beyond),
+            }),
+        }
+    }
+
+    /// The same for something that is made of it, but can look different.
+    fn vague(self) -> Self {
+        Link {
+            at: Path::WHOLE,
+            to: self.to,
+            part: self.part.then(Path::VAGUE),
+        }
+    }
 }
 
 /// Something that `break`, `continue`, `return` or `?` can leave.
@@ -112,6 +164,7 @@ struct Exit<'a> {
 
 struct Builder<'a> {
     project: &'a Project,
+    fields: &'a Fields,
     shared_types: &'a SharedTypes,
     file_id: FileId,
     file: &'a File,
@@ -135,6 +188,8 @@ struct Builder<'a> {
     /// How many values there are in all steps.
     values: usize,
     is_cut: bool,
+    /// See [`Graph::keeps_fields`].
+    same_fields: HashSet<NodeId>,
 }
 
 /// Code that a function starts, and that shares a value with what comes after it.
@@ -192,6 +247,7 @@ impl<'a> Builder<'a> {
     fn step(&mut self, node: NodeId, action: Action) -> StepId {
         self.values += match &action {
             Action::Set(_, from) => from.len(),
+            Action::Make(_, parts) => parts.len(),
             Action::Call(call) => call.args.len() + call.changes.len() + call.shared.len(),
             _ => 0,
         };
@@ -215,14 +271,14 @@ impl<'a> Builder<'a> {
 
     fn set(&mut self, node: NodeId, var: Var, from: Vec<Value>) {
         for &value in &from {
-            self.point(var, value);
+            self.point(var, Path::WHOLE, value);
         }
         self.step(node, Action::Set(var, from));
     }
 
     fn add(&mut self, node: NodeId, var: Var, from: Value) {
-        self.point(var, from);
-        self.step(node, Action::Add(var, from));
+        self.point(var, Path::WHOLE, from);
+        self.step(node, Action::Add(var, Path::WHOLE, from));
     }
 
     // Variables
@@ -270,7 +326,101 @@ impl<'a> Builder<'a> {
         }
         let var = self.new_value();
         self.set(node, var, parts);
-        Value::In(var, node)
+        Value::In(var, node, Path::WHOLE)
+    }
+
+    /// The same for something that we cannot tell the parts of, such as `a + b`.
+    fn mixed(&mut self, node: NodeId, parts: Vec<Value>) -> Value {
+        let parts = parts.into_iter().map(|part| part.part(Path::VAGUE));
+        let parts = parts.collect();
+        self.made_of(node, parts)
+    }
+
+    /// Makes a struct or a tuple from its parts.
+    fn make(&mut self, node: NodeId, parts: Vec<(Path, Value)>) -> Value {
+        if parts
+            .iter()
+            .all(|(_, part)| matches!(part, Value::Fixed(_)))
+        {
+            return FIXED;
+        }
+        let var = self.new_value();
+        for &(at, value) in &parts {
+            self.point(var, at, value);
+        }
+        self.step(node, Action::Make(var, parts));
+        Value::In(var, node, Path::WHOLE)
+    }
+
+    /// Whether a value turns into something else by itself, as a type with a `Deref` or
+    /// `Future` of your own does.
+    fn is_changing(&self, node: NodeId) -> bool {
+        self.fields.has_changing_types() && {
+            let place = Place {
+                file: self.file_id,
+                node,
+            };
+            let ty = self.project.type_of(place);
+            ty.is_some_and(|ty| ty.with_target().any(|ty| self.fields.is_changing(&ty.name)))
+        }
+    }
+
+    /// Whether the result of a call has the same fields as what goes in, as in
+    /// `pair.clone()` or `Some(pair)`.
+    fn keeps_fields(&self, call: NodeId) -> bool {
+        match *self.tree.kind(call) {
+            Kind::MethodCall {
+                receiver, method, ..
+            } => {
+                let name = self.text(method);
+                library::keeps_fields(name)
+                    && !self.project.calls().is_added(name)
+                    && !(name == "collect" && self.project.calls().is_added("from_iter"))
+                    && !self.is_changing(receiver)
+            }
+            Kind::Call { callee, .. } => self.is_wrapper(callee),
+            Kind::Macro { path, .. } => {
+                let name = library::macro_name(self.project, self.file, path);
+                matches!(name, Some("dbg" | "vec"))
+            }
+            _ => false,
+        }
+    }
+
+    /// The part that some code writes to. The type can tell which others are apart from
+    /// it. `code` is what reads it.
+    fn typed(&self, code: NodeId, part: Path) -> Path {
+        let mut fields = Vec::new();
+        let mut node = code;
+        loop {
+            node = match self.tree.kind(node) {
+                Kind::Field { of, name } => {
+                    fields.push((*of, self.text(*name)));
+                    *of
+                }
+                Kind::Borrow { value, .. }
+                | Kind::Await { value }
+                | Kind::Cast { value, .. }
+                | Kind::OrReturn { value }
+                | Kind::Unary { value, .. } => *value,
+                _ => break,
+            };
+        }
+        let is_unsure = fields.iter().any(|(_, name)| self.fields.is_unsure(name));
+        if part.is_vague() || fields.len() > part.parts().len() || !is_unsure {
+            return part;
+        }
+        let parts = fields.iter().rev().flat_map(|&(of, name)| {
+            let place = Place {
+                file: self.file_id,
+                node: of,
+            };
+            let ty = self.project.type_of(place);
+            let types = ty.iter().flat_map(|ty| ty.with_target()).map(|ty| &ty.name);
+            self.fields.part_of(types, name).parts().to_vec()
+        });
+        let parts: Vec<_> = parts.collect();
+        part.ending_with(&parts)
     }
 
     /// Whether some code is `&mut name`, also as a pointer.
@@ -283,26 +433,35 @@ impl<'a> Builder<'a> {
     }
 
     /// What a value lets others change, such as `name` for `&mut name`.
-    fn targets(&self, value: Value) -> Vec<Var> {
-        let Value::In(var, node) = value else {
+    fn targets(&self, value: Value) -> Vec<Link> {
+        let Value::In(var, node, part) = value else {
             return Vec::new();
         };
+        let own = || Link {
+            part: self.typed(node, part),
+            ..Link::whole(var)
+        };
         if self.is_borrowed(node) {
-            return vec![var];
+            return vec![own()];
         }
         let note = &self.notes[var.0 as usize];
-        let own = note.is_shared.then_some(var);
-        note.targets.iter().copied().chain(own).collect()
+        let targets = note.targets.iter();
+        let targets = targets.filter_map(|link| link.read(part, self.fields));
+        targets.chain(note.is_shared.then(own)).collect()
     }
 
     /// The input or variable that a value without `&mut` is a reference to.
-    fn owner_of(&self, value: Value) -> Option<Var> {
-        let Value::In(var, _) = value else {
+    fn owner_of(&self, value: Value) -> Option<Link> {
+        let Value::In(var, node, part) = value else {
             return None;
         };
-        let is_input = self.notes[var.0 as usize].belongs_to_caller;
-        let owner = self.notes[var.0 as usize].owner;
-        owner.or(is_input.then_some(var))
+        let note = &self.notes[var.0 as usize];
+        let owner = note.owner.and_then(|link| link.read(part, self.fields));
+        let own = || Link {
+            part: self.typed(node, part),
+            ..Link::whole(var)
+        };
+        owner.or_else(|| note.belongs_to_caller.then(own))
     }
 
     /// Whether a value is made of others that are moved into it, as in
@@ -326,19 +485,30 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Notes that a variable now has a value, so writing to it can change more.
-    fn point(&mut self, var: Var, value: Value) {
+    /// Notes that a variable now has a value in it, so writing to it can change more.
+    /// `at` says which part of it that is.
+    fn point(&mut self, var: Var, at: Path, value: Value) {
         let targets = self.targets(value);
-        self.point_to(var, targets.clone());
-        let Value::In(from, node) = value else {
+        let links = targets.iter().map(|link| Link {
+            at: at.then(link.at).all_of_it(),
+            ..*link
+        });
+        let links = links.collect();
+        self.point_to(var, links);
+        let Value::In(from, node, _) = value else {
             return;
         };
         // After `let b = a.clone()` for an `Arc<Mutex<A>>`, both are the same. After
         // `let b = Worker { a }`, what goes into `a` also gets into `b`.
         if self.name_of(node).is_some_and(library::is_same_place) || self.takes_in(node) {
             for target in targets {
-                if self.note(target).is_shared {
-                    self.point_to(target, vec![var]);
+                if self.note(target.to).is_shared {
+                    let back = Link {
+                        at: target.part.all_of_it(),
+                        to: var,
+                        part: at.then(target.at),
+                    };
+                    self.point_to(target.to, vec![back]);
                 }
             }
         }
@@ -348,14 +518,18 @@ impl<'a> Builder<'a> {
             && !self.is_a_part(value);
         if from != var && !is_copy {
             let owner = self.owner_of(value);
+            let owner = owner.filter(|owner| owner.to != var).map(|owner| Link {
+                at: at.then(owner.at).all_of_it(),
+                ..owner
+            });
             let own = &mut self.note(var).owner;
-            *own = owner.filter(|&owner| owner != var).or(*own);
+            *own = owner.or(*own);
         }
     }
 
     /// Whether a value is still in what it came from, and not a copy.
     fn is_a_part(&self, value: Value) -> bool {
-        let Value::In(_, mut node) = value else {
+        let Value::In(_, mut node, _) = value else {
             return false;
         };
         let mut has_method = false;
@@ -384,10 +558,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn point_to(&mut self, var: Var, targets: Vec<Var>) {
+    fn point_to(&mut self, var: Var, targets: Vec<Link>) {
         for target in targets {
             let known = &mut self.notes[var.0 as usize].targets;
-            if target == var || known.contains(&target) {
+            if target.to == var || known.contains(&target) {
                 continue;
             }
             match known.len() < MAX_TARGETS {
@@ -397,24 +571,28 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The variables that change if somebody writes to a value.
-    fn behind(&mut self, value: Value, is_borrowed: bool) -> Vec<Var> {
-        let Value::In(var, _) = value else {
+    /// The variables that change if somebody writes to a value, each with the part that
+    /// does.
+    fn behind(&mut self, value: Value, is_borrowed: bool) -> Vec<(Var, Path)> {
+        let Value::In(var, node, part) = value else {
             return Vec::new();
         };
+        let part = self.typed(node, part);
         let is_input = self.notes[var.0 as usize].belongs_to_caller;
         let note = self.note(var);
         let is_direct = is_borrowed || is_input || note.is_mutable || note.is_shared;
-        let mut found: Vec<Var> = is_direct.then_some(var).into_iter().collect();
-        let mut seen = BTreeSet::from([var]);
-        let mut todo = vec![var];
-        while let Some(var) = todo.pop() {
+        let mut found: Vec<(Var, Path)> = is_direct.then_some((var, part)).into_iter().collect();
+        let mut seen = BTreeSet::from([(var, part)]);
+        let mut todo = vec![(var, part)];
+        while let Some((var, part)) = todo.pop() {
             let note = &self.notes[var.0 as usize];
-            for &next in note.targets.iter().chain(&note.owner) {
+            let links = note.targets.iter().chain(&note.owner);
+            for link in links.filter_map(|link| link.read(part, self.fields)) {
                 if found.len() == MAX_TARGETS {
                     self.is_cut = true;
                     return found;
                 }
+                let next = (link.to, link.part);
                 if seen.insert(next) {
                     found.push(next);
                     todo.push(next);
@@ -422,6 +600,17 @@ impl<'a> Builder<'a> {
             }
         }
         found
+    }
+
+    /// What a call can change through one of its arguments.
+    fn changes(&mut self, argument: usize, value: Value, is_borrowed: bool) -> Vec<Change> {
+        let behind = self.behind(value, is_borrowed);
+        let changes = behind.into_iter().map(|(var, part)| Change {
+            argument,
+            var,
+            part: part.all_of_it(),
+        });
+        changes.collect()
     }
 
     // Inputs and patterns
@@ -446,10 +635,10 @@ impl<'a> Builder<'a> {
         }
         if !is_sure {
             // It is not known to be `true` or `false`.
-            self.step(param, Action::Add(input, FIXED));
+            self.step(param, Action::Add(input, Path::WHOLE, FIXED));
         }
         if var.is_none() {
-            self.bind(param, pattern, Value::In(input, param));
+            self.bind(param, pattern, Value::In(input, param, Path::WHOLE));
         }
     }
 
@@ -493,10 +682,14 @@ impl<'a> Builder<'a> {
         match self.tree.kind(pattern) {
             Kind::Binding { inner, .. } => {
                 if let Some(var) = self.variable(pattern) {
-                    if let Value::In(from, _) = value
+                    if let Value::In(from, _, part) = value
                         && self.is_ref_mut(pattern)
                     {
-                        self.point_to(var, vec![from]);
+                        let link = Link {
+                            part,
+                            ..Link::whole(from)
+                        };
+                        self.point_to(var, vec![link]);
                     }
                     self.set(step, var, vec![value]);
                 }
@@ -504,14 +697,56 @@ impl<'a> Builder<'a> {
                     self.bind(step, *inner, value);
                 }
             }
-            Kind::Pattern { parts, .. } | Kind::AnyOf { options: parts } => {
-                for &part in parts {
+            Kind::AnyOf { options } => {
+                for &option in options {
+                    self.bind(step, option, value);
+                }
+            }
+            Kind::Pattern { path, parts } => {
+                let is_apart = self.takes_apart(pattern, *path, parts);
+                let mut is_after_rest = false;
+                for (number, &part) in parts.iter().enumerate() {
+                    is_after_rest |= self.text(self.tree.node(part).span) == "..";
+                    let value = match self.tree.kind(part) {
+                        Kind::Named { .. } => value,
+                        _ => match is_apart {
+                            Some(false) => value,
+                            Some(true) if !is_after_rest => {
+                                value.part(self.fields.part(&number.to_string()))
+                            }
+                            _ => value.part(Path::VAGUE),
+                        },
+                    };
                     self.bind(step, part, value);
                 }
             }
-            Kind::Named { value: part, .. } => self.bind(step, *part, value),
+            Kind::Named { name, value: part } => {
+                let value = value.part(self.fields.part(self.text(*name)));
+                self.bind(step, *part, value);
+            }
             _ => {}
         }
+    }
+
+    /// Whether a pattern gives the fields `0`, `1` and so on. `None` if we do not know,
+    /// and `false` for `Some(x)` or `[a, b]`, because `x` is like the whole value to us.
+    fn takes_apart(&self, pattern: NodeId, path: Option<NodeId>, parts: &[NodeId]) -> Option<bool> {
+        let Some(path) = path else {
+            let is_tuple = self.is_tuple(pattern);
+            return Some(is_tuple);
+        };
+        let names = self.file.names.globals(path);
+        if names.iter().any(|name| self.project.is_own(name)) {
+            return Some(true);
+        }
+        // `Json(user)` of a library.
+        (!names.is_empty() && parts.len() == 1).then_some(false)
+    }
+
+    /// Whether this is `(a, b)`, and not `[a, b]` or `(a)`.
+    fn is_tuple(&self, node: NodeId) -> bool {
+        let text = self.text(self.tree.node(node).span);
+        text.starts_with('(') && text.contains(',')
     }
 
     /// Whether a variable is made with `ref mut name`.
@@ -581,7 +816,7 @@ impl<'a> Builder<'a> {
                 self.is_cut |= ends.len() > MAX_TARGETS;
                 ends.truncate(MAX_TARGETS);
                 for &end in &ends {
-                    self.point_to(end, ends.clone());
+                    self.point_to(end, ends.iter().copied().map(Link::whole).collect());
                     self.note(end).is_shared = true;
                 }
             }
@@ -748,7 +983,7 @@ impl<'a> Builder<'a> {
     fn value_of(&mut self, node: NodeId) -> Value {
         match self.tree.kind(node) {
             Kind::Path { .. } => match self.variable(node) {
-                Some(var) => Value::In(var, node),
+                Some(var) => Value::In(var, node, Path::WHOLE),
                 None => FIXED,
             },
             Kind::Literal(Literal::Bool) => {
@@ -757,18 +992,25 @@ impl<'a> Builder<'a> {
             Kind::Literal(_) => FIXED,
 
             // The same value in another form.
-            Kind::Field { of: value, .. }
-            | Kind::Await { value }
-            | Kind::Borrow { value, .. }
-            | Kind::Cast { value, .. } => self.same(node, *value),
+            Kind::Field { of, name } => {
+                let part = self.fields.part(self.text(*name));
+                self.same(node, *of).part(part)
+            }
+            Kind::Await { value } => {
+                let awaited = self.same(node, *value);
+                self.unless_changing(*value, awaited)
+            }
+            Kind::Borrow { value, .. } | Kind::Cast { value, .. } => self.same(node, *value),
             Kind::Named { value, .. } => self.value(*value),
             Kind::Index { of, index } => {
-                let value = self.same(node, *of);
+                // For a map, that is only the second part of each pair.
+                let value = self.same(node, *of).part(Path::VAGUE);
                 self.value(*index);
                 value
             }
             Kind::Unary { op, value } => match (self.text(*op), self.same(node, *value)) {
                 ("!", Value::Fixed(known)) => Value::Fixed(known.map(|known| !known)),
+                ("*", pointed) => self.unless_changing(*value, pointed),
                 (_, value) => value,
             },
 
@@ -776,12 +1018,35 @@ impl<'a> Builder<'a> {
             Kind::Binary { op, left, right } => self.binary(node, self.text(*op), *left, *right),
             Kind::List { items } => {
                 let parts = self.values(items);
-                self.made_of(node, parts)
+                if !self.is_tuple(node) {
+                    return self.made_of(node, parts);
+                }
+                let count = parts.len();
+                let parts = parts.into_iter().enumerate();
+                let parts = parts.map(|(number, part)| {
+                    let at = self.fields.in_tuple(number, count);
+                    // Only the first few have a place of their own.
+                    match at.is_vague() {
+                        true => (Path::WHOLE, part.part(Path::VAGUE)),
+                        false => (at, part),
+                    }
+                });
+                let parts = parts.collect();
+                self.make(node, parts)
             }
-            Kind::New { fields, base, .. } => {
-                let mut parts = self.values(fields);
-                parts.extend(base.map(|base| self.value(base)));
-                self.made_of(node, parts)
+            Kind::New { ty, fields, base } => {
+                let types = self.file.names.globals(*ty);
+                let mut parts = Vec::new();
+                for &field in fields {
+                    let name = match self.tree.kind(field) {
+                        Kind::Named { name, .. } => self.text(*name),
+                        _ => "",
+                    };
+                    let at = self.fields.part_of(types.iter(), name);
+                    parts.push((at.all_of_it(), self.value(field)));
+                }
+                parts.extend(base.map(|base| (Path::WHOLE, self.value(base))));
+                self.make(node, parts)
             }
             Kind::Call { callee, args } => self.call(node, *callee, args),
             Kind::MethodCall { receiver, args, .. } => self.method_call(node, *receiver, args),
@@ -820,7 +1085,8 @@ impl<'a> Builder<'a> {
                 over,
                 body,
             } => {
-                let head = Head::For(*pattern, self.value(*over));
+                let all = self.value(*over);
+                let head = Head::For(*pattern, self.unless_changing(*over, all));
                 self.repeat(node, *label, *body, Some(head))
             }
             Kind::OrReturn { value } => {
@@ -829,10 +1095,7 @@ impl<'a> Builder<'a> {
                 // An error is not data, so it does not count as a result.
                 self.go(leave, Some(Test { value, yes: false }));
                 self.split(Some(Test { value, yes: true }));
-                match value {
-                    Value::In(var, _) => Value::In(var, node),
-                    fixed => fixed,
-                }
+                value.read_at(node).unwrap_or(FIXED)
             }
             Kind::Return { value } => {
                 self.jump(node, None, *value, |exit| exit.is_function);
@@ -885,7 +1148,7 @@ impl<'a> Builder<'a> {
                 let parts = self.values(children);
                 match parts[..] {
                     [value] => value,
-                    _ => self.made_of(node, parts),
+                    _ => self.mixed(node, parts),
                 }
             }
             // Something defined in a function is not run there.
@@ -895,9 +1158,15 @@ impl<'a> Builder<'a> {
 
     /// A value that comes from another without a step, such as `a.b` from `a`.
     fn same(&mut self, node: NodeId, from: NodeId) -> Value {
-        match self.value(from) {
-            Value::In(var, _) => Value::In(var, node),
-            fixed => fixed,
+        self.value(from).read_at(node).unwrap_or(FIXED)
+    }
+
+    /// Forgets what the parts of a value are, if its type turns into something else by
+    /// itself. `code` is the value before that.
+    fn unless_changing(&self, code: NodeId, value: Value) -> Value {
+        match self.is_changing(code) {
+            true => value.part(Path::VAGUE),
+            false => value,
         }
     }
 
@@ -913,7 +1182,7 @@ impl<'a> Builder<'a> {
         let parts = vec![self.value(left), self.value(right)];
         match op {
             "==" | "!=" | "<" | ">" | "<=" | ">=" => FIXED,
-            _ => self.made_of(node, parts),
+            _ => self.mixed(node, parts),
         }
     }
 
@@ -921,7 +1190,7 @@ impl<'a> Builder<'a> {
 
     fn call(&mut self, node: NodeId, callee: NodeId, args: &[NodeId]) -> Value {
         let function = self.value(callee);
-        let Value::In(var, _) = function else {
+        let Value::In(var, ..) = function else {
             let values = args.iter().map(|&arg| (arg, None)).collect();
             return self.add_call(node, values, None, false);
         };
@@ -955,13 +1224,16 @@ impl<'a> Builder<'a> {
         // `list.lock()` can change `list` even if that is not `mut`.
         let name = self.name_of(node);
         let opened = match value {
-            Value::In(var, _) if name.is_some_and(library::opens) => vec![var],
+            Value::In(var, code, part) if name.is_some_and(library::opens) => vec![Link {
+                part: self.typed(code, part),
+                ..Link::whole(var)
+            }],
             _ => Vec::new(),
         };
         let mut all = vec![(receiver, Some(value))];
         all.extend(args.iter().map(|&arg| (arg, None)));
         let result = self.add_call(node, all, None, true);
-        if let Value::In(var, _) = result {
+        if let Value::In(var, ..) = result {
             self.point_to(var, opened);
         }
         result
@@ -1003,6 +1275,10 @@ impl<'a> Builder<'a> {
                 late.extend(calls);
             }
         }
+        let keeps_fields = self.keeps_fields(node);
+        if keeps_fields {
+            self.same_fields.insert(node);
+        }
         let mut closures = Vec::new();
         let mut given: Vec<Value> = values.iter().copied().chain(extra).collect();
         // `pipe(|| read(), |x| run(x))` can give the result of one to another, so
@@ -1024,12 +1300,26 @@ impl<'a> Builder<'a> {
                 [only] => only,
                 _ => self.made_of(node, given.clone()),
             };
+            // Your own function can give anything to it.
+            let any = match keeps_fields {
+                true => any,
+                false => any.part(Path::VAGUE),
+            };
             // `list.retain_mut(|item| ..)` lets the closure change the list.
             if has_receiver
                 && self.name_of(node).is_some_and(library::gives_a_part)
-                && let Value::In(any, _) = any
+                && let Value::In(any, ..) = any
             {
-                let list = self.behind(values[0], true);
+                let list = self.behind(values[0], true).into_iter();
+                let list = list.map(|(var, part)| Link {
+                    part,
+                    ..Link::whole(var)
+                });
+                let list = list.map(|link| match keeps_fields {
+                    true => link,
+                    false => link.vague(),
+                });
+                let list = list.collect();
                 self.point_to(any, list);
             }
             let input = |param, _| match given.len() {
@@ -1063,7 +1353,7 @@ impl<'a> Builder<'a> {
         // Your own `set!(name)` can have `name = 1` in it.
         let is_open = matches!(self.tree.kind(node), Kind::Macro { path, .. }
             if library::macro_name(self.project, self.file, *path).is_none());
-        let mut changes = Vec::new();
+        let mut changes: Vec<Change> = Vec::new();
         let mut shared = Vec::new();
         for (number, &(arg, _)) in args.iter().enumerate() {
             let is_receiver = has_receiver && number == 0;
@@ -1072,28 +1362,36 @@ impl<'a> Builder<'a> {
                 is_receiver || is_borrowed || is_open || self.is_reference(values[number]);
             let known = changes.len();
             if can_change {
-                let behind = self.behind(values[number], is_borrowed);
-                changes.extend(behind.into_iter().map(|var| (number, var)));
+                changes.extend(self.changes(number, values[number], is_borrowed));
             }
-            let behind = self.behind(values[number], true).into_iter();
-            let more = behind.map(|var| (number, var));
+            let more = self.changes(number, values[number], true).into_iter();
             shared.extend(more.filter(|change| !changes[known..].contains(change)));
         }
         // `list.get_mut(0)` can give something that is still a part of `list`.
         let owner = changes
             .iter()
-            .find(|(number, _)| has_receiver && *number == 0);
-        let owner = owner.map(|&(_, var)| var);
+            .find(|change| has_receiver && change.argument == 0);
+        let owner = owner.map(|change| Link {
+            part: change.part,
+            ..Link::whole(change.var)
+        });
         // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
         // `x` points to whatever `writer` does.
-        let mut targets: Vec<Var> = values.iter().flat_map(|&v| self.targets(v)).collect();
+        let mut targets: Vec<Link> = values.iter().flat_map(|&v| self.targets(v)).collect();
         // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
         let given = values.iter().skip(usize::from(has_receiver));
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
+        let owner = match keeps_fields {
+            true => owner,
+            false => {
+                targets.iter_mut().for_each(|link| *link = link.vague());
+                owner.map(Link::vague)
+            }
+        };
         self.shift(node, &args, &mut values, &mut changes);
         values.extend(extra);
         let called = match extra {
-            Some(Value::In(var, _)) => self.functions.get(&var).cloned().unwrap_or_default(),
+            Some(Value::In(var, ..)) => self.functions.get(&var).cloned().unwrap_or_default(),
             _ => Vec::new(),
         };
         let functions = passed.into_iter().map(|passed| passed.functions);
@@ -1114,7 +1412,7 @@ impl<'a> Builder<'a> {
         });
         let step = self.step(node, call);
         self.vars[to.0 as usize].call = Some(step);
-        Value::In(to, node)
+        Value::In(to, node, Path::WHOLE)
     }
 
     /// Puts the code of closures here, one after another. While we are in them,
@@ -1150,27 +1448,35 @@ impl<'a> Builder<'a> {
         node: NodeId,
         args: &[(NodeId, Option<Value>)],
         values: &mut [Value],
-        changes: &mut Vec<(usize, Var)>,
+        changes: &mut Vec<Change>,
     ) {
         let is_conditional = |&(arg, _): &(NodeId, Option<Value>)| self.tree.is_conditional(arg);
         let Some(first) = args.iter().position(is_conditional) else {
             return;
         };
-        if let Value::In(var, _) = self.made_of(node, values[first..].to_vec()) {
+        if let Value::In(var, ..) = self.made_of(node, values[first..].to_vec()) {
             // The mix has no type. The name of the function has none either, so it
             // stands for the mix.
             let name = self.tree.name_node(node);
-            values[first..].fill(Value::In(var, name));
+            values[first..].fill(Value::In(var, name, Path::WHOLE));
         }
-        let changed: BTreeSet<Var> = changes.iter().map(|&(_, var)| var).collect();
+        let changed = changes.iter().map(|change| (change.var, change.part));
+        let changed: BTreeSet<(Var, Path)> = changed.collect();
         let numbers = first..args.len();
-        changes.extend(numbers.flat_map(|number| changed.iter().map(move |&var| (number, var))));
+        changes.extend(numbers.flat_map(|argument| {
+            let changed = changed.iter();
+            changed.map(move |&(var, part)| Change {
+                argument,
+                var,
+                part,
+            })
+        }));
     }
 
     /// Whether a value is a reference that can be used to change something.
     fn is_reference(&mut self, value: Value) -> bool {
         match value {
-            Value::In(var, _) => {
+            Value::In(var, ..) => {
                 let is_input = self.notes[var.0 as usize].belongs_to_caller;
                 let note = self.note(var);
                 is_input || note.is_shared || !note.targets.is_empty() || note.owner.is_some()
@@ -1223,7 +1529,7 @@ impl<'a> Builder<'a> {
         self.go(head, None);
         self.go(after, None);
         self.current = after;
-        Value::In(result, node)
+        Value::In(result, node, Path::WHOLE)
     }
 
     /// The variables in a pattern also get what a function gives to it.
@@ -1237,7 +1543,8 @@ impl<'a> Builder<'a> {
         let given = self.new_value();
         self.step(param, Action::Given(given, handed));
         for var in vars {
-            self.step(param, Action::Add(var, Value::In(given, param)));
+            let value = Value::In(given, param, Path::WHOLE);
+            self.step(param, Action::Add(var, Path::WHOLE, value));
         }
     }
 
@@ -1294,7 +1601,12 @@ impl<'a> Builder<'a> {
             let var = variable.and_then(|variable| self.known.get(&variable));
             var.is_some_and(|var| {
                 let note = &self.notes[var.0 as usize];
-                is_shared(var) || note.targets.iter().chain(&note.owner).any(is_shared)
+                is_shared(var)
+                    || note
+                        .targets
+                        .iter()
+                        .chain(&note.owner)
+                        .any(|link| is_shared(&link.to))
             })
         })
     }
@@ -1356,7 +1668,7 @@ impl<'a> Builder<'a> {
             self.function_body(body, result, after);
         }
         self.current = after;
-        Value::In(result, node)
+        Value::In(result, node, Path::WHOLE)
     }
 
     /// Goes on if a test is true, and to `otherwise` if not.
@@ -1404,7 +1716,7 @@ impl<'a> Builder<'a> {
         self.exits.pop();
         self.go(after, None);
         self.current = after;
-        Value::In(result, node)
+        Value::In(result, node, Path::WHOLE)
     }
 
     /// Goes to a new block if a condition is true, and to `no` if not.
@@ -1502,7 +1814,7 @@ impl<'a> Builder<'a> {
         }
         self.go(after, None);
         self.current = after;
-        Value::In(result, node)
+        Value::In(result, node, Path::WHOLE)
     }
 
     fn match_arms(&mut self, node: NodeId, on: NodeId, arms: &[NodeId]) -> Value {
@@ -1535,7 +1847,7 @@ impl<'a> Builder<'a> {
             self.go(after, None);
         }
         self.current = after;
-        Value::In(result, node)
+        Value::In(result, node, Path::WHOLE)
     }
 
     fn repeat(
@@ -1574,7 +1886,7 @@ impl<'a> Builder<'a> {
             self.go(after, None);
         }
         self.current = after;
-        Value::In(result, node)
+        Value::In(result, node, Path::WHOLE)
     }
 
     /// Where a `return` goes.
@@ -1635,7 +1947,12 @@ impl<'a> Builder<'a> {
     fn assign(&mut self, node: NodeId, target: NodeId, from: Value, is_added: bool) {
         match self.tree.kind(target) {
             Kind::List { items } => {
-                for &item in items {
+                let is_tuple = self.is_tuple(target);
+                for (number, &item) in items.iter().enumerate() {
+                    let from = match is_tuple {
+                        true => from.part(self.fields.part(&number.to_string())),
+                        false => from,
+                    };
                     self.assign(node, item, from, is_added);
                 }
             }
@@ -1652,8 +1969,8 @@ impl<'a> Builder<'a> {
                     }
                     None => self.value(target),
                 };
-                for var in self.behind(place, true) {
-                    self.step(node, Action::Add(var, from));
+                for (var, part) in self.behind(place, true) {
+                    self.step(node, Action::Add(var, part.all_of_it(), from));
                 }
             }
         }
@@ -1708,6 +2025,7 @@ impl<'a> Builder<'a> {
             blocks: sorted.collect(),
             result,
             end: seen[END].then_some(numbers[END]),
+            keeps_fields: self.same_fields,
             is_cut: self.is_cut,
             steps: self.steps,
             vars: self.vars,
@@ -1752,7 +2070,8 @@ mod tests {
             file: id,
             node: function,
         };
-        let graph = Graph::of(&project, &SharedTypes::default(), place).unwrap();
+        let fields = Fields::of(&project);
+        let graph = Graph::of(&project, &fields, &SharedTypes::default(), place).unwrap();
         let text = |node: NodeId| match file.tree.kind(node) {
             Kind::Function { .. } | Kind::Block { .. } => "result",
             _ => file.tree.text(file.tree.node(node).span),
@@ -1761,7 +2080,7 @@ mod tests {
             let steps = block.steps.iter().map(|&id| text(graph.step(id).node));
             let arrows = block.next.iter().map(|arrow| match arrow.test {
                 Some(Test {
-                    value: Value::In(_, node),
+                    value: Value::In(_, node, _),
                     yes,
                 }) => {
                     let not = if yes { "" } else { "not " };

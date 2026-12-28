@@ -1,14 +1,15 @@
 //! Follows untrusted data from where it comes in to where it does harm.
 //!
 //! 1. `taint` is what a rule asks for.
-//! 2. `build` cuts each function into a `graph` of simple steps.
+//! 2. `build` cuts each function into a `graph` of simple steps. `fields` knows which
+//!    parts of a value are apart, such as `user.name` and `user.id`.
 //! 3. `site` works out what each call means for the rule. `library` knows
 //!    common libraries, and `foreign` tells which values they made. `visitors`
 //!    finds the inputs that a web framework fills in. `shared` finds the types
 //!    that can change without `mut`.
 //! 4. `follow` takes the data through one function. `walk` decides which part of
 //!    the function comes next. `constants` knows what is `true` or `false` for
-//!    sure.
+//!    sure. `marks` keeps which parts of a value are untrusted.
 //! 5. `run` does this for all functions, starting with those that call no
 //!    others.
 //! 6. `route` puts the steps together for the report.
@@ -18,10 +19,12 @@
 
 mod build;
 mod constants;
+mod fields;
 mod follow;
 mod foreign;
 mod graph;
 mod library;
+mod marks;
 mod outgoing;
 mod route;
 mod run;

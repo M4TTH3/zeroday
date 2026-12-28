@@ -161,8 +161,8 @@ impl<'a> ProjectCx<'a> {
     /// ```
     ///
     /// There is one route for each place that sends untrusted data to a sink, so
-    /// a sink in a helper can have several. If one field of a value is untrusted,
-    /// all of them are.
+    /// a sink in a helper can have several. In a struct or tuple, each field counts by
+    /// itself. A list or map counts as a whole.
     ///
     /// # Panics
     ///

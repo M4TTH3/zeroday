@@ -1,8 +1,10 @@
 //! A function as simple steps, with arrows for where it can go next.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use zeroday_ast::NodeId;
+
+use crate::fields::Path;
 
 /// A variable, or a value that has no name in the code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -18,18 +20,26 @@ pub enum Value {
     /// Nothing to follow, such as a text in the code or the result of `a == b`.
     /// Has the value if it is `true` or `false` for sure.
     Fixed(Option<bool>),
-    /// Held by a variable. The code is what reads it, such as `user.name` for
-    /// the variable `user`.
-    In(Var, NodeId),
+    /// Held by a variable, or a part of it. The code is what reads it, such as
+    /// `user.name` for the variable `user`.
+    In(Var, NodeId, Path),
 }
 
 impl Value {
     /// The same value, read by other code.
     pub fn read_at(self, node: NodeId) -> Option<Value> {
         Some(match self {
-            Value::In(var, _) => Value::In(var, node),
+            Value::In(var, _, path) => Value::In(var, node, path),
             fixed => fixed,
         })
+    }
+
+    /// A part of the value.
+    pub fn part(self, part: Path) -> Value {
+        match self {
+            Value::In(var, node, path) => Value::In(var, node, path.then(part)),
+            fixed => fixed,
+        }
     }
 }
 
@@ -50,8 +60,10 @@ pub enum Action {
     /// Replaces a variable with a new value that is made of others. For
     /// `a = b` that is one, and for a list or a struct it can be several.
     Set(Var, Vec<Value>),
+    /// The same for a struct or tuple, where we know which part is which.
+    Make(Var, Vec<(Path, Value)>),
     /// `a += b` or `a.name = b`. The old value is still a part of it.
-    Add(Var, Value),
+    Add(Var, Path, Value),
     /// Runs a function, method or macro.
     Call(Call),
     /// Gets what a function gives to a closure by itself. In
@@ -73,23 +85,46 @@ pub struct Handed {
 impl Action {
     /// Calls `visit` with every variable that it reads or changes.
     fn each_var(&self, visit: &mut impl FnMut(Var)) {
-        let (values, vars): (&[Value], Vec<Var>) = match self {
-            Action::Input(var, _) | Action::Given(var, _) => (&[], vec![*var]),
-            Action::Set(var, from) => (from, vec![*var]),
-            Action::Add(var, from) => (std::slice::from_ref(from), vec![*var]),
+        match self {
+            Action::Input(var, _)
+            | Action::Given(var, _)
+            | Action::Set(var, _)
+            | Action::Make(var, _)
+            | Action::Add(var, ..) => visit(*var),
             Action::Call(call) => {
                 let changed = call.changes.iter().chain(&call.shared);
-                let changed = changed.map(|&(_, var)| var);
-                (&call.args, changed.chain([call.to]).collect())
+                changed.for_each(|change| visit(change.var));
+                visit(call.to);
             }
-        };
-        vars.into_iter().for_each(&mut *visit);
-        for value in values {
-            if let Value::In(var, _) = value {
-                visit(*var);
+        }
+        for value in self.values() {
+            if let Value::In(var, ..) = value {
+                visit(var);
             }
         }
     }
+
+    /// What it reads.
+    pub fn values(&self) -> Vec<Value> {
+        match self {
+            Action::Input(..) | Action::Given(..) => Vec::new(),
+            Action::Set(_, from) => from.clone(),
+            Action::Make(_, parts) => parts.iter().map(|&(_, value)| value).collect(),
+            Action::Add(_, _, from) => vec![*from],
+            Action::Call(call) => call.args.clone(),
+        }
+    }
+}
+
+/// Something that a call can change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    /// The number of the argument that leads to it.
+    pub argument: usize,
+    /// The variable.
+    pub var: Var,
+    /// The part of it.
+    pub part: Path,
 }
 
 /// A call. The receiver of a method counts as its first argument.
@@ -102,11 +137,11 @@ pub struct Call {
     pub args: Vec<Value>,
     /// Which arguments are closures, by number.
     pub closures: Vec<usize>,
-    /// The variables it can change, each with the number of the argument.
-    pub changes: Vec<(usize, Var)>,
+    /// The variables it can change.
+    pub changes: Vec<Change>,
     /// The same for those that it can only change with something like a `Mutex`
     /// in them, as in `store.add(name)`.
-    pub shared: Vec<(usize, Var)>,
+    pub shared: Vec<Change>,
     /// For `run(x)` after `let run = sqlx::query`, the `sqlx::query`. Each comes
     /// with the number of the argument that it is.
     pub functions: Vec<(usize, NodeId)>,
@@ -166,6 +201,9 @@ pub struct Graph {
     pub end: Option<usize>,
     /// Whether something was left out, because there was too much.
     pub is_cut: bool,
+    /// The calls that give something with the same fields as what goes in, as in
+    /// `pair.clone()`.
+    pub keeps_fields: HashSet<NodeId>,
     pub(crate) steps: Vec<Step>,
     pub(crate) vars: Vec<Variable>,
 }

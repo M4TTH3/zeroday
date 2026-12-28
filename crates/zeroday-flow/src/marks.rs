@@ -1,0 +1,304 @@
+//! Which parts of which variables are untrusted, and where that comes from.
+
+use std::collections::BTreeMap;
+
+use crate::fields::{Fields, Meeting, Path};
+
+/// Where marked data comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Label {
+    /// Something that a rule calls untrusted.
+    #[default]
+    Source,
+    /// An input of the function, by number.
+    Input(u32),
+}
+
+/// Says that a part of a value is untrusted, with everything in there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Mark {
+    pub label: Label,
+    /// The part of the input that it comes from.
+    pub from: Path,
+    /// The part that is untrusted.
+    pub at: Path,
+}
+
+impl Mark {
+    /// Comes after all others when they are sorted.
+    const LAST: Mark = Mark {
+        label: Label::Input(u32::MAX),
+        from: Path::LAST,
+        at: Path::LAST,
+    };
+
+    /// For a whole value.
+    pub fn new(label: Label) -> Self {
+        Mark {
+            label,
+            ..Mark::default()
+        }
+    }
+
+    /// The same for somebody who only reads a part of the value. `None` if this is about
+    /// another one.
+    pub fn read(self, part: Path, fields: &Fields) -> Option<Mark> {
+        let Meeting::Together(rest, beyond) = fields.meet(self.at, part) else {
+            return None;
+        };
+        let mark = Mark {
+            at: rest,
+            ..self.beyond(beyond)
+        };
+        // If we do not know what this is about, that is so for the input too.
+        Some(if rest.is_vague() { mark.vague() } else { mark })
+    }
+
+    /// The same after it becomes a part of something else.
+    pub fn inside(self, part: Path) -> Mark {
+        Mark {
+            at: part.then(self.at).all_of_it(),
+            ..self
+        }
+    }
+
+    /// The same for a value that is made of this one, but can look different.
+    pub fn vague(self) -> Mark {
+        Mark {
+            at: Path::WHOLE,
+            ..self.beyond(Path::VAGUE)
+        }
+    }
+
+    /// The same for a part of what it comes from.
+    fn beyond(self, part: Path) -> Mark {
+        match self.label {
+            Label::Source => self,
+            Label::Input(_) => Mark {
+                from: self.from.then(part),
+                ..self
+            },
+        }
+    }
+
+    /// Whether the other one says nothing new.
+    pub fn covers(self, other: Mark, fields: &Fields) -> bool {
+        self.label == other.label
+            && match fields.meet(self.at, other.at) {
+                Meeting::Together(Path::WHOLE, beyond) => {
+                    let from = self.beyond(beyond).from;
+                    fields.is_in(other.from, from)
+                }
+                _ => false,
+            }
+    }
+
+    /// Says the same with less detail, so it is about more.
+    fn shortened(self, from: usize, at: usize) -> Mark {
+        Mark {
+            from: self.from.first(from),
+            at: self.at.first(at).all_of_it(),
+            ..self
+        }
+    }
+}
+
+/// How much to keep of the paths `from` and `at` if there are too many marks, starting
+/// with the most.
+const LENGTHS: [(usize, usize); 5] = [(2, 2), (1, 2), (1, 1), (0, 1), (0, 0)];
+
+/// The marks of several things, such as all variables at one point. Each has a `T`.
+///
+/// One that says nothing new is left out.
+#[derive(Clone, Debug)]
+pub struct Marked<K, T>(BTreeMap<(K, Mark), T>);
+
+impl<K, T> Default for Marked<K, T> {
+    fn default() -> Self {
+        Marked(BTreeMap::new())
+    }
+}
+
+impl<K: Copy + Ord, T: Clone> Marked<K, T> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (K, Mark, &T)> {
+        self.0.iter().map(|(&(of, mark), value)| (of, mark, value))
+    }
+
+    pub fn of(&self, of: K) -> impl Iterator<Item = (Mark, &T)> {
+        let marks = self.0.range((of, Mark::default())..=(of, Mark::LAST));
+        marks.map(|(&(_, mark), value)| (mark, value))
+    }
+
+    pub fn clear(&mut self, of: K) {
+        let marks: Vec<Mark> = self.of(of).map(|(mark, _)| mark).collect();
+        for mark in marks {
+            self.0.remove(&(of, mark));
+        }
+    }
+
+    /// Whether both have the same marks.
+    pub fn is_like(&self, other: &Self) -> bool {
+        self.0.keys().eq(other.0.keys())
+    }
+
+    /// Makes sure that there are not more than `max`. Loses detail first. If that is not
+    /// enough, it leaves out the last ones and says so.
+    pub fn limit(&mut self, max: usize, fields: &Fields) -> bool {
+        for (from, at) in LENGTHS {
+            if self.len() <= max {
+                return false;
+            }
+            for ((of, mark), value) in std::mem::take(&mut self.0) {
+                self.put(of, mark.shortened(from, at), value, fields);
+            }
+        }
+        let is_too_much = self.len() > max;
+        while self.len() > max {
+            self.0.pop_last();
+        }
+        is_too_much
+    }
+
+    /// Adds a mark. If another one already says that, this gives what belongs to it.
+    pub fn put(&mut self, of: K, mark: Mark, value: T, fields: &Fields) -> Option<T> {
+        /// With more parts from one place, we stop telling them apart. Otherwise there
+        /// are as many as pairs of fields.
+        const MAX: usize = 20;
+
+        // Mostly it is exactly the same one.
+        if let Some(known) = self.0.get(&(of, mark)) {
+            return Some(known.clone());
+        }
+        let first = Mark::new(mark.label);
+        let last = Mark {
+            label: mark.label,
+            ..Mark::LAST
+        };
+        let same = self.0.range((of, first)..=(of, last));
+        let mut count = 0;
+        let mut old = Vec::new();
+        for (&(_, other), known) in same {
+            if other.covers(mark, fields) {
+                return Some(known.clone());
+            }
+            match mark.covers(other, fields) {
+                true => old.push(other),
+                false => count += 1,
+            }
+        }
+        for old in old {
+            self.0.remove(&(of, old));
+        }
+        self.0.insert((of, mark), value);
+        if count < MAX {
+            return None;
+        }
+        let same = self.0.range((of, first)..=(of, last));
+        let mut kept: Vec<(Mark, T)> = same.map(|(&(_, mark), v)| (mark, v.clone())).collect();
+        for (mark, _) in &kept {
+            self.0.remove(&(of, *mark));
+        }
+        for (from, at) in LENGTHS {
+            let mut shorter: Vec<(Mark, T)> = Vec::new();
+            for (mark, value) in kept {
+                let mark = mark.shortened(from, at);
+                if !shorter.iter().any(|(other, _)| other.covers(mark, fields)) {
+                    shorter.retain(|&(other, _)| !mark.covers(other, fields));
+                    shorter.push((mark, value));
+                }
+            }
+            kept = shorter;
+            if kept.len() <= MAX / 2 {
+                break;
+            }
+        }
+        let kept = kept.into_iter();
+        self.0.extend(kept.map(|(mark, value)| ((of, mark), value)));
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeroday_ast::Project;
+
+    use super::*;
+
+    /// The fields of a struct with `f0`, `f1` and so on.
+    fn fields(count: usize) -> Fields {
+        let parts: String = (0..count).map(|n| format!("f{n}: T, ")).collect();
+        let tree = zeroday_rust::read(format!("struct S {{ {parts} }}"));
+        Fields::of(&Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+        ))
+    }
+
+    /// Data from the part `from` of the first input, in the part `at`.
+    fn mark(from: Path, at: Path) -> Mark {
+        Mark {
+            label: Label::Input(0),
+            from,
+            at,
+        }
+    }
+
+    #[test]
+    fn a_reader_only_gets_its_part() {
+        let fields = fields(3);
+        let [a, b, c] = ["f0", "f1", "f2"].map(|name| fields.part(name));
+        let copied = mark(a, b);
+        assert_eq!(copied.read(b, &fields), Some(mark(a, Path::WHOLE)));
+        assert_eq!(
+            copied.read(b.then(c), &fields),
+            Some(mark(a.then(c), Path::WHOLE))
+        );
+        assert_eq!(copied.read(Path::WHOLE, &fields), Some(copied));
+        assert_eq!(copied.read(a, &fields), None);
+    }
+
+    #[test]
+    fn a_mark_that_says_nothing_new_is_left_out() {
+        let fields = fields(2);
+        let part = fields.part("f0");
+        let mut marks = Marked::default();
+        assert_eq!(marks.put(1, mark(part, part), 'a', &fields), None);
+        // The whole input is in the whole value, so each part is where it was.
+        assert_eq!(
+            marks.put(1, mark(Path::WHOLE, Path::WHOLE), 'b', &fields),
+            None
+        );
+        assert_eq!(marks.put(1, mark(part, part), 'c', &fields), Some('b'));
+        assert_eq!(marks.len(), 1);
+        // One part in the whole value is something else.
+        assert_eq!(marks.put(1, mark(part, Path::WHOLE), 'd', &fields), None);
+        assert_eq!(marks.len(), 2);
+    }
+
+    #[test]
+    fn many_marks_lose_detail_and_not_data() {
+        let fields = fields(100);
+        let parts: Vec<Path> = (0..100).map(|n| fields.part(&format!("f{n}"))).collect();
+        let mut marks = Marked::default();
+        for (number, &part) in parts.iter().enumerate() {
+            marks.put((), mark(part, parts[99 - number]), number, &fields);
+        }
+        assert!(marks.len() <= 20);
+        for &part in &parts {
+            assert!(
+                marks
+                    .of(())
+                    .any(|(mark, _)| mark.read(part, &fields).is_some())
+            );
+        }
+        let mut many = Marked::default();
+        for number in 0..100 {
+            many.put(number, mark(parts[0], parts[1]), (), &fields);
+        }
+        assert!(many.limit(10, &fields) && many.len() == 10);
+    }
+}

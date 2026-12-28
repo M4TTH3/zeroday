@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use zeroday_ast::Kind;
 
+use crate::fields::Path;
 use crate::graph::{Action, Call, StepId, Test, Value, Var};
 use crate::site::Sites;
 use crate::walk::Analysis;
@@ -34,8 +35,9 @@ impl Constants {
         match value {
             Value::Fixed(known) => known,
             // `!ok` also reads `ok`, so only the plain name counts.
-            Value::In(var, node) => {
-                let is_name = matches!(sites.file().tree.kind(node), Kind::Path { .. });
+            Value::In(var, node, part) => {
+                let is_name = matches!(sites.file().tree.kind(node), Kind::Path { .. })
+                    && part == Path::WHOLE;
                 self.0.get(&var).copied().filter(|_| is_name)
             }
         }
@@ -49,12 +51,12 @@ impl Constants {
                 }
             }
             Action::Set(var, from) => self.set(sites, *var, from),
-            Action::Add(var, _) => {
+            Action::Add(var, ..) | Action::Make(var, _) => {
                 self.0.remove(var);
             }
             Action::Call(call) => {
-                for (_, var) in &call.changes {
-                    self.0.remove(var);
+                for change in &call.changes {
+                    self.0.remove(&change.var);
                 }
             }
             // It is always new.

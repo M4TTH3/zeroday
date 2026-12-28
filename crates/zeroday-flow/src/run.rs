@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use zeroday_ast::{Calls, Kind, NodeId, Place, Project};
 
 use crate::constants::{FixedInputs, InputFinder};
+use crate::fields::Fields;
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
 use crate::graph::Graph;
@@ -207,6 +208,15 @@ impl Known {
             || self.summaries.values().any(|summary| summary.is_cut)
     }
 
+    /// See [`Summary::add_earlier`].
+    fn add_earlier(&mut self, earlier: Known, fields: &Fields) {
+        for (inputs, summary) in earlier.summaries {
+            if let Some(ours) = self.summaries.get_mut(&inputs) {
+                ours.add_earlier(summary, fields);
+            }
+        }
+    }
+
     fn is_like(&self, other: &Self) -> bool {
         let (ours, theirs) = (self.summaries.values(), other.summaries.values());
         self.summaries.len() == other.summaries.len() && ours.zip(theirs).all(|(a, b)| a.is_like(b))
@@ -315,6 +325,7 @@ impl<'a> Work<'a> {
     fn graph(&self, number: usize) -> Option<Graph> {
         Graph::of(
             self.project,
+            &self.matcher.fields,
             &self.matcher.shared_types,
             self.functions[number].place,
         )
@@ -447,8 +458,10 @@ impl<'a> Work<'a> {
                 let Some(graph) = &graphs[index] else {
                     continue;
                 };
-                let read = self.read(group[index], graph, &members, &known, &lookups);
-                let is_new = !read.is_like(&known[index]);
+                let mut read = self.read(group[index], graph, &members, &known, &lookups);
+                let earlier = std::mem::take(&mut known[index]);
+                read.add_earlier(earlier.clone(), &self.matcher.fields);
+                let is_new = !read.is_like(&earlier);
                 known[index] = read;
                 if is_new {
                     for &caller in &callers[index] {
