@@ -177,11 +177,21 @@ fn is_for_any_type(file: &File, method: NodeId) -> bool {
 /// is in them.
 type Homes<'a> = Vec<&'a [Option<usize>]>;
 
+/// How many inputs a method has without `self`, or a call. `None` if a `#[cfg]` can
+/// change that.
+type Count = Option<usize>;
+
+/// Counts the inputs of a method or the arguments of a call.
+fn count(file: &File, items: &[NodeId]) -> Count {
+    let is_plain = items.iter().all(|&item| file.tree.extra(item).is_empty());
+    is_plain.then_some(items.len())
+}
+
 /// The project's own methods, by number.
 #[derive(Default)]
 struct Methods<'a> {
-    /// By their name, and by where they are.
-    by_name: HashMap<&'a str, HashMap<Homes<'a>, Vec<usize>>>,
+    /// By their name, and by where they are and how many inputs they have.
+    by_name: HashMap<&'a str, HashMap<(Homes<'a>, Count), Vec<usize>>>,
     /// The names of those from something like `impl<T: Read> ReadMore for T`.
     of_any_type: HashSet<&'a str>,
 }
@@ -216,23 +226,32 @@ impl Calls {
         let found: Vec<_> = functions
             .map(|function| calls.calls_of(project, &methods, function.place))
             .collect();
-        // By their name, and the packages of the file that calls them.
-        let mut lists: HashMap<(&str, &[Option<usize>]), Option<usize>> = HashMap::new();
+        // By their name, the packages of the file that calls them, and the number of
+        // arguments.
+        type Key<'a> = (&'a str, &'a [Option<usize>], Count);
+        let mut lists: HashMap<Key, Option<usize>> = HashMap::new();
         for (number, found) in found.into_iter().enumerate() {
             let file = project.file(calls.functions[number].place.file);
             let mut all = Vec::new();
             for (mut call, is_guessed) in found {
-                if let Kind::MethodCall { method, .. } = file.tree.kind(call.node)
+                if let Kind::MethodCall { method, args, .. } = file.tree.kind(call.node)
                     && is_guessed
                 {
-                    let key = (file.tree.text(*method), &file.packages[..]);
+                    let key = (
+                        file.tree.text(*method),
+                        &file.packages[..],
+                        count(file, args),
+                    );
                     call.same_name = *lists.entry(key).or_insert_with(|| {
                         let is_open = |homes: &Homes| {
                             let mut homes = homes.iter();
                             homes.any(|to| project.reach.is_open(key.1, to))
                         };
                         let same = methods.by_name[key.0].iter();
-                        let same = same.filter(|(homes, _)| is_open(homes));
+                        let has_count =
+                            |other: Count| key.2.is_none() || other.is_none() || other == key.2;
+                        let same =
+                            same.filter(|((homes, count), _)| is_open(homes) && has_count(*count));
                         let same = same.flat_map(|(_, same)| same).copied();
                         let mut same: Vec<usize> = same.take(MAX_TARGETS + 1).collect();
                         same.sort_unstable();
@@ -296,9 +315,8 @@ impl Calls {
                     if params.first().is_some_and(is_self) {
                         let name = file.tree.text(*name);
                         let same = methods.by_name.entry(name).or_default();
-                        same.entry(homes(project, file, node))
-                            .or_default()
-                            .push(number);
+                        let key = (homes(project, file, node), count(file, &params[1..]));
+                        same.entry(key).or_default().push(number);
                         if is_for_any_type(file, node) {
                             methods.of_any_type.insert(name);
                         }

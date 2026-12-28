@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, look, sql};
+use support::{all_are_found, look, none_are_found, sql};
 
 #[test]
 fn own_methods_with_familiar_names() {
@@ -109,4 +109,21 @@ fn names_that_too_many_functions_have_are_listed() {
     };
     assert_eq!(look(16), (16, vec![]));
     assert_eq!(look(17), (0, vec!["go".to_owned()]));
+}
+
+#[test]
+fn a_guess_has_the_right_number_of_arguments() {
+    let run = "struct Db; impl Db { fn run(&self, sql: &str, args: A) { sqlx::query(sql); } }";
+    all_are_found(&[&format!("{run} f {{ x.run(&p.name, 1); }}")]);
+    none_are_found(&[
+        &format!("{run} f {{ x.run(&p.name); }}"),
+        &format!("{run} f {{ x.run(&p.name, 1, 2); }}"),
+    ]);
+    // Here it depends on a feature.
+    let run =
+        "struct Db; impl Db { fn run(&self, sql: &str, #[cfg(a)] b: B) { sqlx::query(sql); } }";
+    all_are_found(&[
+        &format!("{run} f {{ x.run(&p.name); }}"),
+        &format!("{run} f {{ x.run(&p.name, #[cfg(a)] 1); }}"),
+    ]);
 }
