@@ -72,14 +72,12 @@ You need git, Rust 1.95 or newer, and a C compiler. Any AI agent that can edit f
 
 ## How it works
 
-```mermaid
-flowchart TD
-    code[Your code] --> rules[Rules look for anything suspicious]
-    rules -->|needs judgment| model[A small AI model answers yes or no]
-    rules -->|clear| issues[Issue]
-    model -->|real, or not sure| issues
-    model -->|false alarm| gone[Dismissed]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
+    <img src="docs/how-it-works-light.svg" width="440" alt="Rules look for anything suspicious in your code. A clear case is an issue. If a case needs judgment, a small AI model answers yes or no. A false alarm is dismissed. If it is real, or the model is not sure, it is an issue.">
+  </picture>
+</p>
 
 - **Rules are plain Rust.** AI can write and test them, and you can read them. They see types, who calls whom, and where data goes, through all functions of the project.
 - **The model never finds anything itself.** It only clears false alarms, by answering a question about the code around them. Our 55 test questions cost less than a cent together, and answers are saved.

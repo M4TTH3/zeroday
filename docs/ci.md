@@ -28,7 +28,9 @@ jobs:
 
 If you have no `zeroday` folder yet, leave out `rules`. For the AI model, add a [key](rules.md#ask-the-ai-model) on GitHub under Settings, Secrets and variables, Actions, and call it `ZERODAY_API_KEY`. Without one, issues that wait for the model fail the job too.
 
-A pull request shows up to ten errors and ten warnings next to the changed code. The page of the run has a table with up to 50 issues. The first run compiles the scanner, which takes a few minutes. Later ones reuse it.
+A pull request shows up to ten errors and ten warnings next to the changed code. The page of the run has a table with up to 50 issues.
+
+The first run compiles the scanner, which takes a minute or two. Later runs only compile your own rules, and only ask the AI model about code that changed. A pull request starts with what the last run on `main` saved, so keep the `push` part of the workflow. GitHub deletes what no run has used for 7 days.
 
 | Setting | Meaning |
 |---|---|
