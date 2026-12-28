@@ -2,7 +2,7 @@
 //!
 //! Four of them follow what a visitor of a website sends, up to where it does harm.
 //! They know axum, actix-web, rocket and other web frameworks. [`ArchivePath`] does
-//! the same with what is in a zip, tar or 7z file.
+//! the same with what is in an archive, such as a zip file.
 //!
 //! [`Decision`] checks something your own team decided. [`InFiles`] says which files
 //! a rule is about.

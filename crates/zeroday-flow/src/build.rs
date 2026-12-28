@@ -1645,12 +1645,30 @@ impl<'a> Builder<'a> {
                 }
             }
             _ => {
-                let place = self.value(target);
+                let place = match self.set_through_a_method(target) {
+                    // For us, `*request.uri_mut() = a` is `request.uri_mut(a)`.
+                    Some((call, receiver)) => {
+                        self.add_call(call, vec![(receiver, None)], Some(from), true)
+                    }
+                    None => self.value(target),
+                };
                 for var in self.behind(place, true) {
                     self.step(node, Action::Add(var, from));
                 }
             }
         }
+    }
+
+    /// The call and the `request` in `*request.uri_mut() = a`.
+    fn set_through_a_method(&self, target: NodeId) -> Option<(NodeId, NodeId)> {
+        let Kind::Unary { value: call, .. } = self.tree.kind(target) else {
+            return None;
+        };
+        let Kind::MethodCall { receiver, .. } = self.tree.kind(*call) else {
+            return None;
+        };
+        let is_it = matches!(self.name_of(*call), Some("uri_mut" | "url_mut"));
+        is_it.then_some((*call, *receiver))
     }
 
     // The end

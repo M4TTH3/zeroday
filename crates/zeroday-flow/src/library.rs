@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use zeroday_ast::{File, Kind, NodeId, Place, Project, TUPLE, Type};
+use zeroday_ast::{File, Kind, NodeId, Place, Project, TUPLE, Type, UNKNOWN_ERROR};
 
 /// What comes out of a function.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -768,11 +768,13 @@ pub const SINKS: &[Sinks] = &[
             "attohttpc",
             "attohttpc::Session",
             "awc::Client",
+            "awc::ClientBuilder",
             "hyper::Client",
             "hyper::client::Client",
             "hyper_util::client::legacy::Client",
             "isahc",
             "isahc::HttpClient",
+            "isahc::HttpClientBuilder",
             "minreq",
             "reqwest",
             "reqwest::Client",
@@ -831,6 +833,8 @@ pub const SINKS: &[Sinks] = &[
     Sinks {
         kind: "url",
         owners: &[
+            "attohttpc::RequestBuilder",
+            "minreq::Request",
             "reqwest::Request",
             "reqwest::blocking::Request",
             "surf::Request",
@@ -842,8 +846,26 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "url",
-        owners: &["http::Request", "http::request::Builder", "hyper::Request"],
+        owners: &[
+            "http::Request",
+            "http::request::Builder",
+            "hyper::Request",
+            "isahc::Request",
+        ],
         names: &["uri"],
+        args: &[0],
+        used_by: &[],
+    },
+    // `*request.uri_mut() = address`
+    Sinks {
+        kind: "url",
+        owners: &[
+            "axum::extract::Request",
+            "http::Request",
+            "hyper::Request",
+            "reqwest::Request",
+        ],
+        names: &["uri_mut", "url_mut"],
         args: &[0],
         used_by: &[],
     },
@@ -858,7 +880,12 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "url",
-        owners: &["std::net::TcpStream", "tokio::net::TcpStream"],
+        owners: &[
+            "async_std::net::TcpStream",
+            "std::net::TcpStream",
+            "tokio::net::TcpSocket",
+            "tokio::net::TcpStream",
+        ],
         names: &["connect", "connect_timeout"],
         args: &[0],
         used_by: &[],
@@ -866,7 +893,7 @@ pub const SINKS: &[Sinks] = &[
     Sinks {
         kind: "url",
         owners: &["tonic::transport::Channel", "tonic::transport::Endpoint"],
-        names: &["from_shared"],
+        names: &["from_shared", "new"],
         args: &[0],
         used_by: &[],
     },
@@ -898,12 +925,17 @@ const ONLY_FUNCTIONS: &[&str] = &["http::Request", "hyper::Request", "isahc::Req
 /// Whether a type does not have a method that we know as a function of it. In
 /// `request.headers_ref().get(name)`, the `get` is of something else.
 pub fn is_no_method(ty: &str, name: &str) -> bool {
-    ONLY_FUNCTIONS.contains(&ty) && name != "uri"
+    ONLY_FUNCTIONS.contains(&ty) && !matches!(name, "uri" | "uri_mut")
 }
 
 /// The type that a function gives, if that is not the one it belongs to.
 pub fn gives(function: &str) -> Option<&'static str> {
-    (function == "ureq::agent").then_some("ureq::Agent")
+    match function {
+        "surf::client" => Some("surf::Client"),
+        "ureq::agent" => Some("ureq::Agent"),
+        "ureq::builder" => Some("ureq::AgentBuilder"),
+        _ => None,
+    }
 }
 
 /// Packages that lend out connections of others.
@@ -1030,13 +1062,16 @@ pub fn is_a_builder(ty: &str) -> bool {
     let last = ty.rsplit("::").next().unwrap_or(ty);
     matches!(last, "Command" | "DirBuilder" | "OpenOptions" | "QueryBuilder")
         // Many other types are called `Request`.
-        || matches!(ty, "http::Request" | "http::request::Builder" | "hyper::Request")
+        || matches!(
+            ty,
+            "http::Request" | "http::request::Builder" | "hyper::Request" | "isahc::Request"
+        )
 }
 
 /// Whether a method makes what the builder is for, as in
 /// `Client::builder().timeout(limit).build()`.
 pub fn builds(method: &str) -> bool {
-    matches!(method, "build" | "build_http" | "finish")
+    matches!(method, "build" | "build_http" | "finish" | "new_agent")
 }
 
 /// Web frameworks, by the first part of their names.
@@ -1121,6 +1156,27 @@ pub fn escapes(function: &str) -> bool {
             | "url::form_urlencoded::byte_serialize"
             | "urlencoding::encode"
             | "urlencoding::encode_binary"
+    )
+}
+
+/// Whether a method gives the same text again, or something about it, and does not
+/// change it.
+pub fn only_shows(method: &str) -> bool {
+    matches!(
+        method,
+        "as_ref"
+            | "as_str"
+            | "borrow"
+            | "clone"
+            | "collect"
+            | "deref"
+            | "into"
+            | "into_owned"
+            | "into_string"
+            | "is_empty"
+            | "len"
+            | "to_owned"
+            | "to_string"
     )
 }
 
@@ -1310,8 +1366,9 @@ impl Look<'_> {
                 return false;
             }
             // The error in a `Result<u32, String>` can have the text.
-            let has_text =
-                |ty: &Type| matches!(ty.name.as_str(), "str") || ty.name.ends_with("String");
+            let has_text = |ty: &Type| {
+                matches!(ty.name.as_str(), "str" | UNKNOWN_ERROR) || ty.name.ends_with("String")
+            };
             return cannot_hold_text(&ty.name) && !(is_in_list && is_letter(last))
                 || is_a_connection(&ty.name)
                 || HOLDERS.contains(&last)

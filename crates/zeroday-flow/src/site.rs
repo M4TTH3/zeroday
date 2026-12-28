@@ -213,6 +213,14 @@ impl<'a> Matcher<'a> {
                 continue;
             }
             let file = project.file(place.file);
+            // A function that gets a request is no request.
+            if let Kind::Other {
+                name: "function_type",
+                ..
+            } = file.tree.kind(place.node)
+            {
+                continue;
+            }
             let names = file.names.globals(place.node);
             if self.outgoing.has(project, place, param) {
                 continue;
@@ -413,6 +421,8 @@ pub struct Sites<'a> {
     pub targets: &'a HashMap<NodeId, Vec<usize>>,
     /// What each variable is set to, wherever that is.
     values: OnceCell<HashMap<Var, Vec<Value>>>,
+    /// See [`Sites::all_changed`].
+    changed: OnceCell<HashSet<Var>>,
     types: RefCell<HashMap<NodeId, Option<Rc<Type>>>>,
     origins: RefCell<HashMap<(Var, NodeId, bool), Origins>>,
     /// See [`Sites::bounds_of`].
@@ -450,6 +460,7 @@ impl<'a> Sites<'a> {
             file_id,
             targets,
             values: OnceCell::new(),
+            changed: OnceCell::new(),
             types: RefCell::default(),
             origins: RefCell::default(),
             bounds: RefCell::default(),
@@ -624,21 +635,75 @@ impl<'a> Sites<'a> {
         let Kind::Macro { args: code, .. } = tree.kind(node) else {
             return None;
         };
-        let is_escaped = |origin: &MadeFrom| match origin {
-            MadeFrom::Call(call) => {
-                let names = self.file().names.globals(tree.name_node(*call));
-                !names.is_empty() && names.iter().all(|name| library::escapes(name))
-            }
-            _ => false,
-        };
         let mut safe = outgoing::parameters(tree, code);
-        safe.retain(|&number| {
-            let value = args.get(number);
-            let origins = value.map(|&value| self.origins(value, false));
-            origins.is_some_and(|all| !all.is_empty() && all.iter().all(is_escaped))
-        });
+        safe.retain(|&number| args.get(number).is_some_and(|&arg| self.is_escaped(arg)));
         let others = (0..args.len()).filter(|number| !safe.contains(number));
         (!safe.is_empty()).then(|| others.collect())
+    }
+
+    /// Whether a value is what an encoder gave, as in `encode(name).into_owned()`, and
+    /// nobody added something to it.
+    fn is_escaped(&self, value: Value) -> bool {
+        /// Real code needs about three.
+        const MAX_STEPS: usize = 100;
+
+        let changed = self.changed.get_or_init(|| self.all_changed());
+        let mut seen = HashSet::new();
+        let mut todo = vec![value];
+        while let Some(value) = todo.pop() {
+            let Value::In(var, _) = value else {
+                continue;
+            };
+            if !seen.insert(var) {
+                continue;
+            }
+            if seen.len() > MAX_STEPS || changed.contains(&var) {
+                return false;
+            }
+            let Some(step) = self.graph.var(var).call else {
+                let values = self.values.get_or_init(|| self.all_values());
+                match values.get(&var) {
+                    Some(values) if !values.is_empty() => todo.extend(values),
+                    _ => return false,
+                }
+                continue;
+            };
+            let step = self.graph.step(step);
+            let Action::Call(call) = &step.action else {
+                return false;
+            };
+            let names = self
+                .file()
+                .names
+                .globals(self.file().tree.name_node(step.node));
+            match self.file().tree.kind(step.node) {
+                Kind::MethodCall { .. } if library::only_shows(self.name(step.node)) => {
+                    todo.extend(call.args.first());
+                }
+                Kind::Call { .. }
+                    if !names.is_empty() && names.iter().all(|name| library::escapes(name)) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The variables that change after they are made. A method can change what it
+    /// belongs to, unless we know that it does not.
+    fn all_changed(&self) -> HashSet<Var> {
+        let mut all = HashSet::new();
+        for (_, step) in self.graph.steps() {
+            match &step.action {
+                Action::Add(var, _) => {
+                    all.insert(*var);
+                }
+                Action::Call(call) if !library::only_shows(self.name(step.node)) => {
+                    all.extend(call.changes.iter().map(|&(_, var)| var));
+                }
+                _ => {}
+            }
+        }
+        all
     }
 
     /// The arguments that a method of a database connection leaves as they are.

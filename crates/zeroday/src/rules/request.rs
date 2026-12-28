@@ -30,7 +30,9 @@ impl Plugin for RequestForgery {
             .cleaned_by(parse_to_number())
             // These only write what comes after the `?`.
             .cleaned_by(call("serde_urlencoded::to_string"))
-            .cleaned_by(method("append_pair"))
+            // What it was before is still there.
+            .only_passes(method("append_pair").receiver())
+            .only_passes(method("clear").receiver())
             .only_passes(call("Url::parse_with_params").arg(0));
         for route in cx.taint(address) {
             out.report_route(&route, "a visitor can change where this request goes")
@@ -188,6 +190,7 @@ mod tests {
             static CELL: OnceLock<reqwest::Client> = OnceLock::new();
             async fn f(Query(p): Query<Params>, s: State<App>, c: &App) {{ {code}; }}
             struct App {{ http: reqwest::Client, agent: ureq::Agent, map: HashMap<String, u8> }}
+            fn made() -> Result<reqwest::Client, reqwest::Error> {{ make() }}
             impl App {{ fn client(&self) -> &reqwest::Client {{ &self.http }} }}"
         );
         check(RequestForgery).file("src/lib.rs", &code).finds(count);
@@ -227,6 +230,23 @@ mod tests {
             "hyper::Request::builder().uri(&p.url)",
             "let c = hyper_util::client::legacy::Client::builder(e).build_http(); c.get(p.url.parse()?)",
             "let mut easy = curl::easy::Easy::new(); easy.url(&p.url)",
+            "ureq::Agent::config_builder().timeout_global(t).build().new_agent().get(&p.url)",
+            "let agent = ureq::builder().timeout(t).build(); agent.get(&p.url)",
+            "surf::client().get(&p.url)",
+            "isahc::HttpClientBuilder::new().build()?.get(&p.url)",
+            "awc::ClientBuilder::new().timeout(t).finish().get(&p.url)",
+            "minreq::Request::new(minreq::Method::Get, &p.url)",
+            "isahc::Request::builder().method(\"POST\").uri(&p.url).body(())",
+            "tonic::transport::Endpoint::new(p.url)",
+            "tokio::net::TcpSocket::new_v4()?.connect(p.url.parse()?)",
+            "let mut r = http::Request::new(b); *r.uri_mut() = p.url.parse()?",
+            "let mut r: reqwest::Request = make(); *r.url_mut() = Url::parse(&p.url)?",
+            // The error can be something else, but not the client.
+            "s.client().map_err(Error::Http)?.get(&p.url)",
+            "made().map_err(Error::Http)?.get(&p.url)",
+            "let c = made().ok()?; c.get(&p.url)",
+            "made().context(\"no client\")?.get(&p.url)",
+            "CELL.get().ok_or(Error::NoClient)?.get(&p.url)",
             "tokio::net::TcpStream::connect(&p.url)",
             "tonic::transport::Channel::from_shared(p.url)",
             // Those of the server itself count too, and `..` leaves the folder.
@@ -235,6 +255,12 @@ mod tests {
             "let name = urlencoding::encode(&p.url); reqwest::get(format!(\"{URL}/{name}?a={name}\"))",
             "reqwest::get(format!(\"{URL}?a={}\", p.url))",
             "let mut u = Url::parse(&p.url)?; u.query_pairs_mut().append_pair(\"a\", \"b\"); reqwest::get(u)",
+            "let mut u = Url::parse(&p.url)?; let u = u.query_pairs_mut().append_pair(\"a\", \"b\").finish().to_string(); reqwest::get(u)",
+            "let u = Url::parse(&p.url)?.query_pairs_mut().clear().append_pair(\"a\", \"b\").finish(); reqwest::get(u)",
+            "let mut q = urlencoding::encode(&p.url).into_owned(); q.push_str(&p.url); reqwest::get(format!(\"{URL}?a={q}\"))",
+            "let mut q = urlencoding::encode(&p.url).into_owned(); q += &p.url; reqwest::get(format!(\"{URL}?a={q}\"))",
+            "let q = urlencoding::encode(\"NAME\").replace(\"NAME\", &p.url); reqwest::get(format!(\"{URL}?a={q}\"))",
+            "let q = if p.id == 1 { urlencoding::encode(&p.url) } else { p.url }; reqwest::get(format!(\"{URL}?a={q}\"))",
             "tokio_tungstenite::connect_async(&p.url)",
             "awc::Client::default().ws(&p.url)",
         ] {
@@ -251,6 +277,8 @@ mod tests {
             "s.http.get(format!(\"{URL}/{}\", p.id)).send()",
             "s.http.get(format!(\"{URL}?{}\", serde_urlencoded::to_string(&p)?)).send()",
             "s.http.get(format!(\"{URL}?a={}\", urlencoding::encode(&p.url))).send()",
+            "let q: String = urlencoding::encode(&p.url).into_owned(); reqwest::get(format!(\"{URL}?a={q}\"))",
+            "let q: String = form_urlencoded::byte_serialize(p.url.as_bytes()).collect(); reqwest::get(format!(\"{URL}?a={q}\"))",
             "let name = urlencoding::encode(&p.url); reqwest::get(format!(\"{URL}?a={name}\"))",
             "let mut u = Url::parse(URL)?; u.query_pairs_mut().append_pair(\"a\", &p.url); reqwest::get(u)",
             "reqwest::get(Url::parse_with_params(URL, &[(\"a\", &p.url)])?)",

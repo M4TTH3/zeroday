@@ -26,4 +26,4 @@ pub use modules::{Package, clean_path};
 pub use names::{Meaning, Names, VariableId};
 pub use project::{File, FileId, Place, Project};
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
-pub use types::{TUPLE, Type};
+pub use types::{TUPLE, Type, UNKNOWN_ERROR};

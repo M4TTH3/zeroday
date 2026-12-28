@@ -2,8 +2,8 @@ use zeroday_sdk::{
     Example, Findings, Plugin, ProjectCx, Taint, call, input_of_type, method, parse_to_number,
 };
 
-/// Reports a file or folder with a path that comes out of a zip, tar or 7z file. A
-/// file in there can be called `../../.bashrc`, and then it ends up outside the
+/// Reports a file or folder with a path that comes out of a zip, tar, 7z, rar or cab
+/// file. A file in there can be called `../../.bashrc`, and then it ends up outside the
 /// folder that you unpack to.
 ///
 /// To fix it, unpack everything at once with `unpack` or `extract`, or one file of a tar
@@ -65,16 +65,23 @@ const ENTRIES: &[&str] = &[
     "zip::read::read_zipfile_from_stream_with_options",
 ];
 
-/// The type of one file, for functions and closures that get it as an input.
+/// The types of one file, or of an archive that only gives names and files. For
+/// functions and closures that get one as an input.
 const ENTRY_TYPES: &[&str] = &[
     "async_tar::Entry",
     "async_zip::ZipEntry",
+    "cab::Cabinet",
     "cab::FileEntry",
+    "sevenz_rust2::Archive",
     "sevenz_rust2::ArchiveEntry",
+    "sevenz_rust2::ArchiveReader",
+    "sevenz_rust::Archive",
     "sevenz_rust::SevenZArchiveEntry",
+    "sevenz_rust::SevenZReader",
     "tar::Entry",
     "tokio_tar::Entry",
     "unrar::FileHeader",
+    "unrar::OpenArchive",
     "zip::read::ZipFile",
 ];
 
@@ -235,6 +242,15 @@ mod tests {
                 while let Some(h) = a.read_header()? { fs::write(&h.entry().filename, b); a = h.skip()?; } }",
             "fn f(r: R) { let c = cab::Cabinet::new(r)?; for d in c.folder_entries() { for e in d.file_entries() {
                 fs::write(e.name(), b); } } }",
+            // As in a library, where nobody opens it here.
+            "fn f(c: &mut cab::Cabinet<R>) { for d in c.folder_entries() { for e in d.file_entries() {
+                fs::write(e.name(), b); } } }",
+            "fn f(mut z: sevenz_rust2::ArchiveReader<R>) { z.for_each_entries(|e, r| { fs::write(e.name(), b); }); }",
+            "fn f(r: R) { each(r, |e, r, to| { fs::write(e.name(), b); }); }
+                fn each(r: R, save: impl FnMut(&E, &mut dyn Read, &PathBuf) -> bool) { sevenz_rust2::decompress_with_extract_fn(r, \"out\", save); }",
+            "fn f(r: R) { each(r, |e, path| { fs::write(path, b); }); }
+                fn each(r: R, run: impl Fn(&mut tar::Entry<R>, PathBuf)) {
+                    for e in tar::Archive::new(r).entries()? { let mut e = e?; let path = e.path()?.into_owned(); run(&mut e, path); } }",
             "async fn f() { let z = async_zip::tokio::read::fs::ZipFileReader::new(\"a.zip\").await?;
                 for e in z.file().entries() { fs::write(e.filename().as_str()?, b); } }",
             "fn f(r: R) { let mut z = sevenz_rust2::ArchiveReader::new(r, p)?;
@@ -269,6 +285,8 @@ mod tests {
             "fn f(e: &tar::Entry<R>) { fs::write(sanitize_filename::sanitize(e.path()?), b); }",
             "fn f(e: &tar::Entry<R>) { let n: u32 = e.path()?.parse()?; fs::write(format!(\"{n}\"), b); }",
             "fn f(z: &mut zip::ZipArchive<R>) { let e = z.by_index(0)?; fs::write(e.sanitized_name(), b); }",
+            // What a function gives back is no file of an archive.
+            "fn f(count: impl Fn(&tar::Entry<R>) -> String) { fs::write(count(x), b); }",
             "fn f(z: &mut zip::ZipArchive<R>) { let e = z.by_index(0)?; fs::write(\"a\", e.name()); }",
             // Only the content comes from the archive.
             "fn f(z: &mut zip::ZipArchive<R>) { let mut e = z.by_index(0)?;

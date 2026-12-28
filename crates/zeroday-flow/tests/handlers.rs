@@ -198,6 +198,8 @@ fn requests_from_a_server_that_we_do_not_know() {
         ),
         &with("fn f(s: &mut pingora::proxy::Session) { log(&s.req_header().headers); }"),
         &with("fn f(r: &tungstenite::handshake::server::Request) { log(r.headers()); }"),
+        &with("fn f() { serve(service_fn(|req| async move { log(req.headers()).await })); }"),
+        &with("fn f() { serve(|req| log(req.headers())); }"),
         // One of the calls is enough.
         &with("fn f(c: C) { log(&HeaderMap::new()); log(c.accept()?.headers()); }"),
         &with("fn f(s: S, c: C) { s.log(c.accept()?.headers()); }")
@@ -210,6 +212,7 @@ fn requests_from_a_server_that_we_do_not_know() {
     none_are_found(&[
         &with("fn f() { let mut h = HeaderMap::new(); log(&h); }"),
         &with("fn f(c: Client) { let r = c.request().build()?; log(r.headers()); }"),
+        &with("fn f(c: Client) { let l = vec![HeaderMap::new()]; l.iter().for_each(|h| log(h)); }"),
         &with(
             "mod server { pub struct Config; } fn f(c: crate::server::Config) { log(&c.headers); }",
         ),

@@ -23,6 +23,9 @@ const UNKNOWN: &str = "unknown";
 /// The name of `(A, B)`.
 pub const TUPLE: &str = "(tuple)";
 
+/// The name of an error that can be anything, as in `x.map_err(Error::from)`.
+pub const UNKNOWN_ERROR: &str = "(error)";
+
 /// Types that hold one value, and give it away with `x.0` or `x.into_inner()`.
 const WRAPPERS: &[&str] = &[
     "Data",
@@ -295,6 +298,33 @@ impl Search<'_> {
                 let owner = self.value(receiver)?;
                 owner.is_one_of(&["Option", "Result"]).then_some(owner)
             }
+            ("inspect" | "inspect_err", _) => {
+                let owner = self.value(receiver)?;
+                owner.is_one_of(&["Option", "Result"]).then_some(owner)
+            }
+            // These only change the error.
+            (
+                "context" | "map_err" | "ok" | "ok_or" | "ok_or_else" | "with_context" | "wrap_err"
+                | "wrap_err_with",
+                _,
+            ) => match self.value(receiver) {
+                Some(owner) if owner.is_one_of(&["Option", "Result"]) => {
+                    let error = Type {
+                        name: UNKNOWN_ERROR.to_owned(),
+                        args: Vec::new(),
+                    };
+                    let (name, error) = match file.tree.text(*method) {
+                        "ok" => ("Option", None),
+                        _ => ("Result", Some(error)),
+                    };
+                    let value = owner.args.into_iter().take(1);
+                    Some(Type {
+                        name: name.to_owned(),
+                        args: value.chain(error).collect(),
+                    })
+                }
+                _ => result(),
+            },
             // `parse` gives a `Result`, which `?` and `unwrap` then open.
             ("parse", [ty]) => Some(Type {
                 name: "Result".to_owned(),

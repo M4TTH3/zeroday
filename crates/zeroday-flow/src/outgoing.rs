@@ -139,15 +139,41 @@ fn is_received(project: &Project, value: Place) -> bool {
                     Kind::Param { .. } => Some(None),
                     _ => None,
                 });
-                match from.flatten() {
-                    Some(value) => value,
-                    None => return false,
+                match (from.flatten(), run_by(tree, binding)) {
+                    (Some(value), _) => value,
+                    // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
+                    (None, Some((call, receiver)))
+                        if last_name(call) == "for_each"
+                            || library::function(last_name(call)).is_some() =>
+                    {
+                        receiver
+                    }
+                    // In `serve(|request| log(request.headers()))`, nobody wrote down
+                    // what `request` is.
+                    (None, Some(_)) => {
+                        return project.type_of(Place { node, ..value }).is_none();
+                    }
+                    (None, None) => return false,
                 }
             }
             _ => return false,
         };
     }
     false
+}
+
+/// The call that gets the closure with this input, and the value that it is a method
+/// of. For a function, that is the function.
+fn run_by(tree: &Tree, input: NodeId) -> Option<(NodeId, NodeId)> {
+    let mut around = tree.around(input);
+    around.find(|&id| matches!(tree.kind(id), Kind::Param { .. }))?;
+    let closure = around.next()?;
+    let call = around.next()?;
+    match (tree.kind(closure), tree.kind(call)) {
+        (Kind::Closure { .. }, Kind::MethodCall { receiver, .. }) => Some((call, *receiver)),
+        (Kind::Closure { .. }, Kind::Call { callee, .. }) => Some((call, *callee)),
+        _ => None,
+    }
 }
 
 /// The arguments of `format!` that are only written after a `?`, by number. In

@@ -660,6 +660,16 @@ impl<'a> Follower<'a> {
             inputs.collect()
         };
         let inputs: Vec<Vec<u32>> = call.args.iter().map(inputs_in).collect();
+        // `decompress_with(archive, save)` gives the entries to `save`.
+        let is_new = |&number: &u32| {
+            self.can_be_called.contains(&number) && !self.given.contains_key(&(number, None))
+        };
+        let from_library =
+            inputs[..passed].iter().flatten().any(is_new) && self.sites.is_source(node);
+        let from_library = from_library.then(|| {
+            let stop = Stop::at(self.place(node));
+            self.new_trace(None, stop, None)
+        });
         let source = |number: usize| given.args[number].get(&Label::Source).copied();
         let mut add = |key, handover: &dyn Fn() -> Handover| {
             self.given.entry(key).or_insert_with(|| (id, handover()));
@@ -679,7 +689,7 @@ impl<'a> Follower<'a> {
                 continue;
             }
             let mut others = (0..passed).filter(|&other| other != index);
-            if let Some(trace) = others.find_map(source) {
+            if let Some(trace) = others.find_map(source).or(from_library) {
                 callable.for_each(|&number| add((number, None), &|| Handover::Here(trace)));
             }
         }
