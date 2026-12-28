@@ -278,6 +278,34 @@ fn objects_in_macros_are_read_like_lists() {
 }
 
 #[test]
+fn marks_for_printing_are_left_out() {
+    check(&[
+        (
+            "warn!(?error, \"a\", x.go())",
+            "Macro(Path warn, Path error, \"a\", MethodCall go(Path x))",
+        ),
+        (
+            "info!(target: \"a\", %user.id, name = ?x.go(), \"b\")",
+            "Macro(Path info, Path target, \"a\", Field id(Path user), Named name(MethodCall go(Path x)), \"b\")",
+        ),
+        (
+            "tracing::info!(file.path = %x.name, \"a\")",
+            "Macro(Path tracing::info, Named file.path(Field name(Path x)), \"a\")",
+        ),
+        // Another macro can change a value.
+        (
+            "set!(file.path = x)",
+            "Macro(Path set, Assign(Field path(Path file), Path x))",
+        ),
+        // These are real operators.
+        (
+            "m!(a % b, c?, d = e % f)",
+            "Macro(Path m, Binary(Path a, Path b), OrReturn(Path c), Named d(Binary(Path e, Path f)))",
+        ),
+    ]);
+}
+
+#[test]
 fn normal_code_in_an_object_stays_as_it_is() {
     check(&[
         (

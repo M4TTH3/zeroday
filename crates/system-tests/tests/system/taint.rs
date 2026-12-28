@@ -35,6 +35,11 @@ fn macros_with_keys() {
 }
 
 #[test]
+fn logging_changes_nothing() {
+    check("logging_changes_nothing");
+}
+
+#[test]
 fn number_is_clean() {
     check("number_is_clean");
 }

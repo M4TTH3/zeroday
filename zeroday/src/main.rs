@@ -159,7 +159,7 @@ fn main() -> std::process::ExitCode {
         .in_files(OURS)
         .except_in("crates/zeroday-ast/src/{exports,names,tree,types}.rs")
         .except_in("crates/zeroday-flow/src/{build,foreign,library,visitors}.rs")
-        .except_in("crates/zeroday-rust/src/translate.rs"),
+        .except_in("crates/zeroday-rust/src/{macros,translate}.rs"),
         Decision::new("short-functions", "a function can have 100 lines, so split it")
             .max_function_lines(100)
             .in_files(OURS)
@@ -167,7 +167,7 @@ fn main() -> std::process::ExitCode {
             .except_in("crates/zeroday/src/rules/{path,sql}.rs")
             .except_in("crates/zeroday-ast/src/names.rs")
             .except_in("crates/zeroday-flow/src/{build,library}.rs")
-            .except_in("crates/zeroday-rust/src/translate.rs"),
+            .except_in("crates/zeroday-rust/src/{macros,translate}.rs"),
         Decision::new("no-long-dashes", "use a comma or a new sentence")
             .no_text("[\u{2013}\u{2014}]")
             .in_files("**/*.md")

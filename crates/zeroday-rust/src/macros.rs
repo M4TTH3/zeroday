@@ -143,6 +143,8 @@ impl Translator<'_> {
             return (Vec::new(), false);
         }
 
+        let unmarked = self.without_marks(group, body);
+        let body = unmarked.as_deref().unwrap_or(body);
         let is_matches = self.source(name).ends_with("matches");
         let as_match = if is_matches { pattern_test(body) } else { None };
         // `vec![0; 3]` is a list, and also fine as two lines of code.
@@ -184,12 +186,38 @@ impl Translator<'_> {
         let size = body.len();
         self.macro_level += 1;
         self.open += size;
-        let args = self.macro_args(parsed.root_node());
+        let args = self.macro_args(parsed.root_node(), writes_a_log(self.source(name)));
         self.open -= size;
         self.macro_level -= 1;
         self.window = window;
         self.shift = outer;
         (args, !parsed.root_node().has_error())
+    }
+
+    /// In `warn!(?error, id = %user.id, "text")`, the `?` and `%` only say how to
+    /// print a value. Puts spaces there, so every letter keeps its place. Gives
+    /// `None` if there are none.
+    fn without_marks(&self, group: Node, body: &str) -> Option<String> {
+        if !body.contains(['?', '%']) {
+            return None;
+        }
+        let start = self.span(group).start as usize + 1;
+        let mut cursor = group.walk();
+        let all: Vec<Node> = group.children(&mut cursor).collect();
+        let parts = all.get(1..)?.iter().copied();
+        let parts: Vec<Node> = parts.filter(|part| !is_comment(*part)).collect();
+        let mut without = body.as_bytes().to_vec();
+        for entry in entries(&parts) {
+            // At the start, or after `name =`.
+            let value = entry.iter().position(|part| part.kind() == "=");
+            let mark = entry.get(value.map_or(0, |equals| equals + 1));
+            let mark = mark.filter(|mark| matches!(mark.kind(), "?" | "%"));
+            let place = mark.and_then(|mark| (self.span(*mark).start as usize).checked_sub(start));
+            if let Some(letter) = place.and_then(|place| without.get_mut(place)) {
+                *letter = b' ';
+            }
+        }
+        String::from_utf8(without).ok().filter(|new| new != body)
     }
 
     /// Turns the objects in `{ "a": [{ "b": x }] }` into lists, which are normal
@@ -266,7 +294,8 @@ impl Translator<'_> {
         is_entry.then_some((*colon, value))
     }
 
-    fn macro_args(&mut self, root: Node) -> Vec<NodeId> {
+    /// With `is_log`, `file.path = x` has a label too, and changes no `file`.
+    fn macro_args(&mut self, root: Node, is_log: bool) -> Vec<NodeId> {
         let statement = root.named_child(0);
         let whole = match statement {
             Some(only) if root.named_child_count() == 1 => {
@@ -287,7 +316,9 @@ impl Translator<'_> {
         for arg in children(args) {
             // In `println!("{x}", x = 5)`, the `x =` is only a label.
             let label = arg.child_by_field_name("left").filter(|left| {
-                arg.kind() == "assignment_expression" && left.kind() == "identifier"
+                let is_label =
+                    left.kind() == "identifier" || is_log && left.kind() == "field_expression";
+                arg.kind() == "assignment_expression" && is_label
             });
             result.push(match (label, arg.child_by_field_name("right")) {
                 (Some(label), Some(value)) => {
@@ -344,6 +375,16 @@ impl Translator<'_> {
             args.push(self.out.add(path, span));
         }
     }
+}
+
+/// Whether a macro is one of `tracing`, such as `info!` or `debug_span!`.
+fn writes_a_log(name: &str) -> bool {
+    let last = name.rsplit("::").next().unwrap_or(name).trim();
+    let level = last.strip_suffix("_span").unwrap_or(last);
+    matches!(
+        level,
+        "debug" | "error" | "event" | "info" | "span" | "trace" | "warn"
+    )
 }
 
 /// Splits what is in the brackets of a macro at its commas. The ones in
