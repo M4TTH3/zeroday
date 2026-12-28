@@ -107,7 +107,7 @@ cargo install --git https://github.com/M4TTH3/zeroday --tag v0.1.0-alpha.1 zerod
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-You get one JSON file for each issue, with the place, the reason, and the way the data took. The first four rules know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq. This program only knows the built in rules. For your own, use the one from the template.
+You get one JSON file for each issue, with the place, the reason, and the way the data took. The first four rules know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq. This program only knows the built in rules. For your own, use the one from the template. `request-forgery` and `archive-path` are newer than `v0.1.0-alpha.1`, so they come with the next version.
 
 ## Read more
 

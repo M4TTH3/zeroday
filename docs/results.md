@@ -75,7 +75,7 @@ An open issue stays old, whatever happens around it. If the name of a branch is 
 
 In a git repo, every `.rs` file that git tracks, and new ones it does not ignore. Elsewhere, every `.rs` file outside of hidden folders and build output.
 
-- **Test code**, which includes the folders `tests`, `benches` and `examples`, is read, but issues in it are dropped unless a rule asks for them. Data that only a test puts somewhere is not followed either. The manifest counts them as `skipped_in_tests`.
+- **Test code**, which includes the folders `tests`, `benches` and `examples`, is read, but issues in it are dropped unless a rule asks for them. The manifest counts those as `skipped_in_tests`. Data that a test puts somewhere is not followed, but data from an example is.
 - **Macros** such as `println!("{}", x.unwrap())` are read too, if what is inside looks like normal Rust, or like an object such as `json!({ "name": x.unwrap() })`.
 - **Anything that was not fully read** is listed in the manifest under `problems`. This includes broken code, symbolic links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through.
 - **Rules that report far too much** are cut off. The manifest counts what is missing as `dropped`, and `--fail-on` treats it as open.

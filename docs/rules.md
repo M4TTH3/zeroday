@@ -114,7 +114,7 @@ The issue then lists each step on the way. If data goes into a function that zer
 
 It reports too much on purpose. For example, it does not notice when a check makes a value safe. That is a good question for the AI model.
 
-It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name, unless the value clearly comes from another package. With more than 16 of them it looks into none, and `problems` says so.
+It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name in the packages that this code can use, unless the value clearly comes from somewhere else. With more than 16 of them it looks into none, and `problems` says so.
 
 You can also say what your own functions do, with `.cleaned_by(call("crate::escape"))` or `.trusted_check("crate::is_allowed")`. If that is wrong, it hides bugs. So the manifest lists these settings, and `scan --strict` ignores them.
 
