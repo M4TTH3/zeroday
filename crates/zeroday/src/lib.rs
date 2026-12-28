@@ -26,6 +26,7 @@
 
 mod check;
 mod cli;
+mod crash;
 mod engine;
 mod files;
 mod fix;
@@ -40,6 +41,7 @@ mod rule;
 pub mod rules;
 mod scan;
 mod settings;
+mod source;
 
 pub use check::{Check, check};
 pub use cli::run;

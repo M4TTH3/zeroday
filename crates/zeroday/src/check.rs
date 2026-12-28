@@ -3,9 +3,10 @@
 use zeroday_ast::{Package, Unread, Why};
 use zeroday_sdk::{Finding, Plugin, Sources};
 
-use crate::load::{PlainTexts, Source, load};
+use crate::load::{PlainTexts, load};
 use crate::problem::{Problem, unread_parts};
 use crate::rule::Rule;
+use crate::source::Source;
 use crate::{engine, questions};
 
 /// Starts a test of a rule. Its questions are not asked, because the command

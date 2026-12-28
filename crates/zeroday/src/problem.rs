@@ -98,6 +98,23 @@ pub fn list(mut items: Vec<String>) -> String {
     items.join(", ")
 }
 
+/// Replaces letters that could confuse a terminal or another program.
+pub fn printable(text: &str) -> String {
+    let mut result = String::new();
+    for letter in text.chars() {
+        match letter.is_control() && letter != '\n' {
+            true => result.extend(letter.escape_default()),
+            false => result.push(letter),
+        }
+    }
+    result
+}
+
+/// The same for a text that has to stay on one line, such as a file name.
+pub fn one_line(text: &str) -> String {
+    printable(text).replace('\n', "\\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +148,11 @@ mod tests {
     fn a_long_list_is_cut() {
         let items = (1..=7).map(|n| n.to_string()).collect();
         assert_eq!(list(items), "1, 2, 3, 4, 5, 2 more");
+    }
+
+    #[test]
+    fn control_letters_are_made_visible() {
+        assert_eq!(printable("a\u{1b}[2Jé\n"), "a\\u{1b}[2Jé\n");
+        assert_eq!(one_line("a\n::error"), "a\\n::error");
     }
 }

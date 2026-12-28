@@ -7,11 +7,12 @@ use serde::Serialize;
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Status, Triage, Triaged};
 
+use crate::engine;
 use crate::issue::{Issue, give_ids};
-use crate::load::{PlainTexts, Source, load};
-use crate::problem::{Problem, list, unread_parts};
+use crate::load::{PlainTexts, load};
+use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
-use crate::{engine, files};
+use crate::source::Source;
 
 /// Everything one scan found.
 pub struct Report {
@@ -165,7 +166,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     }
     problems.extend(texts.problems());
     problems.extend(too_long(&cases, &triaged.too_long));
-    problems.extend(flow_problems(rules, &outcome.notes));
+    problems.extend(rule_problems(rules, &outcome.notes));
     let rule_crashed = !outcome.crashes.is_empty();
     problems.extend(outcome.problems);
     problems.extend(outcome.crashes);
@@ -187,8 +188,8 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     })
 }
 
-/// What could go wrong when rules follow data.
-fn flow_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
+/// What the rules could not do.
+fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (rule, notes) in rules.iter().zip(notes) {
         for (setting, name) in &notes.unused {
@@ -261,7 +262,7 @@ fn nothing_to_scan(problems: &[Problem]) -> String {
     let mut text = "there are no Rust files to scan".to_owned();
     for problem in problems.iter().take(5) {
         let line = format!("{} {}", problem.path, problem.what);
-        text += &format!("\n  {}", files::one_line(&line));
+        text += &format!("\n  {}", one_line(&line));
     }
     text
 }

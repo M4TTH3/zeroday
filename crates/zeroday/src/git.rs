@@ -8,11 +8,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::files::{
-    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, TOO_BIG, name_of, path_from, printable,
+use crate::problem::{Problem, printable};
+use crate::source::{
+    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, Source, TOO_BIG, name_of, path_from,
 };
-use crate::load::Source;
-use crate::problem::Problem;
 
 /// Git normally needs less than a second. Some `.gitignore` files take forever.
 const TIME_LIMIT: Duration = Duration::from_secs(60);

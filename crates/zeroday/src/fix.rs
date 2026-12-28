@@ -6,10 +6,10 @@ use anyhow::Result;
 use zeroday_triage::{Status, Triage};
 
 use crate::issue::Issue;
-use crate::load::Source;
 use crate::problem::Problem;
 use crate::rule::Rule;
 use crate::scan::{Options, scan};
+use crate::source::Source;
 
 /// How a rule did on a fix.
 pub struct Comparison {

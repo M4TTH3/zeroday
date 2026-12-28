@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use zeroday_sdk::Plugin;
 use zeroday_triage::Status;
 
-use crate::files::{self, Folder, one_line, printable};
+use crate::files::{self, Folder};
 use crate::git::Commit;
 use crate::output::OutputFolder;
+use crate::problem::{one_line, printable};
 use crate::questions::{self, Tried};
 use crate::rule::Rule;
 use crate::scan::{self, Options, Report};

@@ -9,22 +9,10 @@ use rayon::prelude::*;
 use zeroday_ast::{Package, Project, Tree};
 use zeroday_sdk::Texts;
 
-use crate::engine::catch;
-use crate::files::is_rust;
+use crate::crash::catch;
 use crate::packages;
 use crate::problem::Problem;
-
-/// Where the files come from.
-pub trait Source: Sync {
-    /// The path of every file, sorted.
-    fn paths(&self) -> &[String];
-
-    /// What is there but was not listed, such as links.
-    fn skipped(&self) -> &[Problem];
-
-    /// Reads a file. Gives `None` if it was deleted.
-    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String>;
-}
+use crate::source::{Source, is_rust};
 
 /// Reads every Rust file. `usual` is the package that files are in when there is
 /// no `Cargo.toml`. Also gives the files that could not be read.

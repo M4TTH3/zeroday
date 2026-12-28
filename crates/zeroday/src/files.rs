@@ -11,12 +11,10 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::git;
-use crate::load::Source;
 use crate::problem::Problem;
-
-/// Bigger files are skipped. Real code stays far below this.
-pub const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024;
-pub const TOO_BIG: &str = "is larger than 5 MB";
+use crate::source::{
+    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, Source, TOO_BIG, is_rust, name_of, path_from,
+};
 
 /// The files of a project.
 #[derive(Debug, Default, PartialEq)]
@@ -92,11 +90,6 @@ impl Source for Folder<'_> {
     }
 }
 
-/// Whether a path is a Rust file.
-pub fn is_rust(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".rs")
-}
-
 /// Reads a file. Gives `None` if it was deleted.
 fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
     let full = root.join(path);
@@ -123,35 +116,6 @@ fn read(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
     }
     Ok(Some(bytes))
 }
-
-/// The path as text. Bytes that are not text are written like `\xFF`.
-pub fn name_of(path: &Path) -> String {
-    match path.to_str() {
-        Some(name) => name.trim_end_matches('/').to_owned(),
-        None => format!("{path:?}").trim_matches('"').to_owned(),
-    }
-}
-
-/// Replaces letters that could confuse a terminal or another program.
-pub fn printable(text: &str) -> String {
-    let mut result = String::new();
-    for letter in text.chars() {
-        match letter.is_control() && letter != '\n' {
-            true => result.extend(letter.escape_default()),
-            false => result.push(letter),
-        }
-    }
-    result
-}
-
-/// The same for a text that has to stay on one line, such as a file name.
-pub fn one_line(text: &str) -> String {
-    printable(text).replace('\n', "\\n")
-}
-
-pub const LINK: &str = "is a link, and links are not followed";
-pub const NESTED_REPO: &str = "is a separate git repo, so scan it on its own";
-pub const ODD_NAME: &str = "has a name that is not valid text";
 
 enum Entry {
     File(String),
@@ -218,17 +182,6 @@ fn ask_git(root: &Path, problems: &mut Vec<Problem>) -> Result<Entries> {
         .filter(|entry| entry.len() > 2)
         .map(|entry| (path_from(&entry[2..]), char::from(entry[0])))
         .collect())
-}
-
-#[cfg(unix)]
-pub fn path_from(bytes: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::OsStr::from_bytes(bytes).into()
-}
-
-#[cfg(not(unix))]
-pub fn path_from(bytes: &[u8]) -> PathBuf {
-    String::from_utf8_lossy(bytes).into_owned().into()
 }
 
 /// Lists files without git. Skips hidden folders, and build output, which cargo
@@ -316,18 +269,5 @@ mod tests {
         fs::write(root.join("a"), "").unwrap();
         assert_eq!(read(&root, "b.rs"), Ok(None));
         assert_eq!(read(&root, "a/b.rs"), Ok(None));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn odd_names_stay_different() {
-        assert_eq!(name_of(&path_from(b"a\xff.rs")), "a\\xFF.rs");
-        assert_eq!(name_of(Path::new("vendor/")), "vendor");
-    }
-
-    #[test]
-    fn control_letters_are_made_visible() {
-        assert_eq!(printable("a\u{1b}[2Jé\n"), "a\\u{1b}[2Jé\n");
-        assert_eq!(one_line("a\n::error"), "a\\n::error");
     }
 }
