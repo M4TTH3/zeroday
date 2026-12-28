@@ -8,6 +8,7 @@ cargo zeroday scan . --out zeroday-out
 zeroday-out/
   manifest.json    the summary, with a list of all issues
   issues/          one file for each issue
+  zeroday.sarif    all issues in one file, for GitHub and for editors
 ```
 
 An issue looks like this:
@@ -25,7 +26,7 @@ An issue looks like this:
 }
 ```
 
-- `id` stays the same when the code moves in its file, and when only comments or formatting change. It changes with the rule, the file, the function name, the reported code, or the calls that lead to it.
+- `id` stays the same when the code moves in its file, and when only comments or formatting change. It changes with the rule, the file, the function name, the reported code, or the calls that lead to it. For a circle, every function or module in it counts.
 - `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
 - `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said. A step has a `path`, `line` and `code`, and sometimes a `note`, for example if zeroday had to guess.
 
@@ -35,13 +36,47 @@ An issue looks like this:
 | `untriaged` | The rule has a question, but nobody answered it, or the code was too long to send. Treat it as open |
 | `needs_review` | Somebody should look. The model was not sure, or it may not dismiss this. That is so for a rule on trial, and if data can also get there in ways the model did not see |
 | `dismissed` | A false alarm |
+| `ignored` | A comment in the code says why this is fine. The reason is in `comment` |
+
+`zeroday.sarif` has everything but the last two, up to the 25,000 issues that GitHub accepts.
+
+## Ignore one issue
+
+If you know better than the rule, say why in a comment above the code, or behind it:
+
+```rust
+// zeroday: allow(unwrap) the router already checked this ID
+cache.get(&id).unwrap()
+```
+
+It counts for one rule and one line, its own or the next one with code. If a statement has several lines, put it right above the `line` that the issue names. For several rules, up to 20, write `allow(unwrap, sql-injection)`. In other files, such as SQL, it works with any kind of comment.
+
+A comment without a reason does not count. The manifest lists it under `problems`, and in Rust files also one that names no rule or ignores nothing. Zeroday cannot tell if a reason is still true, so read the comment again when you change the code.
+
+A change could ignore its own issues that way. With `--approved-in main`, a comment only counts if `main` has it too, with the same reason and the same code. That is the whole function around the issue, and every function on its `route`. Outside of Rust, it is the 20 lines above and below. Otherwise the issue keeps its status, and `comment` shows what somebody wrote. The [GitHub Action](ci.md) does this for pull requests.
+
+## Only look at new issues
+
+An old project can have many issues, and you cannot fix them all at once. This only fails because of those that `main` does not have:
+
+```bash
+cargo zeroday scan . --out zeroday-out --fail-on open --new-since main
+```
+
+All issues are still written, and `new` says which ones are new. An issue keeps its `id` when it moves in a file, but it counts as new after you rename the file or the function. It is also new if
+
+- it was dismissed before and is open now, for example because somebody removed a check
+- nobody could say if it was fine, and the code around it changed
+- it has a comment that is not approved yet
+
+An open issue stays old, whatever happens around it. If the name of a branch is also the name of a tag, write `refs/heads/main`.
 
 ## What is scanned
 
 In a git repo, every `.rs` file that git tracks, and new ones it does not ignore. Elsewhere, every `.rs` file outside of hidden folders and build output.
 
 - **Test code**, which includes the folders `tests`, `benches` and `examples`, is read, but issues in it are dropped unless a rule asks for them. The manifest counts them as `skipped_in_tests`.
-- **Macros** such as `println!("{}", x.unwrap())` are read too, if what is inside looks like normal Rust.
+- **Macros** such as `println!("{}", x.unwrap())` are read too, if what is inside looks like normal Rust, or like an object such as `json!({ "name": x.unwrap() })`.
 - **Anything that was not fully read** is listed in the manifest under `problems`. This includes broken code, symbolic links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through.
 - **Rules that report far too much** are cut off. The manifest counts what is missing as `dropped`, and `--fail-on` treats it as open.
 
@@ -60,7 +95,7 @@ Text that looks like a password or key is replaced first, in the results too. Wi
 | Exit code | Meaning |
 |---|---|
 | 0 | Passed. Without `--fail-on`, issues do not fail a scan |
-| 1 | `--fail-on` found something |
+| 1 | `--fail-on` found something. With `--new-since`, only new issues count |
 | 2 | An error, such as a rule that crashed. Do not trust the results |
 
 `--fail-on open` also counts `untriaged`, which is what issues with a question are without a key. `--fail-on needs_review` counts all three. Code that could not be read does not fail a scan, so look at `problems` if you scan code you do not trust.

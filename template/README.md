@@ -42,6 +42,17 @@ cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
 
 An AI agent can do this for you with [these instructions](.claude/skills/write-zeroday-rule/SKILL.md). Read them too if you want to ask the AI model, or try a rule on a bug you fixed.
 
+## When a rule is wrong
+
+For one odd place, say why it is fine in a comment:
+
+```rust
+// zeroday: allow(unwrap) the router already checked this ID
+cache.get(&id).unwrap()
+```
+
+In a pull request, the comment only counts after the merge. If it happens again, make the rule better. An AI agent can do that with [these instructions](.claude/skills/improve-zeroday-rule/SKILL.md), and it uses your comments as examples.
+
 ## Scan every pull request
 
 On GitHub, add this step after `actions/checkout`. The [CI page](https://github.com/M4TTH3/zeroday/blob/main/docs/ci.md) of zeroday has the whole file.

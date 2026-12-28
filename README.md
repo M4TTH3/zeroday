@@ -58,7 +58,7 @@ You need git, Rust 1.95 or newer, and a C compiler. Any AI agent that can edit f
 
    The scanner has a command for that, `check-rule`. A good rule finds the bug before the fix, and is quiet after it.
 
-4. **Run it on every pull request.** Issues are shown next to the code. The [whole workflow file](docs/ci.md) is short too.
+4. **Run it on every pull request.** Issues are shown next to the code. Only new ones fail the job, so you can start in an old project too. The [whole workflow file](docs/ci.md) is short.
 
    ```yaml
    - uses: actions/checkout@v7
@@ -68,7 +68,9 @@ You need git, Rust 1.95 or newer, and a C compiler. Any AI agent that can edit f
        api-key: ${{ secrets.ZERODAY_API_KEY }}
    ```
 
-5. **Add a rule when you learn something.** After you fix a bug or decide something new, ask for a rule, so that it does not come back.
+5. **Keep teaching it.** After you fix a bug or decide something new, ask for a rule, so that it does not come back. When a rule is wrong, say why in a [comment](docs/results.md#ignore-one-issue). From time to time, let AI learn from those:
+
+   > Follow zeroday/.claude/skills/improve-zeroday-rule/SKILL.md for all comments that ignore an issue.
 
 ## How it works
 

@@ -34,6 +34,7 @@ fn main() -> std::process::ExitCode {
 |---|---|
 | A library or module that some code may not use | `no_use("sqlx")`, or `no_use("crate::db")` for your own |
 | Which module may use which | `layers`, from top to bottom. None may use one above it. With `strict_layers`, only the one right below |
+| No circular dependencies | `no_module_loops("crate")`, which finds modules that need each other |
 | No recursion, `while`, `unsafe` and so on | `no_recursion`, `no_syntax` |
 | Functions, methods or macros nobody should call | `no_call("println!")` |
 | A function everybody has to call | `must_call("check_permission")` |
@@ -42,7 +43,21 @@ fn main() -> std::process::ExitCode {
 
 `in_files("src/handlers")` and `except_in` say which files count. `why` links to the reason, and `with_tests` also checks test code.
 
-If a folder, a layer or a name that starts with `crate::` does not exist, the scan still passes, but the manifest says so under `problems`. A typo in the name of a library is not noticed.
+If a folder in `in_files`, a layer or a name that starts with `crate::` does not exist, or if your settings leave out every file, the scan still passes, but the manifest says so under `problems`. A typo in the name of a library is not noticed.
+
+Any other rule can have `in_files` and `except_in` too, after you import `InFiles`. To leave out a folder for all of them, put `leave_out` around the list. The code in it is still read, so a rule can follow data through it:
+
+```rust,no_run
+use zeroday::plugins;
+use zeroday::rules::{InFiles, SqlInjection, Unwrap, leave_out};
+
+fn main() -> std::process::ExitCode {
+    zeroday::run(leave_out("src/generated", plugins![
+        SqlInjection,
+        Unwrap.in_files("src/handlers"),
+    ]))
+}
+```
 
 The decisions about the code of zeroday itself are in [zeroday/src/main.rs](../zeroday/src/main.rs).
 
@@ -125,3 +140,11 @@ A bad question could hide a real bug, so a new rule is **on trial** and cannot d
 Answers are saved in `~/.cache/zeroday`, and deleted after 30 days without use. A question is only asked again if the question, the model or the code changes. Comments and formatting do not count.
 
 `ZERODAY_MODEL` picks another version of the model, and `ZERODAY_API_URL` another address. The limits above were tested with `typesafe/jev-1.16`.
+
+## Make a rule better
+
+When a rule is wrong, tell your AI agent why. This prompt is for Claude Code:
+
+> Follow zeroday/.claude/skills/improve-zeroday-rule/SKILL.md. The issue admin-permission-8532686e is a false alarm, because this function is only called after the check.
+
+It turns what you say into a test, changes the rule, and makes sure that the rule still finds the real bugs. It can also collect the reasons from all [comments that ignore an issue](results.md#ignore-one-issue). The [instructions](../template/.claude/skills/improve-zeroday-rule/SKILL.md) are easy to follow by hand too.

@@ -32,6 +32,7 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Every use of a library or module | `cx.uses_of("stripe")` |
 | Data that gets from one place to another | `cx.taint(...)`, see below |
 | Recursion | `cx.call_loops()` |
+| Modules that need each other | `cx.module_loops("crate")` |
 | What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
@@ -42,7 +43,7 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 
 For more, read `SRC/crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `SRC/crates/zeroday-ast/src/kind.rs` for every `Kind`.
 
-`taint`, `call_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
+`taint`, `call_loops`, `module_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
 
 Run the tests:
 
