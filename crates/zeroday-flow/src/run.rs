@@ -48,17 +48,25 @@ const MAX_ROUNDS: usize = 50;
 /// If hundreds of them do, each round takes seconds.
 const MAX_LOOKUPS: usize = 10_000_000;
 
+/// How to look for routes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Ignore settings that can hide something.
+    pub is_strict: bool,
+    /// Also go through code that is only compiled for tests. Nobody outside can
+    /// get data into that.
+    pub with_tests: bool,
+}
+
 /// Finds every way from a source to a sink.
-///
-/// With `is_strict`, settings that can hide something are ignored.
 ///
 /// # Panics
 ///
 /// If there is no source or no sink. Such a rule could never find anything.
-pub fn find_routes(project: &Project, taint: &Taint, is_strict: bool) -> Outcome {
+pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcome {
     assert!(!taint.sources.is_empty(), "a Taint needs a source");
     assert!(!taint.sinks.is_empty(), "a Taint needs a sink");
-    let used = match is_strict {
+    let used = match options.is_strict {
         true => &taint.clone().strict(),
         false => taint,
     };
@@ -68,11 +76,16 @@ pub fn find_routes(project: &Project, taint: &Taint, is_strict: bool) -> Outcome
         unused: unused(project, used),
         ..Outcome::default()
     };
-    let sources = functions_with_a_source(project, &matcher);
+    let is_wanted = |function: &Place| {
+        let file = project.file(function.file);
+        options.with_tests || !file.is_only_a_test(function.node)
+    };
+    let mut sources = functions_with_a_source(project, &matcher);
+    sources.retain(is_wanted);
     if sources.is_empty() {
         return outcome;
     }
-    let mut work = Work::new(project, &matcher, &sources);
+    let mut work = Work::new(project, &matcher, &sources, is_wanted);
     if used.speed == Speed::Precise {
         work.find_known_inputs();
     }
@@ -204,13 +217,17 @@ impl Known {
 /// those it calls.
 ///
 /// A function matters if it has a source, or can get untrusted data from
-/// something it calls. So does everything that those functions call.
+/// something it calls. So does everything that those functions call. The ones that
+/// are not wanted are left out.
 fn functions_that_matter(
     calls: &Calls,
     can_guess: &(impl Fn(Place) -> bool + Copy),
     sources: &HashSet<Place>,
+    is_wanted: impl Fn(&Place) -> bool,
 ) -> Vec<Vec<Place>> {
-    let order = calls.in_order(can_guess);
+    let mut order = calls.in_order(can_guess);
+    order.iter_mut().for_each(|group| group.retain(&is_wanted));
+    order.retain(|group| !group.is_empty());
     let mut needed: HashSet<Place> = sources.clone();
     for group in &order {
         let targets = group.iter();
@@ -234,10 +251,15 @@ fn functions_that_matter(
 }
 
 impl<'a> Work<'a> {
-    fn new(project: &'a Project, matcher: &'a Matcher<'a>, sources: &HashSet<Place>) -> Self {
+    fn new(
+        project: &'a Project,
+        matcher: &'a Matcher<'a>,
+        sources: &HashSet<Place>,
+        is_wanted: impl Fn(&Place) -> bool,
+    ) -> Self {
         let calls = project.calls();
         let can_guess = |call: Place| foreign::can_be_own(project, call);
-        let groups = functions_that_matter(calls, &can_guess, sources);
+        let groups = functions_that_matter(calls, &can_guess, sources, is_wanted);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();
         let mut functions: Vec<Job> = Vec::new();

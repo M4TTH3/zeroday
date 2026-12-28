@@ -1088,7 +1088,7 @@ mod tests {
     use zeroday_ast::Project;
 
     use super::*;
-    use crate::{Taint, call, find_routes, web_request_params};
+    use crate::{Options, Taint, call, find_routes, web_request_params};
 
     /// Calls every dangerous function we know, with untrusted data in the
     /// argument that matters.
@@ -1122,7 +1122,9 @@ mod tests {
                                 format!("fn f(Query(p): Query<P>, x: {owner}) {{ {code}; }}");
                             let file = ("src/lib.rs".to_owned(), zeroday_rust::read(code.clone()));
                             let project = Project::new(vec![file], Vec::new());
-                            let found = find_routes(&project, &taint, false).routes.len();
+                            let found = find_routes(&project, &taint, Options::default())
+                                .routes
+                                .len();
                             assert_eq!(found, 1, "{code}");
                         }
                     }

@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
+use zeroday_flow::Options;
+
 /// How one rule is run, and what there is to say about it.
 #[derive(Debug, Default)]
 pub struct RuleRun {
-    /// Ignore settings that can hide a bug.
-    is_strict: bool,
+    options: Options,
     notes: Mutex<Notes>,
 }
 
@@ -30,16 +31,16 @@ pub struct Notes {
 
 impl RuleRun {
     /// Starts a run.
-    pub fn new(is_strict: bool) -> Self {
+    pub fn new(options: Options) -> Self {
         RuleRun {
-            is_strict,
+            options,
             ..RuleRun::default()
         }
     }
 
-    /// Whether to ignore settings that can hide a bug.
-    pub fn is_strict(&self) -> bool {
-        self.is_strict
+    /// How to follow data.
+    pub fn options(&self) -> Options {
+        self.options
     }
 
     /// Adds to the notes.

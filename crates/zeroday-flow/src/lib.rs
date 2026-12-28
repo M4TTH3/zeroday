@@ -31,7 +31,7 @@ mod visitors;
 mod walk;
 
 pub use route::{Route, Stop};
-pub use run::{Outcome, find_routes};
+pub use run::{Options, Outcome, find_routes};
 pub use taint::{
     Argument, Cleaner, Function, Source, Taint, call, input_of_type, method, parse_to_number,
     web_request_params,

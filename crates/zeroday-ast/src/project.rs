@@ -53,7 +53,15 @@ impl File {
         self.is_test_at(self.tree.node(id).span)
     }
 
-    /// The same for a piece of the text.
+    /// The same, but an example counts as real code. It shows how others call a
+    /// library.
+    pub fn is_only_a_test(&self, id: NodeId) -> bool {
+        let is_example = |root: &String| root.split("::").nth(1) == Some("examples");
+        let is_test = self.is_test && !self.roots.iter().any(is_example);
+        is_test || self.tree.is_test(id)
+    }
+
+    /// The same as [`File::is_test`] for a piece of the text.
     pub fn is_test_at(&self, span: Span) -> bool {
         self.is_test || self.tree.is_test_at(span)
     }

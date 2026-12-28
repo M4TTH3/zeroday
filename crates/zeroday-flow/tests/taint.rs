@@ -3,7 +3,8 @@
 
 use zeroday_ast::{Package, Project};
 use zeroday_flow::{
-    Outcome, Taint, call, find_routes, input_of_type, method, parse_to_number, web_request_params,
+    Options, Outcome, Taint, call, find_routes, input_of_type, method, parse_to_number,
+    web_request_params,
 };
 
 fn project(files: &[(&str, &str)]) -> Project {
@@ -24,7 +25,7 @@ fn sql() -> Taint {
 
 fn look(taint: &Taint, code: &str) -> (Project, Outcome) {
     let project = project(&[("src/lib.rs", code)]);
-    let outcome = find_routes(&project, taint, false);
+    let outcome = find_routes(&project, taint, Options::default());
     (project, outcome)
 }
 
@@ -515,16 +516,30 @@ fn a_rule_can_describe_functions() {
 fn strict_ignores_what_hides_bugs() {
     let code = "fn f(Query(p): Query<P>) { sqlx::query(&other::clean(&p.name)); }";
     let project = project(&[("src/lib.rs", code)]);
+    let strict = Options {
+        is_strict: true,
+        ..Options::default()
+    };
     for taint in [
         sql().unknown_is_clean(),
         sql().cleaned_by(call("other::clean")),
         sql().only_passes(call("other::clean").arg(1)),
     ] {
-        assert_eq!(find_routes(&project, &taint, false).routes.len(), 0);
-        assert_eq!(find_routes(&project, &taint, true).routes.len(), 1);
-        assert_eq!(find_routes(&project, &taint, true).settings.len(), 1);
+        assert_eq!(
+            find_routes(&project, &taint, Options::default())
+                .routes
+                .len(),
+            0
+        );
+        assert_eq!(find_routes(&project, &taint, strict).routes.len(), 1);
+        assert_eq!(find_routes(&project, &taint, strict).settings.len(), 1);
     }
-    assert_eq!(find_routes(&project, &sql(), false).settings.len(), 0);
+    assert_eq!(
+        find_routes(&project, &sql(), Options::default())
+            .settings
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -588,7 +603,7 @@ fn names_of_a_package_can_start_with_crate() {
         (call("crate::db::Cmd::run"), 2),
     ] {
         let taint = Taint::new().source(source.clone()).sink(sink.arg(0));
-        let outcome = find_routes(&project, &taint, false);
+        let outcome = find_routes(&project, &taint, Options::default());
         assert_eq!(outcome.routes.len(), expected, "{taint:?}");
         assert_eq!(outcome.unused, [], "{taint:?}");
     }

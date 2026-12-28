@@ -2,7 +2,9 @@
 #![allow(dead_code)]
 
 use zeroday_ast::Project;
-use zeroday_flow::{Outcome, Taint, call, find_routes, parse_to_number, web_request_params};
+use zeroday_flow::{
+    Options, Outcome, Taint, call, find_routes, parse_to_number, web_request_params,
+};
 
 pub fn sql() -> Taint {
     Taint::new()
@@ -14,7 +16,7 @@ pub fn sql() -> Taint {
 pub fn look(taint: &Taint, code: &str) -> Outcome {
     let tree = zeroday_rust::read(code.to_owned());
     let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
-    find_routes(&project, taint, false)
+    find_routes(&project, taint, Options::default())
 }
 
 /// Every piece of code has one bug. `f {` is short for a function that gets `p`

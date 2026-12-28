@@ -115,6 +115,11 @@ fn a_pool_lends_the_connection() {
 }
 
 #[test]
+fn tests_are_no_visitors() {
+    check("tests_are_no_visitors");
+}
+
+#[test]
 fn known_library_is_described() {
     check("known_library_is_described");
 }

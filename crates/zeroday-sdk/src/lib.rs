@@ -60,6 +60,8 @@ pub use scope::Scope;
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
 pub use zeroday_ast::{Kind, Literal, NodeId, Span, Type};
+#[doc(hidden)]
+pub use zeroday_flow::Options;
 pub use zeroday_flow::{
     Argument, Cleaner, Function, Source, Taint, call, input_of_type, method, parse_to_number,
     web_request_params,

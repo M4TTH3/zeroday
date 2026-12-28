@@ -25,6 +25,9 @@ pub trait Plugin: Send + Sync {
 
     /// Whether to report findings in test code. They are dropped by default. The
     /// folders `tests`, `benches` and `examples` count as test code.
+    ///
+    /// Without it, data is not followed through tests either, only through
+    /// examples.
     fn include_tests(&self) -> bool {
         false
     }

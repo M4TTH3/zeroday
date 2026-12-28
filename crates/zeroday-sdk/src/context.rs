@@ -174,7 +174,7 @@ impl<'a> ProjectCx<'a> {
             !self.is_of_file,
             "call taint in check_project, not for each file"
         );
-        let outcome = zeroday_flow::find_routes(self.project(), &taint, self.run.is_strict());
+        let outcome = zeroday_flow::find_routes(self.project(), &taint, self.run.options());
         let too_long = outcome.skipped.into_iter().map(|place| {
             let function = Code::new(self.sources, place);
             (function.file().to_owned(), function.line())

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rayon::prelude::*;
-use zeroday_sdk::{FileCx, Finding, Findings, Found, Notes, ProjectCx, RuleRun, Sources};
+use zeroday_sdk::{FileCx, Finding, Findings, Found, Notes, Options, ProjectCx, RuleRun, Sources};
 
 use crate::crash::catch;
 use crate::problem::Problem;
@@ -47,7 +47,11 @@ pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome {
     let mut outcome = Outcome::default();
     for (number, rule) in rules.iter().enumerate() {
-        let run = RuleRun::new(is_strict);
+        let with_tests = rule.plugin.include_tests();
+        let run = RuleRun::new(Options {
+            is_strict,
+            with_tests,
+        });
         let cx = ProjectCx::new(sources, &run);
         let files = cx.files().filter(|file| rule.covers(file.path()));
         let files: Vec<FileCx> = files.collect();
@@ -62,7 +66,7 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome 
         runs.push(Run::of(rule, ".", MAX_IN_PROJECT, |out| {
             rule.plugin.check_project(&cx, out)
         }));
-        let paths = cx.checked_paths(rule.plugin.include_tests());
+        let paths = cx.checked_paths(with_tests);
         let covers_nothing = !paths.is_empty() && !paths.iter().any(|path| rule.covers(path));
         run.note(|notes| notes.covers_nothing = covers_nothing);
         outcome.notes.push(run.take());
