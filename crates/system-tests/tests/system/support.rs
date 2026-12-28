@@ -51,6 +51,13 @@ impl SystemTest {
         test
     }
 
+    /// A repo with one file from a folder in `tests/fixtures`.
+    pub fn with_case(fixture: &str, name: &str) -> Self {
+        let path = tests().join("fixtures").join(fixture);
+        let code = fs::read_to_string(path.join(name).with_extension("rs")).unwrap();
+        SystemTest::new().file("src/lib.rs", &code)
+    }
+
     /// Which rules to run, by ID, with commas in between. The default is
     /// `unwrap`.
     pub fn rules(mut self, rules: &'static str) -> Self {

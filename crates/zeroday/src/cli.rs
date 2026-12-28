@@ -51,6 +51,11 @@ enum Command {
         /// Do not ask the AI model, so no code leaves this machine.
         #[arg(long)]
         no_triage: bool,
+        /// Ignore settings of rules that can hide a bug when they are wrong.
+        ///
+        /// Shows what they hide, along with more false alarms.
+        #[arg(long)]
+        strict: bool,
         /// Where to save the answers of the AI model. Normally ~/.cache/zeroday.
         ///
         /// It cannot be inside the scanned folder.
@@ -117,6 +122,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             out,
             fail_on,
             no_triage,
+            strict,
             cache,
         } => {
             let root = open(&folder)?;
@@ -124,7 +130,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
                 true => None,
                 false => Some(Settings::read(cache.as_deref(), Some(repo_of(&root)))?),
             };
-            let report = scan_folder(&root, &out, &rules, settings.as_ref())?;
+            let report = scan_folder(&root, &out, &rules, settings.as_ref(), strict)?;
             // Nobody may be reading what we print, and that is no reason to fail.
             let _ = print_summary(&mut io::stdout(), &report, &out);
             Ok(exit_code(&report, fail_on))
@@ -255,6 +261,7 @@ fn scan_folder(
     out: &Path,
     rules: &[Rule],
     settings: Option<&Settings>,
+    strict: bool,
 ) -> Result<Report> {
     let output = OutputFolder::prepare(out, repo_of(root))?;
     let found = files::find(root)?;
@@ -262,6 +269,7 @@ fn scan_folder(
     let options = Options {
         triage: settings.map(Settings::triage),
         trust_all: false,
+        strict,
     };
     let scan = || scan::scan(&source, rules, &options);
     let report =

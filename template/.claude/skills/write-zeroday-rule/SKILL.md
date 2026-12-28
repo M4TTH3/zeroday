@@ -24,6 +24,7 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Calls to a function, under any import name, also if it is passed on | `cx.calls("sqlx::query")` |
 | Calls to a method, whatever the type | `cx.method_calls("unwrap")` |
 | Every use of a library or module | `cx.uses_of("stripe")` |
+| Data that gets from one place to another | `cx.taint(...)`, see below |
 | Recursion | `cx.call_loops()` |
 | What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
@@ -35,13 +36,34 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 
 All of it is documented in the source. In your copy of zeroday, read `crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `crates/zeroday-ast/src/kind.rs` for every `Kind`.
 
-`call_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
+`taint`, `call_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
 
 Run the tests:
 
 ```bash
 cargo test --manifest-path zeroday/Cargo.toml
 ```
+
+### Follow data
+
+```rust
+let sql = Taint::new()
+    .source(web_request_params())
+    .sink(call("sqlx::query").arg(0))
+    .cleaned_by(parse_to_number());
+for route in cx.taint(sql) {
+    out.report(route.sink(), "text from a request becomes part of a SQL command")
+        .route(&route);
+}
+```
+
+`crates/zeroday-flow/src/ask.rs` has every source, sink and setting, and `crates/zeroday/src/rules` has three complete rules.
+
+- The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
+- Read the routes. If many have the same guess in `note`, describe that function with `.cleaned_by(..)`, `.only_passes(..)` or `.trusted_check(..)`. Read its code first, because a wrong description hides bugs.
+- If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
+- Leave checks such as "is this in a list" to a question for the AI model.
+- `Z scan . --out zeroday-out --strict` ignores your descriptions. Compare the two to see what they hide.
 
 ## 3. Try it on the real fix
 

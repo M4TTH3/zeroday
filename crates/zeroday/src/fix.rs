@@ -47,6 +47,7 @@ pub fn compare(
     let options = Options {
         triage,
         trust_all: true,
+        strict: false,
     };
     let rules = [rule];
     let (before, after) = (

@@ -36,6 +36,7 @@ mod limits;
 mod named;
 mod plugin;
 mod route;
+mod run;
 #[doc(hidden)]
 pub mod secrets;
 mod sources;
@@ -49,6 +50,12 @@ pub use limits::Limits;
 pub use plugin::{Plugin, Trust};
 pub use route::Route;
 #[doc(hidden)]
+pub use run::{Notes, RuleRun};
+#[doc(hidden)]
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
 pub use zeroday_ast::{Kind, Literal, NodeId, Span, Type};
+pub use zeroday_flow::{
+    Argument, Cleaner, Function, Sink, Source, Taint, call, input_of_type, method, parse_to_number,
+    web_request_params,
+};

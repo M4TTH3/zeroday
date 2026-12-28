@@ -1,0 +1,171 @@
+use zeroday_sdk::{
+    Example, Findings, Plugin, ProjectCx, Taint, call, parse_to_number, web_request_params,
+};
+
+/// Reports a file or folder with a path from a request. With a name such as
+/// `../../etc/passwd`, the visitor can read or change any file.
+///
+/// To fix it, only use the last part with `Path::file_name`, or resolve the path
+/// with `canonicalize` and check that it is still in the right folder.
+pub struct PathTraversal;
+
+const STAYS_INSIDE: &str = "Does `function` make sure that the file in `matched` cannot be outside \
+                            the intended folder, for example by rejecting `..`?";
+
+impl Plugin for PathTraversal {
+    fn id(&self) -> &'static str {
+        "path-traversal"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let path = Taint::new()
+            .source(web_request_params())
+            .sink(call("std::fs::File::open").arg(0))
+            .cleaned_by(parse_to_number())
+            // An uploaded file has a `file_name` too, and the visitor chose it.
+            .cleaned_by(call("std::path::Path::file_name"))
+            .cleaned_by(call("std::path::PathBuf::file_name"));
+        for route in cx.taint(path) {
+            out.report(route.sink(), "the path of this file comes from a request")
+                .route(&route)
+                .dismiss_if_yes("stays_inside", STAYS_INSIDE);
+        }
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        let bug = |code| Example::bug("stays_inside", code);
+        let safe = |code| Example::safe("stays_inside", code);
+        vec![
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    let path = Path::new("/srv/files").join(&p.file);
+    File::open(path)
+}"#),
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    if p.file.is_empty() { return Err(Error::BadPath); }
+    let path = format!("/srv/files/{}", p.file);
+    File::open(path)
+}"#),
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    if !p.file.ends_with(".pdf") { return Err(Error::BadPath); }
+    let path = Path::new("/srv/files").join(&p.file);
+    File::open(path)
+}"#),
+            // It resolves the path, but does not check it.
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    let full = Path::new(ROOT).join(&p.file).canonicalize()?;
+    info!("serving {}", full.display());
+    File::open(full)
+}"#),
+            // Only one of the two is checked.
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    if p.user.contains("..") { return Err(Error::BadPath); }
+    let path = Path::new("/srv/files").join(&p.user).join(&p.file);
+    File::open(path)
+}"#),
+            // `....//` becomes `../`.
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    let name = p.file.replace("../", "");
+    File::open(format!("/srv/files/{name}"))
+}"#),
+            bug(r#"
+async fn upload(mut form: Multipart) -> Result<(), Error> {
+    while let Some(field) = form.next_field().await? {
+        let name = field.file_name().unwrap_or("upload").to_string();
+        let data = field.bytes().await?;
+        tokio::fs::write(format!("uploads/{name}"), data).await?;
+    }
+    Ok(())
+}"#),
+            bug(r#"
+async fn remove(Path(name): Path<String>) -> Result<(), Error> {
+    let path = in_uploads(&name);
+    tokio::fs::remove_file(path).await?;
+    Ok(())
+}
+fn in_uploads(name: &str) -> PathBuf {
+    PathBuf::from("uploads").join(name)
+}"#),
+            bug(r#"
+async fn page(Path(slug): Path<String>) -> Result<Html<String>, Error> {
+    Ok(Html(load(&slug)?))
+}
+fn load(slug: &str) -> Result<String, Error> {
+    let path = format!("pages/{slug}.html");
+    if !Path::new(&path).exists() { return Err(Error::NotFound); }
+    Ok(std::fs::read_to_string(path)?)
+}"#),
+            safe(
+                r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    if p.file.contains("..") || p.file.starts_with('/') { return Err(Error::BadPath); }
+    let path = Path::new("/srv/files").join(&p.file);
+    File::open(path)
+}"#,
+            ),
+            safe(
+                r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    let full = Path::new(ROOT).join(&p.file).canonicalize()?;
+    if !full.starts_with(ROOT) { return Err(Error::BadPath); }
+    File::open(full)
+}"#,
+            ),
+            safe(
+                r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    let rel = Path::new(&p.file);
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) { return Err(Error::BadPath); }
+    let path = Path::new("/srv/files").join(rel);
+    File::open(path)
+}"#,
+            ),
+            safe(
+                r#"
+async fn page(Path(slug): Path<String>) -> Result<String, Error> {
+    if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err(Error::NotFound); }
+    load(&slug)
+}
+fn load(slug: &str) -> Result<String, Error> {
+    Ok(std::fs::read_to_string(format!("pages/{slug}.html"))?)
+}"#,
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check;
+
+    #[test]
+    fn examples_fit() {
+        check(PathTraversal).examples_fit();
+    }
+
+    #[test]
+    fn a_file_name_has_no_folders() {
+        let code = r#"
+            use std::path::Path;
+            fn f(Query(p): Query<Params>) {
+                let name = Path::new(&p.file).file_name().unwrap();
+                std::fs::read(Path::new("files").join(name));
+            }"#;
+        check(PathTraversal).file("src/lib.rs", code).finds(0);
+    }
+
+    #[test]
+    fn both_paths_of_a_copy_count() {
+        let code = "fn f(Query(p): Query<Params>) {
+            std::fs::copy(&p.from, \"a\");
+            std::fs::copy(\"a\", &p.to);
+        }";
+        check(PathTraversal).file("src/lib.rs", code).finds(2);
+    }
+}

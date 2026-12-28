@@ -1,18 +1,20 @@
 use zeroday_ast::{FileId, Kind, Place, Project};
+use zeroday_flow::Taint;
 
 use crate::text::{self, TextHit};
-use crate::{Code, Route, Sources};
+use crate::{Code, Route, RuleRun, Sources};
 
 /// The whole project, for rules that need more than one file.
 #[derive(Clone, Copy)]
 pub struct ProjectCx<'a> {
     sources: &'a Sources<'a>,
+    run: &'a RuleRun,
 }
 
 impl<'a> ProjectCx<'a> {
     #[doc(hidden)]
-    pub fn new(sources: &'a Sources<'a>) -> Self {
-        ProjectCx { sources }
+    pub fn new(sources: &'a Sources<'a>, run: &'a RuleRun) -> Self {
+        ProjectCx { sources, run }
     }
 
     fn project(self) -> &'a Project {
@@ -83,6 +85,46 @@ impl<'a> ProjectCx<'a> {
         let leads = self.sources.leads_to(name, find);
         let calls = leads.get()?.route(function.place)?;
         Some(Route::of_calls(self.sources, calls))
+    }
+
+    /// Follows untrusted data to where it does harm, through all functions of
+    /// the project.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Findings, ProjectCx, Taint, call, parse_to_number, web_request_params};
+    ///
+    /// fn check_project(cx: &ProjectCx, out: &mut Findings) {
+    ///     let sql = Taint::new()
+    ///         .source(web_request_params())
+    ///         .sink(call("sqlx::query").arg(0))
+    ///         .cleaned_by(parse_to_number());
+    ///     for route in cx.taint(sql) {
+    ///         out.report(route.sink(), "text from a request becomes part of a SQL command")
+    ///             .route(&route);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// There is one route for each place that sends untrusted data to a sink, so
+    /// a sink in a helper can have several. All fields of a value count as one.
+    ///
+    /// This looks at the whole project, so call it in
+    /// [`check_project`](crate::Plugin::check_project) and not for each file.
+    pub fn taint(self, taint: Taint) -> Vec<Route<'a>> {
+        let outcome = zeroday_flow::run(self.project(), &taint, self.run.is_strict());
+        let too_long = outcome.skipped.into_iter().map(|place| {
+            let function = Code::new(self.sources, place);
+            (function.file().to_owned(), function.line())
+        });
+        self.run.note(|notes| {
+            notes.settings.extend(taint.risky_settings());
+            notes.unused.extend(outcome.unused);
+            notes.too_long.extend(too_long);
+        });
+        let routes = outcome.routes.iter();
+        routes
+            .map(|stops| Route::of_data(self.sources, stops))
+            .collect()
     }
 
     /// Every place a text appears, in any kind of file.

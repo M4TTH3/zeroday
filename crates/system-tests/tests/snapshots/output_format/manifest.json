@@ -1,6 +1,7 @@
 {
   "format": 1,
   "files_scanned": 2,
+  "strict": false,
   "counts": {
     "open": 1,
     "needs_review": 0,

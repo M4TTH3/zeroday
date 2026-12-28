@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
 use rayon::prelude::*;
-use zeroday_sdk::{FileCx, Finding, Findings, Found, ProjectCx, Sources};
+use zeroday_sdk::{FileCx, Finding, Findings, Found, Notes, ProjectCx, RuleRun, Sources};
 
 use crate::problem::Problem;
 use crate::rule::Rule;
@@ -16,6 +16,8 @@ use crate::rule::Rule;
 pub struct Outcome {
     /// Each finding with the number of its rule.
     pub findings: Vec<(usize, Finding)>,
+    /// What each rule noted.
+    pub notes: Vec<Notes>,
     /// One entry for each rule that crashed.
     pub crashes: Vec<Problem>,
     /// Rules that found too much.
@@ -42,10 +44,13 @@ pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 }
 
 /// Runs every rule on every file. If a rule crashes, the others go on.
-pub fn run_rules(rules: &[Rule], sources: &Sources) -> Outcome {
+///
+/// With `is_strict`, settings that can hide a bug are ignored.
+pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome {
     let mut outcome = Outcome::default();
     for (number, rule) in rules.iter().enumerate() {
-        let cx = ProjectCx::new(sources);
+        let run = RuleRun::new(is_strict);
+        let cx = ProjectCx::new(sources, &run);
         let files: Vec<FileCx> = cx.files().collect();
         let mut runs: Vec<Run> = files
             .par_iter()
@@ -58,6 +63,7 @@ pub fn run_rules(rules: &[Rule], sources: &Sources) -> Outcome {
         runs.push(Run::of(rule, ".", MAX_IN_PROJECT, |out| {
             rule.plugin.check_project(&cx, out)
         }));
+        outcome.notes.push(run.take());
 
         let crashed = runs.iter().filter(|run| run.crash.is_some()).count();
         if let Some(first) = runs.iter().find(|run| run.crash.is_some()) {

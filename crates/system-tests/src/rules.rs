@@ -1,4 +1,7 @@
-use zeroday::sdk::{Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Trust};
+use zeroday::sdk::{
+    Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust, call,
+    input_of_type, parse_to_number, web_request_params,
+};
 use zeroday::{plugins, rules};
 
 use crate::snippets::Snippets;
@@ -33,6 +36,17 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         },
         HardCodedKey,
         rules::Unwrap,
+        rules::SqlInjection,
+        rules::PathTraversal,
+        rules::CommandInjection,
+        Sql("sql-fast", Taint::fast),
+        Sql("sql-normal", |sql| sql),
+        Sql("sql-precise", Taint::precise),
+        Sql("sql-check", |sql| sql.trusted_check("crate::is_allowed")),
+        TrustedSql,
+        Busy("busy-fast", Taint::fast),
+        Busy("busy-normal", |taint| taint),
+        Busy("busy-precise", Taint::precise),
         UnwrapInTests,
         RawQuery,
         StripeInPayments,
@@ -90,6 +104,69 @@ impl Plugin for RawQuery {
         for call in cx.calls("sqlx::query") {
             out.report(call, "use query_as, which checks the types");
         }
+    }
+}
+
+/// Finds text from a request in SQL. The variants test the settings.
+struct Sql(&'static str, fn(Taint) -> Taint);
+
+impl Plugin for Sql {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let sql = Taint::new()
+            .source(web_request_params())
+            .sink(call("sqlx::query").arg(0))
+            .cleaned_by(parse_to_number())
+            .cleaned_by(call("escape"));
+        for route in cx.taint((self.1)(sql)) {
+            out.report(route.sink(), "text from a request in SQL")
+                .route(&route);
+        }
+    }
+}
+
+/// Follows far more than a real rule, to measure how long that takes.
+struct Busy(&'static str, fn(Taint) -> Taint);
+
+impl Plugin for Busy {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let files = Taint::new()
+            .source(input_of_type("String"))
+            .source(input_of_type("Path"))
+            .source(input_of_type("str"))
+            .sink(call("std::fs::File::open").arg(0));
+        for route in cx.taint((self.1)(files)) {
+            out.report(route.sink(), "a path that was passed in")
+                .route(&route);
+        }
+    }
+}
+
+/// The built in rule, once it is trusted.
+struct TrustedSql;
+
+impl Plugin for TrustedSql {
+    fn id(&self) -> &'static str {
+        "sql-list"
+    }
+
+    fn trust(&self) -> Trust {
+        Trust::Trusted
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        rules::SqlInjection.examples()
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        rules::SqlInjection.check_project(cx, out);
     }
 }
 

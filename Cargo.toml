@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 zeroday = { path = "crates/zeroday" }
 zeroday-ast = { path = "crates/zeroday-ast" }
+zeroday-flow = { path = "crates/zeroday-flow" }
 zeroday-rust = { path = "crates/zeroday-rust" }
 zeroday-sdk = { path = "crates/zeroday-sdk" }
 zeroday-triage = { path = "crates/zeroday-triage" }

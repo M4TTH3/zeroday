@@ -7,7 +7,7 @@ Most tools like this either miss bugs or drown you in false alarms. zeroday spli
 1. **Rules** look for anything suspicious. They are plain Rust code, and they may report too much.
 2. **A cheap AI model** clears false alarms. A rule can ask it a yes or no question about what it found.
 
-**Status:** early. Rules and the AI step work, and you can write your own. Following data through code comes next.
+**Status:** early, but it works. You can scan with the built in rules or write your own.
 
 ## Try it
 
@@ -21,7 +21,16 @@ cargo install --path crates/zeroday
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-This runs the one built in rule, which reports every `unwrap()`. It is mostly an example. The point is to write your own.
+This runs the built in rules:
+
+| Rule | Reports |
+|---|---|
+| `sql-injection` | Text from a web request that becomes part of a SQL command |
+| `path-traversal` | A file whose path comes from a web request |
+| `command-injection` | Text from a web request that ends up in a command |
+| `unwrap` | Every `unwrap()`, as an example of a simple rule |
+
+The first three know web frameworks such as axum, actix-web and rocket, and databases such as sqlx, diesel and rusqlite.
 
 ## Write your own rules
 
@@ -50,6 +59,29 @@ impl Plugin for StripeInPayments {
 ```
 
 A rule can look at calls, imports, names, types, recursion, and plain text in any file. `cargo doc --open -p zeroday-sdk` shows everything.
+
+## Follow data
+
+A rule can follow data from where it comes in to where it does harm, through all functions of the project:
+
+```rust
+use zeroday::sdk::{Findings, ProjectCx, Taint, call, parse_to_number, web_request_params};
+
+fn check_project(cx: &ProjectCx, out: &mut Findings) {
+    let sql = Taint::new()
+        .source(web_request_params())
+        .sink(call("sqlx::query").arg(0))
+        .cleaned_by(parse_to_number());
+    for route in cx.taint(sql) {
+        out.report(route.sink(), "text from a request becomes part of a SQL command")
+            .route(&route);
+    }
+}
+```
+
+The issue then lists each step on the way. If data goes into a function that zeroday cannot read, it guesses that the data comes out again, and the step says so.
+
+This finds more than there is, on purpose. It does not see that a check makes a value safe, which is a good question for the AI model. A rule can also describe its own functions, with `.cleaned_by(call("crate::escape"))` or `.trusted_check("crate::is_allowed")`. A wrong description hides bugs, so the manifest lists them, and `scan --strict` ignores them.
 
 ## Ask the AI model
 
@@ -101,7 +133,7 @@ An issue looks like this:
 
 - `id` comes from the rule, the file, the function name, the reported code, and the function where the route starts. It stays the same when the code moves in its file, and when only comments or formatting change.
 - `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
-- `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the calls that lead to the issue, and what the model said.
+- `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said.
 
 | Status | Meaning |
 |---|---|
@@ -142,6 +174,7 @@ CI needs a copy of zeroday at the path in `zeroday/Cargo.toml`, and `ZERODAY_API
 |---|---|
 | `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
 | `crates/zeroday-rust` | Turns Rust code into that tree |
+| `crates/zeroday-flow` | Follows data through functions |
 | `crates/zeroday-sdk` | What rules are written with |
 | `crates/zeroday-triage` | Asks the AI model, and saves its answers |
 | `crates/zeroday` | The program: finds files, runs rules, writes results |
@@ -157,7 +190,7 @@ Many system tests scan a small repo from `crates/system-tests/tests/fixtures`, w
 id.unwrap() // expect: unwrap
 ```
 
-A missing issue fails the test, and so does one without a note. If you change the output on purpose, save a new copy and look at the diff:
+A missing issue fails the test, and so does one without a note. A `// route: sql-injection` marks the lines on the way to an issue. If you change the output on purpose, save a new copy and look at the diff:
 
 ```bash
 UPDATE_SNAPSHOTS=1 cargo test output_format
@@ -168,3 +201,5 @@ After a change to what the model gets to see, try the real one on 55 small examp
 ```bash
 RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests -- check-questions
 ```
+
+`cargo run -p zeroday -- check-questions` does the same for the built in rules.

@@ -33,6 +33,7 @@ pub struct OutputFolder {
 struct Manifest<'a> {
     format: u32,
     files_scanned: usize,
+    strict: bool,
     counts: BTreeMap<Status, usize>,
     skipped_in_tests: usize,
     questions: &'a Questions,
@@ -102,6 +103,7 @@ impl OutputFolder {
         let manifest = Manifest {
             format: FORMAT,
             files_scanned: report.files_scanned,
+            strict: report.strict,
             counts: report.counts(),
             skipped_in_tests: report.skipped_in_tests,
             questions: &report.questions,

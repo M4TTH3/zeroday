@@ -38,6 +38,9 @@ pub struct RouteStep {
     path: String,
     line: usize,
     code: String,
+    /// What we had to guess.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 impl From<&Step> for RouteStep {
@@ -46,6 +49,7 @@ impl From<&Step> for RouteStep {
             path: step.path().to_owned(),
             line: step.line(),
             code: step.code().to_owned(),
+            note: step.note().map(str::to_owned),
         }
     }
 }

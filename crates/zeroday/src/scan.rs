@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
-use zeroday_sdk::{Finding, Sources, Trust};
+use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Status, Triage, Triaged};
 
 use crate::issue::{Issue, give_ids};
@@ -16,6 +16,8 @@ use crate::{engine, files};
 /// Everything one scan found.
 pub struct Report {
     pub files_scanned: usize,
+    /// Whether settings that can hide a bug were ignored.
+    pub strict: bool,
     pub issues: Vec<Issue>,
     pub problems: Vec<Problem>,
     /// Findings that were left out because they are in test code.
@@ -47,6 +49,9 @@ pub struct RuleInfo {
     /// Only for rules that ask questions.
     #[serde(flatten)]
     triage: Option<RuleTriage>,
+    /// Its dataflow settings that can hide a bug.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    settings: BTreeSet<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,7 +68,7 @@ struct RuleTriage {
 
 impl RuleInfo {
     /// `found` has the findings of this rule.
-    fn of<'f>(rule: &Rule, found: impl Iterator<Item = &'f Finding>) -> Self {
+    fn of<'f>(rule: &Rule, notes: &Notes, found: impl Iterator<Item = &'f Finding>) -> Self {
         let asked: Vec<_> = found.filter(|f| !f.questions().is_empty()).collect();
         let triage = || RuleTriage {
             trust: match rule.trust {
@@ -78,6 +83,7 @@ impl RuleInfo {
         RuleInfo {
             id: rule.id,
             triage: (!asked.is_empty() || !rule.examples.is_empty()).then(triage),
+            settings: notes.settings.clone(),
         }
     }
 
@@ -113,6 +119,8 @@ pub struct Options<'a> {
     pub triage: Option<Triage<'a>>,
     /// Lets the AI model dismiss findings of every rule, also those on trial.
     pub trust_all: bool,
+    /// Ignores settings of rules that can hide a bug.
+    pub strict: bool,
 }
 
 /// Runs every rule.
@@ -127,7 +135,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     problems.extend(unread);
 
     let sources = Sources::new(&project, &texts);
-    let outcome = engine::run_rules(rules, &sources);
+    let outcome = engine::run_rules(rules, &sources, options.strict);
     let findings = &outcome.findings;
     let cases = findings.iter().map(|(number, finding)| Case {
         finding,
@@ -144,7 +152,11 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     };
     let infos = rules.iter().enumerate().map(|(number, rule)| {
         let own = findings.iter().filter(|(rule, _)| *rule == number);
-        RuleInfo::of(rule, own.map(|(_, finding)| finding))
+        RuleInfo::of(
+            rule,
+            &outcome.notes[number],
+            own.map(|(_, finding)| finding),
+        )
     });
     let infos: Vec<RuleInfo> = infos.collect();
 
@@ -153,12 +165,14 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
     }
     problems.extend(texts.problems());
     problems.extend(too_long(&cases, &triaged.too_long));
+    problems.extend(flow_problems(rules, &outcome.notes));
     let rule_crashed = !outcome.crashes.is_empty();
     problems.extend(outcome.problems);
     problems.extend(outcome.crashes);
     problems.sort();
     Ok(Report {
         files_scanned,
+        strict: options.strict,
         issues: give_ids(rules, outcome.findings, triaged.verdicts),
         problems,
         skipped_in_tests: outcome.skipped_in_tests,
@@ -171,6 +185,27 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
         rules: infos,
         rule_crashed,
     })
+}
+
+/// What could go wrong when rules follow data.
+fn flow_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for (rule, notes) in rules.iter().zip(notes) {
+        for (setting, function) in &notes.unused {
+            let id = rule.id;
+            problems.push(Problem::anywhere(format!(
+                "the setting {setting} of rule {id} names {function}, which nobody calls here"
+            )));
+        }
+    }
+    // Several rules can skip the same function.
+    let too_long: BTreeSet<_> = notes.iter().flat_map(|notes| &notes.too_long).collect();
+    let too_long = too_long.into_iter();
+    problems.extend(too_long.map(|(path, line)| Problem {
+        path: path.clone(),
+        what: format!("has a function on line {line} that is too long to follow data in"),
+    }));
+    problems
 }
 
 /// Says where there is too much code to ask about.

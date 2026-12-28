@@ -131,12 +131,13 @@ impl Finding {
         let last = steps.len().saturating_sub(1).max(MAX_STEPS - 1);
         let numbered = steps.iter().enumerate();
         let shown = numbered.filter(|(number, _)| *number < MAX_STEPS - 1 || *number == last);
-        self.route.extend(shown.map(|(_, &step)| Step {
+        self.route.extend(shown.map(|(number, &step)| Step {
             place: step.place,
             path: step.file().to_owned(),
             line: step.line(),
             code: step.shown(),
             function: place_name(step),
+            note: route.note(number),
         }));
         self
     }
@@ -249,6 +250,7 @@ pub struct Step {
     line: usize,
     code: String,
     function: String,
+    note: Option<String>,
 }
 
 impl Step {
@@ -275,6 +277,11 @@ impl Step {
     /// The function it is in, named like [`Finding::function`].
     pub fn function(&self) -> &str {
         &self.function
+    }
+
+    /// What we had to guess here.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 }
 

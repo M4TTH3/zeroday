@@ -167,7 +167,7 @@ fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Opt
 #[cfg(test)]
 mod tests {
     use zeroday_ast::{Package, Project};
-    use zeroday_sdk::{Findings, ProjectCx, Texts};
+    use zeroday_sdk::{Findings, ProjectCx, RuleRun, Texts};
 
     use super::*;
 
@@ -196,7 +196,8 @@ mod tests {
         let project = Project::new(trees.collect(), vec![package]);
         let sources = Sources::new(&project, &texts);
 
-        let cx = ProjectCx::new(&sources);
+        let run = RuleRun::default();
+        let cx = ProjectCx::new(&sources, &run);
         let mut out = Findings::new(1, true);
         let file = cx.files().find(|file| file.path() == path);
         match file.and_then(|file| file.find(|code| code.text() == wanted).first().copied()) {

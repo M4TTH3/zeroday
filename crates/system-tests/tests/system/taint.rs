@@ -1,0 +1,192 @@
+//! Rules that follow data. Each test scans one file of `tests/fixtures/taint`.
+
+use crate::support::SystemTest;
+
+const BUILT_IN: &str = "sql-injection,path-traversal,command-injection";
+
+/// A repo with one file. The fake Jev says that everything is a real bug.
+fn case(name: &str, rules: &'static str) -> SystemTest {
+    SystemTest::with_case("taint", name)
+        .rules(rules)
+        .jev_answers("fixed_list", 0.02)
+        .jev_answers("stays_inside", 0.02)
+        .jev_answers("in_shell", 0.98)
+}
+
+fn check(name: &str) {
+    case(name, BUILT_IN).scan().assert_expected();
+}
+
+#[test]
+fn text_reaches_sql() {
+    check("text_reaches_sql");
+}
+
+#[test]
+fn number_is_clean() {
+    check("number_is_clean");
+}
+
+#[test]
+fn text_added_with_push_str() {
+    check("text_added_with_push_str");
+}
+
+#[test]
+fn file_path() {
+    check("file_path");
+}
+
+#[test]
+fn shell_command() {
+    check("shell_command");
+}
+
+#[test]
+fn one_risky_branch_is_enough() {
+    check("one_risky_branch_is_enough");
+}
+
+#[test]
+fn found_in_a_loop() {
+    check("found_in_a_loop");
+}
+
+#[test]
+fn text_survives_break() {
+    check("text_survives_break");
+}
+
+#[test]
+fn return_in_closure_hides_nothing() {
+    check("return_in_closure_hides_nothing");
+}
+
+#[test]
+fn overwritten_is_clean() {
+    check("overwritten_is_clean");
+}
+
+#[test]
+fn same_name_is_a_new_variable() {
+    check("same_name_is_a_new_variable");
+}
+
+#[test]
+fn through_a_helper() {
+    check("through_a_helper");
+}
+
+#[test]
+fn sink_inside_a_helper() {
+    check("sink_inside_a_helper");
+}
+
+#[test]
+fn known_library_is_described() {
+    check("known_library_is_described");
+}
+
+#[test]
+fn precise_tells_callers_apart() {
+    let test = case("precise_tells_callers_apart", "sql-normal,sql-precise");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn trusted_check_ends_with_the_if() {
+    let test = case("trusted_check_ends_with_the_if", "sql-check");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn trusted_check_with_question_mark() {
+    let test = case("trusted_check_with_question_mark", "sql-check");
+    test.scan().assert_expected();
+}
+
+#[test]
+fn strict_shows_hidden_reports() {
+    let test = case("trusted_check_ends_with_the_if", "sql-check");
+    let (usual, strict) = (test.scan().issues(), test.scan_with(&["--strict"]));
+    assert_eq!((usual.len(), strict.issues().len()), (2, 3));
+    let manifest = strict.manifest();
+    assert_eq!(manifest["strict"], true);
+    let settings = manifest["rules"][0]["settings"].to_string();
+    assert!(
+        settings.contains("trusted_check crate::is_allowed"),
+        "{settings}"
+    );
+}
+
+#[test]
+fn fixed_list_goes_to_jev() {
+    let test = case("fixed_list_goes_to_jev", "sql-list").jev_answers("fixed_list", 0.95);
+    test.scan().assert_expected();
+}
+
+#[test]
+fn jev_sees_every_function_on_the_route() {
+    let test = case("sink_inside_a_helper", BUILT_IN);
+    test.scan().issues();
+    let request = &test.jev_requests()[0];
+    let seen = request["state"]["function"].as_str().unwrap();
+    let (first, second) = (seen.find("fn delete("), seen.find("fn run("));
+    assert!(first < second && first.is_some(), "{seen}");
+    assert!(seen.contains(">>>sqlx::query(command)<<<"), "{seen}");
+    let question = request["questions"]["fixed_list"].to_string();
+    assert!(question.contains("every function"), "{question}");
+}
+
+#[test]
+fn a_guess_is_part_of_the_route() {
+    let code = "fn f(Query(p): Query<P>) { sqlx::query(&other::tidy(&p.name)); }";
+    let test = SystemTest::new()
+        .rules("sql-normal")
+        .file("src/lib.rs", code);
+    let route = &test.scan().issues()[0]["route"];
+    assert!(
+        route.to_string().contains("We cannot read tidy"),
+        "{route:#}"
+    );
+}
+
+#[test]
+fn an_old_name_in_a_setting_is_listed() {
+    let test = SystemTest::new()
+        .rules("sql-check")
+        .file("src/lib.rs", "fn is_ok() {}");
+    let problem = &test.scan().problems()[0];
+    assert!(
+        problem.contains("sql-check") && problem.contains("is_allowed"),
+        "{problem}"
+    );
+}
+
+#[test]
+fn a_function_that_is_too_long_is_listed() {
+    let code = format!(
+        "use axum::extract::Query;\nfn f(Query(p): Query<P>) {{ {} sqlx::query(&p.name); }}",
+        "go(1);".repeat(120_000)
+    );
+    let test = SystemTest::new()
+        .rules("sql-normal,sql-precise")
+        .file("src/lib.rs", &code);
+    let expected = "src/lib.rs has a function on line 2 that is too long to follow data in";
+    assert_eq!(test.scan().problems(), [expected]);
+}
+
+/// The ID has to say which one is meant, or a dismissal could hide the other.
+#[test]
+fn callers_of_one_sink_have_their_own_ids() {
+    let save = "fn save(q: &str) { sqlx::query(q); }";
+    let one = "fn a(Query(p): Query<P>) { save(&p.name); }";
+    let two = "fn b(Query(p): Query<P>) { save(&p.name); }";
+    let test = SystemTest::new().rules("sql-normal");
+    test.write("src/lib.rs", &format!("{two} {save}"));
+    let before = test.scan().ids();
+    test.write("src/lib.rs", &format!("{one} {two} {save}"));
+    let after = test.scan().ids();
+    assert_eq!(after.len(), 2);
+    assert!(after.contains(&before[0]), "{before:?} {after:?}");
+}

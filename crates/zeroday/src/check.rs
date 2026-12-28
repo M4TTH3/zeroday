@@ -126,7 +126,7 @@ pub fn try_rule<T>(
     }
     let rules = [rule];
     let sources = Sources::new(&project, &texts);
-    let outcome = engine::run_rules(&rules, &sources);
+    let outcome = engine::run_rules(&rules, &sources, false);
     problems.extend(outcome.crashes);
     match problems.first() {
         Some(problem) => Err(format!("{}: {}", problem.path, problem.what)),

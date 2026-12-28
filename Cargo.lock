@@ -1074,6 +1074,7 @@ dependencies = [
  "globset",
  "regex",
  "zeroday-ast",
+ "zeroday-flow",
  "zeroday-rust",
 ]
 

@@ -12,6 +12,7 @@ mod output;
 mod questions;
 mod rules;
 mod support;
+mod taint;
 mod template;
 mod triage;
 
