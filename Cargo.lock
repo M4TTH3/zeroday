@@ -1050,6 +1050,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroday-flow"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "zeroday-ast",
+ "zeroday-rust",
+]
+
+[[package]]
 name = "zeroday-rust"
 version = "0.1.0"
 dependencies = [

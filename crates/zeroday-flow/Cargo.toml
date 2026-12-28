@@ -1,0 +1,17 @@
+[package]
+name = "zeroday-flow"
+description = "Follows values through functions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeroday-ast.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+zeroday-rust.workspace = true
+
+[lints]
+workspace = true
