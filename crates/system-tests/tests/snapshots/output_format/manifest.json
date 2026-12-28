@@ -2,12 +2,14 @@
   "format": 1,
   "files_scanned": 2,
   "strict": false,
+  "rule_crashed": false,
   "counts": {
     "open": 1,
     "needs_review": 0,
     "dismissed": 0,
     "untriaged": 0
   },
+  "dropped": 0,
   "skipped_in_tests": 0,
   "questions": {
     "asked": 0,

@@ -5,23 +5,30 @@ Rules for our own code, built on zeroday.
 ## Set it up once
 
 1. Copy this folder into the top of your repo, with the name `zeroday`.
-2. In `zeroday/Cargo.toml`, change the path to the `crates/zeroday` folder in your copy of zeroday.
-3. Add `/zeroday-out/` to the `.gitignore` of your repo.
-4. If your own `Cargo.toml` has `members = ["*"]`, add `exclude = ["zeroday"]` below it.
+2. Add `/zeroday-out/` to the `.gitignore` of your repo.
+3. Give the long command a short name. Add this to `.cargo/config.toml` at the top of your repo, or create that file:
+
+   ```toml
+   [alias]
+   zeroday = "run --release --manifest-path zeroday/Cargo.toml --"
+   ```
+
+4. Delete the rules you do not want from the list in `zeroday/src/main.rs`. `Unwrap` reports every `unwrap()`, and `rules::NoExit` every `std::process::exit` outside of your own `src/main.rs`.
+5. If your own `Cargo.toml` has `members = ["*"]`, add `".cargo"`, `"zeroday"` and `"zeroday-out"` to its `exclude`.
 
 ## Scan
 
 From the top of the repo:
 
 ```bash
-cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out
+cargo zeroday scan . --out zeroday-out
 ```
 
-This runs the rules listed in `src/main.rs`, and scans the code of the rules too.
+The first time, cargo downloads zeroday and compiles it together with your rules. This runs the rules listed in `src/main.rs`, and scans the code of the rules too.
 
 ## Add a rule
 
-If your team decided something about its code, such as "no recursion", add a `Decision` to the list in `src/main.rs`. The README of zeroday shows what it can check. For anything else:
+If your team decided something about its code, such as "no recursion", add a `Decision` to the list in `src/main.rs`. The [guide](https://github.com/M4TTH3/zeroday/blob/main/docs/rules.md) shows what it can check. For anything else:
 
 1. Copy `src/rules/no_exit.rs` and change it.
 2. Add it to `src/rules/mod.rs`, and to the list in `src/main.rs`.
@@ -34,3 +41,18 @@ cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
 ```
 
 An AI agent can do this for you with [these instructions](.claude/skills/write-zeroday-rule/SKILL.md). Read them too if you want to ask the AI model, or try a rule on a bug you fixed.
+
+## Scan every pull request
+
+On GitHub, add this step after `actions/checkout`. The [CI page](https://github.com/M4TTH3/zeroday/blob/main/docs/ci.md) of zeroday has the whole file.
+
+```yaml
+- uses: M4TTH3/zeroday@v0.1.0-alpha.1
+  with:
+    rules: zeroday
+    api-key: ${{ secrets.ZERODAY_API_KEY }}
+```
+
+## Get a newer zeroday
+
+Change the tag in `zeroday/Cargo.toml`, and the one in your workflow.

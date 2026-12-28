@@ -55,7 +55,8 @@ macro_rules! plugins {
     };
 }
 
-/// Tests the code in the README.
+/// Tests the code in the docs.
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
-struct Readme;
+#[doc = include_str!("../../../docs/rules.md")]
+struct Docs;

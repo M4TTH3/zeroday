@@ -1,0 +1,85 @@
+name: zeroday
+description: Scans Rust code for bugs, and checks what your team decided about it
+branding:
+  icon: search
+  color: red
+
+inputs:
+  rules:
+    description: The folder with your own rules, such as zeroday. Without it, the built in rules run.
+    default: ""
+  folder:
+    description: The folder to scan.
+    default: .
+  api-key:
+    description: A key from openrouter.ai, for rules that ask the AI model.
+    default: ""
+  fail-on:
+    description: >-
+      Which issues fail the job. "open" also counts those that still wait for the AI model.
+      "needs_review" also counts those that somebody should look at. "never" only shows them.
+    default: open
+
+outputs:
+  results:
+    description: The folder with manifest.json, and one JSON file for each issue.
+    value: ${{ steps.scan.outputs.results }}
+
+runs:
+  using: composite
+  steps:
+    - id: prepare
+      shell: bash
+      env:
+        RULES: ${{ inputs.rules }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: '"$GITHUB_ACTION_PATH/action/prepare.sh"'
+
+    - id: built
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.built }}
+        key: ${{ steps.prepare.outputs.key }}
+        restore-keys: ${{ steps.prepare.outputs.similar }}
+
+    # A step of its own, so that the libraries it compiles never see the key.
+    - id: build
+      shell: bash
+      env:
+        PROJECT: ${{ steps.prepare.outputs.project }}
+      run: '"$GITHUB_ACTION_PATH/action/build.sh"'
+
+    # Saved before the scan, because a failed job saves nothing at its end.
+    - if: steps.built.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.built }}
+        key: ${{ steps.prepare.outputs.key }}
+
+    # Takes the newest answers. No cache has the name in `key`.
+    - if: inputs.api-key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.answers }}
+        key: zeroday-answers-newest
+        restore-keys: zeroday-answers-
+
+    - id: scan
+      shell: bash
+      env:
+        PROGRAM: ${{ steps.build.outputs.program }}
+        ANSWERS: ${{ steps.prepare.outputs.answers }}
+        FOLDER: ${{ inputs.folder }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        ZERODAY_API_KEY: ${{ inputs.api-key }}
+        # GitHub gives no secrets to these.
+        IS_FROM_OUTSIDE: >-
+          ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+          || github.actor == 'dependabot[bot]' }}
+      run: '"$GITHUB_ACTION_PATH/action/scan.sh"'
+
+    - if: always() && steps.scan.outputs.asked > 0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.prepare.outputs.answers }}
+        key: zeroday-answers-${{ github.run_id }}-${{ steps.scan.outputs.name }}

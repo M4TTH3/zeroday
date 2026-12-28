@@ -4,8 +4,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# Change this to the crates/zeroday folder in your copy of zeroday.
-zeroday = { path = "../../zeroday/crates/zeroday" }
+# To get a newer zeroday, change the tag.
+zeroday = { git = "https://github.com/M4TTH3/zeroday", tag = "v0.1.0-alpha.1" }
 
 # Keeps the rules apart from the workspace of your own code.
 [workspace]

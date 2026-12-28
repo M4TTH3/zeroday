@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update
+          rustup default stable
+          echo "version=$(rustc -V | cut -d ' ' -f 2)" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: test-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)"
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          cargo "+$version" check
+
+  # Scans zeroday with its own rules, the way other projects do it.
+  action:
+    strategy:
+      matrix:
+        system: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          rules: zeroday
+      - run: action/test.sh
+      - if: runner.os == 'Linux'
+        run: shellcheck action/*.sh
+
+  # Asks the real model about small examples, which costs less than a cent.
+  questions:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo build -p zeroday -p system-tests
+      - run: cargo run -p zeroday -- check-questions
+        env:
+          ZERODAY_API_KEY: ${{ secrets.JEV_API_KEY }}
+      - run: cargo run -p system-tests -- check-questions
+        env:
+          RULES: jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path
+          ZERODAY_API_KEY: ${{ secrets.JEV_API_KEY }}

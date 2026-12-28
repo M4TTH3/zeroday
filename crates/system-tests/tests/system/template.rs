@@ -5,6 +5,9 @@ use std::process::Command;
 
 use crate::support::{SystemTest, copy_folder};
 
+/// What the next release is called.
+const TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 #[test]
 fn template_works_in_a_repo_with_its_own_settings() {
     let test = SystemTest::new()
@@ -19,9 +22,13 @@ fn template_works_in_a_repo_with_its_own_settings() {
     let client = test.repo().join("zeroday");
     copy_folder(&zeroday.join("template"), &client);
     let manifest = std::fs::read_to_string(client.join("Cargo.toml")).unwrap();
+    // Test this code, and not what is on GitHub.
     let path = zeroday.join("crates/zeroday").canonicalize().unwrap();
-    let changed = manifest.replace("../../zeroday/crates/zeroday", path.to_str().unwrap());
-    assert_ne!(manifest, changed);
+    let changed = manifest.replace(
+        &format!("git = \"https://github.com/M4TTH3/zeroday\", tag = \"{TAG}\""),
+        &format!("path = {path:?}"),
+    );
+    assert_ne!(manifest, changed, "the template needs the tag {TAG}");
     test.write("zeroday/Cargo.toml", &changed);
 
     let cargo = |command: &str| {
@@ -41,4 +48,26 @@ fn template_works_in_a_repo_with_its_own_settings() {
     let mut scan = cargo("run");
     scan.args(["--", "scan", ".", "--out"]).arg(test.out());
     test.run(&mut scan).assert_expected();
+}
+
+#[test]
+fn the_docs_use_the_newest_release() {
+    for path in ["README.md", "docs/ci.md", "template/README.md"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let after = |start| text.split(start).skip(1);
+        let tags = after("zeroday@")
+            .chain(after("--tag "))
+            .chain(after("--branch "));
+        let tags: Vec<&str> = tags
+            .filter_map(|text| text.split_whitespace().next())
+            .collect();
+        assert!(!tags.is_empty(), "{path:?} has no tag");
+        assert!(
+            tags.iter().all(|tag| *tag == TAG),
+            "{path:?} has {tags:?}, not {TAG}"
+        );
+    }
 }

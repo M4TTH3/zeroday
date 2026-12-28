@@ -7,6 +7,8 @@ description: Write or change a zeroday rule in this repo, with or without a ques
 
 Work from the top of the repo. In the commands below, `Z` stands for `cargo run --release --manifest-path zeroday/Cargo.toml --`.
 
+`SRC` is the source of zeroday, which explains everything a rule can use. Run `Z --help` once, so that cargo downloads it. It is then in `~/.cargo/git/checkouts/zeroday-*/`, in a folder named after the first 7 characters of the commit in `zeroday/Cargo.lock`.
+
 ## 1. Start from real code
 
 Find a commit that fixed this kind of bug. If there is none, write down three pieces of bad code and three of good code that look alike.
@@ -15,7 +17,7 @@ If nothing in the code tells the bad from the good, it will not make a good rule
 
 ## 2. Write the rule
 
-Use a `Decision` from `zeroday::rules` if the rule bans something, or is about who may use what, a function everybody has to call, a name, or a length. It only needs an entry in `zeroday/src/main.rs`. `crates/zeroday/src/rules/decision.rs` in your copy of zeroday explains every check.
+Use a `Decision` from `zeroday::rules` if the rule bans something, or is about who may use what, a function everybody has to call, a name, or a length. It only needs an entry in `zeroday/src/main.rs`. `SRC/crates/zeroday/src/rules/decision.rs` explains every check.
 
 Then go to step 3. If no commit broke the decision, only scan the repo. Look at `problems` in the manifest too, which lists folders, layers and names that do not exist.
 
@@ -38,7 +40,7 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Where a variable comes from | `code.created_by()` |
 | Anything else | `cx.find(...)` with `code.kind()`. `code.outline()` shows how code looks as a tree |
 
-All of it is documented in the source. In your copy of zeroday, read `crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `crates/zeroday-ast/src/kind.rs` for every `Kind`.
+For more, read `SRC/crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `SRC/crates/zeroday-ast/src/kind.rs` for every `Kind`.
 
 `taint`, `call_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
 
@@ -60,7 +62,7 @@ for route in cx.taint(sql) {
 }
 ```
 
-Everything here comes from `zeroday::sdk`. In your copy of zeroday, `crates/zeroday-flow/src/taint.rs` explains every setting, and `sql.rs`, `path.rs` and `command.rs` in `crates/zeroday/src/rules` are complete rules.
+Everything here comes from `zeroday::sdk`. `SRC/crates/zeroday-flow/src/taint.rs` explains every setting, and `sql.rs`, `path.rs` and `command.rs` in `SRC/crates/zeroday/src/rules` are complete rules.
 
 - The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
 - Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.

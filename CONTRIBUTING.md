@@ -10,6 +10,10 @@
 | `crates/zeroday` | The program: finds files, runs rules, writes results |
 | `crates/system-tests` | Runs the whole program on small repos, with a fake AI model |
 | `zeroday` | What we decided about our own code, as rules |
+| `template` | What people copy to write their own rules |
+| `action.yml`, `action` | The GitHub Action |
+
+With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you Rust and a C compiler. With direnv, run `direnv allow` once instead.
 
 ```bash
 cargo test
@@ -46,3 +50,15 @@ RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests
 ```
 
 `cargo run -p zeroday -- check-questions` does the same for the built in rules.
+
+To test the GitHub Action without GitHub, run this. It needs rustup and jq:
+
+```bash
+action/test.sh
+```
+
+## Release a new version
+
+1. Change `version` in `Cargo.toml`, and the tag in `template/Cargo.toml` and in the docs. `cargo test` fails if you miss one.
+2. Push to `main`, and wait until CI passes.
+3. Tag that commit, for example with `v0.1.0-alpha.2`, and push the tag. People choose a version by its tag, so never move one.
