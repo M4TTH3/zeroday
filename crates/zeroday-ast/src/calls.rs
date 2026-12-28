@@ -1,12 +1,13 @@
 //! Which function calls which.
 //!
-//! Only calls we are sure about are followed. For `other.f()` that means the
+//! Rules only get the calls we are sure about. For `other.f()` that means the
 //! type of `other` is written down. Guessing by name would be worse, because a
-//! `clone` often calls `clone` on something inside.
+//! `clone` often calls `clone` on something inside. Following data needs the
+//! unsure ones too, and [`Calls::targets_of`] can give every method with the name.
 //!
 //! A function that is passed on, as in `list.map(f)`, counts as called.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use rayon::prelude::*;
 
@@ -17,8 +18,59 @@ use crate::{Kind, NodeId};
 #[derive(Clone, Debug)]
 struct Call {
     node: NodeId,
-    /// The project's own functions this can be.
-    targets: Vec<usize>,
+    found: Found,
+    /// For a method of an unknown type, where [`Calls::same_name`] has all with
+    /// its name.
+    same_name: Option<usize>,
+    /// Whether there are too many of those to list.
+    is_too_common: bool,
+}
+
+/// How many functions one call can go to. Real calls have a few at most.
+const MAX_TARGETS: usize = 16;
+
+/// The project's own functions that a call can go to.
+#[derive(Clone, Debug, Default)]
+struct Found {
+    functions: Vec<usize>,
+    /// Whether we could not tell which one it is.
+    is_unsure: bool,
+    /// Whether there are more.
+    is_cut: bool,
+}
+
+impl Found {
+    /// The functions, if it is sure that the call goes to one of them.
+    fn sure(&self) -> &[usize] {
+        match self.is_unsure {
+            true => &[],
+            false => &self.functions,
+        }
+    }
+
+    fn add(&mut self, other: Found) {
+        self.functions.extend(other.functions);
+        self.functions.sort_unstable();
+        self.functions.dedup();
+        self.is_cut |= other.is_cut || self.functions.len() > MAX_TARGETS;
+        self.is_unsure |= other.is_unsure || self.is_cut;
+        self.functions.truncate(MAX_TARGETS);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.functions.is_empty()
+    }
+}
+
+/// A call, and the project's own functions it can go to.
+#[derive(Clone, Debug)]
+pub struct Targets {
+    /// The call.
+    pub node: NodeId,
+    /// The functions. Often there is one, but `X::from(a)` can go to several.
+    pub functions: Vec<Place>,
+    /// Whether some are left out, because there are far too many.
+    pub is_cut: bool,
 }
 
 /// One function of the project.
@@ -29,14 +81,14 @@ struct Function {
 }
 
 impl Function {
-    /// Where its calls are, and the functions each one can go to.
+    /// Where its calls are, and the functions each one goes to for sure.
     fn places(&self) -> impl Iterator<Item = (Place, &[usize])> {
         self.calls.iter().map(|call| {
             let place = Place {
                 node: call.node,
                 ..self.place
             };
-            (place, &call.targets[..])
+            (place, call.found.sure())
         })
     }
 }
@@ -65,6 +117,18 @@ impl Leads {
     }
 }
 
+/// Whether a method is in something like `impl<T: Read> ReadMore for T`.
+fn is_for_any_type(file: &File, method: NodeId) -> bool {
+    file.tree.around(method).any(|id| match file.tree.kind(id) {
+        Kind::Impl { target, .. } => {
+            let target = file.tree.text(file.tree.node(*target).span);
+            let mut generics = file.tree.generics(id).iter();
+            generics.any(|&name| file.tree.text(name) == target)
+        }
+        _ => false,
+    })
+}
+
 /// The map of all calls between the project's functions.
 #[derive(Debug, Default)]
 pub struct Calls {
@@ -72,11 +136,18 @@ pub struct Calls {
     numbers: HashMap<Place, usize>,
     /// The traits each type has.
     traits: HashMap<String, Vec<String>>,
+    /// The types that have each trait.
+    types: HashMap<String, Vec<String>>,
+    /// The methods with the same name, for all names that are not too common.
+    same_name: Vec<Vec<usize>>,
 }
 
 impl Calls {
     pub(crate) fn of(project: &Project) -> Self {
         let mut calls = Calls::default();
+        let mut methods: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        // Methods from something like `impl<T: Read> ReadMore for T`.
+        let mut of_any_type: HashSet<&str> = HashSet::new();
         for (id, file) in project.files() {
             for &node in file.names.impls() {
                 if let Kind::Impl {
@@ -86,37 +157,78 @@ impl Calls {
                 } = file.tree.kind(node)
                 {
                     let interfaces = file.names.globals(*interface);
-                    for ty in file.names.globals(*target) {
+                    let targets = file.names.globals(*target);
+                    for ty in targets {
                         let traits = calls.traits.entry(ty.clone()).or_default();
                         traits.extend_from_slice(interfaces);
+                    }
+                    for interface in interfaces {
+                        let types = calls.types.entry(interface.clone()).or_default();
+                        types.extend_from_slice(targets);
                     }
                 }
             }
             for &node in file.names.definitions() {
                 let place = Place { file: id, node };
-                if let Kind::Function { body: Some(_), .. } = file.tree.kind(node) {
-                    calls.numbers.insert(place, calls.functions.len());
+                if let Kind::Function {
+                    body: Some(_),
+                    params,
+                    name,
+                    ..
+                } = file.tree.kind(node)
+                {
+                    let number = calls.functions.len();
+                    calls.numbers.insert(place, number);
                     calls.functions.push(Function {
                         place,
                         calls: Vec::new(),
                     });
+                    let is_self = |&first: &NodeId| match file.tree.kind(first) {
+                        Kind::Param { pattern, .. } => file.tree.is_self_name(*pattern),
+                        _ => false,
+                    };
+                    if params.first().is_some_and(is_self) {
+                        let name = file.tree.text(*name);
+                        methods.entry(name).or_default().push(number);
+                        if is_for_any_type(file, node) {
+                            of_any_type.insert(name);
+                        }
+                    }
                 }
             }
         }
+        let common = methods.extract_if(.., |_, same| same.len() > MAX_TARGETS);
+        let too_common: HashSet<&str> = common.map(|(name, _)| name).collect();
+        let (names, same_name): (Vec<&str>, Vec<_>) = methods.into_iter().unzip();
+        calls.same_name = same_name;
+        let names: HashMap<&str, usize> = names.into_iter().zip(0..).collect();
         let functions = calls.functions.par_iter();
         let found: Vec<Vec<Call>> = functions
             .map(|function| {
                 let file = project.file(function.place.file);
                 let nodes = calls_in(file, function.place.node).into_iter();
-                let call = |node| Call {
-                    node,
-                    targets: calls.targets(
-                        project,
-                        Place {
-                            node,
-                            ..function.place
-                        },
-                    ),
+                let call = |node| {
+                    let place = Place {
+                        node,
+                        ..function.place
+                    };
+                    let method = match file.tree.kind(node) {
+                        Kind::MethodCall { method, .. } => file.tree.text(*method),
+                        _ => "",
+                    };
+                    let same_name = names.get(method);
+                    // A type of yours can also lead to another one with `Deref`.
+                    let is_unknown = || {
+                        let names = project.method_names(place);
+                        names.last().is_none_or(|name| project.is_own(name))
+                            || of_any_type.contains(method)
+                    };
+                    Call {
+                        node,
+                        found: calls.targets(project, place),
+                        same_name: same_name.copied().filter(|_| is_unknown()),
+                        is_too_common: too_common.contains(method) && is_unknown(),
+                    }
                 };
                 nodes.map(call).collect()
             })
@@ -128,7 +240,7 @@ impl Calls {
     }
 
     /// The functions a call can go to.
-    fn targets(&self, project: &Project, call: Place) -> Vec<usize> {
+    fn targets(&self, project: &Project, call: Place) -> Found {
         let found = self.through_type(project, call);
         if !found.is_empty() {
             return found;
@@ -141,27 +253,26 @@ impl Calls {
         match of_method {
             true => targets.find(|found| !found.is_empty()).unwrap_or_default(),
             false => {
-                let mut found: Vec<usize> = targets.flatten().collect();
-                found.sort_unstable();
-                found.dedup();
-                found
+                let mut all = Found::default();
+                targets.for_each(|found| all.add(found));
+                all
             }
         }
     }
 
     /// For `<Cache as Show>::show(x)`, the `show` that `Cache` has.
-    fn through_type(&self, project: &Project, call: Place) -> Vec<usize> {
+    fn through_type(&self, project: &Project, call: Place) -> Found {
         let file = project.file(call.file);
         let tree = &file.tree;
         let name = tree.name_node(call.node);
         let Kind::Path { segments, types } = tree.kind(name) else {
-            return Vec::new();
+            return Found::default();
         };
         let (Some(&method), Some(&ty)) = (segments.last(), types.last()) else {
-            return Vec::new();
+            return Found::default();
         };
         if segments.len() < 2 || !tree.text(tree.node(name).span).starts_with('<') {
-            return Vec::new();
+            return Found::default();
         }
         let owners = file.names.globals(ty).iter();
         let names = owners.map(|owner| format!("{owner}::{}", tree.text(method)));
@@ -169,37 +280,45 @@ impl Calls {
         found.find(|found| !found.is_empty()).unwrap_or_default()
     }
 
-    /// Where the functions are that a call can go to. Only the project's own.
+    /// Where the functions are that a call goes to for sure. Only the project's
+    /// own.
     pub fn definitions(&self, project: &Project, call: Place) -> Vec<Place> {
-        let targets = self.targets(project, call).into_iter();
-        targets.map(|number| self.functions[number].place).collect()
+        let found = self.targets(project, call);
+        let numbers = found.sure().iter();
+        numbers
+            .map(|&number| self.functions[number].place)
+            .collect()
     }
 
     /// The functions a name can be. A method that a type does not have itself
     /// can be in one of its traits.
-    fn named(&self, project: &Project, name: &str) -> Vec<usize> {
-        if !project.defined(name).is_empty() {
-            return self.with_name(project, name);
-        }
+    fn named(&self, project: &Project, name: &str) -> Found {
         let Some((owner, method)) = name.rsplit_once("::") else {
-            return Vec::new();
+            return self.with_name(project, name);
         };
-        let traits = self.traits.get(owner).into_iter().flatten();
-        let mut found = traits.map(|name| self.with_name(project, &format!("{name}::{method}")));
-        found.find(|found| !found.is_empty()).unwrap_or_default()
+        if !project.defined(name).is_empty() {
+            let mut all = self.with_name(project, name);
+            // The method of a trait can be that of any type with the trait.
+            for ty in self.types.get(owner).into_iter().flatten() {
+                all.add(self.with_name(project, &format!("{ty}::{method}")));
+                all.is_unsure = true;
+            }
+            return all;
+        }
+        let mut all = Found::default();
+        for name in self.traits.get(owner).into_iter().flatten() {
+            let found = self.with_name(project, &format!("{name}::{method}"));
+            all.is_unsure |= !all.is_empty() && !found.is_empty();
+            all.add(found);
+        }
+        all
     }
 
     /// The functions with exactly this name. A type can have several methods
     /// with one name, such as `from` for `From<A>` and `From<B>`. Then we cannot
-    /// tell which one it is.
-    fn with_name(&self, project: &Project, name: &str) -> Vec<usize> {
-        /// With `#[cfg]` there can be a few versions of a function.
-        const MAX_VERSIONS: usize = 16;
-
+    /// tell which one it is. With `#[cfg]` there can also be a few versions.
+    fn with_name(&self, project: &Project, name: &str) -> Found {
         let places = project.defined(name);
-        if places.len() > MAX_VERSIONS {
-            return Vec::new();
-        }
         let owner = |place: &Place| {
             let tree = &project.file(place.file).tree;
             let parent = tree.node(place.node).parent?;
@@ -211,21 +330,23 @@ impl Calls {
                 _ => None,
             }
         };
-        if places.len() > 1 {
-            let mut owners = places.iter().map(owner);
-            let first = owners.next();
-            if owners.any(|other| Some(other) != first) {
-                return Vec::new();
-            }
-        }
+        let is_cut = places.len() > MAX_TARGETS;
+        let places = &places[..places.len().min(MAX_TARGETS)];
+        let mut owners = places.iter().map(owner);
+        let first = owners.next();
         let numbers = places.iter().filter_map(|place| self.numbers.get(place));
-        numbers.copied().collect()
+        Found {
+            functions: numbers.copied().collect(),
+            is_unsure: is_cut || owners.any(|other| Some(other) != first),
+            is_cut,
+        }
     }
 
     /// Circles of functions that call each other. Each group of functions that
     /// can reach one another gives one circle, as the calls that make it.
     pub fn loops(&self) -> Vec<Vec<Place>> {
-        let mut groups = self.groups();
+        let mut groups = self.groups(|_, call| call.found.sure());
+        groups.iter_mut().for_each(|group| group.sort_unstable());
         groups.sort();
         let circle = |group: &Vec<usize>| {
             let is_member = |other: usize| group.binary_search(&other).is_ok();
@@ -235,23 +356,52 @@ impl Calls {
     }
 
     /// Every function with a body, in groups that can reach each other. A group
-    /// comes after all others it calls.
-    pub fn in_order(&self) -> Vec<Vec<Place>> {
+    /// comes after all others it can call. `can_guess` is for
+    /// [`Calls::targets_of`].
+    pub fn in_order(&self, can_guess: impl Fn(Place) -> bool) -> Vec<Vec<Place>> {
         let place = |number: usize| self.functions[number].place;
-        let groups = self.groups().into_iter();
+        let groups = self.groups(|function, call| {
+            let node = call.node;
+            self.functions_of(call, || can_guess(Place { node, ..function }))
+        });
+        let groups = groups.into_iter();
         groups
             .map(|group| group.into_iter().map(place).collect())
             .collect()
     }
 
+    /// The functions a call can go to. If the type of a method is unknown and we
+    /// may guess, those are all methods with its name.
+    fn functions_of<'c>(&'c self, call: &'c Call, can_guess: impl Fn() -> bool) -> &'c [usize] {
+        match call.same_name {
+            Some(same) if call.found.is_empty() && can_guess() => &self.same_name[same],
+            _ => &call.found.functions,
+        }
+    }
+
     /// The calls in a function, each with the functions it can go to. A function
     /// that is passed on counts as called.
-    pub fn targets_of(&self, function: Place) -> impl Iterator<Item = (NodeId, Vec<Place>)> {
+    ///
+    /// `can_guess` says for which methods of an unknown type to give every method
+    /// with that name. That is wrong for a name like `clone`, which most types
+    /// have. If too many methods have the name, there are none, and the call is cut.
+    pub fn targets_of(
+        &self,
+        function: Place,
+        can_guess: impl Fn(Place) -> bool,
+    ) -> impl Iterator<Item = Targets> {
         let number = self.numbers.get(&function);
         let calls = number.into_iter().flat_map(|&n| &self.functions[n].calls);
-        calls.map(|call| {
-            let targets = call.targets.iter().map(|&to| self.functions[to].place);
-            (call.node, targets.collect())
+        calls.map(move |call| {
+            let node = call.node;
+            let can_guess = || can_guess(Place { node, ..function });
+            let functions = self.functions_of(call, can_guess).iter();
+            Targets {
+                node,
+                functions: functions.map(|&to| self.functions[to].place).collect(),
+                is_cut: call.found.is_cut
+                    || call.is_too_common && call.found.is_empty() && can_guess(),
+            }
         })
     }
 
@@ -331,14 +481,18 @@ impl Calls {
     }
 
     /// Puts functions that can reach each other in one group. A group comes after
-    /// all others it calls. This is Tarjan's algorithm, without calling itself.
-    fn groups(&self) -> Vec<Vec<usize>> {
+    /// all others it calls, and most functions in it come after those they call.
+    /// This is Tarjan's algorithm, without calling itself.
+    fn groups<'c>(&'c self, follow: impl Fn(Place, &'c Call) -> &'c [usize]) -> Vec<Vec<usize>> {
         const NONE: usize = usize::MAX;
         let count = self.functions.len();
         let targets: Vec<Vec<usize>> = self
             .functions
             .iter()
-            .map(|f| f.calls.iter().flat_map(|c| c.targets.clone()).collect())
+            .map(|f| {
+                let targets = f.calls.iter().flat_map(|call| follow(f.place, call));
+                targets.copied().collect()
+            })
             .collect();
         let mut order = vec![NONE; count];
         let mut lowest = vec![0; count];
@@ -372,7 +526,7 @@ impl Calls {
                     let start = open.iter().rposition(|&member| member == function);
                     let mut group = open.split_off(start.unwrap_or_default());
                     group.iter().for_each(|&member| is_done[member] = true);
-                    group.sort_unstable();
+                    group.reverse();
                     groups.push(group);
                 }
             }

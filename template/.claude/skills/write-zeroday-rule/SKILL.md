@@ -52,18 +52,19 @@ let sql = Taint::new()
     .sink(call("sqlx::query").arg(0))
     .cleaned_by(parse_to_number());
 for route in cx.taint(sql) {
-    out.report(route.sink(), "text from a request becomes part of a SQL command")
-        .route(&route);
+    out.report_route(&route, "text from a request becomes part of a SQL command");
 }
 ```
 
-`crates/zeroday-flow/src/ask.rs` has every source, sink and setting, and `crates/zeroday/src/rules` has three complete rules.
+Everything here comes from `zeroday::sdk`. In your copy of zeroday, `crates/zeroday-flow/src/taint.rs` explains every setting, and `sql.rs`, `path.rs` and `command.rs` in `crates/zeroday/src/rules` are complete rules.
 
 - The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
-- Read the routes. If many have the same guess in `note`, describe that function with `.cleaned_by(..)`, `.only_passes(..)` or `.trusted_check(..)`. Read its code first, because a wrong description hides bugs.
+- Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.
+- Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`.
+- Read the code of a function before you describe it. A wrong description hides bugs. For a function of your project, write `crate::` and its full path, as in `call("crate::db::escape")`.
 - If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
 - Leave checks such as "is this in a list" to a question for the AI model.
-- `Z scan . --out zeroday-out --strict` ignores your descriptions. Compare the two to see what they hide.
+- `Z scan . --out zeroday-out/strict --strict` ignores your descriptions. Compare it with the normal results to see what they hide.
 
 ## 3. Try it on the real fix
 
@@ -87,7 +88,7 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `.route(..)`, it is every function on the way. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters are not sent, and the issue stays `untriaged`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call in the first of them that leads to `matched`. If data can also get there through other functions, the model cannot dismiss the issue. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters are not sent, and the issue stays `untriaged`.
 
 - Ask one thing that can be answered from that code alone.
 - Name `matched` and `function` in the question.
@@ -143,4 +144,4 @@ fn trust(&self) -> Trust {
 }
 ```
 
-Import `Trust` and `Example` from `zeroday::sdk`. Each question needs an example of a real bug, or the rule still cannot dismiss anything.
+Import `Trust` and `Example` from `zeroday::sdk`. Each question needs an example of a real bug. Without one, issues with that question stay on trial.

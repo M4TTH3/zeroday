@@ -44,6 +44,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Sql("sql-precise", Taint::precise),
         Sql("sql-check", |sql| sql.trusted_check("crate::is_allowed")),
         TrustedSql,
+        OwnNames,
         Busy("busy-fast", Taint::fast),
         Busy("busy-normal", |taint| taint),
         Busy("busy-precise", Taint::precise),
@@ -122,8 +123,26 @@ impl Plugin for Sql {
             .cleaned_by(parse_to_number())
             .cleaned_by(call("escape"));
         for route in cx.taint((self.1)(sql)) {
-            out.report(route.sink(), "text from a request in SQL")
-                .route(&route);
+            out.report_route(&route, "text from a request in SQL");
+        }
+    }
+}
+
+/// Only knows types and functions of the project it runs on.
+struct OwnNames;
+
+impl Plugin for OwnNames {
+    fn id(&self) -> &'static str {
+        "own-names"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let sql = Taint::new()
+            .source(input_of_type("crate::web::Signed"))
+            .sink(call("crate::db::raw").arg(0))
+            .trusted_check("crate::text::is_word");
+        for route in cx.taint(sql) {
+            out.report_route(&route, "text from a request in SQL");
         }
     }
 }
@@ -143,8 +162,7 @@ impl Plugin for Busy {
             .source(input_of_type("str"))
             .sink(call("std::fs::File::open").arg(0));
         for route in cx.taint((self.1)(files)) {
-            out.report(route.sink(), "a path that was passed in")
-                .route(&route);
+            out.report_route(&route, "a path that was passed in");
         }
     }
 }

@@ -9,12 +9,18 @@ use crate::{Code, Route, RuleRun, Sources};
 pub struct ProjectCx<'a> {
     sources: &'a Sources<'a>,
     run: &'a RuleRun,
+    /// Whether it came from a [`FileCx`].
+    is_of_file: bool,
 }
 
 impl<'a> ProjectCx<'a> {
     #[doc(hidden)]
     pub fn new(sources: &'a Sources<'a>, run: &'a RuleRun) -> Self {
-        ProjectCx { sources, run }
+        ProjectCx {
+            sources,
+            run,
+            is_of_file: false,
+        }
     }
 
     fn project(self) -> &'a Project {
@@ -99,31 +105,40 @@ impl<'a> ProjectCx<'a> {
     ///         .sink(call("sqlx::query").arg(0))
     ///         .cleaned_by(parse_to_number());
     ///     for route in cx.taint(sql) {
-    ///         out.report(route.sink(), "text from a request becomes part of a SQL command")
-    ///             .route(&route);
+    ///         out.report_route(&route, "text from a request becomes part of a SQL command");
     ///     }
     /// }
     /// ```
     ///
     /// There is one route for each place that sends untrusted data to a sink, so
-    /// a sink in a helper can have several. All fields of a value count as one.
+    /// a sink in a helper can have several. If one field of a value is untrusted,
+    /// all of them are.
     ///
-    /// This looks at the whole project, so call it in
-    /// [`check_project`](crate::Plugin::check_project) and not for each file.
+    /// # Panics
+    ///
+    /// If `taint` has no source or no sink. Also for [`FileCx::project`], since
+    /// that would look at the whole project again for each file. Use
+    /// [`check_project`](crate::Plugin::check_project).
     pub fn taint(self, taint: Taint) -> Vec<Route<'a>> {
-        let outcome = zeroday_flow::run(self.project(), &taint, self.run.is_strict());
+        assert!(
+            !self.is_of_file,
+            "call taint in check_project, not for each file"
+        );
+        let outcome = zeroday_flow::find_routes(self.project(), &taint, self.run.is_strict());
         let too_long = outcome.skipped.into_iter().map(|place| {
             let function = Code::new(self.sources, place);
             (function.file().to_owned(), function.line())
         });
         self.run.note(|notes| {
-            notes.settings.extend(taint.risky_settings());
+            notes.settings.extend(outcome.settings);
             notes.unused.extend(outcome.unused);
             notes.too_long.extend(too_long);
+            notes.common_names.extend(outcome.common_names);
+            notes.is_cut |= outcome.is_cut;
         });
         let routes = outcome.routes.iter();
         routes
-            .map(|stops| Route::of_data(self.sources, stops))
+            .map(|route| Route::of_data(self.sources, route))
             .collect()
     }
 
@@ -157,7 +172,10 @@ pub struct FileCx<'a> {
 impl<'a> FileCx<'a> {
     /// The project the file is in.
     pub fn project(self) -> ProjectCx<'a> {
-        self.all
+        ProjectCx {
+            is_of_file: true,
+            ..self.all
+        }
     }
 
     /// Its path from the top of the project, such as `src/main.rs`.

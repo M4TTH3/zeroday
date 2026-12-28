@@ -1,5 +1,7 @@
 //! A function as simple steps, with arrows for where it can go next.
 
+use std::collections::HashMap;
+
 use zeroday_ast::NodeId;
 
 /// A variable, or a value that has no name in the code.
@@ -13,12 +15,22 @@ pub struct StepId(pub(crate) u32);
 /// Something a step reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Value {
-    /// Written in the code, or only a yes or no. Says which one if it is `true`
-    /// or `false`.
+    /// Nothing to follow, such as a text in the code or the result of `a == b`.
+    /// Has the value if it is `true` or `false` for sure.
     Fixed(Option<bool>),
     /// Held by a variable. The code is what reads it, such as `user.name` for
     /// the variable `user`.
     In(Var, NodeId),
+}
+
+impl Value {
+    /// The same value, read by other code.
+    pub fn read_at(self, node: NodeId) -> Option<Value> {
+        Some(match self {
+            Value::In(var, _) => Value::In(var, node),
+            fixed => fixed,
+        })
+    }
 }
 
 /// One thing a function does.
@@ -44,17 +56,45 @@ pub enum Action {
     Call(Call),
 }
 
+impl Action {
+    /// Calls `visit` with every variable that it reads or changes.
+    fn each_var(&self, visit: &mut impl FnMut(Var)) {
+        let (values, vars): (&[Value], Vec<Var>) = match self {
+            Action::Input(var, _) => (&[], vec![*var]),
+            Action::Set(var, from) => (from, vec![*var]),
+            Action::Add(var, from) => (std::slice::from_ref(from), vec![*var]),
+            Action::Call(call) => {
+                let changed = call.changes.iter().chain(&call.shared);
+                let changed = changed.map(|&(_, var)| var);
+                (&call.args, changed.chain([call.to]).collect())
+            }
+        };
+        vars.into_iter().for_each(&mut *visit);
+        for value in values {
+            if let Value::In(var, _) = value {
+                visit(*var);
+            }
+        }
+    }
+}
+
 /// A call. The receiver of a method counts as its first argument.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     /// Gets the result.
     pub to: Var,
-    /// What goes in. For a closure, this is what it gives back.
+    /// What goes in. For a closure, this is what it gives back. For `run(x)` where
+    /// `run` is a variable, the last one is `run` itself.
     pub args: Vec<Value>,
     /// Which arguments are closures, by number.
     pub closures: Vec<usize>,
     /// The variables it can change, each with the number of the argument.
     pub changes: Vec<(usize, Var)>,
+    /// The same for those that it can only change with something like a `Mutex`
+    /// in them, as in `store.add(name)`.
+    pub shared: Vec<(usize, Var)>,
+    /// For `run(x)` after `let run = sqlx::query`, the `sqlx::query`.
+    pub functions: Vec<NodeId>,
 }
 
 /// What has to be true to follow an arrow.
@@ -87,12 +127,13 @@ pub struct Block {
 /// What we know about a variable.
 #[derive(Clone, Debug)]
 pub struct Variable {
-    /// Where it is created. For a value without a name, the code that gives it.
-    pub node: NodeId,
     /// Whether it has a name in the code.
     pub is_named: bool,
     /// The call that gives this value, if it has no name.
     pub call: Option<StepId>,
+    /// Whether it is an input, and the caller can see what is written to it. That
+    /// is so for `list: &mut Vec<u8>`, and for a `&Store` with a `Mutex` in it.
+    pub is_seen_by_caller: bool,
 }
 
 /// One function.
@@ -108,6 +149,8 @@ pub struct Graph {
     pub result: Var,
     /// The block that every way out leads to. `None` if it never ends.
     pub end: Option<usize>,
+    /// Whether something was left out, because there was too much.
+    pub is_cut: bool,
     pub(crate) steps: Vec<Step>,
     pub(crate) vars: Vec<Variable>,
 }
@@ -123,9 +166,27 @@ impl Graph {
         &self.vars[var.0 as usize]
     }
 
-    /// How many variables there are.
-    pub fn var_count(&self) -> usize {
-        self.vars.len()
+    /// Values without a name that are only used in one block, by its number. Not
+    /// the result, because callers look at that.
+    pub fn short_lived(&self) -> HashMap<usize, Vec<Var>> {
+        // The first block that uses a value, and whether that is the only one.
+        let mut homes: HashMap<Var, (usize, bool)> = HashMap::new();
+        for (number, block) in self.blocks.iter().enumerate() {
+            let mut using = |var: Var| {
+                let home = homes.entry(var).or_insert((number, true));
+                home.1 &= home.0 == number;
+            };
+            for &step in &block.steps {
+                self.step(step).action.each_var(&mut using);
+            }
+        }
+        let mut found: HashMap<usize, Vec<Var>> = HashMap::new();
+        for (var, (block, is_only)) in homes {
+            if is_only && !self.var(var).is_named && var != self.result {
+                found.entry(block).or_default().push(var);
+            }
+        }
+        found
     }
 
     /// Every step, in the order they were made.

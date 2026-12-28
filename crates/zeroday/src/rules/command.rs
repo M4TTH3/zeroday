@@ -1,5 +1,5 @@
 use zeroday_sdk::{
-    Example, Findings, Plugin, ProjectCx, Taint, call, method, parse_to_number, web_request_params,
+    Example, Findings, Plugin, ProjectCx, Taint, call, parse_to_number, web_request_params,
 };
 
 /// Reports text from a request that ends up in a command. In a shell, the visitor
@@ -21,17 +21,12 @@ impl Plugin for CommandInjection {
         let command = Taint::new()
             .source(web_request_params())
             .sink(call("std::process::Command::new").arg(0))
-            .sink(method("arg").after("Command::new"))
-            .sink(method("args").after("Command::new"))
             .cleaned_by(parse_to_number());
         for route in cx.taint(command) {
-            let sink = route.sink();
-            if sink.name() == "new" {
-                out.report(sink, "a request chooses which program to run")
-                    .route(&route);
+            if route.sink().name() == "new" {
+                out.report_route(&route, "a request chooses which program to run");
             } else {
-                out.report(sink, "text from a request becomes part of a command")
-                    .route(&route)
+                out.report_route(&route, "text from a request becomes part of a command")
                     .dismiss_if_no("in_shell", IN_SHELL);
             }
         }
@@ -136,7 +131,12 @@ mod tests {
 
     #[test]
     fn other_types_with_these_methods_are_left_alone() {
-        let code = "fn f(Query(p): Query<Params>) { App::new(\"x\").arg(p.name); }";
-        check(CommandInjection).file("src/lib.rs", code).finds(0);
+        for code in [
+            "fn f(Query(p): Query<Params>) { App::new(\"x\").arg(p.name); }",
+            "use clap::Command;
+            fn f(Query(p): Query<Params>) { Command::new(\"x\").arg(p.name); }",
+        ] {
+            check(CommandInjection).file("src/lib.rs", code).finds(0);
+        }
     }
 }

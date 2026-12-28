@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::mem::discriminant;
 use std::ops::Range;
 
 use zeroday_ast::{File, Kind, NodeId, Place, Span, Tree};
@@ -16,10 +17,14 @@ const NEARBY: usize = 20;
 /// What Jev needs to see for one finding.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Evidence {
-    /// The code, by name.
+    /// The code, by name. `matched` is what was found, and `function` or
+    /// `nearby` is what is around it. `entry` is the call that leads a route into
+    /// another function, since there can be several.
     pub state: BTreeMap<&'static str, String>,
     /// Whether `function` has more than one.
     pub has_route: bool,
+    /// Whether there are ways to `matched` that are not in `function`.
+    pub has_others: bool,
 }
 
 impl Evidence {
@@ -28,6 +33,7 @@ impl Evidence {
         Evidence {
             state: BTreeMap::from(state),
             has_route: false,
+            has_others: false,
         }
     }
 }
@@ -35,15 +41,46 @@ impl Evidence {
 /// Collects what Jev needs to see. `opened` is the file of the finding. Gives
 /// `None` if it is too much to judge well.
 pub fn evidence(sources: &Sources, finding: &Finding, opened: &Opened) -> Option<Evidence> {
+    if finding.is_cut() {
+        return None;
+    }
     let evidence = match finding.place() {
         Some(place) => {
             let steps = finding.steps().iter().map(|step| step.place());
-            around_code(sources, place, steps)?
+            let mut evidence = around_code(sources, place, steps)?;
+            evidence.has_others = finding.has_others();
+            if let Some(entry) = finding.entry() {
+                let code = entry_code(sources, entry.place())?;
+                evidence.state.insert("entry", code);
+            }
+            evidence
         }
         None => around_text(&opened.text, finding.range(), &opened.secrets)?,
     };
     let length: usize = evidence.state.values().map(String::len).sum();
     (length <= MAX_LENGTH).then_some(evidence)
+}
+
+/// Shows the call that leads to another function. If the function around it has
+/// the same call more than once, it says which one is meant.
+fn entry_code(sources: &Sources, call: Place) -> Option<String> {
+    let tree = &sources.project().file(call.file).tree;
+    let span = |node| tree.node(node).span;
+    let secrets = sources.secrets(call.file);
+    let mut text = print(tree, span(call.node), None, secrets, MAX_LENGTH)?;
+    let code = tree.signature(span(call.node));
+    let is_same = |&id: &NodeId| {
+        // A line such as `save(&name);` has the same code as the call in it.
+        discriminant(tree.kind(id)) == discriminant(tree.kind(call.node))
+            && tree.signature(span(id)) == code
+    };
+    let same = tree.inside(item_around(tree, call.node)).filter(is_same);
+    let same: Vec<NodeId> = same.collect();
+    if same.len() > 1 {
+        let number = same.iter().position(|&id| id == call.node)? + 1;
+        text += &format!(" // number {number} of {} in this function", same.len());
+    }
+    Some(text)
 }
 
 /// Shows the function around some code, and those on the way to it.
@@ -123,6 +160,10 @@ fn constants(sources: &Sources, function: Place, seen: &mut HashSet<Place>) -> O
     let project = sources.project();
     let file = project.file(function.file);
     let mut text = String::new();
+    // The function is shown too, so one that is far too long never fits.
+    if file.tree.tokens(file.tree.node(function.node).span).len() > 2 * MAX_LENGTH {
+        return None;
+    }
     for id in file.tree.inside(function.node) {
         for name in file.names.globals(id) {
             for &place in project.defined(name) {

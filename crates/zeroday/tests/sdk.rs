@@ -1,7 +1,7 @@
 //! Checks every method a rule can use.
 
 use zeroday::check;
-use zeroday::sdk::{Code, Example, FileCx, Finding, Findings, Kind, Plugin, TextHit};
+use zeroday::sdk::{Code, Example, FileCx, Finding, Findings, Kind, Plugin, Taint, TextHit};
 
 /// A rule made from a function, which runs on `src/lib.rs`.
 struct Rule<F>(F);
@@ -307,6 +307,15 @@ fn parameters_and_fields_have_a_type() {
 fn only_functions_lead_somewhere() {
     found("fn f() {}", |cx| {
         cx.project().reaches(cx.code(), "a");
+        Vec::new()
+    });
+}
+
+#[test]
+#[should_panic(expected = "call taint in check_project")]
+fn data_is_not_followed_for_each_file() {
+    found("fn f() {}", |cx| {
+        cx.project().taint(Taint::new());
         Vec::new()
     });
 }

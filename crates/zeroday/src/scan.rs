@@ -191,21 +191,50 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
 fn flow_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (rule, notes) in rules.iter().zip(notes) {
-        for (setting, function) in &notes.unused {
+        for (setting, name) in &notes.unused {
             let id = rule.id;
             problems.push(Problem::anywhere(format!(
-                "the setting {setting} of rule {id} names {function}, which nobody calls here"
+                "the setting {setting} of rule {id} names {name}, which nobody uses here"
+            )));
+        }
+        if notes.is_cut {
+            let id = rule.id;
+            problems.push(Problem::anywhere(format!(
+                "rule {id} found too many routes, so some were dropped"
             )));
         }
     }
+    let names = notes.iter().flat_map(|notes| &notes.common_names);
+    let names: BTreeSet<&String> = names.collect();
+    if !names.is_empty() {
+        let names = list(names.into_iter().cloned().collect());
+        problems.push(Problem::anywhere(format!(
+            "too many functions have one of these names to follow data into each: {names}"
+        )));
+    }
     // Several rules can skip the same function.
-    let too_long: BTreeSet<_> = notes.iter().flat_map(|notes| &notes.too_long).collect();
-    let too_long = too_long.into_iter();
-    problems.extend(too_long.map(|(path, line)| Problem {
-        path: path.clone(),
-        what: format!("has a function on line {line} that is too long to follow data in"),
+    let mut functions: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (path, line) in notes.iter().flat_map(|notes| &notes.too_long) {
+        functions.entry(path).or_default().insert(*line);
+    }
+    problems.extend(functions.into_iter().map(|(path, lines)| Problem {
+        path: path.to_owned(),
+        what: format!(
+            "has too much code to follow all data through {}",
+            functions_on(&lines)
+        ),
     }));
     problems
+}
+
+fn functions_on(lines: &BTreeSet<usize>) -> String {
+    let what = if lines.len() == 1 {
+        "function"
+    } else {
+        "functions"
+    };
+    let lines = lines.iter().map(|line| format!("line {line}")).collect();
+    format!("the {what} on {}", list(lines))
 }
 
 /// Says where there is too much code to ask about.

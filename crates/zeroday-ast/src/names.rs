@@ -201,6 +201,10 @@ pub struct Names {
     /// Names that are short because of an import in this file.
     through_import: HashSet<NodeId>,
     variables: Vec<NodeId>,
+    /// For a variable that is not always created, what its name means without it.
+    otherwise: HashMap<VariableId, VariableId>,
+    /// Every `macro_rules`.
+    macros: Vec<NodeId>,
     /// The modules written inside this file, from the outside in.
     modules: Vec<(Span, String)>,
     /// Whether some names were left out because there are far too many.
@@ -277,6 +281,12 @@ impl Names {
         self.variables[variable.0 as usize]
     }
 
+    /// For the second `a` in `let a = 1; #[cfg(unix)] let a = 2;`, gives the
+    /// first one.
+    pub fn otherwise(&self, variable: VariableId) -> Option<VariableId> {
+        self.otherwise.get(&variable).copied()
+    }
+
     /// Whether the name is only this short because of an import in the file.
     pub fn is_through_import(&self, id: NodeId) -> bool {
         self.through_import.contains(&id)
@@ -287,8 +297,13 @@ impl Names {
         &self.definitions
     }
 
+    /// Every `macro_rules` in the file.
+    pub(crate) fn macros(&self) -> &[NodeId] {
+        &self.macros
+    }
+
     /// Every `impl Trait for Type` in the file.
-    pub(crate) fn impls(&self) -> &[NodeId] {
+    pub fn impls(&self) -> &[NodeId] {
         &self.impls
     }
 }
@@ -380,7 +395,7 @@ impl<'t> Resolver<'t> {
             self.top().stars.push(Passed { name, access });
         }
         // `#![cfg(unix)]` is in the module it is about.
-        let is_sure = is_sure && !items.iter().any(|&item| self.is_condition(item));
+        let is_sure = is_sure && !items.iter().any(|&item| self.tree.is_condition(item));
         let module = self.describe_module(&path, items, is_sure);
         self.modules.entry(path).or_default().add(module);
 
@@ -447,25 +462,12 @@ impl<'t> Resolver<'t> {
         module
     }
 
-    /// Whether this is an attribute such as `#[cfg(unix)]`.
-    fn is_condition(&self, id: NodeId) -> bool {
-        let text = |id: NodeId| self.text(self.tree.node(id).span);
-        match self.tree.kind(id) {
-            Kind::Attribute { path, .. } => match text(*path) {
-                "cfg" => true,
-                "cfg_attr" => text(id).contains("cfg("),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
     /// Who can use something. `outer` is what has its attributes, such as the
     /// whole `use a::{b, c}`.
     fn access(&self, id: NodeId, outer: NodeId, in_macro: bool) -> Access {
         let tree = self.tree;
         let mut extras = tree.extra(id).iter().chain(tree.extra(outer));
-        let inside = match in_macro || extras.any(|&extra| self.is_condition(extra)) {
+        let inside = match in_macro || extras.any(|&extra| self.tree.is_condition(extra)) {
             true => Has::Maybe,
             false => Has::Yes,
         };
@@ -876,6 +878,25 @@ impl<'t> Resolver<'t> {
         None
     }
 
+    /// Creates the variables in the pattern of a `let` or an input. If that is
+    /// not always compiled, their names can still mean something else.
+    fn bind_from(&mut self, id: NodeId, pattern: NodeId) {
+        let mut hidden: Vec<(&str, VariableId)> = Vec::new();
+        if self.tree.is_conditional(id) {
+            for part in self.tree.inside(pattern) {
+                if let Kind::Binding { name, .. } = self.tree.kind(part) {
+                    let name = self.text(*name);
+                    hidden.extend(self.find_variable(name, false).map(|old| (name, old)));
+                }
+            }
+        }
+        self.bind(pattern);
+        for (name, old) in hidden {
+            let new = self.top().variables[name];
+            self.names.otherwise.insert(new, old);
+        }
+    }
+
     /// Creates the variables in a pattern.
     fn bind(&mut self, pattern: NodeId) {
         // `A(x) | B(x)` creates one variable, not two.
@@ -987,7 +1008,7 @@ impl<'t> Resolver<'t> {
             }),
             Kind::Param { pattern, ty, .. } => {
                 self.maybe(ty);
-                self.bind(*pattern);
+                self.bind_from(id, *pattern);
             }
             Kind::Block { body, value, .. } => self.scope(false, |this| {
                 this.define(body);
@@ -1004,7 +1025,7 @@ impl<'t> Resolver<'t> {
                 self.maybe(ty);
                 self.maybe(value);
                 self.maybe(otherwise);
-                self.bind(*pattern);
+                self.bind_from(id, *pattern);
             }
             Kind::LetCondition { pattern, value } => {
                 self.visit(*value);
@@ -1078,6 +1099,12 @@ impl<'t> Resolver<'t> {
                     let full = own.iter().map(|own| join(own, &[method])).collect();
                     self.names.meanings.insert(id, Meaning::Global(full));
                 }
+            }
+            Kind::Other { name, .. } => {
+                if *name == "macro_rules" {
+                    self.names.macros.push(id);
+                }
+                self.children(id);
             }
             _ => self.children(id),
         }

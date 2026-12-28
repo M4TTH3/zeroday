@@ -67,6 +67,14 @@ fn statements() {
             "Loop(Block(Break(List(Path x, Path y))))",
         ),
         ("return x;", "Return(Path x)"),
+        (
+            "let x: &(dyn A + B) = y;",
+            "Let(Binding x, bounded_type(dyn(NamedType A), NamedType B), Path y)",
+        ),
+        (
+            "let x: (A,) = y;",
+            "Let(Binding x, tuple_type(NamedType A), Path y)",
+        ),
     ]);
 }
 
@@ -225,7 +233,7 @@ fn macros_are_read_like_calls() {
         ),
         (
             "vec![a.unwrap(); 3]",
-            "Macro(Path vec, Block(MethodCall unwrap(Path a), 3))",
+            "Macro(Path vec, List(MethodCall unwrap(Path a), 3))",
         ),
         (
             "a::log!(vec![x.go()])",

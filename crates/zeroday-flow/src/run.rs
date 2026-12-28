@@ -1,25 +1,34 @@
 //! Follows data through the whole project.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Kind, NodeId, Place, Project};
+use zeroday_ast::{Calls, Kind, NodeId, Place, Project};
 
-use crate::ask::{Function, Speed, Taint};
-use crate::graph::{Action, Graph, StepId};
-use crate::route::Way;
-use crate::site::{Rule, Sites};
-use crate::taint::{self, Constants, Hits, Known, Summary};
-use crate::walk::{Analysis, walk};
+use crate::constants::{FixedInputs, InputFinder};
+use crate::follow::{Hits, Summary, follow};
+use crate::graph::Graph;
+use crate::library;
+use crate::route::{Route, Trail};
+use crate::site::{Matcher, Sites, may_be};
+use crate::taint::{Function, Origin, Speed, Taint, call};
+use crate::walk::walk;
 
 /// What was found.
 #[derive(Debug, Default)]
 pub struct Outcome {
     /// The ways from a source to a sink, by the place of the sink.
-    pub routes: Vec<Way>,
-    /// Functions that are too long to look at.
+    pub routes: Vec<Route>,
+    /// Whether there were far too many routes, so that some are left out.
+    pub is_cut: bool,
+    /// Functions with too much in them. Some routes through them can be missing.
     pub skipped: Vec<Place>,
-    /// Functions of the project in a risky setting that nobody calls, with the
+    /// Names that so many functions have that data is not followed into each.
+    pub common_names: BTreeSet<String>,
+    /// Settings that can hide a bug if they are wrong, as text.
+    pub settings: Vec<String>,
+    /// Names from the project that a setting has but nobody uses, with the
     /// setting. They may have a new name.
     pub unused: Vec<(&'static str, &'static str)>,
 }
@@ -28,50 +37,69 @@ pub struct Outcome {
 /// there are more, it is read once for all of them.
 const MAX_INPUTS: usize = 16;
 
+/// How many routes to keep. A rule cannot report more than half of that.
+const MAX_ROUTES: usize = 20_000;
+
 /// How often functions that call each other are read. Real ones need three or
-/// four rounds.
+/// four rounds. The scan says where this is not enough.
 const MAX_ROUNDS: usize = 50;
+
+/// How many parts of summaries to look at for functions that call each other.
+/// If hundreds of them do, each round takes seconds.
+const MAX_LOOKUPS: usize = 10_000_000;
 
 /// Finds every way from a source to a sink.
 ///
 /// With `is_strict`, settings that can hide something are ignored.
-pub fn run(project: &Project, taint: &Taint, is_strict: bool) -> Outcome {
-    let settings = match is_strict {
+///
+/// # Panics
+///
+/// If there is no source or no sink. Such a rule could never find anything.
+pub fn find_routes(project: &Project, taint: &Taint, is_strict: bool) -> Outcome {
+    assert!(!taint.sources.is_empty(), "a Taint needs a source");
+    assert!(!taint.sinks.is_empty(), "a Taint needs a sink");
+    let used = match is_strict {
         true => &taint.clone().strict(),
         false => taint,
     };
-    let rule = Rule::new(settings);
+    let matcher = Matcher::new(project, used);
     let mut outcome = Outcome {
-        unused: unused(project, settings),
+        settings: taint.risky_settings(),
+        unused: unused(project, used),
         ..Outcome::default()
     };
-    let sources = functions_with_a_source(project, &rule);
+    let sources = functions_with_a_source(project, &matcher);
     if sources.is_empty() {
         return outcome;
     }
-    let mut work = Work::new(project, &rule, &sources);
-    if settings.speed == Speed::Precise {
+    let mut work = Work::new(project, &matcher, &sources);
+    if used.speed == Speed::Precise {
         work.find_known_inputs();
     }
-    let mut hits = work.read_all();
-    outcome.skipped = work.skipped();
-    hits.sort_by_key(|way| {
-        let ends = [way.last(), way.first()];
+    let mut trails = work.read_all();
+    outcome.is_cut = trails.len() > MAX_ROUTES;
+    trails.truncate(MAX_ROUTES);
+    outcome.skipped = work.skipped;
+    outcome.skipped.sort();
+    outcome.common_names = work.common_names;
+    let routes = trails.par_iter().map(|trail| trail.route(project));
+    outcome.routes = routes.collect();
+    outcome.routes.sort_by_key(|route| {
+        let ends = [route.stops.last(), route.stops.first()];
         ends.map(|stop| stop.map(|stop| stop.place))
     });
-    outcome.routes = hits;
     outcome
 }
 
 /// The functions with something that a rule calls a source.
-fn functions_with_a_source(project: &Project, rule: &Rule) -> HashSet<Place> {
+fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Place> {
     let files: Vec<_> = project.files().collect();
     let found = files.par_iter().flat_map_iter(|&(id, file)| {
         let place = move |node| Place { file: id, node };
         let is_source = move |node: &NodeId| match file.tree.kind(*node) {
-            Kind::Param { .. } => rule.is_source(project, place(*node)),
+            Kind::Param { .. } => matcher.is_source(project, place(*node)),
             Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Path { .. } => {
-                rule.may_be_source(project, place(*node))
+                matcher.may_be_source(project, place(*node))
             }
             _ => false,
         };
@@ -84,31 +112,47 @@ fn functions_with_a_source(project: &Project, rule: &Rule) -> HashSet<Place> {
     found.collect()
 }
 
-/// The functions in risky settings that nobody calls. Only those of the project,
-/// because not everyone uses every library.
+/// The names in settings that nobody uses. Only those of the project, because not
+/// everyone uses every library.
 fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, &'static str)> {
-    let named = taint.risky_functions();
-    let mut named: Vec<(&'static str, &Function)> = named
-        .filter(|(_, function)| function.name.starts_with("crate::"))
-        .collect();
+    let functions = taint.functions().flat_map(|(setting, function)| {
+        let after = function.after.map(call);
+        let all = [Some(function.clone()), after].into_iter().flatten();
+        all.map(move |function| (setting, function.name, Named::Function(function)))
+    });
+    let types = taint.sources.iter().filter_map(|source| match source.0 {
+        Origin::InputOfType(ty) => Some(("source", ty, Named::Type(ty))),
+        Origin::Function(_) | Origin::WebRequest => None,
+    });
+    let own = functions
+        .chain(types)
+        .filter(|(_, name, _)| name.starts_with("crate::"));
     let files: Vec<_> = project.files().collect();
-    let is_used = |function: &Function| {
+    let is_used = |named: &Named| {
         files.par_iter().any(|&(id, file)| {
-            file.tree.nodes().any(|node| {
-                let call = Place { file: id, node };
-                crate::site::may_be(project, call, function)
+            file.tree.nodes().any(|node| match named {
+                Named::Function(function) => may_be(project, Place { file: id, node }, function),
+                Named::Type(ty) => {
+                    let is_type = matches!(file.tree.kind(node), Kind::NamedType { .. });
+                    let mut names = file.names.globals(node).iter();
+                    is_type && names.any(|name| project.name_ends_with(name, ty))
+                }
             })
         })
     };
-    named.retain(|(_, function)| !is_used(function));
-    let named = named.into_iter();
-    named
-        .map(|(setting, function)| (setting, function.name))
+    own.filter(|(_, _, named)| !is_used(named))
+        .map(|(setting, name, _)| (setting, name))
         .collect()
 }
 
+/// Something of the project that a setting names.
+enum Named {
+    Function(Function),
+    Type(&'static str),
+}
+
 /// One function that has to be read.
-struct Reading {
+struct Job {
     place: Place,
     /// Functions that call each other have the same group. A function comes
     /// after all groups it calls.
@@ -119,64 +163,126 @@ struct Reading {
 
 struct Work<'a> {
     project: &'a Project,
-    rule: &'a Rule<'a>,
-    functions: Vec<Reading>,
-    /// Groups that do not need each other, from the bottom up.
+    matcher: &'a Matcher<'a>,
+    functions: Vec<Job>,
+    /// Lists of groups, and a group is a list of function numbers. Each list only
+    /// calls those before it, so all groups in a list can be read at the same
+    /// time.
     levels: Vec<Vec<Vec<usize>>>,
     /// For each function, the known inputs it is read for. The first set is
     /// always empty.
-    inputs: Vec<BTreeSet<Known>>,
-    summaries: Vec<BTreeMap<Known, Summary>>,
+    inputs: Vec<BTreeSet<FixedInputs>>,
+    summaries: Vec<BTreeMap<FixedInputs, Summary>>,
+    /// See [`Outcome`].
+    skipped: Vec<Place>,
+    common_names: BTreeSet<String>,
+}
+
+/// What we know about one function.
+#[derive(Clone, Default)]
+struct Known {
+    /// For each set of known inputs.
+    summaries: BTreeMap<FixedInputs, Summary>,
+    hits: Hits,
+}
+
+impl Known {
+    /// Whether something was left out. Only the first set of inputs has the hits,
+    /// so that one has to be there.
+    fn is_cut(&self) -> bool {
+        !self.summaries.contains_key(&FixedInputs::new())
+            || self.summaries.values().any(|summary| summary.is_cut)
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        let (ours, theirs) = (self.summaries.values(), other.summaries.values());
+        self.summaries.len() == other.summaries.len() && ours.zip(theirs).all(|(a, b)| a.is_like(b))
+    }
+}
+
+/// The functions that matter, in groups that call each other. A group comes after
+/// those it calls.
+///
+/// A function matters if it has a source, or can get untrusted data from
+/// something it calls. So does everything that those functions call.
+fn functions_that_matter(
+    calls: &Calls,
+    can_guess: &(impl Fn(Place) -> bool + Copy),
+    sources: &HashSet<Place>,
+) -> Vec<Vec<Place>> {
+    let order = calls.in_order(can_guess);
+    let mut needed: HashSet<Place> = sources.clone();
+    for group in &order {
+        let targets = group.iter();
+        let mut targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
+        let gets_data = group.iter().any(|place| sources.contains(place))
+            || targets.any(|call| call.functions.iter().any(|to| needed.contains(to)));
+        if gets_data {
+            needed.extend(group);
+        }
+    }
+    for group in order.iter().rev() {
+        if group.iter().any(|place| needed.contains(place)) {
+            needed.extend(group);
+            let targets = group.iter();
+            let targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
+            needed.extend(targets.flat_map(|call| call.functions));
+        }
+    }
+    let groups = order.into_iter().filter(|group| needed.contains(&group[0]));
+    groups.collect()
+}
+
+/// Whether to follow a method of an unknown type into every one of the project
+/// that has its name.
+fn can_be_own(project: &Project, call: Place) -> bool {
+    let file = project.file(call.file);
+    let Kind::MethodCall {
+        receiver,
+        method,
+        args,
+        ..
+    } = file.tree.kind(call.node)
+    else {
+        return false;
+    };
+    library::can_be_own(file.tree.text(*method), file, args)
+        && !library::is_foreign(project, file, *receiver)
 }
 
 impl<'a> Work<'a> {
-    /// Collects the functions that matter. Those are the ones that can get
-    /// untrusted data from something they call, and everything they call.
-    fn new(project: &'a Project, rule: &'a Rule<'a>, sources: &HashSet<Place>) -> Self {
+    fn new(project: &'a Project, matcher: &'a Matcher<'a>, sources: &HashSet<Place>) -> Self {
         let calls = project.calls();
-        let order = calls.in_order();
-        let mut gets_data: HashSet<Place> = sources.clone();
-        // A function comes after those it calls, unless they call each other.
-        for group in &order {
-            let mut targets = group.iter().flat_map(|&place| calls.targets_of(place));
-            let is_one = group.iter().any(|place| sources.contains(place))
-                || targets.any(|(_, to)| to.iter().any(|to| gets_data.contains(to)));
-            if is_one {
-                gets_data.extend(group);
-            }
-        }
-        let mut needed = gets_data;
-        for group in order.iter().rev() {
-            if group.iter().any(|place| needed.contains(place)) {
-                needed.extend(group);
-                let targets = group.iter().flat_map(|&place| calls.targets_of(place));
-                needed.extend(targets.flat_map(|(_, to)| to));
-            }
-        }
-
-        let groups = order.into_iter().filter(|group| needed.contains(&group[0]));
-        let groups: Vec<Vec<Place>> = groups.collect();
+        let can_guess = |call: Place| can_be_own(project, call);
+        let groups = functions_that_matter(calls, &can_guess, sources);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();
-        let mut functions = Vec::new();
+        let mut functions: Vec<Job> = Vec::new();
+        let mut common_names = BTreeSet::new();
         let mut levels: Vec<Vec<Vec<usize>>> = Vec::new();
         let mut level_of: Vec<usize> = Vec::new();
         for (number, group) in groups.iter().enumerate() {
             let mut level = 0;
             for &place in group {
-                let targets = calls.targets_of(place).map(|(node, to)| {
-                    let to = to.iter().filter_map(|to| numbers.get(to).copied());
-                    (node, to.collect::<Vec<usize>>())
+                let targets = calls.targets_of(place, can_guess).map(|call| {
+                    if call.is_cut {
+                        let tree = &project.file(place.file).tree;
+                        let name = tree.kind(tree.name_node(call.node)).name();
+                        common_names.extend(name.map(|name| tree.text(name).to_owned()));
+                    }
+                    let to = call.functions.iter();
+                    let to = to.filter_map(|to| numbers.get(to).copied());
+                    (call.node, to.collect::<Vec<usize>>())
                 });
                 let targets: HashMap<NodeId, Vec<usize>> = targets.collect();
                 for to in targets.values().flatten() {
-                    if let Some(below) = functions.get(*to).map(|f: &Reading| f.group)
+                    if let Some(below) = functions.get(*to).map(|f| f.group)
                         && below != number
                     {
                         level = level.max(level_of[below] + 1);
                     }
                 }
-                functions.push(Reading {
+                functions.push(Job {
                     place,
                     group: number,
                     targets,
@@ -191,17 +297,22 @@ impl<'a> Work<'a> {
         let count = functions.len();
         Work {
             project,
-            rule,
+            matcher,
             functions,
             levels,
-            inputs: vec![BTreeSet::from([Known::new()]); count],
+            inputs: vec![BTreeSet::from([FixedInputs::new()]); count],
             summaries: vec![BTreeMap::new(); count],
+            skipped: Vec::new(),
+            common_names,
         }
     }
 
     fn graph(&self, number: usize) -> Option<Graph> {
-        let place = self.functions[number].place;
-        Graph::of(self.project.file(place.file), place.node)
+        Graph::of(
+            self.project,
+            &self.matcher.shared_types,
+            self.functions[number].place,
+        )
     }
 
     /// Finds the sets of `true` and `false` each function is called with. A
@@ -213,17 +324,17 @@ impl<'a> Work<'a> {
             // All callers were looked at, so these are complete now.
             for &number in &functions {
                 if self.inputs[number].len() > MAX_INPUTS {
-                    self.inputs[number] = BTreeSet::from([Known::new()]);
+                    self.inputs[number] = BTreeSet::from([FixedInputs::new()]);
                 }
             }
             let found = functions.par_iter().flat_map_iter(|&number| {
                 let reading = &self.functions[number];
                 let graph = self.graph(number);
-                let mut found = Vec::new();
+                let mut found = HashMap::new();
                 for graph in graph.iter() {
                     let sites = Sites::new(
                         self.project,
-                        self.rule,
+                        self.matcher,
                         graph,
                         reading.place.file,
                         &reading.targets,
@@ -233,146 +344,167 @@ impl<'a> Work<'a> {
                             sites: &sites,
                             inputs,
                             found: &mut found,
+                            max: MAX_INPUTS + 1,
                         };
                         walk(graph, &mut finder);
                     }
                 }
                 let group = reading.group;
-                found.retain(|&(to, _): &(usize, Known)| self.functions[to].group != group);
+                found.retain(|&to, _| self.functions[to].group != group);
                 found
             });
             for (to, inputs) in found.collect::<Vec<_>>() {
-                self.inputs[to].insert(inputs);
+                self.inputs[to].extend(inputs);
             }
         }
     }
 
-    /// Reads every function, from the bottom up. Gives the ways to a sink.
-    fn read_all(&mut self) -> Vec<Way> {
-        let mut hits = Vec::new();
-        for level in std::mem::take(&mut self.levels) {
-            let read = level.par_iter().map(|group| self.read_group(group));
-            for (group, read) in level.iter().zip(read.collect::<Vec<_>>()) {
-                for (&number, (summaries, found)) in group.iter().zip(read) {
-                    self.summaries[number] = summaries;
-                    hits.extend(found.into_values());
+    /// Reads every function, from the bottom up. Gives the ways to a sink, and one
+    /// more than allowed if there are too many.
+    fn read_all(&mut self) -> Vec<Trail> {
+        /// Each function can have a thousand hits, so not all are kept at once.
+        const AT_ONCE: usize = 1_000;
+
+        let mut found = Vec::new();
+        let levels = std::mem::take(&mut self.levels);
+        let mut not_needed = self.not_needed_after(&levels);
+        for (number, level) in levels.iter().enumerate() {
+            for groups in level.chunks(AT_ONCE) {
+                let read = groups.par_iter().map(|group| self.read_group(group));
+                let read: Vec<Vec<Known>> = read.collect();
+                for (&number, read) in groups.iter().flatten().zip(read.into_iter().flatten()) {
+                    if read.is_cut() {
+                        self.skipped.push(self.functions[number].place);
+                    }
+                    self.summaries[number] = read.summaries;
+                    let room = MAX_ROUTES + 1 - found.len();
+                    found.extend(read.hits.into_values().take(room));
+                }
+            }
+            for function in std::mem::take(&mut not_needed[number]) {
+                self.summaries[function].clear();
+            }
+        }
+        found
+    }
+
+    /// For each level, the functions that nobody calls after it.
+    fn not_needed_after(&self, levels: &[Vec<Vec<usize>>]) -> Vec<Vec<usize>> {
+        let mut last = vec![0; self.functions.len()];
+        for (number, level) in levels.iter().enumerate() {
+            for &function in level.iter().flatten() {
+                last[function] = number;
+                for &to in self.functions[function].targets.values().flatten() {
+                    last[to] = number;
                 }
             }
         }
-        hits
+        let mut found = vec![Vec::new(); levels.len()];
+        for (function, last) in last.into_iter().enumerate() {
+            found[last].push(function);
+        }
+        found
     }
 
     /// Reads functions that call each other, until nothing new turns up.
-    fn read_group(&self, group: &[usize]) -> Vec<(BTreeMap<Known, Summary>, Hits)> {
+    fn read_group(&self, group: &[usize]) -> Vec<Known> {
         let graphs: Vec<Option<Graph>> = group.iter().map(|&number| self.graph(number)).collect();
-        let is_alone = {
-            let first = &self.functions[group[0]];
-            let mut targets = first.targets.values().flatten();
-            group.len() == 1 && targets.all(|&to| to != group[0])
+        let members: HashMap<usize, usize> = group.iter().copied().zip(0..).collect();
+        // Who has to be read again if a member changes.
+        let mut callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); group.len()];
+        for (index, number) in group.iter().enumerate() {
+            for to in self.functions[*number].targets.values().flatten() {
+                if let Some(&to) = members.get(to) {
+                    callers[to].insert(index);
+                }
+            }
+        }
+        // At first, nothing comes out of a function that calls itself. One that is
+        // too long has no summary, which says that we know nothing about it.
+        let start = |graph: &Option<Graph>| {
+            let nothing = graph
+                .iter()
+                .map(|_| (FixedInputs::new(), Summary::default()));
+            Known {
+                summaries: nothing.collect(),
+                hits: Hits::new(),
+            }
         };
-        let mut known: Vec<(BTreeMap<Known, Summary>, Hits)> =
-            vec![Default::default(); group.len()];
-        for _ in 0..MAX_ROUNDS {
-            let mut is_new = false;
-            for (index, &number) in group.iter().enumerate() {
+        let mut known: Vec<Known> = graphs.iter().map(start).collect();
+        let mut todo: BTreeSet<usize> = (0..group.len()).collect();
+        let lookups = AtomicUsize::new(0);
+        'rounds: for _ in 0..MAX_ROUNDS {
+            let mut next = BTreeSet::new();
+            while let Some(index) = todo.pop_first() {
+                if lookups.load(Ordering::Relaxed) > MAX_LOOKUPS {
+                    break 'rounds;
+                }
                 let Some(graph) = &graphs[index] else {
                     continue;
                 };
-                let read = self.read(number, graph, group, &known);
-                let is_like = |(a, b): (&Summary, &Summary)| a.is_like(b);
-                let old = &known[index].0;
-                is_new |=
-                    old.len() != read.0.len() || !old.values().zip(read.0.values()).all(is_like);
+                let read = self.read(group[index], graph, &members, &known, &lookups);
+                let is_new = !read.is_like(&known[index]);
                 known[index] = read;
+                if is_new {
+                    for &caller in &callers[index] {
+                        match caller > index {
+                            true => todo.insert(caller),
+                            false => next.insert(caller),
+                        };
+                    }
+                }
             }
-            if is_alone || !is_new {
-                break;
+            if next.is_empty() {
+                return known;
             }
+            todo = next;
         }
+        let summaries = known
+            .iter_mut()
+            .flat_map(|read| read.summaries.values_mut());
+        summaries.for_each(|summary| summary.is_cut = true);
         known
     }
 
-    /// Reads one function. `known` is what we have so far about its group.
+    /// Reads one function. `known` is what we have so far about its group, by the
+    /// index in `members`. Adds to `lookups` how much of that it looked at.
     fn read(
         &self,
         number: usize,
         graph: &Graph,
-        group: &[usize],
-        known: &[(BTreeMap<Known, Summary>, Hits)],
-    ) -> (BTreeMap<Known, Summary>, Hits) {
+        members: &HashMap<usize, usize>,
+        known: &[Known],
+        lookups: &AtomicUsize,
+    ) -> Known {
         let reading = &self.functions[number];
-        let nothing = Known::new();
-        let lookup = |number: usize, inputs: &Known| {
-            let member = group.iter().position(|&member| member == number);
-            let summaries = match member {
-                Some(index) => &known[index].0,
+        let nothing = FixedInputs::new();
+        let lookup = |number: usize, inputs: &FixedInputs| {
+            let summaries = match members.get(&number) {
+                Some(&index) => &known[index].summaries,
                 None => &self.summaries[number],
             };
-            summaries.get(inputs).or_else(|| summaries.get(&nothing))
+            let found = summaries.get(inputs).or_else(|| summaries.get(&nothing));
+            lookups.fetch_add(found.map_or(0, Summary::len), Ordering::Relaxed);
+            found
         };
         let sites = Sites::new(
             self.project,
-            self.rule,
+            self.matcher,
             graph,
             reading.place.file,
             &reading.targets,
         );
-        let mut summaries = BTreeMap::new();
-        let mut hits = Hits::new();
+        let mut read = Known::default();
         for inputs in &self.inputs[number] {
-            if let Some((summary, found)) = taint::run(&sites, inputs, &lookup) {
-                summaries.insert(inputs.clone(), summary);
-                // The first set covers all others.
+            if let Some((summary, found)) = follow(&sites, inputs, &lookup) {
+                read.summaries.insert(inputs.clone(), summary);
+                // Nothing is known in the first set, so it has the hits of all
+                // others.
                 if inputs.is_empty() {
-                    hits = found;
+                    read.hits = found;
                 }
             }
         }
-        (summaries, hits)
-    }
-
-    fn skipped(&self) -> Vec<Place> {
-        let functions = self.functions.iter().zip(&self.summaries);
-        let skipped = functions.filter(|(_, summaries)| summaries.is_empty());
-        let mut places: Vec<Place> = skipped.map(|(function, _)| function.place).collect();
-        places.sort();
-        places
-    }
-}
-
-/// Looks for calls with a fixed `true` or `false`.
-struct InputFinder<'a> {
-    sites: &'a Sites<'a>,
-    inputs: &'a Known,
-    found: &'a mut Vec<(usize, Known)>,
-}
-
-impl Analysis for InputFinder<'_> {
-    type Fact = Constants;
-
-    fn at_start(&mut self) -> Constants {
-        Constants::default()
-    }
-
-    fn step(&mut self, fact: &mut Constants, step: StepId) {
-        let step = self.sites.graph.step(step);
-        if let Action::Call(call) = &step.action
-            && let Some(targets) = self.sites.targets.get(&step.node)
-        {
-            let inputs = fact.inputs(self.sites, call);
-            if !inputs.is_empty() {
-                let found = targets.iter().map(|&to| (to, inputs.clone()));
-                self.found.extend(found);
-            }
-        }
-        fact.step(self.sites, &step.action, self.inputs);
-    }
-
-    fn join(&mut self, into: &mut Constants, other: Constants) -> bool {
-        into.join(&other)
-    }
-
-    fn branch(&mut self, fact: &mut Constants, test: &crate::graph::Test) -> bool {
-        fact.branch(self.sites, test)
+        read
     }
 }

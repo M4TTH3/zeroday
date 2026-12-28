@@ -15,10 +15,10 @@ mod project;
 mod tree;
 mod types;
 
-pub use calls::{Calls, Leads};
+pub use calls::{Calls, Leads, Targets};
 pub use kind::{Kind, Literal};
 pub use modules::{Package, clean_path};
 pub use names::{Meaning, Names, VariableId};
 pub use project::{File, FileId, Place, Project};
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
-pub use types::Type;
+pub use types::{TUPLE, Type};

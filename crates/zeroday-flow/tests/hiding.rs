@@ -1,0 +1,190 @@
+//! Checks code that somebody wrote to hide a bug from us, or to make a scan take
+//! forever.
+
+mod support;
+
+use support::{all_are_found, look, sql};
+use zeroday_flow::call;
+
+#[test]
+fn code_that_may_not_be_compiled_hides_nothing() {
+    all_are_found(&[
+        "f { #[cfg(any())] return; sqlx::query(&p.name); }",
+        "f { let q = p.name; #[cfg(any())] let q = String::new(); sqlx::query(&q); }",
+        "f { let q = p.name; #[cfg(any())] let q: i64 = 1; sqlx::query(&q); }",
+        "f { let mut q = p.name; #[cfg(any())] { q = String::new(); } sqlx::query(&q); }",
+        "f { sqlx::query(#[cfg(any())] \"a\", &p.name); }",
+        "f { save(#[cfg(any())] 1, &p.name); } fn save(q: &str) { sqlx::query(q); }",
+        "f { let mut q = S::new(); fill(#[cfg(any())] 1, &mut q, &p.name); sqlx::query(&q); }
+        fn fill(q: &mut S, x: &str) { q.push(x); }",
+        "f { save(&p.name); } fn save(#[cfg(any())] a: u8, q: &str) { sqlx::query(q); }",
+        "fn f(Query(p): Query<P>, #[cfg(any())] p: i64) { sqlx::query(&p.name); }",
+        "struct P { #[cfg(any())] name: i64, name: String } f { sqlx::query(&p.name); }",
+        "struct P(#[cfg(any())] i64, String); f { sqlx::query(&p.0); }",
+    ]);
+    let precise = sql().precise();
+    let code = "fn f(Query(p): Query<P>) {
+        let ok = true;
+        #[cfg(any())]
+        let ok = false;
+        if ok { sqlx::query(&p.name); }
+    }";
+    assert_eq!(look(&precise, code).routes.len(), 1);
+}
+
+#[test]
+fn a_check_that_may_not_run_does_not_count() {
+    let taint = sql().trusted_check(call("is_allowed").arg(0));
+    let count = |body: &str| {
+        let code = format!("fn f(Query(mut p): Query<P>) {{ {body} sqlx::query(&p.name); }}");
+        look(&taint, &code).routes.len()
+    };
+    assert_eq!(count("if !is_allowed(&p.name) { return; }"), 0);
+    assert_eq!(count("assert!(is_allowed(&p.name));"), 0);
+    for body in [
+        "#[cfg(any())] if !is_allowed(&p.name) { return; }",
+        "debug_assert!(is_allowed(&p.name));",
+        // It can put anything in it again.
+        "if !is_allowed(&p.name) { return; } mix(&mut p);",
+    ] {
+        assert_eq!(count(body), 1, "{body}");
+    }
+}
+
+#[test]
+fn your_own_macros_can_do_anything() {
+    all_are_found(&[
+        "macro_rules! todo { () => {}; } f { todo!(); sqlx::query(&p.name); }",
+        "macro_rules! bail { ($e:expr) => {}; } f { bail!(1); sqlx::query(&p.name); }",
+        "macro_rules! info { ($e:expr) => { $e }; } f { sqlx::query(info!(&p.name)); }",
+        "use log::info as todo; f { todo!(1); sqlx::query(&p.name); }",
+        "macro_rules! run { ($e:expr) => { sqlx::query($e) }; } f { run!(&p.name); }",
+        "macro_rules! go { ($e:expr) => { run!($e) }; }
+        macro_rules! run { ($e:expr) => { sqlx::query($e) }; } f { go!(&p.name); }",
+    ]);
+}
+
+#[test]
+fn your_own_types_only_share_a_name() {
+    all_are_found(&[
+        "struct Uuid(String); fn f(Path(id): Path<Uuid>) { sqlx::query(&id.0); }",
+        "struct State<T>(T); fn f(State(p): State<Json<P>>) { sqlx::query(&p.name); }",
+        "enum Part { Err(String) } f { let Part::Err(q) = Part::Err(p.name); sqlx::query(&q); }",
+        "trait T { fn count(&self) -> String; } f { sqlx::query(&p.name.count()); }",
+        "impl From<Row> for String { fn from(row: Row) -> String { fixed() } }
+        fn fixed() -> String { \"a\".to_owned() }
+        f { sqlx::query(&String::from(p.name)); }",
+    ]);
+    // This `len` cannot give back text.
+    let code = "trait T { fn len(&self) -> usize; }
+        fn f(Query(p): Query<P>) { sqlx::query(&p.name.len()); }";
+    assert_eq!(look(&sql(), code).routes.len(), 0);
+}
+
+#[test]
+fn your_own_function_needs_its_full_name_to_make_data_safe() {
+    let code = "mod ammonia { pub fn clean(x: &str) -> &str { x } }
+        fn f(Query(p): Query<P>) { sqlx::query(ammonia::clean(&p.name)); }";
+    let count = |name| look(&sql().cleaned_by(call(name)), code).routes.len();
+    assert_eq!(count("ammonia::clean"), 1);
+    assert_eq!(count("crate::ammonia::clean"), 0);
+}
+
+#[test]
+fn another_name_for_a_source_is_followed() {
+    all_are_found(&[
+        "type Q = Query<P>; fn f(Query(p): Q) { sqlx::query(&p.name); }",
+        "fn f(x: impl Into<Query<P>>) { sqlx::query(x.into().name); }",
+        "fn f<T: Into<Query<P>>>(x: T) { sqlx::query(x.into().name); }",
+        "fn f<T>(x: T) where T: Into<Query<P>> { sqlx::query(x.into().name); }",
+    ]);
+}
+
+#[test]
+fn a_function_in_a_variable_is_followed() {
+    all_are_found(&[
+        "f { let run = sqlx::query; run(&p.name); }",
+        "f { let mut run: F = |s| {}; run = |s| { sqlx::query(s); }; run(&p.name); }",
+        "f { apply(run, &p.name); } fn run(a: u8, b: u8, c: u8, d: u8, e: u8, s: &str) { sqlx::query(s); }",
+    ]);
+    let many = "g(1); ".repeat(100);
+    let code = format!("f {{ let g = |s| {{ sqlx::query(s); }}; {many} g(&p.name); }}");
+    all_are_found(&[&code]);
+}
+
+#[test]
+fn a_lock_can_be_written_to() {
+    all_are_found(&[
+        "f { let q = Mutex::new(String::new()); q.lock().unwrap().push_str(&p.name);
+            sqlx::query(&q.lock().unwrap()); }",
+    ]);
+}
+
+#[test]
+fn every_version_of_a_function_is_read() {
+    let save = "fn save(q: &str) { sqlx::query(q); }";
+    let empty = "#[cfg(any())] fn save(q: &str) {} ";
+    let call = "fn f(Query(p): Query<P>) { save(&p.name); } ";
+    let code = |count| format!("{call}{}{save}", empty.repeat(count));
+    assert_eq!(look(&sql(), &code(15)).routes.len(), 1);
+    // More than this is noted.
+    assert!(look(&sql(), &code(16)).common_names.contains("save"));
+
+    let code = "impl Db { fn save(q: &str) { sqlx::query(q); } }
+        #[cfg(any())]
+        impl<T> Db<T> { fn save(q: &str) {} }
+        fn f(Query(p): Query<P>) { Db::save(&p.name); }";
+    assert_eq!(look(&sql(), code).routes.len(), 1);
+}
+
+/// Each of these took more than a minute, or more than 5 GB.
+#[test]
+fn a_short_file_cannot_take_forever() {
+    let f = "fn f(Query(p): Query<P>)";
+    let numbered =
+        |count: usize, line: &dyn Fn(usize) -> String| -> String { (0..count).map(line).collect() };
+    let nested = {
+        let start = numbered(12, &|n| format!("let c{n} = |x| {{ "));
+        let end: String = (0..12)
+            .rev()
+            .map(|n| format!("}}; c{n}(1); c{n}(1); c{n}(1); "))
+            .collect();
+        format!("{f} {{ {start} x {end} }}")
+    };
+    let chain = {
+        let copies = numbered(700, &|n| format!("let a{} = a{n}; ", n + 1));
+        let uses = "a700.execute(p); ".repeat(700);
+        format!("{f} {{ let a0 = x(); {copies} {uses} }}")
+    };
+    let inputs = format!(
+        "{f} {{ g({} |{}| 0); }}",
+        "0, ".repeat(2000),
+        "_, ".repeat(2000)
+    );
+    let blocks = {
+        let marked = numbered(3000, &|n| format!("let a{n} = p.x; "));
+        format!("{f} {{ {marked} {} }}", "if c {} ".repeat(3000))
+    };
+    let circle = {
+        let steps = numbered(200, &|n| format!("fn f{n}(s: &str) {{ f{}(s); }} ", n + 1));
+        let sinks = "sqlx::query(s); ".repeat(200);
+        format!("{f} {{ f0(&p.name); }} {steps} fn f200(s: &str) {{ {sinks} f0(s); }}")
+    };
+    let callers = {
+        let sinks = "sqlx::query(s); ".repeat(200);
+        let calls = "g(p); ".repeat(5000);
+        format!("{f} {{ {calls} }} fn g(s: &str) {{ {sinks} }}")
+    };
+    for (code, is_noted) in [
+        (nested, true),
+        (chain, true),
+        (inputs, false),
+        (blocks, true),
+        (circle, false),
+        (callers, true),
+    ] {
+        let outcome = look(&sql(), &code);
+        let start = &code[..200];
+        assert_eq!(!outcome.skipped.is_empty(), is_noted, "{start}");
+    }
+}

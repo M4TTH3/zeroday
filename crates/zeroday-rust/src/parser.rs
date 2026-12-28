@@ -100,6 +100,11 @@ pub fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     node.children(&mut cursor).find(|c| c.kind() == kind)
 }
 
+/// Whether a `tuple_type` is `(A)`, which means the same as `A`.
+pub fn is_only_brackets(node: Node) -> bool {
+    child(node, ",").is_none() && children(node).len() == 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

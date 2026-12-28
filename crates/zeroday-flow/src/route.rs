@@ -2,43 +2,162 @@
 
 use std::sync::Arc;
 
-use zeroday_ast::{Kind, Place, Project};
+use zeroday_ast::{Kind, NodeId, Place, Project};
 
 /// One place on a route.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stop {
     /// The code.
     pub place: Place,
-    /// The name of a function there that we could not read. We guess that data
+    /// A call there to a function that we could not read. We guess that data
     /// comes out of it unchanged.
-    pub guess: Option<String>,
+    pub guess: Option<NodeId>,
+    /// Whether some stops before this one were left out.
+    pub is_after_gap: bool,
+    /// Whether data can also get here through other functions, which are not on
+    /// the route.
+    pub has_others: bool,
 }
 
-/// A route that is kept for later. It never changes.
-pub type Way = Arc<[Stop]>;
+impl Stop {
+    /// A stop without anything to say about it.
+    pub fn at(place: Place) -> Self {
+        Stop {
+            place,
+            guess: None,
+            is_after_gap: false,
+            has_others: false,
+        }
+    }
+
+    /// Adds what there is to say about another stop on the same line.
+    fn add(&mut self, other: Stop) {
+        self.guess = self.guess.or(other.guess);
+        self.is_after_gap |= other.is_after_gap;
+        self.has_others |= other.has_others;
+    }
+}
+
+/// A way from a source to a sink.
+#[derive(Clone, Debug, Default)]
+pub struct Route {
+    /// The places it goes through, in order.
+    pub stops: Vec<Stop>,
+    /// If the sink is in a function that was called, the call that leads there.
+    /// For `save(&form.name)` that is `save(..)`.
+    pub entry: Option<Place>,
+}
+
+/// A route while we are still looking. What happens in a function is kept once,
+/// for everybody who calls it.
+#[derive(Clone, Debug)]
+pub struct Trail(Arc<Steps>);
+
+/// Each stop, with what happens in the function that is called there.
+#[derive(Debug)]
+struct Steps(Vec<(Stop, Option<Trail>)>);
+
+impl Drop for Steps {
+    /// Does not call itself, because a route can go through thousands of
+    /// functions.
+    fn drop(&mut self) {
+        let mut todo = std::mem::take(&mut self.0);
+        while let Some((_, inside)) = todo.pop() {
+            if let Some(mut inside) = inside.and_then(|inside| Arc::into_inner(inside.0)) {
+                todo.append(&mut inside.0);
+            }
+        }
+    }
+}
 
 /// How long a route can be. The middle of a longer one is left out.
 const MAX_STOPS: usize = 50;
 
+/// How many stops to look at, half of them from each end. Several can be on one
+/// line.
+const MAX_LOOKED_AT: usize = 4 * MAX_STOPS;
+
+impl Trail {
+    pub fn new(steps: Vec<(Stop, Option<Trail>)>) -> Self {
+        Trail(Arc::new(Steps(steps)))
+    }
+
+    /// Tells it apart from others. Only the same while we look at one function.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+
+    /// The whole route, with only its ends if it is very long.
+    pub fn route(&self, project: &Project) -> Route {
+        let last = self.0.0.last();
+        let call = last.filter(|(_, inside)| inside.is_some());
+        Route {
+            stops: self.stops(project),
+            entry: call.map(|(stop, _)| stop.place),
+        }
+    }
+
+    fn stops(&self, project: &Project) -> Vec<Stop> {
+        let mut route = Builder {
+            project,
+            stops: Vec::new(),
+        };
+        let mut all = self.one_end(false);
+        if all.len() > MAX_LOOKED_AT {
+            all.truncate(MAX_LOOKED_AT / 2);
+            let mut end = self.one_end(true);
+            end.truncate(MAX_LOOKED_AT / 2);
+            end.reverse();
+            end[0].is_after_gap = true;
+            all.extend(end);
+        }
+        let last = all.pop();
+        all.into_iter().for_each(|stop| route.add(stop));
+        last.into_iter().for_each(|stop| route.end_at(stop));
+        route.finish()
+    }
+
+    /// The first stops, or the last ones from the end back. One more than allowed
+    /// is enough to notice.
+    fn one_end(&self, is_backwards: bool) -> Vec<Stop> {
+        enum Part<'a> {
+            Stop(Stop),
+            Trail(&'a Trail),
+        }
+        let mut found = Vec::new();
+        let mut todo = vec![Part::Trail(self)];
+        while let Some(part) = todo.pop()
+            && found.len() <= MAX_LOOKED_AT
+        {
+            match part {
+                Part::Stop(stop) => found.push(stop),
+                Part::Trail(Trail(steps)) => {
+                    let start = todo.len();
+                    for (stop, inside) in &steps.0 {
+                        todo.push(Part::Stop(*stop));
+                        todo.extend(inside.as_ref().map(Part::Trail));
+                    }
+                    if !is_backwards {
+                        todo[start..].reverse();
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
 /// Puts a route together. Several steps on one line, such as `format!(..)` in
 /// `let q = format!(..)`, become one stop with all of the code.
-pub struct Builder<'a> {
+struct Builder<'a> {
     project: &'a Project,
     stops: Vec<Stop>,
 }
 
-impl<'a> Builder<'a> {
-    pub fn new(project: &'a Project) -> Self {
-        Builder {
-            project,
-            stops: Vec::new(),
-        }
-    }
-
-    pub fn add(&mut self, stop: Stop) {
+impl Builder<'_> {
+    fn add(&mut self, stop: Stop) {
         if let Some(index) = self.same_line(&stop) {
-            let old = &mut self.stops[index];
-            old.guess = old.guess.take().or(stop.guess);
+            self.stops[index].add(stop);
             if self.contains(stop.place, self.stops[index].place) {
                 self.stops[index].place = stop.place;
             }
@@ -48,19 +167,20 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds the last stop, which always stays the last one.
-    pub fn end_at(&mut self, mut stop: Stop) {
+    fn end_at(&mut self, mut stop: Stop) {
         if let Some(index) = self.same_line(&stop) {
-            stop.guess = self.stops.remove(index).guess.or(stop.guess);
+            stop.add(self.stops.remove(index));
         }
         self.stops.push(stop);
     }
 
-    pub fn finish(mut self) -> Way {
+    fn finish(mut self) -> Vec<Stop> {
         if self.stops.len() > MAX_STOPS {
             let half = MAX_STOPS / 2;
             self.stops.drain(half..self.stops.len() - half);
+            self.stops[half].is_after_gap = true;
         }
-        self.stops.into()
+        self.stops
     }
 
     /// A stop on the same line that this one is a part of, or the other way

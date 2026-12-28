@@ -2,7 +2,9 @@
 //! reader.
 
 use zeroday_ast::{Package, Project};
-use zeroday_flow::{Outcome, Taint, call, method, parse_to_number, run, web_request_params};
+use zeroday_flow::{
+    Outcome, Taint, call, find_routes, input_of_type, method, parse_to_number, web_request_params,
+};
 
 fn project(files: &[(&str, &str)]) -> Project {
     let read = |(path, code): &(&str, &str)| {
@@ -22,7 +24,7 @@ fn sql() -> Taint {
 
 fn look(taint: &Taint, code: &str) -> (Project, Outcome) {
     let project = project(&[("src/lib.rs", code)]);
-    let outcome = run(&project, taint, false);
+    let outcome = find_routes(&project, taint, false);
     (project, outcome)
 }
 
@@ -35,7 +37,7 @@ fn lines(taint: &Taint, code: &str) -> Vec<Vec<usize>> {
     };
     let routes = outcome.routes.iter();
     routes
-        .map(|way| way.iter().map(|stop| line(stop.place)).collect())
+        .map(|way| way.stops.iter().map(|stop| line(stop.place)).collect())
         .collect()
 }
 
@@ -228,11 +230,11 @@ fn a_loop_ends_and_shows_the_first_way() {
 #[test]
 fn guesses_are_listed() {
     let code = "fn f(Query(p): Query<P>) { let q = tidy(p.name.trim()); sqlx::query(&q); }";
-    let (_, outcome) = look(&sql(), code);
-    let guesses = outcome.routes[0]
-        .iter()
-        .filter_map(|stop| stop.guess.as_deref());
-    assert_eq!(guesses.collect::<Vec<_>>(), ["tidy"]);
+    let (project, outcome) = look(&sql(), code);
+    let tree = &project.files().next().unwrap().1.tree;
+    let guesses = outcome.routes[0].stops.iter().filter_map(|stop| stop.guess);
+    let code = guesses.map(|call| tree.text(tree.node(call).span));
+    assert_eq!(code.collect::<Vec<_>>(), ["tidy(p.name.trim())"]);
 }
 
 #[test]
@@ -393,6 +395,12 @@ fn a_long_route_loses_its_middle() {
     let routes = lines(&sql(), &code);
     assert_eq!(routes[0].len(), 50);
     assert_eq!((routes[0][0], routes[0][49]), (1, 101));
+    let gaps = look(&sql(), &code).1.routes[0]
+        .stops
+        .iter()
+        .map(|stop| stop.is_after_gap)
+        .collect::<Vec<bool>>();
+    assert_eq!(gaps.iter().position(|&gap| gap), Some(25));
 }
 
 #[test]
@@ -493,11 +501,14 @@ fn a_rule_can_describe_functions() {
     assert_eq!(reports(sql()), 1);
     assert_eq!(reports(sql().unknown_is_clean()), 0);
     assert_eq!(reports(sql().cleaned_by(call("other::clean"))), 0);
-    assert_eq!(reports(sql().only_passes("other::clean", &[0])), 1);
-    assert_eq!(reports(sql().only_passes("other::clean", &[1])), 0);
+    assert_eq!(reports(sql().only_passes(call("other::clean").arg(0))), 1);
+    assert_eq!(reports(sql().only_passes(call("other::clean").arg(1))), 0);
     // This comes before the code of the function.
     let own = "sqlx::query(same(&p.name));";
-    assert_eq!(count(&sql().only_passes("crate::same", &[]), own), 0);
+    assert_eq!(
+        count(&sql().only_passes(call("crate::same").arg(1)), own),
+        0
+    );
 }
 
 #[test]
@@ -507,22 +518,125 @@ fn strict_ignores_what_hides_bugs() {
     for taint in [
         sql().unknown_is_clean(),
         sql().cleaned_by(call("other::clean")),
-        sql().only_passes("other::clean", &[]),
+        sql().only_passes(call("other::clean").arg(1)),
     ] {
-        assert_eq!(run(&project, &taint, false).routes.len(), 0);
-        assert_eq!(run(&project, &taint, true).routes.len(), 1);
-        assert_eq!(taint.risky_settings().len(), 1);
+        assert_eq!(find_routes(&project, &taint, false).routes.len(), 0);
+        assert_eq!(find_routes(&project, &taint, true).routes.len(), 1);
+        assert_eq!(find_routes(&project, &taint, true).settings.len(), 1);
     }
-    assert_eq!(sql().risky_settings().len(), 0);
+    assert_eq!(find_routes(&project, &sql(), false).settings.len(), 0);
 }
 
 #[test]
-fn settings_with_an_old_name_are_listed() {
+fn names_that_nobody_uses_are_listed() {
     let taint = sql()
+        .source(call("crate::old_source"))
+        .source(input_of_type("crate::OldInput"))
+        .source(input_of_type("crate::Input"))
+        .sink(call("crate::old_sink").arg(0))
+        .sink(call("crate::sink").arg(0))
+        .sink(method("run").after("crate::OldType::new"))
         .cleaned_by(call("tidy"))
         .trusted_check("crate::is_fine");
-    let (_, outcome) = look(&taint, "fn f() { tidy(1); }");
-    assert_eq!(outcome.unused, [("trusted_check", "crate::is_fine")]);
+    let code = "struct Input; fn f(x: Input) { tidy(1); sink(2); } fn sink(x: u8) {}";
+    let (_, outcome) = look(&taint, code);
+    let expected = [
+        ("source", "crate::old_source"),
+        ("sink", "crate::old_sink"),
+        ("sink", "crate::OldType::new"),
+        ("trusted_check", "crate::is_fine"),
+        ("source", "crate::OldInput"),
+    ];
+    assert_eq!(outcome.unused, expected);
+}
+
+#[test]
+#[should_panic = "a Taint needs a sink"]
+fn a_rule_without_a_sink_is_a_mistake() {
+    look(&Taint::new().source(web_request_params()), "fn f() {}");
+}
+
+#[test]
+fn names_of_a_package_can_start_with_crate() {
+    let package = Package {
+        name: "my_app".into(),
+        ..Package::default()
+    };
+    let read = |code: &str| zeroday_rust::read(code.to_owned());
+    let files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            read(
+                "mod db; mod web; use db::Cmd; use web::Signed;
+                fn f(Signed(p): Signed) { let c = Cmd::new(); c.run(&p.name); }
+                fn g(Signed(p): Signed) { Cmd::new().quiet().run(&p.name); }
+                fn h(Signed(p): Signed, c: Cmd) { c.run(&p.name); }
+                fn i(Signed(p): Signed, c: other::Cmd) { c.run(&p.name); }",
+            ),
+        ),
+        (
+            "src/db.rs".to_owned(),
+            read("pub struct Cmd; impl Cmd { pub fn new() -> Self { Cmd } }"),
+        ),
+        ("src/web.rs".to_owned(), read("pub struct Signed(P);")),
+    ];
+    let project = Project::new(files, vec![package]);
+    let source = input_of_type("crate::web::Signed");
+    for (sink, expected) in [
+        (method("run").after("crate::db::Cmd::new"), 3),
+        // We cannot tell what `quiet` gives back.
+        (call("crate::db::Cmd::run"), 2),
+    ] {
+        let taint = Taint::new().source(source.clone()).sink(sink.arg(0));
+        let outcome = find_routes(&project, &taint, false);
+        assert_eq!(outcome.routes.len(), expected, "{taint:?}");
+        assert_eq!(outcome.unused, [], "{taint:?}");
+    }
+}
+
+#[test]
+fn an_argument_can_be_the_receiver() {
+    let sink = |argument| Taint::new().source(web_request_params()).sink(argument);
+    let count = |taint: &Taint| count(taint, "p.name.run(1); x.run(&p.name);");
+    assert_eq!(count(&sink(method("run").receiver())), 1);
+    assert_eq!(count(&sink(method("run").arg(0))), 1);
+    assert_eq!(count(&sink(method("run").into())), 1);
+}
+
+#[test]
+fn a_check_can_be_about_one_argument() {
+    let body = "if can_read(&p.id, &p.name) { sqlx::query(&p.id); sqlx::query(&p.name); }";
+    let taint = |check| {
+        let sql = Taint::new().source(web_request_params());
+        sql.sink(call("sqlx::query").arg(0)).trusted_check(check)
+    };
+    assert_eq!(count(&taint(call("can_read").into()), body), 0);
+    assert_eq!(count(&taint(call("can_read").arg(1)), body), 1);
+}
+
+#[test]
+fn a_method_of_an_unknown_type_is_a_guess() {
+    let guesses = |body: &str| {
+        let code = format!("use std::collections::HashMap; fn f(Query(p): Query<P>, {body} }}");
+        let (_, outcome) = look(&sql(), &code);
+        let routes = outcome.routes.iter();
+        let guesses = routes.map(|way| way.stops.iter().any(|stop| stop.guess.is_some()));
+        guesses.collect::<Vec<bool>>()
+    };
+    let known = "map: HashMap<String, String>) { sqlx::query(map.get(&p.name));";
+    assert_eq!(guesses(known), []);
+    let other = "repo: Arc<Repo>) { sqlx::query(repo.get(&p.name));";
+    assert_eq!(guesses(other), [true]);
+    let no_type = "x: X) { let y = x.y(); sqlx::query(y.get(&p.name));";
+    assert_eq!(guesses(no_type), []);
+}
+
+#[test]
+fn a_function_with_too_many_sinks_is_listed() {
+    let sinks = "sqlx::query(x);".repeat(250);
+    let code = format!("fn f(Query(p): Query<P>) {{ g(&p.name); }} fn g(x: &str) {{ {sinks} }}");
+    let (_, outcome) = look(&sql(), &code);
+    assert_eq!((outcome.routes.len(), outcome.skipped.len()), (200, 1));
 }
 
 #[test]

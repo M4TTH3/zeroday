@@ -8,7 +8,7 @@ use std::time::Duration;
 use tree_sitter::Node;
 use zeroday_ast::{Kind, Literal, Marks, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 
-use crate::parser::{Next, Parser, RUST, child, children, is_comment, walk};
+use crate::parser::{Next, Parser, RUST, child, children, is_comment, is_only_brackets, walk};
 
 /// How deep code can be nested. Real code stays below 130 levels, and going
 /// much deeper would overflow the stack.
@@ -568,6 +568,10 @@ impl<'s> Translator<'s> {
                     None => return self.missing(node),
                 }
             }
+            // The brackets in `&(dyn A + Send)` mean nothing.
+            "tuple_type" if is_only_brackets(node) => {
+                return self.any(children(node)[0]);
+            }
             "let_declaration" => Kind::Let {
                 pattern: match node.child_by_field_name("alternative") {
                     Some(_) => self.pattern_field(node, "pattern"),
@@ -1020,10 +1024,7 @@ impl<'s> Translator<'s> {
                 None => Vec::new(),
             },
             // The brackets in `<(Cache)>::show` mean nothing.
-            "tuple_type" if !self.text(node).contains(',') => match children(node).first() {
-                Some(&inner) => return self.path(inner),
-                None => Vec::new(),
-            },
+            "tuple_type" if is_only_brackets(node) => return self.path(children(node)[0]),
             // `<Cache as Show>::show` is called `Show::show`.
             "qualified_type" => {
                 let (segments, inner) = match node.child_by_field_name("alias") {

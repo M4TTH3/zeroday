@@ -17,7 +17,7 @@ From the top of the repo:
 cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out
 ```
 
-This scans the code of these rules too.
+This runs the rules listed in `src/main.rs`, and scans the code of the rules too.
 
 ## Add a rule
 

@@ -127,6 +127,25 @@ impl Tree {
         &self.extras[self.node(id).extra as usize]
     }
 
+    /// Whether it has an attribute such as `#[cfg(unix)]`, so that it is not
+    /// always compiled.
+    pub fn is_conditional(&self, id: NodeId) -> bool {
+        self.extra(id).iter().any(|&extra| self.is_condition(extra))
+    }
+
+    /// Whether this is an attribute such as `#[cfg(unix)]`.
+    pub(crate) fn is_condition(&self, id: NodeId) -> bool {
+        let text = |id: NodeId| self.text(self.node(id).span);
+        match self.kind(id) {
+            Kind::Attribute { path, .. } => match text(*path) {
+                "cfg" => true,
+                "cfg_attr" => text(id).contains("cfg("),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// The words in front of a definition.
     pub fn marks(&self, id: NodeId) -> Marks {
         self.marks.get(&id).copied().unwrap_or_default()

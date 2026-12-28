@@ -21,7 +21,8 @@
 //! 5. `issue` gives each finding a steady ID.
 //! 6. `output` writes the results.
 //!
-//! `scan` does all but the first and the last. `questions` and `fix` try out rules, and are not part of a scan.
+//! `scan` does all but the first and the last. `questions` and `fix` try out
+//! rules, and are not part of a scan.
 
 mod check;
 mod cli;

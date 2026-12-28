@@ -74,6 +74,8 @@ pub struct Project {
     /// What `crate` can mean.
     roots: HashSet<String>,
     definitions: HashMap<String, Vec<Place>>,
+    /// Every `macro_rules`, by its name.
+    macros: HashMap<String, Vec<Place>>,
     calls: Calls,
 }
 
@@ -129,6 +131,7 @@ impl Project {
         }
 
         let mut definitions: HashMap<String, Vec<Place>> = HashMap::new();
+        let mut macros: HashMap<String, Vec<Place>> = HashMap::new();
         for (index, file) in files.iter_mut().enumerate() {
             if file.names.too_many {
                 file.unread.push(Unread {
@@ -136,11 +139,22 @@ impl Project {
                     why: Why::TooManyNames,
                 });
             }
+            let at = |node| Place {
+                file: FileId::new(index),
+                node,
+            };
+            for &node in file.names.macros() {
+                // It starts with `macro_rules! name`.
+                let tokens = file.tree.tokens(file.tree.node(node).span).iter();
+                let mut words = tokens.map(|&token| file.tree.text(token));
+                if let Some(name) =
+                    words.find(|word| !matches!(*word, "macro_rules!" | "macro_rules" | "!"))
+                {
+                    macros.entry(name.to_owned()).or_default().push(at(node));
+                }
+            }
             for &node in file.names.definitions() {
-                let place = Place {
-                    file: FileId::new(index),
-                    node,
-                };
+                let place = at(node);
                 for name in file.names.globals(node) {
                     definitions.entry(name.clone()).or_default().push(place);
                 }
@@ -152,6 +166,7 @@ impl Project {
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
             files,
             definitions,
+            macros,
             calls: Calls::default(),
         };
         project.calls = Calls::of(&project);
@@ -182,6 +197,25 @@ impl Project {
     /// example one for each operating system.
     pub fn defined(&self, full_name: &str) -> &[Place] {
         self.definitions.get(full_name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every `macro_rules` in the project with this name.
+    pub fn macros(&self, name: &str) -> &[Place] {
+        self.macros.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every name of a `macro_rules` in the project, with where it is defined.
+    pub fn all_macros(&self) -> impl Iterator<Item = (&str, &[Place])> {
+        let macros = self.macros.iter();
+        macros.map(|(name, places)| (name.as_str(), places.as_slice()))
+    }
+
+    /// Whether a full name is for something in one of the project's own packages.
+    pub fn is_own(&self, full_name: &str) -> bool {
+        let ends = full_name.match_indices("::").map(|(end, _)| end);
+        // `my_app::bin::tool` is the longest one there is.
+        let mut packages = ends.take(3).map(|end| &full_name[..end]);
+        packages.any(|name| name == NO_PACKAGE || self.roots.contains(name))
     }
 
     /// The full names a call, macro, definition or name may have, such as
@@ -215,10 +249,12 @@ impl Project {
 
     /// Whether a full name ends with `wanted`, so `sqlx::query` is found by
     /// `query` and `sqlx::query`. A `wanted` that starts with `crate` has to
-    /// match a whole name in one of the project's own packages.
+    /// match a whole name in one of the project's own packages, and `std` is
+    /// always the real one.
     pub fn name_ends_with(&self, full_name: &str, wanted: &str) -> bool {
         match self.own_name(full_name, wanted) {
             Some((name, wanted)) => name == wanted,
+            None if wanted.starts_with("std::") => full_name == wanted,
             None => match full_name.strip_suffix(wanted) {
                 Some(before) => before.is_empty() || before.ends_with("::"),
                 None => false,

@@ -104,13 +104,13 @@ impl Triage<'_> {
         for (number, answers) in numbers.into_iter().zip(asked.answers) {
             let case = cases[number];
             let answers = answers.unwrap_or_default();
+            // It cannot dismiss what it did not see.
+            let trust = match case.finding.has_others() {
+                true => Trust::Trial,
+                false => case.trust,
+            };
             verdicts[number] = Verdict {
-                status: verdict::status(
-                    case.finding.questions(),
-                    &answers,
-                    case.limits,
-                    case.trust,
-                ),
+                status: verdict::status(case.finding.questions(), &answers, case.limits, trust),
                 answers,
             };
         }

@@ -143,9 +143,12 @@ impl Translator<'_> {
 
         let is_matches = self.source(name).ends_with("matches");
         let as_match = if is_matches { pattern_test(body) } else { None };
+        // `vec![0; 3]` is a list, and also fine as two lines of code.
+        let is_list = self.source(name).ends_with("vec");
         let attempts = [
             as_match,
             Some(("m(", body.to_owned(), ");")),
+            is_list.then(|| ("[", body.to_owned(), "];")),
             Some(("{", body.to_owned(), "}")),
         ];
         let mut best: Option<(Parsed, i64)> = None;

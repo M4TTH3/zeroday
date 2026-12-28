@@ -27,14 +27,88 @@ This runs the built in rules:
 |---|---|
 | `sql-injection` | Text from a web request that becomes part of a SQL command |
 | `path-traversal` | A file whose path comes from a web request |
-| `command-injection` | Text from a web request that ends up in a command |
+| `command-injection` | Text from a web request in a command that the server runs |
 | `unwrap` | Every `unwrap()`, as an example of a simple rule |
 
-The first three know web frameworks such as axum, actix-web and rocket, and databases such as sqlx, diesel and rusqlite.
+The first three know web frameworks such as axum, actix-web and rocket, and database libraries such as sqlx, diesel and rusqlite.
+
+They also ask an AI model which findings are false alarms. Without a [key](#ask-the-ai-model), most of their issues are `untriaged`. With one, they become `open` or `needs_review`. These rules are new, so the model cannot dismiss anything for them yet.
+
+## What you get
+
+```text
+zeroday-out/
+  manifest.json    the summary, with a list of all issues
+  issues/          one file for each issue
+```
+
+An issue looks like this:
+
+```json
+{
+  "id": "unwrap-8532686e68d7d37f9cf8d29e39d283bf",
+  "rule": "unwrap",
+  "message": "unwrap panics if the value is None or Err",
+  "path": "src/main.rs",
+  "line": 9,
+  "function": "Cache::show",
+  "code": "self.get(id).unwrap()",
+  "status": "open"
+}
+```
+
+- `id` comes from the rule, the file, the function name and the reported code. If a route goes through several functions, the first one and the call in it that leads to the issue count too. It stays the same when the code moves in its file, and when only comments or formatting change.
+- `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
+- `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said. A step has a `path`, `line` and `code`, and sometimes a `note`, for example if zeroday had to guess.
+
+| Status | Meaning |
+|---|---|
+| `open` | Should be fixed |
+| `untriaged` | The rule has a question, but nobody answered it, or the code was too long to send. Treat it as open |
+| `needs_review` | Somebody should look. The model was not sure, or it may not dismiss this. That is so for a rule on trial, and if data can also get there in ways the model did not see |
+| `dismissed` | A false alarm |
+
+## What is scanned
+
+In a git repo, every `.rs` file that git tracks, and new ones it does not ignore. Elsewhere, every `.rs` file outside of hidden folders and build output.
+
+- **Test code**, which includes the folders `tests`, `benches` and `examples`, is read, but issues in it are dropped unless a rule asks for them. The manifest counts them as `skipped_in_tests`.
+- **Macros** such as `println!("{}", x.unwrap())` are read too, if what is inside looks like normal Rust.
+- **Anything that was not fully read** is listed in the manifest under `problems`. This includes broken code, links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through.
+
+## In CI
+
+With your own rules, run this from the top of your repo:
+
+```bash
+cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out --fail-on open
+```
+
+CI needs a copy of zeroday at the path in `zeroday/Cargo.toml`, and `ZERODAY_API_KEY`. Without the key, issues with a question are `untriaged`, and `--fail-on open` fails on them.
+
+With only the built in rules, `zeroday scan . --out zeroday-out --fail-on open` is enough. It also fails on every `unwrap()`.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Passed. Without `--fail-on`, issues do not fail a scan |
+| 1 | `--fail-on` found something |
+| 2 | An error, such as a rule that crashed. Do not trust the results |
+
+`--fail-on open` also counts `untriaged`, and `--fail-on needs_review` counts all three. Code that could not be read does not fail a scan, so look at `problems` if you scan code you do not trust.
+
+## What leaves your machine
+
+Nothing, unless you set a key. Then this goes to OpenRouter for each issue with a question:
+
+- the question and the reported code
+- the function around it and the constants it uses, without comments. If the issue has a route, every function it shows
+- outside of functions the whole item, such as an `impl` block. For plain text, the 20 lines above and below
+
+Text that looks like a password or key is replaced first, in the results too. With `scan --no-triage` nothing is sent. `check-rule` and `check-questions` ask the model too.
 
 ## Write your own rules
 
-Copy the [template](template) into your repo as a folder called `zeroday` and follow its README. Your rules are compiled into your own copy of the scanner.
+Copy the [template](template) into your repo as a folder called `zeroday` and follow its README. Your rules are compiled into your own copy of the scanner. The list in its `src/main.rs` says which rules run, and you can remove the built in ones there.
 
 A rule is a small Rust type. This one says that only `src/payments` may use Stripe:
 
@@ -60,7 +134,7 @@ impl Plugin for StripeInPayments {
 
 A rule can look at calls, imports, names, types, recursion, and plain text in any file. `cargo doc --open -p zeroday-sdk` shows everything.
 
-## Follow data
+### Follow data
 
 A rule can follow data from where it comes in to where it does harm, through all functions of the project:
 
@@ -73,17 +147,20 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
         .sink(call("sqlx::query").arg(0))
         .cleaned_by(parse_to_number());
     for route in cx.taint(sql) {
-        out.report(route.sink(), "text from a request becomes part of a SQL command")
-            .route(&route);
+        out.report_route(&route, "text from a request becomes part of a SQL command");
     }
 }
 ```
 
 The issue then lists each step on the way. If data goes into a function that zeroday cannot read, it guesses that the data comes out again, and the step says so.
 
-This finds more than there is, on purpose. It does not see that a check makes a value safe, which is a good question for the AI model. A rule can also describe its own functions, with `.cleaned_by(call("crate::escape"))` or `.trusted_check("crate::is_allowed")`. A wrong description hides bugs, so the manifest lists them, and `scan --strict` ignores them.
+It reports too much on purpose. For example, it does not notice when a check makes a value safe. That is a good question for the AI model.
 
-## Ask the AI model
+It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name. With more than 16 of them it looks into none, and `problems` says so.
+
+You can also say what your own functions do, with `.cleaned_by(call("crate::escape"))` or `.trusted_check("crate::is_allowed")`. If that is wrong, it hides bugs. So the manifest lists these settings, and `scan --strict` ignores them.
+
+### Ask the AI model
 
 Some false alarms need judgment. A rule can add a question to what it reports:
 
@@ -102,104 +179,10 @@ It answers with a number from 0 for no to 1 for yes. At 0.8 or more the issue ab
 
 A bad question could hide a real bug, so a new rule is **on trial** and cannot dismiss anything. To trust it, give it examples of real bugs and safe code, try them with `check-questions`, and return `Trust::Trusted` from `trust`. The [rule guide](template/.claude/skills/write-zeroday-rule/SKILL.md) shows how.
 
-**What is sent:** the question, the reported code, the function around it and the constants it uses, without comments. If the issue has a route, it is every function on the way. Outside of functions it is the whole item, such as an `impl` block. For plain text, it is the 20 lines above and below. Text that looks like a password or key is replaced first, in the results too. Nothing is sent with `--no-triage`, without a key, or for rules without questions.
-
-Answers are saved in `~/.cache/zeroday` until nobody used them for 30 days. A question is only asked again if the question, the model or the code changes. Comments and formatting do not count.
+Answers are saved in `~/.cache/zeroday`, and deleted after 30 days without use. A question is only asked again if the question, the model or the code changes. Comments and formatting do not count.
 
 `ZERODAY_MODEL` picks another version of the model, and `ZERODAY_API_URL` another address. The limits above were tested with `typesafe/jev-1.16`.
 
-## What you get
-
-```text
-zeroday-out/
-  manifest.json    the summary, with a list of all issues
-  issues/          one file for each issue
-```
-
-An issue looks like this:
-
-```json
-{
-  "id": "unwrap-8532686e68d7d37f9cf8d29e39d283bf",
-  "rule": "unwrap",
-  "message": "unwrap panics if the value is None or Err",
-  "path": "src/main.rs",
-  "line": 9,
-  "function": "Cache::show",
-  "code": "self.get(id).unwrap()",
-  "status": "open"
-}
-```
-
-- `id` comes from the rule, the file, the function name, the reported code, and the function where the route starts. It stays the same when the code moves in its file, and when only comments or formatting change.
-- `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
-- `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said.
-
-| Status | Meaning |
-|---|---|
-| `open` | Should be fixed |
-| `untriaged` | The rule has a question, but nobody answered it, or the code was too long to send. Treat it as open |
-| `needs_review` | Somebody should look. The model was not sure, or a rule on trial would have dismissed it |
-| `dismissed` | A false alarm |
-
-## What is scanned
-
-In a git repo, every `.rs` file that git tracks, and new ones it does not ignore. Elsewhere, every `.rs` file outside of hidden folders and build output.
-
-- **Test code**, which includes the folders `tests`, `benches` and `examples`, is read, but issues in it are dropped unless a rule asks for them. The manifest counts them as `skipped_in_tests`.
-- **Macros** such as `println!("{}", x.unwrap())` are read too, if what is inside looks like normal Rust.
-- **Anything that was not fully read** is listed in the manifest under `problems`. This includes broken code, links, files over 5 MB and git repos inside the repo.
-
-## In CI
-
-With your own rules, run this from the top of your repo:
-
-```bash
-cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out --fail-on open
-```
-
-CI needs a copy of zeroday at the path in `zeroday/Cargo.toml`, and `ZERODAY_API_KEY`. Without the key, issues with a question are `untriaged`, and `--fail-on open` fails on them.
-
-| Exit code | Meaning |
-|---|---|
-| 0 | Passed. Without `--fail-on`, issues do not fail a scan |
-| 1 | `--fail-on` found something |
-| 2 | An error, such as a rule that crashed. Do not trust the results |
-
-`--fail-on open` also counts `untriaged`, and `--fail-on needs_review` counts all three. Code that could not be read does not fail a scan, so look at `problems` if you scan code you do not trust.
-
 ## Working on zeroday
 
-| Folder | What it does |
-|---|---|
-| `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
-| `crates/zeroday-rust` | Turns Rust code into that tree |
-| `crates/zeroday-flow` | Follows data through functions |
-| `crates/zeroday-sdk` | What rules are written with |
-| `crates/zeroday-triage` | Asks the AI model, and saves its answers |
-| `crates/zeroday` | The program: finds files, runs rules, writes results |
-| `crates/system-tests` | Runs the whole program on small repos, with a fake AI model |
-
-```bash
-cargo test
-```
-
-Many system tests scan a small repo from `crates/system-tests/tests/fixtures`, where a note says what should be found on that line:
-
-```rust,ignore
-id.unwrap() // expect: unwrap
-```
-
-A missing issue fails the test, and so does one without a note. A `// route: sql-injection` marks the lines on the way to an issue. If you change the output on purpose, save a new copy and look at the diff:
-
-```bash
-UPDATE_SNAPSHOTS=1 cargo test output_format
-```
-
-After a change to what the model gets to see, try the real one on 55 small examples. This needs a key and costs less than a cent:
-
-```bash
-RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests -- check-questions
-```
-
-`cargo run -p zeroday -- check-questions` does the same for the built in rules.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how the code is laid out and tested.

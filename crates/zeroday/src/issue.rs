@@ -38,7 +38,7 @@ pub struct RouteStep {
     path: String,
     line: usize,
     code: String,
-    /// What we had to guess.
+    /// What there is to say about this step, such as a guess.
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
 }
@@ -57,9 +57,10 @@ impl From<&Step> for RouteStep {
 /// Turns findings into issues. Each finding comes with the number of its rule,
 /// and `verdicts` has what we think of each.
 ///
-/// An ID is made from the rule, file, function and code, and from the function
-/// where its route starts if that is another one. It leaves out the line number, so an old issue does not look new when code above it changes. Copies
-/// of the same code in one function are numbered, so each gets its own ID.
+/// An ID is made from the rule, file, function and code. If a route goes through
+/// several functions, the first one and the call that leaves it count too. The
+/// line number is left out, so an issue keeps its ID when code above it changes.
+/// Copies of the same code in one function are numbered, so each gets its own ID.
 pub fn give_ids(
     rules: &[Rule],
     findings: Vec<(usize, Finding)>,
@@ -82,10 +83,9 @@ pub fn give_ids(
                 finding.function(),
                 finding.signature(),
             ];
-            let start = finding.steps().first();
-            let start = start.map(|step| [step.path(), step.function()]);
-            let own = [finding.path(), finding.function()];
-            parts.extend(start.filter(|start| *start != own).into_iter().flatten());
+            if let Some(entry) = finding.entry() {
+                parts.extend([entry.path(), entry.function(), entry.signature()]);
+            }
             let copy = seen.entry(hash(&parts)).or_default();
             *copy += 1;
             let hash = hash(&[&parts[..], &[&copy.to_string()]].concat());

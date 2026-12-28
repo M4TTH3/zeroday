@@ -14,10 +14,14 @@ pub struct RuleRun {
 pub struct Notes {
     /// Settings that can hide a bug.
     pub settings: BTreeSet<String>,
-    /// Settings for a function that nobody calls, and the function.
+    /// Settings with a name from the project that nobody uses, and the name.
     pub unused: BTreeSet<(&'static str, &'static str)>,
-    /// The path and line of each function that is too long to follow.
+    /// The path and line of each function with too much in it.
     pub too_long: BTreeSet<(String, usize)>,
+    /// Names that too many functions have to follow data into each of them.
+    pub common_names: BTreeSet<String>,
+    /// Whether there were too many routes to keep all of them.
+    pub is_cut: bool,
 }
 
 impl RuleRun {

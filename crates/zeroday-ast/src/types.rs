@@ -20,6 +20,26 @@ pub struct Type {
 
 const UNKNOWN: &str = "unknown";
 
+/// The name of `(A, B)`.
+pub const TUPLE: &str = "tuple";
+
+/// Types that hold one value, and give it away with `x.0` or `x.into_inner()`.
+const WRAPPERS: &[&str] = &[
+    "Data",
+    "Extension",
+    "Form",
+    "Json",
+    "Path",
+    "Query",
+    "State",
+];
+
+/// Types that hold one value and lend it out, as in `list.lock()`.
+const LOCKS: &[&str] = &["Mutex", "RefCell", "RwLock"];
+
+/// What a lock gives. `x.lock()` and `x.lock().unwrap()` are the same for us.
+const GUARD: &str = "MutexGuard";
+
 impl Type {
     fn plain(name: &str) -> Self {
         Type {
@@ -28,7 +48,8 @@ impl Type {
         }
     }
 
-    fn is_known(&self) -> bool {
+    /// Whether we can tell what it is.
+    pub fn is_known(&self) -> bool {
         self.name != UNKNOWN
     }
 
@@ -38,15 +59,26 @@ impl Type {
     }
 
     /// This type, and what it points to, so `Arc<Store>` also gives `Store`.
-    fn with_target(&self) -> impl Iterator<Item = &Type> {
+    pub fn with_target(&self) -> impl Iterator<Item = &Type> {
         std::iter::successors(Some(self), |ty| {
-            let is_pointer = ty.is_one_of(&["Box", "Rc", "Arc"]);
+            let is_pointer = ty.is_one_of(&["Arc", "Box", "Rc", GUARD]) || ty.is_one_of(WRAPPERS);
             is_pointer.then(|| ty.args.first()).flatten()
         })
     }
 
+    /// One part of a tuple, by number.
+    fn part(mut self, number: usize) -> Option<Type> {
+        let is_it = self.name == TUPLE && number < self.args.len();
+        is_it
+            .then(|| self.args.swap_remove(number))
+            .filter(Type::is_known)
+    }
+
     /// The `T` of an `Option<T>` or `Result<T, E>`.
     fn inside(self) -> Option<Type> {
+        if self.name == GUARD {
+            return Some(self);
+        }
         self.is_one_of(&["Option", "Result"])
             .then(|| self.args.into_iter().next())
             .flatten()
@@ -87,7 +119,18 @@ impl Project {
         };
         let method = file.tree.text(*method);
         let mut names = Vec::new();
-        for ty in ty.with_target().filter(|ty| ty.is_known()) {
+        // The `T` of `fn save<T: Store>(store: T)` can be any type.
+        let is_generic = |ty: &Type| {
+            let mut around = file.tree.around(call.node);
+            around.any(|id| {
+                let mut generics = file.tree.generics(id).iter();
+                generics.any(|&name| file.tree.text(name) == ty.name)
+            })
+        };
+        for ty in ty
+            .with_target()
+            .filter(|ty| ty.is_known() && !is_generic(ty))
+        {
             let name = format!("{}::{method}", ty.name);
             // A type hides what it points to, so the first one that has the
             // method is it. Cloning an `Rc` never clones what is in it.
@@ -146,10 +189,17 @@ impl Search<'_> {
             Kind::Literal(Literal::Bool) => Some(Type::plain("bool")),
             Kind::Literal(Literal::Char) => Some(Type::plain("char")),
             Kind::Path { .. } | Kind::Binding { .. } => {
-                self.variable(place, file.names.variable(place.node)?)
+                let variable = file.names.variable(place.node)?;
+                let ty = self.variable(place, variable)?;
+                let mut others = std::iter::successors(Some(variable), |&variable| {
+                    file.names.otherwise(variable)
+                });
+                let is_same = |other| self.variable(place, other).as_ref() == Some(&ty);
+                others.all(is_same).then_some(ty)
             }
             Kind::Borrow { value, .. } => self.value(at(*value)),
-            // An `async fn` has the type in it. A variable has it wrapped.
+            // `load().await` has the type that `async fn load` names. We do not look
+            // further for a variable that holds the call.
             Kind::Await { value } => match file.tree.kind(*value) {
                 Kind::Call { .. } | Kind::MethodCall { .. } => self.value(at(*value)),
                 _ => None,
@@ -163,29 +213,61 @@ impl Search<'_> {
             Kind::Field { of, name } => {
                 let owner = self.value(at(*of))?;
                 let name = file.tree.text(*name);
-                owner.with_target().find_map(|ty| self.field(ty, name))
+                owner.with_target().find_map(|ty| match name {
+                    "0" if self.is_wrapper(ty) => ty.args.first().cloned(),
+                    _ if ty.name == TUPLE => ty.clone().part(name.parse().ok()?),
+                    _ => self.field(ty, name),
+                })
             }
             Kind::Call { callee, .. } => self.result(file.names.globals(*callee)),
-            Kind::MethodCall {
-                receiver,
-                method,
-                types,
-                ..
-            } => match (file.tree.text(*method), &types[..]) {
-                // `parse` gives a `Result`, which `?` and `unwrap` then open.
-                ("parse", [ty]) => Some(Type {
-                    name: "Result".to_owned(),
-                    args: vec![self.written(at(*ty))?],
-                }),
-                ("unwrap" | "expect" | "unwrap_or" | "unwrap_or_default", _) => {
-                    self.value(at(*receiver))?.inside()
-                }
-                ("clone", _) => self
-                    .result(file.names.globals(place.node))
-                    .or_else(|| self.value(at(*receiver))),
-                _ => self.result(file.names.globals(place.node)),
-            },
+            Kind::MethodCall { receiver, .. } => self.method(place, at(*receiver)),
             _ => None,
+        }
+    }
+
+    /// The type that a method gives.
+    fn method(&self, call: Place, receiver: Place) -> Option<Type> {
+        let file = self.project.file(call.file);
+        let Kind::MethodCall { method, types, .. } = file.tree.kind(call.node) else {
+            return None;
+        };
+        // For a method of the project, that is what it says.
+        let result = || self.result(file.names.globals(call.node));
+        match (file.tree.text(*method), &types[..]) {
+            ("into_inner", _) => {
+                let owner = self.value(receiver)?;
+                let is_it = self.is_wrapper(&owner);
+                is_it.then(|| owner.args.into_iter().next()).flatten()
+            }
+            (
+                "blocking_lock" | "blocking_read" | "blocking_write" | "borrow" | "borrow_mut"
+                | "lock" | "read" | "try_lock" | "write",
+                _,
+            ) => {
+                let owner = self.value(receiver)?;
+                let mut types = owner.with_target();
+                match types.find(|ty| ty.is_one_of(LOCKS)) {
+                    Some(lock) => Some(Type {
+                        name: GUARD.to_owned(),
+                        args: lock.args.clone(),
+                    }),
+                    None => result(),
+                }
+            }
+            ("as_deref" | "as_deref_mut" | "as_mut" | "as_ref", _) => {
+                let owner = self.value(receiver)?;
+                owner.is_one_of(&["Option", "Result"]).then_some(owner)
+            }
+            // `parse` gives a `Result`, which `?` and `unwrap` then open.
+            ("parse", [ty]) => Some(Type {
+                name: "Result".to_owned(),
+                args: vec![self.written(Place { node: *ty, ..call })?],
+            }),
+            ("unwrap" | "expect" | "unwrap_or" | "unwrap_or_default", _) => {
+                self.value(receiver)?.inside()
+            }
+            ("clone", _) => result().or_else(|| self.value(receiver)),
+            _ => result(),
         }
     }
 
@@ -193,16 +275,30 @@ impl Search<'_> {
     fn written(&self, place: Place) -> Option<Type> {
         self.step()?;
         let file = self.project.file(place.file);
-        let Kind::NamedType { types, .. } = file.tree.kind(place.node) else {
-            return None;
+        let types = match file.tree.kind(place.node) {
+            Kind::NamedType { types, .. } => types,
+            // For `impl Store + Send`, that is `Store`.
+            Kind::Other {
+                name: "bounded_type" | "dyn" | "impl",
+                children,
+            } => {
+                let node = *children.first()?;
+                return self.written(Place { node, ..place });
+            }
+            Kind::Other {
+                name: "tuple_type",
+                children,
+            } => {
+                return Some(Type {
+                    name: TUPLE.to_owned(),
+                    args: self.all_written(place, children),
+                });
+            }
+            _ => return None,
         };
         // After `use a::*` there can be several names. We cannot tell which.
         let name = self.project.only_name(file.names.globals(place.node))?;
-        let args = types.iter().map(|&node| {
-            let arg = self.written(Place { node, ..place });
-            arg.unwrap_or_else(|| Type::plain(UNKNOWN))
-        });
-        let args: Vec<Type> = args.collect();
+        let args = self.all_written(place, types);
         if let [Place { file, node }] = self.project.defined(name)[..]
             && let tree = &self.project.file(file).tree
             && let Kind::TypeAlias { ty, .. } = tree.kind(node)
@@ -214,6 +310,14 @@ impl Search<'_> {
             name: name.clone(),
             args,
         })
+    }
+
+    fn all_written(&self, place: Place, types: &[NodeId]) -> Vec<Type> {
+        let types = types.iter().map(|&node| {
+            let ty = self.written(Place { node, ..place });
+            ty.unwrap_or_else(|| Type::plain(UNKNOWN))
+        });
+        types.collect()
     }
 
     /// Replaces the `T` of `struct Page<T>` in a type that was written there.
@@ -237,6 +341,11 @@ impl Search<'_> {
         })
     }
 
+    /// Whether a type is one of [`WRAPPERS`], and not the project's own.
+    fn is_wrapper(&self, ty: &Type) -> bool {
+        ty.is_one_of(WRAPPERS) && self.project.defined(&ty.name).is_empty()
+    }
+
     /// For a case such as `Shape::Circle`, the type `Shape`.
     fn enum_of(&self, name: &str) -> Option<Type> {
         let (owner, case) = name.rsplit_once("::")?;
@@ -254,7 +363,8 @@ impl Search<'_> {
         parts.iter().any(is_it).then(|| Type::plain(owner))
     }
 
-    /// The type of a field, if the type it is in is part of the project.
+    /// The type of a field, if the type it is in is part of the project. `None` if
+    /// it depends on a `#[cfg]`.
     fn field(&self, owner: &Type, name: &str) -> Option<Type> {
         let [place] = self.project.defined(&owner.name)[..] else {
             return None;
@@ -264,7 +374,10 @@ impl Search<'_> {
             return None;
         };
         let number: Option<usize> = name.parse().ok();
-        let ty = parts.iter().enumerate().find_map(|(index, &part)| {
+        if number.is_some() && parts.iter().any(|&part| tree.is_conditional(part)) {
+            return None;
+        }
+        let mut types = parts.iter().enumerate().filter_map(|(index, &part)| {
             let Kind::FieldDef { name: own, ty } = tree.kind(part) else {
                 return None;
             };
@@ -273,7 +386,8 @@ impl Search<'_> {
                 None => number == Some(index),
             };
             is_it.then_some(*ty)
-        })?;
+        });
+        let ty = types.next().filter(|_| types.next().is_none())?;
         let ty = self.written(Place { node: ty, ..place })?;
         self.fill_in(ty, place, &owner.args)
     }
@@ -351,17 +465,18 @@ impl Search<'_> {
                 Kind::Pattern { .. } if matches!(file.tree.kind(inner), Kind::Named { .. }) => {
                     current
                 }
-                Kind::Pattern {
-                    path: Some(path),
-                    parts,
-                } => {
-                    let name = self.project.only_name(file.names.globals(*path))?;
+                Kind::Pattern { path, parts } => {
                     let index = parts.iter().position(|&part| part == inner)?;
                     let is_rest =
                         |&part: &NodeId| file.tree.text(file.tree.node(part).span) == "..";
                     if parts[..index].iter().any(is_rest) {
                         return None;
                     }
+                    let Some(path) = path else {
+                        current = current.part(index)?;
+                        continue;
+                    };
+                    let name = self.project.only_name(file.names.globals(*path))?;
                     let is_ours = !self.project.defined(name).is_empty();
                     match name.as_str() {
                         "Some" | "Ok" => current.inside()?,

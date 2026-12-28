@@ -22,6 +22,16 @@ fn new_file_is_scanned_before_git_add() {
 }
 
 #[test]
+fn a_git_setting_cannot_hide_a_file() {
+    let test = SystemTest::new().file("src/Main.rs", "");
+    test.git(&["add", "."]);
+    // With this, git thinks that both files are the same.
+    test.git(&["config", "core.ignoreCase", "true"]);
+    test.write("src/main.rs", ONE_UNWRAP);
+    assert_eq!(test.scan().issues().len(), 1);
+}
+
+#[test]
 fn ignored_file_is_skipped() {
     let test = SystemTest::new()
         .file(".gitignore", "generated.rs\n")

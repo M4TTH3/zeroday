@@ -1,5 +1,7 @@
 //! Rules that follow data. Each test scans one file of `tests/fixtures/taint`.
 
+use serde_json::Value;
+
 use crate::support::SystemTest;
 
 const BUILT_IN: &str = "sql-injection,path-traversal,command-injection";
@@ -136,6 +138,35 @@ fn jev_sees_every_function_on_the_route() {
     assert!(seen.contains(">>>sqlx::query(command)<<<"), "{seen}");
     let question = request["questions"]["fixed_list"].to_string();
     assert!(question.contains("every function"), "{question}");
+    let entry = request["state"]["entry"].as_str().unwrap();
+    assert_eq!(entry, "db.run(&q)");
+}
+
+#[test]
+fn jev_can_tell_calls_apart() {
+    let entries = |body: &str| {
+        let code = format!(
+            "fn f(Query(p): Query<P>) {{ let n = tidy(&p.name); {body} }}
+            fn tidy(n: &str) -> String {{ n.trim().to_owned() }}
+            fn load(n: &str) {{ sqlx::query(n); }}"
+        );
+        let test = SystemTest::new()
+            .rules(BUILT_IN)
+            .jev_answers("fixed_list", 0.5)
+            .file("src/lib.rs", &code);
+        assert_eq!(test.scan().issues().len(), 2);
+        let requests = test.jev_requests().into_iter();
+        let entries = requests.map(|request| request["state"]["entry"].to_string());
+        let mut entries: Vec<String> = entries.collect();
+        entries.sort();
+        entries
+    };
+    let different = entries("load(&n.replace('/', \"\")); load(&n);");
+    assert_eq!(different[0], r#""load(&n)""#);
+    assert_eq!(different[1], r#""load(&n.replace('/', \"\"))""#);
+    let same = entries("load(&n); load(&n);");
+    assert_eq!(same[0], r#""load(&n) // number 1 of 2 in this function""#);
+    assert_eq!(same[1], r#""load(&n) // number 2 of 2 in this function""#);
 }
 
 #[test]
@@ -172,21 +203,89 @@ fn a_function_that_is_too_long_is_listed() {
     let test = SystemTest::new()
         .rules("sql-normal,sql-precise")
         .file("src/lib.rs", &code);
-    let expected = "src/lib.rs has a function on line 2 that is too long to follow data in";
+    let expected = "src/lib.rs has too much code to follow all data through the function on line 2";
     assert_eq!(test.scan().problems(), [expected]);
+}
+
+#[test]
+fn data_goes_through_files() {
+    let test = SystemTest::fixture("own_names").rules("own-names");
+    let scan = test.scan();
+    scan.assert_expected();
+    assert!(scan.problems().is_empty(), "{:?}", scan.problems());
+}
+
+/// Jev would not see all functions on the way.
+#[test]
+fn a_route_with_a_gap_is_not_asked_about() {
+    let steps: String = (1..100)
+        .map(|n| format!("let a{n} = a{};\n", n - 1))
+        .collect();
+    let code = format!(
+        "use axum::extract::Query;
+        fn f(Query(a0): Query<P>) {{\n{steps}sqlx::query(&a99); }}"
+    );
+    let test = SystemTest::new()
+        .rules(BUILT_IN)
+        .file("src/lib.rs", &code)
+        .jev_answers("fixed_list", 0.95);
+    let issue = &test.scan().issues()[0];
+    assert_eq!(issue["status"], "untriaged");
+    let route = issue["route"].to_string();
+    assert!(
+        route.contains("Some steps before this one are left out."),
+        "{route}"
+    );
+    assert!(test.jev_requests().is_empty());
+}
+
+/// Both ways lead to the same sink, and the route shows one of them.
+#[test]
+fn jev_cannot_dismiss_a_way_it_does_not_see() {
+    let count = |body: &str| {
+        let code = format!(
+            "use axum::extract::Query;
+            fn f(Query(p): Query<P>) {{ {body} sqlx::query(&q); }}
+            fn first(s: &str) -> String {{ pick(s) }}
+            fn second(s: &str) -> String {{ s.to_owned() }}"
+        );
+        let test = SystemTest::new()
+            .rules("sql-list")
+            .file("src/lib.rs", &code)
+            .jev_answers("fixed_list", 0.95);
+        let issue = test.scan().issues().remove(0);
+        let question = test.jev_requests()[0]["questions"].to_string();
+        (issue["status"].to_string(), question)
+    };
+    let (status, question) = count("let q = first(&p.name);");
+    assert_eq!(status, "\"dismissed\"");
+    assert!(question.contains("every function"), "{question}");
+    let (status, question) = count("let q = if p.a { first(&p.name) } else { second(&p.name) };");
+    assert_eq!(status, "\"needs_review\"");
+    assert!(question.contains("There are other ways"), "{question}");
 }
 
 /// The ID has to say which one is meant, or a dismissal could hide the other.
 #[test]
 fn callers_of_one_sink_have_their_own_ids() {
     let save = "fn save(q: &str) { sqlx::query(q); }";
-    let one = "fn a(Query(p): Query<P>) { save(&p.name); }";
-    let two = "fn b(Query(p): Query<P>) { save(&p.name); }";
+    let one = "fn a(Query(p): Query<A>) { save(&p.name); }";
+    let two = "fn b(Query(p): Query<B>) { save(&p.name); }";
+    let more = "fn b(Query(p): Query<B>) { save(&p.sort); save(&p.name); }";
     let test = SystemTest::new().rules("sql-normal");
-    test.write("src/lib.rs", &format!("{two} {save}"));
-    let before = test.scan().ids();
-    test.write("src/lib.rs", &format!("{one} {two} {save}"));
-    let after = test.scan().ids();
-    assert_eq!(after.len(), 2);
-    assert!(after.contains(&before[0]), "{before:?} {after:?}");
+    // The ID of the issue in `b`, for one of its calls.
+    let id_of = |code: &str, call: &str| {
+        test.write("src/lib.rs", &format!("{code} {save}"));
+        let is_it = |issue: &&Value| {
+            let route = issue["route"].to_string();
+            route.contains(call) && route.contains("Query<B>")
+        };
+        let issues = test.scan().issues();
+        let issue = issues.iter().find(is_it).unwrap();
+        issue["id"].as_str().unwrap().to_owned()
+    };
+    let before = id_of(two, "save(&p.name)");
+    assert_eq!(id_of(&format!("{one} {two}"), "save(&p.name)"), before);
+    assert_eq!(id_of(more, "save(&p.name)"), before);
+    assert_ne!(id_of(more, "save(&p.sort)"), before);
 }

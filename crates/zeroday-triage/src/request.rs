@@ -17,10 +17,19 @@ pub type Answers = BTreeMap<String, f64>;
 fn explain(evidence: &Evidence) -> String {
     let state = &evidence.state;
     let mut text = String::new();
-    if evidence.has_route {
+    if evidence.has_others {
+        text += "`function` has the functions on one way to `matched`, in order. \
+                 There are other ways that it does not show. ";
+    } else if evidence.has_route {
         text += "`function` has every function on the way to `matched`, in order. ";
     }
-    if let Some(name) = state.keys().find(|name| **name != "matched") {
+    if state.contains_key("entry") {
+        text += "The call in `entry` leads there. ";
+    }
+    if let Some(name) = ["function", "nearby"]
+        .iter()
+        .find(|name| state.contains_key(*name))
+    {
         text += &format!("In `{name}`, the code in `matched` is between >>> and <<<. ");
     }
     if state.values().any(|code| code.contains("<hidden, ")) {

@@ -22,12 +22,12 @@ impl Plugin for PathTraversal {
             .source(web_request_params())
             .sink(call("std::fs::File::open").arg(0))
             .cleaned_by(parse_to_number())
-            // An uploaded file has a `file_name` too, and the visitor chose it.
+            // Only that of `Path`. An uploaded file also has a `file_name`, but
+            // the visitor chose that one.
             .cleaned_by(call("std::path::Path::file_name"))
             .cleaned_by(call("std::path::PathBuf::file_name"));
         for route in cx.taint(path) {
-            out.report(route.sink(), "the path of this file comes from a request")
-                .route(&route)
+            out.report_route(&route, "the path of this file comes from a request")
                 .dismiss_if_yes("stays_inside", STAYS_INSIDE);
         }
     }

@@ -1,20 +1,36 @@
-//! Follows values through functions.
+//! Follows untrusted data from where it comes in to where it does harm.
+//!
+//! 1. `taint` is what a rule asks for.
+//! 2. `build` cuts each function into a `graph` of simple steps.
+//! 3. `site` works out what each call means for the rule. `library` knows
+//!    common libraries, and `visitors` finds the inputs that a web framework
+//!    fills in.
+//! 4. `follow` takes the data through one function. `walk` decides which part of
+//!    the function comes next. `constants` knows what is `true` or `false` for
+//!    sure.
+//! 5. `run` does this for all functions, starting with those that call no
+//!    others.
+//! 6. `route` puts the steps together for the report.
+//!
+//! What callers have to know about a function is kept in a summary, such as
+//! "input 0 reaches the result". So it is not read again for each caller.
 
-mod ask;
 mod build;
+mod constants;
+mod follow;
 mod graph;
 mod library;
 mod route;
 mod run;
+mod shared;
 mod site;
 mod taint;
+mod visitors;
 mod walk;
 
-pub use ask::{
-    Argument, Cleaner, Function, Sink, Source, Taint, call, input_of_type, method, parse_to_number,
+pub use route::{Route, Stop};
+pub use run::{Outcome, find_routes};
+pub use taint::{
+    Argument, Cleaner, Function, Source, Taint, call, input_of_type, method, parse_to_number,
     web_request_params,
 };
-pub use graph::*;
-pub use route::{Stop, Way};
-pub use run::{Outcome, run};
-pub use walk::{Analysis, walk};

@@ -21,6 +21,8 @@
 //! }
 //! ```
 //!
+//! To follow data from one place to another, use [`ProjectCx::taint`].
+//!
 //! For anything the methods here do not cover, [`Code::kind`] gives direct
 //! access to the tree. [`Code::outline`] shows what the tree of some code looks
 //! like.
@@ -56,6 +58,6 @@ pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
 pub use zeroday_ast::{Kind, Literal, NodeId, Span, Type};
 pub use zeroday_flow::{
-    Argument, Cleaner, Function, Sink, Source, Taint, call, input_of_type, method, parse_to_number,
+    Argument, Cleaner, Function, Source, Taint, call, input_of_type, method, parse_to_number,
     web_request_params,
 };

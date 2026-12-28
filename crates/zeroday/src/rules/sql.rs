@@ -24,12 +24,8 @@ impl Plugin for SqlInjection {
             .sink(call("sqlx::query").arg(0))
             .cleaned_by(parse_to_number());
         for route in cx.taint(sql) {
-            out.report(
-                route.sink(),
-                "text from a request becomes part of a SQL command",
-            )
-            .route(&route)
-            .dismiss_if_yes("fixed_list", FIXED_LIST);
+            out.report_route(&route, "text from a request becomes part of a SQL command")
+                .dismiss_if_yes("fixed_list", FIXED_LIST);
         }
     }
 

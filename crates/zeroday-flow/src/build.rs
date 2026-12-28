@@ -1,22 +1,35 @@
 //! Cuts a function into simple steps.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::RangeInclusive;
 
-use zeroday_ast::{File, Kind, Literal, NodeId, Span, Tree, VariableId};
+use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId};
 
 use crate::graph::{Action, Arrow, Block, Call, Graph, Step, StepId, Test, Value, Var, Variable};
+use crate::library;
+use crate::shared::SharedTypes;
 
-/// How many steps a function can have. The longest ones in real code have about
-/// 20,000, and are written by programs.
+/// How many steps, and how many blocks, a function can have. The longest ones in
+/// real code have about 20,000 steps, and are written by programs.
 const MAX_STEPS: usize = 100_000;
 
-/// How often the code of a closure is put where the closure is called.
-const MAX_COPIES: usize = 10;
+/// The code of a closure is put wherever the closure is called, until there are
+/// this many steps. Closures in closures can make very long functions.
+const MAX_WITH_COPIES: usize = 50_000;
+
+/// How many variables one can point to.
+const MAX_TARGETS: usize = 20;
 
 impl Graph {
     /// Makes the graph of a function. Gives `None` if it is far too long.
-    pub fn of(file: &File, function: NodeId) -> Option<Graph> {
+    pub fn of(project: &Project, shared_types: &SharedTypes, function: Place) -> Option<Graph> {
+        let file_id = function.file;
+        let file = project.file(file_id);
+        let function = function.node;
         let mut builder = Builder {
+            project,
+            shared_types,
+            file_id,
             file,
             tree: &file.tree,
             steps: Vec::new(),
@@ -27,16 +40,23 @@ impl Graph {
             current: 0,
             exits: Vec::new(),
             closures: HashMap::new(),
+            functions: HashMap::new(),
+            late: Some(Vec::new()),
+            is_cut: false,
         };
-        let result = builder.new_value(function);
+        let result = builder.new_value();
         if let Kind::Function { params, body, .. } = file.tree.kind(function) {
+            // After `#[cfg(unix)] a: A`, an input can have two numbers.
+            let mut conditional = 0;
             for (number, &param) in params.iter().enumerate() {
-                builder.input(param, number);
+                builder.input(param, number - conditional..=number);
+                conditional += usize::from(file.tree.is_conditional(param));
             }
+            let last = builder.new_block();
             builder.exits.push(Exit {
                 label: None,
                 is_function: true,
-                leave: END,
+                leave: last,
                 again: None,
                 result,
             });
@@ -44,9 +64,12 @@ impl Graph {
                 let value = builder.value(*body);
                 builder.set(function, result, vec![value]);
             }
+            builder.go(last, None);
+            builder.current = last;
+            builder.run_late(0);
             builder.go(END, None);
         }
-        (builder.steps.len() <= MAX_STEPS).then(|| builder.finish(result))
+        (!builder.is_full()).then(|| builder.finish(result))
     }
 }
 
@@ -58,10 +81,15 @@ const END: usize = 1;
 struct Note {
     /// Whether it is declared with `mut`.
     is_mutable: bool,
-    /// Whether it is an input like `list: &mut Vec<u8>`.
-    is_reference: bool,
+    /// Whether it changes without `mut`, like a `Mutex`.
+    is_shared: bool,
+    /// Whether it is an input that the caller still has, such as
+    /// `list: &mut Vec<u8>`.
+    belongs_to_caller: bool,
     /// What it points to, as in `let r = &mut name`.
-    target: Option<Var>,
+    targets: Vec<Var>,
+    /// What it may be a part of, as in `let first = list.get_mut(0)`.
+    owner: Option<Var>,
 }
 
 /// Something that `break`, `continue`, `return` or `?` can leave.
@@ -76,16 +104,10 @@ struct Exit<'a> {
     result: Var,
 }
 
-/// A closure that was given a name, as in `let f = |x| x + 1`.
-#[derive(Clone, Copy)]
-struct Closure {
-    node: NodeId,
-    copies: usize,
-    /// Whether we are in it right now.
-    is_open: bool,
-}
-
 struct Builder<'a> {
+    project: &'a Project,
+    shared_types: &'a SharedTypes,
+    file_id: FileId,
     file: &'a File,
     tree: &'a Tree,
     steps: Vec<Step>,
@@ -96,7 +118,25 @@ struct Builder<'a> {
     blocks: Vec<Block>,
     current: usize,
     exits: Vec<Exit<'a>>,
-    closures: HashMap<Var, Closure>,
+    /// The closures a variable can be, as in `let f = |x| x + 1`. Empty while we
+    /// are in one of them.
+    closures: HashMap<Var, Vec<NodeId>>,
+    /// The functions a variable can be, as in `let run = sqlx::query`.
+    functions: HashMap<Var, Vec<NodeId>>,
+    /// Code that may run after what comes below it. `None` while we put that code
+    /// where it is run.
+    late: Option<Vec<Late<'a>>>,
+    is_cut: bool,
+}
+
+/// Code that a function starts, and that shares a value with what comes after it.
+/// In `spawn(async { rx.recv() }); tx.send(name);` that is the `async` block.
+#[derive(Clone)]
+enum Late<'a> {
+    /// The block, and what is in it.
+    Async(NodeId, &'a [NodeId]),
+    /// A closure, and what it gets.
+    Closure(NodeId, Value),
 }
 
 const FIXED: Value = Value::Fixed(None);
@@ -106,6 +146,12 @@ impl<'a> Builder<'a> {
 
     fn text(&self, span: Span) -> &'a str {
         self.tree.text(span)
+    }
+
+    /// The last name of what some code calls.
+    fn name_of(&self, node: NodeId) -> Option<&'a str> {
+        let name = self.tree.kind(self.tree.name_node(node)).name();
+        name.map(|name| self.text(name))
     }
 
     fn new_block(&mut self) -> usize {
@@ -135,33 +181,43 @@ impl<'a> Builder<'a> {
 
     fn step(&mut self, node: NodeId, action: Action) -> StepId {
         let id = StepId(self.steps.len() as u32);
-        // One more than allowed is enough to notice.
-        if self.steps.len() <= MAX_STEPS {
-            self.steps.push(Step { node, action });
-            self.blocks[self.current].steps.push(id);
-        }
+        self.steps.push(Step { node, action });
+        self.blocks[self.current].steps.push(id);
         id
     }
 
+    /// Whether there is too much to go on.
+    fn is_full(&self) -> bool {
+        self.steps.len() > MAX_STEPS || self.blocks.len() > MAX_STEPS
+    }
+
     fn set(&mut self, node: NodeId, var: Var, from: Vec<Value>) {
+        for &value in &from {
+            self.point(var, value);
+        }
         self.step(node, Action::Set(var, from));
+    }
+
+    fn add(&mut self, node: NodeId, var: Var, from: Value) {
+        self.point(var, from);
+        self.step(node, Action::Add(var, from));
     }
 
     // Variables
 
-    fn new_var(&mut self, node: NodeId, is_named: bool) -> Var {
+    fn new_var(&mut self, is_named: bool) -> Var {
         self.vars.push(Variable {
-            node,
             is_named,
             call: None,
+            is_seen_by_caller: false,
         });
         self.notes.push(Note::default());
         Var(self.vars.len() as u32 - 1)
     }
 
     /// A value that has no name.
-    fn new_value(&mut self, node: NodeId) -> Var {
-        self.new_var(node, false)
+    fn new_value(&mut self) -> Var {
+        self.new_var(false)
     }
 
     fn note(&mut self, var: Var) -> &mut Note {
@@ -173,10 +229,14 @@ impl<'a> Builder<'a> {
             return var;
         }
         let node = self.file.names.created_at(id);
-        let var = self.new_var(node, true);
+        // `#[cfg(unix)] let a = 1;` may or may not replace an older `a`.
+        let var = match self.file.names.otherwise(id) {
+            Some(old) => self.named(old),
+            None => self.new_var(true),
+        };
         self.known.insert(id, var);
         if let Kind::Binding { mutable, .. } = self.tree.kind(node) {
-            self.note(var).is_mutable = *mutable;
+            self.note(var).is_mutable |= *mutable;
         }
         var
     }
@@ -186,50 +246,196 @@ impl<'a> Builder<'a> {
         if parts.iter().all(|part| matches!(part, Value::Fixed(_))) {
             return FIXED;
         }
-        let var = self.new_value(node);
+        let var = self.new_value();
         self.set(node, var, parts);
         Value::In(var, node)
     }
 
+    /// Whether some code is `&mut name`, also as a pointer.
+    fn is_borrowed(&self, code: NodeId) -> bool {
+        match self.tree.kind(code) {
+            Kind::Cast { value, .. } => self.is_borrowed(*value),
+            Kind::Borrow { mutable, .. } => *mutable,
+            _ => false,
+        }
+    }
+
+    /// What a value lets others change, such as `name` for `&mut name`.
+    fn targets(&self, value: Value) -> Vec<Var> {
+        let Value::In(var, node) = value else {
+            return Vec::new();
+        };
+        if self.is_borrowed(node) {
+            return vec![var];
+        }
+        let note = &self.notes[var.0 as usize];
+        let own = note.is_shared.then_some(var);
+        note.targets.iter().copied().chain(own).collect()
+    }
+
+    /// The input or variable that a value without `&mut` is a reference to.
+    fn owner_of(&self, value: Value) -> Option<Var> {
+        let Value::In(var, _) = value else {
+            return None;
+        };
+        let is_input = self.notes[var.0 as usize].belongs_to_caller;
+        let owner = self.notes[var.0 as usize].owner;
+        owner.or(is_input.then_some(var))
+    }
+
+    /// Notes that a variable now has a value, so writing to it can change more.
+    fn point(&mut self, var: Var, value: Value) {
+        let targets = self.targets(value);
+        self.point_to(var, targets.clone());
+        let Value::In(from, node) = value else {
+            return;
+        };
+        // After `let b = a.clone()` for an `Arc<Mutex<A>>`, both are the same.
+        if self.name_of(node) == Some("clone") {
+            for target in targets {
+                if self.note(target).is_shared {
+                    self.point_to(target, vec![var]);
+                }
+            }
+        }
+        // `let mut copy = list.name()` can be changed without changing `list`.
+        let is_copy = self.vars[var.0 as usize].is_named
+            && self.note(var).is_mutable
+            && !self.is_a_part(value);
+        if from != var && !is_copy {
+            let owner = self.owner_of(value);
+            let own = &mut self.note(var).owner;
+            *own = owner.filter(|&owner| owner != var).or(*own);
+        }
+    }
+
+    /// Whether a value is still in what it came from, and not a copy.
+    fn is_a_part(&self, value: Value) -> bool {
+        let Value::In(_, mut node) = value else {
+            return false;
+        };
+        let mut has_method = false;
+        loop {
+            node = match self.tree.kind(node) {
+                Kind::MethodCall {
+                    receiver, method, ..
+                } => {
+                    let name = self.text(*method);
+                    if library::gives_a_part(name) {
+                        return true;
+                    }
+                    if !library::keeps_the_parts(name) {
+                        return false;
+                    }
+                    has_method = true;
+                    *receiver
+                }
+                Kind::Borrow { value, .. }
+                | Kind::OrReturn { value }
+                | Kind::Await { value }
+                | Kind::Cast { value, .. }
+                | Kind::Unary { value, .. } => *value,
+                _ => return !has_method,
+            };
+        }
+    }
+
+    fn point_to(&mut self, var: Var, targets: Vec<Var>) {
+        for target in targets {
+            let known = &mut self.notes[var.0 as usize].targets;
+            if target == var || known.contains(&target) {
+                continue;
+            }
+            match known.len() < MAX_TARGETS {
+                true => known.push(target),
+                false => self.is_cut = true,
+            }
+        }
+    }
+
     /// The variables that change if somebody writes to a value.
     fn behind(&mut self, value: Value, is_borrowed: bool) -> Vec<Var> {
-        const MAX_TARGETS: usize = 5;
-
         let Value::In(var, _) = value else {
             return Vec::new();
         };
-        let note = self.note(var).clone();
-        let is_direct = is_borrowed || note.is_mutable || note.is_reference;
+        let is_input = self.notes[var.0 as usize].belongs_to_caller;
+        let note = self.note(var);
+        let is_direct = is_borrowed || is_input || note.is_mutable || note.is_shared;
         let mut found: Vec<Var> = is_direct.then_some(var).into_iter().collect();
-        let mut target = note.target;
-        while let Some(var) = target.filter(|var| !found.contains(var))
-            && found.len() < MAX_TARGETS
-        {
-            found.push(var);
-            target = self.note(var).target;
+        let mut seen = BTreeSet::from([var]);
+        let mut todo = vec![var];
+        while let Some(var) = todo.pop() {
+            let note = &self.notes[var.0 as usize];
+            for &next in note.targets.iter().chain(&note.owner) {
+                if found.len() == MAX_TARGETS {
+                    self.is_cut = true;
+                    return found;
+                }
+                if seen.insert(next) {
+                    found.push(next);
+                    todo.push(next);
+                }
+            }
         }
         found
     }
 
     // Inputs and patterns
 
-    fn input(&mut self, param: NodeId, number: usize) {
-        let Kind::Param {
-            pattern, mutable, ..
-        } = *self.tree.kind(param)
-        else {
+    fn input(&mut self, param: NodeId, numbers: RangeInclusive<usize>) {
+        let Kind::Param { pattern, .. } = *self.tree.kind(param) else {
             return;
         };
         let var = match self.tree.kind(pattern) {
             Kind::Binding { inner: None, .. } => self.variable(pattern),
             _ => None,
         };
-        let input = var.unwrap_or_else(|| self.new_value(param));
-        self.note(input).is_reference = mutable;
-        self.step(param, Action::Input(input, number));
-        if var.is_none() {
-            self.bind(param, pattern, Value::In(input, param), None);
+        let input = var.unwrap_or_else(|| self.new_value());
+        let belongs_to_caller = self.belongs_to_caller(param);
+        self.note(input).belongs_to_caller = belongs_to_caller;
+        let value = var.map_or(param, |_| pattern);
+        self.vars[input.0 as usize].is_seen_by_caller =
+            belongs_to_caller || self.can_change_inside(value);
+        let is_sure = numbers.start() == numbers.end();
+        for number in numbers {
+            self.step(param, Action::Input(input, number));
         }
+        if !is_sure {
+            // It is not known to be `true` or `false`.
+            self.step(param, Action::Add(input, FIXED));
+        }
+        if var.is_none() {
+            self.bind(param, pattern, Value::In(input, param));
+        }
+    }
+
+    /// Whether a value has something like a `Mutex` in it.
+    fn can_change_inside(&self, value: NodeId) -> bool {
+        let place = Place {
+            file: self.file_id,
+            node: value,
+        };
+        self.shared_types.has(self.project, place)
+    }
+
+    /// Whether the caller can see what a function does to this input. That is so
+    /// for `&mut A`, `Option<&mut A>` and `&Mutex<A>`, and maybe for `impl Write`.
+    fn belongs_to_caller(&self, param: NodeId) -> bool {
+        let Kind::Param { ty, mutable, .. } = *self.tree.kind(param) else {
+            return false;
+        };
+        let Some(ty) = ty else {
+            return mutable;
+        };
+        let function = self.tree.around(param).next();
+        let generics = function.map_or(&[][..], |id| self.tree.generics(id));
+        let is_generic = |word: &str| generics.iter().any(|&name| self.text(name) == word);
+        let mut words = self.tree.tokens(self.tree.node(ty).span).iter();
+        mutable
+            || words.any(|&word| {
+                let word = self.text(word);
+                matches!(word, "mut" | "impl") || library::is_shared(word) || is_generic(word)
+            })
     }
 
     fn variable(&mut self, node: NodeId) -> Option<Var> {
@@ -238,31 +444,38 @@ impl<'a> Builder<'a> {
     }
 
     /// Puts a value into the variables of a pattern. `step` is the code that
-    /// does it, and `target` is what the value points to.
-    fn bind(&mut self, step: NodeId, pattern: NodeId, value: Value, target: Option<Var>) {
+    /// does it.
+    fn bind(&mut self, step: NodeId, pattern: NodeId, value: Value) {
         match self.tree.kind(pattern) {
-            Kind::Binding { inner, mutable, .. } => {
+            Kind::Binding { inner, .. } => {
                 if let Some(var) = self.variable(pattern) {
+                    if let Value::In(from, _) = value
+                        && self.is_ref_mut(pattern)
+                    {
+                        self.point_to(var, vec![from]);
+                    }
                     self.set(step, var, vec![value]);
-                    // A `mut` variable is changed itself, unless it is `&mut x`.
-                    let own = match value {
-                        Value::In(from, _) if !mutable => self.note(from).target,
-                        _ => None,
-                    };
-                    self.note(var).target = target.or(own).filter(|&to| to != var);
                 }
                 if let Some(inner) = inner {
-                    self.bind(step, *inner, value, target);
+                    self.bind(step, *inner, value);
                 }
             }
             Kind::Pattern { parts, .. } | Kind::AnyOf { options: parts } => {
                 for &part in parts {
-                    self.bind(step, part, value, target);
+                    self.bind(step, part, value);
                 }
             }
-            Kind::Named { value: part, .. } => self.bind(step, *part, value, target),
+            Kind::Named { value: part, .. } => self.bind(step, *part, value),
             _ => {}
         }
+    }
+
+    /// Whether a variable is made with `ref mut name`.
+    fn is_ref_mut(&self, binding: NodeId) -> bool {
+        let start = self.tree.node(binding).span.start as usize;
+        let before = self.tree.source()[..start].trim_end();
+        let before = before.strip_suffix("mut").map(str::trim_end);
+        before.is_some_and(|before| before.ends_with("ref"))
     }
 
     /// Like [`Builder::bind`], for the code of a value. Takes `(a, b) = (c, d)`
@@ -275,18 +488,72 @@ impl<'a> Builder<'a> {
             .map(|(pattern, code)| (pattern, code, self.value(code)))
             .collect();
         for (pattern, code, value) in values {
-            let target = self.target(code, value);
-            self.bind(step, pattern, value, target);
-            if let (Kind::Closure { .. }, Some(var)) =
-                (self.tree.kind(code), self.variable(pattern))
-            {
-                let closure = Closure {
-                    node: code,
-                    copies: 0,
-                    is_open: false,
-                };
-                self.closures.insert(var, closure);
+            self.bind(step, pattern, value);
+            if let Some(var) = self.variable(pattern) {
+                self.name_function(var, code);
             }
+            self.share(step, pattern, code);
+        }
+    }
+
+    /// For `let list = Mutex::new(a)`, notes that `list` can change without
+    /// `mut`. For `let (tx, rx) = channel()`, what goes into one comes out of the
+    /// other.
+    fn share(&mut self, step: NodeId, pattern: NodeId, code: NodeId) {
+        let mut code = code;
+        // The `Mutex` can be in an `Arc`.
+        let name = loop {
+            let Kind::Call { callee, args } = self.tree.kind(code) else {
+                break None;
+            };
+            let Kind::Path { segments, .. } = self.tree.kind(*callee) else {
+                break None;
+            };
+            let mut names = segments.iter().rev().map(|&name| self.text(name));
+            if let Some(name) = names.find(|name| library::is_shared(name)) {
+                break Some(name);
+            }
+            match args.first() {
+                Some(&first) => code = first,
+                None => break None,
+            }
+        };
+        let is_typed = || match self.tree.kind(step) {
+            Kind::Let { ty: Some(ty), .. } => {
+                let mut words = self.tree.tokens(self.tree.node(*ty).span).iter();
+                words.any(|&word| library::is_shared(self.text(word)))
+            }
+            _ => false,
+        };
+        match self.tree.kind(pattern) {
+            Kind::Pattern { parts, .. } if name.is_some() => {
+                let parts = parts.clone();
+                let ends = parts.iter().filter_map(|&part| self.variable(part));
+                let ends: Vec<Var> = ends.collect();
+                for &end in &ends {
+                    self.point_to(end, ends.clone());
+                    self.note(end).is_shared = true;
+                }
+            }
+            _ if name.is_some() || is_typed() || self.can_change_inside(pattern) => {
+                if let Some(var) = self.variable(pattern) {
+                    self.note(var).is_shared = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that a variable is now a function, if it is one.
+    fn name_function(&mut self, var: Var, code: NodeId) {
+        let names = match self.tree.kind(code) {
+            Kind::Closure { .. } => &mut self.closures,
+            Kind::Path { .. } if !self.file.names.globals(code).is_empty() => &mut self.functions,
+            _ => return,
+        };
+        let known = names.entry(var).or_default();
+        if !known.contains(&code) {
+            known.push(code);
         }
     }
 
@@ -305,14 +572,6 @@ impl<'a> Builder<'a> {
         pairs.push((pattern, code));
     }
 
-    /// What `&mut x` points to.
-    fn target(&mut self, code: NodeId, value: Value) -> Option<Var> {
-        match (self.tree.kind(code), value) {
-            (Kind::Borrow { mutable: true, .. }, Value::In(var, _)) => Some(var),
-            _ => None,
-        }
-    }
-
     // Values
 
     fn values(&mut self, nodes: &[NodeId]) -> Vec<Value> {
@@ -321,6 +580,27 @@ impl<'a> Builder<'a> {
 
     /// Adds the steps that work out a value.
     fn value(&mut self, node: NodeId) -> Value {
+        match self.is_full() {
+            true => FIXED,
+            false => self.value_of(node),
+        }
+    }
+
+    /// Like [`Builder::value`], for a line that may not always be compiled.
+    fn line(&mut self, node: NodeId) -> Value {
+        if !self.tree.is_conditional(node) {
+            return self.value(node);
+        }
+        let after = self.new_block();
+        self.go(after, None);
+        self.split(None);
+        let value = self.value(node);
+        self.go(after, None);
+        self.current = after;
+        value
+    }
+
+    fn value_of(&mut self, node: NodeId) -> Value {
         match self.tree.kind(node) {
             Kind::Path { .. } => match self.variable(node) {
                 Some(var) => Value::In(var, node),
@@ -363,16 +643,10 @@ impl<'a> Builder<'a> {
             Kind::Macro { path, args } => self.macro_call(node, *path, args),
             Kind::Closure { body, .. } => {
                 // Nobody calls it here, so nothing is known about its inputs.
-                let result = self.closure(node, &[]);
+                let result = self.closure(node, |_, _| None);
                 self.made_of(*body, vec![result])
             }
-            Kind::Async { body } => {
-                let result = self.new_value(node);
-                let after = self.new_block();
-                self.function_body(*body, result, after);
-                self.current = after;
-                Value::In(result, node)
-            }
+            Kind::Async { body } => self.run_later(node, std::slice::from_ref(body)),
 
             // Where it goes next.
             Kind::Block { label, body, value } => self.block(node, *label, body, *value),
@@ -401,18 +675,12 @@ impl<'a> Builder<'a> {
                 over,
                 body,
             } => {
-                let value = self.value(*over);
-                let target = self.target(*over, value).or_else(|| match value {
-                    Value::In(var, _) => self.note(var).target,
-                    Value::Fixed(_) => None,
-                });
-                let head = Head::For(*pattern, value, target);
+                let head = Head::For(*pattern, self.value(*over));
                 self.repeat(node, *label, *body, Some(head))
             }
             Kind::OrReturn { value } => {
                 let value = self.value(*value);
-                let exit = self.exits.iter().rfind(|exit| exit.is_function);
-                let leave = exit.map_or(END, |exit| exit.leave);
+                let leave = self.function_end();
                 // An error is not data, so it does not count as a result.
                 self.go(leave, Some(Test { value, yes: false }));
                 self.split(Some(Test { value, yes: true }));
@@ -449,7 +717,23 @@ impl<'a> Builder<'a> {
             }
             Kind::Assign { target, op, value } => {
                 let from = self.value(*value);
+                if let Some(var) = self.variable(*target) {
+                    self.name_function(var, *value);
+                }
                 self.assign(node, *target, from, op.is_some());
+                FIXED
+            }
+            // In `stream! { yield x; }`, the result of the macro has `x`.
+            Kind::Other {
+                name: "yield_expression",
+                children,
+            } => {
+                let parts = self.values(children);
+                if let Some(&Exit { result, .. }) = self.exits.last() {
+                    for part in parts {
+                        self.add(node, result, part);
+                    }
+                }
                 FIXED
             }
             Kind::Other { children, .. } => {
@@ -492,122 +776,263 @@ impl<'a> Builder<'a> {
 
     fn call(&mut self, node: NodeId, callee: NodeId, args: &[NodeId]) -> Value {
         let function = self.value(callee);
-        if let Value::In(var, _) = function
-            && let Some(closure) = self.closures.get_mut(&var)
-            && closure.copies < MAX_COPIES
-            && !closure.is_open
-        {
-            closure.copies += 1;
-            closure.is_open = true;
-            let code = closure.node;
-            let inputs: Vec<Vec<Value>> = args.iter().map(|&arg| vec![self.value(arg)]).collect();
-            let result = self.closure(code, &inputs);
-            if let Some(closure) = self.closures.get_mut(&var) {
-                closure.is_open = false;
-            }
-            return result;
+        let Value::In(var, _) = function else {
+            let values = args.iter().map(|&arg| (arg, None)).collect();
+            return self.add_call(node, values, None, false);
+        };
+        let closures = self.closures.get(&var).cloned().unwrap_or_default();
+        let values: Vec<Value> = args.iter().map(|&arg| self.value(arg)).collect();
+        let mut results = self.run_closures(Some(var), &closures, |_, number| {
+            values.get(number).copied()
+        });
+        let is_all = !closures.is_empty() && !self.functions.contains_key(&var);
+        if is_all {
+            return match results[..] {
+                [result] => result,
+                _ => self.made_of(node, results),
+            };
         }
-        let values = args.iter().map(|&arg| (arg, None)).collect();
-        match function {
-            // What a closure or a field holds can end up in the result.
-            Value::In(..) => self.run(node, values, Some(function), false),
-            Value::Fixed(_) => self.run(node, values, None, false),
+        // What a variable or a field holds can end up in the result.
+        let values = args
+            .iter()
+            .zip(values)
+            .map(|(&arg, value)| (arg, Some(value)));
+        let result = self.add_call(node, values.collect(), Some(function), false);
+        results.push(result);
+        match results[..] {
+            [result] => result,
+            _ => self.made_of(node, results),
         }
     }
 
     fn method_call(&mut self, node: NodeId, receiver: NodeId, args: &[NodeId]) -> Value {
         let value = self.value(receiver);
+        // `list.lock()` can change `list` even if that is not `mut`.
+        let name = self.name_of(node);
+        let opened = match value {
+            Value::In(var, _) if name.is_some_and(library::opens) => vec![var],
+            _ => Vec::new(),
+        };
         let mut all = vec![(receiver, Some(value))];
         all.extend(args.iter().map(|&arg| (arg, None)));
-        self.run(node, all, None, true)
+        let result = self.add_call(node, all, None, true);
+        if let Value::In(var, _) = result {
+            self.point_to(var, opened);
+        }
+        result
     }
 
     /// Runs a function. An argument that was already worked out comes with its
     /// value.
-    fn run(
+    fn add_call(
         &mut self,
         node: NodeId,
         args: Vec<(NodeId, Option<Value>)>,
         extra: Option<Value>,
-        is_method: bool,
+        has_receiver: bool,
     ) -> Value {
-        let is_closure =
-            |builder: &Self, arg: NodeId| matches!(builder.tree.kind(arg), Kind::Closure { .. });
         // A closure can get any of the others as its input, so it comes last.
+        let passed: Vec<Passed> = args.iter().map(|&(arg, _)| self.passed(arg)).collect();
         let mut values: Vec<Value> = Vec::new();
-        for &(arg, known) in &args {
+        for (&(arg, known), passed) in args.iter().zip(&passed) {
             values.push(match known {
                 Some(value) => value,
-                None if is_closure(self, arg) => FIXED,
+                None if !passed.closures.is_empty() => FIXED,
                 None => self.value(arg),
             });
         }
         let mut closures = Vec::new();
         let given: Vec<Value> = values.iter().copied().chain(extra).collect();
-        for (number, &(arg, _)) in args.iter().enumerate() {
-            if let Kind::Closure { params, .. } = self.tree.kind(arg) {
-                let inputs = vec![given.clone(); params.len()];
-                values[number] = self.closure(arg, &inputs);
-                closures.push(number);
+        for (number, passed) in passed.iter().enumerate() {
+            if passed.closures.is_empty() {
+                continue;
             }
+            let any = match given[..] {
+                [only] => only,
+                _ => self.made_of(node, given.clone()),
+            };
+            // `list.retain_mut(|item| ..)` lets the closure change the list.
+            if has_receiver
+                && self.name_of(node).is_some_and(library::gives_a_part)
+                && let Value::In(any, _) = any
+            {
+                let list = self.behind(values[0], true);
+                self.point_to(any, list);
+            }
+            let results =
+                self.run_closures(passed.of, &passed.closures, |param, _| match given.len() {
+                    0 | 1 => Some(any),
+                    _ => any.read_at(param),
+                });
+            let may_run_later = self.name_of(node).is_some_and(library::may_run_later);
+            if may_run_later && self.late.is_some() {
+                let used = passed
+                    .closures
+                    .iter()
+                    .filter(|&&code| self.uses_shared(code));
+                let used: Vec<_> = used.map(|&code| Late::Closure(code, any)).collect();
+                self.late
+                    .iter_mut()
+                    .for_each(|late| late.extend(used.iter().cloned()));
+            }
+            values[number] = match results[..] {
+                [result] => result,
+                _ => self.made_of(node, results),
+            };
+            closures.push(number);
         }
 
+        // Your own `set!(name)` can have `name = 1` in it.
+        let is_open = matches!(self.tree.kind(node), Kind::Macro { path, .. }
+            if library::macro_name(self.project, self.file, *path).is_none());
         let mut changes = Vec::new();
+        let mut shared = Vec::new();
         for (number, &(arg, _)) in args.iter().enumerate() {
-            let is_receiver = is_method && number == 0;
-            let is_borrowed = matches!(self.tree.kind(arg), Kind::Borrow { mutable: true, .. });
-            let can_change = is_receiver || is_borrowed || self.is_reference(values[number]);
+            let is_receiver = has_receiver && number == 0;
+            let is_borrowed = self.is_borrowed(arg);
+            let can_change =
+                is_receiver || is_borrowed || is_open || self.is_reference(values[number]);
+            let known = changes.len();
             if can_change {
                 let behind = self.behind(values[number], is_borrowed);
                 changes.extend(behind.into_iter().map(|var| (number, var)));
             }
+            let behind = self.behind(values[number], true).into_iter();
+            let more = behind.map(|var| (number, var));
+            shared.extend(more.filter(|change| !changes[known..].contains(change)));
         }
         // `list.get_mut(0)` can give something that is still a part of `list`.
-        let owner = changes.iter().find(|(number, _)| is_method && *number == 0);
+        let owner = changes
+            .iter()
+            .find(|(number, _)| has_receiver && *number == 0);
         let owner = owner.map(|&(_, var)| var);
+        // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
+        // `x` points to whatever `writer` does.
+        let points = if has_receiver {
+            &values[..1]
+        } else {
+            &values[..]
+        };
+        let mut targets: Vec<Var> = points.iter().flat_map(|&v| self.targets(v)).collect();
+        if matches!(self.tree.kind(node), Kind::Call { .. }) {
+            // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
+            targets.extend(values.iter().flat_map(|&value| self.owner_of(value)));
+        }
+        self.shift(node, &args, &mut values, &mut changes);
         values.extend(extra);
-        self.finish_call(node, values, closures, changes, owner)
-    }
-
-    fn finish_call(
-        &mut self,
-        node: NodeId,
-        args: Vec<Value>,
-        closures: Vec<usize>,
-        changes: Vec<(usize, Var)>,
-        owner: Option<Var>,
-    ) -> Value {
-        let to = self.new_value(node);
-        self.note(to).target = owner;
+        let mut functions: Vec<NodeId> = passed.into_iter().flat_map(|p| p.functions).collect();
+        if let Some(Value::In(var, _)) = extra {
+            functions.extend(self.functions.get(&var).into_iter().flatten());
+        }
+        let to = self.new_value();
+        self.point_to(to, targets);
+        self.note(to).owner = owner;
         let call = Action::Call(Call {
             to,
-            args,
+            args: values,
             closures,
             changes,
+            shared,
+            functions,
         });
         let step = self.step(node, call);
         self.vars[to.0 as usize].call = Some(step);
         Value::In(to, node)
     }
 
+    /// The closures and functions that an argument can be, as in `list.map(run)`
+    /// after `let run = |x| x + 1`.
+    fn passed(&mut self, arg: NodeId) -> Passed {
+        let mut code = arg;
+        while let Kind::Borrow { value, .. } = self.tree.kind(code) {
+            code = *value;
+        }
+        let of = match self.tree.kind(code) {
+            Kind::Closure { .. } => {
+                return Passed {
+                    closures: vec![code],
+                    ..Passed::default()
+                };
+            }
+            Kind::Path { .. } => self.variable(code),
+            _ => None,
+        };
+        let known = |all: &HashMap<Var, Vec<NodeId>>| {
+            let of = of.and_then(|var| all.get(&var));
+            of.cloned().unwrap_or_default()
+        };
+        Passed {
+            of,
+            closures: known(&self.closures),
+            functions: known(&self.functions),
+        }
+    }
+
+    /// Puts the code of closures here, one after another. While we are in them,
+    /// the variable `of` that holds them has none, so that this ends.
+    fn run_closures(
+        &mut self,
+        of: Option<Var>,
+        closures: &[NodeId],
+        input: impl Fn(NodeId, usize) -> Option<Value>,
+    ) -> Vec<Value> {
+        let known = of.and_then(|var| self.closures.insert(var, Vec::new()));
+        let mut results = Vec::new();
+        for &closure in closures {
+            if self.steps.len() > MAX_WITH_COPIES {
+                self.is_cut = true;
+                break;
+            }
+            results.push(self.closure(closure, &input));
+        }
+        if let (Some(var), Some(known)) = (of, known) {
+            self.closures.insert(var, known);
+        }
+        results
+    }
+
+    /// In `f(#[cfg(unix)] a, b)`, the `b` can also be the first argument.
+    fn shift(
+        &mut self,
+        node: NodeId,
+        args: &[(NodeId, Option<Value>)],
+        values: &mut [Value],
+        changes: &mut Vec<(usize, Var)>,
+    ) {
+        let is_conditional = |&(arg, _): &(NodeId, Option<Value>)| self.tree.is_conditional(arg);
+        let Some(first) = args.iter().position(is_conditional) else {
+            return;
+        };
+        if let Value::In(var, _) = self.made_of(node, values[first..].to_vec()) {
+            // The mix has no type. The name of the function has none either, so it
+            // stands for the mix.
+            let name = self.tree.name_node(node);
+            values[first..].fill(Value::In(var, name));
+        }
+        let changed: BTreeSet<Var> = changes.iter().map(|&(_, var)| var).collect();
+        let numbers = first..args.len();
+        changes.extend(numbers.flat_map(|number| changed.iter().map(move |&var| (number, var))));
+    }
+
     /// Whether a value is a reference that can be used to change something.
     fn is_reference(&mut self, value: Value) -> bool {
         match value {
             Value::In(var, _) => {
+                let is_input = self.notes[var.0 as usize].belongs_to_caller;
                 let note = self.note(var);
-                note.is_reference || note.target.is_some() && !note.is_mutable
+                is_input || note.is_shared || !note.targets.is_empty() || note.owner.is_some()
             }
             Value::Fixed(_) => false,
         }
     }
 
-    /// Puts the code of a closure here. It can run any number of times.
-    /// `inputs` has what each of its inputs can be.
-    fn closure(&mut self, node: NodeId, inputs: &[Vec<Value>]) -> Value {
+    /// Puts the code of a closure here. It can run any number of times. `input`
+    /// gives the value of an input, by its node and number.
+    fn closure(&mut self, node: NodeId, input: impl Fn(NodeId, usize) -> Option<Value>) -> Value {
         let Kind::Closure { params, body, .. } = self.tree.kind(node) else {
             return FIXED;
         };
-        let result = self.new_value(node);
+        let result = self.new_value();
         self.set(node, result, Vec::new());
         let head = self.new_block();
         let after = self.new_block();
@@ -618,16 +1043,8 @@ impl<'a> Builder<'a> {
             let Kind::Param { pattern, .. } = *self.tree.kind(param) else {
                 continue;
             };
-            let from = inputs.get(number).cloned().unwrap_or_default();
-            let value = match from[..] {
-                [value] => value,
-                _ => self.made_of(param, from),
-            };
-            let target = match value {
-                Value::In(var, _) => self.note(var).target,
-                Value::Fixed(_) => None,
-            };
-            self.bind(param, pattern, value, target);
+            let value = input(param, number).unwrap_or(FIXED);
+            self.bind(param, pattern, value);
         }
         let done = self.new_block();
         self.function_body(*body, result, done);
@@ -640,48 +1057,118 @@ impl<'a> Builder<'a> {
 
     /// The body of a closure or `async` block, which ends at `after`.
     fn function_body(&mut self, body: NodeId, result: Var, after: usize) {
+        let known = self.late.as_ref().map_or(0, Vec::len);
+        let last = self.new_block();
         self.exits.push(Exit {
             label: None,
             is_function: true,
-            leave: after,
+            leave: last,
             again: None,
             result,
         });
         let value = self.value(body);
         self.exits.pop();
-        self.step(body, Action::Add(result, value));
+        self.add(body, result, value);
+        self.go(last, None);
+        self.current = last;
+        self.run_late(known);
         self.go(after, None);
     }
 
-    fn macro_call(&mut self, node: NodeId, path: NodeId, args: &[NodeId]) -> Value {
-        let name = self.tree.kind(path).name().map(|name| self.text(name));
+    /// At the end of a function, puts code there that may run last. `known` is how
+    /// much of it was there before the function.
+    fn run_late(&mut self, known: usize) {
+        let Some(mut late) = self.late.take() else {
+            return;
+        };
+        for code in late.drain(known..) {
+            if self.steps.len() > MAX_WITH_COPIES {
+                self.is_cut = true;
+                break;
+            }
+            match code {
+                Late::Async(node, bodies) => self.run_later(node, bodies),
+                Late::Closure(node, given) => self.closure(node, |param, _| given.read_at(param)),
+            };
+        }
+        self.late = Some(late);
+    }
+
+    /// Whether some code uses a value that other code can change at the same time.
+    fn uses_shared(&self, code: NodeId) -> bool {
+        let is_shared = |var: &Var| {
+            let note = &self.notes[var.0 as usize];
+            note.is_shared || note.belongs_to_caller
+        };
+        self.tree.inside(code).any(|id| {
+            let is_name = matches!(self.tree.kind(id), Kind::Path { .. });
+            let variable = is_name.then(|| self.file.names.variable(id)).flatten();
+            let var = variable.and_then(|variable| self.known.get(&variable));
+            var.is_some_and(|var| {
+                let note = &self.notes[var.0 as usize];
+                is_shared(var) || note.targets.iter().chain(&note.owner).any(is_shared)
+            })
+        })
+    }
+
+    fn macro_call(&mut self, node: NodeId, path: NodeId, args: &'a [NodeId]) -> Value {
+        // Your own `todo!` can do anything.
+        let name = library::macro_name(self.project, self.file, path);
         match (name, args) {
-            (Some("assert" | "debug_assert"), [test, rest @ ..]) => {
+            // A `debug_assert` is left out of the real program.
+            (Some("assert"), [test, rest @ ..]) => {
                 self.check(*test, rest, None);
                 return FIXED;
             }
             // From `anyhow` and `eyre`. It returns an error if the test fails.
             (Some("ensure"), [test, rest @ ..]) => {
-                let exit = self.exits.iter().rfind(|exit| exit.is_function);
-                let leave = exit.map(|exit| exit.leave);
-                self.check(*test, rest, leave);
+                let leave = self.function_end();
+                self.check(*test, rest, Some(leave));
                 return FIXED;
             }
             _ => {}
         }
+        if matches!(name, Some("stream" | "try_stream")) {
+            return self.run_later(node, args);
+        }
+        if name.is_none() {
+            // It can have a `break` or `return` in it.
+            let function = self.exits.iter().rposition(|exit| exit.is_function);
+            for number in function.unwrap_or_default()..self.exits.len() {
+                self.go(self.exits[number].leave, None);
+            }
+            self.split(None);
+        }
         let values: Vec<_> = args.iter().map(|&arg| (arg, None)).collect();
+        // `write!(out, ..)` changes `out`, like a method.
         let is_write = matches!(name, Some("write" | "writeln"));
-        let value = self.run(node, values, None, is_write);
+        let value = self.add_call(node, values, None, is_write);
         match name {
             Some("panic" | "unreachable" | "todo" | "unimplemented") => self.leave(None),
-            Some("bail") => {
-                let exit = self.exits.iter().rfind(|exit| exit.is_function);
-                let leave = exit.map(|exit| exit.leave);
-                self.leave(leave);
-            }
+            Some("bail") => self.leave(Some(self.function_end())),
             _ => {}
         }
         value
+    }
+
+    /// Code in an `async` block or in `stream! { yield x; }`. It may never run to
+    /// its end, or not run at all.
+    fn run_later(&mut self, node: NodeId, bodies: &'a [NodeId]) -> Value {
+        if self.late.is_some() && bodies.iter().any(|&body| self.uses_shared(body)) {
+            self.late
+                .iter_mut()
+                .for_each(|late| late.push(Late::Async(node, bodies)));
+        }
+        let result = self.new_value();
+        let after = self.new_block();
+        self.set(node, result, Vec::new());
+        self.go(after, None);
+        self.split(None);
+        for &body in bodies {
+            self.function_body(body, result, after);
+        }
+        self.current = after;
+        Value::In(result, node)
     }
 
     /// Goes on if a test is true, and to `otherwise` if not.
@@ -706,11 +1193,11 @@ impl<'a> Builder<'a> {
     ) -> Value {
         let Some(label) = label else {
             for &line in body {
-                self.value(line);
+                self.line(line);
             }
-            return value.map_or(FIXED, |value| self.value(value));
+            return value.map_or(FIXED, |value| self.line(value));
         };
-        let result = self.new_value(node);
+        let result = self.new_value();
         let after = self.new_block();
         self.exits.push(Exit {
             label: Some(self.text(label)),
@@ -720,10 +1207,10 @@ impl<'a> Builder<'a> {
             result,
         });
         for &line in body {
-            self.value(line);
+            self.line(line);
         }
         if let Some(value) = value {
-            let value = self.value(value);
+            let value = self.line(value);
             self.set(node, result, vec![value]);
         }
         self.exits.pop();
@@ -757,12 +1244,10 @@ impl<'a> Builder<'a> {
             Kind::LetCondition { pattern, value } => {
                 let (pattern, code) = (*pattern, *value);
                 let value = self.value(code);
-                let yes = self.is_yes(pattern);
-                let test = |yes: Option<bool>| yes.map(|yes| Test { value, yes });
-                self.go(no, test(yes.map(|yes| !yes)));
-                self.split(test(yes));
-                let target = self.target(code, value);
-                self.bind(node, pattern, value, target);
+                let [yes, not] = self.tests(pattern, value);
+                self.go(no, not);
+                self.split(yes);
+                self.bind(node, pattern, value);
             }
             _ => {
                 let value = self.value(node);
@@ -770,6 +1255,27 @@ impl<'a> Builder<'a> {
                 self.split(Some(Test { value, yes: true }));
             }
         }
+    }
+
+    /// What is known if a value fits a pattern, and if it does not.
+    fn tests(&self, pattern: NodeId, value: Value) -> [Option<Test>; 2] {
+        let test = |yes| Test { value, yes };
+        let yes = self.is_yes(pattern);
+        // Another error than `Err(Error::Closed)` does not mean that it is `Ok`.
+        let not = yes.filter(|_| self.fits_any(pattern));
+        [yes.map(test), not.map(|yes| test(!yes))]
+    }
+
+    /// Whether a pattern such as `Err(_)` fits every `Err`.
+    fn fits_any(&self, pattern: NodeId) -> bool {
+        let Kind::Pattern { parts, .. } = self.tree.kind(pattern) else {
+            return true;
+        };
+        parts.iter().all(|&part| match self.tree.kind(part) {
+            Kind::Binding { inner, .. } => inner.is_none(),
+            Kind::Pattern { path: None, parts } => parts.is_empty(),
+            _ => false,
+        })
     }
 
     /// Whether a pattern is for `true`, `Ok` or `Some`, or for the other one.
@@ -795,7 +1301,7 @@ impl<'a> Builder<'a> {
         then: NodeId,
         otherwise: Option<NodeId>,
     ) -> Value {
-        let result = self.new_value(node);
+        let result = self.new_value();
         let (no, after) = (self.new_block(), self.new_block());
         self.condition(condition, no);
         let value = self.value(then);
@@ -813,8 +1319,7 @@ impl<'a> Builder<'a> {
 
     fn match_arms(&mut self, node: NodeId, on: NodeId, arms: &[NodeId]) -> Value {
         let value = self.value(on);
-        let target = self.target(on, value);
-        let result = self.new_value(node);
+        let result = self.new_value();
         let after = self.new_block();
         let from = self.current;
         let starts: Vec<usize> = arms.iter().map(|_| self.new_block()).collect();
@@ -831,7 +1336,7 @@ impl<'a> Builder<'a> {
             self.current = from;
             self.go(starts[number], test);
             self.current = starts[number];
-            self.bind(pattern, pattern, value, target);
+            self.bind(pattern, pattern, value);
             if let Some(guard) = guard {
                 let next = starts.get(number + 1).copied();
                 let no = next.unwrap_or_else(|| self.new_block());
@@ -852,16 +1357,16 @@ impl<'a> Builder<'a> {
         body: NodeId,
         head: Option<Head>,
     ) -> Value {
-        let result = self.new_value(node);
+        let result = self.new_value();
         let (start, after) = (self.new_block(), self.new_block());
         self.go(start, None);
         self.current = start;
         match head {
             Some(Head::While(condition)) => self.condition(condition, after),
-            Some(Head::For(pattern, value, target)) => {
+            Some(Head::For(pattern, value)) => {
                 self.go(after, None);
                 self.split(None);
-                self.bind(node, pattern, value, target);
+                self.bind(node, pattern, value);
             }
             None => {}
         }
@@ -877,6 +1382,12 @@ impl<'a> Builder<'a> {
         self.go(start, None);
         self.current = after;
         Value::In(result, node)
+    }
+
+    /// Where a `return` goes.
+    fn function_end(&self) -> usize {
+        let exit = self.exits.iter().rfind(|exit| exit.is_function);
+        exit.map_or(END, |exit| exit.leave)
     }
 
     /// `return` and `break`. Without a label, it leaves the closest one that
@@ -899,7 +1410,7 @@ impl<'a> Builder<'a> {
             return self.leave(None);
         };
         if let Some(value) = value {
-            self.step(node, Action::Add(result, value));
+            self.add(node, result, value);
         }
         self.leave(Some(leave));
     }
@@ -918,16 +1429,14 @@ impl<'a> Builder<'a> {
             return self.bind_code(node, pattern, code);
         };
         let value = self.value(code);
-        let yes = self.is_yes(pattern);
-        let test = |yes: Option<bool>| yes.map(|yes| Test { value, yes });
+        let [yes, not] = self.tests(pattern, value);
         let from = self.current;
-        self.split(test(yes.map(|yes| !yes)));
+        self.split(not);
         self.value(otherwise);
         self.leave(None);
         self.current = from;
-        self.split(test(yes));
-        let target = self.target(code, value);
-        self.bind(node, pattern, value, target);
+        self.split(yes);
+        self.bind(node, pattern, value);
     }
 
     fn assign(&mut self, node: NodeId, target: NodeId, from: Value, is_added: bool) {
@@ -988,6 +1497,7 @@ impl<'a> Builder<'a> {
             blocks: sorted.collect(),
             result,
             end: seen[END].then_some(numbers[END]),
+            is_cut: self.is_cut,
             steps: self.steps,
             vars: self.vars,
         }
@@ -997,6 +1507,149 @@ impl<'a> Builder<'a> {
 /// What decides whether a loop goes on.
 enum Head {
     While(NodeId),
-    /// The pattern, the list, and what the items point to.
-    For(NodeId, Value, Option<Var>),
+    /// The pattern and the list.
+    For(NodeId, Value),
+}
+
+/// What an argument can run.
+#[derive(Default)]
+struct Passed {
+    /// The variable that holds it, if there is one.
+    of: Option<Var>,
+    closures: Vec<NodeId>,
+    functions: Vec<NodeId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use zeroday_ast::Project;
+
+    use super::*;
+
+    /// The graph of the first function, with one text for each block.
+    fn blocks(code: &str) -> Vec<String> {
+        let tree = zeroday_rust::read(code.to_owned());
+        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let (id, file) = project.files().next().unwrap();
+        let is_function = |id: &NodeId| matches!(file.tree.kind(*id), Kind::Function { .. });
+        let function = file.tree.nodes().find(is_function).unwrap();
+        let place = Place {
+            file: id,
+            node: function,
+        };
+        let graph = Graph::of(&project, &SharedTypes::default(), place).unwrap();
+        let text = |node: NodeId| match file.tree.kind(node) {
+            Kind::Function { .. } | Kind::Block { .. } => "result",
+            _ => file.tree.text(file.tree.node(node).span),
+        };
+        let block = |block: &Block| {
+            let steps = block.steps.iter().map(|&id| text(graph.step(id).node));
+            let arrows = block.next.iter().map(|arrow| match arrow.test {
+                Some(Test {
+                    value: Value::In(_, node),
+                    yes,
+                }) => {
+                    let not = if yes { "" } else { "not " };
+                    format!("{} if {not}{}", arrow.to, text(node))
+                }
+                _ => arrow.to.to_string(),
+            });
+            let steps = steps.collect::<Vec<_>>().join(", ");
+            format!("{steps} -> {}", arrows.collect::<Vec<_>>().join(", "))
+        };
+        graph.blocks.iter().map(block).collect()
+    }
+
+    #[test]
+    fn an_if_has_two_ways() {
+        let code = "fn f(a: bool) { if a { go(1); } end() }";
+        assert_eq!(
+            blocks(code),
+            [
+                "a: bool -> 2 if not a, 1 if a",
+                "go(1), result -> 3",
+                " -> 3",
+                "end(), result -> 4",
+                " -> 5",
+                " -> "
+            ]
+        );
+    }
+
+    #[test]
+    fn a_question_mark_leaves_the_function() {
+        let code = "fn f(x: X) { ask(x)?; end() }";
+        assert_eq!(
+            blocks(code),
+            [
+                "x: X, ask(x) -> 2 if not ask(x), 1 if ask(x)",
+                "end(), result -> 2",
+                " -> 3",
+                " -> "
+            ]
+        );
+    }
+
+    #[test]
+    fn a_loop_goes_back() {
+        let code = "fn f() { loop { if ok() { break; } next(); } end() }";
+        assert_eq!(
+            blocks(code),
+            [
+                " -> 1",
+                "ok() -> 6 if not ok(), 2 if ok()",
+                " -> 3",
+                "end(), result -> 4",
+                " -> 5",
+                " -> ",
+                " -> 7",
+                "next() -> 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_return_in_a_closure_only_leaves_the_closure() {
+        let code = "fn f() { each(|x| { if x { return; } go(1) }); end() }";
+        assert_eq!(
+            blocks(code),
+            [
+                // It can run any number of times.
+                "|x| { if x { return; } go(1) } -> 1, 7",
+                "x -> 3 if not x, 2 if x",
+                " -> 5",
+                " -> 4",
+                "go(1), result -> 5",
+                " -> 6",
+                " -> 1, 7",
+                "each(|x| { if x { return; } go(1) }), end(), result -> 8",
+                " -> 9",
+                " -> "
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worker_runs_again_at_the_end() {
+        let runs_last = |code: &str| {
+            let blocks = blocks(code).join("\n");
+            let (before, after) = blocks.split_once("end()").unwrap();
+            assert!(before.contains("go(rx)"), "{blocks}");
+            after.contains("go(rx)")
+        };
+        // It can get what is sent later.
+        let code = "fn f() { let (tx, rx) = channel(); spawn(|| go(rx)); end(); }";
+        assert!(runs_last(code));
+        assert!(!runs_last(
+            "fn f() { let rx = 1; spawn(|| go(rx)); end(); }"
+        ));
+    }
+
+    #[test]
+    fn code_after_a_return_is_left_out() {
+        assert_eq!(
+            blocks("fn f() { return; end() }"),
+            [" -> 1", " -> 2", " -> "]
+        );
+    }
 }

@@ -56,6 +56,9 @@ impl Findings {
             spot: at.into(),
             message: message.into(),
             route: Vec::new(),
+            entry: None,
+            is_cut: false,
+            has_others: false,
             questions: Vec::new(),
         };
         if finding.spot.is_test && !self.with_tests {
@@ -67,6 +70,12 @@ impl Findings {
             return self.found.last_mut().expect("it was just added");
         }
         self.ignored.insert(finding)
+    }
+
+    /// Reports the end of a route from [`ProjectCx::taint`](crate::ProjectCx::taint),
+    /// with the way there.
+    pub fn report_route(&mut self, route: &Route, message: impl Into<String>) -> &mut Finding {
+        self.report(route.sink(), message).route(route)
     }
 
     #[doc(hidden)]
@@ -85,6 +94,11 @@ pub struct Finding {
     spot: Spot,
     message: String,
     route: Vec<Step>,
+    entry: Option<Step>,
+    /// Whether some steps of the route are left out.
+    is_cut: bool,
+    /// Whether there are ways to it that the route does not show.
+    has_others: bool,
     questions: Vec<Question>,
 }
 
@@ -94,8 +108,10 @@ impl Finding {
     ///
     /// The question can say `matched` for the reported code and `function` for
     /// the function around it, or all functions on its
-    /// [route](Finding::route). They are sent without comments. A [`TextHit`] has
-    /// `nearby` in place of `function`, with the 20 lines above and below.
+    /// [route](Finding::route). If a route goes into another function, `entry` is
+    /// the call that leads there. They are sent without comments. A
+    /// [`TextHit`] has `nearby` in place of `function`, with the 20 lines above and
+    /// below.
     ///
     /// With several questions, all of them have to say that it is a false alarm.
     ///
@@ -119,27 +135,38 @@ impl Finding {
         self
     }
 
-    /// Adds the way to the problem. Some steps are left out if there are more
-    /// than 50.
+    /// Adds the way to the problem.
     ///
     /// The questions are then about every function on the route, and `function`
     /// has all of them.
     pub fn route(&mut self, route: &Route) -> &mut Self {
-        const MAX_STEPS: usize = 50;
-
-        let steps = route.steps();
-        let last = steps.len().saturating_sub(1).max(MAX_STEPS - 1);
-        let numbered = steps.iter().enumerate();
-        let shown = numbered.filter(|(number, _)| *number < MAX_STEPS - 1 || *number == last);
-        self.route.extend(shown.map(|(number, &step)| Step {
-            place: step.place,
-            path: step.file().to_owned(),
-            line: step.line(),
-            code: step.shown(),
-            function: place_name(step),
-            note: route.note(number),
-        }));
+        self.is_cut |= route.is_cut();
+        self.has_others |= route.has_others();
+        let steps = route.steps().iter().enumerate();
+        self.route
+            .extend(steps.map(|(number, &step)| Step::new(step, route.note(number))));
+        self.entry = route.entry().map(|call| Step::new(call, None));
         self
+    }
+
+    /// If its route goes into another function, the call that leads there. For
+    /// `save(&form.name)` that is `save(..)`.
+    #[doc(hidden)]
+    pub fn entry(&self) -> Option<&Step> {
+        self.entry.as_ref()
+    }
+
+    /// Whether some steps of its route are left out.
+    #[doc(hidden)]
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
+    /// Whether data can also get to it through functions that its route does not
+    /// show. The model never saw those, so it cannot dismiss this.
+    #[doc(hidden)]
+    pub fn has_others(&self) -> bool {
+        self.has_others
     }
 
     /// The path of the file it is in.
@@ -250,10 +277,23 @@ pub struct Step {
     line: usize,
     code: String,
     function: String,
+    signature: String,
     note: Option<String>,
 }
 
 impl Step {
+    fn new(code: Code, note: Option<String>) -> Self {
+        Step {
+            place: code.place,
+            path: code.file().to_owned(),
+            line: code.line(),
+            code: code.shown(),
+            function: place_name(code),
+            signature: hide_all(code, code.source().tree.signature(code.span())),
+            note,
+        }
+    }
+
     #[doc(hidden)]
     pub fn place(&self) -> Place {
         self.place
@@ -279,7 +319,13 @@ impl Step {
         &self.function
     }
 
-    /// What we had to guess here.
+    /// See [`Finding::signature`].
+    #[doc(hidden)]
+    pub fn signature(&self) -> &str {
+        &self.signature
+    }
+
+    /// What there is to say about this step, such as a guess.
     pub fn note(&self) -> Option<&str> {
         self.note.as_deref()
     }
@@ -370,7 +416,7 @@ fn hide_all(code: Code, text: String) -> String {
     })
 }
 
-fn shorten(name: &str) -> String {
+pub(crate) fn shorten(name: &str) -> String {
     const MAX_LENGTH: usize = 200;
 
     match name.char_indices().nth(MAX_LENGTH) {

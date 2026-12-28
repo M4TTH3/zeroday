@@ -853,6 +853,22 @@ fn written_types_are_found() {
         ("fn f() { let p = make(1); p.first; }", "unknown"),
         ("impl User { fn f(&self) { self.id; } }", "i64"),
         ("impl User { fn f(&self) { self.get().0; } }", "u8"),
+        // What another type holds.
+        ("fn f(u: State<Arc<User>>) { u.id; }", "i64"),
+        ("fn f(u: Json<User>) { u.0.id; }", "i64"),
+        ("fn f(u: web::Json<User>) { u.into_inner().id; }", "i64"),
+        ("fn f(o: One<u8>) { o.into_inner(); }", "unknown"),
+        ("fn f(u: &Mutex<User>) { u.lock().unwrap().id; }", "i64"),
+        (
+            "async fn f(u: Arc<RwLock<User>>) { u.read().await.id; }",
+            "i64",
+        ),
+        ("fn f(u: RefCell<User>) { u.borrow_mut().id; }", "i64"),
+        ("fn f(u: File) { u.lock().id; }", "unknown"),
+        ("fn f(u: Option<User>) { u.as_ref().unwrap().id; }", "i64"),
+        ("fn f(u: User) { u.name.as_deref(); }", "Option"),
+        ("fn f(u: &(dyn Tool + Send)) { u; }", "Tool"),
+        ("fn f(u: impl Tool) { u; }", "Tool"),
         // The compiler knows these, but nobody wrote them down.
         ("fn f(db: Db) { db.first(); }", "unknown"),
         ("fn f(u: X) { let (a, b) = u; a; }", "unknown"),
@@ -863,6 +879,116 @@ fn written_types_are_found() {
         let project = project(&[("src/lib.rs", &format!("{types}{code}"))]);
         assert_eq!(last_value(&project), expected, "{code}");
     }
+}
+
+#[test]
+fn an_own_type_is_not_a_wrapper() {
+    let code = "struct State<T> { all: Vec<T> } struct User { id: u8 }
+        fn f(u: State<User>) { u.0; }";
+    assert_eq!(last_value(&project(&[("src/lib.rs", code)])), "unknown");
+}
+
+/// The functions that the first call in `f` can go to, as `Type::name`.
+fn targets(code: &str) -> Vec<String> {
+    let project = project(&[("src/lib.rs", code)]);
+    let file = project.file(first(&project));
+    let is_f = |id: &NodeId| match file.tree.kind(*id) {
+        Kind::Function { name, .. } => file.tree.text(*name) == "f",
+        _ => false,
+    };
+    let function = Place {
+        file: first(&project),
+        node: file.tree.nodes().find(is_f).unwrap(),
+    };
+    let calls = project.calls();
+    // `clone` stands for all names that most types have.
+    let can_guess = |call: Place| match file.tree.kind(call.node) {
+        Kind::MethodCall { method, .. } => file.tree.text(*method) != "clone",
+        _ => false,
+    };
+    let call = calls.targets_of(function, can_guess).next();
+    let functions = call.map(|call| call.functions).unwrap_or_default();
+    let names = functions
+        .iter()
+        .map(|&place| project.full_names(place).join(" or "));
+    let mut names: Vec<String> = names.map(|name| name.replace("crate::", "")).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_method_of_a_trait_goes_to_each_type_with_it() {
+    let types = "trait Repo { fn find(&self); fn all(&self) {} }
+        struct A; impl Repo for A { fn find(&self) {} }
+        struct B; impl Repo for B { fn find(&self) {} }
+        struct C; impl C { fn find(&self) {} }";
+    for (code, expected) in [
+        (
+            "fn f(x: &dyn Repo) { x.find(); }",
+            &["A::find", "B::find"][..],
+        ),
+        ("fn f(x: impl Repo) { x.find(); }", &["A::find", "B::find"]),
+        ("fn f(x: A) { x.find(); }", &["A::find"]),
+        ("fn f(x: A) { x.all(); }", &["Repo::all"]),
+        ("fn f(x: C) { x.find(); }", &["C::find"]),
+    ] {
+        assert_eq!(targets(&format!("{types} {code}")), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_method_of_an_unknown_type_can_be_any_with_its_name() {
+    let types = "struct A; impl A { fn go(&self) {} fn clone(&self) {} fn new() {} }
+        struct B; impl B { fn go(self) {} }
+        fn go() {}";
+    let both = &["A::go", "B::go"][..];
+    for (code, expected) in [
+        ("fn f(x: X) { x.y.go(); }", both),
+        ("fn f<T>(x: T) { x.go(); }", both),
+        ("fn f(x: A) { x.go(); }", &["A::go"]),
+        ("fn f(x: X) { x.y.clone(); }", &[]),
+        ("fn f(x: X) { x.y.new(); }", &[]),
+    ] {
+        assert_eq!(targets(&format!("{types} {code}")), expected, "{code}");
+    }
+    let many: String = (0..17)
+        .map(|n| format!("struct T{n}; impl T{n} {{ fn go(&self) {{}} }} "))
+        .collect();
+    assert_eq!(
+        targets(&format!("{many} fn f(x: X) {{ x.y.go(); }}")).len(),
+        0
+    );
+}
+
+#[test]
+fn both_versions_of_a_variable_are_known() {
+    let otherwise = |code: &str| {
+        let project = project(&[("src/lib.rs", code)]);
+        let file = project.file(first(&project));
+        let uses = file.tree.nodes().filter(|&id| {
+            matches!(file.tree.kind(id), Kind::Path { .. }) && file.names.variable(id).is_some()
+        });
+        let used = file.names.variable(uses.last().unwrap()).unwrap();
+        file.names.otherwise(used).is_some()
+    };
+    assert!(otherwise(
+        "fn f() { let a = 1; #[cfg(unix)] let a = 2; a; }"
+    ));
+    assert!(!otherwise("fn f() { let a = 1; let a = 2; a; }"));
+    assert!(!otherwise("fn f() { #[cfg(unix)] let a = 2; a; }"));
+}
+
+#[test]
+fn own_names_and_macros_are_known() {
+    let project = project(&[(
+        "src/lib.rs",
+        "macro_rules! say { () => {}; } mod a { fn b() {} }",
+    )]);
+    assert_eq!(project.macros("say").len(), 1);
+    assert_eq!(project.macros("println").len(), 0);
+    assert!(project.is_own("crate::a::b"));
+    assert!(!project.is_own("sqlx::query"));
+    assert!(!project.is_own("crate"));
 }
 
 #[test]
