@@ -80,7 +80,7 @@ impl Visitors {
                 name: (*name).clone(),
                 args: Vec::new(),
             };
-            !library::is_harmless(project, &ty)
+            !library::is_harmless(project, &ty, true)
         };
         for &node in file.names.impls() {
             let Kind::Impl {

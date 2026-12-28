@@ -3,10 +3,10 @@
 //! Both have a `HeaderMap` and a `Uri`, because the `http` package is for servers and
 //! clients.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-use zeroday_ast::{Kind, Place, Project, Type};
+use zeroday_ast::{Kind, Literal, NodeId, Place, Project, Tree, Type};
 
 use crate::library::{self, HeldBy};
 
@@ -148,4 +148,87 @@ fn is_received(project: &Project, value: Place) -> bool {
         };
     }
     false
+}
+
+/// The arguments of `format!` that are only written after a `?`, by number. In
+/// `"https://{host}/a?name={}"`, that is the one for the last `{}`.
+pub fn parameters(tree: &Tree, args: &[NodeId]) -> BTreeSet<usize> {
+    let Some(&format) = args.first() else {
+        return BTreeSet::new();
+    };
+    let span = tree.node(format).span;
+    let text = tree.text(span);
+    // `{:.*}` and `{:1$}` use more than one argument.
+    let is_plain = !text.contains(".*") && !text.contains('$');
+    if *tree.kind(format) != Kind::Literal(Literal::Text) || !is_plain {
+        return BTreeSet::new();
+    }
+    let number_of = |name: &str, at: usize| {
+        args.iter().position(|&arg| match tree.kind(arg) {
+            Kind::Named { name: label, .. } => tree.text(*label) == name,
+            Kind::Path { .. } => tree.node(arg).span.start as usize == span.start as usize + at,
+            _ => false,
+        })
+    };
+    let mut is_after = false;
+    let mut next = 1;
+    let mut found: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut from = 0;
+    while let Some(open) = text[from..].find('{').map(|at| from + at) {
+        is_after |= text[from..open].contains('?');
+        if text[open + 1..].starts_with('{') {
+            from = open + 2;
+            continue;
+        }
+        let Some(close) = text[open..].find('}').map(|at| open + at) else {
+            return BTreeSet::new();
+        };
+        from = close + 1;
+        let inside = &text[open + 1..close];
+        let name = inside.split(':').next().unwrap_or_default().trim();
+        let number = match name.parse::<usize>() {
+            Ok(number) => Some(number + 1),
+            Err(_) if name.is_empty() => {
+                next += 1;
+                Some(next - 1)
+            }
+            Err(_) => number_of(name, open + 1),
+        };
+        let Some(number) = number else {
+            return BTreeSet::new();
+        };
+        *found.entry(number).or_insert(true) &= is_after;
+    }
+    let found = found.into_iter().filter(|(_, is_after)| *is_after);
+    found.map(|(number, _)| number).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameters_come_after_the_question_mark() {
+        for (code, expected) in [
+            ("\"{}/a?b={}&c={}\", x, y, z", &[2, 3][..]),
+            ("\"{0}?b={1}\", x, y", &[2]),
+            ("\"{1}?b={1}{0}\", x, y", &[1]),
+            ("\"{host}?b={name}\"", &[2]),
+            ("\"{host}?b={name}\", name = x, host = y", &[1]),
+            // That is not a question mark in the text.
+            ("\"{:?}{}\", x, y", &[]),
+            ("\"{{?}}{}\", x", &[1]),
+            ("\"a?{:.*}{}\", 2, x, y", &[]),
+            ("\"a?{:w$}\", x", &[]),
+            ("TEXT, x", &[]),
+        ] {
+            let tree = zeroday_rust::read(format!("fn f() {{ format!({code}); }}"));
+            let args = tree.nodes().find_map(|id| match tree.kind(id) {
+                Kind::Macro { args, .. } => Some(args),
+                _ => None,
+            });
+            let found = parameters(&tree, args.expect("a macro"));
+            assert_eq!(found, expected.iter().copied().collect(), "{code}");
+        }
+    }
 }

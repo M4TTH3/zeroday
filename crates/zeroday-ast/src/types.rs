@@ -265,7 +265,10 @@ impl Search<'_> {
             return None;
         };
         // For a method of the project, that is what it says.
-        let result = || self.result(file.names.globals(call.node));
+        let result = || {
+            let known = self.result(file.names.globals(call.node));
+            known.or_else(|| self.result_of(self.called(call)?))
+        };
         match (file.tree.text(*method), &types[..]) {
             ("into_inner", _) => {
                 let owner = self.value(receiver)?;
@@ -297,6 +300,21 @@ impl Search<'_> {
                 name: "Result".to_owned(),
                 args: vec![self.written(Place { node: *ty, ..call })?],
             }),
+            // `static CLIENT: OnceLock<Client>`
+            ("get_or_init" | "get_or_try_init" | "get", _) => {
+                let owner = self.value(receiver)?;
+                let mut types = owner.with_target();
+                let cell = types.find(|ty| ty.is_one_of(&["OnceCell", "OnceLock"]));
+                match (cell, file.tree.text(*method)) {
+                    (Some(cell), "get_or_init") => cell.args.first().cloned(),
+                    // Those give an `Option` or a `Result`.
+                    (Some(cell), _) => Some(Type {
+                        name: "Option".to_owned(),
+                        args: cell.args.clone(),
+                    }),
+                    (None, _) => result(),
+                }
+            }
             ("unwrap" | "expect" | "unwrap_or" | "unwrap_or_default", _) => {
                 self.value(receiver)?.inside()
             }
@@ -476,11 +494,17 @@ impl Search<'_> {
         let [place] = self.project.defined(name)[..] else {
             return self.enum_of(name);
         };
-        let tree = &self.project.file(place.file).tree;
         // `Id(1)` for `struct Id(u8);`
+        let tree = &self.project.file(place.file).tree;
         if let Kind::TypeDef { .. } = tree.kind(place.node) {
             return Some(Type::plain(name));
         }
+        self.result_of(place)
+    }
+
+    fn result_of(&self, function: Place) -> Option<Type> {
+        let place = function;
+        let tree = &self.project.file(place.file).tree;
         let Kind::Function {
             result: Some(ty), ..
         } = tree.kind(place.node)

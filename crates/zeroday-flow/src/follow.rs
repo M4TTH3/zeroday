@@ -349,7 +349,9 @@ impl<'a> Follower<'a> {
             .entry(node)
             .or_insert_with(|| match self.sites.type_of(node) {
                 Some(ty) if library::is_letter(&ty.name) => Harmless::AsText,
-                Some(ty) if library::is_harmless(self.sites.project, &ty) => Harmless::Yes,
+                Some(ty) if self.sites.matcher.is_harmless(self.sites.project, &ty) => {
+                    Harmless::Yes
+                }
                 _ => Harmless::No,
             });
         kind == Harmless::Yes || is_text && kind == Harmless::AsText

@@ -9,7 +9,7 @@ use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
 use crate::graph::{Action, Call, Graph, StepId, Value, Var};
 use crate::library::{self, Effect, SINKS};
-use crate::outgoing::Outgoing;
+use crate::outgoing::{self, Outgoing};
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Clean, Function, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
@@ -19,6 +19,8 @@ pub struct Matcher<'a> {
     pub taint: &'a Taint,
     /// Dangerous functions, by the last part of their name.
     sinks: HashMap<&'static str, Vec<Danger>>,
+    /// Whether a sink is about where a request goes.
+    is_about_urls: bool,
     /// Whether numbers are safe.
     pub numbers_are_clean: bool,
     /// The project's own macros that pass one of their arguments to a sink.
@@ -88,6 +90,7 @@ impl<'a> Matcher<'a> {
         let mut matcher = Matcher {
             taint,
             sinks,
+            is_about_urls: kinds.contains("url"),
             numbers_are_clean: taint.cleaners.iter().any(|c| c.0 == Clean::Numbers),
             dangerous_macros: HashSet::new(),
             has_database: library::databases().any(|name| is_mentioned(project, name)),
@@ -234,6 +237,11 @@ impl<'a> Matcher<'a> {
         false
     }
 
+    /// Whether a type cannot hold any text that does harm, such as a number.
+    pub fn is_harmless(&self, project: &Project, ty: &Type) -> bool {
+        library::is_harmless(project, ty, self.is_about_urls)
+    }
+
     /// Whether a call gives untrusted data. Does not check where the value comes
     /// from that a method is called on.
     pub fn may_be_source(&self, project: &Project, call: Place) -> bool {
@@ -302,7 +310,7 @@ fn lookalikes(project: &Project) -> HashSet<&str> {
                 matches!(library::function(name), Some(effect) if effect != Effect::Passes);
             let gives_text = || {
                 let ty = project.type_of(place);
-                ty.is_none_or(|ty| !library::is_harmless(project, &ty))
+                ty.is_none_or(|ty| !library::is_harmless(project, &ty, true))
             };
             (is_known && gives_text()).then_some(name)
         })
@@ -585,6 +593,10 @@ impl<'a> Sites<'a> {
         let keeps_commands = library::takes_a_command(self.name(node))
             && self.targets.get(&node).is_none_or(Vec::is_empty);
         let mut outputs = self.outputs(node, &call.args);
+        if self.matcher.is_about_urls && outputs == [Output::Library(Effect::Passes)] {
+            let numbers = self.unescaped(node, &call.args);
+            outputs = numbers.map_or(outputs, |numbers| vec![Output::Only(numbers)]);
+        }
         // The values in `Statement::from_sql_and_values(db, text, values)` do no
         // harm there. For `x.query(name)` we do not know what `x` is.
         if keeps_commands && !is_method && !sinks.is_empty() {
@@ -603,6 +615,30 @@ impl<'a> Sites<'a> {
             kept: self.kept(node, &call.args, &borrowed),
             borrowed,
         }
+    }
+
+    /// The arguments of a `format!` that can change where an address leads. An escaped
+    /// one after the `?` cannot. `None` if that is all of them.
+    fn unescaped(&self, node: NodeId, args: &[Value]) -> Option<Vec<usize>> {
+        let tree = &self.file().tree;
+        let Kind::Macro { args: code, .. } = tree.kind(node) else {
+            return None;
+        };
+        let is_escaped = |origin: &MadeFrom| match origin {
+            MadeFrom::Call(call) => {
+                let names = self.file().names.globals(tree.name_node(*call));
+                !names.is_empty() && names.iter().all(|name| library::escapes(name))
+            }
+            _ => false,
+        };
+        let mut safe = outgoing::parameters(tree, code);
+        safe.retain(|&number| {
+            let value = args.get(number);
+            let origins = value.map(|&value| self.origins(value, false));
+            origins.is_some_and(|all| !all.is_empty() && all.iter().all(is_escaped))
+        });
+        let others = (0..args.len()).filter(|number| !safe.contains(number));
+        (!safe.is_empty()).then(|| others.collect())
     }
 
     /// The arguments that a method of a database connection leaves as they are.
@@ -737,7 +773,10 @@ impl<'a> Sites<'a> {
         let names = self.file().names.globals(tree.name_node(node));
         let owners = names.iter().filter_map(|name| name.rsplit_once("::"));
         let owners: Vec<&str> = owners.map(|(owner, _)| owner).collect();
-        let is_clean = |owner: &&str| library::cannot_hold_text(owner);
+        let is_clean = |owner: &&str| {
+            library::cannot_hold_text(owner)
+                && !(self.matcher.is_about_urls && library::is_an_address(owner))
+        };
         // `Uuid::parse_str(text)` gives a `Uuid`.
         if self.matcher.numbers_are_clean && !owners.is_empty() && owners.iter().all(is_clean) {
             return Some(Effect::Clean);
@@ -764,14 +803,21 @@ impl<'a> Sites<'a> {
         if matches!(tree.kind(node), Kind::Macro { .. }) {
             return Vec::new();
         }
-        let Kind::MethodCall { .. } = tree.kind(node) else {
+        let Kind::MethodCall { receiver, .. } = tree.kind(node) else {
             return self.matcher.dangers_by_name(self.project, self.place(node));
+        };
+        // A `static` has no variable, but somebody wrote down its type.
+        let has_type = |owner: &str| {
+            let ty = self.type_of(*receiver);
+            ty.is_some_and(|ty| ty.with_target().any(|ty| self.is_type(&ty.name, owner)))
         };
         let name = self.name(node);
         let dangers = self.matcher.sinks.get(name).into_iter().flatten();
         let dangers = dangers.filter(|danger| match danger.owner {
+            Some(owner) if library::is_no_method(owner, name) => false,
             Some(owner) => {
-                first.is_some_and(|first| self.is_a(first, owner))
+                has_type(owner)
+                    || first.is_some_and(|first| self.is_a(first, owner))
                     || !danger.used_by.is_empty()
                         && first.is_some_and(|first| self.may_be_lent(node, first, &danger.used_by))
             }
@@ -953,9 +999,11 @@ impl<'a> Sites<'a> {
                 let mut names = names.globals(tree.name_node(*node)).iter();
                 names.any(|name| match wanted.call {
                     Some(call) => self.project.name_ends_with(name, call),
-                    None => name
-                        .rsplit_once("::")
-                        .is_some_and(|(owner, _)| self.is_type(owner, wanted.ty)),
+                    None => {
+                        let owner = name.rsplit_once("::").map(|(owner, _)| owner);
+                        let ty = library::gives(name).or(owner);
+                        ty.is_some_and(|ty| self.is_type(ty, wanted.ty))
+                    }
                 })
             }
         })

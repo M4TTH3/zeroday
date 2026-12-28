@@ -1,22 +1,22 @@
 use zeroday_sdk::{
-    Example, Findings, Plugin, ProjectCx, Taint, call, parse_to_number, web_request_params,
+    Example, Findings, Plugin, ProjectCx, Taint, call, method, parse_to_number, web_request_params,
 };
 
 /// Reports a request that the server sends to an address with text from a visitor.
 /// The visitor can then make the server talk to machines that only it can reach, or
 /// call another part of an API.
 ///
-/// To fix it, only allow a fixed list of values, or escape the text, for example
-/// with `urlencoding::encode`. If visitors may choose the whole address, also make
-/// sure that it is not one inside your own network.
-///
-/// A number counts as safe here. That is also so for an `IpAddr` from a visitor.
+/// To fix it, only allow a fixed list of values. A value after the `?` can also be
+/// escaped, for example with `urlencoding::encode`. That is not enough in other places,
+/// because it leaves `..` and the name of a host as they are. If visitors may choose the
+/// whole address, make sure that it does not lead into your own network.
 pub struct RequestForgery;
 
 const IS_FIXED: &str = "Is every part of the address in `matched` that the user of the program can \
                         choose either checked against a fixed list of allowed values that stops \
-                        the function, or escaped, so that it cannot change the host or the path \
-                        or add a parameter?";
+                        the function, or a value after the `?` that is escaped? It is also fine \
+                        if the function looks up the IP address of the host and stops for a \
+                        private one.";
 
 impl Plugin for RequestForgery {
     fn id(&self) -> &'static str {
@@ -28,8 +28,10 @@ impl Plugin for RequestForgery {
             .source(web_request_params())
             .sink(call("reqwest::Client::get").arg(0))
             .cleaned_by(parse_to_number())
-            .cleaned_by(call("urlencoding::encode"))
-            .cleaned_by(call("form_urlencoded::byte_serialize"));
+            // These only write what comes after the `?`.
+            .cleaned_by(call("serde_urlencoded::to_string"))
+            .cleaned_by(method("append_pair"))
+            .only_passes(call("Url::parse_with_params").arg(0));
         for route in cx.taint(address) {
             out.report_route(&route, "a visitor can change where this request goes")
                 .dismiss_if_yes("is_fixed", IS_FIXED);
@@ -37,90 +39,126 @@ impl Plugin for RequestForgery {
     }
 
     fn examples(&self) -> Vec<Example> {
-        let bug = |code| Example::bug("is_fixed", code);
-        let safe = |code| Example::safe("is_fixed", code);
-        vec![
-            bug(r#"
+        [bugs(), safe_ones()].into_iter().flatten().collect()
+    }
+}
+
+fn bugs() -> Vec<Example> {
+    let bug = |code| Example::bug("is_fixed", code);
+    vec![
+        bug(r#"
 async fn preview(Query(p): Query<Params>) -> Result<String, Error> {
     Ok(reqwest::get(&p.url).await?.text().await?)
 }"#),
-            // The visitor can add a parameter, or leave the folder with `../`.
-            bug(r#"
+        // The visitor can add a parameter, or leave the folder with `../`.
+        bug(r#"
 async fn image(Query(p): Query<Params>, client: Data<Client>) -> Result<Bytes, Error> {
     let format = p.format.unwrap_or("jpg".to_string());
     let url = format!("{IMAGES}/image/process.{format}?src={}", encode(&p.name));
     Ok(client.get(url).send().await?.bytes().await?)
 }"#),
-            // `https://api.example.com.evil.com` starts the same.
-            bug(r#"
+        // `https://api.example.com.evil.com` starts the same.
+        bug(r#"
 async fn fetch(Query(p): Query<Params>, client: Data<Client>) -> Result<String, Error> {
     if !p.url.starts_with("https://api.example.com") { return Err(Error::BadUrl); }
     Ok(client.get(&p.url).send().await?.text().await?)
 }"#),
-            // So does the end of `evilexample.com`.
-            bug(r#"
+        // So does the end of `evilexample.com`.
+        bug(r#"
 async fn fetch(Json(body): Json<Hook>, client: Data<Client>) -> Result<(), Error> {
     let url = Url::parse(&body.url)?;
     if !url.host_str().unwrap_or("").ends_with("example.com") { return Err(Error::BadUrl); }
     client.post(url).json(&body.event).send().await?;
     Ok(())
 }"#),
-            // `join` with a whole address replaces the first one.
-            bug(r#"
+        // `join` with a whole address replaces the first one.
+        bug(r#"
 async fn page(Path(name): Path<String>, client: Data<Client>) -> Result<String, Error> {
     let url = Url::parse("https://docs.example.com/pages/")?.join(&name)?;
     Ok(client.get(url).send().await?.text().await?)
 }"#),
-            bug(r#"
+        bug(r#"
 async fn status(Path(shop): Path<String>) -> Result<String, Error> {
     let url = format!("https://{shop}.example.com/status");
     Ok(reqwest::get(url).await?.text().await?)
 }"#),
-            bug(r#"
+        bug(r#"
 async fn import(Json(body): Json<Import>) -> Result<String, Error> {
     let url = Url::parse(&body.url)?;
     if url.scheme() != "https" { return Err(Error::BadUrl); }
     Ok(reqwest::get(url).await?.text().await?)
 }"#),
-            // Only one of the two is escaped.
-            bug(r#"
+        // Only one of the two is escaped.
+        bug(r#"
 async fn file(Path((repo, name)): Path<(String, String)>) -> Result<Bytes, Error> {
     let url = format!("{FILES}/{repo}/{}", urlencoding::encode(&name));
     Ok(reqwest::get(url).await?.bytes().await?)
 }"#),
-            // It goes on after the warning.
-            bug(r#"
+        // That is still the same host.
+        bug(r#"
+async fn health(Query(p): Query<Params>, client: Data<Client>) -> Result<String, Error> {
+    let url = format!("http://{}/health", urlencoding::encode(&p.host));
+    Ok(client.get(url).send().await?.text().await?)
+}"#),
+        // There are many other names and numbers for the same computer.
+        bug(r#"
+async fn fetch(Json(body): Json<Hook>, client: Data<Client>) -> Result<(), Error> {
+    let url = Url::parse(&body.url)?;
+    if matches!(url.host_str(), Some("localhost" | "127.0.0.1")) { return Err(Error::BadUrl); }
+    client.post(url).json(&body.event).send().await?;
+    Ok(())
+}"#),
+        // It goes on after the warning.
+        bug(r#"
 async fn call(Query(p): Query<Params>) -> Result<String, Error> {
     if !HOSTS.contains(&p.host.as_str()) { warn!("unknown host {}", p.host); }
     let url = format!("https://{}/health", p.host);
     Ok(reqwest::get(url).await?.text().await?)
 }"#),
-            safe(
-                r#"
+    ]
+}
+
+fn safe_ones() -> Vec<Example> {
+    let safe = |code| Example::safe("is_fixed", code);
+    vec![
+        safe(
+            r#"
 async fn image(Query(p): Query<Params>, client: Data<Client>) -> Result<Bytes, Error> {
     if !matches!(p.format.as_str(), "jpg" | "png" | "webp") { return Err(Error::BadFormat); }
     let url = format!("{IMAGES}/image/process.{}", p.format);
     Ok(client.get(url).send().await?.bytes().await?)
 }"#,
-            ),
-            safe(
-                r#"
+        ),
+        safe(
+            r#"
 async fn call(Query(p): Query<Params>) -> Result<String, Error> {
     if !HOSTS.contains(&p.host.as_str()) { return Err(Error::BadHost); }
     let url = format!("https://{}/health", p.host);
     Ok(reqwest::get(url).await?.text().await?)
 }"#,
-            ),
-            safe(
-                r#"
+        ),
+        safe(
+            r#"
 async fn search(Query(p): Query<Params>) -> Result<String, Error> {
     let words = utf8_percent_encode(&p.words, NON_ALPHANUMERIC);
     let url = format!("https://api.example.com/search?q={words}");
     Ok(reqwest::get(url).await?.text().await?)
 }"#,
-            ),
-            safe(
-                r#"
+        ),
+        safe(
+            r#"
+async fn hook(Json(body): Json<Hook>) -> Result<(), Error> {
+    let url = Url::parse(&body.url)?;
+    let host = url.host_str().ok_or(Error::BadUrl)?.to_owned();
+    let ip = lookup_host((host.as_str(), 443)).await?.next().ok_or(Error::BadUrl)?;
+    if is_private(ip.ip()) { return Err(Error::BadUrl); }
+    let client = Client::builder().resolve(&host, ip).redirect(Policy::none()).build()?;
+    client.post(url).json(&body.event).send().await?;
+    Ok(())
+}"#,
+        ),
+        safe(
+            r#"
 async fn status(Path(region): Path<String>) -> Result<String, Error> {
     let host = match region.as_str() {
         "eu" | "us" => format!("{region}.example.com"),
@@ -128,9 +166,8 @@ async fn status(Path(region): Path<String>) -> Result<String, Error> {
     };
     Ok(reqwest::get(format!("https://{host}/status")).await?.text().await?)
 }"#,
-            ),
-        ]
-    }
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -146,9 +183,12 @@ mod tests {
     /// Counts what is reported for a visitor's `p.url` and `p.id: u64`.
     fn finds(code: &str, count: usize) {
         let code = format!(
-            "struct Params {{ url: String, id: u64 }}
-            async fn f(Query(p): Query<Params>, s: State<App>) {{ {code}; }}
-            struct App {{ http: reqwest::Client, agent: ureq::Agent, map: HashMap<String, u8> }}"
+            "struct Params {{ url: String, id: u64, ip: IpAddr }}
+            static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(make);
+            static CELL: OnceLock<reqwest::Client> = OnceLock::new();
+            async fn f(Query(p): Query<Params>, s: State<App>, c: &App) {{ {code}; }}
+            struct App {{ http: reqwest::Client, agent: ureq::Agent, map: HashMap<String, u8> }}
+            impl App {{ fn client(&self) -> &reqwest::Client {{ &self.http }} }}"
         );
         check(RequestForgery).file("src/lib.rs", &code).finds(count);
     }
@@ -168,6 +208,33 @@ mod tests {
             "http::Request::builder().method(\"GET\").uri(&p.url).body(b)",
             "ureq::get(&p.url).call()",
             "ureq::request(\"GET\", &p.url)",
+            "ureq::agent().get(&p.url).call()",
+            "s.agent.request_url(\"GET\", &p.url)",
+            "s.client().get(&p.url)",
+            "c.client().clone().put(&p.url)",
+            "let http = c.client(); http.patch(&p.url)",
+            "CLIENT.delete(&p.url)",
+            "CELL.get_or_init(make).get(&p.url)",
+            "CELL.get().unwrap().get(&p.url)",
+            "let c: reqwest::blocking::Client = make(); c.get(&p.url)",
+            "let c: reqwest_middleware::ClientWithMiddleware = make(); c.get(&p.url)",
+            "isahc::get_async(&p.url)",
+            "isahc::Request::get(&p.url).body(())",
+            "surf::post(&p.url)",
+            "attohttpc::get(&p.url).send()",
+            "minreq::get(&p.url).send()",
+            "http::Request::get(&p.url).body(b)",
+            "hyper::Request::builder().uri(&p.url)",
+            "let c = hyper_util::client::legacy::Client::builder(e).build_http(); c.get(p.url.parse()?)",
+            "let mut easy = curl::easy::Easy::new(); easy.url(&p.url)",
+            "tokio::net::TcpStream::connect(&p.url)",
+            "tonic::transport::Channel::from_shared(p.url)",
+            // Those of the server itself count too, and `..` leaves the folder.
+            "reqwest::get(format!(\"http://{}/a\", p.ip))",
+            "reqwest::get(format!(\"http://{}/a\", urlencoding::encode(&p.url)))",
+            "let name = urlencoding::encode(&p.url); reqwest::get(format!(\"{URL}/{name}?a={name}\"))",
+            "reqwest::get(format!(\"{URL}?a={}\", p.url))",
+            "let mut u = Url::parse(&p.url)?; u.query_pairs_mut().append_pair(\"a\", \"b\"); reqwest::get(u)",
             "tokio_tungstenite::connect_async(&p.url)",
             "awc::Client::default().ws(&p.url)",
         ] {
@@ -182,10 +249,15 @@ mod tests {
             "s.http.post(URL).body(p.url).send()",
             "s.http.get(URL).header(\"a\", &p.url).send()",
             "s.http.get(format!(\"{URL}/{}\", p.id)).send()",
-            "s.http.get(format!(\"{URL}/{}\", urlencoding::encode(&p.url))).send()",
+            "s.http.get(format!(\"{URL}?{}\", serde_urlencoded::to_string(&p)?)).send()",
+            "s.http.get(format!(\"{URL}?a={}\", urlencoding::encode(&p.url))).send()",
+            "let name = urlencoding::encode(&p.url); reqwest::get(format!(\"{URL}?a={name}\"))",
+            "let mut u = Url::parse(URL)?; u.query_pairs_mut().append_pair(\"a\", &p.url); reqwest::get(u)",
+            "reqwest::get(Url::parse_with_params(URL, &[(\"a\", &p.url)])?)",
             "s.map.get(&p.url)",
             "let r = s.http.get(URL).send().await?; r.headers().get(&p.url)",
             "let r = http::Request::builder().uri(URL); r.headers_ref().get(&p.url)",
+            "let r = http::Request::get(URL); r.headers_ref().get(&p.url)",
         ] {
             finds(code, 0);
         }

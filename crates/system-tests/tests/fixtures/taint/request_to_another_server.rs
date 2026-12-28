@@ -19,7 +19,8 @@ fn address(
     format!("http://images.internal/process.{format}?src={name}") // route: request-forgery
 }
 
+/// This does not escape `..`, but it is in the parameters.
 pub async fn escaped(State(app): State<App>, Query(p): Query<Params>) -> Result<Bytes, Error> {
-    let url = format!("http://images.internal/{}", urlencoding::encode(&p.name));
+    let url = format!("http://images.internal/a?{}", serde_urlencoded::to_string(&p)?);
     Ok(app.client.get(url).query(&[("size", &p.size)]).send().await?.bytes().await?)
 }

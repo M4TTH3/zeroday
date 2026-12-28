@@ -765,11 +765,15 @@ pub const SINKS: &[Sinks] = &[
     Sinks {
         kind: "url",
         owners: &[
+            "attohttpc",
+            "attohttpc::Session",
             "awc::Client",
             "hyper::Client",
+            "hyper::client::Client",
             "hyper_util::client::legacy::Client",
             "isahc",
             "isahc::HttpClient",
+            "minreq",
             "reqwest",
             "reqwest::Client",
             "reqwest::ClientBuilder",
@@ -845,6 +849,36 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "url",
+        owners: ONLY_FUNCTIONS,
+        names: &[
+            "connect", "delete", "get", "head", "options", "patch", "post", "put", "trace",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["std::net::TcpStream", "tokio::net::TcpStream"],
+        names: &["connect", "connect_timeout"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["tonic::transport::Channel", "tonic::transport::Endpoint"],
+        names: &["from_shared"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["curl::easy::Easy", "curl::easy::Easy2"],
+        names: &["url"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
         owners: &["tokio_tungstenite", "tungstenite"],
         names: &[
             "connect",
@@ -857,6 +891,20 @@ pub const SINKS: &[Sinks] = &[
         used_by: &[],
     },
 ];
+
+/// Types with a `Type::get(address)`, but without an `x.get(address)`.
+const ONLY_FUNCTIONS: &[&str] = &["http::Request", "hyper::Request", "isahc::Request"];
+
+/// Whether a type does not have a method that we know as a function of it. In
+/// `request.headers_ref().get(name)`, the `get` is of something else.
+pub fn is_no_method(ty: &str, name: &str) -> bool {
+    ONLY_FUNCTIONS.contains(&ty) && name != "uri"
+}
+
+/// The type that a function gives, if that is not the one it belongs to.
+pub fn gives(function: &str) -> Option<&'static str> {
+    (function == "ureq::agent").then_some("ureq::Agent")
+}
 
 /// Packages that lend out connections of others.
 const POOLS: &[&str] = &[
@@ -988,7 +1036,7 @@ pub fn is_a_builder(ty: &str) -> bool {
 /// Whether a method makes what the builder is for, as in
 /// `Client::builder().timeout(limit).build()`.
 pub fn builds(method: &str) -> bool {
-    matches!(method, "build" | "finish")
+    matches!(method, "build" | "build_http" | "finish")
 }
 
 /// Web frameworks, by the first part of their names.
@@ -1062,6 +1110,18 @@ pub enum HeldBy {
     Client,
     /// A server or a client.
     Both,
+}
+
+/// Whether a function escapes every letter that means something in an address. It still
+/// leaves `..` and the names of hosts as they are.
+pub fn escapes(function: &str) -> bool {
+    matches!(
+        function,
+        "form_urlencoded::byte_serialize"
+            | "url::form_urlencoded::byte_serialize"
+            | "urlencoding::encode"
+            | "urlencoding::encode_binary"
+    )
 }
 
 /// Whether a name is one of a constant, such as `MAX_SIZE`. Functions are never written
@@ -1188,6 +1248,8 @@ const HARMLESS: &[&str] = &[
     "ObjectId",
     "Ordering",
     "SocketAddr",
+    "SocketAddrV4",
+    "SocketAddrV6",
     "SystemTime",
     "Ulid",
     "Uuid",
@@ -1199,50 +1261,80 @@ const HOLDERS: &[&str] = &[
     "Vec",
 ];
 
-/// Whether a type cannot hold any text, such as a number.
-pub fn is_harmless(project: &Project, ty: &Type) -> bool {
+/// Whether a type is the address of a computer. It has no text, but it can be one that
+/// only the server can reach.
+pub fn is_an_address(ty: &str) -> bool {
+    let name = ty.rsplit("::").next().unwrap_or(ty);
+    matches!(
+        name,
+        "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4" | "SocketAddrV6"
+    )
+}
+
+/// Whether a type cannot hold any text, such as a number. With `is_about_urls`, the
+/// address of a computer is not harmless.
+pub fn is_harmless(project: &Project, ty: &Type, is_about_urls: bool) -> bool {
     /// How many types to look at. Some contain themselves.
     const MAX_TYPES: usize = 100;
 
-    holds_no_text(project, ty, false, &Cell::new(MAX_TYPES))
+    let look = Look {
+        project,
+        is_about_urls,
+        left: Cell::new(MAX_TYPES),
+    };
+    look.holds_no_text(ty, false)
 }
 
-/// `is_in_list` is set for the `u8` in a `Vec<u8>`, which is often text.
-fn holds_no_text(project: &Project, ty: &Type, is_in_list: bool, left: &Cell<usize>) -> bool {
-    let Some(fewer) = left.get().checked_sub(1) else {
-        return false;
-    };
-    left.set(fewer);
-    let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-    let is_harmless = |ty: &Type| holds_no_text(project, ty, is_in_list || last == "Vec", left);
-    if ty.name == TUPLE {
-        return ty.args.iter().all(is_harmless);
-    }
-    if !project.is_own(&ty.name) {
-        // The error in a `Result<u32, String>` can have the text.
-        let has_text = |ty: &Type| matches!(ty.name.as_str(), "str") || ty.name.ends_with("String");
-        return cannot_hold_text(&ty.name) && !(is_in_list && is_letter(last))
-            || is_a_connection(&ty.name)
-            || HOLDERS.contains(&last)
-                && ty.args.first().is_some_and(is_harmless)
-                && !ty.args.get(1).is_some_and(has_text);
-    }
-    // Such as `struct UserId(Uuid)`, or an enum that only has numbers.
-    let [place] = project.defined(&ty.name)[..] else {
-        return false;
-    };
-    let tree = &project.file(place.file).tree;
-    let is_field = |&node: &NodeId| {
-        let ty = project.type_of(Place { node, ..place });
-        ty.is_some_and(|ty| is_harmless(&ty))
-    };
-    let is_part = |part: &NodeId| match tree.kind(*part) {
-        Kind::Variant { parts, .. } => parts.iter().all(is_field),
-        _ => is_field(part),
-    };
-    match tree.kind(place.node) {
-        Kind::TypeDef { parts, .. } => !parts.is_empty() && parts.iter().all(is_part),
-        _ => false,
+/// See [`is_harmless`].
+struct Look<'a> {
+    project: &'a Project,
+    is_about_urls: bool,
+    /// How many more types to look at.
+    left: Cell<usize>,
+}
+
+impl Look<'_> {
+    /// `is_in_list` is set for the `u8` in a `Vec<u8>`, which is often text.
+    fn holds_no_text(&self, ty: &Type, is_in_list: bool) -> bool {
+        let Some(fewer) = self.left.get().checked_sub(1) else {
+            return false;
+        };
+        self.left.set(fewer);
+        let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
+        let is_harmless = |ty: &Type| self.holds_no_text(ty, is_in_list || last == "Vec");
+        if ty.name == TUPLE {
+            return ty.args.iter().all(is_harmless);
+        }
+        if !self.project.is_own(&ty.name) {
+            if self.is_about_urls && is_an_address(&ty.name) {
+                return false;
+            }
+            // The error in a `Result<u32, String>` can have the text.
+            let has_text =
+                |ty: &Type| matches!(ty.name.as_str(), "str") || ty.name.ends_with("String");
+            return cannot_hold_text(&ty.name) && !(is_in_list && is_letter(last))
+                || is_a_connection(&ty.name)
+                || HOLDERS.contains(&last)
+                    && ty.args.first().is_some_and(is_harmless)
+                    && !ty.args.get(1).is_some_and(has_text);
+        }
+        // Such as `struct UserId(Uuid)`, or an enum that only has numbers.
+        let [place] = self.project.defined(&ty.name)[..] else {
+            return false;
+        };
+        let tree = &self.project.file(place.file).tree;
+        let is_field = |&node: &NodeId| {
+            let ty = self.project.type_of(Place { node, ..place });
+            ty.is_some_and(|ty| is_harmless(&ty))
+        };
+        let is_part = |part: &NodeId| match tree.kind(*part) {
+            Kind::Variant { parts, .. } => parts.iter().all(is_field),
+            _ => is_field(part),
+        };
+        match tree.kind(place.node) {
+            Kind::TypeDef { parts, .. } => !parts.is_empty() && parts.iter().all(is_part),
+            _ => false,
+        }
     }
 }
 
@@ -1295,6 +1387,7 @@ mod tests {
                             calls.push(format!("x.{name}(p.name)"));
                         }
                         for code in calls {
+                            let is_real = !(code.starts_with("x.") && is_no_method(owner, name));
                             let code =
                                 format!("fn f(Query(p): Query<P>, x: {owner}) {{ {code}; }}");
                             let file = ("src/lib.rs".to_owned(), zeroday_rust::read(code.clone()));
@@ -1302,7 +1395,7 @@ mod tests {
                             let found = find_routes(&project, &taint, Options::default())
                                 .routes
                                 .len();
-                            assert_eq!(found, 1, "{code}");
+                            assert_eq!(found, usize::from(is_real), "{owner}: {code}");
                         }
                     }
                 }
