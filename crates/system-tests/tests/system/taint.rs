@@ -134,6 +134,11 @@ fn callbacks_get_the_data() {
 }
 
 #[test]
+fn own_requests_are_no_visitors() {
+    check("own_requests_are_no_visitors");
+}
+
+#[test]
 fn known_library_is_described() {
     check("known_library_is_described");
 }
