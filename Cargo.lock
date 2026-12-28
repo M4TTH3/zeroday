@@ -479,7 +479,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "own-rules"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "tempfile",
  "zeroday",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "system-tests"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -1033,7 +1033,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "zeroday"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "zeroday-ast"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rayon",
  "zeroday-rust",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "zeroday-flow"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rayon",
  "zeroday-ast",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "zeroday-rust"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "tree-sitter",
  "tree-sitter-rust",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "zeroday-sdk"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "globset",
  "regex",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "zeroday-triage"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rayon",
  "serde",

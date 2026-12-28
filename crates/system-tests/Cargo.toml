@@ -4,6 +4,8 @@ description = "Runs the whole program on small repos, with rules made for testin
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
