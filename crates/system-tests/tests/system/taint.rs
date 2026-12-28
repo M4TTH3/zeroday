@@ -147,6 +147,11 @@ fn tests_count_if_a_rule_wants_them() {
 }
 
 #[test]
+fn both_sides_of_cfg_if() {
+    check("both_sides_of_cfg_if");
+}
+
+#[test]
 fn names_after_a_star() {
     let test = case("names_after_a_star", BUILT_IN).file(
         "Cargo.toml",

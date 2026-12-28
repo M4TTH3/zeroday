@@ -143,8 +143,11 @@ impl Translator<'_> {
             return (Vec::new(), false);
         }
 
-        let unmarked = self.without_marks(group, body);
-        let body = unmarked.as_deref().unwrap_or(body);
+        let changed = match self.source(name).ends_with("cfg_if") {
+            true => self.without_conditions(group, body),
+            false => self.without_marks(group, body),
+        };
+        let body = changed.as_deref().unwrap_or(body);
         let is_matches = self.source(name).ends_with("matches");
         let as_match = if is_matches { pattern_test(body) } else { None };
         // `vec![0; 3]` is a list, and also fine as two lines of code.
@@ -192,6 +195,37 @@ impl Translator<'_> {
         self.window = window;
         self.shift = outer;
         (args, !parsed.root_node().has_error())
+    }
+
+    /// `if #[cfg(unix)] { a() } else { b() }` is no Rust. Turns it into `if c { a() } ..`,
+    /// or outside a function into the two parts after each other, because those are
+    /// definitions. Every letter keeps its place.
+    fn without_conditions(&self, group: Node, body: &str) -> Option<String> {
+        let start = self.span(group).start as usize + 1;
+        let around = std::iter::successors(group.parent(), Node::parent);
+        let is_in_function = around.into_iter().any(|node| node.kind() == "block");
+        let mut plain = body.as_bytes().to_vec();
+        let mut cursor = group.walk();
+        let all: Vec<Node> = group.children(&mut cursor).collect();
+        let parts = all.get(1..all.len().checked_sub(1)?)?;
+        for part in parts.iter().filter(|part| !is_comment(**part)) {
+            let span = self.span(*part);
+            let from = (span.start as usize).checked_sub(start)?;
+            let place = plain.get_mut(from..span.end as usize - start)?;
+            let is_code = self.text(*part).starts_with('{');
+            match (is_in_function, part.kind()) {
+                (true, "#") => place.fill(b'c'),
+                (true, _) if self.text(*part).starts_with('[') => place.fill(b' '),
+                (true, _) => {}
+                (false, _) if is_code => {
+                    let end = place.len() - 1;
+                    place[0] = b' ';
+                    place[end] = b' ';
+                }
+                (false, _) => place.fill(b' '),
+            }
+        }
+        String::from_utf8(plain).ok()
     }
 
     /// In `warn!(?error, id = %user.id, "text")`, the `?` and `%` only say how to

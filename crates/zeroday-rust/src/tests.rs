@@ -454,6 +454,58 @@ fn bodies_of_macro_rules_are_read() {
 }
 
 #[test]
+fn both_sides_of_cfg_if_are_read() {
+    let branches = "if #[cfg(all(unix, a))] { a.go(); } else if #[cfg(b)] { b() } else { c() }";
+    let inside = format!("fn f() {{ cfg_if! {{ {branches} }} g(); }}");
+    let items = "cfg_if::cfg_if! {
+        // Which system it is.
+        if #[cfg(unix)] { mod a; pub fn é() { x.unwrap(); } } else { use b::c; fn é() {} }
+    } fn g() {}";
+    let empty = "cfg_if! { if #[cfg(a)] {} }";
+    for (code, parts) in [
+        (
+            inside.as_str(),
+            &[
+                "If(",
+                "MethodCall go(Path a)",
+                "Call(Path b)",
+                "Call(Path c)",
+            ][..],
+        ),
+        (
+            items,
+            &[
+                "Module a",
+                "Function é",
+                "MethodCall unwrap(Path x)",
+                "Import b::c",
+            ],
+        ),
+        (empty, &[]),
+    ] {
+        let tree = tree(code);
+        assert_eq!(tree.unread(), [], "{code}");
+        let outline = tree.outline(tree.root());
+        for part in parts {
+            assert!(outline.contains(part), "{part} is not in {outline}");
+        }
+    }
+    let tree = tree(items);
+    let is_unwrap = |&id: &NodeId| tree.outline(id) == "MethodCall unwrap(Path x)";
+    let call = tree.nodes().find(is_unwrap).unwrap();
+    assert_eq!(tree.text(tree.node(call).span), "x.unwrap()");
+    // Half of one is no reason to stop.
+    for code in [
+        "cfg_if! { if #[cfg(a)] { fn f( } }",
+        "cfg_if! { else",
+        "cfg_if!()",
+        "cfg_if!{é}",
+    ] {
+        self::tree(code);
+    }
+}
+
+#[test]
 fn a_macro_with_its_own_grammar_is_listed() {
     let tree = tree("fn f() { select! { a = b.go() => { c.unwrap(); } } }");
     assert_eq!(tree.unread().len(), 1);
