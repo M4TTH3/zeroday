@@ -129,6 +129,11 @@ fn names_after_a_star() {
 }
 
 #[test]
+fn callbacks_get_the_data() {
+    check("callbacks_get_the_data");
+}
+
+#[test]
 fn known_library_is_described() {
     check("known_library_is_described");
 }

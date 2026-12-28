@@ -7,7 +7,7 @@ use std::cell::Cell;
 
 use crate::names::VariableId;
 use crate::project::{File, Place, Project};
-use crate::{Kind, Literal, NodeId, Span};
+use crate::{Kind, Literal, NodeId, Span, Tree};
 
 /// A type such as `Option<i64>`. References are left out.
 #[derive(Clone, Debug, PartialEq)]
@@ -488,19 +488,7 @@ impl Search<'_> {
             return None;
         };
         let ty = self.written(Place { node: *ty, ..place })?;
-        // Only the compiler knows what `T` is in `fn load<T>() -> T`.
-        let ty = self.fill_in(ty, place, &[])?;
-        match tree.around(place.node).next() {
-            Some(owner) => self.fill_in(
-                ty,
-                Place {
-                    node: owner,
-                    ..place
-                },
-                &[],
-            ),
-            None => Some(ty),
-        }
+        self.without_generics(ty, place)
     }
 
     fn variable(&self, place: Place, variable: VariableId) -> Option<Type> {
@@ -529,6 +517,7 @@ impl Search<'_> {
                 Kind::Param { ty: None, .. } if file.tree.is_self_name(binding) => {
                     return self.own_type(file, around);
                 }
+                Kind::Param { ty: None, .. } => self.closure_input(at(around))?,
                 Kind::Pattern { .. } | Kind::Named { .. } => {
                     steps_out.push(around);
                     continue;
@@ -538,6 +527,130 @@ impl Search<'_> {
             return self.take_apart(file, whole, &steps_out);
         }
         None
+    }
+
+    /// The type of an input of a closure, if one of the project's own functions says
+    /// so. For `each(|name| ..)`, that is the `&str` in `fn each(f: impl Fn(&str))`.
+    fn closure_input(&self, param: Place) -> Option<Type> {
+        let file = self.project.file(param.file);
+        let tree = &file.tree;
+        let closure = tree.node(param.node).parent?;
+        let Kind::Closure { params, .. } = tree.kind(closure) else {
+            return None;
+        };
+        let input = params.iter().position(|&id| id == param.node)?;
+        let mut arg = closure;
+        let mut call = tree.node(closure).parent?;
+        while let Kind::Borrow { .. } = tree.kind(call) {
+            (arg, call) = (call, tree.node(call).parent?);
+        }
+        let (args, has_receiver) = match tree.kind(call) {
+            Kind::Call { args, .. } => (args, false),
+            Kind::MethodCall { args, .. } => (args, true),
+            _ => return None,
+        };
+        if args.iter().any(|&id| tree.is_conditional(id)) {
+            return None;
+        }
+        let number = args.iter().position(|&id| id == arg)?;
+        let place = self.called(Place {
+            node: call,
+            ..param
+        })?;
+        let tree = &self.project.file(place.file).tree;
+        let Kind::Function { params, .. } = tree.kind(place.node) else {
+            return None;
+        };
+        let has_self = params.first().is_some_and(|&first| match tree.kind(first) {
+            Kind::Param { pattern, .. } => tree.is_self_name(*pattern),
+            _ => false,
+        });
+        let skipped = usize::from(has_receiver && has_self);
+        if has_receiver && !has_self || params.iter().any(|&id| tree.is_conditional(id)) {
+            return None;
+        }
+        let Kind::Param { ty: Some(ty), .. } = *tree.kind(*params.get(number + skipped)?) else {
+            return None;
+        };
+        let inputs = self.inputs_of(tree, place.node, ty)?;
+        let node = *inputs.get(input)?;
+        let ty = self.written(Place { node, ..place })?;
+        self.without_generics(ty, place)
+    }
+
+    /// The only function of the project that a call can go to.
+    fn called(&self, call: Place) -> Option<Place> {
+        let file = self.project.file(call.file);
+        let only = |name: &str| match self.project.defined(name) {
+            [place] => Some(*place),
+            _ => None,
+        };
+        let name = match *file.tree.kind(call.node) {
+            Kind::Call { callee, .. } => file.names.globals(callee),
+            Kind::MethodCall { .. } => file.names.globals(call.node),
+            _ => return None,
+        };
+        if !name.is_empty() {
+            return only(self.project.only_name(name)?);
+        }
+        let Kind::MethodCall {
+            receiver, method, ..
+        } = *file.tree.kind(call.node)
+        else {
+            return None;
+        };
+        let node = receiver;
+        let ty = self.value(Place { node, ..call })?;
+        let method = file.tree.text(method);
+        // A type hides what it points to.
+        let mut names = ty.with_target().map(|ty| format!("{}::{method}", ty.name));
+        only(&names.find(|name| !self.project.defined(name).is_empty())?)
+    }
+
+    /// The inputs of something that can be called, such as `impl Fn(u8)`, `fn(u8)`, or
+    /// the `F` in `fn each<F: Fn(u8)>(f: F)`.
+    fn inputs_of<'t>(&self, tree: &'t Tree, function: NodeId, ty: NodeId) -> Option<&'t [NodeId]> {
+        /// How much code there can be in a `where`. Real ones are far shorter.
+        const MAX_NODES: usize = 1_000;
+
+        let parts = |id: NodeId, wanted: &str| match tree.kind(id) {
+            Kind::Other { name, children } if *name == wanted => Some(&children[..]),
+            _ => None,
+        };
+        let mut around = vec![ty];
+        if let Kind::NamedType { segments, types } = tree.kind(ty)
+            && let ([name], []) = (&segments[..], &types[..])
+        {
+            // `<F: Fn(u8)>` and `where F: Fn(u8)` both start with the `F`.
+            let name = tree.text(*name);
+            let is_about = |&id: &NodeId| match tree.kind(id) {
+                Kind::Other { children, .. } => children
+                    .first()
+                    .is_some_and(|&first| tree.text(tree.node(first).span) == name),
+                _ => false,
+            };
+            let extra = tree.extra(function).iter();
+            let extra = extra.flat_map(|&id| tree.inside(id)).take(MAX_NODES);
+            around = extra.filter(is_about).collect();
+        }
+        // The first one is the outermost, and `fn(A, fn(B))` has another one in it.
+        let mut all = around
+            .iter()
+            .flat_map(|&id| tree.inside(id))
+            .take(MAX_NODES);
+        let function = all.find_map(|id| parts(id, "function_type"))?;
+        function.iter().find_map(|&id| parts(id, "parameters"))
+    }
+
+    /// Only the compiler knows what `T` is in a function with `<T>`, or in an `impl`
+    /// with one.
+    fn without_generics(&self, ty: Type, function: Place) -> Option<Type> {
+        let ty = self.fill_in(ty, function, &[])?;
+        let tree = &self.project.file(function.file).tree;
+        match tree.around(function.node).next() {
+            Some(node) => self.fill_in(ty, Place { node, ..function }, &[]),
+            None => Some(ty),
+        }
     }
 
     /// The type of the values that a `for` goes through.

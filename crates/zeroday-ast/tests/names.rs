@@ -1225,3 +1225,113 @@ fn a_star_does_not_hide_what_everyone_uses() {
         assert_eq!(type_in_package(code), expected, "{code}");
     }
 }
+
+#[test]
+fn inputs_of_closures_have_the_type_that_the_function_says() {
+    for (function, call, expected) in [
+        ("fn each(f: impl Fn(u8)) {}", "each(|x| { x; })", "u8"),
+        (
+            "fn each(n: N, f: impl Fn(N, &Vec<u8>)) {}",
+            "each(1, |_, x| { x; })",
+            "Vec",
+        ),
+        (
+            "fn each<F: FnMut(u8) + Send>(f: F) {}",
+            "each(|x| { x; })",
+            "u8",
+        ),
+        (
+            "fn each<F>(f: F) where F: std::ops::FnOnce(u8) -> S {}",
+            "each(|x| { x; })",
+            "u8",
+        ),
+        (
+            "fn each<F: for<'a> Fn(&'a u8)>(f: F) {}",
+            "each(|x| { x; })",
+            "u8",
+        ),
+        (
+            "fn each(f: &mut dyn FnMut(u8)) {}",
+            "each(&mut |x| { x; })",
+            "u8",
+        ),
+        (
+            "fn each(f: fn(u8, fn(i64))) {}",
+            "each(|x, y| { x; })",
+            "u8",
+        ),
+        (
+            "fn each(f: impl Fn(Option<u8>)) {}",
+            "each(|x| { x.unwrap(); })",
+            "u8",
+        ),
+        (
+            "fn each(f: impl Fn((i64, u8))) {}",
+            "each(|(_, x)| { x; })",
+            "u8",
+        ),
+        (
+            "struct S; impl S { fn each(&self, f: impl Fn(u8)) {} }",
+            "S.each(|x| { x; })",
+            "unknown",
+        ),
+        (
+            "struct S; impl S { fn each(&self, f: impl Fn(u8)) {} }",
+            "let s: S = s(); s.each(|x| { x; })",
+            "u8",
+        ),
+        (
+            "struct S; impl S { fn each(&self, f: impl Fn(u8)) {} }",
+            "S::each(&s, |x| { x; })",
+            "u8",
+        ),
+        // It says something else itself.
+        ("fn each(f: impl Fn(u8)) {}", "each(|x: i64| { x; })", "i64"),
+        // Only the compiler knows these.
+        (
+            "fn each<T>(f: impl Fn(T)) {}",
+            "each(|x| { x; })",
+            "unknown",
+        ),
+        (
+            "struct S<T>(T); impl<T> S<T> { fn each(&self, f: impl Fn(T)) {} }",
+            "S::each(&s, |x| { x; })",
+            "unknown",
+        ),
+        (
+            "#[cfg(a)] fn each(f: impl Fn(u8)) {} #[cfg(b)] fn each(f: impl Fn(S)) {}",
+            "each(|x| { x; })",
+            "unknown",
+        ),
+        (
+            "fn each(#[cfg(a)] n: N, f: impl Fn(u8)) {}",
+            "each(|x| { x; })",
+            "unknown",
+        ),
+        (
+            "fn each(f: impl Fn(u8)) {}",
+            "each(|_, x| { x; })",
+            "unknown",
+        ),
+        ("fn each(f: impl Other) {}", "each(|x| { x; })", "unknown"),
+        ("", "each(|x| { x; })", "unknown"),
+        ("", "l.each(|x| { x; })", "unknown"),
+    ] {
+        let code = format!("{function} fn test<T>() {{ {call}; }}");
+        // The closure is the last block, so its `x` is what we look at.
+        let found = last_value(&project(&[("src/lib.rs", &code)]));
+        assert_eq!(found, expected, "{code}");
+    }
+}
+
+/// Each closure needs the type of the one around it.
+#[test]
+fn closures_in_closures_do_not_hang() {
+    let method = "struct S; impl S { fn each(&self, f: impl Fn(S)) {} }";
+    let start = "s.each(|s| ".repeat(60);
+    let end = ")".repeat(60);
+    let code = format!("{method} fn test(s: S) {{ {start} {{ s; }} {end}; }}");
+    let started = std::time::Instant::now();
+    last_value(&project(&[("src/lib.rs", &code)]));
+    assert!(started.elapsed().as_secs() < 5);
+}
