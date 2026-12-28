@@ -21,6 +21,7 @@ fn writes_through_a_reference() {
         "f { let mut l = vec![S::new()]; for s in &mut l { s.push(&p.name); } sqlx::query(&l[0]); }",
         "f { let mut l = vec![S::new()]; l.iter_mut().for_each(|s| s.push(&p.name)); sqlx::query(&l[0]); }",
         "f { let mut l = vec![S::new()]; l.get_mut(0).unwrap().push(&p.name); sqlx::query(&l[0]); }",
+        "f { let mut l = vec![S::new()]; l.retain_mut(|s| { s.push(&p.name); true }); sqlx::query(&l[0]); }",
         "f { let mut a = P::new(); let P { ref mut name, .. } = a; name.push(&p.name); sqlx::query(&a.name); }",
         "f { let mut q = S::new(); let add = |s: &mut S, x| s.push(x); add(&mut q, &p.name); sqlx::query(&q); }",
         "f { let mut q = S::new(); fill(&mut q as *mut S, &p.name); sqlx::query(&q); }",
@@ -365,6 +366,8 @@ fn a_check_only_counts_if_it_is_the_one() {
         "let Ok(1) = is_allowed(&p.sort) else { return };",
         "if !is_allowed(&p) { return; }",
         "match is_allowed(&p.sort) { true => {}, false => return }",
+        "anyhow::ensure!(is_allowed(&p.sort));",
+        "anyhow::ensure!(is_allowed(&p.sort), \"no\");",
     ] {
         assert_eq!(count("", &format!("{body} {query}")), 0, "{body}");
     }

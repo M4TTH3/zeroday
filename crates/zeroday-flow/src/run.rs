@@ -8,8 +8,8 @@ use zeroday_ast::{Calls, Kind, NodeId, Place, Project};
 
 use crate::constants::{FixedInputs, InputFinder};
 use crate::follow::{Hits, Summary, follow};
+use crate::foreign;
 use crate::graph::Graph;
-use crate::library;
 use crate::route::{Route, Trail};
 use crate::site::{Matcher, Sites, may_be};
 use crate::taint::{Function, Origin, Speed, Taint, call};
@@ -233,27 +233,10 @@ fn functions_that_matter(
     groups.collect()
 }
 
-/// Whether to follow a method of an unknown type into every one of the project
-/// that has its name.
-fn can_be_own(project: &Project, call: Place) -> bool {
-    let file = project.file(call.file);
-    let Kind::MethodCall {
-        receiver,
-        method,
-        args,
-        ..
-    } = file.tree.kind(call.node)
-    else {
-        return false;
-    };
-    library::can_be_own(file.tree.text(*method), file, args)
-        && !library::is_foreign(project, file, *receiver)
-}
-
 impl<'a> Work<'a> {
     fn new(project: &'a Project, matcher: &'a Matcher<'a>, sources: &HashSet<Place>) -> Self {
         let calls = project.calls();
-        let can_guess = |call: Place| can_be_own(project, call);
+        let can_guess = |call: Place| foreign::can_be_own(project, call);
         let groups = functions_that_matter(calls, &can_guess, sources);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();

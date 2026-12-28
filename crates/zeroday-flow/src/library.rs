@@ -223,7 +223,8 @@ pub fn function(name: &str) -> Option<Effect> {
 pub fn has_many_meanings(method: &str) -> bool {
     matches!(
         method,
-        "filter"
+        "append"
+            | "filter"
             | "find"
             | "get"
             | "get_mut"
@@ -252,101 +253,10 @@ pub fn is_another(method: &str, file: &File, args: &[NodeId]) -> bool {
 
 /// Whether a method of an unknown type is likely one of the project's own, and not
 /// one of the standard library.
-pub fn can_be_own(method: &str, file: &File, args: &[NodeId]) -> bool {
+pub fn is_likely_own(method: &str, file: &File, args: &[NodeId]) -> bool {
     function(method).is_none()
         || is_another(method, file, args)
         || has_many_meanings(method) && args.iter().any(|&arg| is_data(file, arg))
-}
-
-/// Whether a value is made by another package, so its methods are not the
-/// project's own. That is so for `Client::new().post(url).json(&form)`.
-pub fn is_foreign(project: &Project, file: &File, value: NodeId) -> bool {
-    /// No real chain is longer.
-    const MAX_STEPS: usize = 100;
-
-    let mut node = value;
-    for _ in 0..MAX_STEPS {
-        node = match file.tree.kind(node) {
-            Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
-            // What comes out of a request can be anything.
-            Kind::Await { value } if matches!(file.tree.kind(*value), Kind::Call { .. }) => *value,
-            Kind::MethodCall {
-                receiver,
-                method,
-                args,
-                types,
-            } => {
-                let name = file.tree.text(*method);
-                let is_same = matches!(name, "build" | "expect" | "unwrap");
-                // `x.json(&form)` adds something, and `x.json()` gives something.
-                if !is_same && (args.is_empty() || !types.is_empty()) {
-                    return false;
-                }
-                *receiver
-            }
-            Kind::Call { callee, .. } => return is_made_elsewhere(project, file, *callee),
-            Kind::Path { .. } => {
-                let Some(variable) = file.names.variable(node) else {
-                    return false;
-                };
-                let created = file.names.created_at(variable);
-                let mut around = file.tree.around(created);
-                match around.next().map(|id| file.tree.kind(id)) {
-                    Some(&Kind::Let {
-                        value: Some(value), ..
-                    }) => value,
-                    // After `let (tx, rx) = channel()`, a `tx` has its own methods.
-                    Some(Kind::Pattern { path: None, .. }) => {
-                        return around.next().is_some_and(|id| match file.tree.kind(id) {
-                            Kind::Let {
-                                value: Some(value), ..
-                            } => is_channel(project, file, *value),
-                            _ => false,
-                        });
-                    }
-                    _ => return false,
-                }
-            }
-            _ => return false,
-        };
-    }
-    false
-}
-
-fn is_channel(project: &Project, file: &File, value: NodeId) -> bool {
-    let Kind::Call { callee, .. } = file.tree.kind(value) else {
-        return false;
-    };
-    let mut names = file.names.globals(*callee).iter();
-    names.any(|name| !project.is_own(name) && name.rsplit("::").next().is_some_and(is_shared))
-}
-
-/// Whether a function is one of a type in another package, and that type holds
-/// nothing of ours. A `Mutex` or a list does.
-fn is_made_elsewhere(project: &Project, file: &File, callee: NodeId) -> bool {
-    /// Those in the standard library.
-    const MODULES: &[&str] = &["env", "fs", "io", "net", "path", "process", "time"];
-
-    let Kind::Path { types, .. } = file.tree.kind(callee) else {
-        return false;
-    };
-    let names = file.names.globals(callee);
-    types.is_empty()
-        && !names.is_empty()
-        && names.iter().all(|name| {
-            let mut parts = name.rsplit("::").skip(1);
-            let ty = parts.next().unwrap_or("");
-            let mut from_start = name.split("::");
-            let is_ours = project.is_own(name) || !name.contains("::");
-            let is_plain = match from_start.next() {
-                Some("std" | "core" | "alloc") => from_start
-                    .next()
-                    .is_some_and(|name| MODULES.contains(&name)),
-                _ => true,
-            };
-            let holds_others = CONTAINERS.contains(&ty) || HOLDERS.contains(&ty) || is_shared(ty);
-            ty.starts_with(char::is_uppercase) && !is_ours && is_plain && !holds_others
-        })
 }
 
 /// Whether an argument can be data, and not a closure, function or constant.
@@ -367,7 +277,7 @@ pub fn is_well_known(ty: &str) -> bool {
     matches!(first, "std" | "core" | "alloc")
         || CONTAINERS.contains(&last)
         || is_from_a_visitor(ty)
-        || cannot_hold_text(last)
+        || cannot_hold_text(ty)
         || HOLDERS.contains(&last)
 }
 
@@ -402,6 +312,11 @@ const CONTAINERS: &[&str] = &[
     "str",
 ];
 
+/// Whether a type is known to hold values of other types, by its last name.
+pub fn holds_others(ty: &str) -> bool {
+    CONTAINERS.contains(&ty) || HOLDERS.contains(&ty) || is_shared(ty) || is_from_the_server(ty)
+}
+
 /// What a method says about the result of a check. `None` if it can say
 /// anything, and otherwise whether it says the same or the opposite.
 pub fn says_the_same(method: &str) -> Option<bool> {
@@ -424,6 +339,8 @@ pub fn macro_(name: &str) -> Option<Effect> {
         | "warn" | "error" | "log" | "event" | "span" | "anyhow" | "eyre" | "bail" | "ensure"
         | "env" | "option_env" | "include_str" | "include_bytes" | "line" | "file" | "column"
         | "module_path" | "stringify" | "cfg" => Effect::Clean,
+        // From `sqlx`, where the command has to be a text in the code.
+        "query" | "query_as" | "query_scalar" | "query_file" | "query_file_as" => Effect::Clean,
         _ => return None,
     })
 }
@@ -461,6 +378,9 @@ pub fn is_shared(name: &str) -> bool {
             | "RefCell"
             | "RwLock"
             | "SegQueue"
+            | "Sender"
+            | "SyncSender"
+            | "UnboundedSender"
             | "bounded"
             | "channel"
             | "sync_channel"
@@ -477,16 +397,29 @@ pub fn opens(method: &str) -> bool {
             | "blocking_write"
             | "borrow_mut"
             | "lock"
+            | "lock_owned"
             | "try_borrow_mut"
             | "try_lock"
             | "try_write"
             | "write"
+            | "write_owned"
     )
 }
 
-/// Whether a function may run the closure it gets later, as `spawn` does.
+/// Whether a function runs what it gets at the same time as what comes next.
+pub fn spawns(name: &str) -> bool {
+    name.starts_with("spawn")
+}
+
+/// Whether a function may run the closure it gets later.
 pub fn may_run_later(name: &str) -> bool {
-    name.starts_with("spawn") || function(name).is_none()
+    spawns(name) || function(name).is_none()
+}
+
+/// Methods that give another way to the same data, if it can change without
+/// `mut`.
+pub fn is_same_place(method: &str) -> bool {
+    matches!(method, "clone" | "downgrade" | "subscribe" | "upgrade")
 }
 
 /// Methods that give a part of what they are called on, and not a copy. After
@@ -496,8 +429,10 @@ pub fn gives_a_part(method: &str) -> bool {
         || method.ends_with("_mut")
         || matches!(
             method,
-            "by_ref" | "drain" | "entry" | "or_default" | "or_insert" | "or_insert_with"
+            "by_ref" | "drain" | "entry" | "into_iter" | "or_default"
         )
+        || method.starts_with("or_insert")
+        || method.starts_with("get_or_insert")
 }
 
 /// Methods that give the same parts, or some of them.
@@ -511,6 +446,7 @@ pub fn keeps_the_parts(method: &str) -> bool {
             | "filter"
             | "find"
             | "last"
+            | "map"
             | "next"
             | "nth"
             | "ok"
@@ -629,7 +565,7 @@ pub const SINKS: &[Sinks] = &[
             "query_row_and_then",
         ],
         args: &[0],
-        used_by: &["duckdb", "libsql", "rusqlite", "r2d2_sqlite"],
+        used_by: &["duckdb", "libsql", "sqlite"],
     },
     Sinks {
         kind: "sql",
@@ -824,10 +760,10 @@ pub const SINKS: &[Sinks] = &[
 const POOLS: &[&str] = &[
     "bb8",
     "deadpool",
-    "deadpool_postgres",
     "mobc",
     "r2d2",
     "rocket_db_pools",
+    "rocket_sync_db_pools",
 ];
 
 /// The packages for databases.
@@ -840,16 +776,35 @@ pub fn databases() -> impl Iterator<Item = &'static str> {
 /// their connections. That is by its full name.
 pub fn is_from(name: &str, packages: &[&str]) -> bool {
     let first = name.split("::").next().unwrap_or(name);
-    POOLS.contains(&first) || packages.iter().any(|package| first.contains(package))
+    POOLS.iter().any(|pool| first.starts_with(pool))
+        || packages.iter().any(|package| first.contains(package))
+}
+
+/// Whether a type is a database connection, by its full name.
+fn is_a_connection(ty: &str) -> bool {
+    let mut ends = ["Client", "Conn", "Connection", "Pool", "Transaction"].iter();
+    ends.any(|end| ty.ends_with(end)) && is_from(ty, &databases().collect::<Vec<_>>())
 }
 
 /// Packages with a `client.query(..)` that has nothing to do with SQL.
-const OTHER_CLIENTS: &[&str] = &["awc", "hyper", "isahc", "redis", "reqwest", "surf", "ureq"];
+const OTHER_CLIENTS: &[&str] = &[
+    "awc",
+    "elasticsearch",
+    "hyper",
+    "isahc",
+    "meilisearch_sdk",
+    "octocrab",
+    "opensearch",
+    "redis",
+    "reqwest",
+    "surf",
+    "ureq",
+];
 
 /// Whether something is from one of those, by its full name.
 pub fn is_other_client(name: &str) -> bool {
-    let first = name.split("::").next();
-    first.is_some_and(|first| OTHER_CLIENTS.contains(&first))
+    let first = name.split("::").next().unwrap_or(name);
+    name.contains("::") && OTHER_CLIENTS.iter().any(|client| first.starts_with(client))
 }
 
 /// Functions that only put a value into something else, by their full names.
@@ -870,26 +825,53 @@ pub fn makes_a_statement(name: &str) -> bool {
     starts.any(|start| name.starts_with(start))
 }
 
-/// Types of a statement and not of a connection, by their full name.
-pub fn is_a_statement(ty: &str) -> bool {
+/// Of those, the ones that get the whole command. Their other arguments go to
+/// the database apart from it, so nothing dangerous comes out.
+pub fn takes_a_command(name: &str) -> bool {
+    let is_it = matches!(
+        name,
+        "from_sql_and_values"
+            | "from_string"
+            | "query"
+            | "query_as"
+            | "query_as_with"
+            | "query_scalar"
+            | "query_scalar_with"
+            | "query_with"
+            | "raw_sql"
+            | "sql_query"
+    );
+    is_it || name == "prep" || name.starts_with("prepare")
+}
+
+/// Whether a type is a statement and not a connection, by its full name.
+pub fn is_statement_type(ty: &str) -> bool {
     let last = ty.rsplit("::").next().unwrap_or(ty);
     let mut parts = ["Map", "Query", "Row", "Statement"].iter();
     parts.any(|part| last.contains(part)) && last != "Queryable"
 }
 
-/// Methods that run something in a database. They do not put it into the
-/// connection.
-pub fn runs_a_statement(name: &str) -> bool {
+/// Methods of a connection that run something. What they get does not end up in
+/// the connection.
+pub fn runs_a_statement(method: &str) -> bool {
     let mut starts = [
         "batch_execute",
         "exec",
         "fetch",
         "get_result",
-        "prep",
+        "prepare",
         "query",
     ]
     .iter();
-    starts.any(|start| name.starts_with(start))
+    method == "prep" || starts.any(|start| method.starts_with(start))
+}
+
+/// Methods in diesel that get only the connection, as in `users.load(&mut db)`.
+pub fn runs_on(method: &str) -> bool {
+    matches!(
+        method,
+        "execute" | "first" | "get_result" | "get_results" | "load" | "load_iter"
+    )
 }
 
 /// Types where every method gives the same value back, so that
@@ -992,7 +974,7 @@ pub fn is_a_body(name: &str) -> bool {
 pub fn reads_a_request(name: &str) -> bool {
     matches!(
         name,
-        "FromData" | "FromRequest" | "FromRequestParts" | "OptionalFromRequestParts"
+        "FromData" | "FromRequest" | "FromRequestParts" | "OptionalFromRequestParts" | "TypedPath"
     )
 }
 
@@ -1046,30 +1028,27 @@ pub fn is_harmless(project: &Project, ty: &Type) -> bool {
     /// How many types to look at. Some contain themselves.
     const MAX_TYPES: usize = 100;
 
-    holds_no_text(project, ty, &Cell::new(MAX_TYPES))
+    holds_no_text(project, ty, false, &Cell::new(MAX_TYPES))
 }
 
-fn holds_no_text(project: &Project, ty: &Type, left: &Cell<usize>) -> bool {
+/// `is_in_list` is set for the `u8` in a `Vec<u8>`, which is often text.
+fn holds_no_text(project: &Project, ty: &Type, is_in_list: bool, left: &Cell<usize>) -> bool {
     let Some(fewer) = left.get().checked_sub(1) else {
         return false;
     };
     left.set(fewer);
     let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-    let is_harmless = |ty: &Type| holds_no_text(project, ty, left);
+    let is_harmless = |ty: &Type| holds_no_text(project, ty, is_in_list || last == "Vec", left);
     if ty.name == TUPLE {
         return ty.args.iter().all(is_harmless);
     }
     if !project.is_own(&ty.name) {
-        let is_in = |ty: &Type| match last {
-            // A list of these is often text.
-            "Vec" => !is_letter(&ty.name) && is_harmless(ty),
-            _ => is_harmless(ty),
-        };
         // The error in a `Result<u32, String>` can have the text.
         let has_text = |ty: &Type| matches!(ty.name.as_str(), "str") || ty.name.ends_with("String");
-        return cannot_hold_text(last)
+        return cannot_hold_text(&ty.name) && !(is_in_list && is_letter(last))
+            || is_a_connection(&ty.name)
             || HOLDERS.contains(&last)
-                && ty.args.first().is_some_and(is_in)
+                && ty.args.first().is_some_and(is_harmless)
                 && !ty.args.get(1).is_some_and(has_text);
     }
     // Such as `struct UserId(Uuid)`, or an enum that only has numbers.
@@ -1095,7 +1074,8 @@ fn holds_no_text(project: &Project, ty: &Type, left: &Cell<usize>) -> bool {
 /// `bool` or a `Uuid`.
 pub fn cannot_hold_text(ty: &str) -> bool {
     let name = ty.rsplit("::").next().unwrap_or(ty);
-    HARMLESS.contains(&name) || name.starts_with("NonZero")
+    // The `Id` of a type parameter `T` can be anything.
+    !ty.starts_with('<') && (HARMLESS.contains(&name) || name.starts_with("NonZero"))
 }
 
 /// Whether this number can also be a letter, so that a list of them is text.

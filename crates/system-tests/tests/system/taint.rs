@@ -85,6 +85,21 @@ fn sink_inside_a_helper() {
 }
 
 #[test]
+fn own_request_type() {
+    check("own_request_type");
+}
+
+#[test]
+fn a_worker_gets_the_data() {
+    check("a_worker_gets_the_data");
+}
+
+#[test]
+fn a_pool_lends_the_connection() {
+    check("a_pool_lends_the_connection");
+}
+
+#[test]
 fn known_library_is_described() {
     check("known_library_is_described");
 }
@@ -208,6 +223,19 @@ fn a_function_that_is_too_long_is_listed() {
 }
 
 #[test]
+fn a_name_that_too_many_functions_have_is_listed() {
+    let store =
+        |n| format!("struct S{n}; impl S{n} {{ fn load(&self, q: &str) {{ sqlx::query(q); }} }}\n");
+    let stores: String = (0..17).map(store).collect();
+    let code = "fn f(Query(p): Query<P>) { for store in all() { store.load(&p.name); } }";
+    let test = SystemTest::new()
+        .rules("sql-normal")
+        .file("src/lib.rs", &(stores + code));
+    let expected = ". data was not followed into functions with these names, because too many share them: load";
+    assert_eq!(test.scan().problems(), [expected]);
+}
+
+#[test]
 fn data_goes_through_files() {
     let test = SystemTest::fixture("own_names").rules("own-names");
     let scan = test.scan();
@@ -288,4 +316,11 @@ fn callers_of_one_sink_have_their_own_ids() {
     assert_eq!(id_of(&format!("{one} {two}"), "save(&p.name)"), before);
     assert_eq!(id_of(more, "save(&p.name)"), before);
     assert_ne!(id_of(more, "save(&p.sort)"), before);
+    // Only the call counts, and not the code around it.
+    let around = "fn b(Query(p): Query<B>) {\n    let done = is_open()\n        && save(\n            &p.name,\n        );\n}";
+    let ids = |code: &str| {
+        test.write("src/lib.rs", &format!("{code} {save}"));
+        test.scan().ids()
+    };
+    assert_eq!(ids(around), [before]);
 }

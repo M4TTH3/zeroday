@@ -114,6 +114,7 @@ impl From<Function> for Source {
 /// such as `Query<Params>` or `Json<User>` from a well known web framework. It is
 /// also what a framework fills in without such a type, such as `name` for
 /// `#[get("/<name>")]`, or `body: String` in a function that is passed to `post`.
+/// Your own types with `impl FromRequest` count too.
 pub fn web_request_params() -> Source {
     Source(Origin::WebRequest)
 }

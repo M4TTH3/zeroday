@@ -24,7 +24,7 @@ fn explain(evidence: &Evidence) -> String {
         text += "`function` has every function on the way to `matched`, in order. ";
     }
     if state.contains_key("entry") {
-        text += "The call in `entry` leads there. ";
+        text += "The call in `entry` leads to `matched`. ";
     }
     if let Some(name) = ["function", "nearby"]
         .iter()

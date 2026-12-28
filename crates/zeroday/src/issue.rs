@@ -57,10 +57,11 @@ impl From<&Step> for RouteStep {
 /// Turns findings into issues. Each finding comes with the number of its rule,
 /// and `verdicts` has what we think of each.
 ///
-/// An ID is made from the rule, file, function and code. If a route goes through
-/// several functions, the first one and the call that leaves it count too. The
-/// line number is left out, so an issue keeps its ID when code above it changes.
-/// Copies of the same code in one function are numbered, so each gets its own ID.
+/// An ID is made from the rule, file, function and code. If a route goes into
+/// another function, the call that leads there and the function around it count
+/// too. The line number is left out, so an issue keeps its ID when code above it
+/// changes. Copies of the same code in one function are numbered, so each gets its
+/// own ID.
 pub fn give_ids(
     rules: &[Rule],
     findings: Vec<(usize, Finding)>,

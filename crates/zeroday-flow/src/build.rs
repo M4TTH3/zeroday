@@ -17,6 +17,9 @@ const MAX_STEPS: usize = 100_000;
 /// this many steps. Closures in closures can make very long functions.
 const MAX_WITH_COPIES: usize = 50_000;
 
+/// The same for the values in all those steps, such as the items of a list.
+const MAX_VALUES_WITH_COPIES: usize = 200_000;
+
 /// How many variables one can point to.
 const MAX_TARGETS: usize = 20;
 
@@ -42,6 +45,7 @@ impl Graph {
             closures: HashMap::new(),
             functions: HashMap::new(),
             late: Some(Vec::new()),
+            values: 0,
             is_cut: false,
         };
         let result = builder.new_value();
@@ -126,6 +130,8 @@ struct Builder<'a> {
     /// Code that may run after what comes below it. `None` while we put that code
     /// where it is run.
     late: Option<Vec<Late<'a>>>,
+    /// How many values there are in all steps.
+    values: usize,
     is_cut: bool,
 }
 
@@ -137,6 +143,8 @@ enum Late<'a> {
     Async(NodeId, &'a [NodeId]),
     /// A closure, and what it gets.
     Closure(NodeId, Value),
+    /// The call of an `async` function, as in `spawn(work(rx))`.
+    Call(NodeId),
 }
 
 const FIXED: Value = Value::Fixed(None);
@@ -180,10 +188,22 @@ impl<'a> Builder<'a> {
     }
 
     fn step(&mut self, node: NodeId, action: Action) -> StepId {
+        self.values += match &action {
+            Action::Set(_, from) => from.len(),
+            Action::Call(call) => call.args.len() + call.changes.len() + call.shared.len(),
+            _ => 0,
+        };
         let id = StepId(self.steps.len() as u32);
         self.steps.push(Step { node, action });
         self.blocks[self.current].steps.push(id);
         id
+    }
+
+    /// Whether there is too much for another copy of a closure.
+    fn is_full_of_copies(&mut self) -> bool {
+        let is_full = self.steps.len() > MAX_WITH_COPIES || self.values > MAX_VALUES_WITH_COPIES;
+        self.is_cut |= is_full;
+        is_full
     }
 
     /// Whether there is too much to go on.
@@ -283,6 +303,27 @@ impl<'a> Builder<'a> {
         owner.or(is_input.then_some(var))
     }
 
+    /// Whether a value is made of others that are moved into it, as in
+    /// `Worker { rx }` and `Worker::new(rx)`.
+    fn takes_in(&self, node: NodeId) -> bool {
+        match self.tree.kind(node) {
+            Kind::New { .. } => true,
+            Kind::Call { callee, args } => {
+                let is_type = match self.tree.kind(*callee) {
+                    Kind::Path { segments, .. } => segments
+                        .iter()
+                        .rev()
+                        .nth(1)
+                        .is_some_and(|&ty| self.text(ty).starts_with(char::is_uppercase)),
+                    _ => false,
+                };
+                let is_lent = |&arg: &NodeId| matches!(self.tree.kind(arg), Kind::Borrow { .. });
+                is_type && !args.iter().any(is_lent)
+            }
+            _ => false,
+        }
+    }
+
     /// Notes that a variable now has a value, so writing to it can change more.
     fn point(&mut self, var: Var, value: Value) {
         let targets = self.targets(value);
@@ -290,8 +331,9 @@ impl<'a> Builder<'a> {
         let Value::In(from, node) = value else {
             return;
         };
-        // After `let b = a.clone()` for an `Arc<Mutex<A>>`, both are the same.
-        if self.name_of(node) == Some("clone") {
+        // After `let b = a.clone()` for an `Arc<Mutex<A>>`, both are the same. After
+        // `let b = Worker { a }`, what goes into `a` also gets into `b`.
+        if self.name_of(node).is_some_and(library::is_same_place) || self.takes_in(node) {
             for target in targets {
                 if self.note(target).is_shared {
                     self.point_to(target, vec![var]);
@@ -321,7 +363,7 @@ impl<'a> Builder<'a> {
                     receiver, method, ..
                 } => {
                     let name = self.text(*method);
-                    if library::gives_a_part(name) {
+                    if library::gives_a_part(name) || self.shared_types.lends(name) {
                         return true;
                     }
                     if !library::keeps_the_parts(name) {
@@ -501,8 +543,11 @@ impl<'a> Builder<'a> {
     /// other.
     fn share(&mut self, step: NodeId, pattern: NodeId, code: NodeId) {
         let mut code = code;
-        // The `Mutex` can be in an `Arc`.
+        // The `Mutex` can be in an `Arc`, or in a type of your own.
         let name = loop {
+            if self.can_change_inside(code) {
+                break Some("");
+            }
             let Kind::Call { callee, args } = self.tree.kind(code) else {
                 break None;
             };
@@ -529,7 +574,10 @@ impl<'a> Builder<'a> {
             Kind::Pattern { parts, .. } if name.is_some() => {
                 let parts = parts.clone();
                 let ends = parts.iter().filter_map(|&part| self.variable(part));
-                let ends: Vec<Var> = ends.collect();
+                let mut ends: Vec<Var> = ends.collect();
+                // A channel has two.
+                self.is_cut |= ends.len() > MAX_TARGETS;
+                ends.truncate(MAX_TARGETS);
                 for &end in &ends {
                     self.point_to(end, ends.clone());
                     self.note(end).is_shared = true;
@@ -841,6 +889,19 @@ impl<'a> Builder<'a> {
                 None => self.value(arg),
             });
         }
+        let runs_at_once = |name| library::spawns(name) || matches!(name, "join" | "try_join");
+        if self.late.is_some() && self.name_of(node).is_some_and(runs_at_once) {
+            let is_call = |arg: &NodeId| {
+                let kind = self.tree.kind(*arg);
+                matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. })
+                    && self.uses_shared(*arg)
+            };
+            let calls = args.iter().map(|&(arg, _)| arg).filter(is_call);
+            let calls: Vec<_> = calls.map(Late::Call).collect();
+            if let Some(late) = &mut self.late {
+                late.extend(calls);
+            }
+        }
         let mut closures = Vec::new();
         let given: Vec<Value> = values.iter().copied().chain(extra).collect();
         for (number, passed) in passed.iter().enumerate() {
@@ -871,9 +932,9 @@ impl<'a> Builder<'a> {
                     .iter()
                     .filter(|&&code| self.uses_shared(code));
                 let used: Vec<_> = used.map(|&code| Late::Closure(code, any)).collect();
-                self.late
-                    .iter_mut()
-                    .for_each(|late| late.extend(used.iter().cloned()));
+                if let Some(late) = &mut self.late {
+                    late.extend(used);
+                }
             }
             values[number] = match results[..] {
                 [result] => result,
@@ -908,16 +969,10 @@ impl<'a> Builder<'a> {
         let owner = owner.map(|&(_, var)| var);
         // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
         // `x` points to whatever `writer` does.
-        let points = if has_receiver {
-            &values[..1]
-        } else {
-            &values[..]
-        };
-        let mut targets: Vec<Var> = points.iter().flat_map(|&v| self.targets(v)).collect();
-        if matches!(self.tree.kind(node), Kind::Call { .. }) {
-            // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
-            targets.extend(values.iter().flat_map(|&value| self.owner_of(value)));
-        }
+        let mut targets: Vec<Var> = values.iter().flat_map(|&v| self.targets(v)).collect();
+        // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
+        let given = values.iter().skip(usize::from(has_receiver));
+        targets.extend(given.flat_map(|&value| self.owner_of(value)));
         self.shift(node, &args, &mut values, &mut changes);
         values.extend(extra);
         let mut functions: Vec<NodeId> = passed.into_iter().flat_map(|p| p.functions).collect();
@@ -979,8 +1034,7 @@ impl<'a> Builder<'a> {
         let known = of.and_then(|var| self.closures.insert(var, Vec::new()));
         let mut results = Vec::new();
         for &closure in closures {
-            if self.steps.len() > MAX_WITH_COPIES {
-                self.is_cut = true;
+            if self.is_full_of_copies() {
                 break;
             }
             results.push(self.closure(closure, &input));
@@ -1082,13 +1136,13 @@ impl<'a> Builder<'a> {
             return;
         };
         for code in late.drain(known..) {
-            if self.steps.len() > MAX_WITH_COPIES {
-                self.is_cut = true;
+            if self.is_full_of_copies() {
                 break;
             }
             match code {
                 Late::Async(node, bodies) => self.run_later(node, bodies),
                 Late::Closure(node, given) => self.closure(node, |param, _| given.read_at(param)),
+                Late::Call(node) => self.value(node),
             };
         }
         self.late = Some(late);
@@ -1154,10 +1208,10 @@ impl<'a> Builder<'a> {
     /// Code in an `async` block or in `stream! { yield x; }`. It may never run to
     /// its end, or not run at all.
     fn run_later(&mut self, node: NodeId, bodies: &'a [NodeId]) -> Value {
-        if self.late.is_some() && bodies.iter().any(|&body| self.uses_shared(body)) {
-            self.late
-                .iter_mut()
-                .for_each(|late| late.push(Late::Async(node, bodies)));
+        if bodies.iter().any(|&body| self.uses_shared(body))
+            && let Some(late) = &mut self.late
+        {
+            late.push(Late::Async(node, bodies));
         }
         let result = self.new_value();
         let after = self.new_block();
@@ -1357,6 +1411,7 @@ impl<'a> Builder<'a> {
         body: NodeId,
         head: Option<Head>,
     ) -> Value {
+        let is_endless = head.is_none();
         let result = self.new_value();
         let (start, after) = (self.new_block(), self.new_block());
         self.go(start, None);
@@ -1380,6 +1435,10 @@ impl<'a> Builder<'a> {
         self.value(body);
         self.exits.pop();
         self.go(start, None);
+        // What runs at the same time also gets what an endless loop sends.
+        if is_endless && self.late.as_ref().is_some_and(|late| !late.is_empty()) {
+            self.go(after, None);
+        }
         self.current = after;
         Value::In(result, node)
     }

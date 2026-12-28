@@ -88,7 +88,7 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call in the first of them that leads to `matched`. If data can also get there through other functions, the model cannot dismiss the issue. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters are not sent, and the issue stays `untriaged`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call that leads into the function with `matched`, or towards it. If data can also get there through other functions, the model cannot dismiss the issue. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters are not sent, and the issue stays `untriaged`.
 
 - Ask one thing that can be answered from that code alone.
 - Name `matched` and `function` in the question.

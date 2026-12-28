@@ -10,7 +10,7 @@
 //! the result has the marks of input 0 and 1. The [`Summary`] keeps that for the callers.
 //! Untrusted data that reaches a sink is found on the same pass.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -405,7 +405,8 @@ impl<'a> Follower<'a> {
         inside: Option<&Trail>,
     ) {
         let trace = self.trace(step, var, label, None, stop, inside);
-        fact.marks.entry((var, label)).or_insert(trace);
+        let kept = *fact.marks.entry((var, label)).or_insert(trace);
+        self.meet(kept, trace);
     }
 
     fn trace(
@@ -474,12 +475,14 @@ impl<'a> Follower<'a> {
         let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
         let is_text = is_macro || self.name_of(id) == "to_string";
         let args = call.args.iter().map(|&arg| self.read(fact, arg, is_text));
+        let changes = call.changes.iter().map(|&(number, _)| number);
+        let changes = changes.filter(|number| !site.kept.contains(number));
         let given = CallInput {
             args: args.collect(),
             inputs: fact.known.inputs(self.sites, call),
             closures: &call.closures,
-            // Its own functions say what they change.
-            changes: if site.is_careful { &[] } else { &call.changes },
+            // Your own functions say what they change.
+            changes: changes.collect(),
             stop: Stop::at(self.place(node)),
         };
         for &number in &site.sinks {
@@ -498,6 +501,16 @@ impl<'a> Follower<'a> {
         for (marks, sink, trail) in &came.sinks {
             self.reach(id, marks, *sink, Some(trail));
         }
+        if site.keeps_commands {
+            let commands = site
+                .sinks
+                .iter()
+                .filter_map(|&number| given.args.get(number));
+            let kept: HashSet<Label> = commands.flat_map(|marks| marks.keys().copied()).collect();
+            for (marks, ..) in &mut came.result {
+                marks.retain(|label, _| !kept.contains(label));
+            }
+        }
         for (marks, stop, inside) in &came.result {
             self.mark(fact, id, call.to, marks, *stop, inside.as_ref());
         }
@@ -511,17 +524,15 @@ impl<'a> Follower<'a> {
             if is_open || came.writable.contains(&number) || site.borrowed.contains(&number) {
                 no_longer_safe(fact, var);
             }
-            for (to, marks, stop, inside) in &came.changes {
-                if *to == number && !marks.is_empty() {
+            for (marks, stop, inside) in came.changes.get(&number).into_iter().flatten() {
+                if !marks.is_empty() {
                     no_longer_safe(fact, var);
                     self.mark(fact, id, var, marks, Some(*stop), inside.as_ref());
                 }
             }
-            for (to, inside) in &came.source_changes {
-                if *to == number {
-                    no_longer_safe(fact, var);
-                    self.mark_new(fact, id, var, Label::Source, given.stop, Some(inside));
-                }
+            for inside in came.source_changes.get(&number).into_iter().flatten() {
+                no_longer_safe(fact, var);
+                self.mark_new(fact, id, var, Label::Source, given.stop, Some(inside));
             }
         }
     }
@@ -686,8 +697,8 @@ struct CallInput<'a> {
     args: Vec<Marks>,
     inputs: FixedInputs,
     closures: &'a [usize],
-    /// What it may change if we cannot read it.
-    changes: &'a [(usize, Var)],
+    /// The arguments it may change if we cannot read it, by number.
+    changes: BTreeSet<usize>,
     /// The call itself.
     stop: Stop,
 }
@@ -699,15 +710,15 @@ struct CallOutput {
     result: Vec<(Marks, Option<Stop>, Option<Trail>)>,
     /// Where the result is untrusted, whatever goes in.
     sources: Vec<(Stop, Option<Trail>)>,
-    /// Marks of an argument that is changed, by its number.
-    changes: Vec<(usize, Marks, Stop, Option<Trail>)>,
-    source_changes: Vec<(usize, Trail)>,
+    /// Marks of the arguments that are changed, by number.
+    changes: HashMap<usize, Vec<(Marks, Stop, Option<Trail>)>>,
+    source_changes: HashMap<usize, Vec<Trail>>,
     /// Sinks in the function that is called.
     sinks: Vec<(Marks, Place, Trail)>,
     /// Pairs of traces that lead to the same place. See [`Follower::meet`].
     met: Vec<(TraceId, TraceId)>,
     /// Which arguments it can write to.
-    writable: Vec<usize>,
+    writable: HashSet<usize>,
     /// Whether we cannot read it, so it may write to every argument it can change.
     is_open: bool,
 }
@@ -732,13 +743,14 @@ impl CallOutput {
         }
         let first = holders.iter().map(|(&label, all)| (label, all[0].1));
         self.result.push((first.collect(), shown, None));
-        for &(to, _) in given.changes {
+        for &to in &given.changes {
             let others = holders.iter().filter_map(|(&label, all)| {
                 let other = all.iter().find(|(number, _)| *number != to)?;
                 Some((label, other.1))
             });
             let stop = shown.unwrap_or(given.stop);
-            self.changes.push((to, others.collect(), stop, None));
+            let change = (others.collect(), stop, None);
+            self.changes.entry(to).or_default().push(change);
         }
     }
 
@@ -762,10 +774,13 @@ impl CallOutput {
         }
         for (&(label, to), trail) in &summary.changes {
             match label {
-                Label::Source => self.source_changes.push((to, trail.clone())),
+                Label::Source => {
+                    let known = self.source_changes.entry(to).or_default();
+                    known.push(trail.clone());
+                }
                 Label::Input(from) => {
-                    let change = (to, marks(from), stop, Some(trail.clone()));
-                    self.changes.push(change);
+                    let change = (marks(from), stop, Some(trail.clone()));
+                    self.changes.entry(to).or_default().push(change);
                 }
             }
         }

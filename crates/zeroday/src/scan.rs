@@ -209,7 +209,7 @@ fn flow_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     if !names.is_empty() {
         let names = list(names.into_iter().cloned().collect());
         problems.push(Problem::anywhere(format!(
-            "too many functions have one of these names to follow data into each: {names}"
+            "data was not followed into functions with these names, because too many share them: {names}"
         )));
     }
     // Several rules can skip the same function.

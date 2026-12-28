@@ -12,7 +12,7 @@ use crate::{Kind, Literal, NodeId, Span};
 /// A type such as `Option<i64>`. References are left out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Type {
-    /// The full name, such as `my_app::User`.
+    /// The full name, such as `my_app::User`. A type parameter `T` is called `<T>`.
     pub name: String,
     /// The types in the brackets. One we cannot tell is called `unknown`.
     pub args: Vec<Type>,
@@ -21,7 +21,7 @@ pub struct Type {
 const UNKNOWN: &str = "unknown";
 
 /// The name of `(A, B)`.
-pub const TUPLE: &str = "tuple";
+pub const TUPLE: &str = "(tuple)";
 
 /// Types that hold one value, and give it away with `x.0` or `x.into_inner()`.
 const WRAPPERS: &[&str] = &[
@@ -32,6 +32,12 @@ const WRAPPERS: &[&str] = &[
     "Path",
     "Query",
     "State",
+];
+
+/// Types that stand for the value they hold, as in `store.save()` for an
+/// `Arc<Store>`.
+const POINTERS: &[&str] = &[
+    "Arc", "Box", "Deref", "DerefMut", "Lazy", "LazyCell", "LazyLock", "Rc", GUARD,
 ];
 
 /// Types that hold one value and lend it out, as in `list.lock()`.
@@ -58,10 +64,20 @@ impl Type {
         last.is_some_and(|last| names.contains(&last))
     }
 
+    /// The `T` if this is a type parameter.
+    pub fn parameter(&self) -> Option<&str> {
+        self.name.strip_prefix('<')?.strip_suffix('>')
+    }
+
+    /// How many types it is made of.
+    fn size(&self) -> usize {
+        1 + self.args.iter().map(Type::size).sum::<usize>()
+    }
+
     /// This type, and what it points to, so `Arc<Store>` also gives `Store`.
     pub fn with_target(&self) -> impl Iterator<Item = &Type> {
         std::iter::successors(Some(self), |ty| {
-            let is_pointer = ty.is_one_of(&["Arc", "Box", "Rc", GUARD]) || ty.is_one_of(WRAPPERS);
+            let is_pointer = ty.is_one_of(POINTERS) || ty.is_one_of(WRAPPERS);
             is_pointer.then(|| ty.args.first()).flatten()
         })
     }
@@ -120,17 +136,8 @@ impl Project {
         let method = file.tree.text(*method);
         let mut names = Vec::new();
         // The `T` of `fn save<T: Store>(store: T)` can be any type.
-        let is_generic = |ty: &Type| {
-            let mut around = file.tree.around(call.node);
-            around.any(|id| {
-                let mut generics = file.tree.generics(id).iter();
-                generics.any(|&name| file.tree.text(name) == ty.name)
-            })
-        };
-        for ty in ty
-            .with_target()
-            .filter(|ty| ty.is_known() && !is_generic(ty))
-        {
+        let can_tell = |ty: &&Type| ty.is_known() && !ty.name.starts_with('<');
+        for ty in ty.with_target().filter(can_tell) {
             let name = format!("{}::{method}", ty.name);
             // A type hides what it points to, so the first one that has the
             // method is it. Cloning an `Rc` never clones what is in it.
@@ -189,7 +196,9 @@ impl Search<'_> {
             Kind::Literal(Literal::Bool) => Some(Type::plain("bool")),
             Kind::Literal(Literal::Char) => Some(Type::plain("char")),
             Kind::Path { .. } | Kind::Binding { .. } => {
-                let variable = file.names.variable(place.node)?;
+                let Some(variable) = file.names.variable(place.node) else {
+                    return self.global(file.names.globals(place.node));
+                };
                 let ty = self.variable(place, variable)?;
                 let mut others = std::iter::successors(Some(variable), |&variable| {
                     file.names.otherwise(variable)
@@ -225,6 +234,20 @@ impl Search<'_> {
         }
     }
 
+    /// The type of a constant or `static`.
+    fn global(&self, names: &[String]) -> Option<Type> {
+        let [place] = self.project.defined(self.project.only_name(names)?)[..] else {
+            return None;
+        };
+        match self.project.file(place.file).tree.kind(place.node) {
+            Kind::Global { ty, .. } => self.written(Place {
+                node: (*ty)?,
+                ..place
+            }),
+            _ => None,
+        }
+    }
+
     /// The type that a method gives.
     fn method(&self, call: Place, receiver: Place) -> Option<Type> {
         let file = self.project.file(call.file);
@@ -241,7 +264,8 @@ impl Search<'_> {
             }
             (
                 "blocking_lock" | "blocking_read" | "blocking_write" | "borrow" | "borrow_mut"
-                | "lock" | "read" | "try_lock" | "write",
+                | "lock" | "lock_owned" | "read" | "read_owned" | "try_lock" | "write"
+                | "write_owned",
                 _,
             ) => {
                 let owner = self.value(receiver)?;
@@ -285,20 +309,28 @@ impl Search<'_> {
                 let node = *children.first()?;
                 return self.written(Place { node, ..place });
             }
+            // The `Target = Store` in `impl Deref<Target = Store>`.
+            Kind::Other {
+                name: "type_binding",
+                children,
+            } => {
+                let node = *children.last()?;
+                return self.written(Place { node, ..place });
+            }
             Kind::Other {
                 name: "tuple_type",
                 children,
             } => {
                 return Some(Type {
                     name: TUPLE.to_owned(),
-                    args: self.all_written(place, children),
+                    args: self.all_written(place, children)?,
                 });
             }
             _ => return None,
         };
         // After `use a::*` there can be several names. We cannot tell which.
         let name = self.project.only_name(file.names.globals(place.node))?;
-        let args = self.all_written(place, types);
+        let args = self.all_written(place, types)?;
         if let [Place { file, node }] = self.project.defined(name)[..]
             && let tree = &self.project.file(file).tree
             && let Kind::TypeAlias { ty, .. } = tree.kind(node)
@@ -312,12 +344,15 @@ impl Search<'_> {
         })
     }
 
-    fn all_written(&self, place: Place, types: &[NodeId]) -> Vec<Type> {
+    fn all_written(&self, place: Place, types: &[NodeId]) -> Option<Vec<Type>> {
+        if types.len() > self.left.get() {
+            return None;
+        }
         let types = types.iter().map(|&node| {
             let ty = self.written(Place { node, ..place });
             ty.unwrap_or_else(|| Type::plain(UNKNOWN))
         });
-        types.collect()
+        Some(types.collect())
     }
 
     /// Replaces the `T` of `struct Page<T>` in a type that was written there.
@@ -326,10 +361,14 @@ impl Search<'_> {
         self.step()?;
         let tree = &self.project.file(definition.file).tree;
         let generics = tree.generics(definition.node);
-        let is_it = |name: &Span| tree.text(*name) == ty.name;
+        let is_it = |name: &Span| Some(tree.text(*name)) == ty.parameter();
         if let Some(index) = generics.iter().position(is_it) {
-            let arg = args.get(index);
-            return Some(arg.cloned().unwrap_or_else(|| Type::plain(UNKNOWN)));
+            let Some(arg) = args.get(index) else {
+                return Some(Type::plain(UNKNOWN));
+            };
+            // A copy of a copy can get very large.
+            self.left.set(self.left.get().checked_sub(arg.size())?);
+            return Some(arg.clone());
         }
         let filled = ty
             .args

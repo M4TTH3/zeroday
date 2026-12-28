@@ -335,7 +335,7 @@ fn other_ways_to_name_something_are_followed() {
         ),
         ("fn f() { <(Option<u8>)>::unwrap(x); }", "Option::unwrap"),
         ("mod a { fn f() { self::super::g(); } }", "crate::g"),
-        ("use a::T; fn f<T>() { T::new(); }", "T::new"),
+        ("use a::T; fn f<T>() { T::new(); }", "<T>::new"),
         ("extern \"C\" { fn g(); } fn f() { g(); }", "crate::g"),
         ("use sqlx::query; mod a { fn f() { query(1); } }", "query"),
         (
@@ -834,7 +834,8 @@ fn written_types_are_found() {
         ("fn f(Pair(.., name): Pair) { name; }", "unknown"),
         ("fn f(p: Page) { p.first; }", "unknown"),
         ("fn f() { let u = any::<User>(); u; }", "unknown"),
-        ("use a::T; fn f<T>(x: T) { x; }", "T"),
+        ("use a::T; fn f<T>(x: T) { x; }", "<T>"),
+        ("fn f<T: Key>(x: T::Id) { x; }", "<T>::Id"),
         ("fn f() { let t = \"a\"; t; }", "str"),
         ("fn f() { let t = b\"a\"; t; }", "unknown"),
         (
@@ -869,6 +870,27 @@ fn written_types_are_found() {
         ("fn f(u: User) { u.name.as_deref(); }", "Option"),
         ("fn f(u: &(dyn Tool + Send)) { u; }", "Tool"),
         ("fn f(u: impl Tool) { u; }", "Tool"),
+        // Tuples.
+        ("fn f(Path((id, name)): Path<(i64, String)>) { id; }", "i64"),
+        (
+            "fn f(Path((id, name)): Path<(i64, String)>) { name; }",
+            "String",
+        ),
+        ("fn f(p: Path<(i64, String)>) { p.1; }", "String"),
+        (
+            "fn f(p: Path<(i64, u8)>) { let (a, b) = p.into_inner(); b; }",
+            "u8",
+        ),
+        ("fn f(p: (i64, User)) { p.1.id; }", "i64"),
+        ("fn f(p: (i64, u8)) { p; }", "(tuple)"),
+        ("fn f(p: (i64, u8)) { p.2; }", "unknown"),
+        ("fn f(p: (Later, u8)) { let (a, b, c) = p; c; }", "unknown"),
+        (
+            "static U: LazyLock<User> = x; fn f() { U.clone(); }",
+            "LazyLock",
+        ),
+        ("static U: LazyLock<User> = x; fn f() { U.id; }", "i64"),
+        ("const N: u8 = 1; fn f() { N; }", "u8"),
         // The compiler knows these, but nobody wrote them down.
         ("fn f(db: Db) { db.first(); }", "unknown"),
         ("fn f(u: X) { let (a, b) = u; a; }", "unknown"),

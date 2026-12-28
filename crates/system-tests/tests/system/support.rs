@@ -360,16 +360,17 @@ fn read_json(path: &Path) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// Every file in a folder, except what git keeps for itself.
+/// Every file in a folder, except what git and cargo keep for themselves. An
+/// editor also runs cargo.
 pub fn read_folder(folder: &Path) -> BTreeMap<PathBuf, String> {
     let mut files = BTreeMap::new();
     let mut todo = vec![folder.to_owned()];
     while let Some(next) = todo.pop() {
         for entry in fs::read_dir(&next).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() && !path.ends_with(".git") {
+            if path.is_dir() && !path.ends_with(".git") && !path.ends_with("target") {
                 todo.push(path);
-            } else if path.is_file() {
+            } else if path.is_file() && !path.ends_with("Cargo.lock") {
                 let name = path.strip_prefix(folder).unwrap().to_owned();
                 files.insert(name, fs::read_to_string(&path).unwrap());
             }

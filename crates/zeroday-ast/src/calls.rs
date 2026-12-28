@@ -117,6 +117,40 @@ impl Leads {
     }
 }
 
+/// Whether a method is one that the project adds to types of others, as in
+/// `impl Users for PgPool`. A trait can have its code too.
+fn is_added(project: &Project, file: &File, method: NodeId) -> bool {
+    file.tree.around(method).any(|id| match file.tree.kind(id) {
+        Kind::Impl { target, .. } => {
+            let mut names = file.names.globals(*target).iter();
+            !names.any(|name| project.is_own(name))
+        }
+        Kind::Interface { .. } => true,
+        _ => false,
+    })
+}
+
+/// Whether nobody says where the type of a method comes from. A macro may have
+/// made it, or it is from a `use web::*`.
+fn is_of_nobody(method: &str) -> bool {
+    let Some((ty, _)) = method.rsplit_once("::") else {
+        return false;
+    };
+    let is_std = matches!(
+        ty,
+        "BTreeMap"
+            | "BTreeSet"
+            | "Box"
+            | "HashMap"
+            | "HashSet"
+            | "Option"
+            | "Result"
+            | "String"
+            | "Vec"
+    );
+    ty.starts_with(char::is_uppercase) && !ty.contains("::") && !is_std
+}
+
 /// Whether a method is in something like `impl<T: Read> ReadMore for T`.
 fn is_for_any_type(file: &File, method: NodeId) -> bool {
     file.tree.around(method).any(|id| match file.tree.kind(id) {
@@ -140,9 +174,17 @@ pub struct Calls {
     types: HashMap<String, Vec<String>>,
     /// The methods with the same name, for all names that are not too common.
     same_name: Vec<Vec<usize>>,
+    /// The names of the methods that the project adds to types of others.
+    added: HashSet<String>,
 }
 
 impl Calls {
+    /// Whether the project adds a method with this name to a type that is not its
+    /// own.
+    pub fn is_added(&self, method: &str) -> bool {
+        self.added.contains(method)
+    }
+
     pub(crate) fn of(project: &Project) -> Self {
         let mut calls = Calls::default();
         let mut methods: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -193,6 +235,9 @@ impl Calls {
                         if is_for_any_type(file, node) {
                             of_any_type.insert(name);
                         }
+                        if is_added(project, file, node) {
+                            calls.added.insert(name.to_owned());
+                        }
                     }
                 }
             }
@@ -220,7 +265,9 @@ impl Calls {
                     // A type of yours can also lead to another one with `Deref`.
                     let is_unknown = || {
                         let names = project.method_names(place);
-                        names.last().is_none_or(|name| project.is_own(name))
+                        names
+                            .last()
+                            .is_none_or(|name| project.is_own(name) || is_of_nobody(name))
                             || of_any_type.contains(method)
                     };
                     Call {

@@ -3,8 +3,9 @@
 //! 1. `taint` is what a rule asks for.
 //! 2. `build` cuts each function into a `graph` of simple steps.
 //! 3. `site` works out what each call means for the rule. `library` knows
-//!    common libraries, and `visitors` finds the inputs that a web framework
-//!    fills in.
+//!    common libraries, and `foreign` tells which values they made. `visitors`
+//!    finds the inputs that a web framework fills in. `shared` finds the types
+//!    that can change without `mut`.
 //! 4. `follow` takes the data through one function. `walk` decides which part of
 //!    the function comes next. `constants` knows what is `true` or `false` for
 //!    sure.
@@ -18,6 +19,7 @@
 mod build;
 mod constants;
 mod follow;
+mod foreign;
 mod graph;
 mod library;
 mod route;

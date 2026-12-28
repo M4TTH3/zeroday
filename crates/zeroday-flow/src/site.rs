@@ -11,7 +11,7 @@ use crate::graph::{Action, Call, Graph, StepId, Value, Var};
 use crate::library::{self, Effect, SINKS};
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Clean, Function, Origin, Speed, Taint, Which};
-use crate::visitors::Visitors;
+use crate::visitors::{self, Visitors};
 
 /// Finds what a rule named.
 pub struct Matcher<'a> {
@@ -93,7 +93,7 @@ impl<'a> Matcher<'a> {
             shared_types: SharedTypes::of(project),
             visitors: match taint.sources.iter().any(|s| s.0 == Origin::WebRequest) {
                 true => Visitors::of(project, is_about_paths),
-                false => Visitors::none(),
+                false => Visitors::default(),
             },
         };
         matcher.dangerous_macros = matcher.find_macros(project);
@@ -179,7 +179,7 @@ impl<'a> Matcher<'a> {
     /// Whether a function or closure input holds untrusted data.
     pub fn is_source(&self, project: &Project, param: Place) -> bool {
         let file = project.file(param.file);
-        if self.visitors.has_input(param) || self.visitors.has_type_of(file, param.node) {
+        if self.visitors.has_input(param) {
             return true;
         }
         let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
@@ -197,14 +197,19 @@ impl<'a> Matcher<'a> {
         let mut seen = HashSet::new();
         let mut todo = vec![Place { node: ty, ..param }];
         let name = file.tree.text(file.tree.node(ty).span);
-        todo.extend(bounds(file, ty, name).map(|node| Place { node, ..param }));
+        let Some(bounds) = bounds(file, ty, name) else {
+            return true;
+        };
+        todo.extend(bounds.into_iter().map(|node| Place { node, ..param }));
+        let is_owned = visitors::is_owned(file, param.node);
         while let Some(place) = todo.pop() {
             if !seen.insert(place) {
                 continue;
             }
             let file = project.file(place.file);
             let names = file.names.globals(place.node);
-            if names.iter().any(is_source) {
+            let is_made = |name: &String| self.visitors.makes(name, is_owned);
+            if names.iter().any(|name| is_source(name) || is_made(name)) {
                 return true;
             }
             for &alias in names.iter().flat_map(|name| project.defined(name)) {
@@ -246,25 +251,30 @@ impl<'a> Matcher<'a> {
     }
 }
 
-/// What a function asks of one of its type parameters, such as `Into<String>` for
-/// the `T` in `fn f<T: Into<String>>(name: T)`. `inside` is any code in it.
-fn bounds<'a>(file: &'a File, inside: NodeId, ty: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+/// What the code around `inside` asks of a type parameter, such as `Into<String>`
+/// for the `T` in `fn f<T: Into<String>>(name: T)`. That can also be the `impl`.
+/// `None` if there is too much to look at.
+fn bounds(file: &File, inside: NodeId, ty: &str) -> Option<Vec<NodeId>> {
+    /// How much code there can be in all the `where` clauses. Real ones are far
+    /// shorter.
+    const MAX_NODES: usize = 2_000;
+
     let tree = &file.tree;
     let text = |id: NodeId| tree.text(tree.node(id).span);
-    let is_function = |&id: &NodeId| matches!(tree.kind(id), Kind::Function { .. });
-    let function = tree.around(inside).find(is_function);
-    let is_generic = |&id: &NodeId| tree.generics(id).iter().any(|&name| tree.text(name) == ty);
-    let function = function.filter(is_generic).into_iter();
-    let extra = function.flat_map(|id| tree.extra(id)).copied();
+    let has_it = |&id: &NodeId| tree.generics(id).iter().any(|&name| tree.text(name) == ty);
+    let extra = tree.around(inside).filter(has_it);
+    let extra = extra.flat_map(|id| tree.extra(id)).copied();
     // Both `<T: A>` and `where T: A` have a node with `T` and what it needs.
-    let is_about = move |&id: &NodeId| {
+    let is_about = |&id: &NodeId| {
         let mut first = None;
         tree.each_child(id, &mut |child| {
             first.get_or_insert(child);
         });
         matches!(tree.kind(id), Kind::Other { .. }) && first.is_some_and(|id| text(id) == ty)
     };
-    extra.flat_map(|id| tree.inside(id)).filter(is_about)
+    let mut nodes = extra.flat_map(|id| tree.inside(id));
+    let found = nodes.by_ref().take(MAX_NODES).filter(is_about).collect();
+    nodes.next().is_none().then_some(found)
 }
 
 /// The project's own functions that share their name with a well known one, if
@@ -368,9 +378,13 @@ pub struct Site {
     /// Whether it is worth a stop on a route. `x.to_string()` is not.
     pub is_shown: bool,
     /// The arguments that come as `&mut x`, by number.
-    pub borrowed: Vec<usize>,
-    /// Whether a function that we cannot read leaves its arguments alone.
-    pub is_careful: bool,
+    pub borrowed: HashSet<usize>,
+    /// Whether what reaches a sink here does not come out again. So
+    /// `db.execute(db.prepare(text))` is one bug, and not two.
+    pub keeps_commands: bool,
+    /// The arguments that stay as they are, by number, such as the `db` in
+    /// `db.execute(text)`.
+    pub kept: Vec<usize>,
 }
 
 /// Looks at the calls of one function.
@@ -385,6 +399,8 @@ pub struct Sites<'a> {
     values: OnceCell<HashMap<Var, Vec<Value>>>,
     types: RefCell<HashMap<NodeId, Option<Rc<Type>>>>,
     origins: RefCell<HashMap<(Var, NodeId, bool), Origins>>,
+    /// See [`Sites::bounds_of`].
+    bounds: RefCell<HashMap<String, Rc<Option<Vec<String>>>>>,
     /// Whether something was left out, because there was too much.
     pub is_cut: Cell<bool>,
 }
@@ -393,12 +409,12 @@ type Origins = Rc<Vec<MadeFrom>>;
 
 /// Where a value comes from.
 enum MadeFrom {
-    /// It has this type, or is in a field of something with this type.
-    Type { ty: Rc<Type>, has_field: bool },
+    /// It has this type, or is a part of something with this type.
+    Type(Rc<Type>),
     /// This call to a function made it.
     Call(NodeId),
     /// This call to a method gave it, but it is not the same value.
-    Method { node: NodeId, of: Option<Value> },
+    Method(NodeId),
 }
 
 impl<'a> Sites<'a> {
@@ -418,6 +434,7 @@ impl<'a> Sites<'a> {
             values: OnceCell::new(),
             types: RefCell::default(),
             origins: RefCell::default(),
+            bounds: RefCell::default(),
             is_cut: Cell::new(graph.is_cut),
         }
     }
@@ -470,6 +487,7 @@ impl<'a> Sites<'a> {
             is_sink: !self.dangers(function, None).is_empty(),
             outputs: self.outputs(function, &[]),
         });
+        let mut passed: Vec<_> = passed.collect();
         let first = call.args.first().copied();
         let mut sinks = Vec::new();
         for danger in self.dangers(node, first) {
@@ -477,12 +495,21 @@ impl<'a> Sites<'a> {
             if danger == Which::All && matches!(tree.kind(node), Kind::MethodCall { .. }) {
                 numbers.remove(0);
             }
-            // `db.execute(db.prepare(text))` is one bug, and not two.
-            numbers.retain(|&number| {
-                let arg = call.args.get(number);
-                !arg.is_some_and(|&arg| self.is_a_statement(arg))
-            });
             sinks.extend(numbers);
+        }
+        // `client.get(url).query(&[("name", name)])` is for a web page.
+        let is_list = |number: usize| match call.args.get(number) {
+            Some(&Value::In(_, node)) => {
+                let node = match *tree.kind(node) {
+                    Kind::Borrow { value, .. } => value,
+                    _ => node,
+                };
+                matches!(tree.kind(node), Kind::List { .. })
+            }
+            _ => false,
+        };
+        if self.name(node) == "query" {
+            sinks.retain(|&number| !is_list(number));
         }
         if let Kind::Macro { .. } = tree.kind(node)
             && self.matcher.dangerous_macros.contains(self.name(node))
@@ -494,23 +521,62 @@ impl<'a> Sites<'a> {
         let checks = self.matcher.taint.checks.iter();
         let checks = checks.filter(|check| self.fits_for_sure(node, first, &check.function));
         let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
-        let borrowed = args
-            .iter()
-            .enumerate()
+        let borrowed = args.iter().enumerate();
+        let borrowed = borrowed
             .filter(|(_, arg)| matches!(tree.kind(**arg), Kind::Borrow { mutable: true, .. }));
+        let borrowed = borrowed.map(|(number, _)| number + usize::from(is_method));
+        let borrowed: HashSet<usize> = borrowed.collect();
+        // Your own function can give the text back.
+        let keeps_commands = library::takes_a_command(self.name(node))
+            && self.targets.get(&node).is_none_or(Vec::is_empty);
+        let mut outputs = self.outputs(node, &call.args);
+        // The values in `Statement::from_sql_and_values(db, text, values)` do no
+        // harm there. For `x.query(name)` we do not know what `x` is.
+        if keeps_commands && !is_method && !sinks.is_empty() {
+            outputs.retain(|output| matches!(output, Output::Source));
+            passed.clear();
+        }
         Site {
-            outputs: self.outputs(node, &call.args),
+            outputs,
+            keeps_commands,
             sinks,
             checked: checks
                 .flat_map(|check| self.numbers(node, &call.args, check.which))
                 .collect(),
-            passed: passed.collect(),
+            passed,
             is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
-            is_careful: self.matcher.has_database && library::runs_a_statement(self.name(node)),
-            borrowed: borrowed
-                .map(|(number, _)| number + usize::from(is_method))
-                .collect(),
+            kept: self.kept(node, &call.args, &borrowed),
+            borrowed,
         }
+    }
+
+    /// The arguments that a method of a database connection leaves as they are.
+    fn kept(&self, call: NodeId, args: &[Value], borrowed: &HashSet<usize>) -> Vec<usize> {
+        let name = self.name(call);
+        let is_method = matches!(self.file().tree.kind(call), Kind::MethodCall { .. });
+        if !self.matcher.has_database || !is_method {
+            return Vec::new();
+        }
+        let databases: Vec<&str> = library::databases().collect();
+        let is_lent = |number: usize| {
+            let arg = args.get(number);
+            arg.is_some_and(|&arg| self.may_be_lent(call, arg, &databases))
+        };
+        if args.len() == 2 && library::runs_on(name) && is_lent(1) {
+            return vec![0, 1];
+        }
+        if !library::runs_a_statement(name) || !is_lent(0) {
+            return Vec::new();
+        }
+        // `db.fetch_into(&mut list)` still changes the list.
+        let can_change = |number: usize| {
+            borrowed.contains(&number)
+                || matches!(args[number], Value::In(var, _) if self.graph.var(var).is_seen_by_caller)
+        };
+        let numbers = 0..args.len();
+        numbers
+            .filter(|&number| number == 0 || !can_change(number))
+            .collect()
     }
 
     /// The arguments that a rule means. For `x.f(a)`, `x` is number 0 for us, and
@@ -664,46 +730,51 @@ impl<'a> Sites<'a> {
     /// Those often come out of a pool, and then nobody writes down their type.
     /// `call` is the call of its method.
     fn may_be_lent(&self, call: NodeId, value: Value, packages: &[&str]) -> bool {
-        if let Value::In(_, node) = value
-            && let Some(ty) = self.type_of(node)
-        {
+        let tree = &self.file().tree;
+        let node = match (value, tree.kind(call)) {
+            (Value::In(_, node), _) => Some(node),
+            // A `static` has no variable.
+            (_, Kind::MethodCall { receiver, .. }) => Some(*receiver),
+            _ => None,
+        };
+        if let Some(ty) = node.and_then(|node| self.type_of(node)) {
             return self.may_be_connection(call, &ty, packages);
         }
         let is_from_there = |name: &str| library::is_from(name, packages);
-        let names = |node: NodeId| {
-            let name = self.file().tree.name_node(node);
-            self.file().names.globals(name).iter()
+        let names = |node: NodeId| self.file().names.globals(tree.name_node(node)).iter();
+        let is_other_type = |ty: &Type| {
+            let mut types = ty.with_target();
+            types.any(|ty| library::is_other_client(&ty.name))
         };
         // For `client.get(url).query(a)`, what `client` is.
+        let mut start = node;
+        while let Some(Kind::MethodCall { receiver, .. }) = start.map(|node| tree.kind(node)) {
+            start = Some(*receiver);
+        }
         let starts = self.origins(value, true);
         let is_other = starts.iter().any(|origin| match origin {
-            MadeFrom::Type { ty, has_field } => {
-                let is_other = ty
-                    .with_target()
-                    .any(|ty| library::is_other_client(&ty.name));
-                // Another package's `State` can have a connection in it.
-                let is_foreign = !has_field && ty.name.contains("::");
-                is_other || is_foreign && !self.may_be_connection(call, ty, packages)
-            }
-            MadeFrom::Call(node) | MadeFrom::Method { node, .. } => names(*node).any(|name| {
+            MadeFrom::Type(ty) => is_other_type(ty),
+            MadeFrom::Call(node) | MadeFrom::Method(node) => names(*node).any(|name| {
                 let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
-                library::is_other_client(name) || library::is_a_statement(owner)
+                library::is_other_client(name)
+                    || !self.project.is_own(name) && library::is_statement_type(owner)
             }),
         });
-        if is_other {
+        let start = start.and_then(|start| self.type_of(start));
+        if is_other || start.is_some_and(|ty| is_other_type(&ty)) {
             return false;
         }
         self.origins(value, false)
             .iter()
             .all(|origin| match origin {
-                MadeFrom::Type { .. } => true,
+                MadeFrom::Type(_) => true,
                 // `statement.query(name)` is what everyone should do.
-                &(MadeFrom::Call(node) | MadeFrom::Method { node, .. })
+                &(MadeFrom::Call(node) | MadeFrom::Method(node))
                     if library::makes_a_statement(self.name(node)) =>
                 {
                     false
                 }
-                MadeFrom::Method { .. } => true,
+                MadeFrom::Method(_) => true,
                 MadeFrom::Call(node) => names(*node).all(|name| {
                     !name.contains("::")
                         || self.project.is_own(name)
@@ -717,37 +788,40 @@ impl<'a> Sites<'a> {
     /// is also so for `T: GenericClient`, and for your own type if `call` is a
     /// method that it does not have.
     fn may_be_connection(&self, call: NodeId, ty: &Type, packages: &[&str]) -> bool {
-        let tree = &self.file().tree;
         ty.with_target().any(|ty| {
             if self.project.is_own(&ty.name) {
                 return self.targets.get(&call).is_none_or(Vec::is_empty);
             }
             if library::is_from(&ty.name, packages) {
-                return !library::is_a_statement(&ty.name);
+                return !library::is_statement_type(&ty.name);
             }
-            let mut bounds = bounds(self.file(), call, &ty.name).flat_map(|id| tree.inside(id));
-            bounds.any(|id| {
-                let mut names = self.file().names.globals(id).iter();
-                names.any(|name| library::is_from(name, packages))
-            })
+            let Some(name) = ty.parameter() else {
+                return false;
+            };
+            let bounds = self.bounds_of(call, name);
+            let bounds = bounds.as_ref().as_ref();
+            bounds.is_none_or(|names| names.iter().any(|name| library::is_from(name, packages)))
         })
     }
 
-    /// Whether a value is a statement that was dangerous to make, as in
-    /// `db.execute(db.prepare(text))`. Then it was already looked at.
-    fn is_a_statement(&self, value: Value) -> bool {
-        let origins = self.origins(value, false);
-        let is_it = |origin: &MadeFrom| {
-            let (node, first) = match *origin {
-                MadeFrom::Type { .. } => return false,
-                MadeFrom::Call(node) => (node, None),
-                MadeFrom::Method { node, of } => (node, of),
-            };
-            library::makes_a_statement(self.name(node))
-                && !self.is_own(node)
-                && !self.dangers(node, first).is_empty()
-        };
-        !origins.is_empty() && origins.iter().all(is_it)
+    /// The full names in what the code asks of a type parameter, or `None` if
+    /// there are too many.
+    fn bounds_of(&self, call: NodeId, parameter: &str) -> Rc<Option<Vec<String>>> {
+        if let Some(known) = self.bounds.borrow().get(parameter) {
+            return known.clone();
+        }
+        let file = self.file();
+        let found = bounds(file, call, parameter).map(|nodes| {
+            let nodes = nodes.into_iter().flat_map(|id| file.tree.inside(id));
+            nodes
+                .flat_map(|id| file.names.globals(id))
+                .cloned()
+                .collect()
+        });
+        let found = Rc::new(found);
+        let mut all = self.bounds.borrow_mut();
+        all.insert(parameter.to_owned(), found.clone());
+        found
     }
 
     /// Like [`Sites::fits`], for a setting that hides bugs. One of your own
@@ -802,11 +876,11 @@ impl<'a> Sites<'a> {
         let tree = &self.file().tree;
         let origins = self.origins(value, wanted.any_method);
         origins.iter().any(|origin| match origin {
-            MadeFrom::Type { ty, .. } => {
+            MadeFrom::Type(ty) => {
                 let mut types = ty.with_target();
                 types.any(|ty| self.is_type(&ty.name, wanted.ty))
             }
-            MadeFrom::Method { .. } => false,
+            MadeFrom::Method(_) => false,
             MadeFrom::Call(node) => {
                 let mut names = names.globals(tree.name_node(*node)).iter();
                 names.any(|name| match wanted.call {
@@ -833,16 +907,15 @@ impl<'a> Sites<'a> {
         }
         let mut found = Vec::new();
         let mut seen = HashSet::new();
-        let mut todo = vec![(value, false)];
-        while let Some((value, has_field)) = todo.pop() {
+        let mut todo = vec![value];
+        while let Some(value) = todo.pop() {
             let Value::In(var, node) = value else {
                 continue;
             };
             if let Some(ty) = self.type_of(node) {
-                found.push(MadeFrom::Type { ty, has_field });
+                found.push(MadeFrom::Type(ty));
                 continue;
             }
-            let has_field = has_field || matches!(self.file().tree.kind(node), Kind::Field { .. });
             if !seen.insert(var) {
                 continue;
             }
@@ -853,7 +926,7 @@ impl<'a> Sites<'a> {
             let Some(step) = self.graph.var(var).call else {
                 let values = self.values.get_or_init(|| self.all_values());
                 let values = values.get(&var).into_iter().flatten();
-                todo.extend(values.map(|&value| (value, has_field)));
+                todo.extend(values);
                 continue;
             };
             let step = self.graph.step(step);
@@ -865,14 +938,11 @@ impl<'a> Sites<'a> {
             let Action::Call(call) = &step.action else {
                 continue;
             };
-            let first = call.args.first().map(|&first| (first, has_field));
+            let first = call.args.first();
             match is_method {
                 true => match any_method || is_same() {
                     true => todo.extend(first),
-                    false => found.push(MadeFrom::Method {
-                        node: step.node,
-                        of: call.args.first().copied(),
-                    }),
+                    false => found.push(MadeFrom::Method(step.node)),
                 },
                 false => {
                     found.push(MadeFrom::Call(step.node));

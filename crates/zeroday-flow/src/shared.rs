@@ -1,16 +1,22 @@
-//! Finds the types that can change without `mut`, such as a struct with a `Mutex`.
+//! Finds the types that can change without `mut`, such as a struct with a `Mutex`,
+//! and the methods that lend out a part of a value.
 
 use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{Kind, Place, Project};
+use zeroday_ast::{File, Kind, Place, Project};
 
 use crate::library;
 
-/// The project's own types that have something like a `Mutex` in them, also
-/// inside another type.
+/// What the project's own code can change without saying so.
 #[derive(Debug, Default)]
-pub struct SharedTypes(HashSet<String>);
+pub struct SharedTypes {
+    /// The types that have something like a `Mutex` in them, also inside another
+    /// type.
+    types: HashSet<String>,
+    /// The names of methods such as `fn part(&mut self) -> &mut Part`.
+    lenders: HashSet<String>,
+}
 
 impl SharedTypes {
     pub fn of(project: &Project) -> Self {
@@ -52,7 +58,18 @@ impl SharedTypes {
                 todo.extend(users.get(name.as_str()).into_iter().flatten());
             }
         }
-        SharedTypes(found)
+        SharedTypes {
+            types: found,
+            lenders: files
+                .par_iter()
+                .flat_map_iter(|(_, file)| lenders(file))
+                .collect(),
+        }
+    }
+
+    /// Whether a method gives something that is still a part of its value.
+    pub fn lends(&self, method: &str) -> bool {
+        self.lenders.contains(method)
     }
 
     /// Whether a value can be changed by a function that only gets `&value`.
@@ -61,8 +78,26 @@ impl SharedTypes {
         ty.is_some_and(|ty| {
             ty.with_target().any(|ty| {
                 let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-                self.0.contains(&ty.name) || library::is_shared(last)
+                self.types.contains(&ty.name) || library::is_shared(last)
             })
         })
     }
+}
+
+/// The functions that give back a `&mut Part` or something like `Part<'_>`.
+fn lenders(file: &File) -> impl Iterator<Item = String> {
+    file.names.definitions().iter().filter_map(|&node| {
+        let Kind::Function { name, result, .. } = file.tree.kind(node) else {
+            return None;
+        };
+        // The `&mut` is not a part of the type.
+        let (start, end) = (
+            name.end as usize,
+            file.tree.node((*result)?).span.end as usize,
+        );
+        let head = file.tree.source().get(start..end)?;
+        let result = head.rsplit("->").next()?;
+        let is_it = result.contains("mut ") || result.contains("<'");
+        is_it.then(|| file.tree.text(*name).to_owned())
+    })
 }

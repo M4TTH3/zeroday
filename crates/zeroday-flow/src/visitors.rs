@@ -3,19 +3,23 @@
 //! In axum that is `body: String` in a function that is passed to `post`. In
 //! Rocket it is every name in `#[get("/users/<name>")]`.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
 use crate::library;
 
 /// What a visitor can choose, for one rule.
+#[derive(Default)]
 pub struct Visitors {
     /// The function and closure inputs with it.
     inputs: HashSet<Place>,
     /// The project's own types that are made from a request, by full name.
     types: HashSet<String>,
+    /// Those that a function gets as `&Page`.
+    lent_types: HashSet<String>,
 }
 
 impl Visitors {
@@ -23,85 +27,105 @@ impl Visitors {
     /// counts.
     pub fn of(project: &Project, is_about_paths: bool) -> Self {
         let files: Vec<_> = project.files().collect();
-        let inputs = files.par_iter().flat_map_iter(|&(id, file)| {
+        let named = files.par_iter().flat_map_iter(|&(id, file)| {
             let look = move |node: NodeId| match file.tree.kind(node) {
-                Kind::Function { params, .. } => in_attributes(file, node, params, is_about_paths)
-                    .map(|node| Place { file: id, node })
-                    .collect(),
-                Kind::Call { .. } | Kind::MethodCall { .. } => in_call(project, id, node),
+                Kind::Function { params, .. } => {
+                    in_attributes(project, file, node, params, is_about_paths)
+                        .map(|node| Place { file: id, node })
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             file.tree.nodes().flat_map(look)
         });
-        let types = files.par_iter().flat_map_iter(|&(_, file)| {
-            let impls = file.names.impls().iter();
-            impls.flat_map(move |&node| made_from_request(project, file, node))
+        let handlers = files.par_iter().flat_map_iter(|&(id, file)| {
+            let nodes = file.tree.nodes();
+            nodes.flat_map(move |node| handlers_in(project, id, node))
         });
-        Visitors {
-            inputs: inputs.collect(),
-            types: types.cloned().collect(),
+        // Many calls can name the same function, so look at each only once.
+        let handlers: HashSet<Handler> = handlers.collect();
+        let handlers = handlers.par_iter();
+        let inputs = handlers.flat_map_iter(|handler| inputs_of(project, handler));
+        let mut visitors = Visitors {
+            inputs: named.chain(inputs).collect(),
+            ..Visitors::default()
+        };
+        for (_, file) in files {
+            visitors.add_types(project, file);
         }
+        visitors
     }
 
-    /// For a rule that is not about web requests.
-    pub fn none() -> Self {
-        Visitors {
-            inputs: HashSet::new(),
-            types: HashSet::new(),
-        }
-    }
-
+    /// Whether an input is what a visitor chose, no matter its type.
     pub fn has_input(&self, param: Place) -> bool {
         self.inputs.contains(&param)
     }
 
-    /// Whether an input is one of the project's own types that are made from a
-    /// request. A framework gives those away for good, so `&Page` is no such
-    /// input.
-    pub fn has_type_of(&self, file: &File, param: NodeId) -> bool {
-        let Kind::Param { ty: Some(ty), .. } = file.tree.kind(param) else {
-            return false;
+    /// Whether a type is one of the project's own that are made from a request. A
+    /// framework gives those away for good, so `&Page` is mostly no such input.
+    pub fn makes(&self, ty: &str, is_owned: bool) -> bool {
+        self.types.contains(ty) && is_owned || self.lent_types.contains(ty)
+    }
+
+    /// Finds `impl FromRequest for Page` and `#[derive(FromRequest)] struct Page`.
+    fn add_types(&mut self, project: &Project, file: &File) {
+        let tree = &file.tree;
+        let reads = |node| {
+            let name = tree.kind(node).name();
+            name.is_some_and(|name| library::reads_a_request(tree.text(name)))
         };
-        let mut names = file.names.globals(*ty).iter();
-        names.any(|name| self.types.contains(name)) && is_owned(file, param)
+        // A database connection holds nothing from the visitor.
+        let holds_text = |name: &&String| {
+            let ty = Type {
+                name: (*name).clone(),
+                args: Vec::new(),
+            };
+            !library::is_harmless(project, &ty)
+        };
+        for &node in file.names.impls() {
+            let Kind::Impl {
+                target,
+                interface: Some(interface),
+                ..
+            } = *tree.kind(node)
+            else {
+                continue;
+            };
+            if reads(interface) {
+                let end = tree.node(interface).span.end as usize;
+                let between = tree
+                    .source()
+                    .get(end..tree.node(target).span.start as usize);
+                let types = match between.is_some_and(|text| text.contains('&')) {
+                    true => &mut self.lent_types,
+                    false => &mut self.types,
+                };
+                let names = file.names.globals(target).iter();
+                let is_new = names.filter(|name| !types.contains(*name));
+                let is_new: Vec<_> = is_new.filter(holds_text).cloned().collect();
+                types.extend(is_new);
+            }
+        }
+        for &node in file.names.definitions() {
+            let is_derived = |&&extra: &&NodeId| {
+                matches!(tree.kind(extra), Kind::Attribute { .. })
+                    && tree.text(tree.node(extra).span).contains("derive")
+                    && tree.inside(extra).any(reads)
+            };
+            if matches!(tree.kind(node), Kind::TypeDef { .. })
+                && tree.extra(node).iter().any(|extra| is_derived(&extra))
+            {
+                let names = file.names.globals(tree.name_node(node)).iter();
+                self.types.extend(names.filter(holds_text).cloned());
+            }
+        }
     }
-}
-
-/// For `impl FromRequest for Page`, the full name of `Page`. Not for one that
-/// only gives a database connection.
-fn made_from_request<'a>(project: &Project, file: &'a File, node: NodeId) -> &'a [String] {
-    let Kind::Impl {
-        target,
-        interface: Some(interface),
-        ..
-    } = file.tree.kind(node)
-    else {
-        return &[];
-    };
-    let name = file.tree.kind(*interface).name();
-    let name = name.map_or("", |name| file.tree.text(name));
-    let targets = file.names.globals(*target);
-    let mut places = targets.iter().flat_map(|name| project.defined(name));
-    match library::reads_a_request(name) && !places.any(|&place| holds_a_connection(project, place))
-    {
-        true => targets,
-        false => &[],
-    }
-}
-
-/// Whether a type has a field for a database connection.
-fn holds_a_connection(project: &Project, place: Place) -> bool {
-    let file = project.file(place.file);
-    let is_type = |id: &NodeId| matches!(file.tree.kind(*id), Kind::NamedType { .. });
-    let types = file.tree.inside(place.node).filter(is_type);
-    let mut names = types.flat_map(|id| file.names.globals(id));
-    let databases: Vec<&str> = library::databases().collect();
-    names.any(|name| library::is_from(name, &databases))
 }
 
 /// The inputs that are named in an attribute, such as `#[get("/<name>")]` or
 /// `#[post("/", data = "<form>")]`. In actix it is `body: String`.
 fn in_attributes(
+    project: &Project,
     file: &File,
     function: NodeId,
     params: &[NodeId],
@@ -126,25 +150,41 @@ fn in_attributes(
         let has = |text: String| routes.iter().any(|route| route.contains(&text));
         if name.is_some_and(|name| has(format!("<{name}..>"))) {
             // Rocket never puts a `..` in this `PathBuf`.
-            return !is_about_paths || type_name(file, param) != "PathBuf";
+            return !is_about_paths || library_type(project, file, param) != "PathBuf";
         }
         name.is_some_and(|name| has(format!("<{name}>")))
             || !routes.is_empty() && is_a_body(file, param)
     })
 }
 
-/// The inputs of functions and closures that a call makes the answer to a
-/// request, such as `post(save)` or `warp::path("a").map(|name| name)`.
-fn in_call(project: &Project, id: FileId, call: NodeId) -> Vec<Place> {
+/// A function or closure that answers requests.
+#[derive(PartialEq, Eq, Hash)]
+struct Handler<'a> {
+    code: Code<'a>,
+    /// Which inputs come from a visitor in warp. In other frameworks their types
+    /// say so.
+    warp: Option<WarpInputs>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum Code<'a> {
+    Closure(Place),
+    /// By its full name.
+    Function(&'a str),
+}
+
+/// The functions and closures that a call makes the answer to a request, such as
+/// `post(save)` or `warp::path("a").map(|name| name)`.
+fn handlers_in(project: &Project, id: FileId, call: NodeId) -> Vec<Handler<'_>> {
     let file = project.file(id);
     let tree = &file.tree;
-    let name = tree.kind(tree.name_node(call)).name();
-    let name = name.map_or("", |name| tree.text(name));
     let (args, is_method): (&[NodeId], bool) = match tree.kind(call) {
         Kind::Call { args, .. } => (args, false),
         Kind::MethodCall { args, .. } => (args, true),
         _ => return Vec::new(),
     };
+    let name = tree.kind(tree.name_node(call)).name();
+    let name = name.map_or("", |name| tree.text(name));
     let warp = match name {
         "and_then" | "map" | "then" => warp_inputs(project, id, call),
         _ => None,
@@ -154,62 +194,74 @@ fn in_call(project: &Project, id: FileId, call: NodeId) -> Vec<Place> {
     if warp.is_none() && !is_router {
         return Vec::new();
     }
-    let choose = |function: Place, params: &[NodeId]| -> Vec<Place> {
-        let file = project.file(function.file);
-        let params = match &warp {
-            Some(which) => {
-                let end = params.len().saturating_sub(which.end);
-                let start = which
-                    .start
-                    .map_or(0, |start| params.len().saturating_sub(start));
-                &params[start.min(end)..end]
-            }
-            None => params,
+    let mut found = Vec::new();
+    for &arg in args {
+        if let Kind::Closure { .. } = tree.kind(arg) {
+            let code = Code::Closure(Place {
+                file: id,
+                node: arg,
+            });
+            found.push(Handler { code, warp });
+        } else if matches!(tree.kind(arg), Kind::Path { .. }) && file.names.variable(arg).is_none()
+        {
+            let names = file.names.globals(arg).iter();
+            found.extend(names.map(|name| Handler {
+                code: Code::Function(name),
+                warp,
+            }));
+        }
+    }
+    found
+}
+
+/// The inputs of a handler that a visitor chooses.
+fn inputs_of(project: &Project, handler: &Handler) -> Vec<Place> {
+    let places = match &handler.code {
+        Code::Closure(place) => std::slice::from_ref(place),
+        Code::Function(name) => project.defined(name),
+    };
+    let mut found = Vec::new();
+    for &place in places {
+        let file = project.file(place.file);
+        let (Kind::Function { params, .. } | Kind::Closure { params, .. }) =
+            file.tree.kind(place.node)
+        else {
+            continue;
         };
-        let params = params.iter().filter(|&&param| match warp {
-            // Nobody sends an `Arc`.
-            Some(_) => {
-                let ty = type_name(file, param);
-                ty != "Arc" && !library::is_from_the_server(ty)
+        let end = handler.warp.map_or(0, |warp| warp.end);
+        let start = usize::from(handler.warp.is_some_and(|warp| warp.has_start));
+        let params = params.iter().take(params.len().saturating_sub(end));
+        let params = params.skip(start).filter(|&&param| match handler.warp {
+            Some(warp) => {
+                let ty = library_type(project, file, param);
+                let is_made = ty == "Arc" && !warp.can_be_arc;
+                !is_made && !library::is_from_the_server(ty)
             }
             None => is_a_body(file, param),
         });
-        params.map(|&node| Place { node, ..function }).collect()
-    };
-    let mut found = Vec::new();
-    for &arg in args {
-        if let Kind::Closure { params, .. } = tree.kind(arg) {
-            found.extend(choose(
-                Place {
-                    file: id,
-                    node: arg,
-                },
-                params,
-            ));
-            continue;
-        }
-        if !matches!(tree.kind(arg), Kind::Path { .. }) || file.names.variable(arg).is_some() {
-            continue;
-        }
-        for name in file.names.globals(arg) {
-            for &function in project.defined(name) {
-                let tree = &project.file(function.file).tree;
-                if let Kind::Function { params, .. } = tree.kind(function.node) {
-                    found.extend(choose(function, params));
-                }
-            }
-        }
+        found.extend(params.map(|&node| Place { node, ..place }));
     }
     found
 }
 
 /// Whether an input is what is in a request, if its function answers one.
 fn is_a_body(file: &File, param: NodeId) -> bool {
-    library::is_a_body(type_name(file, param)) && is_owned(file, param)
+    let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param) else {
+        return false;
+    };
+    let name = |ty: NodeId| {
+        let name = file.tree.kind(ty).name();
+        name.map_or("", |name| file.tree.text(name))
+    };
+    let inside = match file.tree.kind(ty) {
+        Kind::NamedType { types, .. } if matches!(name(ty), "Option" | "Result") => types.first(),
+        _ => None,
+    };
+    library::is_a_body(name(*inside.unwrap_or(&ty))) && is_owned(file, param)
 }
 
 /// Whether the type of an input is not a reference.
-fn is_owned(file: &File, param: NodeId) -> bool {
+pub fn is_owned(file: &File, param: NodeId) -> bool {
     let Kind::Param {
         pattern,
         ty: Some(ty),
@@ -232,13 +284,28 @@ fn type_name(file: &File, param: NodeId) -> &str {
     name.map_or("", |name| file.tree.text(name))
 }
 
+/// Like [`type_name`], but empty for one of the project's own types.
+fn library_type<'a>(project: &Project, file: &'a File, param: NodeId) -> &'a str {
+    let is_own = match file.tree.kind(param) {
+        Kind::Param { ty: Some(ty), .. } => {
+            let mut names = file.names.globals(*ty).iter();
+            names.any(|name| project.is_own(name))
+        }
+        _ => false,
+    };
+    if is_own { "" } else { type_name(file, param) }
+}
+
 /// Which inputs of a function that answers requests in warp come from a visitor.
-/// Both numbers count from the last input.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct WarpInputs {
-    /// Where they start. `None` for the first input.
-    start: Option<usize>,
+    /// Whether the first one is what another function made. The data is followed
+    /// from there.
+    has_start: bool,
     /// How many at the end come from the server.
     end: usize,
+    /// Whether `.map(Arc::new)` was used. Otherwise nobody sends an `Arc`.
+    can_be_arc: bool,
 }
 
 /// Looks at what is before the `map` in `warp::path("a").and(body).map(save)`.
@@ -248,11 +315,24 @@ fn warp_inputs(project: &Project, id: FileId, call: NodeId) -> Option<WarpInputs
     const MAX: usize = 100;
 
     let file = project.file(id);
-    let is_warp = |node| starts_with(project, Place { file: id, node }, "warp::", 3);
+    let left = Cell::new(MAX_STARTS);
+    let start_of = |node| start_of(project, Place { file: id, node }, 3, &left);
+    let has_code = |arg: NodeId| {
+        let names = file.names.globals(arg).iter();
+        let mut places = names.flat_map(|name| project.defined(name));
+        // `map(Form)` only puts it into a `Form`.
+        let is_function = |place: &Place| {
+            let kind = project.file(place.file).tree.kind(place.node);
+            matches!(kind, Kind::Function { .. })
+        };
+        matches!(file.tree.kind(arg), Kind::Closure { .. }) || places.any(is_function)
+    };
     let mut added = Vec::new();
-    // What comes out of an earlier `map` is followed from there.
-    let mut has_earlier = false;
-    let mut is_it = is_warp(call);
+    let mut found = WarpInputs {
+        has_start: false,
+        end: 0,
+        can_be_arc: false,
+    };
     let mut node = call;
     while let Kind::MethodCall { receiver, .. } = file.tree.kind(node)
         && added.len() < MAX
@@ -262,63 +342,108 @@ fn warp_inputs(project: &Project, id: FileId, call: NodeId) -> Option<WarpInputs
             break;
         };
         match (file.tree.text(*method), &args[..]) {
-            ("and", &[arg]) => {
-                is_it = is_it || is_warp(arg);
-                if !has_earlier {
-                    added.push(arg);
-                }
-            }
-            ("and_then" | "map" | "then", _) => has_earlier = true,
+            ("and", &[arg]) if !found.has_start => added.push(start_of(arg)),
+            ("and_then" | "map" | "then", &[arg]) if has_code(arg) => found.has_start = true,
+            ("and_then" | "map" | "then", _) => found.can_be_arc = true,
             _ => {}
         }
     }
-    let is_own = |&&node: &&NodeId| starts_with(project, Place { file: id, node }, "warp::any", 3);
-    is_it.then(|| WarpInputs {
-        start: has_earlier.then_some(added.len()),
-        end: added.iter().take_while(is_own).count(),
-    })
+    // `with_db().and(body)` gives the database first.
+    found.has_start |= start_of(node) == Start::Server;
+    let gives_something = added.iter().filter(|&&start| start != Start::Nothing);
+    let is_server = |start: &&Start| **start == Start::Server;
+    found.end = gives_something.take_while(is_server).count();
+    let is_warp =
+        added.iter().any(|&start| start != Start::Other) || start_of(call) != Start::Other;
+    is_warp.then_some(found)
 }
 
-/// Whether a chain of methods starts with `wanted`, such as `warp::path("a")`.
+/// How many functions to look into for one call.
+const MAX_STARTS: usize = 1_000;
+
+/// What a chain of methods starts with. If there are several, the last one of
+/// these counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Start {
+    Other,
+    /// `warp::any()`, which has no value.
+    Nothing,
+    /// `warp::any().map(|| db)`, which gives what the server has.
+    Server,
+    /// Another filter of warp, such as `warp::path("a")`.
+    Visitor,
+}
+
 /// Looks into variables and the project's own functions, up to `depth` times.
-fn starts_with(project: &Project, chain: Place, wanted: &str, depth: usize) -> bool {
+/// `left` is how many more to look into.
+fn start_of(project: &Project, chain: Place, depth: usize, left: &Cell<usize>) -> Start {
+    let Some(fewer) = left.get().checked_sub(1) else {
+        return Start::Visitor;
+    };
+    left.set(fewer);
     let file = project.file(chain.file);
     let tree = &file.tree;
-    let mut start = chain.node;
-    while let Kind::MethodCall { receiver, .. } = tree.kind(start) {
-        start = *receiver;
+    let mut node = chain.node;
+    let mut has_more = false;
+    let mut has_value = false;
+    while let Kind::MethodCall {
+        receiver, method, ..
+    } = tree.kind(node)
+    {
+        let method = tree.text(*method);
+        has_more |= matches!(method, "and" | "or");
+        has_value |= matches!(method, "and_then" | "map" | "then");
+        node = *receiver;
     }
-    let names = file.names.globals(tree.name_node(start));
-    if names.iter().any(|name| name.starts_with(wanted)) {
-        return true;
-    }
-    if depth == 0 {
-        return false;
-    }
-    let goes_on = |place: Place| starts_with(project, place, wanted, depth - 1);
-    if let Some(variable) = file.names.variable(start) {
-        let around = tree.around(file.names.created_at(variable)).next();
-        return match around.map(|id| tree.kind(id)) {
-            Some(&Kind::Let {
-                value: Some(node), ..
-            }) => goes_on(Place { node, ..chain }),
-            _ => false,
+    let names = file.names.globals(tree.name_node(node));
+    let is_warp = |name: &String| name.starts_with("warp::");
+    let mut start = Start::Other;
+    if names.iter().any(is_warp) {
+        let is_any = names.iter().all(|name| name == "warp::any");
+        start = if is_any {
+            Start::Nothing
+        } else {
+            Start::Visitor
         };
-    }
-    let mut functions = names.iter().flat_map(|name| project.defined(name));
-    functions.any(|&place| {
-        let tree = &project.file(place.file).tree;
-        let Kind::Function {
-            body: Some(body), ..
-        } = tree.kind(place.node)
-        else {
-            return false;
-        };
-        match *tree.kind(*body) {
-            Kind::Block {
+    } else if depth > 0 {
+        let goes_on = |place: Place| start_of(project, place, depth - 1, left);
+        if let Some(variable) = file.names.variable(node) {
+            let around = tree.around(file.names.created_at(variable)).next();
+            if let Some(&Kind::Let {
                 value: Some(node), ..
-            } => goes_on(Place { node, ..place }),
-            _ => false,
+            }) = around.map(|id| tree.kind(id))
+            {
+                start = goes_on(Place { node, ..chain });
+            }
+        } else {
+            for &place in names.iter().flat_map(|name| project.defined(name)) {
+                if let Some(node) = last_value(project, place) {
+                    start = start.max(goes_on(Place { node, ..place }));
+                }
+                if start == Start::Visitor {
+                    break;
+                }
+            }
         }
-    })
+    }
+    match start {
+        // Something from the visitor can be added to it.
+        Start::Nothing | Start::Server if has_more => Start::Visitor,
+        Start::Nothing if has_value => Start::Server,
+        start => start,
+    }
+}
+
+/// The code at the end of a function that gives its result.
+fn last_value(project: &Project, function: Place) -> Option<NodeId> {
+    let tree = &project.file(function.file).tree;
+    match *tree.kind(function.node) {
+        Kind::Function {
+            body: Some(body), ..
+        } => match *tree.kind(body) {
+            Kind::Block { value, .. } => value,
+            _ => None,
+        },
+        _ => None,
+    }
 }

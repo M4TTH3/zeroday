@@ -57,7 +57,7 @@ An issue looks like this:
 }
 ```
 
-- `id` comes from the rule, the file, the function name and the reported code. If a route goes through several functions, the first one and the call in it that leads to the issue count too. It stays the same when the code moves in its file, and when only comments or formatting change.
+- `id` comes from the rule, the file, the function name and the reported code. If a route goes into another function, the call that leads there and the function around it count too. It stays the same when the code moves in its file, and when only comments or formatting change.
 - `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
 - `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said. A step has a `path`, `line` and `code`, and sometimes a `note`, for example if zeroday had to guess.
 
@@ -156,7 +156,7 @@ The issue then lists each step on the way. If data goes into a function that zer
 
 It reports too much on purpose. For example, it does not notice when a check makes a value safe. That is a good question for the AI model.
 
-It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name. With more than 16 of them it looks into none, and `problems` says so.
+It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name, unless the value clearly comes from another package. With more than 16 of them it looks into none, and `problems` says so.
 
 You can also say what your own functions do, with `.cleaned_by(call("crate::escape"))` or `.trusted_check("crate::is_allowed")`. If that is wrong, it hides bugs. So the manifest lists these settings, and `scan --strict` ignores them.
 

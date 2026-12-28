@@ -737,7 +737,8 @@ impl<'t> Resolver<'t> {
         let mut is_import = false;
         for scope in self.scopes.iter().rev() {
             if is_type && scope.generics.contains(&first) {
-                names.push(path.join("::"));
+                // The marks tell a `T` from a type with that name.
+                names.push(join(&format!("<{first}>"), rest));
                 return (names, is_import);
             }
             let here = has(&scope.types, &scope.values, first, first_space).inside;
