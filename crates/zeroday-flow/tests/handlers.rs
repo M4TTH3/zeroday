@@ -183,6 +183,39 @@ fn the_entry_is_the_call_that_leads_to_the_sink() {
     assert_eq!(entries("sqlx::query(&tidy(&p.name));"), [None]);
 }
 
+/// The program calls `log` itself, but with something that a server gave it.
+#[test]
+fn requests_from_a_server_that_we_do_not_know() {
+    let log = "fn log(h: &HeaderMap) { sqlx::query(&h[\"id\"]); }";
+    let with = |code: &str| format!("{log} {code}");
+    all_are_found(&[
+        &with("async fn f(mut c: C) { let (req, reply) = c.accept().await?; log(req.headers()); }"),
+        &with(
+            "async fn f(mut c: C) { while let Some(Ok(req)) = c.next().await { log(req.headers()); } }",
+        ),
+        &with(
+            "fn f(c: C) { let r = read_request(c)?; log(&r.headers); } fn read_request(c: C) -> R { c.go() }",
+        ),
+        &with("fn f(s: &mut pingora::proxy::Session) { log(&s.req_header().headers); }"),
+        &with("fn f(r: &tungstenite::handshake::server::Request) { log(r.headers()); }"),
+        // One of the calls is enough.
+        &with("fn f(c: C) { log(&HeaderMap::new()); log(c.accept()?.headers()); }"),
+        &with("fn f(s: S, c: C) { s.log(c.accept()?.headers()); }")
+            .replace("fn log(", "impl S { fn log(&self, ")
+            .replace("]); }", "]); } }"),
+        // This does not make it one that the program sends.
+        "fn log(h: &HeaderMap) { sqlx::query(&h[\"id\"]); log(h); }",
+        "struct Full(S); fn log(r: http::Request<Full>) { sqlx::query(&r.body().0); }",
+    ]);
+    none_are_found(&[
+        &with("fn f() { let mut h = HeaderMap::new(); log(&h); }"),
+        &with("fn f(c: Client) { let r = c.request().build()?; log(r.headers()); }"),
+        &with(
+            "mod server { pub struct Config; } fn f(c: crate::server::Config) { log(&c.headers); }",
+        ),
+    ]);
+}
+
 /// `http` has the same type for a request that comes in and one that goes out.
 #[test]
 fn requests_that_the_program_sends() {
@@ -198,6 +231,9 @@ fn requests_that_the_program_sends() {
             &format!("{send} {test}"),
             &format!("{send} {router}"),
             &format!("#[http_component] {send}"),
+            // Somebody else calls these too.
+            &format!("{send} {call} {router}"),
+            &format!("#[get(\"/\")] {send} {call}"),
         ]);
     }
     none_are_found(&[

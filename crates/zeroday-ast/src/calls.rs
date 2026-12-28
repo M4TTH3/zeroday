@@ -515,25 +515,36 @@ impl Calls {
         })
     }
 
-    /// The functions that others call by themselves, and do not only pass on as in
-    /// `list.map(f)`. `is_wanted` says which callers count. If a call can go to
-    /// several, each of them is in here.
+    /// The functions that others call by themselves, and that nobody passes on as in
+    /// `router.get(f)`. Has the calls for each. One of a function to itself does not
+    /// count. `is_wanted` says which callers do. If a call can go to several, each of
+    /// them is in here.
     pub fn called_directly(
         &self,
         project: &Project,
         is_wanted: impl Fn(Place) -> bool,
-    ) -> HashSet<Place> {
+    ) -> HashMap<Place, Vec<Place>> {
         let callers = self.functions.iter().filter(|from| is_wanted(from.place));
-        let targets = callers.flat_map(|from| {
+        let mut called: HashMap<Place, Vec<Place>> = HashMap::new();
+        let mut passed_on = HashSet::new();
+        for from in callers {
             let tree = &project.file(from.place.file).tree;
-            let is_call = |call: &&Call| {
-                let kind = tree.kind(call.node);
-                matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. })
-            };
-            from.calls.iter().filter(is_call)
-        });
-        let targets = targets.flat_map(|call| &call.found.functions);
-        targets.map(|&to| self.functions[to].place).collect()
+            for call in &from.calls {
+                let node = call.node;
+                let places = call.found.functions.iter();
+                let places = places.map(|&to| self.functions[to].place);
+                for to in places.filter(|&to| to != from.place) {
+                    if let Kind::Path { .. } = tree.kind(node) {
+                        passed_on.insert(to);
+                        continue;
+                    }
+                    let calls = called.entry(to).or_default();
+                    calls.push(Place { node, ..from.place });
+                }
+            }
+        }
+        called.retain(|place, _| !passed_on.contains(place));
+        called
     }
 
     /// The shortest circle of calls through `start`. `follow` says which

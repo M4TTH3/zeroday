@@ -55,13 +55,14 @@ fn main() -> std::process::ExitCode {
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, follow, foreign, site, visitors, build, shared, walk, library, route, taint, graph",
+            "a module may only use those after it: run, follow, foreign, site, outgoing, visitors, build, shared, walk, library, route, taint, graph",
         )
         .layers([
             "zeroday_flow::run",
             "zeroday_flow::follow",
             "zeroday_flow::foreign",
             "zeroday_flow::site",
+            "zeroday_flow::outgoing",
             "zeroday_flow::visitors",
             "zeroday_flow::build",
             "zeroday_flow::shared",
@@ -167,7 +168,7 @@ fn main() -> std::process::ExitCode {
             .except_in("crates/zeroday/src/rules/{path,sql}.rs")
             .except_in("crates/zeroday-ast/src/names.rs")
             .except_in("crates/zeroday-flow/src/{build,library}.rs")
-            .except_in("crates/zeroday-rust/src/{macros,translate}.rs"),
+            .except_in("crates/zeroday-rust/src/translate.rs"),
         Decision::new("no-long-dashes", "use a comma or a new sentence")
             .no_text("[\u{2013}\u{2014}]")
             .in_files("**/*.md")

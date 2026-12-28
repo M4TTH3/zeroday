@@ -115,6 +115,10 @@ impl From<Function> for Source {
 /// also what a framework fills in without such a type, such as `name` for
 /// `#[get("/<name>")]`, or `body: String` in a function that is passed to `post`.
 /// Your own types with `impl FromRequest` count too.
+///
+/// `HeaderMap`, `Uri` and `http::Request` are also what a program sends. An input with
+/// one of those does not count if only your own code calls the function, unless the
+/// value looks like somebody else sent it, as in `log(server.accept()?.headers())`.
 pub fn web_request_params() -> Source {
     Source(Origin::WebRequest)
 }

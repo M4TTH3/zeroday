@@ -3,13 +3,13 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
 use crate::graph::{Action, Call, Graph, StepId, Value, Var};
-use crate::library::{self, Effect, HeldBy, SINKS};
+use crate::library::{self, Effect, SINKS};
+use crate::outgoing::Outgoing;
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Clean, Function, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
@@ -30,8 +30,7 @@ pub struct Matcher<'a> {
     pub shared_types: SharedTypes,
     /// Whether the project uses a database.
     has_database: bool,
-    /// The functions that the project calls itself, apart from tests.
-    called: OnceLock<HashSet<Place>>,
+    outgoing: Outgoing,
 }
 
 /// A dangerous function.
@@ -94,7 +93,7 @@ impl<'a> Matcher<'a> {
             has_database: library::databases().any(|name| is_mentioned(project, name)),
             lookalikes: lookalikes(project),
             shared_types: SharedTypes::of(project),
-            called: OnceLock::new(),
+            outgoing: Outgoing::default(),
             visitors: match taint.sources.iter().any(|s| s.0 == Origin::WebRequest) {
                 true => Visitors::of(project, is_about_paths),
                 false => Visitors::default(),
@@ -212,7 +211,7 @@ impl<'a> Matcher<'a> {
             }
             let file = project.file(place.file);
             let names = file.names.globals(place.node);
-            if self.is_of_a_client(project, place, param) {
+            if self.outgoing.has(project, place, param) {
                 continue;
             }
             let is_made = |name: &String| self.visitors.makes(name, is_owned);
@@ -233,48 +232,6 @@ impl<'a> Matcher<'a> {
             }
         }
         false
-    }
-
-    /// Whether a type in an input belongs to a request that the program sends, or
-    /// to the answer it gets.
-    fn is_of_a_client(&self, project: &Project, ty: Place, param: Place) -> bool {
-        let file = project.file(ty.file);
-        let names = file.names.globals(ty.node);
-        let body = match file.tree.kind(ty.node) {
-            Kind::NamedType { types, .. } => types.first(),
-            _ => None,
-        };
-        let body = body.and_then(|&node| project.type_of(Place { node, ..ty }));
-        let body = body.as_ref().map(|body| &*body.name);
-        let mut held_by = names.iter().filter_map(|name| library::held_by(name, body));
-        match held_by.next() {
-            Some(HeldBy::Client) => true,
-            // Then the caller knows who made it. Only a framework calls a handler.
-            Some(HeldBy::Both) => self.is_called(project, param),
-            None => false,
-        }
-    }
-
-    /// Whether the project itself calls the function with this input. If that is the
-    /// `call` of a `Service`, a server can call it too.
-    fn is_called(&self, project: &Project, param: Place) -> bool {
-        let tree = &project.file(param.file).tree;
-        let Some(node) = tree.around(param.node).next() else {
-            return false;
-        };
-        let is_service = tree.around(node).next().is_some_and(|around| {
-            let interface = match tree.kind(around) {
-                Kind::Impl { interface, .. } => *interface,
-                _ => None,
-            };
-            let name = interface.and_then(|interface| tree.kind(interface).name());
-            name.is_some_and(|name| tree.text(name) == "Service")
-        });
-        let called = self.called.get_or_init(|| {
-            let is_real = |from: Place| !project.file(from.file).is_only_a_test(from.node);
-            project.calls().called_directly(project, is_real)
-        });
-        !is_service && called.contains(&Place { node, ..param })
     }
 
     /// Whether a call gives untrusted data. Does not check where the value comes

@@ -1064,6 +1064,20 @@ pub enum HeldBy {
     Both,
 }
 
+/// Whether a function waits for something from somebody else, by its last name.
+pub fn receives(name: &str) -> bool {
+    matches!(name, "incoming" | "next" | "poll_next" | "try_next")
+        || ["accept", "read", "receive", "recv"]
+            .iter()
+            .any(|start| name.starts_with(start))
+}
+
+/// Whether a type of a library is for programs that answer requests, by its full name.
+/// Leaves out those that are a source by themselves.
+pub fn is_of_a_server(ty: &str) -> bool {
+    ty.starts_with("pingora") || ty.split("::").skip(1).any(|part| part == "server")
+}
+
 /// `None` if the type is only for servers. `body` is the `T` of a `Request<T>`.
 pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
     let ends = |full: &str| {
@@ -1100,6 +1114,15 @@ pub fn is_route(attribute: &str) -> bool {
         attribute,
         "connect" | "delete" | "get" | "head" | "options" | "patch" | "post" | "put" | "route"
     )
+}
+
+/// Whether an attribute says that somebody else calls a function to answer requests.
+pub fn answers_requests(attribute: &str) -> bool {
+    is_route(attribute)
+        || matches!(
+            attribute,
+            "endpoint" | "handler" | "http_component" | "routes"
+        )
 }
 
 /// Functions and methods that get another one to answer requests with, such as
