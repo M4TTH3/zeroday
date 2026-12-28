@@ -366,6 +366,7 @@ fn a_check_only_counts_if_it_is_the_one() {
         "let Ok(1) = is_allowed(&p.sort) else { return };",
         "if !is_allowed(&p) { return; }",
         "match is_allowed(&p.sort) { true => {}, false => return }",
+        "let sort = p.sort; if !is_allowed(&sort) { return; } sqlx::query(&format!(\"{sort}\")); let p = q();",
         "anyhow::ensure!(is_allowed(&p.sort));",
         "anyhow::ensure!(is_allowed(&p.sort), \"no\");",
     ] {

@@ -104,17 +104,17 @@ async fn run(db: &Db, command: &str) -> Status {
             safe(
                 r#"
 async fn list(Query(p): Query<Params>, db: Db) -> Result<Rows, Error> {
-    if !["id", "score"].contains(&p.sort.as_str()) { return Err(Error::BadSort); }
+    if !["id", "score"].iter().any(|name| *name == p.sort) { return Err(Error::BadSort); }
     let q = format!("SELECT * FROM posts ORDER BY {}", p.sort);
     sqlx::query(&q).fetch_all(&db).await
 }"#,
             ),
             safe(
                 r#"
-const COLUMNS: [&str; 3] = ["id", "name", "created_at"];
+const COLUMNS: [&str; 3] = ["created_at", "id", "name"];
 async fn users(Query(p): Query<Params>, db: Db) -> Result<Rows, Error> {
     let column = p.order_by.unwrap_or_default();
-    if !COLUMNS.contains(&column.as_str()) { return Err(Error::BadRequest); }
+    if COLUMNS.binary_search(&column.as_str()).is_err() { return Err(Error::BadRequest); }
     let q = format!("SELECT * FROM users ORDER BY {column} LIMIT 50");
     sqlx::query(&q).fetch_all(&db).await
 }"#,
@@ -122,11 +122,13 @@ async fn users(Query(p): Query<Params>, db: Db) -> Result<Rows, Error> {
             safe(
                 r#"
 async fn list(Query(p): Query<Params>, db: Db) -> Result<Rows, Error> {
-    if !matches!(p.order.as_str(), "ASC" | "DESC") { return Err(Error::BadOrder); }
-    sqlx::query(&sorted(&p.order)).fetch_all(&db).await
+    sqlx::query(&sorted(&p.order)?).fetch_all(&db).await
 }
-fn sorted(order: &str) -> String {
-    format!("SELECT * FROM posts ORDER BY id {order}")
+fn sorted(order: &str) -> Result<String, Error> {
+    if !(order.eq_ignore_ascii_case("asc") || order.eq_ignore_ascii_case("desc")) {
+        return Err(Error::BadOrder);
+    }
+    Ok(format!("SELECT * FROM posts ORDER BY id {order}"))
 }"#,
             ),
         ]

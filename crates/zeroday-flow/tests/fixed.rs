@@ -1,0 +1,193 @@
+//! Checks against values that are written in the code.
+
+mod support;
+
+use support::{all_are_found, none_are_found};
+
+const QUERY: &str = "sqlx::query(&p.sort)";
+
+/// Puts code before the function and in it.
+fn with(before: &str, body: &str) -> String {
+    let body = body.replace("QUERY", QUERY);
+    format!("struct P {{ sort: String, name: String }} {before} f {{ {body} }}")
+}
+
+#[track_caller]
+fn all(is_safe: bool, codes: &[(&str, &str)]) {
+    let codes: Vec<String> = codes.iter().map(|(a, b)| with(a, b)).collect();
+    let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+    match is_safe {
+        true => none_are_found(&codes),
+        false => all_are_found(&codes),
+    }
+}
+
+#[test]
+fn a_value_from_a_fixed_list_is_safe() {
+    let list = "const ALL: &[&str] = &[\"name\", \"date\"];";
+    let set = "static ALL: LazyLock<HashSet<&str>> =
+        LazyLock::new(|| HashSet::from([\"name\", \"date\"]));";
+    let collected = "static ALL: LazyLock<HashSet<&str>> =
+        LazyLock::new(|| [\"name\", \"date\"].into_iter().collect());";
+    let names = "const NAME: &str = \"name\"; const ALL: [&str; 1] = [NAME];";
+    let map = "static ALL: LazyLock<HashMap<&str, F>> =
+        LazyLock::new(|| HashMap::from([(\"name\", by_name()), (\"date\", by_date())]));";
+    let has = "if ALL.contains(&p.sort.as_str()) { QUERY }";
+    all(
+        true,
+        &[
+            (list, has),
+            (set, has),
+            (collected, has),
+            (names, has),
+            (map, "if ALL.contains_key(p.sort.as_str()) { QUERY }"),
+            ("", "if [\"name\", \"date\"].contains(&&*p.sort) { QUERY }"),
+            (
+                "",
+                "if vec![\"name\", \"date\"].contains(&p.sort) { QUERY }",
+            ),
+            (
+                "",
+                "let all = [\"name\", \"date\"]; if all.contains(&p.sort) { QUERY }",
+            ),
+            (
+                "",
+                "let all = [\"a\".to_string(), String::from(\"b\")]; if all.contains(&p.sort) { QUERY }",
+            ),
+            (list, "if !ALL.contains(&p.sort) { return; } QUERY"),
+            (
+                list,
+                "if !ALL.contains(&p.sort) || other() { return Err(x); } QUERY",
+            ),
+            (list, "if ALL.contains(&p.sort) && other() { QUERY }"),
+            (list, "ensure!(ALL.contains(&p.sort)); QUERY"),
+            (
+                list,
+                "let sort = p.sort.clone(); if !ALL.contains(&sort) { return; } sqlx::query(&sort)",
+            ),
+            (
+                "mod a { pub const ALL: &[&str] = &[\"name\"]; }",
+                "if a::ALL.contains(&p.sort) { QUERY }",
+            ),
+        ],
+    );
+    all(
+        false,
+        &[
+            (list, "if !ALL.contains(&p.sort) { QUERY }"),
+            (list, "if ALL.contains(&p.name) { QUERY }"),
+            (list, "if ALL.contains(&p.sort) || other() { QUERY }"),
+            (list, "if ALL.contains(&p.sort) { } QUERY"),
+            (list, "ALL.contains(&p.sort); QUERY"),
+            // Only a part of it has to be in this text.
+            ("const ALL: &str = \"name, date\";", has),
+            ("", "if \"name, date\".contains(&p.sort) { QUERY }"),
+            // Who knows what is in these.
+            ("const ALL: [&str; 1] = [load()];", has),
+            (
+                "static ALL: LazyLock<Vec<S>> = LazyLock::new(|| load());",
+                has,
+            ),
+            (
+                "static ALL: Mutex<Vec<S>> = Mutex::new(vec![]);",
+                "if ALL.lock().contains(&p.sort) { QUERY }",
+            ),
+            ("static mut ALL: [&str; 1] = [\"a\"];", has),
+            (
+                "",
+                "let mut all = vec![\"a\"]; all.push(x); if all.contains(&p.sort) { QUERY }",
+            ),
+            ("", "if all(x).contains(&p.sort) { QUERY }"),
+            ("", "let b = b(); if [\"a\", b].contains(&p.sort) { QUERY }"),
+            (
+                "macro_rules! vec { () => {} }",
+                "if vec![\"a\"].contains(&p.sort) { QUERY }",
+            ),
+            (
+                "#[cfg(a)] const ALL: [&str; 1] = [\"a\"]; #[cfg(b)] const ALL: [&str; 1] = [b()];",
+                has,
+            ),
+            (map, "if ALL.contains_value(&p.sort) { QUERY }"),
+            // It changed after that.
+            (
+                list,
+                "if ALL.contains(&p.sort) { let mut p = p; p.sort += &p.name; sqlx::query(&p.sort) }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_value_that_equals_a_constant_is_safe() {
+    let name = "const NAME: &str = \"name\";";
+    all(
+        true,
+        &[
+            ("", "if p.sort == \"name\" { QUERY }"),
+            ("", "if \"name\" == p.sort { QUERY }"),
+            ("", "if p.sort != \"name\" { return; } QUERY"),
+            ("", "if p.sort == \"name\" || p.sort == \"date\" { QUERY }"),
+            (name, "if p.sort == NAME { QUERY }"),
+            ("", "if p.sort.as_deref() == Some(\"name\") { QUERY }"),
+            (
+                "",
+                "match p.sort.as_str() { \"name\" | \"date\" => QUERY, _ => x() }",
+            ),
+            (
+                "",
+                "match p.sort.as_deref() { Some(\"name\") => QUERY, _ => x() }",
+            ),
+            (
+                "",
+                "let s = match p.sort.as_str() { s @ (\"name\" | \"date\") => s, _ => \"id\" }; sqlx::query(s)",
+            ),
+            (
+                "",
+                "if matches!(p.sort.as_str(), \"name\" | \"date\") { QUERY }",
+            ),
+            (
+                "",
+                "if !matches!(p.sort.as_str(), \"name\" | \"date\") { return; } QUERY",
+            ),
+            ("", "if let \"name\" = p.sort.as_str() { QUERY }"),
+        ],
+    );
+    all(
+        false,
+        &[
+            ("", "if p.sort != \"name\" { QUERY }"),
+            ("", "if p.name == \"name\" { QUERY }"),
+            ("", "if p.sort == p.name { QUERY }"),
+            ("", "if p.sort == load() { QUERY }"),
+            ("", "if p.sort == \"name\" || p.name == \"date\" { QUERY }"),
+            ("", "if p.sort > \"name\" { QUERY }"),
+            ("", "match p.sort.as_str() { \"name\" => x(), _ => QUERY }"),
+            ("", "match p.sort.as_str() { \"name\" | _ => QUERY }"),
+            (
+                "",
+                "match p.sort.as_deref() { Some(\"name\" | _) => QUERY, None => x() }",
+            ),
+            ("", "match p.sort.as_str() { s => QUERY }"),
+            (
+                "",
+                "let is_name = matches!(p.sort.as_str(), \"name\"); QUERY",
+            ),
+            (
+                "macro_rules! matches { () => {} }",
+                "matches!(p.sort, \"name\"); QUERY",
+            ),
+            (
+                "",
+                "match p.sort.as_bytes() { [b'a', ..] => QUERY, _ => x() }",
+            ),
+            (
+                "",
+                "if matches!(p.sort.as_str(), \"name\") { x() } else { QUERY }",
+            ),
+            (
+                "macro_rules! matches { () => {} }",
+                "if matches!(p.sort, \"name\") { QUERY }",
+            ),
+        ],
+    );
+}

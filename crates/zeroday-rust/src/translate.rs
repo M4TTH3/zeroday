@@ -1246,7 +1246,7 @@ impl<'s> Translator<'s> {
                 }
             }
             "or_pattern" => Kind::AnyOf {
-                options: self.patterns(children(node)),
+                options: self.patterns(patterns_in(node)),
             },
             "tuple_pattern" | "slice_pattern" => Kind::Pattern {
                 path: None,

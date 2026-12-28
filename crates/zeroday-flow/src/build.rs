@@ -6,6 +6,7 @@ use std::ops::RangeInclusive;
 use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId};
 
 use crate::fields::{Fields, Meeting, Path};
+use crate::fixed;
 use crate::graph::{
     Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var, Variable,
 };
@@ -981,11 +982,7 @@ impl<'a> Builder<'a> {
 
     /// Gives a value a step of its own if a rule asks for this code.
     fn if_picked(&mut self, node: NodeId, value: Value) -> Value {
-        let place = Place {
-            file: self.file_id,
-            node,
-        };
-        if self.picked.is_empty() || !self.picked.contains(&place) {
+        if self.picked.is_empty() || !self.picked.contains(&self.place(node)) {
             return value;
         }
         let to = self.new_value();
@@ -1007,9 +1004,14 @@ impl<'a> Builder<'a> {
 
     /// Like [`Builder::value`], for a line that may not always be compiled.
     fn line(&mut self, node: NodeId) -> Value {
-        if !self.tree.is_conditional(node) {
-            return self.value(node);
+        match self.tree.is_conditional(node) {
+            true => self.maybe(node),
+            false => self.value(node),
         }
+    }
+
+    /// Like [`Builder::value`], for code that may not run.
+    fn maybe(&mut self, node: NodeId) -> Value {
         let after = self.new_block();
         self.go(after, None);
         self.split(None);
@@ -1132,8 +1134,8 @@ impl<'a> Builder<'a> {
                 let value = self.value(*value);
                 let leave = self.function_end();
                 // An error is not data, so it does not count as a result.
-                self.go(leave, Some(Test { value, yes: false }));
-                self.split(Some(Test { value, yes: true }));
+                self.go(leave, Some(Test::is(value, false)));
+                self.split(Some(Test::is(value, true)));
                 value.read_at(node).unwrap_or(FIXED)
             }
             Kind::Return { value } => {
@@ -1671,6 +1673,13 @@ impl<'a> Builder<'a> {
         if matches!(name, Some("stream" | "try_stream")) {
             return self.run_later(node, args);
         }
+        if name == Some("matches") {
+            let after = self.new_block();
+            self.condition(node, after);
+            self.go(after, None);
+            self.current = after;
+            return FIXED;
+        }
         if name == Some("select") {
             return self.one_of(node, args);
         }
@@ -1682,7 +1691,13 @@ impl<'a> Builder<'a> {
             }
             self.split(None);
         }
-        let values: Vec<_> = args.iter().map(|&arg| (arg, None)).collect();
+        // Your own `matches!(a, "b")` looks like a `match` with one arm to us.
+        let is_match = self.name_of(node) == Some("matches");
+        let values = args.iter().map(|&arg| {
+            let value = is_match.then(|| self.maybe(arg));
+            (arg, value)
+        });
+        let values: Vec<_> = values.collect();
         // `write!(out, ..)` changes `out`, like a method.
         let is_write = matches!(name, Some("write" | "writeln"));
         let value = self.add_call(node, values, None, is_write);
@@ -1804,28 +1819,89 @@ impl<'a> Builder<'a> {
                 self.current = yes;
             }
             Kind::LetCondition { pattern, value } => {
-                let (pattern, code) = (*pattern, *value);
-                let value = self.value(code);
-                let [yes, not] = self.tests(pattern, value);
+                self.let_condition(node, *pattern, *value, no);
+            }
+            // It is the same as `if let a = x`.
+            Kind::Macro { path, args }
+                if library::macro_name(self.project, self.file, *path) == Some("matches")
+                    && let [only] = args[..]
+                    && let Kind::Match { on, arms } = self.tree.kind(only)
+                    && let [arm] = arms[..]
+                    && let Kind::Arm { pattern, guard, .. } = *self.tree.kind(arm) =>
+            {
+                self.let_condition(node, pattern, *on, no);
+                if let Some(guard) = guard {
+                    self.condition(guard, no);
+                }
+            }
+            Kind::Binary { op, left, right }
+                if matches!(self.text(*op), "==" | "!=")
+                    && let Some(value) = self.compared(*left, *right) =>
+            {
+                let same = Some(Test {
+                    value,
+                    yes: None,
+                    is_fixed: true,
+                });
+                let (yes, not) = match self.text(*op) {
+                    "==" => (same, None),
+                    _ => (None, same),
+                };
                 self.go(no, not);
                 self.split(yes);
-                self.bind(node, pattern, value);
             }
             _ => {
                 let value = self.value(node);
-                self.go(no, Some(Test { value, yes: false }));
-                self.split(Some(Test { value, yes: true }));
+                self.go(no, Some(Test::is(value, false)));
+                self.split(Some(Test::is(value, true)));
             }
         }
     }
 
+    /// The value in `sort == "name"`, if this is one that the code compares with a
+    /// constant. Gives `None` if both can be anything.
+    fn compared(&mut self, left: NodeId, right: NodeId) -> Option<Value> {
+        let is_constant = |node| fixed::is_a_constant(self.project, self.place(node));
+        let other = match (is_constant(left), is_constant(right)) {
+            (false, true) => left,
+            (true, false) => right,
+            _ => return None,
+        };
+        Some(self.value(other))
+    }
+
+    fn place(&self, node: NodeId) -> Place {
+        Place {
+            file: self.file_id,
+            node,
+        }
+    }
+
+    fn let_condition(&mut self, node: NodeId, pattern: NodeId, code: NodeId, no: usize) {
+        let value = self.value(code);
+        let [yes, not] = self.tests(pattern, value);
+        self.go(no, not);
+        self.split(yes);
+        self.bind(node, pattern, value);
+    }
+
     /// What is known if a value fits a pattern, and if it does not.
     fn tests(&self, pattern: NodeId, value: Value) -> [Option<Test>; 2] {
-        let test = |yes| Test { value, yes };
-        let yes = self.is_yes(pattern);
         // Another error than `Err(Error::Closed)` does not mean that it is `Ok`.
-        let not = yes.filter(|_| self.fits_any(pattern));
-        [yes.map(test), not.map(|yes| test(!yes))]
+        let not = self.is_yes(pattern).filter(|_| self.fits_any(pattern));
+        let not = not.map(|yes| Test::is(value, !yes));
+        [self.fits(pattern, value), not]
+    }
+
+    /// What is known if a value fits a pattern.
+    fn fits(&self, pattern: NodeId, value: Value) -> Option<Test> {
+        let yes = self.is_yes(pattern);
+        let is_fixed = fixed::is_a_fixed_pattern(self.project, self.place(pattern));
+        (yes.is_some() || is_fixed).then_some(Test {
+            value,
+            yes,
+            is_fixed,
+        })
     }
 
     /// Whether a pattern such as `Err(_)` fits every `Err`.
@@ -1894,7 +1970,7 @@ impl<'a> Builder<'a> {
             else {
                 continue;
             };
-            let test = self.is_yes(pattern).map(|yes| Test { value, yes });
+            let test = self.fits(pattern, value);
             self.current = from;
             self.go(starts[number], test);
             self.current = starts[number];
@@ -2153,7 +2229,8 @@ mod tests {
             let arrows = block.next.iter().map(|arrow| match arrow.test {
                 Some(Test {
                     value: Value::In(_, node, _),
-                    yes,
+                    yes: Some(yes),
+                    ..
                 }) => {
                     let not = if yes { "" } else { "not " };
                     format!("{} if {not}{}", arrow.to, text(node))

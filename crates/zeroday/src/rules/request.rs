@@ -126,7 +126,7 @@ fn safe_ones() -> Vec<Example> {
         safe(
             r#"
 async fn image(Query(p): Query<Params>, client: Data<Client>) -> Result<Bytes, Error> {
-    if !matches!(p.format.as_str(), "jpg" | "png" | "webp") { return Err(Error::BadFormat); }
+    if !["jpg", "png", "webp"].iter().any(|f| *f == p.format) { return Err(Error::BadFormat); }
     let url = format!("{IMAGES}/image/process.{}", p.format);
     Ok(client.get(url).send().await?.bytes().await?)
 }"#,
@@ -162,7 +162,7 @@ async fn hook(Json(body): Json<Hook>) -> Result<(), Error> {
         safe(
             r#"
 async fn status(Path(region): Path<String>) -> Result<String, Error> {
-    let host = match region.as_str() {
+    let host = match region.to_lowercase().as_str() {
         "eu" | "us" => format!("{region}.example.com"),
         _ => return Err(Error::NotFound),
     };

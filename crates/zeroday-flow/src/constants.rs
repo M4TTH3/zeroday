@@ -75,8 +75,8 @@ impl Constants {
     }
 
     pub fn branch(&self, sites: &Sites, test: &Test) -> bool {
-        self.get(sites, test.value)
-            .is_none_or(|yes| yes == test.yes)
+        let known = self.get(sites, test.value);
+        known.is_none_or(|known| test.yes.is_none_or(|yes| known == yes))
     }
 
     /// What a call is given.

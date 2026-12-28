@@ -152,8 +152,22 @@ pub struct Call {
 pub struct Test {
     /// What is tested, such as the `ok` in `if ok`.
     pub value: Value,
-    /// Whether this is the way for `true`, `Ok` or `Some`.
-    pub yes: bool,
+    /// Whether this is the way for `true`, `Ok` or `Some`, or for the opposite. `None`
+    /// if we do not know.
+    pub yes: Option<bool>,
+    /// Whether it is one of a few values that are written in the code on this way, as
+    /// in `sort == "name"`.
+    pub is_fixed: bool,
+}
+
+impl Test {
+    pub fn is(value: Value, yes: bool) -> Self {
+        Self {
+            value,
+            yes: Some(yes),
+            is_fixed: false,
+        }
+    }
 }
 
 /// Where a function can go after a block.

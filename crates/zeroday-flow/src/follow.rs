@@ -418,7 +418,11 @@ impl<'a> Follower<'a> {
             }
             let Some(step) = self.graph.var(var).call else {
                 let is_path = matches!(tree.kind(node), Kind::Path { .. } | Kind::Field { .. });
-                return is_path.then(|| (var, tree.signature(tree.node(node).span)));
+                let span = tree.node(node).span;
+                // The text of `"{name}"` is one token, so there is none for the name.
+                let path = Some(tree.signature(span)).filter(|path| !path.is_empty());
+                let path = path.unwrap_or_else(|| tree.text(span).to_owned());
+                return is_path.then_some((var, path));
             };
             let Action::Call(call) = &self.graph.step(step).action else {
                 return None;
@@ -1194,9 +1198,12 @@ impl Analysis for Follower<'_> {
         if !fact.known.branch(self.sites, test) {
             return false;
         }
+        if test.is_fixed {
+            fact.safe.extend(self.path_of(test.value));
+        }
         if let Value::In(var, ..) = test.value
             && let Some((step, is_yes)) = self.check_behind(var)
-            && is_yes == test.yes
+            && test.yes == Some(is_yes)
             && self.is_about_the_answer(test.value, step)
             && let Action::Call(call) = &self.graph.step(step).action
         {

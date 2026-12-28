@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
 use crate::fields::{Fields, Path};
+use crate::fixed;
 use crate::graph::{self, Action, Call, Graph, StepId, Value, Var};
 use crate::library::{self, Effect, SINKS};
 use crate::outgoing::{self, Outgoing};
@@ -658,6 +659,12 @@ impl<'a> Sites<'a> {
         sinks.dedup();
         let checks = self.matcher.taint.checks.iter();
         let checks = checks.filter(|check| self.fits_for_sure(node, first, &check.function));
+        let mut checked: Vec<usize> = checks
+            .flat_map(|check| self.numbers(node, &call.args, check.which))
+            .collect();
+        if fixed::is_in_a_list(self.project, self.place(node)) {
+            checked.push(1);
+        }
         let borrowed = args.iter().enumerate();
         let borrowed = borrowed
             .filter(|(_, arg)| matches!(tree.kind(**arg), Kind::Borrow { mutable: true, .. }));
@@ -683,9 +690,7 @@ impl<'a> Sites<'a> {
             outputs,
             keeps_commands,
             sinks,
-            checked: checks
-                .flat_map(|check| self.numbers(node, &call.args, check.which))
-                .collect(),
+            checked,
             passed,
             is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
             kept: self.kept(node, &call.args, &borrowed),

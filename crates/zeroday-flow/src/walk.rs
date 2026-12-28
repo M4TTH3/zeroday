@@ -134,7 +134,8 @@ mod tests {
         }
 
         fn branch(&mut self, _fact: &mut Self::Fact, test: &Test) -> bool {
-            test.value != Value::Fixed(Some(!test.yes))
+            test.yes
+                .is_none_or(|yes| test.value != Value::Fixed(Some(!yes)))
         }
     }
 
@@ -203,10 +204,7 @@ mod tests {
 
     #[test]
     fn a_way_that_is_never_taken_is_left_out() {
-        let test = |yes| {
-            let value = Value::Fixed(Some(true));
-            Some(Test { value, yes })
-        };
+        let test = |yes| Some(Test::is(Value::Fixed(Some(true)), yes));
         let graph = graph(3, &[(0, 1, test(false)), (0, 2, test(true))]);
         assert_eq!(before(&graph), [Some(vec![]), None, Some(vec![0])]);
     }

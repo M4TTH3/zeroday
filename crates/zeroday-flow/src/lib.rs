@@ -10,7 +10,7 @@
 //!    that can change without `mut`.
 //! 4. `follow` takes the data through one function. `walk` decides which part of
 //!    the function comes next. `constants` knows what is `true` or `false` for
-//!    sure. `marks` keeps which parts of a value are untrusted.
+//!    sure, and `fixed` finds lists that never change. `marks` keeps which parts of a value are untrusted.
 //! 5. `run` does this for all functions, starting with those that call no
 //!    others.
 //! 6. `route` puts the steps together for the report.
@@ -21,6 +21,7 @@
 mod build;
 mod constants;
 mod fields;
+mod fixed;
 mod follow;
 mod foreign;
 mod graph;

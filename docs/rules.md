@@ -114,7 +114,7 @@ The issue then lists each step on the way. If data goes into a function that zer
 
 In a struct or tuple, each field counts by itself. After `User { name: p.name, id }`, only the name is untrusted. A list or map counts as a whole.
 
-It reports too much on purpose. For example, it does not notice when a check makes a value safe. That is a good question for the AI model.
+It reports too much on purpose. It knows that a value is safe after `if ALLOWED.contains(&x)` or `x == "name"`, as long as the values are written in the code. It does not understand other checks, unless you name them with `trusted_check`. Those are good questions for the AI model.
 
 It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name in the packages that this code can use, unless the value clearly comes from somewhere else. With more than 16 of them it looks into none, and `problems` says so.
 
