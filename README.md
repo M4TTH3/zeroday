@@ -26,7 +26,7 @@ fn main() -> std::process::ExitCode {
         Decision::new("stripe-in-payments", "only src/payments may use Stripe")
             .no_use("stripe")
             .except_in("src/payments"),
-        Decision::new("admin-permission", "every admin function has to check the permission")
+        Decision::new("admin-permission", "call check_permission in here")
             .must_call("check_permission")
             .in_files("src/admin"),
         Decision::new("no-database-in-handlers", "call a service instead")
@@ -43,7 +43,9 @@ You need git, Rust 1.95 or newer, and a C compiler. Any AI agent that can edit f
 1. **Add zeroday to your repo.** This copies a folder with a few example rules, and instructions that teach an AI how to write more. Its [README](template/README.md) has a few small steps to finish the setup.
 
    ```bash
-   git clone --depth 1 --branch v0.1.0-alpha.1 https://github.com/M4TTH3/zeroday /tmp/zeroday && cp -r /tmp/zeroday/template zeroday
+   git clone --depth 1 --branch v0.1.0-alpha.1 \
+     https://github.com/M4TTH3/zeroday /tmp/zeroday
+   cp -r /tmp/zeroday/template zeroday
    ```
 
 2. **Let AI find out what matters in your project.** Use plan mode, so that it asks before it builds:
@@ -71,12 +73,12 @@ You need git, Rust 1.95 or newer, and a C compiler. Any AI agent that can edit f
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
     code[Your code] --> rules[Rules look for anything suspicious]
-    rules -->|the rule has a question| model[A small AI model answers yes or no]
-    rules -->|it does not| issues[Issues]
-    model -->|a real problem, or not sure| issues
-    model -->|a false alarm| gone[Dismissed]
+    rules -->|needs judgment| model[A small AI model answers yes or no]
+    rules -->|clear| issues[Issue]
+    model -->|real, or not sure| issues
+    model -->|false alarm| gone[Dismissed]
 ```
 
 - **Rules are plain Rust.** AI can write and test them, and you can read them. They see types, who calls whom, and where data goes, through all functions of the project.

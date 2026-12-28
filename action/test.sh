@@ -32,8 +32,10 @@ output() {
 
 # Runs the action like action.yml does. The output goes to files, because GitHub
 # would show the errors in it as real ones.
+rules=
+program=
 run() {
-  export RULES="${RULES-}" FOLDER="$1" FAIL_ON="$2" IS_FROM_OUTSIDE="${3-}" ZERODAY_API_KEY=
+  export RULES="$rules" FOLDER="$1" FAIL_ON="$2" IS_FROM_OUTSIDE="${3-}" ZERODAY_API_KEY=
   : >"$GITHUB_OUTPUT"
   : >"$GITHUB_STEP_SUMMARY"
   code=0
@@ -42,7 +44,7 @@ run() {
 steps() {
   "$GITHUB_ACTION_PATH/action/prepare.sh" || return
   PROJECT="$(output project)" "$GITHUB_ACTION_PATH/action/build.sh" || return
-  PROGRAM="${PROGRAM-$(output program)}" ANSWERS="$(output answers)" "$GITHUB_ACTION_PATH/action/scan.sh"
+  PROGRAM="${program:-$(output program)}" ANSWERS="$(output answers)" "$GITHUB_ACTION_PATH/action/scan.sh"
 }
 
 expect() {
@@ -72,12 +74,16 @@ run no-such-folder open
 expect "a scan that cannot start fails" 2 log "The scan did not finish"
 run clean opne
 expect "a typo in fail-on fails" 2 log "fail-on has to be"
-RULES=zerodya run clean open
+rules=zerodya
+run clean open
+rules=
 expect "a typo in rules fails" 2 log "no Cargo.toml"
 # Like rules with a main function that loses the exit code.
 printf '#!/bin/sh\nexit 0\n' >"$work/lost"
 chmod +x "$work/lost"
-PROGRAM="$work/lost" run clean open
+program="$work/lost"
+run clean open
+program=
 expect "a scan without results fails" 2 log "The scan did not finish"
 git init --quiet "$work/repo"
 cd "$work"
