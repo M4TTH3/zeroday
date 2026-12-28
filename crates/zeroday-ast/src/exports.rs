@@ -229,6 +229,12 @@ impl Found {
     }
 }
 
+/// Whether an import names it, or it is defined right here. Then a `*` cannot give
+/// another one, also if we are not sure that the import leads to something.
+fn is_named(name: &str) -> bool {
+    !name.starts_with(UNSURE) && !name.contains(STAR)
+}
+
 /// The search for names.
 struct Search<'a> {
     modules: &'a Modules,
@@ -254,8 +260,9 @@ impl Search<'_> {
             if !one.sure.is_empty() || one.maybe.iter().any(|maybe| !maybe.is_guess) {
                 origin.written.push(as_written(name));
             }
+            let is_settled = !one.sure.is_empty() || is_named(name) && !one.is_empty();
             found.add(one);
-            if !found.sure.is_empty() {
+            if is_settled {
                 break;
             }
         }

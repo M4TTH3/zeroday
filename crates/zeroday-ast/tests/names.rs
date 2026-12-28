@@ -1207,6 +1207,12 @@ fn a_star_does_not_hide_what_everyone_uses() {
             "use a::*; use b::*; fn f(l: Vec<Option<String>>) { for x in l { x.unwrap(); } }",
             "String",
         ),
+        // An import wins, also if a macro makes what it names.
+        (
+            "use other::*; use crate::a::Out; mod a { cfg_if! { if #[cfg(unix)] { pub type Out<T> = Result<T, u8>; } } }
+            fn f(x: Out<u16>) { x.unwrap(); }",
+            "u16",
+        ),
         // Your own can hold anything.
         (
             "use a::*; use b::*; mod a { pub struct String; } fn f(x: String) { x; }",
@@ -1223,6 +1229,20 @@ fn a_star_does_not_hide_what_everyone_uses() {
         ("use a::*; use b::*; fn f(x: Other<u8>) { x.0; }", "unknown"),
     ] {
         assert_eq!(type_in_package(code), expected, "{code}");
+    }
+}
+
+#[test]
+fn errors_can_change_but_not_the_value() {
+    for (code, expected) in [
+        ("x.map_err(E::from).unwrap()", "u8"),
+        ("x.ok().unwrap()", "u8"),
+        ("x.ok().ok_or(E).context(\"a\").unwrap()", "u8"),
+        ("x.inspect_err(|e| log(e)).unwrap()", "u8"),
+        ("x.map_err(E::from).unwrap_err()", "unknown"),
+    ] {
+        let code = format!("fn f(x: Result<u8, String>) {{ {code}; }}");
+        assert_eq!(type_in_package(&code), expected, "{code}");
     }
 }
 
