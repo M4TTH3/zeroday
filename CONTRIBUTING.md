@@ -9,10 +9,13 @@
 | `crates/zeroday-triage` | Asks the AI model, and saves its answers |
 | `crates/zeroday` | The program: finds files, runs rules, writes results |
 | `crates/system-tests` | Runs the whole program on small repos, with a fake AI model |
+| `zeroday` | What we decided about our own code, as rules |
 
 ```bash
 cargo test
 ```
+
+This also scans zeroday with its own rules. If a decision in `zeroday/src/main.rs` is wrong, change it there.
 
 Many system tests scan a small repo from `crates/system-tests/tests/fixtures`, where a note says what should be found on that line:
 

@@ -130,6 +130,8 @@ fn main() -> std::process::ExitCode {
 
 If a folder, a layer or a name that starts with `crate::` does not exist, the scan still passes, but the manifest says so under `problems`. A typo in the name of a library is not noticed.
 
+The decisions about the code of zeroday itself are in [zeroday/src/main.rs](zeroday/src/main.rs).
+
 ### Write a rule in Rust
 
 For anything else, a rule is a small Rust type. In this one, only functions that delete something have to check the permission:
