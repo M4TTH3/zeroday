@@ -78,9 +78,9 @@ run "a,b" open true
 expect "other issues still fail then" 1 log "::error file="
 # Nobody would see the letter in this name, and GitHub would make a link out of the rest.
 mkdir odd
-echo 'fn f() { let x = 1 }' >"odd/www.example.com"$'\u200b'".rs"
+echo 'fn f() { let x = 1 }' >"odd/www.example.com"$'\xe2\x80\x8b'".rs"
 run odd open
-expect "a file name is no link" 0 summary '- `www.example.com?.rs` could not read line 1'
+expect "a file name is no link" 0 summary "- \`www.example.com?.rs\` could not read line 1"
 run no-such-folder open
 expect "a scan that cannot start fails" 2 log "The scan did not finish"
 run clean opne
