@@ -252,12 +252,35 @@ impl Project {
                 found.insert(at, Place { file, node });
             }
         }
+        let is_test = |at: &Place| self.file(at.file).is_test(at.node);
         let place = |(used, defined): (NameAt, Vec<NameAt>)| {
+            let call = *calls.get(&used)?;
             let all = defined.iter().map(|at| functions.get(at).copied());
             // Without all of them, we do not know enough.
-            Some((*calls.get(&used)?, all.collect::<Option<Vec<Place>>>()?))
+            let all = all.collect::<Option<Vec<Place>>>()?;
+            // The other program can look at the code as it is for tests.
+            let is_only_for_tests = !all.is_empty() && all.iter().all(is_test) && !is_test(&call);
+            // One of your macros can use its input for several types. It only saw one.
+            (!is_only_for_tests && !self.is_in_own_macro(call)).then_some((call, all))
         };
         known.into_iter().filter_map(place).collect()
+    }
+
+    /// Whether some code is an input of a `macro_rules` of the project.
+    fn is_in_own_macro(&self, at: Place) -> bool {
+        let file = self.file(at.file);
+        let mut around = file.tree.around(at.node);
+        around.any(|id| {
+            let Kind::Macro { path, .. } = file.tree.kind(id) else {
+                return false;
+            };
+            let written = file.tree.kind(*path).name();
+            let written = written.map(|name| file.tree.text(name));
+            let names = file.names.globals(*path).iter();
+            let names = names.filter_map(|name| name.rsplit("::").next());
+            let mut names = names.chain(written);
+            names.any(|name| !self.macros(name).is_empty())
+        })
     }
 
     /// The project's own functions that a method can be, if another program told us.

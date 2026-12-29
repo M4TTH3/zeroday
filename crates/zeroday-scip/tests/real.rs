@@ -10,10 +10,9 @@ fn names() -> Vec<(usize, String, String, bool)> {
     let text = std::fs::read_to_string(format!("{FOLDER}/src/lib.rs")).unwrap();
     let ends = text.match_indices('\n').map(|(byte, _)| byte as u32 + 1);
     let lines: Vec<u32> = std::iter::once(0).chain(ends).collect();
-    let [document] = &index.documents[..] else {
-        panic!("{}", index.documents.len());
-    };
-    assert_eq!(document.path, "src/lib.rs");
+    let mut documents = index.documents.iter();
+    let document = documents.find(|document| document.path == "src/lib.rs");
+    let document = document.unwrap();
     let names = document.names.iter().map(|name| {
         let place = document.place(name, &text, &lines).unwrap();
         let symbol = index.symbol(name.symbol).unwrap();

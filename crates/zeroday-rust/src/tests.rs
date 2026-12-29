@@ -445,6 +445,22 @@ fn code_that_was_added_to_parse_a_macro_has_no_place() {
 }
 
 #[test]
+fn an_input_of_a_macro_can_be_a_pattern() {
+    for body in [
+        "let $x = $a; $x.unwrap()",
+        "match $a { A($x) => $x.unwrap(), $y => 1 }",
+    ] {
+        let tree = tree(&format!(
+            "macro_rules! m {{ ($a:expr, $x:ident) => {{ {body} }}; }}"
+        ));
+        assert_eq!(tree.unread(), [], "{body}");
+        let is_call = |id: &NodeId| matches!(tree.kind(*id), Kind::MethodCall { .. });
+        let call = tree.nodes().find(is_call).unwrap();
+        assert_eq!(tree.text(tree.node(call).span), "$x.unwrap()");
+    }
+}
+
+#[test]
 fn bodies_of_macro_rules_are_read() {
     let tree = tree("macro_rules! get { ($x:expr) => { $x.unwrap() }; () => { a.go() }; }");
     assert_eq!(tree.unread(), []);

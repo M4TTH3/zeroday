@@ -176,7 +176,8 @@ fn the_entry_is_the_call_that_leads_to_the_sink() {
     let load = |code: &str| Some(code.to_owned());
     // The data went through another function before that.
     let two = "let n = tidy(&p.name); load(&n.replace('/', \"\")); load(&n);";
-    let expected = [load("load(&n.replace('/', \"\"))"), load("load(&n)")];
+    // The shorter way comes first.
+    let expected = [load("load(&n)"), load("load(&n.replace('/', \"\"))")];
     assert_eq!(entries(two), expected);
     // What is around the call does not matter.
     assert_eq!(entries("let a = load(&p.name);"), [load("load(&p.name)")]);

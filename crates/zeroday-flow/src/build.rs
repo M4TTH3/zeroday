@@ -381,15 +381,15 @@ impl<'a> Builder<'a> {
                 receiver, method, ..
             } => {
                 let name = self.text(method);
-                library::keeps_fields(name)
+                (library::keeps_fields(name) || library::runs(name))
                     && !self.project.calls().is_added(name)
                     && !(name == "collect" && self.project.calls().is_added("from_iter"))
                     && !self.is_changing(receiver)
             }
-            Kind::Call { callee, .. } => self.is_wrapper(callee),
+            Kind::Call { callee, .. } => self.is_wrapper(callee) || self.runs(callee),
             Kind::Macro { path, .. } => {
                 let name = library::macro_name(self.project, self.file, path);
-                matches!(name, Some("dbg" | "vec"))
+                matches!(name, Some("dbg" | "pin" | "vec"))
             }
             _ => false,
         }
@@ -945,6 +945,16 @@ impl<'a> Builder<'a> {
     fn is_wrapper(&self, callee: NodeId) -> bool {
         let mut names = self.file.names.globals(callee).iter();
         names.any(|name| library::is_wrapper(name))
+    }
+
+    /// Whether a library function only runs what it gets, as in `spawn_blocking(f)`.
+    fn runs(&self, callee: NodeId) -> bool {
+        let names = self.file.names.globals(callee);
+        let runs = |name: &String| {
+            let last = name.rsplit("::").next().unwrap_or(name);
+            library::runs(last) && !self.project.is_own(name)
+        };
+        names.iter().any(runs)
     }
 
     fn pair_up(&self, pattern: NodeId, code: NodeId, pairs: &mut Vec<(NodeId, NodeId)>) {
@@ -1710,7 +1720,7 @@ impl<'a> Builder<'a> {
         if matches!(name, Some("stream" | "try_stream")) {
             return self.run_later(node, args);
         }
-        if name == Some("matches") {
+        if self.match_in(node).is_some() {
             let after = self.new_block();
             self.condition(node, after);
             self.go(after, None);
@@ -1863,15 +1873,8 @@ impl<'a> Builder<'a> {
             Kind::LetCondition { pattern, value } => {
                 self.let_condition(node, *pattern, *value, no);
             }
-            // It is the same as `if let a = x`.
-            Kind::Macro { path, args }
-                if library::macro_name(self.project, self.file, *path) == Some("matches")
-                    && let [only] = args[..]
-                    && let Kind::Match { on, arms } = self.tree.kind(only)
-                    && let [arm] = arms[..]
-                    && let Kind::Arm { pattern, guard, .. } = *self.tree.kind(arm) =>
-            {
-                self.let_condition(node, pattern, *on, no);
+            Kind::Macro { .. } if let Some((on, pattern, guard)) = self.match_in(node) => {
+                self.let_condition(node, pattern, on, no);
                 if let Some(guard) = guard {
                     self.condition(guard, no);
                 }
@@ -1897,6 +1900,28 @@ impl<'a> Builder<'a> {
                 self.go(no, Some(Test::is(value, false)));
                 self.split(Some(Test::is(value, true)));
             }
+        }
+    }
+
+    /// The value, pattern and guard of a `matches!`, which is the same as `if let a = x`.
+    /// Gives `None` for any other macro, and if we could not read what is in it.
+    fn match_in(&self, node: NodeId) -> Option<(NodeId, NodeId, Option<NodeId>)> {
+        let Kind::Macro { path, args } = self.tree.kind(node) else {
+            return None;
+        };
+        let is_ours = library::macro_name(self.project, self.file, *path) == Some("matches");
+        let [only] = args[..] else {
+            return None;
+        };
+        let Kind::Match { on, arms } = self.tree.kind(only) else {
+            return None;
+        };
+        match arms[..] {
+            [arm] if is_ours => match *self.tree.kind(arm) {
+                Kind::Arm { pattern, guard, .. } => Some((*on, pattern, guard)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 

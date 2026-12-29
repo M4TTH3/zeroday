@@ -1076,6 +1076,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-rust",
  "zeroday-ast",
+ "zeroday-scip",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 //! Runs the rules on a project and decides about what they find.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -8,15 +8,16 @@ use zeroday_scip::Index;
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
 use zeroday_triage::{Case, Cost, Status, Triage, Triaged};
 
+use crate::engine::{self, Outcome};
 use crate::group::Group;
+use crate::ignore;
 use crate::index::Used;
-use crate::issue::{Issue, Opinion, give_ids};
+use crate::issue::{Issue, Opinion, give_ids, issues};
 use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
-use crate::seen::seen;
+use crate::seen::{Seen, seen};
 use crate::source::Source;
-use crate::{engine, ignore};
 
 /// Everything one scan found.
 pub struct Report {
@@ -81,10 +82,6 @@ pub struct RuleInfo {
     /// How many files it may not report anything in.
     #[serde(skip_serializing_if = "is_zero")]
     files_left_out: usize,
-}
-
-fn is_zero(number: &usize) -> bool {
-    *number == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -152,7 +149,8 @@ pub struct Options<'a> {
     /// Without this, findings with questions are `untriaged`.
     pub triage: Option<Triage<'a>>,
     /// Knows what methods are, also where nobody wrote down the type.
-    pub index: Option<&'a Index>,
+    /// There can be one for each set of features.
+    pub indexes: &'a [Index],
     /// Lets the AI model dismiss findings of every rule, also those on trial.
     pub trust_all: bool,
     /// Ignores settings of rules that can hide a bug.
@@ -161,97 +159,202 @@ pub struct Options<'a> {
     pub with_comments: bool,
 }
 
+fn is_zero(number: &usize) -> bool {
+    *number == 0
+}
+
 /// Runs every rule.
-pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Report> {
-    let texts = PlainTexts::new(source);
-    let Loaded {
-        project,
-        mut problems,
-        index,
-    } = load(&texts, None, options.index);
-    let files_scanned = project.files().count();
-    if files_scanned == 0 {
-        bail!("{}", nothing_to_scan(&problems));
-    }
-    let lines = project.files().map(|(_, file)| file.tree.source().lines());
-    let lines_scanned = lines.map(Iterator::count).sum();
-    let unread = project.files().flat_map(|(_, file)| unread_parts(file));
-    problems.extend(unread);
+pub fn scan(
+    source: &dyn Source,
+    rules: &[Rule],
+    options: &Options,
+    every_way: bool,
+) -> Result<Report> {
+    let version = Version::read(source, options.indexes)?;
+    Ok(version.find(rules, options, every_way).judge())
+}
 
-    let sources = Sources::new(&project, &texts);
-    let outcome = engine::run_rules(rules, &sources, options.strict);
-    let findings = &outcome.findings;
-    let cases = findings.iter().map(|(number, finding)| Case {
-        finding,
-        limits: rules[*number].limits,
-        trust: match options.trust_all {
-            true => Trust::Trusted,
-            false => rules[*number].trust_for(finding),
-        },
-    });
-    let cases: Vec<Case> = cases.collect();
-    let triaged = match &options.triage {
-        Some(triage) => triage.run(&sources, &cases),
-        None => Triaged::without_asking(&cases),
-    };
-    let infos = rules.iter().enumerate().map(|(number, rule)| {
-        let own = findings.iter().filter(|(rule, _)| *rule == number);
-        RuleInfo::of(
-            rule,
-            &outcome.notes[number],
-            own.map(|(_, finding)| finding),
-        )
-    });
-    let infos: Vec<RuleInfo> = infos.collect();
-    let comments = match options.with_comments {
-        true => {
-            let found = ignore::find(rules, findings, &sources);
-            problems.extend(found.problems);
-            found.reasons
+/// The code of a project at one time, ready for the rules.
+pub struct Version<'s> {
+    texts: PlainTexts<'s>,
+    loaded: Loaded,
+}
+
+impl<'s> Version<'s> {
+    /// Fails if there is nothing to scan.
+    pub fn read(source: &'s dyn Source, indexes: &[Index]) -> Result<Self> {
+        let texts = PlainTexts::new(source);
+        let mut loaded = load(&texts, None, indexes);
+        if loaded.project.files().next().is_none() {
+            bail!("{}", nothing_to_scan(&loaded.problems));
         }
-        false => vec![None; findings.len()],
-    };
-
-    let opinions = triaged.verdicts.iter().cloned().zip(comments);
-    let opinions = opinions.zip(seen(&sources, findings));
-    let opinions = opinions.map(|((verdict, comment), seen)| Opinion {
-        verdict,
-        comment,
-        seen,
-    });
-    let opinions: Vec<Opinion> = opinions.collect();
-
-    if !options.trust_all {
-        problems.extend(infos.iter().filter_map(RuleInfo::problem));
+        let files = loaded.project.files();
+        let unread = files.flat_map(|(_, file)| unread_parts(file));
+        loaded.problems.extend(unread);
+        Ok(Version { texts, loaded })
     }
-    problems.extend(texts.problems());
-    problems.extend(too_long(&cases, &triaged.too_long));
-    problems.extend(rule_problems(rules, &outcome.notes));
-    let rule_crashed = !outcome.crashes.is_empty();
-    problems.extend(outcome.problems);
-    problems.extend(outcome.crashes);
-    problems.sort();
-    let issues = give_ids(rules, outcome.findings, opinions);
-    Ok(Report {
-        files_scanned,
-        index,
-        lines_scanned,
-        strict: options.strict,
-        groups: Vec::new(),
-        issues,
-        problems,
-        skipped_in_tests: outcome.skipped_in_tests,
-        dropped: outcome.dropped,
-        questions: Questions {
-            asked: triaged.asked,
-            saved: triaged.from_cache,
-            cost: triaged.cost,
-            failure: triaged.failure,
-        },
-        rules: infos,
-        rule_crashed,
-        new_since: None,
-    })
+
+    /// Runs every rule. If thousands of ways lead to the same places, this only gives
+    /// the shortest without `every_way`.
+    pub fn find<'a>(
+        &'a self,
+        rules: &'a [Rule<'a>],
+        options: &'a Options<'a>,
+        every_way: bool,
+    ) -> Found<'a, 's> {
+        let sources = Sources::new(&self.loaded.project, &self.texts);
+        let flow = zeroday_sdk::Options {
+            is_strict: options.strict,
+            every_way,
+            ..Default::default()
+        };
+        let mut outcome = engine::run_rules(rules, &sources, flow);
+        Found {
+            texts: &self.texts,
+            loaded: &self.loaded,
+            sources,
+            rules,
+            options,
+            ids: give_ids(rules, &mut outcome.findings),
+            outcome,
+        }
+    }
+}
+
+/// What the rules found, before anybody decided about it.
+pub struct Found<'a, 's> {
+    texts: &'a PlainTexts<'s>,
+    loaded: &'a Loaded,
+    sources: Sources<'a>,
+    rules: &'a [Rule<'a>],
+    options: &'a Options<'a>,
+    outcome: Outcome,
+    /// One for each finding.
+    ids: Vec<String>,
+}
+
+impl Found<'_, '_> {
+    /// The code behind each finding, by its ID.
+    fn seen(&self) -> HashMap<String, Seen> {
+        let seen = seen(&self.sources, &self.outcome.findings);
+        self.ids.iter().cloned().zip(seen).collect()
+    }
+
+    /// If there are thousands of ways, forgets the longest. It keeps those that are not
+    /// in the older code, or that led through other code there.
+    pub fn keep_shown(&mut self, older: Option<&Found>) {
+        let findings = &self.outcome.findings;
+        if findings.iter().any(|(_, finding)| finding.is_extra()) {
+            let older = older.map(Found::seen).unwrap_or_default();
+            let now = self.seen();
+            self.keep(|id, finding| !finding.is_extra() || older.get(id) != now.get(id));
+        }
+    }
+
+    /// Whether there is nothing to say about any code.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.outcome.dropped == 0
+    }
+
+    /// Forgets findings, by their ID. Nobody asks the AI model about them.
+    pub fn keep(&mut self, is_wanted: impl Fn(&str, &Finding) -> bool) {
+        let findings = std::mem::take(&mut self.outcome.findings).into_iter();
+        let all = findings.zip(std::mem::take(&mut self.ids));
+        let kept = all.filter(|((_, finding), id)| is_wanted(id, finding));
+        (self.outcome.findings, self.ids) = kept.unzip();
+    }
+
+    /// Decides about each finding.
+    pub fn judge(self) -> Report {
+        let Found {
+            texts,
+            loaded,
+            sources,
+            rules,
+            options,
+            outcome,
+            ids,
+        } = self;
+        let Loaded {
+            project,
+            problems,
+            index,
+        } = loaded;
+        let mut problems = problems.clone();
+        let lines = project.files().map(|(_, file)| file.tree.source().lines());
+        let findings = &outcome.findings;
+        let cases = findings.iter().map(|(number, finding)| Case {
+            finding,
+            limits: rules[*number].limits,
+            trust: match options.trust_all {
+                true => Trust::Trusted,
+                false => rules[*number].trust_for(finding),
+            },
+        });
+        let cases: Vec<Case> = cases.collect();
+        let triaged = match &options.triage {
+            Some(triage) => triage.run(&sources, &cases),
+            None => Triaged::without_asking(&cases),
+        };
+        let infos = rules.iter().enumerate().map(|(number, rule)| {
+            let own = findings.iter().filter(|(rule, _)| *rule == number);
+            RuleInfo::of(
+                rule,
+                &outcome.notes[number],
+                own.map(|(_, finding)| finding),
+            )
+        });
+        let infos: Vec<RuleInfo> = infos.collect();
+        let comments = match options.with_comments {
+            true => {
+                let found = ignore::find(rules, findings, &sources);
+                problems.extend(found.problems);
+                found.reasons
+            }
+            false => vec![None; findings.len()],
+        };
+
+        let opinions = triaged.verdicts.iter().cloned().zip(comments);
+        let opinions = opinions.zip(seen(&sources, findings));
+        let opinions = opinions.map(|((verdict, comment), seen)| Opinion {
+            verdict,
+            comment,
+            seen,
+        });
+        let opinions: Vec<Opinion> = opinions.collect();
+
+        if !options.trust_all {
+            problems.extend(infos.iter().filter_map(RuleInfo::problem));
+        }
+        problems.extend(texts.problems());
+        problems.extend(too_long(&cases, &triaged.too_long));
+        problems.extend(rule_problems(rules, &outcome.notes));
+        let rule_crashed = !outcome.crashes.is_empty();
+        problems.extend(outcome.problems);
+        problems.extend(outcome.crashes);
+        problems.sort();
+        let issues = issues(rules, outcome.findings, ids, opinions);
+        Report {
+            files_scanned: project.files().count(),
+            index: *index,
+            lines_scanned: lines.map(Iterator::count).sum(),
+            strict: options.strict,
+            groups: Vec::new(),
+            issues,
+            problems,
+            skipped_in_tests: outcome.skipped_in_tests,
+            dropped: outcome.dropped,
+            questions: Questions {
+                asked: triaged.asked,
+                saved: triaged.from_cache,
+                cost: triaged.cost,
+                failure: triaged.failure,
+            },
+            rules: infos,
+            rule_crashed,
+            new_since: None,
+        }
+    }
 }
 
 /// What the rules could not do.

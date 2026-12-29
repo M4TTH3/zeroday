@@ -12,15 +12,17 @@ use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
 use crate::graph::Graph;
 use crate::picked;
-use crate::route::{Route, Trail};
+use crate::route::Route;
 use crate::site::{Matcher, Sites, may_be};
 use crate::taint::{Function, Origin, Speed, Taint, call};
 use crate::walk::walk;
+use crate::ways::Ways;
 
 /// What was found.
 #[derive(Debug, Default)]
 pub struct Outcome {
-    /// The ways from a source to a sink, by the place of the sink.
+    /// The ways from a source to a sink. The shortest between any two places comes
+    /// before all second ones.
     pub routes: Vec<Route>,
     /// Whether there were far too many routes, so that some are left out.
     pub is_cut: bool,
@@ -58,9 +60,11 @@ pub struct Options {
     /// Also go through code that is only compiled for tests. Nobody outside can
     /// get data into that.
     pub with_tests: bool,
+    /// If there are thousands of ways, give all of them, and not only the shortest.
+    pub every_way: bool,
 }
 
-/// Finds every way from a source to a sink.
+/// Finds the ways from a source to a sink.
 ///
 /// # Panics
 ///
@@ -92,13 +96,19 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     if used.speed == Speed::Precise {
         work.find_known_inputs();
     }
-    let mut trails = work.read_all();
-    outcome.is_cut = trails.len() > MAX_ROUTES;
-    trails.truncate(MAX_ROUTES);
+    let mut ways = Ways::new(options.every_way, MAX_ROUTES);
+    work.read_all(&mut ways);
+    let mut ways = ways.sorted();
+    outcome.is_cut = ways.len() > MAX_ROUTES;
+    ways.truncate(MAX_ROUTES);
     outcome.skipped = work.skipped;
     outcome.skipped.sort();
     outcome.common_names = work.common_names;
-    let routes = trails.par_iter().map(|trail| trail.route(project));
+    let routes = ways.par_iter().map(|way| Route {
+        more_ways: way.more,
+        is_extra: way.is_extra,
+        ..way.trail.route(project)
+    });
     outcome.routes = routes.collect();
     outcome.routes.sort_by_key(|route| {
         let ends = [route.stops.last(), route.stops.first()];
@@ -389,13 +399,11 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Reads every function, from the bottom up. Gives the ways to a sink, and one
-    /// more than allowed if there are too many.
-    fn read_all(&mut self) -> Vec<Trail> {
+    /// Reads every function, from the bottom up.
+    fn read_all(&mut self, ways: &mut Ways) {
         /// Each function can have a thousand hits, so not all are kept at once.
         const AT_ONCE: usize = 1_000;
 
-        let mut found = Vec::new();
         let levels = std::mem::take(&mut self.levels);
         let mut not_needed = self.not_needed_after(&levels);
         for (number, level) in levels.iter().enumerate() {
@@ -407,15 +415,13 @@ impl<'a> Work<'a> {
                         self.skipped.push(self.functions[number].place);
                     }
                     self.summaries[number] = read.summaries;
-                    let room = MAX_ROUTES + 1 - found.len();
-                    found.extend(read.hits.into_values().take(room));
+                    read.hits.into_values().for_each(|trail| ways.add(trail));
                 }
             }
             for function in std::mem::take(&mut not_needed[number]) {
                 self.summaries[function].clear();
             }
         }
-        found
     }
 
     /// For each level, the functions that nobody calls after it.

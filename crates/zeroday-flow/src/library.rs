@@ -406,6 +406,25 @@ pub fn opens(method: &str) -> bool {
     )
 }
 
+/// Functions and methods that run a closure or a future, or make it easier to do so.
+/// They give what comes out of it.
+pub fn runs(name: &str) -> bool {
+    matches!(
+        name,
+        "block_in_place"
+            | "block_on"
+            | "boxed"
+            | "boxed_local"
+            | "catch_unwind"
+            | "in_current_span"
+            | "instrument"
+            | "spawn"
+            | "spawn_blocking"
+            | "spawn_local"
+            | "timeout"
+    )
+}
+
 /// Whether a function runs what it gets at the same time as what comes next.
 pub fn spawns(name: &str) -> bool {
     name.starts_with("spawn")
@@ -1093,8 +1112,12 @@ pub fn is_wrapper(name: &str) -> bool {
     match (parts.next(), parts.next()) {
         (Some("Some" | "Ok"), None) => true,
         (Some("new"), Some(ty)) => {
-            matches!(ty, "Arc" | "Box" | "Mutex" | "Rc" | "RefCell" | "RwLock")
+            matches!(
+                ty,
+                "Arc" | "Box" | "Mutex" | "Pin" | "Rc" | "RefCell" | "RwLock"
+            )
         }
+        (Some("pin"), Some(ty)) => matches!(ty, "Arc" | "Box" | "Rc"),
         _ => false,
     }
 }

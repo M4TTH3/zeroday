@@ -45,7 +45,7 @@ pub fn compare(
     triage: Option<Triage>,
 ) -> Result<Comparison> {
     let options = Options {
-        index: None,
+        indexes: &[],
         triage,
         trust_all: true,
         strict: false,
@@ -54,8 +54,8 @@ pub fn compare(
     };
     let rules = [rule];
     let (before, after) = (
-        scan(before, &rules, &options)?,
-        scan(after, &rules, &options)?,
+        scan(before, &rules, &options, true)?,
+        scan(after, &rules, &options, true)?,
     );
     let known: HashSet<_> = before.problems.iter().map(without_lines).collect();
     let is_less_checked = after

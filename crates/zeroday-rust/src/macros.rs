@@ -156,6 +156,7 @@ impl Translator<'_> {
             false => self.without_marks(group, body),
         };
         let body = changed.as_deref().unwrap_or(body);
+        let with_names = names_for_inputs(body);
         let is_matches = self.source(name).ends_with("matches");
         let as_match = if is_matches { pattern_test(body) } else { None };
         // `vec![0; 3]` is a list, and also fine as two lines of code.
@@ -165,6 +166,7 @@ impl Translator<'_> {
             Some(("m(", body.to_owned(), ");")),
             is_list.then(|| ("[", body.to_owned(), "];")),
             Some(("{", body.to_owned(), "}")),
+            with_names.map(|body| ("{", body, "}")),
         ];
         let mut best: Option<(Parsed, i64)> = None;
         for (before, body, after) in attempts.into_iter().flatten() {
@@ -473,6 +475,22 @@ fn pattern_test(body: &str) -> Option<(&'static str, String, &'static str)> {
     }
     body.replace_range(comma.0..=comma.0, "{");
     Some(("match ", body, " => {} }"))
+}
+
+/// In a `macro_rules`, `let $x = 1` is only fine for us as `let _x = 1`. Every letter keeps
+/// its place. `None` if there is nothing like that.
+fn names_for_inputs(body: &str) -> Option<String> {
+    let is_input = |rest: &str| {
+        rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && !rest.starts_with("crate")
+    };
+    let mut names = body.as_bytes().to_vec();
+    for (dollar, _) in body.match_indices('$') {
+        if is_input(&body[dollar + 1..]) {
+            names[dollar] = b'_';
+        }
+    }
+    String::from_utf8(names).ok().filter(|new| new != body)
 }
 
 /// Finds `name` in `{name}` and `{name:?}`, and `width` in `{:width$}`.

@@ -27,7 +27,7 @@ pub struct Loaded {
 
 /// Reads every Rust file. `usual` is the package that files are in when there is
 /// no `Cargo.toml`.
-pub fn load(texts: &PlainTexts, usual: Option<Package>, index: Option<&Index>) -> Loaded {
+pub fn load(texts: &PlainTexts, usual: Option<Package>, indexes: &[Index]) -> Loaded {
     let paths = texts.source.paths().iter();
     let (rust, other): (Vec<&String>, Vec<&String>) = paths.partition(|path| is_rust(path));
     let mut found = packages::find(other.into_iter(), |path| texts.read(path));
@@ -48,14 +48,12 @@ pub fn load(texts: &PlainTexts, usual: Option<Package>, index: Option<&Index>) -
             Err(what) => found.problems.push(Problem { path, what }),
         }
     }
-    let indexed = index.map(|index| look_up(index, &trees));
-    let used = indexed.as_ref().map(|indexed| indexed.used);
-    let indexed = indexed.unwrap_or_default();
+    let indexed = look_up(indexes, &trees);
     found.problems.extend(indexed.problems);
     Loaded {
         project: Project::with_known(trees, found.packages, indexed.methods),
         problems: found.problems,
-        index: used,
+        index: (!indexes.is_empty()).then_some(indexed.used),
     }
 }
 
@@ -155,8 +153,11 @@ impl<'a> PlainTexts<'a> {
     }
 
     /// The files that could not be read.
-    pub fn problems(self) -> BTreeSet<Problem> {
-        self.problems.into_inner().unwrap_or_default()
+    pub fn problems(&self) -> BTreeSet<Problem> {
+        self.problems
+            .lock()
+            .map(|all| all.clone())
+            .unwrap_or_default()
     }
 }
 

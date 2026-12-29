@@ -195,3 +195,46 @@ fn a_name_that_means_two_commits_is_an_error() {
     let args = ["--new-since", "refs/heads/before"];
     assert_eq!(test.scan_with(&args).exit_code, 0);
 }
+
+/// More than a thousand pages with the same bug. Half of them have a longer way to it.
+fn many_pages() -> String {
+    let mut code = "fn search(r: &HttpRequest) -> String { r.query_string().to_owned() }\n\
+                    async fn run(text: String) { sqlx::raw_sql(&text).execute(DB).await; }\n\
+                    async fn far(text: String) { run(text).await; }\n"
+        .to_owned();
+    for number in 0..600 {
+        code += &format!("async fn near{number}(r: HttpRequest) {{ run(search(&r)).await; }}\n");
+        code += &format!("async fn far{number}(r: HttpRequest) {{ far(search(&r)).await; }}\n");
+    }
+    code
+}
+
+/// A scan only shows some of so many ways. A new one must not get lost in there.
+#[test]
+fn a_new_way_among_thousands_is_new() {
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/lib.rs", &many_pages());
+    test.commit("before");
+    let since = [&SINCE[..], &["--no-triage"]].concat();
+    let issues = test.scan_with(&["--no-triage"]).issues();
+    assert_eq!(issues.len(), 512);
+    let is_noted = |issue: &serde_json::Value| {
+        let route = issue["route"].as_array().unwrap();
+        route.last().unwrap()["note"] == "There are 688 longer ways here from the same source."
+    };
+    assert_eq!(issues.iter().filter(|issue| is_noted(issue)).count(), 1);
+
+    let same = test.scan_with(&since);
+    assert_eq!((same.exit_code, same.issues().len()), (0, 512));
+    test.write(
+        "src/new.rs",
+        "async fn new(r: HttpRequest) { crate::far(crate::search(&r)).await; }\n",
+    );
+    let scan = test.scan_with(&since);
+    assert_eq!((scan.exit_code, scan.issues().len()), (1, 513));
+    let issues = scan.issues();
+    let new: Vec<_> = issues.iter().filter(|issue| issue["new"] == true).collect();
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0]["route"][2]["path"], "src/new.rs");
+}

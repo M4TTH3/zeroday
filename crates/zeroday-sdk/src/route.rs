@@ -17,6 +17,7 @@ pub struct Route<'a> {
     notes: Vec<(usize, String)>,
     is_cut: bool,
     has_others: bool,
+    is_extra: bool,
     /// The names of everything in a circle, since the first step says little about
     /// the rest.
     circle: Vec<String>,
@@ -33,6 +34,7 @@ impl<'a> Route<'a> {
             notes: Vec::new(),
             is_cut: false,
             has_others: false,
+            is_extra: false,
         }
     }
 
@@ -62,14 +64,23 @@ impl<'a> Route<'a> {
         let stops = &route.stops;
         let steps = stops.iter().map(|stop| Code::new(sources, stop.place));
         let notes = stops.iter().map(|stop| note(sources, stop)).enumerate();
+        let mut notes: Vec<(usize, String)> = notes
+            .filter_map(|(number, note)| Some((number, note?)))
+            .collect();
+        if route.more_ways > 0 {
+            let note = match route.more_ways {
+                1 => "There is 1 longer way here from the same source.".to_owned(),
+                count => format!("There are {count} longer ways here from the same source."),
+            };
+            notes.push((stops.len() - 1, note));
+        }
         Route {
             steps: steps.collect(),
             entry: route.entry.map(|place| Code::new(sources, place)),
-            notes: notes
-                .filter_map(|(number, note)| Some((number, note?)))
-                .collect(),
+            notes,
             is_cut: stops.iter().any(|stop| stop.is_after_gap),
-            has_others: stops.iter().any(|stop| stop.has_others),
+            has_others: stops.iter().any(|stop| stop.has_others) || route.more_ways > 0,
+            is_extra: route.is_extra,
             circle: Vec::new(),
         }
     }
@@ -108,11 +119,16 @@ impl<'a> Route<'a> {
         self.has_others
     }
 
+    /// Whether there are thousands of routes, and this is not one of the shortest.
+    pub(crate) fn is_extra(&self) -> bool {
+        self.is_extra
+    }
+
     /// What there is to say about a step.
     pub(crate) fn note(&self, step: usize) -> Option<String> {
-        let mut notes = self.notes.iter();
-        let (_, note) = notes.find(|(number, _)| *number == step)?;
-        Some(note.clone())
+        let notes = self.notes.iter().filter(|(number, _)| *number == step);
+        let notes: Vec<&str> = notes.map(|(_, note)| note.as_str()).collect();
+        (!notes.is_empty()).then(|| notes.join(" "))
     }
 }
 

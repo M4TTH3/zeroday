@@ -13,16 +13,19 @@ pub struct NameAt {
     pub byte: u32,
 }
 
-/// Which functions the methods in the code are. We find most of them ourselves, and only
+/// Which function each method call runs. We find most of them ourselves, and only
 /// look here if we cannot.
 #[derive(Debug, Default)]
 pub struct KnownMethods(HashMap<NameAt, Vec<NameAt>>);
 
 impl KnownMethods {
     /// Adds a use of a method, and where the project defines it. That is empty for a
-    /// method of a library. With `#[cfg]` there can be several.
-    pub fn add(&mut self, used: NameAt, defined: Vec<NameAt>) {
-        self.0.insert(used, defined);
+    /// method of a library. If a use is added twice, it can be any of them.
+    pub fn add(&mut self, used: NameAt, defined: &[NameAt]) {
+        let all = self.0.entry(used).or_default();
+        all.extend_from_slice(defined);
+        all.sort_unstable();
+        all.dedup();
     }
 
     /// How many uses there are.

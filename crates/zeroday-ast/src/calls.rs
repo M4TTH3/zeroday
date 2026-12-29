@@ -112,6 +112,10 @@ fn is_added(project: &Project, file: &File, method: NodeId) -> bool {
     })
 }
 
+fn last_of(name: &str) -> String {
+    name.rsplit("::").next().unwrap_or(name).to_owned()
+}
+
 /// Whether nobody says where the type of a method comes from. A macro may have
 /// made it, or it is from a `use web::*`.
 fn is_of_nobody(method: &str) -> bool {
@@ -205,6 +209,9 @@ pub struct Calls {
     traits: HashMap<String, Vec<String>>,
     /// The types that have each trait.
     types: HashMap<String, Vec<String>>,
+    /// The methods in `impl Trait for ..`, by the last name of the trait and their own.
+    /// This also has those for a type without a name, such as `[u8]`.
+    implemented: HashMap<(String, String), Vec<usize>>,
     /// The methods with the same name that a package can use, for all names that
     /// are not too common there.
     same_name: Vec<Vec<usize>>,
@@ -312,6 +319,18 @@ impl Calls {
                         Kind::Param { pattern, .. } => file.tree.is_self_name(*pattern),
                         _ => false,
                     };
+                    let parent = file.tree.node(node).parent;
+                    if let Some(Kind::Impl {
+                        interface: Some(interface),
+                        ..
+                    }) = parent.map(|parent| file.tree.kind(parent))
+                    {
+                        for interface in file.names.globals(*interface) {
+                            let key = (last_of(interface), file.tree.text(*name).to_owned());
+                            let same = calls.implemented.entry(key).or_default();
+                            same.push(number);
+                        }
+                    }
                     if params.first().is_some_and(is_self) {
                         let name = file.tree.text(*name);
                         let same = methods.by_name.entry(name).or_default();
@@ -363,37 +382,54 @@ impl Calls {
         nodes.map(call).collect()
     }
 
-    /// The functions a call can go to.
+    /// The functions a call can go to. What another program knows never replaces what is
+    /// written, because it only sees the code for one computer.
     fn targets(&self, project: &Project, call: Place) -> Found {
-        let found = self.by_name(project, call);
-        match project.known_method(call) {
-            Some(known) if found.sure().is_empty() && !known.is_empty() => {
-                self.of_known(project, known)
+        let mut found = self.by_name(project, call);
+        if found.sure().is_empty() {
+            for &known in project.known_method(call).unwrap_or_default() {
+                let known = self.of_known(project, known);
+                known.into_iter().for_each(|function| {
+                    found.is_unsure |= !found.is_empty();
+                    found.add(function);
+                });
             }
-            _ => found,
         }
+        found
     }
 
-    /// The functions that another program found. For one that a trait asks for, that is
-    /// the one of every type with the trait.
-    fn of_known(&self, project: &Project, known: &[Place]) -> Found {
-        let mut all = Found::default();
-        for &place in known {
-            let file = project.file(place.file);
-            let parent = file.tree.node(place.node).parent;
-            let is_of_trait = |id| matches!(file.tree.kind(id), Kind::Interface { .. });
-            match parent.is_some_and(is_of_trait) {
-                true => {
-                    for name in file.names.globals(place.node) {
-                        all.add(self.named(project, name));
-                    }
-                }
-                false => all.add(Found {
-                    functions: self.numbers.get(&place).copied().into_iter().collect(),
-                    is_unsure: known.len() > 1,
-                    is_cut: false,
-                }),
-            }
+    /// The functions that a method can be that another program found. For one that a
+    /// trait asks for, that is the one of every type with the trait.
+    fn of_known(&self, project: &Project, known: Place) -> Vec<Found> {
+        let file = project.file(known.file);
+        let tree = &file.tree;
+        let one = |&number: &usize| Found {
+            functions: vec![number],
+            ..Found::default()
+        };
+        let mut all: Vec<Found> = self.numbers.get(&known).iter().map(|n| one(n)).collect();
+        let parent = tree.node(known.node).parent;
+        let method = tree
+            .kind(known.node)
+            .name()
+            .map_or("", |name| tree.text(name));
+        if let Some(Kind::Interface { name, .. }) = parent.map(|id| tree.kind(id)) {
+            let key = (tree.text(*name).to_owned(), method.to_owned());
+            let same = self.implemented.get(&key);
+            all.extend(same.into_iter().flatten().map(one));
+        } else {
+            // There can be another one for `#[cfg(windows)]`.
+            let names = file.names.globals(known.node).iter();
+            let twins = names.flat_map(|name| project.defined(name));
+            let is_conditional = |place: &&Place| {
+                let tree = &project.file(place.file).tree;
+                let mut around = tree.around(place.node);
+                tree.is_conditional(place.node) || around.any(|id| tree.is_conditional(id))
+            };
+            let twins = twins
+                .filter(|&&place| place != known)
+                .filter(is_conditional);
+            all.extend(twins.filter_map(|place| self.numbers.get(place)).map(one));
         }
         all
     }

@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use zeroday_scip::Index;
 use zeroday_sdk::Plugin;
 use zeroday_triage::Status;
 
-use crate::compare::{Commits, compare};
+use crate::compare::{Commits, scan_since};
 use crate::files::{self, Folder};
 use crate::git::{self, Commit};
 use crate::group::groups;
@@ -19,8 +19,9 @@ use crate::output::OutputFolder;
 use crate::problem::{one_line, printable};
 use crate::questions::{self, Tried};
 use crate::rule::Rule;
-use crate::scan::{self, Options, Report};
+use crate::scan::{Options, Report};
 use crate::settings::Settings;
+use crate::source::is_rust;
 use crate::{engine, fix};
 
 const FAILED: u8 = 1;
@@ -68,8 +69,8 @@ enum Command {
         /// Do not ask the AI model, so no code leaves this machine.
         #[arg(long)]
         no_triage: bool,
-        /// Do not listen to comments that ignore an issue, or to settings that say
-        /// what makes data safe.
+        /// Do not listen to comments that ignore an issue, or to settings of a rule
+        /// that can hide a bug.
         ///
         /// Shows the bugs that they hide, along with more false alarms. Files that a
         /// rule leaves out stay out.
@@ -83,9 +84,10 @@ enum Command {
         /// A SCIP file about this code, from `rust-analyzer scip`.
         ///
         /// It says what a method is where nobody wrote down the type, so there are
-        /// fewer guesses. Make a new one when the code changes.
-        #[arg(long, value_name = "FILE")]
-        index: Option<PathBuf>,
+        /// fewer guesses. It has to be newer than the code. If you build your code with
+        /// several sets of features, give an index for each.
+        #[arg(long, value_name = "FILE", conflicts_with = "strict")]
+        index: Vec<PathBuf>,
     },
     /// Try the questions of each rule on its examples.
     ///
@@ -159,17 +161,22 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
                 true => None,
                 false => Some(Settings::read(cache.as_deref(), Some(repo_of(&root)))?),
             };
-            let index = index.as_deref().map(read_index).transpose()?;
+            let source = Folder {
+                root: &root,
+                found: files::find(&root)?,
+            };
+            let indexes = index.iter().map(|path| read_index(&source, path));
+            let indexes: Vec<Index> = indexes.collect::<Result<_>>()?;
             let options = Options {
                 triage: settings.as_ref().map(Settings::triage),
-                index: index.as_ref(),
+                indexes: &indexes,
                 trust_all: false,
                 strict,
                 with_comments: !strict,
             };
             let new_since = new_since.as_deref();
             let commits = Commits::open(&root, new_since, approved_in.as_deref())?;
-            let report = scan_folder(&root, &out, &rules, &options, commits)?;
+            let report = scan_folder(&source, &out, &rules, &options, &commits)?;
             // Nobody may be reading what we print, and that is no reason to fail.
             let _ = print_summary(&mut io::stdout(), &report, &out, start.elapsed(), new_since);
             Ok(exit_code(&report, fail_on))
@@ -303,26 +310,35 @@ fn exit_code(report: &Report, fail_on: Option<FailOn>) -> u8 {
     }
 }
 
-fn read_index(path: &Path) -> Result<Index> {
-    let index = files::read_any(path).map(|bytes| Index::read(&bytes));
-    let about = || format!("cannot read the index {}", path.display());
-    index.with_context(about)?.with_context(about)
+/// Fails if the code changed since. Then a method can be another one, and nothing in the
+/// index would say so.
+fn read_index(source: &Folder, path: &Path) -> Result<Index> {
+    let about = || format!("cannot use the index {}", path.display());
+    let (bytes, time) = files::read_any(path).with_context(about)?;
+    let index = Index::read(&bytes).with_context(about)?;
+    let is_code = |path: &&str| is_rust(path) || path.ends_with("Cargo.toml");
+    let files = source.found.files.iter().map(String::as_str);
+    let known = index.documents.iter().map(|document| &*document.path);
+    let all = files.filter(is_code).chain(known);
+    if let Some(changed) = files::changed_since(source.root, all, time) {
+        let why = format!("{changed} is newer or gone, so make a new one");
+        return Err(anyhow!(why)).with_context(about);
+    }
+    Ok(index)
 }
 
 fn scan_folder(
-    root: &Path,
+    source: &Folder,
     out: &Path,
     rules: &[Rule],
     options: &Options,
-    commits: Commits,
+    commits: &Commits,
 ) -> Result<Report> {
+    let root = source.root;
     let output = OutputFolder::prepare(out, repo_of(root))?;
-    let found = files::find(root)?;
-    let source = Folder { root, found };
     let report = engine::with_big_stacks(|| {
-        let report = scan::scan(&source, rules, options);
+        let report = scan_since(source, rules, options, commits);
         let mut report = report.with_context(|| format!("cannot scan {}", root.display()))?;
-        compare(&mut report, commits, rules, options);
         report.groups = groups(&report.issues);
         Ok::<_, anyhow::Error>(report)
     })?;

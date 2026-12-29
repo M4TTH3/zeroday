@@ -348,9 +348,10 @@ pub(crate) enum Speed {
 ///
 /// These settings hide real bugs if they are wrong: `cleaned_by` with a function,
 /// `trusted_check`, `only_passes`, `fast`, `unknown_is_clean` and
-/// `without_library_data`. The manifest lists them, and `scan --strict` ignores
-/// them. In them, a function of your own project needs its full name, such as
-/// `crate::db::escape`. `method("escape")` is never one of your own.
+/// `without_library_data`. So does taking a source or a sink away from a rule. The
+/// manifest lists all of this, and `scan --strict` ignores it. In these settings, a
+/// function of your own project needs its full name, such as `crate::db::escape`.
+/// `method("escape")` is never one of your own.
 #[derive(Clone, Debug, Default)]
 pub struct Taint {
     pub(crate) sources: Vec<Source>,

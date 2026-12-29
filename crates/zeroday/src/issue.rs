@@ -74,35 +74,25 @@ impl From<&Step> for RouteStep {
     }
 }
 
-/// Turns findings into issues. Each finding comes with the number of its rule, and
-/// has one opinion.
+/// Gives each finding an ID. Each comes with the number of its rule.
 ///
 /// An ID is made from the rule, file, function and code. If a route goes into
 /// another function, the call that leads there and the function around it count
-/// too. If it is a circle, so do the names of all functions or modules in it. The line number is left out, so an issue keeps its ID when code above it
-/// changes. Copies of the same code in one function are numbered, so each gets its
-/// own ID.
-pub fn give_ids(
-    rules: &[Rule],
-    findings: Vec<(usize, Finding)>,
-    opinions: Vec<Opinion>,
-) -> Vec<Issue> {
-    let mut findings: Vec<_> = findings.into_iter().zip(opinions).collect();
-    // Copies are numbered from top to bottom, whatever order a rule used.
-    findings.sort_by(|((rule_a, a), _), ((rule_b, b), _)| {
+/// too. If it is a circle, so do the names of all functions or modules in it. The line
+/// number is left out, so an issue keeps its ID when code above it changes. Copies of
+/// the same code in one function are numbered, so each gets its own ID.
+///
+/// Sorts the findings, because copies are numbered from top to bottom.
+pub fn give_ids(rules: &[Rule], findings: &mut [(usize, Finding)]) -> Vec<String> {
+    findings.sort_by(|(rule_a, a), (rule_b, b)| {
         let a = (a.path(), a.range().start, rule_a);
         a.cmp(&(b.path(), b.range().start, rule_b))
     });
     let mut copies: HashMap<String, usize> = HashMap::new();
     findings
-        .into_iter()
-        .map(|((number, finding), opinion)| {
-            let Opinion {
-                verdict,
-                comment,
-                seen,
-            } = opinion;
-            let rule = &rules[number];
+        .iter()
+        .map(|(number, finding)| {
+            let rule = &rules[*number];
             let mut parts = vec![
                 rule.id,
                 finding.path(),
@@ -116,28 +106,48 @@ pub fn give_ids(
             let copy = copies.entry(hash(&parts)).or_default();
             *copy += 1;
             let hash = hash(&[&parts[..], &[&copy.to_string()]].concat());
-            Issue {
-                id: format!("{}-{}", rule.id, &hash[..HASH_LENGTH]),
-                rule: rule.id,
-                message: finding.message().to_owned(),
-                why: rule.plugin.why(),
-                status: match comment {
-                    Some(_) => Status::Ignored,
-                    None => verdict.status,
-                },
-                is_new: None,
-                comment,
-                own_status: verdict.status,
-                seen,
-                answers: verdict.answers,
-                path: finding.path().to_owned(),
-                line: finding.line(),
-                function: finding.function().to_owned(),
-                code: finding.code().to_owned(),
-                route: finding.steps().iter().map(RouteStep::from).collect(),
-            }
+            format!("{}-{}", rule.id, &hash[..HASH_LENGTH])
         })
         .collect()
+}
+
+/// Turns findings into issues. Each has an ID and an opinion.
+pub fn issues(
+    rules: &[Rule],
+    findings: Vec<(usize, Finding)>,
+    ids: Vec<String>,
+    opinions: Vec<Opinion>,
+) -> Vec<Issue> {
+    let all = findings.into_iter().zip(ids).zip(opinions);
+    all.map(|(((number, finding), id), opinion)| {
+        let Opinion {
+            verdict,
+            comment,
+            seen,
+        } = opinion;
+        let rule = &rules[number];
+        Issue {
+            id,
+            rule: rule.id,
+            message: finding.message().to_owned(),
+            why: rule.plugin.why(),
+            status: match comment {
+                Some(_) => Status::Ignored,
+                None => verdict.status,
+            },
+            is_new: None,
+            comment,
+            own_status: verdict.status,
+            seen,
+            answers: verdict.answers,
+            path: finding.path().to_owned(),
+            line: finding.line(),
+            function: finding.function().to_owned(),
+            code: finding.code().to_owned(),
+            route: finding.steps().iter().map(RouteStep::from).collect(),
+        }
+    })
+    .collect()
 }
 
 /// Whether text has the shape of an ID, such as `unwrap-` and 32 hex digits.
@@ -159,16 +169,8 @@ mod tests {
         findings.map(|finding| (0, finding)).collect()
     }
 
-    fn give(findings: Vec<(usize, Finding)>) -> Vec<String> {
-        let opinions = findings.iter().map(|_| Opinion {
-            verdict: Verdict::without_answers(Status::Open),
-            comment: None,
-            seen: Seen::default(),
-        });
-        let opinions = opinions.collect();
-        let rules = [Rule::read(&Unwrap).unwrap()];
-        let issues = give_ids(&rules, findings, opinions).into_iter();
-        issues.map(|issue| issue.id).collect()
+    fn give(mut findings: Vec<(usize, Finding)>) -> Vec<String> {
+        give_ids(&[Rule::read(&Unwrap).unwrap()], &mut findings)
     }
 
     fn ids(code: &str) -> Vec<String> {

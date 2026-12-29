@@ -180,7 +180,8 @@ impl<'a> ProjectCx<'a> {
     /// ```
     ///
     /// There is one route for each place that sends untrusted data to a sink, so
-    /// a sink in a helper can have several. In a struct or tuple, each field counts by
+    /// a sink in a helper can have several. If there are thousands, you mostly get the
+    /// shortest ones from each source. In a struct or tuple, each field counts by
     /// itself. A list or map counts as a whole.
     ///
     /// # Panics

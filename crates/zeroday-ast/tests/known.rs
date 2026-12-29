@@ -24,7 +24,8 @@ fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
     };
     let mut methods = KnownMethods::default();
     for (used, defined) in known {
-        methods.add(at(used), defined.iter().map(|text| at(text)).collect());
+        let defined: Vec<NameAt> = defined.iter().map(|text| at(text)).collect();
+        methods.add(at(used), &defined);
     }
     let files = vec![("a.rs".to_owned(), zeroday_rust::read(CODE.to_owned()))];
     let project = Project::with_known(files, Vec::new(), methods);

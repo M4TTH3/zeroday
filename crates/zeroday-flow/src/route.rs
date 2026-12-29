@@ -46,6 +46,11 @@ pub struct Route {
     /// If the sink is in a function that was called, the call that leads there.
     /// For `save(&form.name)` that is `save(..)`.
     pub entry: Option<Place>,
+    /// How many longer ways lead from the same source to the same sink. Only the last
+    /// one that is shown has this number.
+    pub more_ways: usize,
+    /// Whether there are thousands of ways, and this is not one of the shortest.
+    pub is_extra: bool,
 }
 
 /// A route while we are still looking. What happens in a function is kept once,
@@ -53,19 +58,25 @@ pub struct Route {
 #[derive(Clone, Debug)]
 pub struct Trail(Arc<Steps>);
 
-/// Each stop, with what happens in the function that is called there. If the first
-/// one has something inside, that is where the data comes from.
 #[derive(Debug)]
-struct Steps(Vec<(Stop, Option<Trail>)>);
+struct Steps {
+    /// Each stop, with what happens in the function that is called there. If the
+    /// first one has something inside, that is where the data comes from.
+    all: Vec<(Stop, Option<Trail>)>,
+    /// Where it starts and ends, with everything that is inside.
+    ends: Option<(Place, Place)>,
+    /// How many stops it has, with everything that is inside.
+    count: usize,
+}
 
 impl Drop for Steps {
     /// Does not call itself, because a route can go through thousands of
     /// functions.
     fn drop(&mut self) {
-        let mut todo = std::mem::take(&mut self.0);
+        let mut todo = std::mem::take(&mut self.all);
         while let Some((_, inside)) = todo.pop() {
             if let Some(mut inside) = inside.and_then(|inside| Arc::into_inner(inside.0)) {
-                todo.append(&mut inside.0);
+                todo.append(&mut inside.all);
             }
         }
     }
@@ -80,7 +91,31 @@ const MAX_LOOKED_AT: usize = 4 * MAX_STOPS;
 
 impl Trail {
     pub fn new(steps: Vec<(Stop, Option<Trail>)>) -> Self {
-        Trail(Arc::new(Steps(steps)))
+        let inside = steps.iter().filter_map(|(_, inside)| inside.as_ref());
+        let inside = inside.map(|trail| trail.0.count);
+        let first = steps.first().map(|(stop, inside)| {
+            let inside = inside.as_ref().and_then(|trail| trail.0.ends);
+            inside.map_or(stop.place, |(start, _)| start)
+        });
+        let last = steps.last().map(|(stop, inside)| {
+            let inside = inside.as_ref().and_then(|trail| trail.0.ends);
+            inside.map_or(stop.place, |(_, end)| end)
+        });
+        Trail(Arc::new(Steps {
+            ends: first.zip(last),
+            count: inside.fold(steps.len(), usize::saturating_add),
+            all: steps,
+        }))
+    }
+
+    /// The source and the sink.
+    pub fn ends(&self) -> Option<(Place, Place)> {
+        self.0.ends
+    }
+
+    /// How many stops it has.
+    pub fn len(&self) -> usize {
+        self.0.count
     }
 
     /// Tells it apart from others. Only the same while we look at one function.
@@ -90,11 +125,13 @@ impl Trail {
 
     /// The whole route, with only its ends if it is very long.
     pub fn route(&self, project: &Project) -> Route {
-        let last = self.0.0.last();
+        let last = self.0.all.last();
         let call = last.filter(|(_, inside)| inside.is_some());
         Route {
             stops: self.stops(project),
             entry: call.map(|(stop, _)| stop.place),
+            more_ways: 0,
+            is_extra: false,
         }
     }
 
@@ -134,7 +171,7 @@ impl Trail {
                 Part::Stop(stop) => found.push(stop),
                 Part::Trail(Trail(steps)) => {
                     let start = todo.len();
-                    for (index, (stop, inside)) in steps.0.iter().enumerate() {
+                    for (index, (stop, inside)) in steps.all.iter().enumerate() {
                         let inside = inside.as_ref().map(Part::Trail);
                         // For `let name = read();`, the data starts inside of `read`.
                         let (first, second) = match (index, inside) {

@@ -3,10 +3,12 @@
 mod macros;
 mod parser;
 mod select;
+mod symbols;
 mod translate;
 
 use std::time::Duration;
 
+pub use symbols::{Method, MethodOf, is_operator, plain_name};
 use zeroday_ast::Tree;
 
 /// Reads a file. This works even when part of the code is broken.

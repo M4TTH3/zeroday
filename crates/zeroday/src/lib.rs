@@ -19,8 +19,9 @@
 //! 3. `engine` runs the rules on them.
 //! 4. `zeroday-triage` asks an AI model which findings are false alarms.
 //! 5. `ignore` finds comments that ignore an issue.
-//! 6. `issue` gives each finding a steady ID, and `group` looks for a common cause.
-//! 7. `compare` finds out which issues are new, with what `seen` remembers.
+//! 6. `issue` gives each finding a steady ID.
+//! 7. `compare` finds out which issues are new, with what `seen` remembers. Then `group`
+//!    looks for a common cause.
 //! 8. `output` writes the results, with the help of `sarif`.
 //!
 //! `scan` does the steps from 2 to 6. `questions` and `fix` try out rules, and are

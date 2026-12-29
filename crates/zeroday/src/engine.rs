@@ -43,14 +43,14 @@ pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 /// Runs every rule on every file. If a rule crashes, the others go on.
 ///
-/// With `is_strict`, settings that can hide a bug are ignored.
-pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome {
+/// Each rule says by itself whether it wants to see tests.
+pub fn run_rules(rules: &[Rule], sources: &Sources, options: Options) -> Outcome {
     let mut outcome = Outcome::default();
     for (number, rule) in rules.iter().enumerate() {
         let with_tests = rule.plugin.include_tests();
         let run = RuleRun::new(Options {
-            is_strict,
             with_tests,
+            ..options
         });
         let cx = ProjectCx::new(sources, &run, rule.plugin);
         let all = cx.files();

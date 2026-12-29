@@ -24,7 +24,7 @@ pub fn try_rule<T>(
         project,
         mut problems,
         ..
-    } = load(&texts, Some(usual), None);
+    } = load(&texts, Some(usual), &[]);
     // Real code often has a macro that nobody can read, or a `mod` for a file
     // that is not part of the test.
     let is_minor =
@@ -36,7 +36,7 @@ pub fn try_rule<T>(
     }
     let rules = [rule];
     let sources = Sources::new(&project, &texts);
-    let outcome = engine::run_rules(&rules, &sources, false);
+    let outcome = engine::run_rules(&rules, &sources, zeroday_sdk::Options::default());
     problems.extend(outcome.crashes);
     match problems.first() {
         Some(problem) => Err(format!("{}: {}", problem.path, problem.what)),

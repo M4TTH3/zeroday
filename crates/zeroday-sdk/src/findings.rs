@@ -62,6 +62,7 @@ impl<'a> Findings<'a> {
             circle: Vec::new(),
             is_cut: false,
             has_others: false,
+            is_extra: false,
             questions: Vec::new(),
         };
         let is_covered = self.covers(finding.path());
@@ -110,6 +111,7 @@ pub struct Finding {
     is_cut: bool,
     /// Whether there are ways to it that the route does not show.
     has_others: bool,
+    is_extra: bool,
     questions: Vec<Question>,
 }
 
@@ -153,6 +155,7 @@ impl Finding {
     pub fn route(&mut self, route: &Route) -> &mut Self {
         self.is_cut |= route.is_cut();
         self.has_others |= route.has_others();
+        self.is_extra |= route.is_extra();
         let steps = route.steps().iter().enumerate();
         self.route
             .extend(steps.map(|(number, &step)| Step::new(step, route.note(number))));
@@ -185,6 +188,13 @@ impl Finding {
     #[doc(hidden)]
     pub fn has_others(&self) -> bool {
         self.has_others
+    }
+
+    /// Whether thousands of routes lead to it and to others, and its own is not one of
+    /// the shortest.
+    #[doc(hidden)]
+    pub fn is_extra(&self) -> bool {
+        self.is_extra
     }
 
     /// The path of the file it is in.

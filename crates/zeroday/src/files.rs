@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 
@@ -212,12 +213,38 @@ fn walk(root: &Path, problems: &mut Vec<Problem>) -> Result<Entries> {
     Ok(entries)
 }
 
-/// `NotADirectory` means that a folder on the way was replaced by a file.
-/// Reads a file that somebody named in the command, wherever it is.
-pub fn read_any(path: &Path) -> std::io::Result<Vec<u8>> {
-    fs::read(path)
+/// Reads a file that somebody named in the command, wherever it is. Also gives the time
+/// of its last change.
+pub fn read_any(path: &Path) -> std::io::Result<(Vec<u8>, SystemTime)> {
+    /// The index of a project with 300,000 lines has 50 MB.
+    const MAX_SIZE: u64 = 1024 * 1024 * 1024;
+
+    let data = fs::metadata(path)?;
+    if !data.is_file() {
+        return Err(std::io::Error::other("this is not a file"));
+    }
+    let mut bytes = Vec::new();
+    let mut start = fs::File::open(path)?.take(MAX_SIZE + 1);
+    start.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SIZE {
+        return Err(std::io::Error::other("it has more than 1 GB"));
+    }
+    Ok((bytes, data.modified()?))
 }
 
+/// The first of these files that changed after `time`, or that is gone.
+pub fn changed_since<'a>(
+    root: &Path,
+    mut files: impl Iterator<Item = &'a str>,
+    time: SystemTime,
+) -> Option<&'a str> {
+    files.find(|path| {
+        let changed = fs::metadata(root.join(path)).and_then(|data| data.modified());
+        changed.map_or(true, |changed| changed > time)
+    })
+}
+
+/// `NotADirectory` means that a folder on the way was replaced by a file.
 fn is_missing(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
