@@ -20,6 +20,7 @@ KINDS = {
     "sql-injection": {89, 943},
     "path-traversal": {22, 23, 36, 59, 73},
     "ssrf": {918},
+    "command-injection": {77, 78, 88},
 }
 # zeroday has no CWE numbers.
 OURS = {
@@ -84,17 +85,18 @@ def codeql(run):
 
 
 def lines_of(source, bug):
-    """The lines of the functions with the bug."""
-    text = (source / bug["file"]).read_text().split("\n")
+    """Each line of the functions with the bug, with its file."""
     found = set()
-    for number, line in enumerate(text):
-        name = re.match(r"(\s*).*\bfn (\w+)", line)
-        if name and name[2] in bug["functions"]:
-            end = number
-            # A function without a body ends at once.
-            while not line.rstrip().endswith(";") and text[end] != name[1] + "}":
-                end += 1
-            found.update(range(number + 1, end + 2))
+    for file, functions in bug["places"].items():
+        text = (source / file).read_text().split("\n")
+        for number, line in enumerate(text):
+            name = re.match(r"(\s*).*\bfn (\w+)", line)
+            if name and name[2] in functions:
+                end = number
+                # A function without a body ends at once.
+                while not line.rstrip().endswith(";") and text[end] != name[1] + "}":
+                    end += 1
+                found.update((file, at) for at in range(number + 1, end + 2))
     return found
 
 
@@ -110,31 +112,26 @@ def main():
                     continue
                 hits = list(tool(run))
                 lines = lines_of(DIR / f"src-{name}", bug)
-                near = [
-                    hit
-                    for hit in hits
-                    if hit.cwes & KINDS[bug["kind"]]
-                    and hit.path == bug["file"]
-                    and hit.line in lines
-                ]
+                kinds = set().union(*(KINDS[kind] for kind in bug["kinds"]))
+                near = [hit for hit in hits if hit.cwes & kinds and (hit.path, hit.line) in lines]
                 is_it = lambda hit: any(bug["through"] in code for code in hit.code)
-                there[version] = sorted({(h.rule, h.line) for h in near if is_it(h)})
-                others[version] = sorted({(h.rule, h.line) for h in near} - set(there[version]))
+                there[version] = sorted({(h.rule, h.path, h.line) for h in near if is_it(h)})
+                others[version] = sorted({(h.rule, h.path, h.line) for h in near} - set(there[version]))
                 count = collections.Counter(hit.rule for hit in hits)
                 all_rules = ", ".join(f"{n} {rule}" for rule, n in count.most_common())
                 row.append(f"{version}: {len(hits)} reports ({all_rules})")
             verdict = "not run"
-            if len(there) == 2:
-                verdict = "missed"
-                if there["before"]:
-                    verdict = "found, still there after the fix" if there["after"] else "found"
-            print(f"{tool.__name__:8} {bug['name']:7} {verdict}")
+            if "before" in there:
+                verdict = "found" if there["before"] else "missed"
+            if verdict == "found" and there.get("after"):
+                verdict = "found, still there after the fix"
+            print(f"{tool.__name__:8} {bug['set']:6} {bug['name']:10} {verdict}")
             for line in row:
                 print(f"    {line}")
             for title, found in (("", there), (", but about something else", others)):
                 for version, places in found.items():
-                    for rule, line in places:
-                        print(f"    {version}: {rule} at {bug['file']}:{line}{title}")
+                    for rule, path, line in places:
+                        print(f"    {version}: {rule} at {path}:{line}{title}")
 
 
 main()

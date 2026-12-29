@@ -1,62 +1,283 @@
 [
   {
     "name": "matrix",
+    "set": "first",
     "repo": "https://github.com/matrix-org/matrix-rust-sdk",
     "advisory": "GHSA-275g-g844-73jh",
-    "kind": "sql-injection",
+    "kinds": [
+      "sql-injection"
+    ],
     "before": "d0c01006e4808db5eb96ad5c496416f284d8bd3c^",
     "after": "d0c01006e4808db5eb96ad5c496416f284d8bd3c",
-    "file": "crates/matrix-sdk-sqlite/src/event_cache_store.rs",
-    "functions": ["find_event_relations"],
+    "places": {
+      "crates/matrix-sdk-sqlite/src/event_cache_store.rs": [
+        "find_event_relations"
+      ]
+    },
     "through": "compute_filters_string",
     "what": "The relation types that a caller passes in become part of the SQL text. The input is a parameter of a library, not a web request."
   },
   {
     "name": "atomic",
+    "set": "first",
     "repo": "https://github.com/ontola/atomic-server",
     "advisory": "GHSA-8vc4-8hjq-988p",
-    "kind": "path-traversal",
+    "kinds": [
+      "path-traversal"
+    ],
     "before": "59d067c797c946b839c9101fedff4c40171c0c61^",
     "after": "59d067c797c946b839c9101fedff4c40171c0c61",
-    "file": "server/src/handlers/download.rs",
-    "functions": ["download_file_handler_partial"],
+    "places": {
+      "server/src/handlers/download.rs": [
+        "download_file_handler_partial"
+      ]
+    },
     "through": "INTERNAL_ID",
     "what": "A property that a user saved in the database earlier becomes the path of the file to send."
   },
   {
     "name": "sevenz",
+    "set": "first",
     "repo": "https://github.com/hasenbanck/sevenz-rust2",
     "advisory": "GHSA-qh76-45cr-8xrc",
-    "kind": "path-traversal",
+    "kinds": [
+      "path-traversal"
+    ],
     "before": "ef760b61f3535ac8b93006212aef41bfebc237eb^",
     "after": "ef760b61f3535ac8b93006212aef41bfebc237eb",
-    "file": "src/util/decompress.rs",
-    "functions": ["decompress_impl", "default_entry_extract_fn"],
+    "places": {
+      "src/util/decompress.rs": [
+        "decompress_impl",
+        "default_entry_extract_fn"
+      ]
+    },
     "through": "entry.name()",
     "what": "The name of an entry in the archive becomes the path of the file to write."
   },
   {
     "name": "zip",
+    "set": "first",
     "repo": "https://github.com/zip-rs/zip2",
     "advisory": "GHSA-hjqx-j4rw-g7xv",
-    "kind": "path-traversal",
+    "kinds": [
+      "path-traversal"
+    ],
     "before": "09c030eab56e8db8fb3c1c33f554407b30bad8fa^",
     "after": "09c030eab56e8db8fb3c1c33f554407b30bad8fa",
-    "file": "src/read/mod.rs",
-    "functions": ["extract_internal", "make_symlink", "make_symlink_impl"],
+    "places": {
+      "src/read/mod.rs": [
+        "extract_internal",
+        "make_symlink",
+        "make_symlink_impl"
+      ]
+    },
     "through": "target",
     "what": "There is a check, but links in the archive get around it. The kind of mistake that is hard to see for any tool."
   },
   {
     "name": "lemmy",
+    "set": "first",
     "repo": "https://github.com/LemmyNet/lemmy",
     "advisory": "GHSA-jvxv-2jjp-jxc3",
-    "kind": "ssrf",
+    "kinds": [
+      "ssrf"
+    ],
     "before": "67974ea3^",
     "after": "67974ea3",
-    "file": "crates/routes/src/images.rs",
-    "functions": ["process_url", "adapt_request", "image", "full_res", "image_proxy"],
+    "places": {
+      "crates/routes/src/images.rs": [
+        "process_url",
+        "adapt_request",
+        "image",
+        "full_res",
+        "image_proxy"
+      ]
+    },
     "through": "image/process.",
     "what": "The format from the query becomes part of the address that the server asks. The advisory names a later commit, but that one only adds tests."
+  },
+  {
+    "name": "crw",
+    "set": "learn",
+    "repo": "https://github.com/fastcrw/crw",
+    "advisory": "GHSA-5jp3-339h-vxqw",
+    "kinds": [
+      "ssrf"
+    ],
+    "before": "30ca299d15b65b352e67edf90ccf28eb33f6cc02^",
+    "after": "d57f6a411cff2c6c009a54b43b2daef79583e437",
+    "places": {
+      "crates/crw-renderer/src/cdp.rs": [
+        "fetch_inner"
+      ]
+    },
+    "through": "Page.navigate",
+    "what": "The address is checked once. Then a browser opens it, and follows redirects to addresses that nobody checked."
+  },
+  {
+    "name": "codewhale",
+    "set": "aside",
+    "repo": "https://github.com/codewhale-hq/Codewhale",
+    "advisory": "GHSA-3mgh-93r5-r7jf",
+    "kinds": [
+      "command-injection"
+    ],
+    "before": "208421b9d23d81cea3311a1eeb2a2ea81d637686^",
+    "after": "208421b9d23d81cea3311a1eeb2a2ea81d637686",
+    "places": {
+      "crates/tui/src/command_safety.rs": [
+        "is_parallel_readonly_command"
+      ]
+    },
+    "through": "is_parallel_readonly_command",
+    "what": "A list of commands that need no approval has some that can start other programs with a flag, such as `fd --exec`."
+  },
+  {
+    "name": "fallow",
+    "set": "learn",
+    "repo": "https://github.com/fallow-rs/fallow",
+    "advisory": "GHSA-h4fr-cmh5-qr62",
+    "kinds": [
+      "path-traversal"
+    ],
+    "before": "133d4c862c74f4b1f0a7417c65b7157c1144294d^",
+    "after": "133d4c862c74f4b1f0a7417c65b7157c1144294d",
+    "places": {
+      "crates/core/src/plugins/registry/helpers.rs": [
+        "check_plugin_detection"
+      ]
+    },
+    "through": "root.join(pattern)",
+    "what": "The check of a pattern forgets that `.*` also matches `..`."
+  },
+  {
+    "name": "mise",
+    "set": "aside",
+    "repo": "https://github.com/jdx/mise",
+    "advisory": "GHSA-g74g-rg72-j2p3",
+    "kinds": [
+      "command-injection"
+    ],
+    "before": "c6cd7a9a2ca580918562566126646e5d04317895^",
+    "after": "c6cd7a9a2ca580918562566126646e5d04317895",
+    "places": {
+      "settings.toml": []
+    },
+    "through": "shell_args",
+    "what": "Four settings choose the shell that runs, but have no `global_only = true`. So a project that nobody trusts can change them. The mistake is not in Rust code."
+  },
+  {
+    "name": "uv",
+    "set": "learn",
+    "repo": "https://github.com/astral-sh/uv",
+    "advisory": "GHSA-2cv4-cqwr-gwf7",
+    "kinds": [
+      "path-traversal"
+    ],
+    "before": "67169645278ce082638d619beefa6d062540843b^",
+    "after": "67169645278ce082638d619beefa6d062540843b",
+    "places": {
+      "crates/uv-extract/src/archive_path.rs": [
+        "from_archive_member"
+      ],
+      "crates/uv-extract/src/stream.rs": [
+        "unzip_inner"
+      ]
+    },
+    "through": "from_archive_member",
+    "what": "The check of a name in an archive forgets that `a/../C:b` becomes `C:b`, which is another place on Windows."
+  },
+  {
+    "name": "rmcp",
+    "set": "aside",
+    "repo": "https://github.com/modelcontextprotocol/rust-sdk",
+    "advisory": "GHSA-c9xm-49cp-xcr9",
+    "kinds": [
+      "ssrf"
+    ],
+    "before": "eb435c6f51864df74926ef115befce55c16b01ba^",
+    "after": "eb435c6f51864df74926ef115befce55c16b01ba",
+    "places": {
+      "crates/rmcp/src/transport/auth.rs": [
+        "fetch_resource_metadata_from_url",
+        "discovery_get"
+      ]
+    },
+    "through": "resource_metadata_url",
+    "what": "A server names an address in a header, and the client asks that address without a check."
+  },
+  {
+    "name": "mistralrs",
+    "set": "learn",
+    "repo": "https://github.com/EricLBuehler/mistral.rs",
+    "advisory": "GHSA-wfgq-w7cq-qj7j",
+    "kinds": [
+      "ssrf",
+      "path-traversal"
+    ],
+    "before": "74793379649febc758b6a0d4b71aa6aeabc80f9c^",
+    "after": "74793379649febc758b6a0d4b71aa6aeabc80f9c",
+    "places": {
+      "mistralrs-server-core/src/util.rs": [
+        "parse_image_url",
+        "parse_audio_url"
+      ]
+    },
+    "through": "url_unparsed",
+    "what": "The address of an image in a request is opened without a check, also if it is a file."
+  },
+  {
+    "name": "prompty",
+    "set": "aside",
+    "repo": "https://github.com/microsoft/prompty",
+    "advisory": "GHSA-wxhm-2mq7-7697",
+    "kinds": [
+      "path-traversal"
+    ],
+    "before": "88ac9948d7d37995edbb2f6d36913436626c39e1^",
+    "after": "88ac9948d7d37995edbb2f6d36913436626c39e1",
+    "places": {
+      "runtime/rust/prompty/src/loader/resolve.rs": [
+        "resolve_file"
+      ]
+    },
+    "through": "relative_path",
+    "what": "A prompt file can include any other file. The input is a file that a caller of the library loads."
+  },
+  {
+    "name": "coreutils",
+    "set": "learn",
+    "repo": "https://github.com/uutils/coreutils",
+    "advisory": "GHSA-4c7q-4928-8445",
+    "kinds": [
+      "path-traversal"
+    ],
+    "before": "413055b378fa6fe2299c5e5f538c8e6e841ab810^",
+    "after": "413055b378fa6fe2299c5e5f538c8e6e841ab810",
+    "places": {
+      "src/uu/chmod/src/chmod.rs": [
+        "chmod"
+      ]
+    },
+    "through": "Path::new(\"/\")",
+    "what": "`--preserve-root` compares the text of the path with `/`, so `/../` gets around it."
+  },
+  {
+    "name": "surrealdb",
+    "set": "aside",
+    "repo": "https://github.com/surrealdb/surrealdb",
+    "advisory": "GHSA-97vg-427p-8hx5",
+    "kinds": [
+      "ssrf"
+    ],
+    "before": "ceb1ca3a1^",
+    "after": "ceb1ca3a1",
+    "places": {
+      "surrealdb/core/src/http/mod.rs": [
+        "new_with_redirect_policy"
+      ]
+    },
+    "through": "attempt.url()",
+    "what": "The check of a redirect forgets the port, so a rule that forbids one port does nothing."
   }
 ]
