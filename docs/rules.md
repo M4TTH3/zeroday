@@ -1,6 +1,6 @@
 # Write your own rules
 
-This page fits the code next to it. For the last release, read [the docs of `v0.1.0-alpha.1`](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
+This page fits the code next to it. For the last release, read [the docs of `v0.0.1`](https://github.com/M4TTH3/zeroday/tree/v0.0.1/docs).
 
 First copy the [template](../template) into your repo, as its [README](../template/README.md) says. It is a small Rust program with a list of rules in its `src/main.rs`. Cargo downloads zeroday and compiles it together with your rules, so you get your own scanner.
 

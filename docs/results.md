@@ -1,6 +1,6 @@
 # What a scan gives you
 
-This page fits the code next to it. For the last release, read [the docs of `v0.1.0-alpha.1`](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
+This page fits the code next to it. For the last release, read [the docs of `v0.0.1`](https://github.com/M4TTH3/zeroday/tree/v0.0.1/docs).
 
 ```bash
 cargo zeroday scan . --out zeroday-out

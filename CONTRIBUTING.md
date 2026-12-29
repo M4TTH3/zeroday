@@ -65,4 +65,4 @@ action/test.sh
 
 1. Change `version` in `Cargo.toml`, and the tag in `template/Cargo.toml` and in the docs. `cargo test` fails if you miss one.
 2. Push to `main`, and wait until CI passes.
-3. Tag that commit, for example with `v0.1.0-alpha.2`, and push the tag. People choose a version by its tag, so never move one.
+3. Tag that commit, for example with `v0.0.2`, and push the tag. People choose a version by its tag, so never move one.

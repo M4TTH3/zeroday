@@ -58,7 +58,7 @@ In a pull request, the comment only counts after the merge. If it happens again,
 On GitHub, add this step after `actions/checkout`. The [CI page](https://github.com/M4TTH3/zeroday/blob/main/docs/ci.md) of zeroday has the whole file.
 
 ```yaml
-- uses: M4TTH3/zeroday@v0.1.0-alpha.1
+- uses: M4TTH3/zeroday@v0.0.1
   with:
     rules: zeroday
     api-key: ${{ secrets.ZERODAY_API_KEY }}

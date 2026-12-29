@@ -1,6 +1,6 @@
 # Scan in CI
 
-This page fits the code next to it. For the last release, read [the docs of `v0.1.0-alpha.1`](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
+This page fits the code next to it. For the last release, read [the docs of `v0.0.1`](https://github.com/M4TTH3/zeroday/tree/v0.0.1/docs).
 
 ## GitHub
 
@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: M4TTH3/zeroday@v0.1.0-alpha.1
+      - uses: M4TTH3/zeroday@v0.0.1
         with:
           rules: zeroday
           api-key: ${{ secrets.ZERODAY_API_KEY }}
@@ -69,7 +69,7 @@ GitHub can keep a list of all issues, and close one when it is gone. This is fre
       security-events: write
     steps:
       - uses: actions/checkout@v7
-      - uses: M4TTH3/zeroday@v0.1.0-alpha.1
+      - uses: M4TTH3/zeroday@v0.0.1
         id: zeroday
         with:
           rules: zeroday

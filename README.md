@@ -66,21 +66,20 @@ Good to know:
 - **The project rules are small and exact.** Each has about 30 lines at most, and reports 7 places at most. We wrote them after we knew the fix, like you would after fixing a bug.
 - **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix. In a large project, the path that the data takes is often too long to send to the AI model. Those reports stay on the list, so it can be long.
 - **Semgrep's free rules and CodeQL found none of the 15.** This isn't a ranking. Semgrep has no free rules for these kinds of bugs in Rust, and both can run your own rules too. We only wrote some for zeroday.
-- **These results are from the newest code.** The last release has fewer rules.
 
 The [benchmark](bench/README.md) has all numbers, and what they can't show.
 
 ## Try it
 
 ```bash
-cargo install --git https://github.com/M4TTH3/zeroday --tag v0.1.0-alpha.1 zeroday
+cargo install --git https://github.com/M4TTH3/zeroday --tag v0.0.1 zeroday
 ```
 
 ```bash
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-This looks for SQL injection, path traversal and command injection with the [built in rules](docs/rules.md#the-built-in-rules). It also reports every `unwrap()`, as an example of a simple rule.
+This runs the [built in rules](docs/rules.md#the-built-in-rules). They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives. One also reports every `unwrap()`, as an example of a simple rule.
 
 ## Add your own rules
 
@@ -89,7 +88,7 @@ You need git, Rust 1.95 or newer, a C compiler, and an AI agent that can edit fi
 1. **Copy the template into your repo**, and follow the short `zeroday/README.md` in it:
 
    ```bash
-   git clone --depth 1 --branch v0.1.0-alpha.1 \
+   git clone --depth 1 --branch v0.0.1 \
      https://github.com/M4TTH3/zeroday /tmp/zeroday
    cp -r /tmp/zeroday/template zeroday
    ```
@@ -102,17 +101,17 @@ You need git, Rust 1.95 or newer, a C compiler, and an AI agent that can edit fi
 
    > Follow zeroday/.claude/skills/write-zeroday-rule/SKILL.md to build these rules. Try each one on a commit that fixed such a bug.
 
-4. **Run them on every pull request.** The [CI page](docs/ci.md) has the whole file.
+4. **Run them on every pull request.** Only new issues fail it, so you can start in an old project too. The [CI page](docs/ci.md) has the whole file.
 
    ```yaml
    - uses: actions/checkout@v7
-   - uses: M4TTH3/zeroday@v0.1.0-alpha.1
+   - uses: M4TTH3/zeroday@v0.0.1
      with:
        rules: zeroday
        api-key: ${{ secrets.ZERODAY_API_KEY }}
    ```
 
-With `v0.1.0-alpha.1`, old issues fail a pull request too. So first remove the rules that already report something from `zeroday/src/main.rs`.
+5. **When a rule is wrong, say why.** Your AI agent can [make it better](docs/rules.md#make-a-rule-better) from that.
 
 ## How it works
 
