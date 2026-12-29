@@ -15,7 +15,7 @@ Every time somebody says that a result is wrong, they give you a test. Write the
 |---|---|
 | A result that somebody calls wrong | The file with its ID in `zeroday-out/issues`. Read the code, and each step in `route` |
 | Comments that ignore an issue | Scan the repo. Issues with the status `ignored` have the reason in `comment` |
-| Issues with the status `needs_review` | They are in the same scan. Show them to the user, and let them say which are real |
+| Issues with the status `needs_review`, or `untriaged` with `missing` in `helpers` | They are in the same scan. Show them to the user, and let them say which are real |
 | A bug that the rule missed | The commit that fixed it |
 
 Sort them by rule and reason. A comment is enough for one odd place. Change the rule if a reason comes back, or if it missed a bug.
