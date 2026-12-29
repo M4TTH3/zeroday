@@ -1,11 +1,11 @@
 # zeroday
 
-**A cheap extra security layer for Rust projects, with rules that only your project has.**
+**zeroday scans Rust code for security bugs, and for mistakes that only matter in your project. It is a cheap extra layer next to the scanner you already have.**
 
-Most scanners make you choose. Strict ones miss bugs, and the others bury you in false alarms. zeroday takes two steps instead:
+Most scanners make you choose. Some only report what they are sure of, and miss bugs. Others report everything, and bury you in false alarms. zeroday takes two steps instead:
 
-1. **Fast rules report anything suspicious.** They follow data through the whole project, such as from a web request to a SQL query.
-2. **A small AI model looks for the false alarms.** It answers a yes or no question about the code. For 15 projects with 3.9 million lines, that cost 1.4 cents.
+1. **Fast rules report anything suspicious.** They can follow data through the whole project, such as from a web request to a SQL query.
+2. **A small AI model looks for the false alarms.** It reads the code around a report, if that is not too long, and answers a yes or no question. For 15 projects with 3.9 million lines, that cost 1.4 cents.
 
 It is worth a try if one of these sounds familiar:
 
@@ -13,7 +13,7 @@ It is worth a try if one of these sounds familiar:
 - **AI writes some of your code**, and it may never have read those rules.
 - **You fixed a security bug**, and don't want it to come back in another place.
 
-Your AI agent writes each rule as a few lines of Rust. A pull request that breaks one fails:
+Your AI agent can write these rules for you. Many are only a few lines of Rust, in a list like this one. If a pull request breaks a rule, its check fails:
 
 ```rust,no_run
 use zeroday::plugins;
@@ -32,7 +32,7 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-Do you use Semgrep or Aikido? Keep it, and add zeroday on top. It is an early version and only reads Rust.
+Do you use Semgrep or Aikido? Keep it, and add zeroday on top. zeroday is an early version, and it only understands Rust.
 
 ## Tested on 15 real bugs
 
@@ -63,8 +63,8 @@ We took 15 public security bugs in Rust projects and scanned the code from befor
 
 Good to know:
 
-- **The project rules are small and exact.** Each has about 30 lines at most and points at 7 places or fewer. We wrote them after we knew the fix, like you would after fixing a bug.
-- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix. In a large project, the way of the data is often too long for the AI model, so you still get a long list.
+- **The project rules are small and exact.** Each has about 30 lines at most, and reports 7 places at most. We wrote them after we knew the fix, like you would after fixing a bug.
+- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix. In a large project, the path that the data takes is often too long to send to the AI model. Those reports stay on the list, so it can be long.
 - **Semgrep's free rules and CodeQL found none of the 15.** This isn't a ranking. Semgrep has no free rules for these kinds of bugs in Rust, and both can run your own rules too. We only wrote some for zeroday.
 - **These results are from the newest code.** The last release has fewer rules.
 
@@ -124,7 +124,7 @@ With `v0.1.0-alpha.1`, old issues fail a pull request too. So first remove the r
 </p>
 
 - **You can test a rule on your past.** It should report the code from before a fix, and be quiet after it.
-- **The AI model finds nothing itself.** It only clears false alarms. Until you decide to trust a new rule, what the model would clear is marked for review.
+- **The AI model finds nothing itself.** It only clears false alarms. What it would clear is only marked for review until you decide to trust a rule, and also if the answer depends on a function that the model did not see.
 - **A scan sends nothing** unless you add a key from [OpenRouter](https://openrouter.ai). Then it sends the functions around a suspicious line, and hides what looks like a password. [What is sent exactly](docs/results.md#what-leaves-your-machine)
 - **It never changes your code.** You get one JSON file for each issue, and your AI agent can fix it from there.
 
