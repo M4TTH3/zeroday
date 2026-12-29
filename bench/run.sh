@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # run.sh TOOL [PROJECT..]: scans both versions of each project with one tool.
+# VERSIONS=before skips the version with the fix. If a tool misses the bug, that one tells us
+# nothing. LIMIT is the longest time for the queries of CodeQL, one hour if you don't say.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 tool=$1
 shift
-projects=${*:-$(jq -r '.[].name' "$here/bugs.json")}
+# Not every project has a rule of its own.
+projects=${*:-$(jq -r --arg tool "$tool" \
+  '.[] | select($tool != "rules" or .rule) | .name' "$here/bugs.json")}
 
 run_zeroday() {
   timed scan offline "$dir/tools/zeroday" scan "$1" --out "$2" --no-triage
@@ -20,13 +24,15 @@ run_semgrep() {
     --config "$dir/semgrep-rules/default.registry.yaml" --include '*.rs' --json -o "$2.json" "$1"
 }
 run_codeql() {
-  local q=$dir/tools/codeql/codeql db
+  local q=$dir/tools/codeql/codeql db folder
   db=$dir/db/codeql/$(basename "$2")
+  # Not every project has its Rust code at the top.
+  folder=$(jq -r --arg name "$name" '.[] | select(.name == $name) | .folder // "."' "$here/bugs.json")
   # Only this step has a network.
-  timed fetch online cargo fetch --manifest-path "$1/Cargo.toml" &&
+  timed fetch online cargo fetch --manifest-path "$1/$folder/Cargo.toml" &&
     timed read offline "$q" database create "$db" --overwrite --language=rust --build-mode=none \
       --source-root="$1" --threads=8 --ram=7000 &&
-    timed scan offline "$q" database analyze "$db" \
+    timed scan offline timeout "${LIMIT:-1h}" "$q" database analyze "$db" \
       codeql/rust-queries:codeql-suites/rust-security-extended.qls --format=sarif-latest \
       --output="$2.sarif" --threads=8 --ram=7000 --no-print-diagnostics-summary
 }
@@ -41,7 +47,7 @@ timed() {
 
 mkdir -p "$dir/out/$tool/log"
 for name in $projects; do
-  for version in before after; do
+  for version in ${VERSIONS:-before after}; do
     id=$name-$version
     out=$dir/out/$tool/$id
     log=$dir/out/$tool/log/$id

@@ -13,6 +13,7 @@ mod ignore;
 mod index;
 mod output;
 mod questions;
+mod real_bugs;
 mod rules;
 mod support;
 mod taint;

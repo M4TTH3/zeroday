@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+bench-rules.workspace = true
 zeroday.workspace = true
 
 [dev-dependencies]

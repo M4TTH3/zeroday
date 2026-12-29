@@ -95,10 +95,15 @@ def codeql(run):
 
 
 def lines_of(source, bug):
-    """Each line of the functions with the bug, with its file."""
+    """Each line of the functions with the bug, with its file. Every line, if it names no function."""
     found = set()
     for file, functions in bug["places"].items():
+        # A fix can add a file.
+        if not (source / file).is_file():
+            continue
         text = (source / file).read_text().split("\n")
+        if not functions:
+            found.update((file, at) for at in range(1, len(text) + 1))
         for number, line in enumerate(text):
             name = re.match(r"(\s*).*\bfn (\w+)", line)
             if name and name[2] in functions:
@@ -135,7 +140,9 @@ def main():
             verdict = "not run"
             if "before" in there:
                 verdict = "found" if there["before"] else "missed"
-            if verdict == "found" and there.get("after"):
+            if verdict == "found" and "after" not in there:
+                verdict = "found, but nobody scanned the fix"
+            elif verdict == "found" and there["after"]:
                 verdict = "found, still there after the fix"
             print(f"{tool.__name__:8} {bug['set']:6} {bug['name']:10} {verdict}")
             for line in row:

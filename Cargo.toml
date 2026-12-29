@@ -11,6 +11,7 @@ repository = "https://github.com/M4TTH3/zeroday"
 publish = false
 
 [workspace.dependencies]
+bench-rules = { path = "bench/rules" }
 zeroday = { path = "crates/zeroday" }
 zeroday-ast = { path = "crates/zeroday-ast" }
 zeroday-flow = { path = "crates/zeroday-flow" }

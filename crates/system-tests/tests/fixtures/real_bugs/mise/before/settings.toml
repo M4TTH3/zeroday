@@ -1,0 +1,11 @@
+[color]
+default = true
+description = "Use colors."
+env = "MISE_COLOR"
+type = "Bool"
+
+[unix_default_file_shell_args] # expect: mise
+default = "sh"
+description = "The shell that runs files."
+env = "MISE_UNIX_DEFAULT_FILE_SHELL_ARGS"
+type = "String"

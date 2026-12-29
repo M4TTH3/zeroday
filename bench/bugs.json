@@ -15,7 +15,8 @@
       ]
     },
     "through": "compute_filters_string",
-    "what": "The relation types that a caller passes in become part of the SQL text. The input is a parameter of a library, not a web request."
+    "what": "The relation types that a caller passes in become part of the SQL text. The input is a parameter of a library, not a web request.",
+    "rule": true
   },
   {
     "name": "atomic",
@@ -166,7 +167,8 @@
       "settings.toml": []
     },
     "through": "shell_args",
-    "what": "Four settings choose the shell that runs, but have no `global_only = true`. So a project that nobody trusts can change them. The mistake is not in Rust code."
+    "what": "Four settings choose the shell that runs, but have no `global_only = true`. So a project that nobody trusts can change them. The mistake is not in Rust code.",
+    "rule": true
   },
   {
     "name": "uv",
@@ -206,7 +208,8 @@
       ]
     },
     "through": "resource_metadata_url",
-    "what": "A server names an address in a header, and the client asks that address without a check."
+    "what": "A server names an address in a header, and the client asks that address without a check.",
+    "rule": true
   },
   {
     "name": "mistralrs",
@@ -223,6 +226,11 @@
       "mistralrs-server-core/src/util.rs": [
         "parse_image_url",
         "parse_audio_url"
+      ],
+      "mistralrs-server-core/src/media_source.rs": [
+        "load_media_source",
+        "load_media_url",
+        "read_local_file_limited"
       ]
     },
     "through": "url_unparsed",
@@ -238,13 +246,15 @@
     ],
     "before": "88ac9948d7d37995edbb2f6d36913436626c39e1^",
     "after": "88ac9948d7d37995edbb2f6d36913436626c39e1",
+    "folder": "runtime/rust",
     "places": {
       "runtime/rust/prompty/src/loader/resolve.rs": [
         "resolve_file"
       ]
     },
     "through": "relative_path",
-    "what": "A prompt file can include any other file. The input is a file that a caller of the library loads."
+    "what": "A prompt file can include any other file. The input is a file that a caller of the library loads.",
+    "rule": true
   },
   {
     "name": "coreutils",
@@ -281,6 +291,7 @@
       ]
     },
     "through": "attempt.url()",
-    "what": "The check of a redirect forgets the port, so a rule that forbids one port does nothing."
+    "what": "The check of a redirect forgets the port, so a rule that forbids one port does nothing.",
+    "rule": true
   }
 ]

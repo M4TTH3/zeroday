@@ -35,6 +35,8 @@ A missing issue fails the test, and so does one without a note. A `// route: sql
 UPDATE_SNAPSHOTS=1 cargo test output_format
 ```
 
+The folder `real_bugs` has small versions of real bugs, from before and after their fix. If a large project shows a mistake in zeroday, write a small version of it there and work with that, because the project itself takes long to scan.
+
 To teach zeroday a new library, add its functions to `crates/zeroday-flow/src/library.rs`.
 
 To see how long following data takes, scan a large project with rules that follow far more than usual, one speed at a time:
