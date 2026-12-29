@@ -34,7 +34,8 @@ def row: "| \(.status) | \(.rule) | [\(path_in_repo | for_table):\(.line)](\(lin
 def table: "| Status | Rule | Where | What |\n|---|---|---|---|", list(50; row);
 
 $manifest[0].new_since as $since
-| map(select(.status != "dismissed" and .status != "ignored"))
+# Nobody has to look at the others.
+| map(select(.status | IN("open", "needs_review", "untriaged")))
 | sort_by((fails | not), .path, .line)
 | if $for == "log" then
     # GitHub only shows ten of each.
@@ -46,7 +47,9 @@ $manifest[0].new_since as $since
   else
     "## zeroday\n",
     "Files scanned: \($manifest[0].files_scanned). Issues: \(length)\(
-      if $since then ", \($since.issues) of them new since \($since.commit[:7])" else "" end).\n",
+      if $since then ", \($since.issues) of them new since \($since.commit[:7])" else "" end)\(
+      if $manifest[0].counts.unlikely > 0 then
+        ". Probably wrong, and only in the results: \($manifest[0].counts.unlikely)" else "" end).\n",
     (map(select(is_old | not)) | if length > 0 then table else empty end),
     (map(select(is_old)) | if length > 0 then
       "\n<details><summary>Issues that were there before: \(length)</summary>\n", table, "\n</details>"

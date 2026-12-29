@@ -19,6 +19,10 @@ pub struct Comparison {
     pub new: Vec<Issue>,
     /// How many are the same in both.
     pub same: usize,
+    /// How many are `unlikely` before and after the fix. Nobody looks at those.
+    pub unlikely: (usize, usize),
+    /// Whether some are `unlikely` that were not there before. The bug could be one of them.
+    pub has_moved: bool,
     /// Why some questions have no answer.
     pub failure: Option<String>,
     /// What could not be checked in one of the versions.
@@ -32,12 +36,12 @@ pub struct Comparison {
 impl Comparison {
     /// Whether the rule found the bug and is quiet about the fix.
     pub fn is_good(&self) -> bool {
-        !self.gone.is_empty() && self.new.is_empty()
+        !self.gone.is_empty() && self.new.is_empty() && !self.has_moved
     }
 }
 
 /// Compares what a rule finds in two versions of the code. What the AI model
-/// dismisses does not count, even for a rule on trial.
+/// dismisses or calls `unlikely` does not count, even for a rule on trial.
 pub fn compare(
     rule: Rule,
     before: &dyn Source,
@@ -64,8 +68,16 @@ pub fn compare(
     let rule_crashed = before.rule_crashed || after.rule_crashed;
     let problems = before.problems.into_iter().chain(after.problems).collect();
     let failure = before.questions.failure.or(after.questions.failure);
+    // The bug is not gone if there are only more steps to it now.
+    let unlikely = |issues: &[Issue]| -> HashSet<String> {
+        let unlikely = issues.iter().filter(|i| i.status == Status::Unlikely);
+        unlikely.map(|i| i.id.clone()).collect()
+    };
+    let (was_unlikely, is_unlikely) = (unlikely(&before.issues), unlikely(&after.issues));
+    let all_before: HashSet<String> = before.issues.iter().map(|i| i.id.clone()).collect();
+    let has_moved = !is_unlikely.is_subset(&all_before);
     let count = |issues: Vec<Issue>| -> Vec<Issue> {
-        let counts = |issue: &Issue| issue.status != Status::Dismissed;
+        let counts = |issue: &Issue| !issue.status.is_settled();
         issues.into_iter().filter(counts).collect()
     };
     let (before, after) = (count(before.issues), count(after.issues));
@@ -76,10 +88,12 @@ pub fn compare(
     Ok(Comparison {
         gone: before
             .into_iter()
-            .filter(|i| !now.contains(&i.id))
+            .filter(|i| !now.contains(&i.id) && !is_unlikely.contains(&i.id))
             .collect(),
         new: after.into_iter().filter(|i| !old.contains(&i.id)).collect(),
         same,
+        unlikely: (was_unlikely.len(), is_unlikely.len()),
+        has_moved,
         failure,
         problems,
         is_less_checked,

@@ -100,8 +100,9 @@ const MAX_HITS: usize = 1_000;
 /// How many traces one function can have. Real ones have up to 100,000.
 const MAX_TRACES: usize = 500_000;
 
-/// How many steps a trace can have. The middle of a longer one is left out.
-const MAX_DEPTH: u32 = 200;
+/// How many steps a trace can have. The middle of a longer one is left out. A rule can ask
+/// for routes with 200 lines, and several steps can be on one line.
+const MAX_DEPTH: u32 = 800;
 
 /// The number of a [`Trace`].
 type TraceId = u32;
@@ -114,6 +115,8 @@ struct Trace {
     inside: Option<Trail>,
     /// How many are before it.
     depth: u32,
+    /// How many steps that are, with everything in the functions that were called.
+    length: usize,
     /// The trails inside called functions that data took so far, by
     /// [`Trail::id`].
     through: Rc<BTreeSet<usize>>,
@@ -148,7 +151,7 @@ pub struct Follower<'a> {
     inputs: &'a FixedInputs,
     lookup: &'a Lookup<'a>,
     traces: Vec<Trace>,
-    /// The trace each step made for a mark the first time. In
+    /// The best trace that each step made for a mark. In
     /// `for w in words { q = format!("{q}{w}") }` the second round uses it again,
     /// so the loop is on the route only once.
     first: HashMap<(StepId, Var, Mark), TraceId>,
@@ -298,6 +301,27 @@ impl<'a> Follower<'a> {
         Trail::new(steps)
     }
 
+    /// Two traces lead to the same place, and this gives the one to keep.
+    fn better(&mut self, known: TraceId, new: TraceId) -> TraceId {
+        let length = |id: TraceId| self.traces[id as usize].length;
+        let (kept, other) = match is_better(length(new), length(known)) {
+            true => (new, known),
+            false => (known, new),
+        };
+        self.meet(kept, other);
+        self.replace(known, kept);
+        kept
+    }
+
+    /// If `kept` is there instead of `known`, it also has to say if there were others.
+    fn replace(&mut self, known: TraceId, kept: TraceId) {
+        let get = |id: TraceId| &self.traces[id as usize];
+        let mut way = std::iter::successors(Some(known), |&id| get(id).before);
+        if kept != known && way.any(|id| get(id).stop.has_others) {
+            self.traces[kept as usize].stop.has_others = true;
+        }
+    }
+
     /// Two traces lead to the same place, and only `kept` will be shown. If the
     /// other one goes through more functions, nobody would see them.
     fn meet(&mut self, kept: TraceId, other: TraceId) {
@@ -342,8 +366,8 @@ impl<'a> Follower<'a> {
         let mut found = Marks::new();
         for (mark, trace) in marks {
             if let Some(mark) = mark.read(part, self.fields()) {
-                let kept = *found.entry(mark).or_insert(trace);
-                self.meet(kept, trace);
+                let kept = found.entry(mark).or_insert(trace);
+                *kept = self.better(*kept, trace);
             }
         }
         found
@@ -360,8 +384,8 @@ impl<'a> Follower<'a> {
 
     fn merge(&mut self, into: &mut Marks, other: &Marks) {
         for (&mark, &trace) in other {
-            let kept = *into.entry(mark).or_insert(trace);
-            self.meet(kept, trace);
+            let kept = into.entry(mark).or_insert(trace);
+            *kept = self.better(*kept, trace);
         }
     }
 
@@ -483,8 +507,16 @@ impl<'a> Follower<'a> {
     /// Adds a mark, and says whether it is new.
     fn put(&mut self, fact: &mut Fact, var: Var, mark: Mark, trace: TraceId) -> bool {
         match fact.marks.put(var, mark, trace, self.fields()) {
-            Some(kept) => {
-                self.meet(kept, trace);
+            // The known way is for more than this part, which the new one says nothing about.
+            Some((known, before)) if known != mark => {
+                self.meet(before, trace);
+                false
+            }
+            Some((_, before)) => {
+                let kept = self.better(before, trace);
+                if kept != before {
+                    fact.marks.set(var, mark, kept);
+                }
                 false
             }
             None => true,
@@ -514,7 +546,11 @@ impl<'a> Follower<'a> {
         stop: Stop,
         inside: Option<&Trail>,
     ) -> TraceId {
-        if let Some(&known) = self.first.get(&(step, var, mark)) {
+        let known = self.first.get(&(step, var, mark)).copied();
+        let length = self.length_with(before, inside);
+        if let Some(known) = known
+            && !is_better(length, self.traces[known as usize].length)
+        {
             if let Some(before) = before {
                 self.meet(known, before);
             }
@@ -522,8 +558,21 @@ impl<'a> Follower<'a> {
             return known;
         }
         let new = self.new_trace(before, stop, inside);
+        if let Some(known) = known {
+            self.meet(new, known);
+            self.replace(known, new);
+        }
         self.first.insert((step, var, mark), new);
         new
+    }
+
+    /// How long a trace is with one more step.
+    fn length_with(&self, before: Option<TraceId>, inside: Option<&Trail>) -> usize {
+        let before = before.map_or(0, |id| self.traces[id as usize].length);
+        // A trail can be so long that nobody can count it.
+        before
+            .saturating_add(inside.map_or(0, Trail::len))
+            .saturating_add(1)
     }
 
     fn new_trace(
@@ -559,6 +608,7 @@ impl<'a> Follower<'a> {
             before,
             inside: inside.cloned(),
             depth: before.map_or(0, |id| get(id).depth + 1),
+            length: self.length_with(before, inside),
             through,
         });
         self.traces.len() as TraceId - 1
@@ -595,8 +645,10 @@ impl<'a> Follower<'a> {
         });
         let changes = call.changes.iter().map(|change| change.argument);
         let changes = changes.filter(|number| !site.kept.contains(number));
+        let args: Vec<Marks> = args.collect();
         let given = CallInput {
-            args: args.collect(),
+            lengths: self.lengths(&args),
+            args,
             inputs: fact.known.inputs(self.sites, call),
             closures: &call.closures,
             is_unclear: call.is_unclear,
@@ -617,6 +669,7 @@ impl<'a> Follower<'a> {
         }
         for (kept, other) in came.met {
             self.meet(kept, other);
+            self.replace(other, kept);
         }
         for (marks, sink, trail) in &came.sinks {
             self.reach(id, marks, *sink, Some(trail));
@@ -911,40 +964,71 @@ impl<'a> Follower<'a> {
         }
     }
 
+    fn lengths(&self, args: &[Marks]) -> HashMap<TraceId, usize> {
+        let traces = args.iter().flat_map(Marks::values);
+        traces
+            .map(|&id| (id, self.traces[id as usize].length))
+            .collect()
+    }
+
     /// Marked data gets to a sink. `inside` is how that goes on in the function
     /// that is called.
     fn reach(&mut self, id: StepId, marks: &Marks, sink: Place, inside: Option<&Trail>) {
         for (&Mark { label, from, .. }, &trace) in marks {
-            let hash = self.traces[trace as usize].hash;
-            let key = (self.graph.step(id).node, sink, hash);
-            let known = match label {
+            let way = (trace, inside.cloned());
+            match label {
                 Label::Source => {
-                    let same = self.hits.get(&(id, sink));
-                    let copy = || self.hits.get(&(*self.seen.get(&key)?, sink));
-                    let known = same.or_else(copy);
-                    known.map(|(known, inside)| (*known, inside.as_ref().map(Trail::id)))
+                    let hash = self.traces[trace as usize].hash;
+                    let key = (self.graph.step(id).node, sink, hash);
+                    let known = |id: StepId| Some((id, self.hits.get(&(id, sink))?.clone()));
+                    let known = known(id).or_else(|| known(*self.seen.get(&key)?));
+                    if let Some((at, known)) = known {
+                        self.seen.entry(key).or_insert(at);
+                        if self.is_better_way(&way, &known) {
+                            self.hits.insert((at, sink), way);
+                        }
+                    } else if self.hits.len() == MAX_HITS {
+                        self.is_cut = true;
+                    } else {
+                        self.hits.insert((id, sink), way);
+                        self.seen.insert(key, id);
+                    }
                 }
                 Label::Input(number) => {
                     let mark = Mark::new(Label::Source).inside(from);
-                    let way = Rc::new((id, (trace, inside.cloned())));
-                    let known = self.sinks.put((number, sink), mark, way, self.fields());
-                    let Some(known) = known else {
-                        continue;
-                    };
-                    let (known, inside) = &known.1;
-                    Some((*known, inside.as_ref().map(Trail::id)))
+                    let way = Rc::new((id, way));
+                    let to = (number, sink);
+                    let known = self.sinks.put(to, mark, way.clone(), self.fields());
+                    match known {
+                        None => {}
+                        Some((at, known)) if at != mark => {
+                            let (known, shown) = &known.1;
+                            self.meet(*known, trace);
+                            self.meet_inside(*known, shown.as_ref().map(Trail::id), inside);
+                        }
+                        Some((_, known)) if self.is_better_way(&way.1, &known.1) => {
+                            self.sinks.set(to, mark, way);
+                        }
+                        Some(_) => {}
+                    }
                 }
-            };
-            if let Some((known, shown)) = known {
-                self.meet(known, trace);
-                self.meet_inside(known, shown, inside);
-            } else if self.hits.len() == MAX_HITS {
-                self.is_cut = true;
-            } else {
-                self.hits.insert((id, sink), (trace, inside.cloned()));
-                self.seen.insert(key, id);
             }
         }
+    }
+
+    /// Like [`Follower::better`], for two ways to a sink. Says whether to keep the new one.
+    fn is_better_way(&mut self, new: &Reached, known: &Reached) -> bool {
+        let inside = |(_, inside): &Reached| inside.as_ref().map_or(0, Trail::len);
+        let length = |way: &Reached| {
+            self.length_with(Some(way.0), None)
+                .saturating_add(inside(way))
+        };
+        let is_new = is_better(length(new), length(known));
+        let (kept, other) = if is_new { (new, known) } else { (known, new) };
+        self.meet(kept.0, other.0);
+        self.replace(known.0, kept.0);
+        self.meet_inside(kept.0, kept.1.as_ref().map(Trail::id), other.1.as_ref());
+        is_new
     }
 
     /// Whether a test is about what a check says. `is_allowed(x)?` can also have
@@ -989,6 +1073,8 @@ impl<'a> Follower<'a> {
 /// What goes into one call.
 struct CallInput<'a> {
     args: Vec<Marks>,
+    /// How long each trace in there is.
+    lengths: HashMap<TraceId, usize>,
     inputs: FixedInputs,
     closures: &'a [usize],
     is_unclear: bool,
@@ -1063,8 +1149,7 @@ impl<'a> CallOutput<'a> {
     /// The arguments `from` reach the result, and any argument that the call can
     /// change.
     fn add(&mut self, given: &CallInput, from: &[usize], shown: Option<Stop>) {
-        // For each mark, the first two arguments that have it. One of them is
-        // not the argument that is changed.
+        // For each mark, the arguments that have it, with the best trace first.
         let mut holders: BTreeMap<Mark, Vec<(usize, TraceId)>> = BTreeMap::new();
         for &number in from {
             for (&mark, &trace) in given.args.get(number).into_iter().flatten() {
@@ -1072,14 +1157,17 @@ impl<'a> CallOutput<'a> {
                     true => mark,
                     false => mark.vague(),
                 };
-                let holders = holders.entry(mark).or_default();
-                if let Some(&(_, first)) = holders.first() {
-                    self.met.push((first, trace));
-                }
-                if holders.len() < 2 {
-                    holders.push((number, trace));
-                }
+                let all = holders.entry(mark).or_default();
+                let length = |trace: TraceId| given.lengths[&trace];
+                let first = all.first().map(|&(_, first)| first);
+                let is_first = first.is_some_and(|first| is_better(length(trace), length(first)));
+                let at = if is_first { 0 } else { all.len() };
+                all.insert(at, (number, trace));
             }
+        }
+        for all in holders.values() {
+            let others = all[1..].iter();
+            self.met.extend(others.map(|other| (all[0].1, other.1)));
         }
         let first = holders.iter().map(|(&mark, all)| (mark, all[0].1));
         self.result.push((first.collect(), shown, None));
@@ -1144,6 +1232,17 @@ impl<'a> CallOutput<'a> {
         }
         self.writable.extend(&summary.writable);
     }
+}
+
+/// Which of two ways to the same place to show, by how long they are. Normally that is the
+/// first one, which often has more of what happens to the data. But a short way should not be
+/// hidden behind a very long one, which nobody looks at. In one function, what we show is
+/// mostly not more than `EASY` steps longer than the shortest way.
+fn is_better(new: usize, known: usize) -> bool {
+    /// Everybody can read that many steps.
+    const EASY: usize = 10;
+
+    known > EASY && new < known
 }
 
 fn is_bool(ty: &Type) -> bool {

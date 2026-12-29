@@ -14,7 +14,7 @@ use zeroday_sdk::{Example, FileCx, Findings, Limits, Plugin, ProjectCx, Scope, T
 ///
 /// The other files are still read, so a rule can follow data through them. It only
 /// reports nothing there. [`Decision`](super::Decision) has these two settings
-/// already, and [`leave_out`] is for all rules at once.
+/// already. For all rules at once, there are [`leave_out`] and [`with_limits`].
 ///
 /// You can also tell a rule more about your own code:
 ///
@@ -74,6 +74,19 @@ pub trait Adjust: Plugin + Sized {
     ) -> Adjusted<Self> {
         Adjusted::new(self).with_taint(change)
     }
+
+    /// Changes when an issue is dismissed, `open` or `unlikely`, and how much code the AI
+    /// model sees. `change` gets the [`Limits`] of the rule and gives back the new ones.
+    /// The manifest lists them.
+    ///
+    /// ```
+    /// use zeroday::rules::{Adjust, SqlInjection};
+    ///
+    /// let rule = SqlInjection.with_limits(|limits| limits.max_steps(80).dismiss_at(0.9));
+    /// ```
+    fn with_limits(self, change: impl FnOnce(Limits) -> Limits) -> Adjusted<Self> {
+        Adjusted::new(self).with_limits(change)
+    }
 }
 
 impl<P: Plugin> Adjust for P {}
@@ -103,19 +116,44 @@ pub fn leave_out(files: &'static str, rules: Vec<Box<dyn Plugin>>) -> Vec<Box<dy
     left
 }
 
+/// Changes the limits of all rules, like [`Adjust::with_limits`]. This comes after what a rule
+/// changed itself.
+///
+/// ```no_run
+/// use zeroday::plugins;
+/// use zeroday::rules::{PathTraversal, SqlInjection, with_limits};
+///
+/// fn main() -> std::process::ExitCode {
+///     let rules = plugins![PathTraversal, SqlInjection];
+///     zeroday::run(with_limits(|limits| limits.max_steps(80), rules))
+/// }
+/// ```
+pub fn with_limits(
+    change: impl Fn(Limits) -> Limits,
+    rules: Vec<Box<dyn Plugin>>,
+) -> Vec<Box<dyn Plugin>> {
+    let mut limited = Vec::new();
+    for rule in rules {
+        limited.push(Box::new(rule.with_limits(&change)) as Box<dyn Plugin>);
+    }
+    limited
+}
+
 /// A rule with some changes. Comes from [`Adjust`].
 #[must_use]
 pub struct Adjusted<P> {
     rule: P,
+    limits: Limits,
     scope: Scope,
     changes: Vec<Box<Change>>,
 }
 
 type Change = dyn Fn(&ProjectCx, Taint) -> Taint + Send + Sync;
 
-impl<P> Adjusted<P> {
+impl<P: Plugin> Adjusted<P> {
     fn new(rule: P) -> Self {
         Adjusted {
+            limits: rule.limits(),
             rule,
             scope: Scope::default(),
             changes: Vec::new(),
@@ -150,6 +188,12 @@ impl<P> Adjusted<P> {
         change: impl Fn(&ProjectCx, Taint) -> Taint + Send + Sync + 'static,
     ) -> Self {
         self.changes.push(Box::new(change));
+        self
+    }
+
+    /// See [`Adjust::with_limits`].
+    pub fn with_limits(mut self, change: impl FnOnce(Limits) -> Limits) -> Self {
+        self.limits = change(self.limits);
         self
     }
 }
@@ -190,7 +234,7 @@ impl<P: Plugin> Plugin for Adjusted<P> {
     }
 
     fn limits(&self) -> Limits {
-        self.rule.limits()
+        self.limits
     }
 
     fn trust(&self) -> Trust {

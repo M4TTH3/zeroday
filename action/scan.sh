@@ -81,12 +81,14 @@ if ! prefix="$(git -C "$FOLDER" rev-parse --show-prefix 2>/dev/null)"; then
   prefix="$(cd "$FOLDER" && pwd)/"
   prefix="${prefix#"$PWD/"}"
 fi
+# What the AI model saw is long, and not needed here.
+issues="$(mktemp)"
+find "$results/issues" -name '*.json' -exec jq --compact-output 'del(.evidence, .route)' {} + >"$issues"
 report() {
-  find "$results/issues" -name '*.json' -exec cat {} + |
-    jq --slurp --raw-output --from-file "$GITHUB_ACTION_PATH/action/report.jq" \
-      --slurpfile manifest "$manifest" --arg for "$1" --arg prefix "$prefix" \
-      --arg fail_on "$FAIL_ON" --argjson cannot_ask "$cannot_ask" \
-      --arg code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
+  jq --slurp --raw-output --from-file "$GITHUB_ACTION_PATH/action/report.jq" \
+    --slurpfile manifest "$manifest" --arg for "$1" --arg prefix "$prefix" \
+    --arg fail_on "$FAIL_ON" --argjson cannot_ask "$cannot_ask" \
+    --arg code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA" "$issues"
 }
 report log
 report summary >>"$GITHUB_STEP_SUMMARY"

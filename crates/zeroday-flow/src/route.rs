@@ -46,6 +46,9 @@ pub struct Route {
     /// If the sink is in a function that was called, the call that leads there.
     /// For `save(&form.name)` that is `save(..)`.
     pub entry: Option<Place>,
+    /// Whether it has more stops than allowed, so that some were left out. Stops can also be
+    /// missing for another reason, if it goes through the same lines very often.
+    pub is_long: bool,
     /// How many longer ways lead from the same source to the same sink. Only the last
     /// one that is shown has this number.
     pub more_ways: usize,
@@ -82,13 +85,6 @@ impl Drop for Steps {
     }
 }
 
-/// How long a route can be. The middle of a longer one is left out.
-const MAX_STOPS: usize = 50;
-
-/// How many stops to look at, half of them from each end. Several can be on one
-/// line.
-const MAX_LOOKED_AT: usize = 4 * MAX_STOPS;
-
 impl Trail {
     pub fn new(steps: Vec<(Stop, Option<Trail>)>) -> Self {
         let inside = steps.iter().filter_map(|(_, inside)| inside.as_ref());
@@ -123,28 +119,33 @@ impl Trail {
         Arc::as_ptr(&self.0).addr()
     }
 
-    /// The whole route, with only its ends if it is very long.
-    pub fn route(&self, project: &Project) -> Route {
+    /// The whole route, with only its ends if it has more than `max_steps`.
+    pub fn route(&self, project: &Project, max_steps: usize) -> Route {
         let last = self.0.all.last();
         let call = last.filter(|(_, inside)| inside.is_some());
+        let (stops, is_long) = self.stops(project, max_steps);
         Route {
-            stops: self.stops(project),
+            stops,
             entry: call.map(|(stop, _)| stop.place),
+            is_long,
             more_ways: 0,
             is_extra: false,
         }
     }
 
-    fn stops(&self, project: &Project) -> Vec<Stop> {
+    /// The stops, and whether some are missing because there are more than `max_steps`.
+    fn stops(&self, project: &Project, max_steps: usize) -> (Vec<Stop>, bool) {
+        // How many to look at, half of them from each end. Several can be on one line.
+        let most = 4 * max_steps;
         let mut route = Builder {
             project,
             stops: Vec::new(),
         };
-        let mut all = self.one_end(false);
-        if all.len() > MAX_LOOKED_AT {
-            all.truncate(MAX_LOOKED_AT / 2);
-            let mut end = self.one_end(true);
-            end.truncate(MAX_LOOKED_AT / 2);
+        let mut all = self.one_end(false, most);
+        if all.len() > most {
+            all.truncate(most / 2);
+            let mut end = self.one_end(true, most);
+            end.truncate(most / 2);
             end.reverse();
             end[0].is_after_gap = true;
             all.extend(end);
@@ -152,12 +153,12 @@ impl Trail {
         let last = all.pop();
         all.into_iter().for_each(|stop| route.add(stop));
         last.into_iter().for_each(|stop| route.end_at(stop));
-        route.finish()
+        route.finish(max_steps)
     }
 
-    /// The first stops, or the last ones from the end back. One more than allowed
-    /// is enough to notice.
-    fn one_end(&self, is_backwards: bool) -> Vec<Stop> {
+    /// The first stops, or the last ones from the end back. One more than `most` is
+    /// enough to notice.
+    fn one_end(&self, is_backwards: bool, most: usize) -> Vec<Stop> {
         enum Part<'a> {
             Stop(Stop),
             Trail(&'a Trail),
@@ -165,7 +166,7 @@ impl Trail {
         let mut found = Vec::new();
         let mut todo = vec![Part::Trail(self)];
         while let Some(part) = todo.pop()
-            && found.len() <= MAX_LOOKED_AT
+            && found.len() <= most
         {
             match part {
                 Part::Stop(stop) => found.push(stop),
@@ -218,13 +219,14 @@ impl Builder<'_> {
         self.stops.push(stop);
     }
 
-    fn finish(mut self) -> Vec<Stop> {
-        if self.stops.len() > MAX_STOPS {
-            let half = MAX_STOPS / 2;
+    fn finish(mut self, max_steps: usize) -> (Vec<Stop>, bool) {
+        let is_long = self.stops.len() > max_steps;
+        if is_long {
+            let half = max_steps / 2;
             self.stops.drain(half..self.stops.len() - half);
             self.stops[half].is_after_gap = true;
         }
-        self.stops
+        (self.stops, is_long)
     }
 
     /// A stop on the same line that this one is a part of, or the other way

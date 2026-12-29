@@ -179,7 +179,7 @@ struct Uses<'a> {
     shown: &'a [Place],
     /// The part of it that can lead to `item`.
     callers: &'a [Place],
-    /// Whether each of `callers` leads to the one before it.
+    /// Whether `callers` are the functions that were on the route before this one.
     is_route: bool,
     item: Place,
     is_example: bool,

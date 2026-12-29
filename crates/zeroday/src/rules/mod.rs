@@ -16,7 +16,7 @@ mod request;
 mod sql;
 mod unwrap;
 
-pub use adjust::{Adjust, Adjusted, leave_out};
+pub use adjust::{Adjust, Adjusted, leave_out, with_limits};
 pub use archive::ArchivePath;
 pub use command::CommandInjection;
 pub use decision::{Decision, Syntax};

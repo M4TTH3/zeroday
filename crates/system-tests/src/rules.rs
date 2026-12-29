@@ -49,6 +49,23 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Sql("sql-precise", Taint::precise),
         Sql("sql-check", |sql| sql.trusted_check("crate::is_allowed")),
         TrustedSql,
+        Renamed(
+            "sql-list-adjusted",
+            TrustedSql
+                .with_limits(|limits| { limits.max_steps(120).max_functions(1).unlikely_at(0.9) })
+        ),
+        Renamed(
+            "sql-list-two-steps",
+            TrustedSql.with_limits(|limits| limits.max_steps(2))
+        ),
+        Renamed(
+            "sql-list-short",
+            TrustedSql.with_limits(|limits| limits.max_characters(10_000))
+        ),
+        Renamed(
+            "too-many-steps",
+            TrustedSql.with_limits(|limits| limits.max_steps(201))
+        ),
         OwnNames,
         Handlers("own-data").with_taint(|_, taint| {
             taint
@@ -73,6 +90,8 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Busy("busy-precise", Taint::precise),
         UnwrapInTests("unwrap-in-tests"),
         RawQuery,
+        ReachesBoom,
+        OncePerPlace,
         StripeInPayments,
         Decision::new("layers", "handlers must go through a service")
             .why("docs/decisions/007-layers.md")
@@ -129,7 +148,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         ),
         OneExample(
             "long-example",
-            format!("fn f() {{ a.unwrap(); {} }}", "b.go();".repeat(3_000))
+            format!("fn f() {{ a.unwrap(); {} }}", "b.go();".repeat(8_000))
         ),
     ];
     let snippets = Snippets::all().into_iter();
@@ -270,6 +289,71 @@ impl Plugin for TrustedSql {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         rules::SqlInjection.check_project(cx, out);
+    }
+}
+
+/// Reports each place once, with every route that leads there.
+struct OncePerPlace;
+
+impl Plugin for OncePerPlace {
+    fn id(&self) -> &'static str {
+        "once-per-place"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let sql = Taint::new()
+            .source(web_request_params())
+            .sink(call("sqlx::query").arg(0));
+        let routes = cx.taint(sql);
+        if let Some(first) = routes.first() {
+            let finding = out.report(first.sink(), "a request is in this query");
+            for route in &routes {
+                finding.route(route);
+            }
+        }
+    }
+}
+
+/// A rule with another ID, so that it can run next to the first one.
+struct Renamed<P>(&'static str, P);
+
+impl<P: Plugin> Plugin for Renamed<P> {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn limits(&self) -> Limits {
+        self.1.limits()
+    }
+
+    fn trust(&self) -> Trust {
+        self.1.trust()
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        self.1.examples()
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        self.1.check_project(cx, out);
+    }
+}
+
+/// Follows calls, and asks a question about them.
+struct ReachesBoom;
+
+impl Plugin for ReachesBoom {
+    fn id(&self) -> &'static str {
+        "reaches-boom"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let functions = cx.files().flat_map(|file| file.functions());
+        let starts = functions.filter(|function| function.name() == "start");
+        for route in starts.filter_map(|start| cx.route_to(start, "crate::boom")) {
+            out.report_route(&route, "this calls boom")
+                .dismiss_if_yes("fine", "Is it fine?");
+        }
     }
 }
 

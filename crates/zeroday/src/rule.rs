@@ -36,12 +36,8 @@ impl<'a> Rule<'a> {
                  start with a dash"
             );
         }
-        if !rule.limits.are_valid() {
-            bail!(
-                "the limits of {id} are not allowed. It has to dismiss at {} to 1, and report \
-                 below that",
-                Limits::LOWEST_DISMISS
-            );
+        if let Some(problem) = rule.limits.problem() {
+            bail!("the limits of {id} are not allowed, because {problem}");
         }
         if rule.trust == Trust::Trusted && rule.bugs().next().is_none() {
             bail!("{id} is trusted, but it has no examples of real bugs");

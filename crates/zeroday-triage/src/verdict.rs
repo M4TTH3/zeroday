@@ -1,4 +1,6 @@
-use serde::Serialize;
+use std::collections::BTreeMap;
+
+use serde::{Serialize, Serializer};
 use zeroday_ast::Place;
 use zeroday_sdk::{Limits, Question, Trust};
 
@@ -17,23 +19,27 @@ pub enum Status {
     /// There was a question about it, but no answer, or the model could not see code that
     /// matters. Treated like `Open`.
     Untriaged,
+    /// The way that the data takes is probably wrong, or it is very long. There can still be a
+    /// bug, but nobody has to look at this first.
+    Unlikely,
     /// Somebody wrote in the code why it is fine.
     Ignored,
 }
 
 impl Status {
     /// Every status.
-    pub const ALL: [Status; 5] = [
+    pub const ALL: [Status; 6] = [
         Status::Open,
         Status::NeedsReview,
         Status::Dismissed,
         Status::Untriaged,
+        Status::Unlikely,
         Status::Ignored,
     ];
 
-    /// Whether nobody has to look at the issue any more.
+    /// Whether nobody has to look at the issue.
     pub fn is_settled(self) -> bool {
-        matches!(self, Status::Dismissed | Status::Ignored)
+        matches!(self, Status::Dismissed | Status::Unlikely | Status::Ignored)
     }
 
     /// The name used in the output.
@@ -43,6 +49,7 @@ impl Status {
             Status::NeedsReview => "needs_review",
             Status::Dismissed => "dismissed",
             Status::Untriaged => "untriaged",
+            Status::Unlikely => "unlikely",
             Status::Ignored => "ignored",
         }
     }
@@ -55,10 +62,42 @@ pub struct Verdict {
     pub status: Status,
     /// The answers that led to it.
     pub answers: Answers,
+    /// How sure the model is that the data never gets to the reported code, from 0 to 1.
+    pub wrong_route: Option<f64>,
     /// What may decide whether the code is safe.
     pub helpers: Vec<HelperInfo>,
     /// The code of those, also if the model did not see it, and all constants that were shown.
     pub code: Vec<Place>,
+    /// What the model gets to see, if there was a question.
+    pub evidence: Option<EvidenceInfo>,
+}
+
+/// What the model gets to see of one finding, so that somebody else can judge it too. It is
+/// also there if nobody answered.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EvidenceInfo {
+    /// The questions of the rule, by name. Those about the route and about helpers are not
+    /// in here.
+    pub questions: BTreeMap<&'static str, &'static str>,
+    /// Each part of the code, by name. Written as lines, which are easier to read in JSON.
+    #[serde(serialize_with = "as_lines")]
+    pub code: BTreeMap<&'static str, String>,
+}
+
+impl EvidenceInfo {
+    /// About how much room the code takes in the results, in bytes. Each line is indented.
+    pub(crate) fn size(&self) -> usize {
+        let size = |text: &String| text.len() + 12 * text.lines().count();
+        self.code.values().map(size).sum()
+    }
+}
+
+fn as_lines<S: Serializer>(
+    code: &BTreeMap<&'static str, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
+    serializer.collect_map(code.iter().map(|(name, text)| (name, lines(text))))
 }
 
 impl Verdict {
@@ -67,8 +106,10 @@ impl Verdict {
         Verdict {
             status,
             answers: Answers::new(),
+            wrong_route: None,
             helpers: Vec::new(),
             code: Vec::new(),
+            evidence: None,
         }
     }
 }
@@ -122,14 +163,14 @@ pub fn keep_strictest(questions: &[Question], answers: &mut Answers, new: &Answe
     }
 }
 
+/// `1.0 - 0.7` is a tiny bit more than 0.3 on a computer.
+pub const CLOSE: f64 = 1e-9;
+
 /// Turns answers into a status.
 ///
 /// A finding is only dismissed if every question says so. If they disagree,
 /// somebody has to look.
 pub fn status(questions: &[Question], answers: &Answers, limits: Limits, trust: Trust) -> Status {
-    /// `1.0 - 0.7` is a tiny bit more than 0.3 on a computer.
-    const CLOSE: f64 = 1e-9;
-
     let mut sureness = Vec::new();
     for question in questions {
         let Some(&yes) = answers.get(question.name()) else {
@@ -141,12 +182,18 @@ pub fn status(questions: &[Question], answers: &Answers, limits: Limits, trust: 
             false => 1.0 - yes,
         });
     }
-    if sureness.iter().all(|&sure| sure >= limits.dismiss - CLOSE) {
+    if sureness
+        .iter()
+        .all(|&sure| sure >= limits.dismiss_at - CLOSE)
+    {
         match trust {
             Trust::Trusted => Status::Dismissed,
             Trust::Trial => Status::NeedsReview,
         }
-    } else if sureness.iter().all(|&sure| sure <= limits.report + CLOSE) {
+    } else if sureness
+        .iter()
+        .all(|&sure| sure <= limits.report_at + CLOSE)
+    {
         Status::Open
     } else {
         Status::NeedsReview

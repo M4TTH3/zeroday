@@ -76,6 +76,9 @@ pub struct Questions {
 #[derive(Debug, Serialize)]
 pub struct RuleInfo {
     id: &'static str,
+    /// With more steps, an issue is `unlikely`. Only for rules that follow data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_steps: Option<usize>,
     /// Only for rules that ask questions.
     #[serde(flatten)]
     triage: Option<RuleTriage>,
@@ -92,6 +95,9 @@ struct RuleTriage {
     trust: &'static str,
     dismiss_at: f64,
     report_at: f64,
+    unlikely_at: f64,
+    max_functions: usize,
+    max_characters: usize,
     /// How many examples of real bugs the rule has.
     bugs_tested: usize,
     /// Questions that no example of a real bug tests. They cannot dismiss.
@@ -108,13 +114,17 @@ impl RuleInfo {
                 Trust::Trial => "trial",
                 Trust::Trusted => "trusted",
             },
-            dismiss_at: rule.limits.dismiss,
-            report_at: rule.limits.report,
+            dismiss_at: rule.limits.dismiss_at,
+            report_at: rule.limits.report_at,
+            unlikely_at: rule.limits.unlikely_at,
+            max_functions: rule.limits.max_functions,
+            max_characters: rule.limits.max_characters,
             bugs_tested: rule.bugs().count(),
             untested_questions: asked.iter().flat_map(|f| rule.untested(f)).collect(),
         };
         RuleInfo {
             id: rule.id,
+            max_steps: notes.follows_data.then_some(rule.limits.max_steps),
             triage: (!asked.is_empty() || !rule.examples.is_empty()).then(triage),
             settings: notes.settings.clone(),
             files_left_out: notes.files_left_out,
@@ -149,7 +159,8 @@ impl Report {
 /// How to scan.
 #[derive(Default)]
 pub struct Options<'a> {
-    /// Without this, findings with questions are `untriaged`.
+    /// Without this, findings with questions are `untriaged`, or `unlikely` if the route is
+    /// too long.
     pub triage: Option<Triage<'a>>,
     /// Knows what methods are, also where nobody wrote down the type.
     /// There can be one for each set of features.
@@ -328,10 +339,9 @@ impl Found<'_, '_> {
             false => vec![None; findings.len()],
         };
 
-        let opinions = triaged.verdicts.iter().cloned().zip(comments);
         let mut seen = seen(&sources, findings);
         add_helpers(&sources, &mut seen, &triaged.verdicts);
-        let opinions = opinions.zip(seen);
+        let opinions = triaged.verdicts.into_iter().zip(comments).zip(seen);
         let opinions = opinions.map(|((verdict, comment), seen)| Opinion {
             verdict,
             comment,
@@ -344,6 +354,7 @@ impl Found<'_, '_> {
         }
         problems.extend(texts.problems());
         problems.extend(too_long(&cases, &triaged.too_long));
+        problems.extend(without_evidence(triaged.without_evidence));
         problems.extend(rule_problems(rules, &outcome.notes));
         let hints = hints(rules, &outcome.notes);
         problems.extend(hints.iter().cloned());
@@ -458,6 +469,11 @@ fn functions_on(lines: &BTreeSet<usize>) -> String {
     };
     let lines = lines.iter().map(|line| format!("line {line}")).collect();
     format!("the {what} on {}", list(lines))
+}
+
+fn without_evidence(count: usize) -> Option<Problem> {
+    let what = "issues have no evidence in their file, because there would be too much in all";
+    (count > 0).then(|| Problem::anywhere(format!("{count} {what}")))
 }
 
 /// Says where there is too much code to ask about.

@@ -137,7 +137,7 @@ impl FailOn {
         match status {
             Status::Open | Status::Untriaged => true,
             Status::NeedsReview => matches!(self, FailOn::NeedsReview),
-            Status::Dismissed | Status::Ignored => false,
+            Status::Dismissed | Status::Unlikely | Status::Ignored => false,
         }
     }
 }
@@ -282,9 +282,15 @@ fn check_rule(rule: Rule, root: &Path, before: &str, after: &str) -> Result<u8> 
     if result.same > 0 {
         println!("{} in both versions", count(result.same, "issue"));
     }
+    if result.unlikely != (0, 0) {
+        let (before, after) = result.unlikely;
+        println!("Unlikely, so nobody would look at them: {before} before the fix, {after} after");
+    }
     println!(
         "{}",
         match (result.gone.is_empty(), result.new.is_empty()) {
+            (false, true) if result.has_moved =>
+                "The rule finds the bug, but an unlikely issue is new, which can be the same bug",
             (false, true) => "The rule finds the bug, and is quiet about the fix",
             (true, _) => "Nothing that the rule reports went away with the fix",
             (false, false) => "The rule finds the bug, but also reports the fix",

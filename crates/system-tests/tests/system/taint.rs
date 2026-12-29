@@ -352,35 +352,11 @@ fn settings_for_data_that_do_nothing_are_problems() {
         format!(". {setting} in rule own-data-typo matches nothing it could check. Is it a typo?")
     };
     let expected = [
-        typo(r#"cleaned_by("any_of in rules.rs:62")"#),
+        typo(r#"cleaned_by("any_of in rules.rs:79")"#),
         typo(r#"source("crate::User::boi")"#),
         ". with_taint changes nothing in rule no-data, because it follows no data".to_owned(),
     ];
     assert_eq!(scan.problems(), expected);
-}
-
-/// Jev would not see all functions on the way.
-#[test]
-fn a_route_with_a_gap_is_not_asked_about() {
-    let steps: String = (1..100)
-        .map(|n| format!("let a{n} = a{};\n", n - 1))
-        .collect();
-    let code = format!(
-        "use axum::extract::Query;
-        fn f(Query(a0): Query<P>) {{\n{steps}sqlx::query(&a99); }}"
-    );
-    let test = SystemTest::new()
-        .rules(BUILT_IN)
-        .file("src/lib.rs", &code)
-        .jev_answers("fixed_list", 0.95);
-    let issue = &test.scan().issues()[0];
-    assert_eq!(issue["status"], "untriaged");
-    let route = issue["route"].to_string();
-    assert!(
-        route.contains("Some steps before this one are left out."),
-        "{route}"
-    );
-    assert!(test.jev_requests().is_empty());
 }
 
 /// Both ways lead to the same sink, and the route shows one of them.

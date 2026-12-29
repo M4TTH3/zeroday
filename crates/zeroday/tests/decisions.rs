@@ -766,6 +766,25 @@ fn a_circle_in_the_library_and_the_program_is_reported_once() {
 }
 
 #[test]
+fn limits_of_a_rule_can_change() {
+    use zeroday::rules::{Adjust, SqlInjection, Unwrap, with_limits};
+    use zeroday::sdk::{Limits, Plugin};
+
+    let rule = SqlInjection.with_limits(|limits| limits.max_steps(80));
+    let rule = rule
+        .in_files("src")
+        .with_limits(|limits| limits.dismiss_at(0.9));
+    let new = Limits::new().max_steps(80).dismiss_at(0.9);
+    assert_eq!(rule.limits(), new);
+    let rules = with_limits(
+        |limits| limits.max_functions(5),
+        zeroday::plugins![rule, Unwrap],
+    );
+    assert_eq!(rules[0].limits(), new.max_functions(5));
+    assert_eq!(rules[1].limits(), Limits::new().max_functions(5));
+}
+
+#[test]
 fn rules_can_be_for_some_files_only() {
     use zeroday::rules::{Adjust, SqlInjection, Unwrap, leave_out};
 

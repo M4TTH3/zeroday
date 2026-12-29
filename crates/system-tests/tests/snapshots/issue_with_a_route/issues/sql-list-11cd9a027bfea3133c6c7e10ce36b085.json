@@ -1,0 +1,106 @@
+{
+  "id": "sql-list-11cd9a027bfea3133c6c7e10ce36b085",
+  "rule": "sql-list",
+  "message": "text from a request becomes part of a SQL command",
+  "path": "src/lib.rs",
+  "line": 5,
+  "function": "run",
+  "code": "sqlx::query(&format!(\"SELECT {name}\"))",
+  "status": "unlikely",
+  "answers": {
+    "fixed_list": 0.02
+  },
+  "wrong_route": 0.8,
+  "route": [
+    {
+      "path": "src/lib.rs",
+      "line": 2,
+      "code": "Query(p): Query<P>"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 2,
+      "code": "search(&p.name)"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 3,
+      "code": "name: &str"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 3,
+      "code": "let name = name.trim();"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 3,
+      "code": "find(name)"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 4,
+      "code": "name: &str"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 4,
+      "code": "let name = name.to_lowercase();"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 4,
+      "code": "run(&name)"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 5,
+      "code": "name: &str"
+    },
+    {
+      "path": "src/lib.rs",
+      "line": 5,
+      "code": "sqlx::query(&format!(\"SELECT {name}\"))"
+    }
+  ],
+  "evidence": {
+    "questions": {
+      "fixed_list": "Is every value that is placed inside the SQL string either a constant written in the code or checked against a fixed list of allowed values that stops the function when the value is not in the list?"
+    },
+    "code": {
+      "entry": [
+        "search(&p.name)"
+      ],
+      "function": [
+        "fn search(name: &str) {",
+        "    let name = name.trim();",
+        "    find(name);",
+        "}",
+        "fn find(name: &str) {",
+        "    let name = name.to_lowercase();",
+        "    if is_safe(&name) {",
+        "        run(&name);",
+        "    }",
+        "}",
+        "fn run(name: &str) {",
+        "    >>>sqlx::query(&format!(\"SELECT {name}\"))<<<;",
+        "}"
+      ],
+      "matched": [
+        "sqlx::query(&format!(\"SELECT {name}\"))"
+      ],
+      "steps": [
+        "1. in page: Query(p): Query<P>",
+        "2. in page: search(&p.name)",
+        "3. in search: name: &str",
+        "4. in search: let name = name.trim();",
+        "5. in search: find(name)",
+        "6. in find: name: &str",
+        "7. in find: let name = name.to_lowercase();",
+        "8. in find: run(&name)",
+        "9. in run: name: &str",
+        "10. in run: sqlx::query(&format!(\"SELECT {name}\"))"
+      ]
+    }
+  }
+}

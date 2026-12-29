@@ -186,15 +186,20 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
         is_too_much
     }
 
-    /// Adds a mark. If another one already says that, this gives what belongs to it.
-    pub fn put(&mut self, of: K, mark: Mark, value: T, fields: &Fields) -> Option<T> {
+    /// Changes what belongs to a mark.
+    pub fn set(&mut self, of: K, mark: Mark, value: T) {
+        self.0.insert((of, mark), value);
+    }
+
+    /// Adds a mark. If one already says that, this gives that one and what belongs to it.
+    pub fn put(&mut self, of: K, mark: Mark, value: T, fields: &Fields) -> Option<(Mark, T)> {
         /// With more parts from one place, we stop telling them apart. Otherwise there
         /// are as many as pairs of fields.
         const MAX: usize = 20;
 
         // Mostly it is exactly the same one.
         if let Some(known) = self.0.get(&(of, mark)) {
-            return Some(known.clone());
+            return Some((mark, known.clone()));
         }
         let first = Mark::new(mark.label);
         let last = Mark {
@@ -206,7 +211,7 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
         let mut old = Vec::new();
         for (&(_, other), known) in same {
             if other.covers(mark, fields) {
-                return Some(known.clone());
+                return Some((other, known.clone()));
             }
             match mark.covers(other, fields) {
                 true => old.push(other),
@@ -295,7 +300,9 @@ mod tests {
             marks.put(1, mark(Path::WHOLE, Path::WHOLE), 'b', &fields),
             None
         );
-        assert_eq!(marks.put(1, mark(part, part), 'c', &fields), Some('b'));
+        let whole = mark(Path::WHOLE, Path::WHOLE);
+        let known = marks.put(1, mark(part, part), 'c', &fields);
+        assert_eq!(known, Some((whole, 'b')));
         assert_eq!(marks.len(), 1);
         // One part in the whole value is something else.
         assert_eq!(marks.put(1, mark(part, Path::WHOLE), 'd', &fields), None);

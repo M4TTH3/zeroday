@@ -360,7 +360,7 @@ fn too_long_function_is_left_to_a_person() {
     let test = handler();
     let long = GUARDED.replace(
         "    cache",
-        &format!("{}    cache", "    work(1);\n".repeat(2000)),
+        &format!("{}    cache", "    work(1);\n".repeat(5000)),
     );
     test.write("src/handlers/user.rs", &long);
     let scan = test.scan_with(&["--fail-on", "open"]);
@@ -368,7 +368,7 @@ fn too_long_function_is_left_to_a_person() {
     assert_eq!(scan.issues()[0]["status"], "untriaged");
     assert_eq!(
         scan.problems(),
-        ["src/handlers/user.rs has too much code to ask the AI model about line 2005"]
+        ["src/handlers/user.rs has too much code to ask the AI model about line 5005"]
     );
     assert_eq!(test.jev_requests().len(), 0);
 }

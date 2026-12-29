@@ -18,7 +18,8 @@ pub struct FakeJev {
 #[derive(Default)]
 struct State {
     /// A question, a text that has to be in the request, and the answer. For a question
-    /// about a helper, it is the name of that one. For all others the answer is no.
+    /// about a helper, it is the name of that one. For all others, and for the questions
+    /// about a route, the answer is no.
     answers: Vec<(&'static str, &'static str, f64)>,
     /// How many requests it still answers, if it goes down.
     left: Option<usize>,
@@ -97,7 +98,8 @@ impl State {
                     is_it && seen.contains(code)
                 };
                 let known = self.answers.iter().find(fits).map(|(.., answer)| *answer);
-                let answer = known.or(is_about_helper.then_some(0.02));
+                let is_own = is_about_helper || name.starts_with("route_");
+                let answer = known.or(is_own.then_some(0.02));
                 let answer = answer.unwrap_or_else(|| panic!("no answer to {name}"));
                 (name.clone(), json!({ "noul": answer }))
             })

@@ -72,6 +72,38 @@ fn question_can_tell_the_versions_apart() {
     assert_says(&result, 0, "quiet about the fix");
 }
 
+/// More steps on the way do not fix anything.
+#[test]
+fn a_bug_that_is_unlikely_after_the_fix_is_not_gone() {
+    let code = |count: usize| {
+        let line = |n| format!("let a{n} = a{};\n", n - 1);
+        let lines: String = (1..=count).map(line).collect();
+        let start = "fn f(Query(a0): axum::extract::Query<P>) {\n";
+        format!("{start}{lines}let sql = a{count}; sqlx::query(&sql); }}")
+    };
+    let test = versions(&code(1), &code(60)).rules("sql-normal");
+    let result = check(&test, "sql-normal", "before", "after");
+    assert_says(&result, 1, "Nothing that the rule reports went away");
+    assert_says(
+        &result,
+        1,
+        "nobody would look at them: 0 before the fix, 1 after",
+    );
+}
+
+/// The query is in another function now, and there are more steps to it.
+#[test]
+fn a_bug_that_moved_and_is_unlikely_now_is_not_gone() {
+    let line = |n| format!("let a{n} = a{};\n", n - 1);
+    let lines: String = (1..=60).map(line).collect();
+    let start = "fn f(Query(a0): axum::extract::Query<P>) {\n";
+    let before = format!("{start}let sql = a0; sqlx::query(&sql); }}");
+    let after = format!("{start}{lines}run(&a60); }}\nfn run(sql: &str) {{ sqlx::query(sql); }}");
+    let test = versions(&before, &after).rules("sql-normal");
+    let result = check(&test, "sql-normal", "before", "after");
+    assert_says(&result, 1, "an unlikely issue is new");
+}
+
 #[test]
 fn question_without_an_answer_is_an_error() {
     let bug = "fn f() { m.get(&k).unwrap(); }";

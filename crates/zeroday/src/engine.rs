@@ -48,8 +48,15 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, options: Options) -> Outcome
     let mut outcome = Outcome::default();
     for (number, rule) in rules.iter().enumerate() {
         let with_tests = rule.plugin.include_tests();
+        // A low limit can hide a bug too.
+        let least = if options.is_strict {
+            options.max_steps
+        } else {
+            0
+        };
         let run = RuleRun::new(Options {
             with_tests,
+            max_steps: rule.limits.max_steps.max(least),
             ..options
         });
         let cx = ProjectCx::new(sources, &run, rule.plugin);

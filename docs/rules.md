@@ -1,14 +1,12 @@
 # Write your own rules
 
-This page fits the code next to it. For the last release, read [the docs of `v0.0.1`](https://github.com/M4TTH3/zeroday/tree/v0.0.1/docs).
+This page is about the newest code. If you use a release, read its own docs, such as [the docs of `v0.0.1`](https://github.com/M4TTH3/zeroday/tree/v0.0.1/docs).
 
-First copy the [template](../template) into your repo, as its [README](../template/README.md) says. It is a small Rust program with a list of rules in its `src/main.rs`. Cargo downloads zeroday and compiles it together with your rules, so you get your own scanner.
-
-There are two kinds of rules. A `Decision` is ready-made and only needs a few settings. For anything else, you write a small Rust type.
+First copy the [template](../template) into your repo, as its [README](../template/README.md) says. It is a small Rust program with a list of rules in `src/main.rs`.
 
 ## Check what your team decided
 
-Many rules need no code of their own. Add a `Decision` to the list, with a name and what people should do instead:
+For many rules, you only add a `Decision` to the list, with a name and what people should do instead:
 
 ```rust,no_run
 use zeroday::plugins;
@@ -44,29 +42,17 @@ fn main() -> std::process::ExitCode {
 | How things are named, and how long functions are | `type_names("Handler$")`, `function_names`, `max_function_lines` |
 | Text that should not be in some files | `no_text("DROP TABLE")` |
 
-`in_files("src/handlers")` and `except_in` say which files count. `why` links to the reason, and `with_tests` also checks test code.
+`in_files` and `except_in` say which files count. `why` links to the reason, and `with_tests` also checks test code.
 
-If a folder in `in_files`, a layer or a name that starts with `crate::` does not exist, or if your settings leave out every file, the scan still passes, but the manifest says so under `problems`. A typo in the name of a library is not noticed.
+**A scan still passes if you mistype a folder, a layer or a name with `crate::`**, or if your settings leave out every file. Look at `problems` in the manifest, which lists these. Nothing notices a typo in the name of a library.
 
-Any other rule can have `in_files` and `except_in` too, after you import `Adjust`. To leave out a folder for all of them, put `leave_out` around the list. The code in it is still read, so a rule can follow data through it:
+Any other rule can have `in_files` and `except_in` too, after you import `zeroday::rules::Adjust`, as in `Unwrap.in_files("src/handlers")`. To leave out a folder for all rules, use `zeroday::rules::leave_out("src/generated", plugins![..])`. They can still follow data through it.
 
-```rust,no_run
-use zeroday::plugins;
-use zeroday::rules::{Adjust, SqlInjection, Unwrap, leave_out};
-
-fn main() -> std::process::ExitCode {
-    zeroday::run(leave_out("src/generated", plugins![
-        SqlInjection,
-        Unwrap.in_files("src/handlers"),
-    ]))
-}
-```
-
-The decisions about the code of zeroday itself are in [zeroday/src/main.rs](../zeroday/src/main.rs).
+For more examples, see [our own decisions](../zeroday/src/main.rs).
 
 ## The built in rules
 
-The `zeroday` program only has these. In your own scanner, add the ones you want to the list, such as `zeroday::rules::SqlInjection`.
+The `zeroday` program has all of these but the last. In your own scanner, add the ones you want to the list, such as `SqlInjection`.
 
 | Rule | Reports |
 |---|---|
@@ -75,13 +61,13 @@ The `zeroday` program only has these. In your own scanner, add the ones you want
 | `command-injection` | Text from a web request in a command that the server runs |
 | `request-forgery` | A request that the server sends to an address with text from a web request |
 | `archive-path` | A file whose path comes out of a zip, tar, 7z, rar or cab file |
-| `unwrap` | Every `unwrap()`, as an example of a simple rule |
+| `unwrap` | Every `unwrap()`. It is only an example of a simple rule, and off unless you add `Unwrap` |
 
 The first four know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq.
 
 ## Write a rule in Rust
 
-For anything else, a rule is a small Rust type. In this one, only functions that delete something have to check the permission:
+For anything else, a rule is a small Rust type. Here, only functions that delete something have to check the permission:
 
 ```rust
 use zeroday::sdk::{FileCx, Findings, Plugin};
@@ -104,7 +90,7 @@ impl Plugin for DeleteNeedsPermission {
 }
 ```
 
-A rule can look at calls, imports, names, types, recursion, and plain text in any file. To see everything, also for a `Decision`:
+A rule can also look at imports, names, types, recursion, and plain text in any file. This shows everything, also for a `Decision`:
 
 ```bash
 cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
@@ -128,17 +114,21 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 }
 ```
 
-The issue then lists each step on the way. If data goes into a function that zeroday cannot read, it guesses that the data comes out again, and the step says so.
+The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
-In a struct or tuple, each field counts by itself. After `User { name: p.name, id }`, only the name is untrusted. A list or map counts as a whole.
+- **A check counts if it is in the `if` itself, with values that are written in the code**, such as `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
+- **Each field of a struct or tuple counts by itself.** A list or map counts as a whole.
+- **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 
-It reports too much on purpose. It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. The check has to be in the `if` itself, not in a variable before it. It does not understand other checks, unless you name them with `trusted_check`. Those are good questions for the AI model.
+It still misses
 
-It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name and as many arguments in the packages that this code can use, unless the value clearly comes from somewhere else. With more than 16 of them it looks into none, and `problems` says so. [An index](results.md#fewer-guesses-with-rust-analyzer) avoids that.
+- data that goes through a `static`, the text of an error, or a function that is stored in a table
+- a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
+- sources and cleaners in your own `macro_rules`, and calls in there to your own functions that lead to a sink. Name such a macro in the rule, as in `.sink(call("crate::save!"))`. `problems` lists macros where the called function is an input
 
 ### Say what is dangerous in your project
 
-Each of these can be a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
+Name a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
 
 | What you mean | How to say it |
 |---|---|
@@ -146,60 +136,42 @@ Each of these can be a `source`, a `sink`, or something that makes data safe wit
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name |
-| What a function returns, or what a call gives back | `value_of(code)`, with code that you find yourself. Errors do not count |
-| Anything else | `any_of(code)`, with code that you find yourself |
-
-As a sink, `any_of(calls)` is about what goes into a call, and `value_of(calls)` about what comes out. For example, `value_of(pages)` reports text from a request that a page returns.
-
-These can only be a `source`:
-
-| What you mean | How to say it |
-|---|---|
+| What a function returns, or a call gives back | `value_of(code)`, with code that you find yourself. Errors do not count |
+| Anything else, or what goes into a call | `any_of(code)`, with code that you find yourself |
+| **Only as a source** | |
 | What a visitor of a website sends | `web_request_params()` |
 | An input with some type | `input_of_type("crate::web::SignedJson")` |
 | The inputs of functions that you find yourself | `inputs_of(functions)` |
 | Everything that others can give to your library | `public_inputs()` |
 
-With `any_of` and `inputs_of`, you can look for the code yourself. This rule reports if an input of an AI agent's tool, or the email of a user, ends up in a log:
+To find code yourself, use `cx.find`. This reports if the email of a user ends up in a log:
 
 ```rust
-use zeroday::sdk::{Kind, ProjectCx, Taint, any_of, field, inputs_of};
+use zeroday::sdk::{Kind, ProjectCx, Taint, any_of, field};
 
 fn leaks(cx: &ProjectCx) -> Taint {
-    // Every function with `#[tool]` above it.
-    let tools = cx.find(|code| code.attributes().iter().any(|a| a.is_named("tool")));
-    // Every `info!`, `warn!` and `error!` that is not in `src/audit`.
+    // Every `info!` that is not in `src/audit`.
     let logs = cx.find(|code| {
-        let is_macro = matches!(code.kind(), Kind::Macro { .. });
-        let is_log = is_macro && ["info", "warn", "error"].contains(&code.name());
-        is_log && !code.is_in("crate::audit")
+        let is_info = matches!(code.kind(), Kind::Macro { .. }) && code.name() == "info";
+        is_info && !code.is_in("crate::audit")
     });
     Taint::new()
-        .source(inputs_of(tools))
         .source(field("crate::User::email"))
         .sink(any_of(logs))
 }
 ```
 
-`.trusted_check("crate::is_allowed")` is for a function that says whether a value is fine.
+**A mistake here can hide bugs.** Look at `problems` in the manifest, or in a test at `zeroday::check(rule).file("src/lib.rs", code).problems()`.
 
-A name that starts with `crate::` can also come from a `use` or a `type`. After `pub use db::Db` in `lib.rs`, you can write `crate::Db::run_raw` or `crate::db::Db::run_raw`. For the method of a trait, zeroday looks at each type that has the trait.
-
-If nobody wrote down what `x` is, `x.run_raw(text)` still counts as this source or sink. That is a guess, so it does not work for a name that the standard library has too, such as `next`. If more than 16 of your methods have the name and as many arguments, zeroday does not guess either, and `problems` lists the name.
-
-To make data safe, everything has to be clear. The type has to be written down, and a `use` only counts if it is `pub` and nothing else can have that name. So in `cleaned_by` and `trusted_check`, write the full name of your own functions, such as `crate::files::safe_join`. A short name such as `call("safe_join")` only means functions of libraries. `method("clean")` does not work for your own methods either, so use `call("crate::Text::clean")`. If one of yours has a name that you wrote like this, `problems` says so.
-
-In your own `macro_rules`, zeroday finds a sink that gets an input or a variable of the macro. It does not see a source or a cleaner in there, or a function of yours that leads to a sink. If you have such a macro, name it in the rule, as in `.sink(call("crate::save!"))`. `problems` lists the macros where the called function is an input.
-
-Report every route that you get. If there are thousands, a rule only gets the shortest ones, so one that picks some of them by their steps can miss a bug. Say it with the source or the sink instead, for example with `any_of`.
-
-A typo here finds nothing, and that looks like good news. So the manifest lists every name from your project that does not exist, and every `any_of`, `value_of` or `inputs_of` that found nothing. In a test, `zeroday::check(rule).file("src/lib.rs", code).problems()` gives you the same list. A typo in the name of a library or in `method` is not noticed.
-
-If you call something safe that is not, it hides bugs. So the manifest lists `cleaned_by`, `trusted_check`, each source or sink that `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
+- **A typo finds nothing, and that looks like good news.** `problems` lists the names and code that zeroday did not find in your project, but not a typo in the name of a library or in `method`.
+- **If you call something safe that is not, it hides bugs.** The manifest lists `cleaned_by`, `trusted_check`, what `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
+- **In `cleaned_by` and `trusted_check`, use the full name of your own functions**, such as `crate::files::safe_join` or `crate::Text::clean`. A short name or `method("clean")` does not work for them. For a method, the code also has to say which type it is called on.
+- **Your own method can be missed as a source or sink**, if the code does not say which type it is called on. zeroday then goes by the name, but not if the standard library has it too, such as `next`, or if more than 16 of your methods fit. `problems` lists the latter.
+- **Report every route that you get.** If there are thousands, a rule only gets the shortest ones, so one that picks some of them can miss a bug. Change the source or the sink instead.
 
 ### Add to a rule that is already there
 
-You can tell a built-in rule about your own code too, and any other rule that follows data:
+You can tell any rule that follows data about your own code:
 
 ```rust,no_run
 use zeroday::plugins;
@@ -223,21 +195,47 @@ out.report(call, "unwrap can crash while serving a request")
     .dismiss_if_yes("guarded", "Does `function` make sure that the value in `matched` is present?");
 ```
 
-The model is [Jev](https://docs.typesafe.ai), reached through [OpenRouter](https://openrouter.ai). To use it, set a key:
+The model is [Jev](https://docs.typesafe.ai). To use it, set a key from [OpenRouter](https://openrouter.ai):
 
 ```bash
 export ZERODAY_API_KEY=...
 ```
 
-It answers with a number from 0 for no to 1 for yes. At 0.8 or more the issue above is dismissed, and at 0.3 or less it stays open. Anything between needs a review. A rule can set its own limits, but it can never dismiss below 0.7.
+It sees the function around the issue, or the last three on its route with a list of all steps, and [other code that matters](results.md#code-that-matters-for-the-answer). It answers with a number from 0 for no to 1 for yes. At 0.8 or more the issue above is dismissed, at 0.3 or less it stays open, and anything between needs a review.
 
-The model sees the function around the issue, or every function on its route. If another function, macro or type of your project matters for the answer, it [gets to see that too](results.md#code-that-matters-for-the-answer).
+**A new rule is on trial, and so are the built in ones.** The model cannot dismiss their issues, because a bad question could hide a real bug. It can only mark them for review, or as [`unlikely`](results.md#issues-that-are-probably-wrong). To trust it, give it examples of real bugs and safe code, try them with `check-questions`, and return `Trust::Trusted` from `trust`, as in the [rule guide](../template/.claude/skills/write-zeroday-rule/SKILL.md).
 
-A bad question could hide a real bug, so a new rule is **on trial** and cannot dismiss anything. To trust it, give it examples of real bugs and safe code, try them with `check-questions`, and return `Trust::Trusted` from `trust`. The [rule guide](../template/.claude/skills/write-zeroday-rule/SKILL.md) shows how.
-
-Answers are saved in `~/.cache/zeroday`, and deleted after 30 days without use. A question is only asked again if the question, the model or the code changes. Comments and formatting do not count.
+Answers are saved in `~/.cache/zeroday`, and deleted after 30 days without use.
 
 `ZERODAY_MODEL` picks another version of the model, and `ZERODAY_API_URL` another address. The limits above were tested with `typesafe/jev-1.16`.
+
+### Change the limits
+
+`with_limits` changes them for one rule or for all of them:
+
+```rust,no_run
+use zeroday::plugins;
+use zeroday::rules::{Adjust, PathTraversal, SqlInjection, with_limits};
+
+fn main() -> std::process::ExitCode {
+    let rules = plugins![
+        PathTraversal,
+        SqlInjection.with_limits(|limits| limits.dismiss_at(0.9)),
+    ];
+    zeroday::run(with_limits(|limits| limits.max_steps(80), rules))
+}
+```
+
+| Limit | Normally | What it changes |
+|---|--:|---|
+| `dismiss_at` | 0.8 | How sure the model has to be to dismiss an issue. At least 0.7 |
+| `report_at` | 0.3 | At this or less, the issue is `open` |
+| `unlikely_at` | 0.7 | How sure it has to be that the way is wrong, which makes an issue [`unlikely`](results.md#issues-that-are-probably-wrong). At least 0.7 |
+| `max_steps` | 50 | With more steps, an issue is `unlikely`. From 2 to 200. With `--strict`, a lower number counts as 50 |
+| `max_functions` | 3 | If the rule follows data, how many functions on the way it sees, from the end |
+| `max_characters` | 48,000 | How much code it sees at first, from 10,000 to 100,000. If not all functions fit, it sees fewer. If even the last one does not fit, the issue is `untriaged` |
+
+Too many false alarms? Lower `max_steps`. Do you want to see everything? Raise it. We picked these numbers with issues from our [benchmark](../bench/README.md) that AI agents had judged, so your project can need other ones. A rule of your own can also return its limits from `limits`.
 
 ## Make a rule better
 
@@ -245,4 +243,4 @@ When a rule is wrong, tell your AI agent why. This prompt is for Claude Code:
 
 > Follow zeroday/.claude/skills/improve-zeroday-rule/SKILL.md. The issue admin-permission-8532686e is a false alarm, because this function is only called after the check.
 
-It turns what you say into a test, changes the rule, and makes sure that the rule still finds the real bugs. It can also collect the reasons from all [comments that ignore an issue](results.md#ignore-one-issue). The [instructions](../template/.claude/skills/improve-zeroday-rule/SKILL.md) are easy to follow by hand too.
+It turns what you say into a test, changes the rule, and makes sure that it still finds the real bugs. It can also learn from all [comments that ignore an issue](results.md#ignore-one-issue). You can follow the [instructions](../template/.claude/skills/improve-zeroday-rule/SKILL.md) by hand too.

@@ -3,13 +3,16 @@ use std::mem::discriminant;
 use std::ops::Range;
 
 use zeroday_ast::{File, Kind, NodeId, Place, Project};
-use zeroday_sdk::{Finding, Opened, Sources, secrets};
+use zeroday_sdk::{Finding, Limits, Opened, Sources, secrets};
 
-use crate::print::{print, shown_nodes};
+use crate::print::{print, print_start, shown_nodes};
 
-/// Jev gets worse with more text, so anything longer is left to a person. This
-/// is a function of about 300 lines. The code of helpers can be as long again.
-const MAX_LENGTH: usize = 12_000;
+/// How much code of helpers Jev gets on top, in characters. More of it costs more, and did
+/// not make the answers better.
+const MAX_CALLED: usize = 12_000;
+
+/// How much code of one step is shown.
+const MAX_STEP: usize = 160;
 
 /// How many lines around a text are shown, on each side.
 const NEARBY: usize = 20;
@@ -22,14 +25,17 @@ pub const MAX_NAME: usize = 64;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Evidence {
     /// The code, by name. `matched` is what was found, and `function` or
-    /// `nearby` is what is around it. `entry` is the call that leads a route into
-    /// another function, since there can be several. `called` is the code of helpers.
+    /// `nearby` is what is around it. `steps` has one line for each step of a route.
+    /// `entry` is the call that leads a route into another function, since there can be
+    /// several. `called` is the code of helpers.
     pub state: BTreeMap<&'static str, String>,
     /// The functions in it, the closest to `matched` first, and then the constants.
     /// Helpers are asked about in this order.
     pub shown: Vec<Place>,
-    /// How many of those are in `function`. Each calls the one before it.
+    /// How many of those are in `function`, by when the route left them.
     pub route: usize,
+    /// Whether the first functions of the route are not in `function`.
+    pub is_shortened: bool,
     /// The functions around a text, which the model may only see a part of.
     pub nearby: Vec<Place>,
     /// Whether there are ways to `matched` that are not in `function`.
@@ -43,6 +49,7 @@ impl Evidence {
             state: BTreeMap::from(state),
             shown: Vec::new(),
             route: 0,
+            is_shortened: false,
             nearby: Vec::new(),
             has_others: false,
         }
@@ -50,22 +57,18 @@ impl Evidence {
 }
 
 /// Collects what Jev needs to see. `opened` is the file of the finding. Gives
-/// `None` if it is too much to judge well.
-pub fn evidence(sources: &Sources, finding: &Finding, opened: &Opened) -> Option<Evidence> {
+/// `None` if it is too much to judge well, or if some steps on the way are not known.
+pub fn evidence(
+    sources: &Sources,
+    finding: &Finding,
+    opened: &Opened,
+    limits: Limits,
+) -> Option<Evidence> {
     if finding.is_cut() {
         return None;
     }
     let evidence = match finding.place() {
-        Some(place) => {
-            let steps = finding.steps().iter().map(|step| step.place());
-            let mut evidence = around_code(sources, place, steps)?;
-            evidence.has_others = finding.has_others();
-            if let Some(entry) = finding.entry() {
-                let code = entry_code(sources, entry.place())?;
-                evidence.state.insert("entry", code);
-            }
-            evidence
-        }
+        Some(place) => around_code(sources, finding, place, limits)?,
         None => {
             let (mut evidence, lines) =
                 around_text(&opened.text, finding.range(), &opened.secrets)?;
@@ -73,8 +76,11 @@ pub fn evidence(sources: &Sources, finding: &Finding, opened: &Opened) -> Option
             evidence
         }
     };
-    let length: usize = evidence.state.values().map(String::len).sum();
-    (length <= MAX_LENGTH).then_some(evidence)
+    (length(&evidence.state) <= limits.max_characters).then_some(evidence)
+}
+
+fn length(state: &BTreeMap<&'static str, String>) -> usize {
+    state.values().map(String::len).sum()
 }
 
 impl Evidence {
@@ -90,12 +96,12 @@ impl Evidence {
         let is_new = |item: &&Place| !self.shown.contains(item);
         let items: Vec<Place> = items.iter().filter(is_new).copied().collect();
         let mut shown = self.shown.clone();
-        let Some(text) = print_items(sources, &items, &mut shown, None) else {
+        let Some(text) = print_items(sources, &items, &mut shown, None, MAX_CALLED) else {
             return false;
         };
         let before = self.state.get("called").map(|code| format!("{code}\n"));
         let called = before.unwrap_or_default() + &text;
-        if called.len() > MAX_LENGTH {
+        if called.len() > MAX_CALLED {
             return false;
         }
         self.state.insert("called", called);
@@ -106,11 +112,11 @@ impl Evidence {
 
 /// Shows the call that leads to another function. If the function around it has
 /// the same call more than once, it says which one is meant.
-fn entry_code(sources: &Sources, call: Place) -> Option<String> {
+fn entry_code(sources: &Sources, call: Place, limit: usize) -> Option<String> {
     let tree = &sources.project().file(call.file).tree;
     let span = |node| tree.node(node).span;
     let secrets = sources.secrets(call.file);
-    let mut text = print(tree, span(call.node), None, secrets, MAX_LENGTH)?;
+    let mut text = print(tree, span(call.node), None, secrets, limit)?;
     let code = tree.signature(span(call.node));
     let is_same = |&id: &NodeId| {
         // A line such as `save(&name);` has the same code as the call in it.
@@ -126,48 +132,117 @@ fn entry_code(sources: &Sources, call: Place) -> Option<String> {
     Some(text)
 }
 
-/// Shows the function around some code, and those on the way to it.
+/// Shows the function around some code, and the way to it. If there are too many functions
+/// on the way, it leaves out the first ones.
 fn around_code(
     sources: &Sources,
+    finding: &Finding,
     place: Place,
-    steps: impl Iterator<Item = Place>,
+    limits: Limits,
 ) -> Option<Evidence> {
-    let mut items = Vec::new();
-    for step in steps.chain([place]) {
-        let node = sources
-            .project()
-            .file(step.file)
-            .tree
-            .item_around(step.node);
-        let item = Place { node, ..step };
-        if !items.contains(&item) {
-            items.push(item);
-        }
-    }
-    let mut shown = Vec::new();
-    let text = print_items(sources, &items, &mut shown, Some(place))?;
-    // The questions about helpers start with the closest function.
-    shown[..items.len()].reverse();
+    let limit = limits.max_characters;
     let file = sources.project().file(place.file);
     let matched = file.tree.node(place.node).span;
     let secrets = sources.secrets(place.file);
-    let matched = print(&file.tree, matched, None, secrets, MAX_LENGTH)?;
+    let matched = print(&file.tree, matched, None, secrets, limit)?;
+    let mut state = BTreeMap::from([("matched", matched)]);
+    let steps: Vec<Place> = finding.steps().iter().map(|step| step.place()).collect();
+    if steps.len() > 1 {
+        state.insert("steps", list_steps(sources, &steps));
+    }
+    if let Some(entry) = finding.entry() {
+        state.insert("entry", entry_code(sources, entry.place(), limit)?);
+    }
+
+    let mut items = functions_on(sources.project(), &steps, place);
+    let all = items.len();
+    // For calls, what makes them safe is often in the first function.
+    let mut most = match finding.follows_data() {
+        true => limits.max_functions.min(all),
+        false => all,
+    };
+    let room = limit.checked_sub(length(&state))?;
+    let (text, mut shown) = loop {
+        items.drain(..items.len() - most);
+        let mut shown = Vec::new();
+        if let Some(text) = print_items(sources, &items, &mut shown, Some(place), room) {
+            break (text, shown);
+        }
+        // With thousands of calls, one less each time would take too long.
+        most -= (most / 8).max(1);
+        if most == 0 {
+            return None;
+        }
+    };
+    state.insert("function", text);
+    // The questions about helpers start with the closest function.
+    shown[..items.len()].reverse();
     Some(Evidence {
-        route: items.len(),
+        state,
         shown,
-        ..Evidence::of([("matched", matched), ("function", text)])
+        route: items.len(),
+        is_shortened: items.len() < all,
+        nearby: Vec::new(),
+        has_others: finding.has_others(),
     })
+}
+
+/// The functions or other items that a route goes through, by their last step. So the last
+/// one is around `place`.
+fn functions_on(project: &Project, steps: &[Place], place: Place) -> Vec<Place> {
+    let mut items = Vec::new();
+    for &step in steps.iter().chain([&place]) {
+        let node = project.file(step.file).tree.item_around(step.node);
+        let item = Place { node, ..step };
+        // The one that was last on the way is the closest. It often has a check.
+        items.retain(|&known| known != item);
+        items.push(item);
+    }
+    items
+}
+
+/// Writes one line for each step, with the function it is in.
+fn list_steps(sources: &Sources, steps: &[Place]) -> String {
+    /// Where to stop. A step can have a lot of code, and most of the text can be spaces.
+    const MORE_THAN_A_STEP: usize = 20 * MAX_STEP;
+
+    let project = sources.project();
+    let mut text = String::new();
+    for (number, &step) in steps.iter().enumerate() {
+        let tree = &project.file(step.file).tree;
+        let secrets = sources.secrets(step.file);
+        let span = tree.node(step.node).span;
+        let (code, is_all) = print_start(tree, span, None, secrets, MORE_THAN_A_STEP);
+        let mut code = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        let end = code.char_indices().nth(MAX_STEP);
+        if let Some((end, _)) = end {
+            code.truncate(end);
+        }
+        if !is_all || end.is_some() {
+            code += "..";
+        }
+        let function = Place {
+            node: tree.item_around(step.node),
+            ..step
+        };
+        let names = project.full_names(function);
+        let name = names.first().and_then(|name| name.rsplit("::").next());
+        let around = name.map_or(String::new(), |name| format!(" in {}", safe_name(name)));
+        text += &format!("{}.{around}: {code}\n", number + 1);
+    }
+    text
 }
 
 /// Writes functions or other items one after the other, below the constants that they
 /// use. `matched` gets marks. Without it, these are helpers, and each gets its full name,
 /// so that an import cannot hide what it is. Adds all of these to `shown`, and leaves out
-/// constants that are in there. Gives `None` if it is too long.
+/// constants that are in there. Gives `None` if it is longer than `limit`.
 fn print_items(
     sources: &Sources,
     items: &[Place],
     shown: &mut Vec<Place>,
     matched: Option<Place>,
+    limit: usize,
 ) -> Option<String> {
     let project = sources.project();
     let size = |at: &Place| {
@@ -175,7 +250,7 @@ fn print_items(
         tree.tokens(tree.node(at.node).span).len()
     };
     // Do not start with what can never fit.
-    if items.iter().map(size).sum::<usize>() > 2 * MAX_LENGTH {
+    if items.iter().map(size).sum::<usize>() > 2 * limit {
         return None;
     }
     let mut text = String::new();
@@ -183,8 +258,8 @@ fn print_items(
     shown.extend(items);
     // A constant can use another one.
     while let Some(&item) = shown.get(next) {
-        text += &constants(sources, item, shown)?;
-        if text.len() > MAX_LENGTH {
+        text += &constants(sources, item, shown, limit)?;
+        if text.len() > limit {
             return None;
         }
         next += 1;
@@ -204,8 +279,8 @@ fn print_items(
         let mark = matched.filter(|matched| matched.file == item.file);
         let mark = mark.map(|matched| file.tree.node(matched.node).span);
         let mark = mark.filter(|&mark| span.contains(mark));
-        text += &print(&file.tree, span, mark, secrets, MAX_LENGTH)?;
-        if text.len() > MAX_LENGTH {
+        text += &print(&file.tree, span, mark, secrets, limit)?;
+        if text.len() > limit {
             return None;
         }
     }
@@ -227,8 +302,13 @@ fn safe_name(full: &str) -> &str {
 }
 
 /// The constants that a function or constant uses, since they say what a name stands for.
-/// Only those that are not shown yet. Gives `None` if they are too long.
-fn constants(sources: &Sources, function: Place, shown: &mut Vec<Place>) -> Option<String> {
+/// Only those that are not shown yet. Gives `None` if they are longer than `limit`.
+fn constants(
+    sources: &Sources,
+    function: Place,
+    shown: &mut Vec<Place>,
+    limit: usize,
+) -> Option<String> {
     let project = sources.project();
     let file = project.file(function.file);
     let mut text = String::new();
@@ -243,9 +323,9 @@ fn constants(sources: &Sources, function: Place, shown: &mut Vec<Place>) -> Opti
                 shown.push(place);
                 let span = home.tree.with_attributes(place.node);
                 let secrets = sources.secrets(place.file);
-                text += &print(&home.tree, span, None, secrets, MAX_LENGTH - text.len())?;
+                text += &print(&home.tree, span, None, secrets, limit - text.len())?;
                 text += "\n";
-                if text.len() > MAX_LENGTH {
+                if text.len() > limit {
                     return None;
                 }
             }
@@ -312,7 +392,8 @@ pub(crate) mod tests {
     /// The evidence for the code between `[[` and `]]` in the first file.
     fn see(files: &[(&str, &str)]) -> Option<Evidence> {
         find(files, |sources, finding| {
-            evidence(sources, finding, &sources.open(finding.path()).unwrap())
+            let opened = sources.open(finding.path()).unwrap();
+            evidence(sources, finding, &opened, Limits::new())
         })
     }
 
@@ -476,8 +557,8 @@ pub(crate) mod tests {
         let long = "a(1); ".repeat(700);
         let code = format!("fn f() {{ [[x()]]; }} fn one() {{ {long} }} fn two() {{ {long} }}");
         find(&[("src/lib.rs", &code)], |sources, finding| {
-            let mut evidence =
-                evidence(sources, finding, &sources.open("src/lib.rs").unwrap()).unwrap();
+            let opened = sources.open("src/lib.rs").unwrap();
+            let mut evidence = evidence(sources, finding, &opened, Limits::new()).unwrap();
             let [one, two] = ["one", "two"].map(|name| sources.project().named(name));
             assert!(evidence.add(sources, &one));
             let before = evidence.clone();
@@ -525,7 +606,7 @@ pub(crate) mod tests {
 
     #[test]
     fn too_much_code_is_not_shown() {
-        let code = format!("fn f() {{ [[x.unwrap()]]; {} }}", "a.b(c);".repeat(3000));
+        let code = format!("fn f() {{ [[x.unwrap()]]; {} }}", "a.b(c);".repeat(8000));
         assert_eq!(see(&[("src/lib.rs", &code)]), None);
     }
 }

@@ -16,11 +16,21 @@ pub type Answers = BTreeMap<String, f64>;
 fn explain(evidence: &Evidence) -> String {
     let state = &evidence.state;
     let mut text = String::new();
+    if state.contains_key("steps") {
+        text += "`steps` has every step on the way to `matched`, and the function it is in. ";
+    }
+    let functions = match evidence.is_shortened {
+        true => "the last functions",
+        false if evidence.has_others => "the functions",
+        false => "every function",
+    };
     if evidence.has_others {
-        text += "`function` has the functions on one way to `matched`, in order. \
-                 There are other ways that it does not show. ";
-    } else if evidence.route > 1 {
-        text += "`function` has every function on the way to `matched`, in order. ";
+        text += &format!(
+            "`function` has {functions} on one way to `matched`, in order. There are other ways \
+             that it does not show. "
+        );
+    } else if evidence.route > 1 || evidence.is_shortened {
+        text += &format!("`function` has {functions} on the way to `matched`, in order. ");
     }
     if state.contains_key("entry") {
         text += "The call in `entry` leads to `matched`. ";
@@ -73,7 +83,7 @@ impl Request {
         &self.model
     }
 
-    /// What Jev gets to see.
+    /// What Jev gets to see, by name.
     #[cfg(test)]
     pub(crate) fn state(&self) -> &BTreeMap<&'static str, String> {
         &self.state

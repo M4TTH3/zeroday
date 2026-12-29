@@ -47,7 +47,8 @@ pub trait Plugin: Send + Sync {
         None
     }
 
-    /// How sure the AI model has to be. Only for rules with questions.
+    /// When a finding is dismissed, `open` or `unlikely`, and how much code the AI model
+    /// sees.
     fn limits(&self) -> Limits {
         Limits::new()
     }
@@ -70,7 +71,8 @@ pub trait Plugin: Send + Sync {
 /// Whether the AI model may dismiss findings of a rule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
-    /// What it would dismiss goes to `needs_review`.
+    /// What it would dismiss goes to `needs_review`. A finding can still be `unlikely`,
+    /// because the question about its route is from zeroday and not from the rule.
     Trial,
     /// It may dismiss. Only choose this when `check-questions` dismissed none
     /// of your examples of real bugs, and there are plenty of them. Each question

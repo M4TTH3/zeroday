@@ -60,7 +60,9 @@ impl<'a> Findings<'a> {
             route: Vec::new(),
             entry: None,
             circle: Vec::new(),
+            follows_data: false,
             is_cut: false,
+            is_long: false,
             has_others: false,
             is_extra: false,
             questions: Vec::new(),
@@ -107,8 +109,11 @@ pub struct Finding {
     route: Vec<Step>,
     entry: Option<Step>,
     circle: Vec<String>,
+    /// Whether data takes the route.
+    follows_data: bool,
     /// Whether some steps of the route are left out.
     is_cut: bool,
+    is_long: bool,
     /// Whether there are ways to it that the route does not show.
     has_others: bool,
     is_extra: bool,
@@ -120,9 +125,10 @@ impl Finding {
     /// false alarm. `name` identifies the question within the rule.
     ///
     /// The question can say `matched` for the reported code and `function` for
-    /// the function around it, or all functions on its
-    /// [route](Finding::route). If a route goes into another function, `entry` is
-    /// the call that leads there. They are sent without comments. A
+    /// the function around it. For a finding with a [route](Finding::route),
+    /// `steps` has every step, and `function` has the last functions on a route of data, or
+    /// all of them for calls, if they fit. If the route goes into another function, `entry` is the call that leads there. They
+    /// are sent without comments. A
     /// [`TextHit`] has `nearby` in place of `function`, with the 20 lines above and
     /// below.
     ///
@@ -131,7 +137,7 @@ impl Finding {
     /// # Panics
     ///
     /// If another question of this finding has the same name, or if the name starts with
-    /// `reads_`. zeroday uses such names itself.
+    /// `reads_` or `route_`. zeroday uses such names itself.
     pub fn dismiss_if_yes(&mut self, name: &'static str, question: &'static str) -> &mut Self {
         self.ask(name, question, true)
     }
@@ -145,10 +151,10 @@ impl Finding {
     fn ask(&mut self, name: &'static str, text: &'static str, safe_answer: bool) -> &mut Self {
         let is_new = self.questions.iter().all(|known| known.name() != name);
         assert!(is_new, "two questions are called {name}");
-        let is_free = !name.starts_with("reads_");
+        let is_free = !name.starts_with("reads_") && !name.starts_with("route_");
         assert!(
             is_free,
-            "pick a name that does not start with reads_: {name}"
+            "pick a name that does not start with reads_ or route_: {name}"
         );
         self.questions.push(Question::new(name, text, safe_answer));
         self
@@ -156,10 +162,14 @@ impl Finding {
 
     /// Adds the way to the problem.
     ///
-    /// The questions are then about every function on the route, and `function`
-    /// has all of them.
+    /// If data takes the route and the finding has a question, the AI model also says if the
+    /// data really gets to the end. If not, or if the route is too long, the finding is
+    /// `unlikely`.
     pub fn route(&mut self, route: &Route) -> &mut Self {
+        self.follows_data |= route.is_data();
         self.is_cut |= route.is_cut();
+        // With several routes, one short one is enough to look at it.
+        self.is_long = route.is_long() && (self.is_long || self.route.is_empty());
         self.has_others |= route.has_others();
         self.is_extra |= route.is_extra();
         let steps = route.steps().iter().enumerate();
@@ -183,10 +193,22 @@ impl Finding {
         &self.circle
     }
 
+    /// Whether data takes its route. Then a step can be wrong.
+    #[doc(hidden)]
+    pub fn follows_data(&self) -> bool {
+        self.follows_data
+    }
+
     /// Whether some steps of its route are left out.
     #[doc(hidden)]
     pub fn is_cut(&self) -> bool {
         self.is_cut
+    }
+
+    /// Whether every route has more steps than the rule allows. Then some are left out.
+    #[doc(hidden)]
+    pub fn is_long(&self) -> bool {
+        self.is_long
     }
 
     /// Whether data can also get to it through functions that its route does not

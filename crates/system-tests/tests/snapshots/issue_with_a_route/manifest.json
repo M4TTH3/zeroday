@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "files_scanned": 1,
+  "lines_scanned": 6,
+  "strict": false,
+  "rule_crashed": false,
+  "counts": {
+    "open": 0,
+    "needs_review": 0,
+    "dismissed": 0,
+    "untriaged": 0,
+    "unlikely": 1,
+    "ignored": 0
+  },
+  "dropped": 0,
+  "skipped_in_tests": 0,
+  "questions": {
+    "asked": 1,
+    "saved": 0,
+    "tokens": 320,
+    "dollars": 0.0125
+  },
+  "rules": [
+    {
+      "id": "sql-list",
+      "max_steps": 50,
+      "trust": "trusted",
+      "dismiss_at": 0.8,
+      "report_at": 0.3,
+      "unlikely_at": 0.7,
+      "max_functions": 3,
+      "max_characters": 48000,
+      "bugs_tested": 10
+    }
+  ],
+  "groups": [],
+  "issues": [
+    "sql-list-11cd9a027bfea3133c6c7e10ce36b085"
+  ],
+  "problems": []
+}

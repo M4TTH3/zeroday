@@ -109,7 +109,7 @@ Z check-rule my-rule --before COMMIT_WITH_THE_BUG --after COMMIT_WITH_THE_FIX
 
 If the rule has a question, somebody has to set `ZERODAY_API_KEY` for this. Do not ask for the key in a chat.
 
-It should find the bug and be quiet about the fix. If the fix added a check and left the reported line alone, the rule needs a question first.
+It should find the bug and be quiet about the fix. Issues that are `unlikely` do not count. If the bug itself is `unlikely`, name a closer `source`, or raise `max_steps` with `with_limits`. If the fix added a check and left the reported line alone, the rule needs a question first.
 
 Then scan the whole repo and read what the rule reports. If it is always right, you are done. Do not add a question.
 
@@ -125,7 +125,9 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call that leads into the function with `matched`, or towards it. The model cannot dismiss the issue if data can also get there through other functions. If the answer depends on another function, macro or type of the project, the model gets its code as `called` and answers again. That takes four requests at most, and the strictest answer counts. If that code cannot be shown, the issue is `untriaged`, or `open` if the answers say so, and `helpers` says why under `missing`. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters, or a route with more than 50 steps, are not sent, and the issue stays `untriaged`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, `steps` lists every step on the way, one line each. `function` then has the last three functions of a route from `taint`, or every function that a route of calls goes through, and `entry` is the call that leads into the function with `matched`, or towards it. The model cannot dismiss the issue if data can also get there through other functions. If the answer depends on another function, macro or type of the project, the model gets its code as `called` and answers again. That takes four requests at most, and the strictest answer counts. If that code cannot be shown, the issue is `untriaged`, or `open` if the answers say so, and `helpers` says why under `missing`. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. It sees at most 48,000 characters at first, and gets fewer functions if they do not fit. If even the function with `matched` is too long, nothing is sent, and the issue stays `untriaged`.
+
+For a route from `taint`, zeroday also asks on its own whether the route is wrong. If the model says so, or if the route has more than 50 steps, the issue is `unlikely`. That does not depend on your question, and it also happens while the rule is on trial. `docs/rules.md` in the zeroday repo says how to change these limits.
 
 - Ask one thing that can be answered from that code and the functions it uses.
 - Name `matched` and `function` in the question.

@@ -18,6 +18,18 @@ pub fn print(
     secrets: &[Range<usize>],
     limit: usize,
 ) -> Option<String> {
+    let (text, is_all) = print_start(tree, span, marked, secrets, limit);
+    is_all.then_some(text)
+}
+
+/// Like [`print`], but stops soon after `limit`. Also gives whether that is all of the code.
+pub fn print_start(
+    tree: &Tree,
+    span: Span,
+    marked: Option<Span>,
+    secrets: &[Range<usize>],
+    limit: usize,
+) -> (String, bool) {
     let tokens = tree.tokens(span);
     let inside = marked.map(|marked| tree.tokens(marked)).unwrap_or_default();
     let mut printer = Printer::default();
@@ -56,10 +68,10 @@ pub fn print(
             printer.text.insert_str(end, "<<<");
         }
         if printer.text.len() > limit {
-            return None;
+            return (printer.text, false);
         }
     }
-    Some(printer.text.trim_end().to_owned())
+    (printer.text.trim_end().to_owned(), true)
 }
 
 /// Code of helpers has a line such as `// app::is_safe` above it. Only we may write one, so

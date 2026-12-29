@@ -15,7 +15,10 @@ pub struct Route<'a> {
     entry: Option<Code<'a>>,
     /// What there is to say about some of the steps, by number.
     notes: Vec<(usize, String)>,
+    /// Whether it is about data, and not about calls or uses.
+    is_data: bool,
     is_cut: bool,
+    is_long: bool,
     has_others: bool,
     is_extra: bool,
     /// The names of everything in a circle, since the first step says little about
@@ -32,7 +35,9 @@ impl<'a> Route<'a> {
             circle: Vec::new(),
             steps,
             notes: Vec::new(),
+            is_data: false,
             is_cut: false,
+            is_long: false,
             has_others: false,
             is_extra: false,
         }
@@ -78,7 +83,9 @@ impl<'a> Route<'a> {
             steps: steps.collect(),
             entry: route.entry.map(|place| Code::new(sources, place)),
             notes,
+            is_data: true,
             is_cut: stops.iter().any(|stop| stop.is_after_gap),
+            is_long: route.is_long,
             has_others: stops.iter().any(|stop| stop.has_others) || route.more_ways > 0,
             is_extra: route.is_extra,
             circle: Vec::new(),
@@ -95,8 +102,8 @@ impl<'a> Route<'a> {
         self.steps[self.steps.len() - 1]
     }
 
-    /// Every step, in order. Some in the middle are left out if untrusted data
-    /// takes more than 50.
+    /// Every step, in order. If untrusted data takes more than
+    /// [`max_steps`](crate::Limits::max_steps), some in the middle are left out.
     pub fn steps(&self) -> &[Code<'a>] {
         &self.steps
     }
@@ -109,9 +116,19 @@ impl<'a> Route<'a> {
         &self.circle
     }
 
+    /// Whether data takes it. Calls and uses are sure, but data can take another way.
+    pub(crate) fn is_data(&self) -> bool {
+        self.is_data
+    }
+
     /// Whether some steps are left out.
     pub(crate) fn is_cut(&self) -> bool {
         self.is_cut
+    }
+
+    /// Whether it has more steps than the rule allows.
+    pub(crate) fn is_long(&self) -> bool {
+        self.is_long
     }
 
     /// Whether data can also get there through functions that it does not show.

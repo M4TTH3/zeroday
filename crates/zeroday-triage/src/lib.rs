@@ -32,7 +32,7 @@ pub use cost::Cost;
 pub use jev::Jev;
 pub use request::{Answers, Request};
 pub use triage::{Case, Triage, Triaged};
-pub use verdict::{HelperInfo, Missing, Status, Verdict};
+pub use verdict::{EvidenceInfo, HelperInfo, Missing, Status, Verdict};
 
 /// Something that answers questions. [`Jev`] is the real one.
 pub trait Judge: Sync {

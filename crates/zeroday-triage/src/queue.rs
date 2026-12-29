@@ -10,8 +10,7 @@ const AT_ONCE: usize = 8;
 /// Jev seems to be down after this many failures in a row.
 const MAX_FAILURES: usize = 5;
 
-/// This usually costs about a dollar, and less than ten if each one is as long as it can
-/// be. So it is a limit for accidents and for somebody who wants to run up a bill.
+/// This usually costs about a dollar, and about 20 if each one is as long as it can be. So it is a limit for accidents and for somebody who wants to run up a bill.
 pub const MAX_REQUESTS: usize = 20_000;
 
 /// What happened with a list of requests.

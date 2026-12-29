@@ -56,7 +56,7 @@ const MAX_ROUNDS: usize = 50;
 const MAX_LOOKUPS: usize = 10_000_000;
 
 /// How to look for routes.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Ignore settings that can hide something.
     pub is_strict: bool,
@@ -65,6 +65,19 @@ pub struct Options {
     pub with_tests: bool,
     /// If there are thousands of ways, give all of them, and not only the shortest.
     pub every_way: bool,
+    /// How long a route can be. The middle of a longer one is left out.
+    pub max_steps: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            is_strict: false,
+            with_tests: false,
+            every_way: false,
+            max_steps: 50,
+        }
+    }
 }
 
 /// Finds the ways from a source to a sink.
@@ -111,7 +124,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     let routes = ways.par_iter().map(|way| Route {
         more_ways: way.more,
         is_extra: way.is_extra,
-        ..way.trail.route(project)
+        ..way.trail.route(project, options.max_steps)
     });
     outcome.routes = routes.collect();
     outcome.routes.sort_by_key(|route| {

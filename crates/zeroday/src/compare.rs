@@ -65,7 +65,9 @@ impl Earlier {
                 Status::NeedsReview | Status::Untriaged => {
                     known.status == issue.status && known.seen == issue.seen
                 }
-                Status::Dismissed | Status::Ignored => known.status == issue.status,
+                Status::Dismissed | Status::Unlikely | Status::Ignored => {
+                    known.status == issue.status
+                }
             }
     }
 

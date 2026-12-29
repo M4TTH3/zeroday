@@ -190,7 +190,7 @@ impl Deciders {
     }
 
     /// Whether the model already sees the function that decides. `callers` are those on the
-    /// way here. If `is_route`, each of them calls the one before it.
+    /// way here. If `is_route`, the route goes through them, so one of them calls this.
     pub fn is_known(&self, is_caller: impl Fn(Place) -> bool, is_route: bool) -> bool {
         let is_there = |of: &HashSet<Place>| of.iter().any(|&place| is_caller(place));
         let mut code = self.code.iter();

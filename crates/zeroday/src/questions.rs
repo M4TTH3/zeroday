@@ -49,18 +49,19 @@ impl Card {
         };
         *count += 1;
         *dismissed += usize::from(was_dismissed);
-        let answer = result.answer;
+        let answer = match result.wrong_route {
+            Some(sure) => format!("the route looks wrong, answer {sure:.2}"),
+            None => format!("answer {:.2}", result.answer),
+        };
         let why = match result.unseen.is_empty() {
             true => String::new(),
             false => format!(", depends on {}", result.unseen.join(", ")),
         };
         match (example.is_bug, was_dismissed) {
-            (true, true) => self
-                .notes
-                .push(format!("hidden bug, answer {answer:.2}: {about}")),
+            (true, true) => self.notes.push(format!("hidden bug, {answer}: {about}")),
             (false, false) => self
                 .notes
-                .push(format!("not cleared, answer {answer:.2}{why}: {about}")),
+                .push(format!("not cleared, {answer}{why}: {about}")),
             _ => {}
         }
     }
@@ -95,6 +96,8 @@ fn describe(number: usize, example: &Example) -> String {
 struct Outcome {
     is_dismissed: bool,
     answer: f64,
+    /// How sure the model is that the route is wrong, if that is the reason.
+    wrong_route: Option<f64>,
     /// The helpers that the model would have to see.
     unseen: Vec<String>,
 }
@@ -179,6 +182,9 @@ fn ask(
         finding.keep_question(example.question);
     }
     findings.retain(|finding| !finding.questions().is_empty());
+    if findings.iter().any(Finding::is_long) {
+        return Err(Trouble::Broken("its route has too many steps".to_owned()));
+    }
     let cases = findings.iter().map(|finding| Case {
         finding,
         limits: rule.limits,
@@ -195,7 +201,9 @@ fn ask(
         return Err(Trouble::NoAnswer(what));
     }
     // With several findings, one that went wrong counts.
-    let is_wrong = |status| (status == Status::Dismissed) == example.is_bug;
+    // Nobody looks at what is unlikely either.
+    let is_hidden = |status| matches!(status, Status::Dismissed | Status::Unlikely);
+    let is_wrong = |status| is_hidden(status) == example.is_bug;
     let verdicts = triaged.verdicts.into_iter();
     let verdict = verdicts.max_by_key(|verdict| is_wrong(verdict.status));
     let verdict = verdict.ok_or_else(|| {
@@ -211,8 +219,11 @@ fn ask(
         .into_iter()
         .filter(|one| one.missing.is_some());
     Ok(Outcome {
-        is_dismissed: verdict.status == Status::Dismissed,
+        is_dismissed: is_hidden(verdict.status),
         answer: *answer.ok_or_else(missing)?,
+        wrong_route: verdict
+            .wrong_route
+            .filter(|_| verdict.status == Status::Unlikely),
         unseen: unseen.map(|one| one.name).collect(),
     })
 }

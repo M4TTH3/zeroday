@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use zeroday_sdk::{Finding, Step};
-use zeroday_triage::{Answers, HelperInfo, Status, Verdict};
+use zeroday_triage::{Answers, EvidenceInfo, HelperInfo, Status, Verdict};
 
 use crate::rule::{Rule, is_rule_id};
 use crate::seen::{Seen, hash};
@@ -49,11 +49,17 @@ pub struct Issue {
     /// How sure the AI model is of a yes to each question, from 0 to 1.
     #[serde(skip_serializing_if = "Answers::is_empty")]
     pub answers: Answers,
+    /// How sure it is that the data never gets to the code, from 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrong_route: Option<f64>,
     /// What may decide whether the code is safe, with what the model could not see of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub helpers: Vec<HelperInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub route: Vec<RouteStep>,
+    /// What the AI model gets to see. It is long, so it comes last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceInfo>,
 }
 
 #[derive(Serialize)]
@@ -143,12 +149,14 @@ pub fn issues(
             own_status: verdict.status,
             seen,
             answers: verdict.answers,
+            wrong_route: verdict.wrong_route,
             helpers: verdict.helpers,
             path: finding.path().to_owned(),
             line: finding.line(),
             function: finding.function().to_owned(),
             code: finding.code().to_owned(),
             route: finding.steps().iter().map(RouteStep::from).collect(),
+            evidence: verdict.evidence,
         }
     })
     .collect()
