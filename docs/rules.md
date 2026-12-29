@@ -40,6 +40,7 @@ fn main() -> std::process::ExitCode {
 | No recursion, `while`, `unsafe` and so on | `no_recursion`, `no_syntax` |
 | Functions, methods or macros nobody should call | `no_call("println!")` |
 | A function everybody has to call | `must_call("check_permission")` |
+| A function that needs another one with it | `no_call_without("glob::glob", "escape_pattern")` |
 | How things are named, and how long functions are | `type_names("Handler$")`, `function_names`, `max_function_lines` |
 | Text that should not be in some files | `no_text("DROP TABLE")` |
 

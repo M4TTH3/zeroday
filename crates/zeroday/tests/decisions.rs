@@ -472,6 +472,23 @@ fn some_functions_must_be_called() {
 }
 
 #[test]
+fn some_calls_need_another_one() {
+    let code = "
+        use glob::glob as search;
+        fn escape(text: &str) -> String { text.into() }
+        fn prepare(text: &str) -> String { escape(text) }
+        fn good() { search(&escape(NAME)); }
+        fn good_through_another() { let all = || search(&prepare(NAME)); }
+        fn bad() { search(NAME); }
+        static ALL: Paths = search(NAME);
+        fn log() { warn!(NAME); }";
+    let without = |name, other| found(rule().no_call_without(name, other), code);
+    assert_eq!(without("glob::glob", "escape"), ["search(NAME)"; 2]);
+    assert_eq!(without("glob::glob", "crate::escape"), ["search(NAME)"; 2]);
+    assert_eq!(without("warn!", "escape"), ["warn!(NAME)"]);
+}
+
+#[test]
 fn functions_have_a_longest_length() {
     let code = "#[test_attribute]\nfn three() {\n  a();\n}\nfn four() {\n  a();\n  b();\n}";
     let found = |lines| found(rule().max_function_lines(lines), code).len();

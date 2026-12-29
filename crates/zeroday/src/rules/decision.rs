@@ -42,6 +42,8 @@ enum Check {
         is_strict: bool,
     },
     MustCall(&'static str),
+    /// Nobody may call the first one without the second.
+    CallWithout([&'static str; 2]),
     FunctionLines(usize),
     FunctionNames(Regex),
     TypeNames(Regex),
@@ -247,6 +249,39 @@ impl Decision {
         self.check(Check::MustCall(name))
     }
 
+    /// Bans a function or macro, unless the function around the call also calls
+    /// `other`, directly or through others.
+    ///
+    /// ```
+    /// use zeroday::check;
+    /// use zeroday::rules::Decision;
+    ///
+    /// let safe_names = Decision::new("safe-names", "check the name with is_safe_name first")
+    ///     .no_call_without("std::fs::remove_file", "is_safe_name");
+    /// check(safe_names)
+    ///     .file(
+    ///         "src/lib.rs",
+    ///         "fn delete(name: &str) { std::fs::remove_file(name); }
+    ///          fn delete_safely(name: &str) {
+    ///              if is_safe_name(name) { std::fs::remove_file(name); }
+    ///          }",
+    ///     )
+    ///     .finds(1);
+    /// ```
+    ///
+    /// It does not look at what `other` says, or if it comes first. Names work like in
+    /// [`Decision::no_call`] and [`Decision::must_call`].
+    ///
+    /// # Panics
+    ///
+    /// If nothing can have one of these names.
+    #[track_caller]
+    pub fn no_call_without(self, name: &'static str, other: &'static str) -> Self {
+        check_name(name.strip_suffix('!').unwrap_or(name));
+        check_name(other);
+        self.check(Check::CallWithout([name, other]))
+    }
+
     /// The most lines a function can have.
     pub fn max_function_lines(self, lines: usize) -> Self {
         self.check(Check::FunctionLines(lines))
@@ -371,6 +406,7 @@ impl Check {
             Check::Call(name) => ("no_call", std::slice::from_ref(name)),
             Check::Use(name) => ("no_use", std::slice::from_ref(name)),
             Check::MustCall(name) => ("must_call", std::slice::from_ref(name)),
+            Check::CallWithout(names) => ("no_call_without", names),
             Check::Layers { modules, is_strict } => match is_strict {
                 true => ("strict_layers", modules),
                 false => ("layers", modules),
@@ -393,6 +429,12 @@ impl Check {
             Check::Syntax(syntax) => cx.find(|code| syntax.fits(code)),
             Check::Layers { modules, is_strict } => wrong_uses(cx, modules, *is_strict),
             Check::MustCall(name) => functions(&|f| has_body(f) && !cx.project().reaches(f, name)),
+            Check::CallWithout([name, other]) => {
+                let is_safe = |function| cx.project().reaches(function, other);
+                let mut found = calls(cx, name);
+                found.retain(|call| !call.function().is_some_and(is_safe));
+                found
+            }
             Check::FunctionLines(most) => functions(&|f| f.line_count() > *most),
             Check::FunctionNames(names) => {
                 functions(&|f| !names.is_match(f.name()) && !is_name_given(f))
