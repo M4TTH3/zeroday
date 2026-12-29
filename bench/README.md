@@ -23,33 +23,36 @@ things: which bugs do general rules miss, and can a small rule for one project c
   for. It only read `.rs` files, and the mistake in mise is in a `.toml`.
 - CodeQL ran with its `security-extended` queries and 7 GB of memory. It has queries for these
   kinds of bugs, but none of its reports was about one of the fifteen. It took 2 to 64 minutes
-  for each project. For some that it missed, we only scanned the version with the bug.
+  for each project, while other work ran on the same laptop. For some that it missed, we only
+  scanned the version with the bug.
 - Semgrep and CodeQL can run your own rules too. We only wrote some for zeroday.
 
 ## Results
 
-| Project | The mistake | Semgrep | CodeQL | zeroday | A rule for the project |
-| --- | --- | --- | --- | --- | --- |
-| **The first five** | | | | | |
-| matrix-rust-sdk | text from a caller becomes SQL | - | - | - | found |
-| atomic-server | saved text becomes a file path | - | - | found | |
-| sevenz-rust2 | a name in an archive becomes a path | - | - | found * | |
-| zip2 | links in an archive get around a check | - | - | found * | |
-| lemmy | text from a query in an address that the server asks | - | - | found | |
-| **Five more to learn from** | | | | | |
-| crw | the browser follows redirects without a check | - | - | - | found |
-| fallow | a check forgets that `.*` also matches `..` | - | - | - | found |
-| uv | a check of a path forgets `C:` on Windows | - | - | found * | |
-| mistral.rs | an address in a request can also be a file | - | - | found * | |
-| coreutils | `/../` gets around `--preserve-root` | - | - | - | found |
-| **Five that we set aside** | | | | | |
-| codewhale | a list of safe commands has some that start others | - | - | - | - |
-| mise | a project can choose the shell that runs | - | - | - | found |
-| rmcp | the client asks any address that a server names | - | - | - | found |
-| prompty | a prompt file can include any other file | - | - | - | found |
-| surrealdb | a check of a redirect forgets the port | - | - | - | found |
+| Project | The mistake | Semgrep | CodeQL | zeroday | A rule for the project | Seconds | Cents |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **The first five** | | | | | | | |
+| matrix-rust-sdk | text from a caller becomes SQL | - | - | - | found | 2.2 | 0 |
+| atomic-server | saved text becomes a file path | - | - | found | | 0.8 | 0.21 |
+| sevenz-rust2 | a name in an archive becomes a path | - | - | found * | | 0.1 | 0.03 |
+| zip2 | links in an archive get around a check | - | - | found * | | 0.3 | 0.05 |
+| lemmy | text from a query in an address that the server asks | - | - | found | | 0.5 | 0.02 |
+| **Five more to learn from** | | | | | | | |
+| crw | the browser follows redirects without a check | - | - | - | found | 0.5 | 0 |
+| fallow | a check forgets that `.*` also matches `..` | - | - | - | found | 4.4 | 0 |
+| uv | a check of a path forgets `C:` on Windows | - | - | found * | | 12 | 0.08 |
+| mistral.rs | an address in a request can also be a file | - | - | found * | | 5.9 | 0.17 |
+| coreutils | `/../` gets around `--preserve-root` | - | - | - | found | 1.0 | 0 |
+| **Five that we set aside** | | | | | | | |
+| codewhale | a list of safe commands has some that start others | - | - | - | - | 33 | 0.72 |
+| mise | a project can choose the shell that runs | - | - | - | found | 3.1 | 0 |
+| rmcp | the client asks any address that a server names | - | - | - | found | 1.2 | 0 |
+| prompty | a prompt file can include any other file | - | - | - | found | 0.2 | 0 |
+| surrealdb | a check of a redirect forgets the port | - | - | - | found | 8.3 | 0 |
 
-A `-` is a miss. The last column is empty if the built in rules find the bug, so we wrote none.
+A `-` is a miss. The column for the project's rule is empty if the built in rules find the bug,
+so we wrote none. The time and the price are for the scan that finds the bug, or for the built in
+rules if none does. The rules for projects ran all eight at once, and never ask the AI model.
 With a `*`, zeroday still reports it after the fix, because it doesn't know that the new check
 makes it safe. A rule can name the check with `cleaned_by`. That leaves 4 of 20 reports for zip2,
 and 12 of 15 for sevenz-rust2. The others don't go through the check.
@@ -127,6 +130,9 @@ nix develop -c bench/run.sh codeql
 nix develop -c bench/run.sh rules
 python3 -I bench/score.py
 ```
+
+`run.sh` never sends anything. For the price, we scanned each project once more with a key, and
+without `--no-triage`.
 
 `get.sh` downloads the projects and Semgrep's rules, and builds zeroday. It does not install
 Semgrep or CodeQL. Put them in `tools/semgrep` and `tools/codeql` there. We used Semgrep 1.190.0

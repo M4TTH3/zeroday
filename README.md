@@ -1,20 +1,8 @@
 # zeroday
 
-**Let AI turn what your team knows into security checks, and run them on every pull request.**
+**Turn your team's rules into checks for your Rust code, and fail the pull requests that break them.**
 
-> zeroday is not meant to replace Aikido or Semgrep. Use those for the bugs that any project can have. Use zeroday to let AI build the checks that only make sense in your project, and to hold all new code to them, whether a person or an AI wrote it.
-
-It scans Rust code. It is an early version, so expect some things to change.
-
-## Why
-
-Every project has rules that no scanner knows:
-
-- Only the payments code talks to Stripe.
-- Every admin function checks the permission.
-- Handlers never use the database directly.
-
-They are in a document, or in somebody's head. People forget them, and an AI agent may never have read them. In zeroday, each one is a few lines that fail the build:
+Every project has rules that no scanner knows. Only the payments code talks to Stripe. Every admin function checks the permission. With zeroday, your AI agent writes each one as a few lines of Rust:
 
 ```rust,no_run
 use zeroday::plugins;
@@ -29,20 +17,65 @@ fn main() -> std::process::ExitCode {
         Decision::new("admin-permission", "call check_permission in here")
             .must_call("check_permission")
             .in_files("src/admin"),
-        Decision::new("no-database-in-handlers", "call a service instead")
-            .no_use("sqlx")
-            .in_files("src/handlers"),
     ])
 }
 ```
 
-## Get started
+zeroday is an early version, and it doesn't replace Semgrep or Aikido. Keep what you have, and use zeroday for the rules that only your project has.
 
-You need git, Rust 1.95 or newer, and a C compiler. Any AI agent that can edit files will do. The prompts below are for Claude Code.
+## Tested on 15 real bugs
 
-This page and the docs describe the newest code. The last version, `v0.1.0-alpha.1`, does not have all of it yet, such as step 5 and failing only for new issues.
+We took 15 public security bugs in Rust projects and scanned the code from before the fix. **zeroday found 14 of them.** Each of those scans took less than 13 seconds, and less than a cent for the AI model.
 
-1. **Add zeroday to your repo.** This copies a folder with a few example rules, and instructions that teach an AI how to write more. Its [README](template/README.md) has a few small steps to finish the setup.
+| Project | The bug | Lines | Scan | AI cost |
+|---|---|--:|--:|--:|
+| **Project rule** | *found by a small rule for that project* | | | |
+| [coreutils](https://github.com/advisories/GHSA-4c7q-4928-8445) | `/../` gets around `--preserve-root` | 218k | 1.0&nbsp;s | 0 |
+| [surrealdb](https://github.com/advisories/GHSA-97vg-427p-8hx5) | a redirect can go to a forbidden port | 450k | 8.3&nbsp;s | 0 |
+| [matrix-rust-sdk](https://github.com/advisories/GHSA-275g-g844-73jh) | a function argument becomes SQL | 310k | 2.2&nbsp;s | 0 |
+| [mise](https://github.com/advisories/GHSA-g74g-rg72-j2p3) | a project you don't trust can pick the shell | 208k | 3.1&nbsp;s | 0 |
+| [rmcp](https://github.com/advisories/GHSA-c9xm-49cp-xcr9) | the client opens any address a server sends | 55k | 1.2&nbsp;s | 0 |
+| [fallow](https://github.com/advisories/GHSA-h4fr-cmh5-qr62) | a pattern with `.*` gets out of the folder | 1.1M | 4.4&nbsp;s | 0 |
+| [crw](https://github.com/advisories/GHSA-5jp3-339h-vxqw) | the browser follows redirects without a check | 91k | 0.5&nbsp;s | 0 |
+| [prompty](https://github.com/advisories/GHSA-wxhm-2mq7-7697) | a prompt file can include any other file | 35k | 0.2&nbsp;s | 0 |
+| **Built in rule** | *found without any setup* | | | |
+| [uv](https://github.com/advisories/GHSA-2cv4-cqwr-gwf7) | a file in an archive lands outside the folder | 546k | 12&nbsp;s | 0.08¢ |
+| [lemmy](https://github.com/advisories/GHSA-jvxv-2jjp-jxc3) | a query changes an address the server opens | 56k | 0.5&nbsp;s | 0.02¢ |
+| [mistral.rs](https://github.com/advisories/GHSA-wfgq-w7cq-qj7j) | the address of an image can be a local file | 296k | 5.9&nbsp;s | 0.17¢ |
+| [zip2](https://github.com/advisories/GHSA-hjqx-j4rw-g7xv) | links in an archive get around the path check | 24k | 0.3&nbsp;s | 0.05¢ |
+| [atomic-server](https://github.com/advisories/GHSA-8vc4-8hjq-988p) | text that a user saved becomes a file path | 24k | 0.8&nbsp;s | 0.21¢ |
+| [sevenz-rust2](https://github.com/advisories/GHSA-qh76-45cr-8xrc) | a name in an archive becomes a file path | 8k | 0.1&nbsp;s | 0.03¢ |
+| **Missed** | | | | |
+| [codewhale](https://github.com/advisories/GHSA-3mgh-93r5-r7jf) | a list of safe commands has unsafe ones | 539k | 33&nbsp;s | 0.72¢ |
+
+*The time is without the wait for the AI model. Answers are saved, so scanning the same code again costs nothing.*
+
+Good to know:
+
+- **The project rules are small and exact.** Each has about 30 lines at most and points at 7 places or fewer. We wrote them after we knew the fix, like you would after fixing a bug.
+- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix.
+- **Semgrep's free rules and CodeQL found none of the 15.** This isn't a ranking. Semgrep has no free rules for these kinds of bugs in Rust, and both can run your own rules too. We only wrote some for zeroday.
+- **These results are from the newest code.** The last release has fewer rules.
+
+The [benchmark](bench/README.md) has all numbers, and what they can't show.
+
+## Try it
+
+```bash
+cargo install --git https://github.com/M4TTH3/zeroday --tag v0.1.0-alpha.1 zeroday
+```
+
+```bash
+zeroday scan path/to/repo --out zeroday-out
+```
+
+This looks for SQL injection, path traversal and command injection with the [built in rules](docs/rules.md#the-built-in-rules). It also reports every `unwrap()`, as an example of a simple rule.
+
+## Add your own rules
+
+You need git, Rust 1.95 or newer, a C compiler, and an AI agent that can edit files.
+
+1. **Copy the template into your repo**, and follow the short `zeroday/README.md` in it:
 
    ```bash
    git clone --depth 1 --branch v0.1.0-alpha.1 \
@@ -50,17 +83,15 @@ This page and the docs describe the newest code. The last version, `v0.1.0-alpha
    cp -r /tmp/zeroday/template zeroday
    ```
 
-2. **Let AI find out what matters in your project.** Use plan mode, so that it asks before it builds:
+2. **Let AI find your rules:**
 
-   > Read our code, our docs and our last bug fixes. Ask me about anything that is not clear. Then list the design decisions and security rules this project depends on, and say which ones zeroday could check.
+   > Read our code, our docs and our last bug fixes. List the design decisions and security rules this project depends on, and say which ones zeroday could check. Ask me about anything that is not clear.
 
-3. **Pick the ones you want, and let it build them:**
+3. **Pick the ones you want, and let AI build them:**
 
    > Follow zeroday/.claude/skills/write-zeroday-rule/SKILL.md to build these rules. Try each one on a commit that fixed such a bug.
 
-   The scanner has a command for that, `check-rule`. A good rule finds the bug before the fix, and is quiet after it.
-
-4. **Run it on every pull request.** Issues are shown next to the code. Only new ones fail the job, so you can start in an old project too. The [whole workflow file](docs/ci.md) is short.
+4. **Run them on every pull request.** The [CI page](docs/ci.md) has the whole file.
 
    ```yaml
    - uses: actions/checkout@v7
@@ -70,9 +101,7 @@ This page and the docs describe the newest code. The last version, `v0.1.0-alpha
        api-key: ${{ secrets.ZERODAY_API_KEY }}
    ```
 
-5. **Keep teaching it.** After you fix a bug or decide something new, ask for a rule, so that it does not come back. When a rule is wrong, say why in a [comment](docs/results.md#ignore-one-issue). From time to time, let AI learn from those:
-
-   > Follow zeroday/.claude/skills/improve-zeroday-rule/SKILL.md for all comments that ignore an issue.
+With `v0.1.0-alpha.1`, old issues fail a pull request too. So first remove the rules that already report something from `zeroday/src/main.rs`.
 
 ## How it works
 
@@ -83,58 +112,16 @@ This page and the docs describe the newest code. The last version, `v0.1.0-alpha
   </picture>
 </p>
 
-- **Rules are plain Rust.** AI can write and test them, and you can read them. They see types, who calls whom, and where data goes, through all functions of the project.
-- **The model never finds anything itself.** It only clears false alarms, by answering a question about the code around them. Our 61 test questions cost less than a cent together, and answers are saved.
-- **A new rule cannot dismiss anything.** What the model would clear is marked for review, until you have seen it get real bugs right and decide to trust it.
-- **A scan sends nothing anywhere unless you add a key** from [OpenRouter](https://openrouter.ai). Then only the code around a suspicious line is sent, and text that looks like a password is hidden first. [What is sent exactly](docs/results.md#what-leaves-your-machine)
-
-## How it compares
-
-We took 15 real security bugs from GitHub's advisories for Rust projects, such as uv, coreutils and matrix-rust-sdk, and scanned the code from before and after each fix:
-
-| | Bugs found |
-|---|---|
-| Semgrep with its free Rust rules | 0 of 15 |
-| CodeQL with its `security-extended` queries | 0 of 15 |
-| zeroday with its built in rules | 6 of 15 |
-| zeroday with a small rule for the project too | 14 of 15 |
-
-This isn't a ranking. Semgrep's free rules have none for these kinds of bugs in Rust. zeroday learned from ten of the 15, and all six that its built in rules find are among those. It still reports four of the six after the fix, and it found none of the five that we had set aside. We wrote the rules for the projects after we knew the fix, as you would after fixing a bug.
-
-That is the gap zeroday is for. A mistake that your project made once becomes a small rule, so it doesn't come back. Semgrep and CodeQL can run your own rules too, but we only wrote some for zeroday.
-
-It's also cheap. All 15 projects have 3.9 million lines. Scanning each of them once took 99 seconds on a laptop, without the AI model. Its questions cost 1.4 cents. But for 9 out of 10 reports, the way that the data takes was too long to ask about, so on a large project the built in rules still give you a long list.
-
-The [benchmark](bench/README.md) has all bugs, rules and numbers.
-
-## Try it without a setup
-
-These rules are built in:
-
-| Rule | Reports |
-|---|---|
-| `sql-injection` | Text from a web request that becomes part of a SQL command |
-| `path-traversal` | A file whose path comes from a web request |
-| `command-injection` | Text from a web request in a command that the server runs |
-| `request-forgery` | A request that the server sends to an address with text from a web request |
-| `archive-path` | A file whose path comes out of a zip, tar, 7z, rar or cab file |
-| `unwrap` | Every `unwrap()`, as an example of a simple rule |
-
-```bash
-cargo install --git https://github.com/M4TTH3/zeroday --tag v0.1.0-alpha.1 zeroday
-```
-
-```bash
-zeroday scan path/to/repo --out zeroday-out
-```
-
-You get one JSON file for each issue, with the place, the reason, and the way the data took. zeroday never changes your code. It only flags, and your AI agent can fix the issue from that file. The first four rules know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq. This program only knows the built in rules. For your own, use the one from the template. `request-forgery` and `archive-path` come with the next version.
+- **Rules see the whole project.** They follow calls and data through all functions, such as from a web request to a SQL query. You can test each rule on the commit that fixed the bug.
+- **The AI model finds nothing itself.** It only clears false alarms. Until you decide to trust a new rule, what the model would clear is marked for review.
+- **A scan sends nothing** unless you add a key from [OpenRouter](https://openrouter.ai). Then it sends the functions around a suspicious line, and hides what looks like a password. [What is sent exactly](docs/results.md#what-leaves-your-machine)
+- **It never changes your code.** You get one JSON file for each issue, and your AI agent can fix it from there.
 
 ## Read more
 
-- [Write your own rules](docs/rules.md): what a rule can check, how to follow data, and how to ask the model
-- [What a scan gives you](docs/results.md): the files, what each status means, what is scanned, and how to get fewer false alarms with rust-analyzer
-- [Scan in CI](docs/ci.md): all settings of the GitHub Action, and how to use it elsewhere
-- [Work on zeroday](CONTRIBUTING.md), which [checks its own code](zeroday/src/main.rs) with its own rules
+- [Write your own rules](docs/rules.md)
+- [What a scan gives you](docs/results.md)
+- [Scan in CI](docs/ci.md)
+- [Work on zeroday](CONTRIBUTING.md)
 
 [MIT](LICENSE) license.

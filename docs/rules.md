@@ -64,6 +64,21 @@ fn main() -> std::process::ExitCode {
 
 The decisions about the code of zeroday itself are in [zeroday/src/main.rs](../zeroday/src/main.rs).
 
+## The built in rules
+
+The `zeroday` program only has these. In your own scanner, add the ones you want to the list, such as `zeroday::rules::SqlInjection`.
+
+| Rule | Reports |
+|---|---|
+| `sql-injection` | Text from a web request that becomes part of a SQL command |
+| `path-traversal` | A file whose path comes from a web request |
+| `command-injection` | Text from a web request in a command that the server runs |
+| `request-forgery` | A request that the server sends to an address with text from a web request |
+| `archive-path` | A file whose path comes out of a zip, tar, 7z, rar or cab file |
+| `unwrap` | Every `unwrap()`, as an example of a simple rule |
+
+The first four know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq.
+
 ## Write a rule in Rust
 
 For anything else, a rule is a small Rust type. In this one, only functions that delete something have to check the permission:
