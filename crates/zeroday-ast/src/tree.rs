@@ -213,6 +213,17 @@ impl Tree {
         item
     }
 
+    /// An item with the attributes above it, such as `#[test]`.
+    pub fn with_attributes(&self, item: NodeId) -> Span {
+        let span = self.node(item).span;
+        let extra = self.extra(item).iter();
+        let starts = extra.map(|&id| self.node(id).span.start);
+        Span {
+            start: starts.fold(span.start, u32::min),
+            ..span
+        }
+    }
+
     /// The smallest node that has a span in it.
     pub fn node_at(&self, span: Span) -> NodeId {
         let mut found = self.root;

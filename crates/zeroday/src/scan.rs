@@ -16,7 +16,7 @@ use crate::issue::{Issue, Opinion, give_ids, issues};
 use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
-use crate::seen::{Seen, seen};
+use crate::seen::{Seen, add_helpers, seen};
 use crate::source::Source;
 
 /// Everything one scan found.
@@ -329,7 +329,9 @@ impl Found<'_, '_> {
         };
 
         let opinions = triaged.verdicts.iter().cloned().zip(comments);
-        let opinions = opinions.zip(seen(&sources, findings));
+        let mut seen = seen(&sources, findings);
+        add_helpers(&sources, &mut seen, &triaged.verdicts);
+        let opinions = opinions.zip(seen);
         let opinions = opinions.map(|((verdict, comment), seen)| Opinion {
             verdict,
             comment,

@@ -59,6 +59,23 @@ pub fn is_in_macro_call(project: &Project, name: &str) -> bool {
     })
 }
 
+/// The macros outside of functions that get this name, each with its code if it is the
+/// project's own. Also a `macro_rules` that has the name in it.
+pub fn macros_with(project: &Project, name: &str) -> Vec<Place> {
+    let mut found = Vec::new();
+    for &at in project.hidden().outside_functions(name) {
+        match project.file(at.file).tree.kind(at.node) {
+            Kind::Macro { path, .. } if is_item(project, at) => {
+                found.push(at);
+                found.extend(macro_code(project, Place { node: *path, ..at }));
+            }
+            Kind::Other { name: kind, .. } if *kind == "macro_rules" => found.push(at),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Whether some code is in no function.
 pub fn is_item(project: &Project, at: Place) -> bool {
     let tree = &project.file(at.file).tree;

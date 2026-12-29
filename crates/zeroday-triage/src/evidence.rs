@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::mem::discriminant;
 use std::ops::Range;
 
-use zeroday_ast::{File, Kind, NodeId, Place, Project, Span};
+use zeroday_ast::{File, Kind, NodeId, Place, Project};
 use zeroday_sdk::{Finding, Opened, Sources, secrets};
 
 use crate::print::{print, shown_nodes};
@@ -195,7 +195,7 @@ fn print_items(
         }
         let file = project.file(item.file);
         let secrets = sources.secrets(item.file);
-        let span = with_attributes(file, item.node);
+        let span = file.tree.with_attributes(item.node);
         if matched.is_none()
             && let Some(name) = project.full_names(item).first()
         {
@@ -226,17 +226,6 @@ fn safe_name(full: &str) -> &str {
     name.trim_start_matches(':')
 }
 
-/// `#[test]` says a lot about the function below it.
-fn with_attributes(file: &File, node: NodeId) -> Span {
-    let span = file.tree.node(node).span;
-    let extra = file.tree.extra(node).iter();
-    let starts = extra.map(|&id| file.tree.node(id).span.start);
-    Span {
-        start: starts.fold(span.start, u32::min),
-        ..span
-    }
-}
-
 /// The constants that a function or constant uses, since they say what a name stands for.
 /// Only those that are not shown yet. Gives `None` if they are too long.
 fn constants(sources: &Sources, function: Place, shown: &mut Vec<Place>) -> Option<String> {
@@ -252,7 +241,7 @@ fn constants(sources: &Sources, function: Place, shown: &mut Vec<Place>) -> Opti
                     continue;
                 }
                 shown.push(place);
-                let span = with_attributes(home, place.node);
+                let span = home.tree.with_attributes(place.node);
                 let secrets = sources.secrets(place.file);
                 text += &print(&home.tree, span, None, secrets, MAX_LENGTH - text.len())?;
                 text += "\n";

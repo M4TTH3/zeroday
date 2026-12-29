@@ -57,7 +57,7 @@ A function called `is_safe` can be wrong. So zeroday also asks about each functi
 
 - `matters` is how sure the model is of that, from 0 to 1. A function or macro counts above 0.3, and a type from 0.5. It is left out if zeroday did not ask.
 - `path` and `line` are left out if there is more than one with that name, or if zeroday cannot find its code.
-- `missing` says why the model could not see the code. The issue is then `untriaged`, or `open` if an answer already said so.
+- `missing` says why the model could not see all of its code. The issue is then `untriaged`, or `open` if an answer already said so.
 
 | `missing` | Reason |
 |---|---|
@@ -147,7 +147,7 @@ It counts for one rule and one line, its own or the next one with code. If a sta
 
 A comment without a reason does not count. The manifest lists it under `problems`, and in Rust files also one that names no rule or ignores nothing. Zeroday cannot tell if a reason is still true, so read the comment again when you change the code.
 
-A change could ignore its own issues that way. With `--approved-in main`, a comment only counts if `main` has it too, with the same reason and the same code. That is the whole function around the issue, and every function on its `route`. Outside of Rust, it is the 20 lines above and below. Otherwise the issue keeps its status, and `comment` shows what somebody wrote. The [GitHub Action](ci.md) does this for pull requests.
+A change could ignore its own issues that way. With `--approved-in main`, a comment only counts if `main` has it too, with the same reason and the same code. That is the whole function around the issue, and every function on its `route`, with attributes such as `#[authorize]`. Outside of Rust, it is the 20 lines above and below. Otherwise the issue keeps its status, and `comment` shows what somebody wrote. The [GitHub Action](ci.md) does this for pull requests.
 
 ## Only look at new issues
 
@@ -160,7 +160,7 @@ cargo zeroday scan . --out zeroday-out --fail-on open --new-since main
 All issues are still written, and `new` says which ones are new. An issue keeps its `id` when it moves in a file, but it counts as new after you rename the file or the function. It is also new if
 
 - it was dismissed before and is not any more, for example because somebody removed a check or broke the function that does it
-- nobody could say if it was fine, and the code around it changed
+- nobody could say if it was fine, and the code around it or the [code that matters](#code-that-matters-for-the-answer) changed
 - it has a comment that is not approved yet
 
 An open issue stays old, whatever happens around it. If the name of a branch is also the name of a tag, write `refs/heads/main`.

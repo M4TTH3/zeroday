@@ -164,6 +164,97 @@ fn an_unanswered_question_is_new_if_the_code_changed() {
     assert_eq!(test.scan_with(&args).exit_code, 1);
 }
 
+/// The line and its function are the same, but the check does nothing any more.
+#[test]
+fn an_issue_is_new_if_a_helper_changed() {
+    const SHOW: &str = "use super::check::is_known; fn show(id: Id, all: Map) { if !is_known(&id) || id.x.is_in() { return; } all.get(&id).unwrap(); }\n";
+    const GOOD: &str =
+        "fn is_known(id: &Id) -> bool { ALL.contains(id) }\nconst ALL: [Id; 1] = [1];\n";
+    let new_after = |before: &str, after: &str| {
+        let test = SystemTest::new()
+            .rules("unwrap-in-handler")
+            .file("src/handlers/user.rs", SHOW)
+            .file("src/handlers/check.rs", before)
+            .jev_answers("guarded", 0.6)
+            .jev_answers("is_known", 0.9)
+            .jev_answers("is_in", 0.9)
+            .jev_answers("deep", 0.9)
+            .jev_answers("Known", 0.9);
+        test.commit("before");
+        test.write("src/handlers/check.rs", after);
+        let scan = test.scan_with(&SINCE);
+        assert_eq!(scan.issues().len(), 1);
+        new(&scan)[0]
+    };
+    assert!(!new_after(
+        GOOD,
+        &format!("// New.\nfn other() {{}}\n{GOOD}")
+    ));
+    assert!(new_after(GOOD, &GOOD.replace("ALL.contains(id)", "true")));
+    assert!(new_after(GOOD, &GOOD.replace("[1]", "[2]")));
+    // A macro could make it, so the model did not see it.
+    let made = "macro_rules! make { ($name:ident) => { fn $name(id: &Id) -> bool { ALL.contains(id) } } }\nmake!(is_known);\n";
+    assert!(!new_after(made, &format!("{made}fn other() {{}}\n")));
+    assert!(new_after(made, &made.replace("ALL.contains(id)", "true")));
+    assert!(new_after(
+        made,
+        &made.replace("make!(is_known)", "make!(is_known, 1)")
+    ));
+    // One is missing, and the other one calls something that changed.
+    let deep = "make!(is_in);\nfn is_known(id: &Id) -> bool { deep(id) }\nfn deep(id: &Id) -> bool { ALL.contains(id) }\n";
+    assert!(new_after(deep, &deep.replace("ALL.contains(id)", "true")));
+    // The model could not even see these, because nobody knows which one is meant.
+    let method = |n: usize| format!("impl A{n} {{ fn is_in(&self) -> bool {{ self.{n} }} }}\n");
+    let many: String = (0..17).map(method).collect();
+    assert!(new_after(&many, &many.replace("self.16", "true")));
+    // Two of three have the same code.
+    let three = "impl A { fn is_in(&self) -> bool { self.0 } } impl B { fn is_in(&self) -> bool { self.0 } } impl C { fn is_in(&self) -> bool { true } }";
+    assert!(new_after(three, &three.replacen("self.0", "true", 1)));
+    // The code says that there is another version, but the one we see changed.
+    let two = "lib::make!(is_known);\nfn is_known(id: &Id) -> bool { deep(id) }\nfn deep(id: &Id) -> bool { ALL.contains(id) }\n";
+    assert!(new_after(two, &two.replace("ALL.contains(id)", "true")));
+    // Only the attribute says what the type checks.
+    let ty = "#[check(max = 5)]\npub struct Known(u8);\nfn is_known(id: &Known) -> bool { id.is_in() }\n";
+    assert!(new_after(ty, &ty.replace("5", "500")));
+    // A macro without a name in its call.
+    let macro_only = "macro_rules! make { () => { pub fn is_known(id: &Id) -> bool { ALL.contains(id) } } }\nmake!();\n";
+    assert!(new_after(
+        macro_only,
+        &macro_only.replace("ALL.contains(id)", "true")
+    ));
+}
+
+/// Without an answer, nobody knows which functions matter, so all of them count.
+#[test]
+fn an_issue_without_an_answer_is_new_if_a_helper_changed() {
+    let code = "fn show(id: Id, all: Map) { if !is_known(&id) { return; } all.get(&id).unwrap(); }\nfn is_known(id: &Id) -> bool { ALL.contains(id) }\n";
+    let test = SystemTest::new()
+        .rules("unwrap-in-handler")
+        .file("src/handlers/user.rs", code)
+        .jev_is_down();
+    test.commit("before");
+    assert_eq!(new(&test.scan_with(&SINCE)), [false]);
+    test.write(
+        "src/handlers/user.rs",
+        &code.replace("ALL.contains(id)", "true"),
+    );
+    assert_eq!(new(&test.scan_with(&SINCE)), [true]);
+}
+
+/// The function of the issue is the same, but not a list that it uses.
+#[test]
+fn an_issue_is_new_if_a_constant_changed() {
+    let code = "fn show(id: Id, all: Map) { if !LIST.contains(&id) { return; } all.get(&id).unwrap(); }\nconst LIST: &[Id] = &[1];\n";
+    let test = SystemTest::new()
+        .rules("unwrap-in-handler")
+        .file("src/handlers/user.rs", code)
+        .jev_answers("guarded", 0.6);
+    test.commit("before");
+    assert_eq!(new(&test.scan_with(&SINCE)), [false]);
+    test.write("src/handlers/user.rs", &code.replace("&[1]", "&[1, 2]"));
+    assert_eq!(new(&test.scan_with(&SINCE)), [true]);
+}
+
 /// The first use is the same, but it is about other modules.
 #[test]
 fn another_circle_is_new() {

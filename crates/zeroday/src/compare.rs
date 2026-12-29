@@ -98,13 +98,14 @@ impl Earlier {
         }
     }
 
-    /// Whether it had the same comment about the same code.
+    /// Whether it had the same comment about the same code. What the AI model says does not
+    /// count, because somebody already decided.
     fn ignores(&self, issue: &Issue) -> bool {
         let known = self.issues.get(&issue.id);
         known.is_some_and(|known| {
             known.status == Status::Ignored
                 && known.comment == issue.comment
-                && known.seen == issue.seen
+                && known.seen.is_same_code(&issue.seen)
         })
     }
 

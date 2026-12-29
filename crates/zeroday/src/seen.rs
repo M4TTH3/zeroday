@@ -7,6 +7,7 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 use zeroday_ast::{Place, Tree};
 use zeroday_sdk::{Finding, Sources, Step};
+use zeroday_triage::Verdict;
 
 /// Hashes of the code behind a finding. They are never written anywhere, because
 /// they are made from the code with its secrets.
@@ -16,6 +17,15 @@ pub struct Seen {
     pub code: String,
     /// Every function on the way to it. For plain text, the lines around it.
     pub around: String,
+    /// The code that matters for the answer, such as a function that checks the value.
+    pub helpers: String,
+}
+
+impl Seen {
+    /// Whether the code is the same, whatever the AI model says about it.
+    pub fn is_same_code(&self, other: &Seen) -> bool {
+        self.code == other.code && self.around == other.around
+    }
 }
 
 /// Collects this for each finding. Formatting and comments do not count.
@@ -52,13 +62,29 @@ pub fn seen(sources: &Sources, findings: &[(usize, Finding)]) -> Vec<Seen> {
         all.push(Seen {
             code: hash(&[&tree(place).signature(span)]),
             around: hash(&around.iter().map(String::as_str).collect::<Vec<_>>()),
+            helpers: String::new(),
         });
     }
     all
 }
 
+/// Adds the helpers, which nobody knows before the AI model has answered.
+pub fn add_helpers(sources: &Sources, seen: &mut [Seen], verdicts: &[Verdict]) {
+    let mut hashes: HashMap<Place, String> = HashMap::new();
+    for (seen, verdict) in seen.iter_mut().zip(verdicts) {
+        let mut code = Vec::new();
+        for item in verdict.code.iter().copied().collect::<HashSet<_>>() {
+            let hash_of = || hash_of(&sources.project().file(item.file).tree, item);
+            code.push(hashes.entry(item).or_insert_with(hash_of).clone());
+        }
+        // The order changes if somebody moves a function.
+        code.sort_unstable();
+        seen.helpers = hash(&code.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+}
+
 fn hash_of(tree: &Tree, item: Place) -> String {
-    let tokens = tree.tokens(tree.node(item.node).span).iter();
+    let tokens = tree.tokens(tree.with_attributes(item.node)).iter();
     let words = tokens.map(|&token| tree.text(token));
     // A comma at the end of a list comes and goes with line breaks.
     hash(&words.filter(|&word| word != ",").collect::<Vec<_>>())
@@ -83,6 +109,7 @@ fn in_text(text: &str, range: Range<usize>) -> Seen {
     Seen {
         code: hash(&[code]),
         around: hash(&[before, code, after]),
+        helpers: String::new(),
     }
 }
 

@@ -8,7 +8,7 @@ use zeroday_sdk::can_be_own;
 
 use crate::evidence::Evidence;
 use crate::inputs::{Deciders, holds_function};
-use crate::macros::{is_in_macro_call, macro_code, macros_for};
+use crate::macros::{is_in_macro_call, macro_code, macros_for, macros_with};
 use crate::print::shown_nodes;
 use crate::verdict::Missing;
 
@@ -65,6 +65,24 @@ impl Helper {
         let mut seen = HashSet::new();
         code.retain(|&place| seen.insert(place));
         code
+    }
+
+    /// Everything that it could be, also if that is too much to show.
+    pub fn all_code(&self, project: &Project) -> Vec<Place> {
+        let last = self.name.rsplit("::").next().unwrap_or(&self.name);
+        match self.missing {
+            Some(Missing::TooMany) => {
+                let all = project.calls().with_last_name(last).iter().copied();
+                let is_test = |at: &Place| project.file(at.file).tree.is_test(at.node);
+                all.filter(|at| !is_test(at)).collect()
+            }
+            // A macro can make it.
+            Some(Missing::NoCode) => {
+                let calls = macros_with(project, last.trim_end_matches('!'));
+                self.whole_code(project).into_iter().chain(calls).collect()
+            }
+            _ => self.whole_code(project),
+        }
     }
 
     /// Adds another use of the same name. It can mean something else there.

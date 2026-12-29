@@ -1,4 +1,5 @@
 use serde::Serialize;
+use zeroday_ast::Place;
 use zeroday_sdk::{Limits, Question, Trust};
 
 use crate::Answers;
@@ -56,6 +57,8 @@ pub struct Verdict {
     pub answers: Answers,
     /// What may decide whether the code is safe.
     pub helpers: Vec<HelperInfo>,
+    /// The code of those, also if the model did not see it, and all constants that were shown.
+    pub code: Vec<Place>,
 }
 
 impl Verdict {
@@ -65,6 +68,7 @@ impl Verdict {
             status,
             answers: Answers::new(),
             helpers: Vec::new(),
+            code: Vec::new(),
         }
     }
 }

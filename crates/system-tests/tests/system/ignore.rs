@@ -199,6 +199,14 @@ fn f() {
         1
     );
     assert_eq!(exit_code(&start.replace("always there", "checked")), 1);
+    // An attribute can be what makes it safe.
+    let guarded = format!("#[only(admin)]\n{start}");
+    test.write("src/lib.rs", &guarded);
+    test.commit("guarded");
+    let approved = ["--fail-on", "open", "--approved-in", "guarded"];
+    assert_eq!(test.scan_with(&approved).exit_code, 0);
+    test.write("src/lib.rs", start);
+    assert_eq!(test.scan_with(&approved).exit_code, 1);
 }
 
 #[test]

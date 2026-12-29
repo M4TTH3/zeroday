@@ -1,6 +1,6 @@
 //! Leads one finding from its code to a verdict, in a few rounds.
 
-use zeroday_ast::Project;
+use zeroday_ast::{Place, Project};
 use zeroday_sdk::{Opened, Question, Sources, Trust};
 
 use crate::evidence::{Evidence, MAX_NAME, evidence};
@@ -21,6 +21,8 @@ pub struct Reading<'a> {
     answers: Answers,
     /// The helpers that matter, from all rounds.
     found: Vec<HelperInfo>,
+    /// The code of those, also if the model cannot see it, and all constants that are shown.
+    code: Vec<Place>,
     round: usize,
 }
 
@@ -39,6 +41,7 @@ impl<'a> Reading<'a> {
         Some(Reading {
             case,
             helpers: helpers(sources.project(), &evidence, 0, case.is_example),
+            code: evidence.shown[evidence.route..].to_vec(),
             evidence,
             answers: Answers::new(),
             found: Vec::new(),
@@ -56,10 +59,13 @@ impl<'a> Reading<'a> {
 
     /// Reads the answers to the request, or `None` if there are none.
     pub fn after(mut self, answers: Option<Answers>, sources: &Sources) -> Next<'a> {
+        let project = sources.project();
         let Some(answers) = answers else {
+            // Nobody knows which of them matter.
+            let all = self.helpers.iter().flat_map(|one| one.all_code(project));
+            self.code.extend(all);
             return self.done(false);
         };
-        let project = sources.project();
         let before = self.evidence.shown.len();
         for (number, helper) in std::mem::take(&mut self.helpers).into_iter().enumerate() {
             let answer =
@@ -67,18 +73,22 @@ impl<'a> Reading<'a> {
             if answer.is_some_and(|sure| !matters(sure, &helper)) {
                 continue;
             }
-            let missing = helper.missing.or_else(|| {
-                let is_shown = answer.is_some()
-                    && self.round < MAX_ROUNDS
-                    && self.evidence.add(sources, &helper.whole_code(project));
-                (!is_shown).then_some(Missing::TooMuch)
-            });
+            // If only some of it is there, the model gets that. It can already be wrong.
+            let is_shown = answer.is_some()
+                && self.round < MAX_ROUNDS
+                && self.evidence.add(sources, &helper.whole_code(project));
+            let missing = helper.missing.or((!is_shown).then_some(Missing::TooMuch));
+            if missing.is_some() {
+                self.code.extend(helper.all_code(project));
+            }
             self.found.push(info(&helper, answer, missing, project));
         }
+        self.code.extend(&self.evidence.shown[before..]);
         keep_strictest(self.case.finding.questions(), &mut self.answers, &answers);
         let is_all_there = self.found.iter().all(|one| one.missing.is_none());
-        // If code that matters is missing, more rounds cannot help.
-        if self.evidence.shown.len() == before || !is_all_there {
+        // It also goes on if some code is missing, to find out what else matters. Then we know if
+        // a change makes the finding worse.
+        if self.evidence.shown.len() == before {
             return self.done(is_all_there);
         }
         self.evidence.nearby.clear();
@@ -103,6 +113,7 @@ impl<'a> Reading<'a> {
             status,
             answers: self.answers,
             helpers: self.found,
+            code: self.code,
         })
     }
 }
