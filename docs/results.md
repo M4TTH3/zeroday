@@ -72,11 +72,11 @@ If you know that a function is right, you can [tell a rule that follows data abo
 Every scan says how much it read, how long that took, and what the AI model cost:
 
 ```text
-Scanned 105 files with 24509 lines in 1.5 s, wrote 163 issues to zeroday-out
+Scanned 105 files with 24509 lines in 5.6 s, wrote 167 issues to zeroday-out
   115 open
-  29 needs_review
-  19 untriaged
-Requests to the AI model: 38 sent for $0.0018, 0 already answered
+  22 needs_review
+  30 untriaged
+Requests to the AI model: 128 sent for $0.0133, 0 already answered
 ```
 
 Answers are saved, so the next scan only asks about code that changed. The manifest has these numbers too, except the time. `tokens` is how much text the model read and wrote. It is left out if the service does not say.

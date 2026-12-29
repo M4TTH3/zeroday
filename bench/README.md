@@ -32,23 +32,23 @@ things: which bugs do general rules miss, and can a small rule for one project c
 | Project | The mistake | Semgrep | CodeQL | zeroday | A rule for the project | Seconds | Cents |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **The first five** | | | | | | | |
-| matrix-rust-sdk | text from a caller becomes SQL | - | - | - | found | 2.2 | 0 |
-| atomic-server | saved text becomes a file path | - | - | found | | 0.8 | 0.21 |
-| sevenz-rust2 | a name in an archive becomes a path | - | - | found * | | 0.1 | 0.03 |
-| zip2 | links in an archive get around a check | - | - | found * | | 0.3 | 0.05 |
-| lemmy | text from a query in an address that the server asks | - | - | found | | 0.5 | 0.02 |
+| matrix-rust-sdk | text from a caller becomes SQL | - | - | - | found | 2.1 | 0 |
+| atomic-server | saved text becomes a file path | - | - | found | | 0.7 | 1.52 |
+| sevenz-rust2 | a name in an archive becomes a path | - | - | found * | | 0.1 | 0.16 |
+| zip2 | links in an archive get around a check | - | - | found * | | 0.2 | 0.61 |
+| lemmy | text from a query in an address that the server asks | - | - | found | | 0.4 | 0.15 |
 | **Five more to learn from** | | | | | | | |
 | crw | the browser follows redirects without a check | - | - | - | found | 0.5 | 0 |
-| fallow | a check forgets that `.*` also matches `..` | - | - | - | found | 4.4 | 0 |
-| uv | a check of a path forgets `C:` on Windows | - | - | found * | | 12 | 0.08 |
-| mistral.rs | an address in a request can also be a file | - | - | found * | | 5.9 | 0.17 |
-| coreutils | `/../` gets around `--preserve-root` | - | - | - | found | 1.0 | 0 |
+| fallow | a check forgets that `.*` also matches `..` | - | - | - | found | 3.8 | 0 |
+| uv | a check of a path forgets `C:` on Windows | - | - | found * | | 10 | 0.67 |
+| mistral.rs | an address in a request can also be a file | - | - | found * | | 5.2 | 0.97 |
+| coreutils | `/../` gets around `--preserve-root` | - | - | - | found | 0.8 | 0 |
 | **Five that we set aside** | | | | | | | |
-| codewhale | a list of safe commands has some that start others | - | - | - | - | 33 | 0.72 |
-| mise | a project can choose the shell that runs | - | - | - | found | 3.1 | 0 |
-| rmcp | the client asks any address that a server names | - | - | - | found | 1.2 | 0 |
+| codewhale | a list of safe commands has some that start others | - | - | - | - | 30 | 3.78 |
+| mise | a project can choose the shell that runs | - | - | - | found | 2.8 | 0 |
+| rmcp | the client asks any address that a server names | - | - | - | found | 0.9 | 0 |
 | prompty | a prompt file can include any other file | - | - | - | found | 0.2 | 0 |
-| surrealdb | a check of a redirect forgets the port | - | - | - | found | 8.3 | 0 |
+| surrealdb | a check of a redirect forgets the port | - | - | - | found | 7.1 | 0 |
 
 A `-` is a miss. The column for the project's rule is empty if the built in rules find the bug,
 so we wrote none. The time and the price are for the scan that finds the bug, or for the built in
@@ -81,37 +81,43 @@ This is zeroday with its built in rules, on the version with the fix. It ran on 
 Ryzen 7 PRO 7840U and needed 1.7 GB of memory at most. Reports of `unwrap`, which is only an
 example, are left out. Often there are several ways to the same place, and each one is a report.
 
-| Project | Lines | Seconds | Reports | Places | Questions | Price in cents |
+| Project | Lines | Seconds | Reports | Places | Asked about | Cents |
 | --- | --- | --- | --- | --- | --- | --- |
-| matrix-rust-sdk | 309,590 | 3.9 | 293 | 7 | 16 | 0.09 |
-| atomic-server | 24,509 | 0.8 | 62 | 30 | 42 | 0.19 |
-| sevenz-rust2 | 8,595 | 0.1 | 15 | 3 | 15 | 0.04 |
-| zip2 | 24,203 | 0.3 | 20 | 12 | 20 | 0.08 |
-| lemmy | 56,259 | 0.5 | 5 | 2 | 5 | 0.02 |
-| crw | 91,603 | 1.9 | 161 | 17 | 4 | 0.01 |
-| fallow | 1,065,726 | 5.3 | 0 | 0 | 0 | 0 |
-| uv | 546,067 | 13 | 950 | 239 | 15 | 0.08 |
-| mistral.rs | 295,941 | 6.2 | 990 | 143 | 43 | 0.17 |
-| coreutils | 218,166 | 1.1 | 0 | 0 | 0 | 0 |
-| codewhale | 538,909 | 34 | 1,468 | 234 | 185 | 0.72 |
-| mise | 208,266 | 3.0 | 0 | 0 | 0 | 0 |
-| rmcp | 55,276 | 2.8 | 64 | 8 | 1 | under 0.01 |
+| matrix-rust-sdk | 309,590 | 3.4 | 293 | 7 | 20 | 0.58 |
+| atomic-server | 24,509 | 0.7 | 62 | 30 | 43 | 1.33 |
+| sevenz-rust2 | 8,595 | 0.1 | 15 | 3 | 15 | 0.25 |
+| zip2 | 24,203 | 0.3 | 20 | 12 | 20 | 0.82 |
+| lemmy | 56,259 | 0.4 | 5 | 2 | 5 | 0.16 |
+| crw | 91,603 | 1.6 | 161 | 17 | 4 | 0.08 |
+| fallow | 1,065,726 | 4.6 | 0 | 0 | 0 | 0 |
+| uv | 546,067 | 11 | 950 | 239 | 14 | 0.68 |
+| mistral.rs | 295,941 | 5.6 | 990 | 143 | 43 | 1.01 |
+| coreutils | 218,166 | 0.9 | 0 | 0 | 0 | 0 |
+| codewhale | 538,909 | 30 | 1,468 | 234 | 185 | 3.76 |
+| mise | 208,266 | 2.4 | 0 | 0 | 0 | 0 |
+| rmcp | 55,276 | 2.5 | 64 | 8 | 1 | 0.02 |
 | prompty | 35,024 | 0.3 | 0 | 0 | 0 | 0 |
-| surrealdb | 449,933 | 26 | 1,729 | 45 | 3 | 0.02 |
-| **All** | 3,928,067 | 99 | 5,757 | 740 | 349 | 1.4 |
+| surrealdb | 449,933 | 24 | 1,729 | 45 | 3 | 0.18 |
+| **All** | 3,928,067 | 87 | 5,757 | 740 | 353 | 8.9 |
 
-**It is cheap.** All 15 projects have 3.9 million lines, and the questions for the AI model cost
-1.4 cents together. The answers are saved, so a second scan asks nothing again. The seconds are
-without the questions. The 42 of atomic-server took one or two more.
+**It is cheap.** All 15 projects have 3.9 million lines, and the AI model cost 9 cents for all of
+them. It got 903 requests about 353 reports, because it answers again after it has seen a function
+that matters. The answers are saved, so a second scan asks nothing again. The seconds are without
+the model. For atomic-server, the 128 requests took five more.
 
-**The model helps with what it gets to see.** It was sure that 171 of its 349 questions are about
-false alarms. We did not check all of those. The rules are still on trial, so it dismissed none of
-them, and only marked them for review. Of the bugs that zeroday finds, it was asked about four.
-For atomic-server, sevenz-rust2 and lemmy, it always said that the bug is there. For zip2 it said
-so at three of seven places, and would have dismissed two. After the fix of sevenz-rust2, it was
-sure that 13 of the 15 reports there are fine now.
+**The model helps with what it gets to see.** It was sure that 166 of these 353 reports are false
+alarms. For 80 of them, some code that matters was missing, so that answer does not count. The rules
+are still on trial, so it dismissed none of the other 86 either, and only marked them for review.
+We did not check all of those. Before the last changes, we asked three times, and 334 of the 353
+got the same status each time.
 
-**But it doesn't get to see most of it.** For 5,309 of the 5,757 reports, the way from where the
+**It would not have dismissed any of the bugs.** Of those that zeroday finds, it was asked about
+four. For atomic-server, sevenz-rust2 and lemmy, it always said that the bug is there. For zip2 it
+said so at four of seven places, and at the other three, code that matters was missing. Before the
+model got to see more code, it said so at one, and would have dismissed two. After the fix of
+sevenz-rust2, it was sure that 12 of the 15 reports there are fine now.
+
+**But it isn't asked about most of them.** For 5,310 of the 5,757 reports, the way from where the
 data comes from to where it does harm was too long. Nearly always it had more than 50 steps, and
 in the others there was too much code around the steps. zeroday doesn't ask then, and the reports
 stay on the list. That includes the bugs in uv and mistral.rs. So on a large project, the built in

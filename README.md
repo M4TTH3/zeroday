@@ -5,7 +5,7 @@
 Most scanners make you choose. Some only report what they are sure of, and miss bugs. Others report everything, and bury you in false alarms. zeroday takes two steps instead:
 
 1. **Fast rules report anything suspicious.** They can follow data through the whole project, such as from a web request to a SQL query.
-2. **A small AI model looks for the false alarms.** It reads the code around a report, if that is not too long, and answers a yes or no question. For 15 projects with 3.9 million lines, that cost 1.4 cents.
+2. **A small AI model looks for the false alarms.** It reads the code around a report, if that is not too long, and the functions that this code depends on. Then it answers a yes or no question. For 15 projects with 3.9 million lines, that cost 9 cents.
 
 It is worth a try if one of these sounds familiar:
 
@@ -36,28 +36,28 @@ Do you use Semgrep or Aikido? Keep it, and add zeroday on top. zeroday is an ear
 
 ## Tested on 15 real bugs
 
-We took 15 public security bugs in Rust projects and scanned the code from before the fix. **zeroday found 14 of them.** Each of those scans took less than 13 seconds, and less than a cent for the AI model.
+We took 15 public security bugs in Rust projects and scanned the code from before the fix. **zeroday found 14 of them.** Each of those scans took less than 11 seconds, and cost less than 2 cents.
 
 | Project | The bug | Lines | Scan | AI cost |
 |---|---|--:|--:|--:|
 | **Project rule** | *found by a small rule for that project* | | | |
-| [coreutils](https://github.com/advisories/GHSA-4c7q-4928-8445) | `/../` gets around `--preserve-root` | 218k | 1.0&nbsp;s | 0 |
-| [surrealdb](https://github.com/advisories/GHSA-97vg-427p-8hx5) | a redirect can go to a forbidden port | 450k | 8.3&nbsp;s | 0 |
-| [matrix-rust-sdk](https://github.com/advisories/GHSA-275g-g844-73jh) | a function argument becomes SQL | 310k | 2.2&nbsp;s | 0 |
-| [mise](https://github.com/advisories/GHSA-g74g-rg72-j2p3) | a project you don't trust can pick the shell | 208k | 3.1&nbsp;s | 0 |
-| [rmcp](https://github.com/advisories/GHSA-c9xm-49cp-xcr9) | the client opens any address a server sends | 55k | 1.2&nbsp;s | 0 |
-| [fallow](https://github.com/advisories/GHSA-h4fr-cmh5-qr62) | a pattern with `.*` gets out of the folder | 1.1M | 4.4&nbsp;s | 0 |
+| [coreutils](https://github.com/advisories/GHSA-4c7q-4928-8445) | `/../` gets around `--preserve-root` | 218k | 0.8&nbsp;s | 0 |
+| [surrealdb](https://github.com/advisories/GHSA-97vg-427p-8hx5) | a redirect can go to a forbidden port | 450k | 7.1&nbsp;s | 0 |
+| [matrix-rust-sdk](https://github.com/advisories/GHSA-275g-g844-73jh) | a function argument becomes SQL | 310k | 2.1&nbsp;s | 0 |
+| [mise](https://github.com/advisories/GHSA-g74g-rg72-j2p3) | a project you don't trust can pick the shell | 208k | 2.8&nbsp;s | 0 |
+| [rmcp](https://github.com/advisories/GHSA-c9xm-49cp-xcr9) | the client opens any address a server sends | 55k | 0.9&nbsp;s | 0 |
+| [fallow](https://github.com/advisories/GHSA-h4fr-cmh5-qr62) | a pattern with `.*` gets out of the folder | 1.1M | 3.8&nbsp;s | 0 |
 | [crw](https://github.com/advisories/GHSA-5jp3-339h-vxqw) | the browser follows redirects without a check | 91k | 0.5&nbsp;s | 0 |
 | [prompty](https://github.com/advisories/GHSA-wxhm-2mq7-7697) | a prompt file can include any other file | 35k | 0.2&nbsp;s | 0 |
 | **Built in rule** | *found without any setup* | | | |
-| [uv](https://github.com/advisories/GHSA-2cv4-cqwr-gwf7) | a file in an archive lands outside the folder | 546k | 12&nbsp;s | 0.08¢ |
-| [lemmy](https://github.com/advisories/GHSA-jvxv-2jjp-jxc3) | a query changes an address the server opens | 56k | 0.5&nbsp;s | 0.02¢ |
-| [mistral.rs](https://github.com/advisories/GHSA-wfgq-w7cq-qj7j) | the address of an image can be a local file | 296k | 5.9&nbsp;s | 0.17¢ |
-| [zip2](https://github.com/advisories/GHSA-hjqx-j4rw-g7xv) | links in an archive get around the path check | 24k | 0.3&nbsp;s | 0.05¢ |
-| [atomic-server](https://github.com/advisories/GHSA-8vc4-8hjq-988p) | text that a user saved becomes a file path | 24k | 0.8&nbsp;s | 0.21¢ |
-| [sevenz-rust2](https://github.com/advisories/GHSA-qh76-45cr-8xrc) | a name in an archive becomes a file path | 8k | 0.1&nbsp;s | 0.03¢ |
+| [uv](https://github.com/advisories/GHSA-2cv4-cqwr-gwf7) | a file in an archive lands outside the folder | 546k | 10&nbsp;s | 0.67¢ |
+| [lemmy](https://github.com/advisories/GHSA-jvxv-2jjp-jxc3) | a query changes an address the server opens | 56k | 0.4&nbsp;s | 0.15¢ |
+| [mistral.rs](https://github.com/advisories/GHSA-wfgq-w7cq-qj7j) | the address of an image can be a local file | 296k | 5.2&nbsp;s | 0.97¢ |
+| [zip2](https://github.com/advisories/GHSA-hjqx-j4rw-g7xv) | links in an archive get around the path check | 24k | 0.2&nbsp;s | 0.61¢ |
+| [atomic-server](https://github.com/advisories/GHSA-8vc4-8hjq-988p) | text that a user saved becomes a file path | 24k | 0.7&nbsp;s | 1.52¢ |
+| [sevenz-rust2](https://github.com/advisories/GHSA-qh76-45cr-8xrc) | a name in an archive becomes a file path | 8k | 0.1&nbsp;s | 0.16¢ |
 | **Missed** | | | | |
-| [codewhale](https://github.com/advisories/GHSA-3mgh-93r5-r7jf) | a list of safe commands has unsafe ones | 539k | 33&nbsp;s | 0.72¢ |
+| [codewhale](https://github.com/advisories/GHSA-3mgh-93r5-r7jf) | a list of safe commands has unsafe ones | 539k | 30&nbsp;s | 3.78¢ |
 
 *The time is without the wait for the AI model. Answers are saved, so scanning the same code again costs nothing.*
 
