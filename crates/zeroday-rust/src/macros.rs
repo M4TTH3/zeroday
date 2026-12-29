@@ -110,6 +110,7 @@ impl Translator<'_> {
             .filter(|n| n.kind() == "macro_rule")
         {
             if let Some(body) = rule.child_by_field_name("right") {
+                all_read &= !calls_an_input(self.source(self.span(body)));
                 let (body, was_read) = self.macro_body(self.span(name), body);
                 bodies.extend(body);
                 all_read &= was_read;
@@ -166,6 +167,7 @@ impl Translator<'_> {
             Some(("m(", body.to_owned(), ");")),
             is_list.then(|| ("[", body.to_owned(), "];")),
             Some(("{", body.to_owned(), "}")),
+            with_names.clone().map(|body| ("m(", body, ");")),
             with_names.map(|body| ("{", body, "}")),
         ];
         let mut best: Option<(Parsed, i64)> = None;
@@ -477,8 +479,24 @@ fn pattern_test(body: &str) -> Option<(&'static str, String, &'static str)> {
     Some(("match ", body, " => {} }"))
 }
 
-/// In a `macro_rules`, `let $x = 1` is only fine for us as `let _x = 1`. Every letter keeps
-/// its place. `None` if there is nothing like that.
+/// Whether a `macro_rules` calls or defines something with a name that it gets, as in
+/// `$run(x)` or `impl $trait for T`. Then nobody can see here what that is.
+fn calls_an_input(body: &str) -> bool {
+    body.match_indices('$').any(|(dollar, _)| {
+        let rest = &body[dollar + 1..];
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'));
+        let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
+        let after = after.trim_start();
+        let word_before = body[..dollar].split_whitespace().next_back();
+        !matches!(name, "" | "crate")
+            && (after.starts_with('(') || after.starts_with("!(") || after.starts_with("::"))
+            || word_before == Some("impl") && after.starts_with("for ")
+    })
+}
+
+/// In a `macro_rules`, `let $x = 1` is only fine for us as `let _x = 1`, and
+/// `$( run($x); )*` as `run(_x);`. Every letter keeps its place. `None` if there is nothing
+/// like that.
 fn names_for_inputs(body: &str) -> Option<String> {
     let is_input = |rest: &str| {
         rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -490,7 +508,46 @@ fn names_for_inputs(body: &str) -> Option<String> {
             names[dollar] = b'_';
         }
     }
+    for (open, close, end) in repeated(body) {
+        names[open - 1..=open].fill(b' ');
+        for letter in &mut names[close..end] {
+            // In `$( let $x = 1 );*`, the lines still need something between them.
+            if *letter != b';' {
+                *letter = b' ';
+            }
+        }
+    }
     String::from_utf8(names).ok().filter(|new| new != body)
+}
+
+/// The places of the brackets in each `$( .. ),*`, and where it ends.
+fn repeated(body: &str) -> Vec<(usize, usize, usize)> {
+    let mut found = Vec::new();
+    let mut opened = Vec::new();
+    for (at, letter) in body.char_indices() {
+        match letter {
+            '(' => opened.push(at),
+            ')' => {
+                let open = opened.pop().filter(|&open| body[..open].ends_with('$'));
+                let end = open.and_then(|_| end_of_repeated(body, at + 1));
+                found.extend(open.zip(end).map(|(open, end)| (open, at, end)));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Where the sign ends that says how often something is repeated. Between two rounds there
+/// can be another one, such as `,` or `=>`.
+fn end_of_repeated(body: &str, from: usize) -> Option<usize> {
+    let rest = &body[from..];
+    let mut letters = rest.char_indices().take(5);
+    let is_between = |letter: char| !letter.is_alphanumeric() && !"()[]{}$_".contains(letter);
+    let (end, _) = letters.find(|&(_, letter)| !is_between(letter) || "*+?".contains(letter))?;
+    rest[end..]
+        .starts_with(['*', '+', '?'])
+        .then_some(from + end + 1)
 }
 
 /// Finds `name` in `{name}` and `{name:?}`, and `width` in `{:width$}`.

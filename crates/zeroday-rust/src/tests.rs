@@ -851,3 +851,40 @@ fn text_and_names_have_different_signatures() {
         signature("fn f(a: Vec<u8>) {}")
     );
 }
+
+#[test]
+fn a_repeated_part_of_a_macro_is_read() {
+    for body in [
+        "$( log($a); )*",
+        "$( log($a) );*",
+        "[$( $a ),+]",
+        "vec![$($a),* $(, $b)?]",
+        "x$( .field(stringify!($name), $a) )*",
+        "$( let $name = $a; )* run($($name),*)",
+        "$( $($a)* ; )+",
+    ] {
+        let tree = tree(&format!("macro_rules! m {{ (x) => {{ {body} }} }}"));
+        assert_eq!(tree.unread(), [], "{body}");
+        let is_input = |id| tree.text(tree.node(id).span) == "$a";
+        assert!(tree.nodes().any(is_input), "{body}");
+    }
+}
+
+/// Nobody can see here what it calls, so somebody has to look.
+#[test]
+fn a_macro_that_calls_its_input_is_not_fully_read() {
+    for (is_read, body) in [
+        (true, "run($a)"),
+        (true, "$crate::run($a)"),
+        (true, "$a.run()"),
+        (false, "$run($a)"),
+        (false, "db.$run($a)"),
+        (false, "sqlx::$run($a)"),
+        (false, "$db::run($a)"),
+        (false, "$run!($a)"),
+        (false, "impl $tr for A { fn f() {} }"),
+    ] {
+        let tree = tree(&format!("macro_rules! m {{ (x) => {{ {body} }} }}"));
+        assert_eq!(tree.unread().is_empty(), is_read, "{body}");
+    }
+}
