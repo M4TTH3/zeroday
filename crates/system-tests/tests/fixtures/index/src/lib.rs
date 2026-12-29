@@ -27,8 +27,9 @@ impl Mail {
     }
 }
 
-pub fn load(Query(p): Query<Params>) {
+pub async fn load(Query(p): Query<Params>) {
     let db = make!(Db); // é
+    std::future::ready(1).await;
     db.send(&p.name);
 }
 

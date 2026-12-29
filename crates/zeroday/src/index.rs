@@ -98,7 +98,7 @@ fn names_in(
     tree: &Tree,
     functions: &HashMap<SymbolId, Option<Function>>,
 ) -> Option<BTreeSet<(NameAt, SymbolId, bool)>> {
-    /// Macros can move a few names. In code that somebody changed, most of what comes
+    /// Macros can move a few names, and `use a as b` gives them another one. In code that somebody changed, most of what comes
     /// after the change is wrong.
     const MOST_THAT_FIT: usize = 20;
 
@@ -115,7 +115,7 @@ fn names_in(
                 let byte = place.start as u32;
                 names.insert((NameAt { file, byte }, name.symbol, name.is_definition));
             }
-            // `a + b` is a call to `add`.
+            // `a + b` is a call to `add`, and `.await` one to `poll`.
             (Some(_), Some(text)) if is_operator(text) => {}
             _ => wrong += 1,
         }
@@ -124,7 +124,8 @@ fn names_in(
 }
 
 fn is_operator(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| c.is_ascii_punctuation() && c != '_')
+    text == "await"
+        || !text.is_empty() && text.chars().all(|c| c.is_ascii_punctuation() && c != '_')
 }
 
 /// `None` for a symbol that is something else. In an index of rust-analyzer, a method of
