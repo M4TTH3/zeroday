@@ -1176,7 +1176,7 @@ impl<'a> Sites<'a> {
                     || names.iter().any(|own| own == name)
             }
             Called::Picked(picked) => picked.sure.contains(&place),
-            Called::Field(_) | Called::InputsOf(_) | Called::AnyOf(..) => false,
+            Called::Field(_) | Called::AnyOf(..) => false,
         }
     }
 

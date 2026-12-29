@@ -32,7 +32,7 @@ pub struct Outcome {
     pub settings: Vec<String>,
     /// Names from the project that a setting has but nobody uses, with the
     /// setting. They may have a new name.
-    pub unused: Vec<(&'static str, &'static str)>,
+    pub unused: Vec<(&'static str, String)>,
 }
 
 /// How many different sets of `true` and `false` a function is read for. If
@@ -130,22 +130,25 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
 
 /// The names in settings that nobody uses. Only those of the project, because not
 /// everyone uses every library.
-fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, &'static str)> {
+fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
     let functions = taint.functions().flat_map(|(setting, function)| {
         let after = function.after.map(call);
         let all = [Some(function.clone()), after].into_iter().flatten();
         all.map(move |function| (setting, function.label(), Named::Function(function)))
     });
     let types = taint.sources.iter().filter_map(|source| match source.0 {
-        Origin::InputOfType(ty) => Some(("source", ty, Named::Type(ty))),
-        Origin::Function(_) | Origin::WebRequest | Origin::PublicInputs => None,
+        Origin::InputOfType(ty) => Some(("source", ty.to_owned(), Named::Type(ty))),
+        _ => None,
     });
-    let own = functions.chain(types).filter(|(_, name, named)| {
-        // A rule can only have found code of this project.
-        let is_picked = matches!(named, Named::Function(function)
-                if function.picked().is_some() && !name.contains("::"));
-        is_picked || name.starts_with("crate::")
-    });
+    let own = functions
+        .chain(types)
+        .filter(|(_, name, named)| match named {
+            Named::Function(function) => match function.picked() {
+                Some(picked) => picked.is_own,
+                None => name.starts_with("crate::"),
+            },
+            Named::Type(_) => name.starts_with("crate::"),
+        });
     let files: Vec<_> = project.files().collect();
     let is_used = |named: &Named| {
         if let Named::Function(function) = named

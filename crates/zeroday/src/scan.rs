@@ -255,7 +255,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
 }
 
 /// What the rules could not do.
-fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
+pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (rule, notes) in rules.iter().zip(notes) {
         for (setting, value) in &notes.unused {

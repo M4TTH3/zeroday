@@ -543,6 +543,22 @@ pub fn keeps_fields(method: &str) -> bool {
     )
 }
 
+/// Methods that put more into a text or list.
+pub fn adds_to_it(method: &str) -> bool {
+    matches!(
+        method,
+        "append"
+            | "extend"
+            | "extend_from_slice"
+            | "insert"
+            | "insert_str"
+            | "push"
+            | "push_back"
+            | "push_front"
+            | "push_str"
+    )
+}
+
 /// Methods that give the same value in another form.
 pub fn is_a_view(method: &str) -> bool {
     matches!(

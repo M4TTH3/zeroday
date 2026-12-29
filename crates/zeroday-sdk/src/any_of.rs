@@ -1,5 +1,5 @@
 use zeroday_ast::Kind;
-use zeroday_flow::Function;
+use zeroday_flow::{Function, Source};
 
 use crate::Code;
 
@@ -25,21 +25,13 @@ use crate::Code;
 /// - An input of a function can only be a source.
 /// - With an `Assign`, it is about what is written there.
 /// - Anything else is about its value, such as `user.name` or `a + b`.
+/// - What has no value, such as a `use` or a `let`, is left out.
 ///
-/// The manifest says so if there is no code in it.
-///
-/// # Panics
-///
-/// If something has no value, such as a `use` or a `let`.
+/// The manifest says so if nothing is left.
+#[track_caller]
 pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
-    zeroday_flow::any_of(codes.into_iter().map(|code| {
-        assert!(
-            has_value(code.kind()),
-            "this has no value: {}",
-            code.outline()
-        );
-        code.place
-    }))
+    let codes = codes.into_iter().filter(|code| has_value(code.kind()));
+    zeroday_flow::any_of(codes.map(|code| code.place))
 }
 
 fn has_value(code: &Kind) -> bool {
@@ -65,16 +57,14 @@ fn has_value(code: &Kind) -> bool {
     )
 }
 
-/// Every input of these functions, without `self`. For example, those of all functions
-/// with `#[handler]`. See [`any_of`].
+/// Every input of these functions and closures, without `self`. For example, those of all
+/// functions with `#[handler]`. Anything else in there is left out.
 ///
-/// # Panics
-///
-/// If something is not a function or closure.
-pub fn inputs_of<'a>(functions: impl IntoIterator<Item = Code<'a>>) -> Function {
-    zeroday_flow::inputs_of(functions.into_iter().map(|code| {
-        let is_function = matches!(code.kind(), Kind::Function { .. } | Kind::Closure { .. });
-        assert!(is_function, "this is not a function: {}", code.outline());
-        code.place
-    }))
+/// The manifest says so if there is no function in it. See [`any_of`].
+#[track_caller]
+pub fn inputs_of<'a>(functions: impl IntoIterator<Item = Code<'a>>) -> Source {
+    let is_function =
+        |code: &Code| matches!(code.kind(), Kind::Function { .. } | Kind::Closure { .. });
+    let functions = functions.into_iter().filter(is_function);
+    zeroday_flow::inputs_of(functions.map(|code| code.place))
 }

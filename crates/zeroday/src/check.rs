@@ -4,6 +4,7 @@ use zeroday_sdk::{Finding, Plugin};
 
 use crate::rule::Rule;
 use crate::sample::{Files, try_rule};
+use crate::scan::rule_problems;
 use crate::{engine, questions};
 
 /// Starts a test of a rule. Its questions are not asked, because the command
@@ -78,7 +79,28 @@ impl Check {
     #[track_caller]
     pub fn run(self) -> Vec<Finding> {
         let rule = self.settings();
-        let result = engine::with_big_stacks(|| try_rule(rule, &self.files, |_, _, found| found));
+        let result =
+            engine::with_big_stacks(|| try_rule(rule, &self.files, |_, _, found, _| found));
+        result.unwrap_or_else(|problem| panic!("{problem}"))
+    }
+
+    /// What a scan would list as a problem of the rule, such as a name in its settings
+    /// that no code here has. Check that this is empty if the rule should find nothing,
+    /// because a typo finds nothing too.
+    ///
+    /// # Panics
+    ///
+    /// Like [`Check::run`].
+    #[track_caller]
+    pub fn problems(self) -> Vec<String> {
+        let rule = self.settings();
+        let result = engine::with_big_stacks(|| {
+            try_rule(rule, &self.files, |rule, _, _, notes| {
+                let problems =
+                    rule_problems(std::slice::from_ref(rule), std::slice::from_ref(notes));
+                problems.into_iter().map(|problem| problem.what).collect()
+            })
+        });
         result.unwrap_or_else(|problem| panic!("{problem}"))
     }
 

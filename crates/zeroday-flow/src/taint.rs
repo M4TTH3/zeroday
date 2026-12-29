@@ -1,13 +1,14 @@
 //! What a rule asks for.
 
 use std::collections::HashSet;
+use std::panic::Location;
+use std::path::Path;
 use std::sync::Arc;
 
 use zeroday_ast::Place;
 
-/// A function or method, found by its name. Made with [`call`] or [`method`].
-///
-/// It can also be a [`field`], or code that you found by yourself with `any_of`.
+/// A function, method or macro, found by its name. Made with [`call`] or [`method`]. It
+/// can also be code that you found by yourself with `any_of`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub(crate) called: Called,
@@ -21,14 +22,12 @@ pub(crate) enum Called {
     Name(&'static str),
     /// By the name of a method, whatever type has it.
     Method(&'static str),
-    /// By the full name of a field.
+    /// See [`Field`].
     Field(&'static str),
-    /// The rule found this code by itself.
-    AnyOf(Arc<[Place]>),
-    /// Every input of these functions.
-    InputsOf(Arc<[Place]>),
-    /// The code for one of the last three, or for [`public_inputs`]. It is looked up
-    /// before the data is followed.
+    /// The rule found this code by itself, and passed it to `any_of` in this line.
+    AnyOf(Arc<[Place]>, &'static Location<'static>),
+    /// The code for one of the last two, for a macro, or for the inputs of functions. It
+    /// is looked up before the data is followed.
     Picked(Arc<Picked>),
 }
 
@@ -36,16 +35,19 @@ pub(crate) enum Called {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Picked {
     /// How the rule calls it.
-    pub label: &'static str,
+    pub label: String,
+    /// Whether it can only be code of this project, so there is a mistake if it is empty.
+    pub is_own: bool,
     pub sure: HashSet<Place>,
     /// Where it can also be something else, because we do not know a type.
     pub maybe: HashSet<Place>,
 }
 
 impl Picked {
-    pub fn new(label: &'static str) -> Self {
+    pub fn new(label: String, is_own: bool) -> Self {
         Picked {
             label,
+            is_own,
             sure: HashSet::new(),
             maybe: HashSet::new(),
         }
@@ -60,7 +62,8 @@ impl Picked {
     }
 }
 
-/// A function such as `sqlx::query`, also if it was imported under another name.
+/// A function such as `sqlx::query`, also if it was imported under another name. With a
+/// `!` at the end it is a macro, such as `tracing::info!`. Its text is argument 0.
 ///
 /// The end of the full name has to match. `Store::save` also finds `x.save()` if
 /// we can tell that `x` is a `Store`.
@@ -85,14 +88,28 @@ pub fn method(name: &'static str) -> Function {
 /// A field of a struct, such as `crate::User::email`.
 ///
 /// As a source, it is every place that reads it. That is also so if all of `user` goes
-/// into a function that we cannot read, as in `log(&user)`. As a sink, it is every
-/// place that writes to it.
+/// into a function that we cannot read, as in `log(&user)`, or a value with a `User` in
+/// it. As a sink, it is every place that writes to it with `=`, in `User { email }`, or
+/// with a method such as `push_str`.
+///
+/// In a type like `struct Token(String)`, the name is a number, as in
+/// `crate::Token::0`.
 ///
 /// If nobody wrote down the type of `x`, then `x.email` is a source and a sink too.
-pub fn field(name: &'static str) -> Function {
-    Function {
-        called: Called::Field(name),
-        after: None,
+pub fn field(name: &'static str) -> Field {
+    Field(name)
+}
+
+/// A field of a type. Made with [`field`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Field(&'static str);
+
+impl Field {
+    fn into_function(self) -> Function {
+        Function {
+            called: Called::Field(self.0),
+            after: None,
+        }
     }
 }
 
@@ -101,29 +118,28 @@ pub fn field(name: &'static str) -> Function {
 /// A call counts as it is, and a function as every call to it. An input of a function
 /// can only be a source. For anything else it is about the value, or about what is
 /// written for an `Assign`.
+#[track_caller]
 pub fn any_of(places: impl IntoIterator<Item = Place>) -> Function {
     Function {
-        called: Called::AnyOf(places.into_iter().collect()),
+        called: Called::AnyOf(places.into_iter().collect(), Location::caller()),
         after: None,
     }
 }
 
 /// Every input of these functions and closures, but not `self`.
-pub fn inputs_of(functions: impl IntoIterator<Item = Place>) -> Function {
-    Function {
-        called: Called::InputsOf(functions.into_iter().collect()),
-        after: None,
-    }
+#[track_caller]
+pub fn inputs_of(functions: impl IntoIterator<Item = Place>) -> Source {
+    let functions = functions.into_iter().collect();
+    Source(Origin::InputsOf(functions, Location::caller()))
 }
 
 impl Function {
     /// How the rule calls it.
-    pub(crate) fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> String {
         match &self.called {
-            Called::Name(name) | Called::Method(name) | Called::Field(name) => name,
-            Called::AnyOf(_) => "any_of",
-            Called::InputsOf(_) => "inputs_of",
-            Called::Picked(picked) => picked.label,
+            Called::Name(name) | Called::Method(name) | Called::Field(name) => (*name).to_owned(),
+            Called::AnyOf(_, line) => label("any_of", line),
+            Called::Picked(picked) => picked.label.clone(),
         }
     }
 
@@ -163,6 +179,12 @@ impl Function {
     }
 }
 
+/// Something without a name, by the line of the rule that has it.
+pub(crate) fn label(what: &str, line: &Location) -> String {
+    let file = Path::new(line.file()).file_name().unwrap_or_default();
+    format!("{what} in {}:{}", file.display(), line.line())
+}
+
 impl From<&'static str> for Function {
     /// The same as [`call`].
     fn from(name: &'static str) -> Self {
@@ -194,17 +216,43 @@ impl<F: Into<Function>> From<F> for Argument {
     }
 }
 
-/// Where untrusted data comes from. Either [`web_request_params`],
-/// [`input_of_type`], [`public_inputs`], or what a [`Function`] gives back.
+impl From<Field> for Argument {
+    fn from(field: Field) -> Self {
+        field.into_function().into()
+    }
+}
+
+/// Where untrusted data comes from. Either [`web_request_params`], [`input_of_type`],
+/// [`public_inputs`], `inputs_of`, a [`field`], or what a [`Function`] gives back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source(pub(crate) Origin);
+
+impl Source {
+    fn label(&self) -> String {
+        match &self.0 {
+            Origin::WebRequest => "web_request_params".to_owned(),
+            Origin::InputOfType(ty) => (*ty).to_owned(),
+            Origin::PublicInputs => "public_inputs".to_owned(),
+            Origin::InputsOf(_, line) => label("inputs_of", line),
+            Origin::Function(function) => function.label(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Origin {
     WebRequest,
     InputOfType(&'static str),
     PublicInputs,
+    /// Every input of these functions, which the rule passed on in this line.
+    InputsOf(Arc<[Place]>, &'static Location<'static>),
     Function(Function),
+}
+
+impl From<Field> for Source {
+    fn from(field: Field) -> Self {
+        Source(Origin::Function(field.into_function()))
+    }
 }
 
 impl From<Function> for Source {
@@ -241,8 +289,8 @@ pub fn public_inputs() -> Source {
     Source(Origin::PublicInputs)
 }
 
-/// What makes data safe. Either [`parse_to_number`], or a [`Function`] with a
-/// safe result.
+/// What makes data safe. Either [`parse_to_number`], a [`field`] that is always safe, or
+/// a [`Function`] with a safe result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cleaner(pub(crate) Clean);
 
@@ -250,6 +298,12 @@ pub struct Cleaner(pub(crate) Clean);
 pub(crate) enum Clean {
     Numbers,
     Function(Function),
+}
+
+impl From<Field> for Cleaner {
+    fn from(field: Field) -> Self {
+        Cleaner(Clean::Function(field.into_function()))
+    }
 }
 
 impl From<Function> for Cleaner {
@@ -307,6 +361,9 @@ pub struct Taint {
     pub(crate) speed: Speed,
     pub(crate) unknown_is_clean: bool,
     pub(crate) no_library_sinks: bool,
+    /// What a rule had, until somebody changed it.
+    lost_sources: Vec<Source>,
+    lost_sinks: Vec<Argument>,
 }
 
 impl Taint {
@@ -392,18 +449,38 @@ impl Taint {
         self
     }
 
+    /// Remembers which sources and sinks somebody took away from a rule. They are listed
+    /// like other settings that can hide a bug, and [`Options::is_strict`] brings them
+    /// back.
+    ///
+    /// [`Options::is_strict`]: crate::Options::is_strict
+    #[doc(hidden)]
+    pub fn changed_from(mut self, before: Taint) -> Self {
+        let mut sources = before.sources;
+        sources.retain(|source| !self.sources.contains(source));
+        let mut sinks = before.sinks;
+        sinks.retain(|sink| !self.sinks.contains(sink));
+        self.lost_sources = sources;
+        self.lost_sinks = sinks;
+        self
+    }
+
     /// Settings that can hide a bug if they are wrong, as text.
     pub(crate) fn risky_settings(&self) -> Vec<String> {
         let mut all = Vec::new();
         for (setting, function) in self.functions() {
             let text = match &function.called {
-                Called::AnyOf(places) => format!("{setting} any_of ({} places)", places.len()),
+                Called::AnyOf(places, _) => format!("{setting} any_of ({} places)", places.len()),
                 _ => format!("{setting} {}", function.label()),
             };
             if !matches!(setting, "source" | "sink") && !all.contains(&text) {
                 all.push(text);
             }
         }
+        let sinks = self.lost_sinks.iter().map(|sink| sink.function.label());
+        all.extend(sinks.map(|name| format!("with_taint removes sink {name}")));
+        let sources = self.lost_sources.iter().map(Source::label);
+        all.extend(sources.map(|name| format!("with_taint removes source {name}")));
         all.extend((self.speed == Speed::Fast).then(|| "fast".to_owned()));
         all.extend(self.unknown_is_clean.then(|| "unknown_is_clean".to_owned()));
         all.extend(
@@ -417,7 +494,7 @@ impl Taint {
     pub(crate) fn functions(&self) -> impl Iterator<Item = (&'static str, &Function)> {
         let sources = self.sources.iter().filter_map(|source| match &source.0 {
             Origin::Function(function) => Some(("source", function)),
-            Origin::WebRequest | Origin::InputOfType(_) | Origin::PublicInputs => None,
+            _ => None,
         });
         let cleaners = self.cleaners.iter().filter_map(|cleaner| match &cleaner.0 {
             Clean::Function(function) => Some(("cleaned_by", function)),
@@ -444,6 +521,8 @@ impl Taint {
         self.speed = Speed::Normal;
         self.unknown_is_clean = false;
         self.no_library_sinks = false;
+        self.sources.append(&mut self.lost_sources);
+        self.sinks.append(&mut self.lost_sinks);
         self
     }
 }

@@ -529,6 +529,11 @@ fn strict_ignores_what_hides_bugs() {
         sql().unknown_is_clean(),
         sql().cleaned_by(call("other::clean")),
         sql().only_passes(call("other::clean").arg(1)),
+        // Somebody changed the rule and forgot what it had.
+        Taint::new()
+            .source(web_request_params())
+            .sink(call("other::run").arg(0))
+            .changed_from(sql()),
     ] {
         assert_eq!(
             find_routes(&project, &taint, Options::default())
@@ -567,6 +572,7 @@ fn names_that_nobody_uses_are_listed() {
         ("trusted_check", "crate::is_fine"),
         ("source", "crate::OldInput"),
     ];
+    let expected = expected.map(|(setting, name)| (setting, name.to_owned()));
     assert_eq!(outcome.unused, expected);
 }
 

@@ -194,7 +194,10 @@ impl<'a> ProjectCx<'a> {
             "call taint in check_project, not for each file"
         );
         self.run.note(|notes| notes.follows_data = true);
-        let taint = self.rule.adjust_taint(&self, taint);
+        let taint = self
+            .rule
+            .adjust_taint(&self, taint.clone())
+            .changed_from(taint);
         let outcome = zeroday_flow::find_routes(self.project(), &taint, self.run.options());
         let too_long = outcome.skipped.into_iter().map(|place| {
             let function = Code::new(self.sources, place);
@@ -203,7 +206,7 @@ impl<'a> ProjectCx<'a> {
         self.run.note(|notes| {
             notes.settings.extend(outcome.settings);
             let unused = outcome.unused.iter();
-            let owned = |(setting, value): &(&str, &str)| (setting.to_string(), value.to_string());
+            let owned = |(setting, value): &(&str, String)| (setting.to_string(), value.clone());
             notes.unused.extend(unused.map(owned));
             notes.too_long.extend(too_long);
             notes.common_names.extend(outcome.common_names);

@@ -1,7 +1,7 @@
 //! Runs a rule on code that is in a test or an example, and not on the disk.
 
 use zeroday_ast::{Package, Unread, Why};
-use zeroday_sdk::{Finding, Sources};
+use zeroday_sdk::{Finding, Notes, Sources};
 
 use crate::engine;
 use crate::load::{Loaded, PlainTexts, load};
@@ -13,7 +13,7 @@ use crate::source::Source;
 pub fn try_rule<T>(
     rule: Rule,
     files: &Files,
-    then: impl FnOnce(&Rule, &Sources, Vec<Finding>) -> T,
+    then: impl FnOnce(&Rule, &Sources, Vec<Finding>, &Notes) -> T,
 ) -> Result<T, String> {
     let texts = PlainTexts::new(files);
     let usual = Package {
@@ -42,7 +42,12 @@ pub fn try_rule<T>(
         Some(problem) => Err(format!("{}: {}", problem.path, problem.what)),
         None => {
             let findings = outcome.findings.into_iter().map(|(_, finding)| finding);
-            Ok(then(&rules[0], &sources, findings.collect()))
+            Ok(then(
+                &rules[0],
+                &sources,
+                findings.collect(),
+                &outcome.notes[0],
+            ))
         }
     }
 }

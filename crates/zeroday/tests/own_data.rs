@@ -365,16 +365,140 @@ fn a_rule_can_be_adjusted() {
     assert_eq!(count(&nested, &own), 1);
     let other = check(nested()).file("src/gen/a.rs", &own).run().len();
     assert_eq!(other, 0);
+    // Names that only this change has are checked too.
+    let typo = SqlInjection.with_taint(|_, taint| taint.cleaned_by(call("crate::qoute")));
+    let problems = check(typo).file("src/lib.rs", &own).problems();
+    assert!(
+        problems.len() == 1 && problems[0].contains("crate::qoute"),
+        "{problems:?}"
+    );
+}
+
+/// Real code has an attribute in many places.
+#[test]
+fn what_has_no_data_is_left_out() {
+    fn tools(cx: &ProjectCx) -> Taint {
+        let has_it = |code: Code| code.attributes().iter().any(|a| a.is_named("tool"));
+        to_log()
+            .source(inputs_of(cx.find(has_it)))
+            .source(any_of(cx.find(has_it)))
+    }
+    let codes = [
+        (1, "#[tool] fn f(a: String) { log(a) } #[tool] struct A;"),
+        (0, "#[tool] impl A { fn f(a: String) { log(a) } }"),
+        (0, "fn f(#[tool] a: u8) { #[tool] let b = 1; log(b) }"),
+    ];
+    finds(tools, &codes);
 }
 
 #[test]
-#[should_panic(expected = "this has no value")]
-fn a_statement_is_no_data() {
-    let rule = Follows(|cx| {
-        let lines = cx.find(|code| matches!(code.kind(), Kind::Let { .. }));
-        to_log().source(any_of(lines))
-    });
-    check(rule)
-        .file("src/lib.rs", "fn f() { let a = 1; }")
-        .run();
+fn a_macro_can_be_named() {
+    fn taint(_: &ProjectCx) -> Taint {
+        Taint::new()
+            .source(field("crate::User::email"))
+            .source(call("crate::secret!"))
+            .sink(call("tracing::info!"))
+            .cleaned_by(call("crate::hide!"))
+    }
+    let own = "macro_rules! hide { ($a:expr) => { x($a) } } macro_rules! secret { () => { y() } }";
+    let codes = [
+        (1, "fn f(u: &User) { tracing::info!(\"{}\", u.email) }"),
+        (
+            1,
+            "use tracing::info; fn f(u: &User) { let mail = &u.email; info!(\"{mail}\") }",
+        ),
+        (
+            1,
+            "use tracing::info as say; fn f(u: &User) { say!(a = %u.email) }",
+        ),
+        (
+            0,
+            "use tracing::info; fn f(u: &User) { info!(\"{}\", u.name) }",
+        ),
+        (
+            0,
+            "use log::info; fn f(u: &User) { info!(\"{}\", u.email) }",
+        ),
+        (
+            0,
+            "use tracing::info; fn f(u: &User) { info!(\"{}\", hide!(u.email)) }",
+        ),
+        (1, "use tracing::info; fn f() { info!(\"{}\", secret!()) }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{own} {USER} {code}")));
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+}
+
+#[test]
+fn a_field_can_have_a_number() {
+    fn taint(_: &ProjectCx) -> Taint {
+        to_log().source(field("crate::Token::1"))
+    }
+    let codes = [
+        (1, "fn f(t: Token) { log(t.1) }"),
+        (0, "fn f(t: Token) { log(t.0) }"),
+        (1, "fn f(t: Token) { let Token(a, b) = t; log(b) }"),
+        (0, "fn f(t: Token) { let Token(a, b) = t; log(a) }"),
+        (1, "fn f(Token(.., b): Token) { log(b) }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("struct Token(u8, String); {code}")));
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+
+    fn sink(_: &ProjectCx) -> Taint {
+        let source = input_of_type("Input");
+        Taint::new().source(source).sink(field("crate::Html::0"))
+    }
+    let codes = [
+        (1, "struct Html(String); fn f(i: Input) { Html(i.text) }"),
+        (0, "struct Html(String); fn f(i: Input) { Other(i.text) }"),
+        (
+            1,
+            "struct Html(String); fn f(i: Input, mut h: Html) { h.0.push_str(&i.text) }",
+        ),
+        (
+            0,
+            "struct Html(String); fn f(i: Input, mut h: Html) { h.0.contains(&i.text) }",
+        ),
+    ];
+    finds(sink, &codes);
+}
+
+/// `{app:?}` shows everything in it.
+#[test]
+fn a_type_can_have_the_field_deep_inside() {
+    fn taint(_: &ProjectCx) -> Taint {
+        to_log().source(field("crate::Config::key"))
+    }
+    let types = "struct Config { key: String } struct App { all: Vec<Config> }
+        enum State { New, Running(App) } struct Shop { name: String }";
+    let codes = [
+        (1, "fn f(a: &App) { log(a) }"),
+        (1, "fn f(s: &State) { log(format!(\"{s:?}\")) }"),
+        (0, "fn f(s: &Shop) { log(s) }"),
+        (0, "fn f(a: &App) { log(a.all.len()) }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{types} {code}")));
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+}
+
+#[test]
+fn a_test_can_look_for_typos() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        Taint::new()
+            .source(field("Config::tokn"))
+            .source(field("http::Parts::nothing"))
+            .sink(call("crate::lgo!"))
+            .sink(any_of(cx.calls("nobody")))
+    }
+    let code = "struct Config { token: String } fn f(c: Config) { log(c.token) }";
+    let check = check(Follows(taint)).file("src/lib.rs", code);
+    let problems = check.problems();
+    let expected = ["any_of in own_data.rs:", "crate::lgo!", "Config::tokn"];
+    assert_eq!(problems.len(), expected.len(), "{problems:?}");
+    for (problem, name) in problems.iter().zip(expected) {
+        assert!(problem.contains(name), "{problem} and not {name}");
+    }
 }

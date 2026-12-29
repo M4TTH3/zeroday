@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rayon::prelude::*;
-use zeroday_sdk::{Example, Finding, Sources, Trust};
+use zeroday_sdk::{Example, Finding, Notes, Sources, Trust};
 use zeroday_triage::{Cache, Case, Status, Triage};
 
 use crate::rule::Rule;
@@ -156,8 +156,9 @@ fn try_one(rule: &Rule, example: &Example, triage: &Triage) -> Result<Outcome, T
     files.add(example.path, example.code);
     let mut rule = Rule::read(rule.plugin).map_err(|what| Trouble::Broken(what.to_string()))?;
     rule.is_everywhere = true;
-    let ask =
-        |rule: &Rule, sources: &Sources, findings| ask(rule, example, triage, sources, findings);
+    let ask = |rule: &Rule, sources: &Sources, findings, _: &Notes| {
+        ask(rule, example, triage, sources, findings)
+    };
     try_rule(rule, &files, ask).unwrap_or_else(|what| Err(Trouble::Broken(what)))
 }
 
