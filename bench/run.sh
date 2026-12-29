@@ -10,6 +10,10 @@ projects=${*:-$(jq -r '.[].name' "$here/bugs.json")}
 run_zeroday() {
   timed scan offline "$dir/tools/zeroday" scan "$1" --out "$2" --no-triage
 }
+# The rules in bench/rules, which were written after the bugs were fixed.
+run_rules() {
+  timed scan offline "$dir/tools/bench-rules" scan "$1" --out "$2" --no-triage
+}
 run_semgrep() {
   timed scan offline "$dir/tools/semgrep/bin/semgrep" scan --metrics=off \
     --disable-version-check --config "$dir/semgrep-rules/rust.registry.yaml" \

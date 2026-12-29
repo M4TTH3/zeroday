@@ -16,5 +16,5 @@ while read -r name repo before after; do
   done
 done < <(jq -r '.[] | [.name, .repo, .before, .after] | @tsv' "$here/bugs.json")
 
-cargo build -q --release -p zeroday --manifest-path "$here/../Cargo.toml"
-cp "$here/../target/release/zeroday" "$dir/tools/zeroday"
+cargo build -q --release -p zeroday -p bench-rules --manifest-path "$here/../Cargo.toml"
+cp "$here"/../target/release/{zeroday,bench-rules} "$dir/tools/"

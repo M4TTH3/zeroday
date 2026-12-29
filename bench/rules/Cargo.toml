@@ -1,0 +1,15 @@
+[package]
+name = "bench-rules"
+description = "Rules for the projects of the benchmark, written after their bugs were fixed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeroday.workspace = true
+
+[lints]
+workspace = true

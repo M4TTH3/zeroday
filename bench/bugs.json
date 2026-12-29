@@ -112,7 +112,8 @@
       ]
     },
     "through": "Page.navigate",
-    "what": "The address is checked once. Then a browser opens it, and follows redirects to addresses that nobody checked."
+    "what": "The address is checked once. Then a browser opens it, and follows redirects to addresses that nobody checked.",
+    "rule": true
   },
   {
     "name": "codewhale",
@@ -148,7 +149,8 @@
       ]
     },
     "through": "root.join(pattern)",
-    "what": "The check of a pattern forgets that `.*` also matches `..`."
+    "what": "The check of a pattern forgets that `.*` also matches `..`.",
+    "rule": true
   },
   {
     "name": "mise",
@@ -260,7 +262,8 @@
       ]
     },
     "through": "Path::new(\"/\")",
-    "what": "`--preserve-root` compares the text of the path with `/`, so `/../` gets around it."
+    "what": "`--preserve-root` compares the text of the path with `/`, so `/../` gets around it.",
+    "rule": true
   },
   {
     "name": "surrealdb",

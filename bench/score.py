@@ -47,6 +47,16 @@ def zeroday(run):
         yield Hit(issue["rule"], kinds, issue["path"], issue["line"], code)
 
 
+def rules(run):
+    """Our own rule for a project counts for its bug, whatever kind that is."""
+    name = run.name.rsplit("-", 1)[0]
+    every = set().union(*KINDS.values())
+    for file in run.glob("issues/*.json"):
+        issue = json.loads(file.read_text())
+        if issue["rule"] == name:
+            yield Hit(name, every, issue["path"], issue["line"], [])
+
+
 def semgrep(run):
     # Its own folder is part of each path.
     source = f"{DIR}/src-{run.name}/"
@@ -101,8 +111,10 @@ def lines_of(source, bug):
 
 
 def main():
-    for tool in (zeroday, semgrep, codeql):
+    for tool in (zeroday, semgrep, codeql, rules):
         for bug in BUGS:
+            if tool is rules and not bug.get("rule"):
+                continue
             row, there, others = [], {}, {}
             for version in ("before", "after"):
                 name = f"{bug['name']}-{version}"
@@ -114,7 +126,7 @@ def main():
                 lines = lines_of(DIR / f"src-{name}", bug)
                 kinds = set().union(*(KINDS[kind] for kind in bug["kinds"]))
                 near = [hit for hit in hits if hit.cwes & kinds and (hit.path, hit.line) in lines]
-                is_it = lambda hit: any(bug["through"] in code for code in hit.code)
+                is_it = lambda hit: tool is rules or any(bug["through"] in code for code in hit.code)
                 there[version] = sorted({(h.rule, h.path, h.line) for h in near if is_it(h)})
                 others[version] = sorted({(h.rule, h.path, h.line) for h in near} - set(there[version]))
                 count = collections.Counter(hit.rule for hit in hits)
