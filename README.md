@@ -1,8 +1,19 @@
 # zeroday
 
-**Turn your team's rules into checks for your Rust code, and fail the pull requests that break them.**
+**A cheap extra security layer for Rust projects, with rules that only your project has.**
 
-Every project has rules that no scanner knows. Only the payments code talks to Stripe. Every admin function checks the permission. With zeroday, your AI agent writes each one as a few lines of Rust:
+Most scanners make you choose. Strict ones miss bugs, and the others bury you in false alarms. zeroday takes two steps instead:
+
+1. **Fast rules report anything suspicious.** They follow data through the whole project, such as from a web request to a SQL query.
+2. **A small AI model looks for the false alarms.** It answers a yes or no question about the code. For 15 projects with 3.9 million lines, that cost 1.4 cents.
+
+It is worth a try if one of these sounds familiar:
+
+- **Your project has rules that no scanner knows.** Only the payments code talks to Stripe. Every admin function checks the permission.
+- **AI writes some of your code**, and it may never have read those rules.
+- **You fixed a security bug**, and don't want it to come back in another place.
+
+Your AI agent writes each rule as a few lines of Rust. A pull request that breaks one fails:
 
 ```rust,no_run
 use zeroday::plugins;
@@ -21,7 +32,7 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-zeroday is an early version, and it doesn't replace Semgrep or Aikido. Keep what you have, and use zeroday for the rules that only your project has.
+Do you use Semgrep or Aikido? Keep it, and add zeroday on top. It is an early version and only reads Rust.
 
 ## Tested on 15 real bugs
 
@@ -53,7 +64,7 @@ We took 15 public security bugs in Rust projects and scanned the code from befor
 Good to know:
 
 - **The project rules are small and exact.** Each has about 30 lines at most and points at 7 places or fewer. We wrote them after we knew the fix, like you would after fixing a bug.
-- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix.
+- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix. In a large project, the way of the data is often too long for the AI model, so you still get a long list.
 - **Semgrep's free rules and CodeQL found none of the 15.** This isn't a ranking. Semgrep has no free rules for these kinds of bugs in Rust, and both can run your own rules too. We only wrote some for zeroday.
 - **These results are from the newest code.** The last release has fewer rules.
 
@@ -112,7 +123,7 @@ With `v0.1.0-alpha.1`, old issues fail a pull request too. So first remove the r
   </picture>
 </p>
 
-- **Rules see the whole project.** They follow calls and data through all functions, such as from a web request to a SQL query. You can test each rule on the commit that fixed the bug.
+- **You can test a rule on your past.** It should report the code from before a fix, and be quiet after it.
 - **The AI model finds nothing itself.** It only clears false alarms. Until you decide to trust a new rule, what the model would clear is marked for review.
 - **A scan sends nothing** unless you add a key from [OpenRouter](https://openrouter.ai). Then it sends the functions around a suspicious line, and hides what looks like a password. [What is sent exactly](docs/results.md#what-leaves-your-machine)
 - **It never changes your code.** You get one JSON file for each issue, and your AI agent can fix it from there.
