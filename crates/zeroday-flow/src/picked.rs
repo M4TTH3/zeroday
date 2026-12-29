@@ -13,11 +13,12 @@ use crate::taint::{Argument, Called, Clean, Function, Origin, Picked, Taint, lab
 /// of your own functions, it also finds the calls where that name is not enough.
 pub fn find(project: &Project, mut taint: Taint) -> Taint {
     let look = |function: &mut Function, role: Role| {
+        function.is_safe = role.is_safe();
         let picked = match function.called {
             Called::Name(name) => match name.strip_suffix('!') {
                 Some(name) => macros(project, name, function.label(), role),
                 None => {
-                    function.own = own(project, name).map(Arc::new);
+                    function.own = own(project, name, role).map(Arc::new);
                     return;
                 }
             },
@@ -63,13 +64,19 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
 
 /// The calls of the project's own functions with this name. `None` if there is no such
 /// function.
-fn own(project: &Project, name: &str) -> Option<Picked> {
-    let is_own = name.starts_with("crate::") || project.is_own(name);
-    let functions = if is_own {
-        project.named(name)
-    } else {
-        Vec::new()
+fn own(project: &Project, name: &str, role: Role) -> Option<Picked> {
+    if !name.starts_with("crate::") && !project.is_own(name) {
+        return None;
+    }
+    let mut functions = match role.is_safe() {
+        true => project.surely_named(name),
+        false => project.named(name),
     };
+    if !role.is_safe()
+        && let Some((owner, method)) = name.rsplit_once("::")
+    {
+        functions.extend(in_impls_of(project, owner, method));
+    }
     let is_function = |at: &Place| {
         let code = project.file(at.file).tree.kind(at.node);
         matches!(code, Kind::Function { .. })
@@ -80,6 +87,31 @@ fn own(project: &Project, name: &str) -> Option<Picked> {
         add_callers(project, &functions, &mut picked);
         picked
     })
+}
+
+/// The method with this name in each `impl` of a trait.
+fn in_impls_of(project: &Project, owner: &str, method: &str) -> Vec<Place> {
+    let mut found = Vec::new();
+    for (file, code) in project.files() {
+        let tree = &code.tree;
+        for node in tree.nodes() {
+            let Kind::Impl {
+                interface: Some(interface),
+                items,
+                ..
+            } = tree.kind(node)
+            else {
+                continue;
+            };
+            let mut names = code.names.globals(*interface).iter();
+            if names.any(|name| project.name_ends_with(name, owner)) {
+                let name = |item: NodeId| tree.kind(item).name().map(|name| tree.text(name));
+                let items = items.iter().filter(|&&item| name(item) == Some(method));
+                found.extend(items.map(|&node| Place { file, node }));
+            }
+        }
+    }
+    found
 }
 
 fn add_callers(project: &Project, functions: &HashSet<Place>, picked: &mut Picked) {
@@ -133,6 +165,8 @@ fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
     let mut last = vec![body];
     while let Some(node) = last.pop() {
         match tree.kind(node) {
+            // `break 'a x` can leave it with another value.
+            Kind::Block { label: Some(_), .. } => found.push(node),
             Kind::Block { value, .. } => last.extend(*value),
             Kind::If {
                 then, otherwise, ..
@@ -159,7 +193,7 @@ fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
 /// Every use of a macro. `name` has no `!`.
 fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
     let is_full = name.starts_with("crate::");
-    let mut picked = Picked::new(label, is_full);
+    let mut picked = Picked::new(label, is_full || project.is_own(name));
     // The code has no `use` for a `macro_rules` of your own, so its name stays short.
     let last = name.rsplit("::").next().unwrap_or(name);
     let own = project.macros(last);
@@ -176,14 +210,15 @@ fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
             let place = Place { file, node };
             let is_short = || project.full_names(place).iter().any(|name| name == last);
             let is_own = has_own && is_short();
-            let is_it =
-                project.is_named(place, name) || is_full && is_own || is_everywhere && is_short();
-            if !is_it {
+            let is_named = match role.is_safe() {
+                true => project.is_surely_named(place, name),
+                false => project.is_named(place, name),
+            };
+            if !is_named && !(is_full && is_own) && !(is_everywhere && is_short()) {
                 continue;
             }
             // One of your own that has the same name by accident is not always safe.
-            let hides = matches!(role, Role::Cleaner | Role::Check);
-            match hides && is_own && (!is_full || has_several) {
+            match role.is_safe() && is_own && (!is_full || has_several) {
                 true => picked.maybe.insert(place),
                 false => picked.sure.insert(place),
             };
@@ -251,11 +286,20 @@ enum Role {
     Check,
 }
 
+impl Role {
+    /// Whether it makes data safe.
+    fn is_safe(self) -> bool {
+        matches!(self, Role::Cleaner | Role::Check)
+    }
+}
+
 /// The places with a field such as `crate::User::email`.
 fn field(project: &Project, full_name: &'static str, role: Role) -> Picked {
     let (owner, name) = full_name.rsplit_once("::").unwrap_or(("", full_name));
     // Not everybody uses every type of a library, and `http::Parts::uri` is of one.
-    let is_own = owner.starts_with("crate::") || !owner.starts_with(char::is_lowercase);
+    let is_own = owner.starts_with("crate::")
+        || !owner.starts_with(char::is_lowercase)
+        || project.is_own(owner);
     let mut picked = Picked::new(full_name.to_owned(), is_own);
     let is_owner = |name: &str| project.name_ends_with(name, owner);
     let holders = match role {
@@ -272,6 +316,7 @@ fn field(project: &Project, full_name: &'static str, role: Role) -> Picked {
             file,
             owner,
             name,
+            role,
             holders: &holders,
             aliases: HashSet::new(),
         };
@@ -297,6 +342,7 @@ struct Wanted<'a> {
     /// The type that has it.
     owner: &'a str,
     name: &'a str,
+    role: Role,
     /// See [`holders`].
     holders: &'a HashSet<String>,
     /// The variables such as `x` after `let x = &mut page.html`.
@@ -331,9 +377,7 @@ impl Wanted<'_> {
         if !leaves(self.project, self.place(node)) {
             return;
         }
-        let has_it = |name: &str| {
-            self.project.name_ends_with(name, self.owner) || self.holders.contains(name)
-        };
+        let has_it = |name: &str| self.is_name_of_owner(name) || self.holders.contains(name);
         let all = receiver.into_iter().chain(args.iter().copied());
         let whole = all.filter(|&arg| {
             let ty = self.project.type_of(self.place(arg));
@@ -451,7 +495,7 @@ impl Wanted<'_> {
             return;
         }
         let ty = self.project.type_of(self.place(*of));
-        let is_owner = |ty: &Type| self.project.name_ends_with(&ty.name, self.owner);
+        let is_owner = |ty: &Type| self.is_name_of_owner(&ty.name);
         match ty.map(|ty| ty.with_target().any(is_owner)) {
             Some(true) => picked.sure.insert(self.place(code)),
             Some(false) => false,
@@ -462,7 +506,14 @@ impl Wanted<'_> {
     /// Whether some code names the type that has the field.
     fn is_owner(&self, ty: NodeId) -> bool {
         let mut names = self.file.names.globals(ty).iter();
-        names.any(|name| self.project.name_ends_with(name, self.owner))
+        names.any(|name| self.is_name_of_owner(name))
+    }
+
+    fn is_name_of_owner(&self, name: &str) -> bool {
+        match self.role.is_safe() {
+            true => self.project.is_surely(name, self.owner),
+            false => self.project.name_ends_with(name, self.owner),
+        }
     }
 
     /// Whether this is the left side of an `=`.

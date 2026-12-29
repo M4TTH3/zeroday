@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{File, Kind, NodeId, Place, Project};
+use zeroday_ast::{File, Kind, NodeId, Place, Project, Tree};
 
 /// How many names a path can have. After that, it is about everything below.
 const MAX_PARTS: usize = 3;
@@ -154,6 +154,8 @@ pub struct Fields {
     changing: HashSet<String>,
     /// Types with a `PartialEq` that somebody wrote, by their full names.
     comparing: HashSet<String>,
+    /// Whether one of those is for two different types, as in `name == "a"`.
+    compares_others: bool,
 }
 
 /// How many names to compare to find out which ones are always together. Large projects
@@ -172,6 +174,9 @@ const CHANGING: &[&str] = &[
     "Iterator",
     "Stream",
 ];
+
+/// Traits that do the same with a method. Somebody can derive them with a library.
+const DERIVED: &[&str] = &["AsMut", "AsRef", "Borrow", "BorrowMut", "Into"];
 
 impl Fields {
     pub fn of(project: &Project) -> Self {
@@ -200,14 +205,6 @@ impl Fields {
             fields.changing.extend(file.changing.iter().cloned());
             fields.comparing.extend(file.comparing.iter().cloned());
             unions.extend(file.unions.iter().map(String::as_str));
-            // A macro that we do not run can be about any type.
-            let own = || project.own_types().map(str::to_owned);
-            if file.changes_any {
-                fields.changing.extend(own());
-            }
-            if file.compares_any {
-                fields.comparing.extend(own());
-            }
             for name in &file.used {
                 fields.name(name);
             }
@@ -216,6 +213,15 @@ impl Fields {
                 known.extend(names.iter().map(String::as_str));
             }
         }
+        // A macro that we do not run can be about any type.
+        let own = || project.own_types().map(str::to_owned);
+        if found.iter().any(|file| file.changes_any) {
+            fields.changing.extend(own());
+        }
+        if found.iter().any(|file| file.compares_any) {
+            fields.comparing.extend(own());
+        }
+        fields.compares_others = found.iter().any(|file| file.compares_others);
         for (ty, names) in types {
             let names: BTreeSet<u32> = names.into_iter().map(|name| fields.name(name)).collect();
             let parts = match unions.contains(ty) {
@@ -229,6 +235,7 @@ impl Fields {
             };
             fields.types.insert(ty.to_owned(), parts);
         }
+        fields.follow_aliases(project);
         fields.find_plain_ones();
         fields
     }
@@ -334,6 +341,23 @@ impl Fields {
         part.map_or_else(|| self.part(name), |&part| Path::of(part))
     }
 
+    /// After `type A = B`, an `impl` for `A` is one for `B`.
+    fn follow_aliases(&mut self, project: &Project) {
+        for types in [&mut self.changing, &mut self.comparing] {
+            let mut todo: Vec<String> = types.iter().cloned().collect();
+            while let Some(name) = todo.pop() {
+                for place in project.defined(&name) {
+                    let file = project.file(place.file);
+                    if let Kind::TypeAlias { ty, .. } = file.tree.kind(place.node) {
+                        let real = file.names.globals(*ty).iter();
+                        let new = real.filter(|&real| types.insert(real.clone()));
+                        todo.extend(new.cloned().collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
+    }
+
     /// One part of a tuple with this many. That can also be a `struct Pair(A, B)`.
     pub fn in_tuple(&self, number: usize, length: usize) -> Path {
         // There is no difference between `(a,)` and the first one of more.
@@ -354,7 +378,7 @@ impl Fields {
     }
 
     /// Whether somebody wrote down what `==` means for a value. Then two different ones
-    /// can be equal.
+    /// can be equal. If the type is not known, it can be one of those.
     pub fn has_own_equality(&self, project: &Project, value: Place) -> bool {
         !self.comparing.is_empty() && {
             let file = project.file(value.file);
@@ -366,12 +390,15 @@ impl Fields {
             // For `Kind::All`, the type is in the name.
             let names = file.names.globals(file.tree.name_node(code)).iter();
             let mut owners = names.filter_map(|name| name.rsplit_once("::"));
-            let ty = project.type_of(value);
+            let is_literal = matches!(file.tree.kind(code), Kind::Literal(_));
             owners.any(|(owner, _)| self.comparing.contains(owner))
-                || ty.is_some_and(|ty| {
-                    let mut all = ty.with_parts();
-                    all.any(|ty| self.comparing.contains(&ty.name))
-                })
+                || match project.type_of(value) {
+                    Some(ty) => {
+                        let mut all = ty.with_parts();
+                        all.any(|ty| self.comparing.contains(&ty.name))
+                    }
+                    None => self.compares_others && !is_literal,
+                }
         }
     }
 
@@ -424,6 +451,7 @@ struct Found {
     /// The same for a type that only a macro knows, as in `impl Deref for $ty`.
     changes_any: bool,
     compares_any: bool,
+    compares_others: bool,
 }
 
 impl Found {
@@ -454,6 +482,11 @@ impl Found {
                     let before = words.take_while(|word| word.start < start).last();
                     if before.is_some_and(|&word| tree.text(word) == "union") {
                         found.unions.extend(types.clone().cloned());
+                    }
+                    if derives(tree, node, |name| {
+                        CHANGING.contains(&name) || DERIVED.contains(&name)
+                    }) {
+                        found.changing.extend(types.clone().cloned());
                     }
                     found
                         .types
@@ -486,13 +519,21 @@ impl Found {
                     // `impl IntoIterator for &List`
                     let mut inside = tree.inside(*target);
                     let ty = inside.find(|&id| matches!(tree.kind(id), Kind::NamedType { .. }));
-                    let types = file.names.globals(ty.unwrap_or(*target)).iter().cloned();
+                    let types = file.names.globals(ty.unwrap_or(*target)).iter();
                     let is_any = tree.text(tree.node(*target).span).contains('$');
-                    if names.contains(&"PartialEq") {
-                        found.comparing.extend(types);
+                    // In a `macro_rules`, the trait can be an input.
+                    let written = tree.text(tree.node(interface).span);
+                    let can_be_any = written.contains('$');
+                    if names.contains(&"PartialEq") || can_be_any {
+                        // `impl PartialEq<Name> for str` is about the `Name`.
+                        let others = tree.inside(interface).skip(1);
+                        let others = others.flat_map(|id| file.names.globals(id));
+                        found.comparing.extend(types.clone().chain(others).cloned());
                         found.compares_any |= is_any;
-                    } else if names.iter().any(|name| CHANGING.contains(name)) {
-                        found.changing.extend(types);
+                        found.compares_others |= written.contains('<') || can_be_any;
+                    }
+                    if can_be_any || names.iter().any(|name| CHANGING.contains(name)) {
+                        found.changing.extend(types.cloned());
                         found.changes_any |= is_any;
                     }
                 }
@@ -501,6 +542,18 @@ impl Found {
         }
         found
     }
+}
+
+/// Whether a `#[derive(..)]` of a type has one of these names.
+fn derives(tree: &Tree, ty: NodeId, is_wanted: impl Fn(&str) -> bool) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    tree.extra(ty).iter().any(|&id| {
+        let is_attribute = matches!(tree.kind(id), Kind::Attribute { .. });
+        let text = tree.text(tree.node(id).span);
+        // It can also be in a `cfg_attr`.
+        let derived = text.split_once("derive").filter(|_| is_attribute);
+        derived.is_some_and(|(_, names)| names.split(|c| !is_word(c)).any(&is_wanted))
+    })
 }
 
 #[cfg(test)]

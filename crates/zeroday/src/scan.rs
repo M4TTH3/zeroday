@@ -240,14 +240,24 @@ impl Found<'_, '_> {
         self.ids.iter().cloned().zip(seen).collect()
     }
 
+    /// Whether there are thousands of ways, so that not all are shown.
+    pub fn has_extra(&self) -> bool {
+        let mut findings = self.outcome.findings.iter();
+        findings.any(|(_, finding)| finding.is_extra())
+    }
+
     /// If there are thousands of ways, forgets the longest. It keeps those that are not
-    /// in the older code, or that led through other code there.
-    pub fn keep_shown(&mut self, older: Option<&Found>) {
-        let findings = &self.outcome.findings;
-        if findings.iter().any(|(_, finding)| finding.is_extra()) {
-            let older = older.map(Found::seen).unwrap_or_default();
+    /// in all of the older versions, or that led through other code there. A version is
+    /// `None` if it had no code.
+    pub fn keep_shown(&mut self, older: &[Option<&Found>]) {
+        if self.has_extra() {
+            let older: Vec<HashMap<String, Seen>> = older
+                .iter()
+                .map(|found| found.map(Found::seen).unwrap_or_default())
+                .collect();
             let now = self.seen();
-            self.keep(|id, finding| !finding.is_extra() || older.get(id) != now.get(id));
+            let is_old = |id: &str| older.iter().all(|older| older.get(id) == now.get(id));
+            self.keep(|id, finding| !finding.is_extra() || !is_old(id));
         }
     }
 
@@ -384,6 +394,13 @@ pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
             let id = rule.id;
             problems.push(Problem::anywhere(format!(
                 "rule {id} found too many routes, so some were dropped"
+            )));
+        }
+        if notes.ways_left_out > 0 {
+            let (id, count) = (rule.id, notes.ways_left_out);
+            problems.push(Problem::anywhere(format!(
+                "rule {id} found {count} more ways between the same places, and only got the \
+                 shortest"
             )));
         }
     }

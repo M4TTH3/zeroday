@@ -1,10 +1,10 @@
 //! Checks what is reported on small programs. The code comes from the Rust
 //! reader.
 
-use zeroday_ast::{Package, Project};
+use zeroday_ast::{Package, Place, Project};
 use zeroday_flow::{
-    Options, Outcome, Taint, call, find_routes, input_of_type, method, parse_to_number,
-    web_request_params,
+    Options, Outcome, Taint, any_of, call, find_routes, input_of_type, method, parse_to_number,
+    value_of, web_request_params,
 };
 
 fn project(files: &[(&str, &str)]) -> Project {
@@ -525,10 +525,23 @@ fn strict_ignores_what_hides_bugs() {
         is_strict: true,
         ..Options::default()
     };
+    let (file, read) = project.files().next().unwrap();
+    let is_call = |&node: &_| {
+        let text = read.tree.text(read.tree.node(node).span);
+        text == "other::clean(&p.name)"
+    };
+    let calls: Vec<Place> = read
+        .tree
+        .nodes()
+        .filter(is_call)
+        .map(|node| Place { file, node })
+        .collect();
     for taint in [
         sql().unknown_is_clean(),
         sql().cleaned_by(call("other::clean")),
         sql().only_passes(call("other::clean").arg(1)),
+        sql().cleaned_by(any_of(calls.clone())),
+        sql().cleaned_by(value_of(calls)),
         // Somebody changed the rule and forgot what it had.
         Taint::new()
             .source(web_request_params())

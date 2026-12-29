@@ -142,17 +142,30 @@ pub fn scan_since<'c>(
     commits: &'c Commits,
 ) -> Result<Report> {
     let version = Version::read(source, options.indexes)?;
+    let new_since = commits.new_since.as_ref();
+    // Often both are the same, and one scan is enough.
+    let approved_in = commits.approved_in.as_ref();
+    let is_same = |commit: &&Commit| new_since.is_some_and(|other| other.hash == commit.hash);
     // An earlier commit can have a way that is longer than what we show, so both need
     // all of them.
-    let every_way = commits.new_since.is_some();
+    let every_way = new_since.is_some() || approved_in.is_some();
     let mut found = version.find(rules, options, every_way);
 
-    let new_since = commits.new_since.as_ref();
     // This only fails if there was nothing to scan yet. Then all issues are new.
     let read = |commit: &'c Commit| Version::read(commit, &[]).ok();
     let old = new_since.filter(|_| !found.is_empty()).and_then(read);
     let old = old.as_ref().map(|old| old.find(rules, options, true));
-    found.keep_shown(old.as_ref());
+    // Nobody approved a way that is new, whatever is known about the shorter ones.
+    let approved = approved_in.filter(|commit| !is_same(commit) && found.has_extra());
+    let approved_version = approved.map(read);
+    let approved_version = approved_version.as_ref();
+    let approved = approved_version.map(|version| {
+        let version = version.as_ref();
+        version.map(|version| version.find(rules, options, true))
+    });
+    let mut older = Vec::from_iter(new_since.map(|_| old.as_ref()));
+    older.extend(approved.as_ref().map(Option::as_ref));
+    found.keep_shown(&older);
     let mut report = found.judge();
 
     let issues = report.issues.iter();
@@ -167,14 +180,19 @@ pub fn scan_since<'c>(
         (commit, old.unwrap_or_default())
     });
     let has_comments = report.issues.iter().any(|issue| issue.comment.is_some());
-    if let Some(commit) = commits.approved_in.as_ref().filter(|_| has_comments) {
+    if let Some(commit) = approved_in.filter(|_| has_comments) {
+        let version;
         let other;
-        let approved = match &old {
-            // Often both are the same, and one scan is enough.
-            Some((known, old)) if known.hash == commit.hash => old,
+        let known = match &old {
+            Some((_, old)) if is_same(&commit) => old,
             _ => {
-                let version = read(commit);
-                let found = version.as_ref().map(|old| old.find(rules, options, true));
+                let found = match approved {
+                    Some(found) => found,
+                    None => {
+                        version = read(commit);
+                        version.as_ref().map(|old| old.find(rules, options, true))
+                    }
+                };
                 let judged = found.map(judge);
                 let earlier = judged.map(|old| Earlier::of(old, commit, &mut report));
                 other = earlier.unwrap_or_default();
@@ -182,7 +200,7 @@ pub fn scan_since<'c>(
             }
         };
         for issue in &mut report.issues {
-            if issue.comment.is_some() && !approved.ignores(issue) {
+            if issue.comment.is_some() && !known.ignores(issue) {
                 issue.status = issue.own_status;
             }
         }
@@ -191,8 +209,8 @@ pub fn scan_since<'c>(
         old.mark_new(commit, &mut report);
         if !options.indexes.is_empty() {
             report.problems.push(Problem::anywhere(format!(
-                "there is no index for the commit {}, so a new issue looks old if we would have \
-                 guessed it there",
+                "there is no index for the commit {}, so old issues can look new, and new ones \
+                 old",
                 commit.hash
             )));
             report.problems.sort();

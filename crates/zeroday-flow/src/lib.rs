@@ -1,7 +1,7 @@
 //! Follows untrusted data from where it comes in to where it does harm.
 //!
-//! 1. `taint` is what a rule asks for. `picked` finds the code for what has no name of
-//!    a function, such as a field.
+//! 1. `taint` is what a rule asks for. `picked` finds the code for everything else
+//!    that a rule can name, such as a field.
 //! 2. `build` cuts each function into a `graph` of simple steps. `fields` knows which
 //!    parts of a value are apart, such as `user.name` and `user.id`.
 //! 3. `site` works out what each call means for the rule. `library` knows
@@ -43,6 +43,6 @@ mod ways;
 pub use route::{Route, Stop};
 pub use run::{Options, Outcome, find_routes};
 pub use taint::{
-    Argument, Cleaner, Field, Function, Source, Taint, any_of, call, field, input_of_type,
-    inputs_of, method, parse_to_number, public_inputs, value_of, web_request_params,
+    Argument, Cleaner, Function, Source, Taint, ValueOf, any_of, call, check_name, field,
+    input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of, web_request_params,
 };

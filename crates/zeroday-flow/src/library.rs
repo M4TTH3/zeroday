@@ -312,6 +312,27 @@ const CONTAINERS: &[&str] = &[
     "str",
 ];
 
+/// Whether every method of a type is its own, by its last name. A `Mutex` gives you what
+/// is in there, but a `Vec` does not.
+pub fn is_a_plain_container(ty: &str) -> bool {
+    matches!(
+        ty,
+        "BTreeMap"
+            | "BTreeSet"
+            | "BinaryHeap"
+            | "HashMap"
+            | "HashSet"
+            | "IndexMap"
+            | "IndexSet"
+            | "LinkedList"
+            | "OsString"
+            | "PathBuf"
+            | "String"
+            | "Vec"
+            | "VecDeque"
+    )
+}
+
 /// Whether a type is known to hold values of other types, by its last name.
 pub fn holds_others(ty: &str) -> bool {
     CONTAINERS.contains(&ty) || HOLDERS.contains(&ty) || is_shared(ty) || is_from_the_server(ty)
@@ -430,6 +451,29 @@ pub fn runs(name: &str) -> bool {
             | "spawn_blocking"
             | "spawn_local"
             | "timeout"
+    )
+}
+
+/// Whether something is from a library that runs futures or threads.
+pub fn is_a_runtime(name: &str) -> bool {
+    matches!(
+        name.split("::").next(),
+        Some(
+            "actix_rt"
+                | "actix_web"
+                | "async_std"
+                | "futures"
+                | "futures_executor"
+                | "futures_util"
+                | "pollster"
+                | "rayon"
+                | "smol"
+                | "std"
+                | "tauri"
+                | "tokio"
+                | "tokio_util"
+                | "wasm_bindgen_futures"
+        )
     )
 }
 

@@ -488,6 +488,22 @@ fn some_calls_need_another_one() {
     assert_eq!(without("warn!", "escape"), ["warn!(NAME)"]);
 }
 
+/// Nobody can get around a rule with a `pub use`.
+#[test]
+fn a_function_that_must_be_called_is_the_real_one() {
+    let code = "
+        mod auth { pub fn check(name: &str) {} #[cfg(any())] pub use crate::log as check; }
+        fn log(name: &str) {}
+        fn good() { crate::auth::check(A); }
+        fn bad() { log(A); }";
+    let expected = rule().must_call("crate::auth::check");
+    let bad = found(expected, code);
+    assert!(!bad.iter().any(|code| code.contains("fn good")), "{bad:?}");
+    assert!(bad.iter().any(|code| code.contains("fn bad")), "{bad:?}");
+    let expected = rule().no_call_without("log", "crate::auth::check");
+    assert_eq!(found(expected, code), ["log(A)"]);
+}
+
 #[test]
 fn functions_have_a_longest_length() {
     let code = "#[test_attribute]\nfn three() {\n  a();\n}\nfn four() {\n  a();\n  b();\n}";

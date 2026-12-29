@@ -1,5 +1,5 @@
 use zeroday_ast::Kind;
-use zeroday_flow::{Function, Source};
+use zeroday_flow::{Function, Source, ValueOf};
 
 use crate::Code;
 
@@ -7,13 +7,13 @@ use crate::Code;
 /// enough to say what you mean.
 ///
 /// ```
-/// use zeroday_sdk::{ProjectCx, Taint, any_of, call, inputs_of};
+/// use zeroday_sdk::{Kind, ProjectCx, Taint, any_of, inputs_of};
 ///
 /// fn queries(cx: &ProjectCx) -> Taint {
 ///     let handlers = cx.find(|code| code.attributes().iter().any(|a| a.is_named("handler")));
-///     let raw = cx.calls("Table::filter").into_iter();
-///     let raw = raw.filter(|call| call.args().len() == 1);
-///     Taint::new().source(inputs_of(handlers)).sink(any_of(raw))
+///     let raw = cx.find(|code| matches!(code.kind(), Kind::Function { .. }));
+///     let raw = raw.into_iter().filter(|function| function.name().ends_with("_raw"));
+///     Taint::new().source(inputs_of(handlers)).sink(any_of(raw).arg(0))
 /// }
 /// ```
 ///
@@ -21,7 +21,9 @@ use crate::Code;
 ///
 /// - A call or macro works as if you had named it, so `any_of(calls).arg(0)` is the first
 ///   argument of each.
-/// - A function stands for every call to it.
+/// - A function stands for every call to it, also if nobody wrote down the type in
+///   `x.run_raw(..)`. The calls that [`ProjectCx::calls`](crate::ProjectCx::calls) finds
+///   are only those where the name is clear, so it is better to look for the function.
 /// - An input of a function can only be a source.
 /// - With an `Assign`, it is about what is written there.
 /// - Anything else is about its value, such as `user.name` or `a + b`.
@@ -38,7 +40,7 @@ pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
 ///
 /// - As a sink, `any_of(calls)` is about what goes into a call. This is about what comes out.
 /// - As a sink, `any_of(functions)` is about every call. This is about what the function
-///   returns, such as the text of a web page.
+///   returns, such as the text of a web page. Errors do not count.
 ///
 /// ```
 /// use zeroday_sdk::{ProjectCx, Taint, value_of, web_request_params};
@@ -49,7 +51,7 @@ pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
 /// }
 /// ```
 #[track_caller]
-pub fn value_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
+pub fn value_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> ValueOf {
     let codes = codes.into_iter().filter(|code| has_value(code.kind()));
     zeroday_flow::value_of(codes.map(|code| code.place))
 }

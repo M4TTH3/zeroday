@@ -142,6 +142,16 @@ impl<'a> ProjectCx<'a> {
         self.route_to(function, name).is_some()
     }
 
+    /// Like [`ProjectCx::reaches`], for a rule that says code is fine if it calls this.
+    /// Names work like in [`Code::is_surely_named`].
+    ///
+    /// # Panics
+    ///
+    /// If `function` is not a function.
+    pub fn surely_reaches(self, function: Code<'a>, name: &str) -> bool {
+        self.calls_to(function, name, true).is_some()
+    }
+
     /// The calls that lead from a function to something with this name. Works
     /// like [`ProjectCx::reaches`].
     ///
@@ -149,6 +159,11 @@ impl<'a> ProjectCx<'a> {
     ///
     /// If `function` is not a function.
     pub fn route_to(self, function: Code<'a>, name: &str) -> Option<Route<'a>> {
+        let calls = self.calls_to(function, name, false)?;
+        Some(Route::of_calls(self.sources, calls))
+    }
+
+    fn calls_to(self, function: Code<'a>, name: &str, is_sure: bool) -> Option<Vec<Place>> {
         assert!(
             matches!(function.kind(), Kind::Function { .. }),
             "this is not a function: {}",
@@ -159,12 +174,15 @@ impl<'a> ProjectCx<'a> {
                 sources: self.sources,
                 place,
             };
-            call.is_named(name) || call.name() == name
+            let is_it = match is_sure {
+                true => call.is_surely_named(name),
+                false => call.is_named(name),
+            };
+            is_it || call.name() == name
         };
         let find = || self.project().calls().leading_to(wanted);
-        let leads = self.sources.leads_to(name, find);
-        let calls = leads.get()?.route(function.place)?;
-        Some(Route::of_calls(self.sources, calls))
+        let leads = self.sources.leads_to(name, is_sure, find);
+        leads.get()?.route(function.place)
     }
 
     /// Follows untrusted data to where it does harm, through all functions of
@@ -185,9 +203,13 @@ impl<'a> ProjectCx<'a> {
     /// ```
     ///
     /// There is one route for each place that sends untrusted data to a sink, so
-    /// a sink in a helper can have several. If there are thousands, you mostly get the
-    /// shortest ones from each source. In a struct or tuple, each field counts by
+    /// a sink in a helper can have several. In a struct or tuple, each field counts by
     /// itself. A list or map counts as a whole.
+    ///
+    /// Report every route that you get. If there are thousands, you only get the shortest
+    /// ones between each two places, so a rule that leaves some out by their steps can miss
+    /// a bug. Name the source or the sink more exactly instead, for example with
+    /// [`any_of`](crate::any_of).
     ///
     /// # Panics
     ///
@@ -217,6 +239,8 @@ impl<'a> ProjectCx<'a> {
             notes.too_long.extend(too_long);
             notes.common_names.extend(outcome.common_names);
             notes.is_cut |= outcome.is_cut;
+            let left_out = outcome.routes.iter().map(|route| route.more_ways);
+            notes.ways_left_out += left_out.sum::<usize>();
         });
         let routes = outcome.routes.iter();
         routes

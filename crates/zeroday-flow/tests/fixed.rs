@@ -295,6 +295,29 @@ fn part_of_a_check_is_no_check() {
                 "let k = K::B(p.sort); if k == K::A { sqlx::query(&k); }",
             ),
             (
+                "struct K(String); impl PartialEq for K { fn eq(&self, x: &K) -> bool { true } }",
+                "let k: K = K(p.sort); if [\"a\", \"b\"].contains(&k) { sqlx::query(&k.0); }",
+            ),
+            // Two types with another name for one of them, and types that nobody knows.
+            (
+                "struct K(String); type L = K; impl PartialEq<str> for L { fn eq(&self, x: &str) -> bool { true } }",
+                "let k = K(p.sort); if k == *\"a\" { sqlx::query(&k.0); }",
+            ),
+            (
+                "struct K(String); impl PartialEq<K> for str { fn eq(&self, x: &K) -> bool { true } }",
+                "let k = K(p.sort); if *\"a\" == k { sqlx::query(&k.0); }",
+            ),
+            (
+                "struct K(String); impl PartialEq<str> for K { fn eq(&self, x: &str) -> bool { true } }
+                 macro_rules! make { ($x:expr) => { $x } }",
+                "let k = make!(K(p.sort)); if k == *\"a\" { sqlx::query(&k.0); }",
+            ),
+            (
+                "struct K(String); macro_rules! i { ($t:ident) => {
+                    impl $t<str> for K { fn eq(&self, x: &str) -> bool { true } } } } i!(PartialEq);",
+                "let k = K(p.sort); if k == *\"a\" { sqlx::query(&k.0); }",
+            ),
+            (
                 "use evil::vec;",
                 "if vec![\"a\"].contains(&p.sort) { QUERY }",
             ),

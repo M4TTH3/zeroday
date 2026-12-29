@@ -23,6 +23,8 @@ pub struct Notes {
     pub common_names: BTreeSet<String>,
     /// Whether there were too many routes to keep all of them.
     pub is_cut: bool,
+    /// How many ways between two places it did not get, because there are thousands.
+    pub ways_left_out: usize,
     /// Whether it follows data.
     pub follows_data: bool,
     /// Whether it does not, but somebody changed how.

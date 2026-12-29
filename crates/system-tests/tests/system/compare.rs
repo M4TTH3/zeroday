@@ -227,6 +227,17 @@ fn a_new_way_among_thousands_is_new() {
 
     let same = test.scan_with(&since);
     assert_eq!((same.exit_code, same.issues().len()), (0, 512));
+    let problems = same.problems();
+    assert!(problems[0].contains("found 688 more ways"), "{problems:?}");
+    // One that was not shown leads through other code now.
+    let changed = many_pages().replace(
+        "far7(r: HttpRequest) {",
+        "far7(r: HttpRequest) { check(&r);",
+    );
+    test.write("src/lib.rs", &changed);
+    let scan = test.scan_with(&since);
+    assert_eq!((scan.exit_code, scan.issues().len()), (1, 513));
+    test.write("src/lib.rs", &many_pages());
     test.write(
         "src/new.rs",
         "async fn new(r: HttpRequest) { crate::far(crate::search(&r)).await; }\n",
@@ -237,4 +248,63 @@ fn a_new_way_among_thousands_is_new() {
     let new: Vec<_> = issues.iter().filter(|issue| issue["new"] == true).collect();
     assert_eq!(new.len(), 1);
     assert_eq!(new[0]["route"][2]["path"], "src/new.rs");
+}
+
+/// Somebody approved the old ways, and that says nothing about a new one.
+#[test]
+fn a_new_way_among_thousands_is_not_approved() {
+    let comment = "// zeroday: allow(sql-injection) every page checks the text\nasync fn run(";
+    let code = many_pages().replace("async fn run(", comment);
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/lib.rs", &code);
+    test.commit("before");
+    let approved = [
+        "--no-triage",
+        "--fail-on",
+        "open",
+        "--approved-in",
+        "before",
+    ];
+    let scan = test.scan_with(&approved);
+    assert_eq!((scan.exit_code, scan.issues().len()), (0, 512));
+    test.write(
+        "src/new.rs",
+        "async fn new(r: HttpRequest) { crate::far(crate::search(&r)).await; }\n",
+    );
+    for more in [&[][..], &["--new-since", "before"]] {
+        let scan = test.scan_with(&[&approved, more].concat());
+        assert_eq!((scan.exit_code, scan.issues().len()), (1, 513), "{more:?}");
+    }
+}
+
+/// A rule can only report so many ways. One in the last file must not get lost, because
+/// there are many others in the files before it.
+#[test]
+fn a_new_bug_in_the_last_file_is_found() {
+    let mut code =
+        "fn search(r: &HttpRequest) -> String { r.query_string().to_owned() }\n".to_owned();
+    for number in 0..100 {
+        code += &format!(
+            "async fn run{number}(text: String) {{ sqlx::raw_sql(&text).execute(DB).await; }}\n"
+        );
+    }
+    let calls: String = (0..100)
+        .map(|n| format!("run{n}(search(&r)).await; "))
+        .collect();
+    for number in 0..110 {
+        code += &format!("async fn page{number}(r: HttpRequest) {{ {calls} }}\n");
+    }
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/lib.rs", &code);
+    test.commit("before");
+    let bug = "async fn last(Query(p): Query<P>) { sqlx::raw_sql(&p.name).execute(DB).await; }\n";
+    test.write("src/zlast.rs", bug);
+    let since = [&SINCE[..], &["--no-triage"]].concat();
+    let scan = test.scan_with(&since);
+    let issues = scan.issues();
+    let new = issues.iter().filter(|issue| issue["new"] == true);
+    let new: Vec<_> = new.map(|issue| &issue["path"]).collect();
+    assert_eq!((scan.exit_code, new), (1, vec![&json!("src/zlast.rs")]));
 }

@@ -6,8 +6,8 @@ use zeroday_ast::Place;
 
 use crate::route::Trail;
 
-/// How many ways to show. If there are more, only the shortest between any two places
-/// are, because nobody reads thousands. There is always one for each two places.
+/// How many ways to show. If there are more, only the shortest between each two places are
+/// kept, but always at least one.
 const MAX_SHOWN: usize = 1_000;
 
 /// How many ways to keep between two places at first. This is halved until there is

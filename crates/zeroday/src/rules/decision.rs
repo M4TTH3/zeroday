@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use regex::Regex;
-use zeroday_sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, Scope};
+use zeroday_sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, Scope, check_name};
 
 /// Something your team decided about its code, such as "no recursion".
 ///
@@ -237,7 +237,7 @@ impl Decision {
     /// Every function has to call this one, directly or through others. That
     /// includes helpers, so use [`Decision::in_files`] to say where.
     ///
-    /// It cannot be a macro. Calls are found like in [`ProjectCx::reaches`], which
+    /// It cannot be a macro. Calls are found like in [`ProjectCx::surely_reaches`], which
     /// can miss some, and then a good function is reported.
     ///
     /// # Panics
@@ -428,9 +428,11 @@ impl Check {
             Check::Use(name) => cx.uses_of(name),
             Check::Syntax(syntax) => cx.find(|code| syntax.fits(code)),
             Check::Layers { modules, is_strict } => wrong_uses(cx, modules, *is_strict),
-            Check::MustCall(name) => functions(&|f| has_body(f) && !cx.project().reaches(f, name)),
+            Check::MustCall(name) => {
+                functions(&|f| has_body(f) && !cx.project().surely_reaches(f, name))
+            }
             Check::CallWithout([name, other]) => {
-                let is_safe = |function| cx.project().reaches(function, other);
+                let is_safe = |function| cx.project().surely_reaches(function, other);
                 let mut found = calls(cx, name);
                 found.retain(|call| !call.function().is_some_and(is_safe));
                 found
@@ -534,22 +536,6 @@ fn exists(cx: &ProjectCx, name: &str) -> bool {
     cx.files().any(|file| {
         file.code().is_in(name) || !file.find(is_it).is_empty() || !file.uses_of(name).is_empty()
     })
-}
-
-/// Stops at a name that would never be found.
-#[track_caller]
-fn check_name(name: &str) {
-    let first = name.split("::").next().unwrap_or(name);
-    assert!(
-        !["self", "super", "Self"].contains(&first),
-        "{name:?} means something else in every file. Start with crate::"
-    );
-    let is_allowed = |letter: char| letter.is_alphanumeric() || letter == '_';
-    let is_word = |word: &str| !word.is_empty() && word.chars().all(is_allowed);
-    assert!(
-        name.split("::").all(is_word),
-        "nothing in Rust can have the name {name:?}. Write my_lib for a library called my-lib"
-    );
 }
 
 #[track_caller]

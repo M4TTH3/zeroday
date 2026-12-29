@@ -13,10 +13,13 @@ pub struct Sources<'a> {
     texts: &'a dyn Texts,
     /// The secrets in each Rust file, found the first time somebody asks.
     secrets: Vec<OnceLock<Vec<Range<usize>>>>,
-    /// Which functions lead to a name. Rules ask this for one function after
-    /// another.
-    leads: Mutex<HashMap<String, Arc<OnceLock<Leads>>>>,
+    /// Which functions lead to a name, and whether that has to be sure. Rules ask this
+    /// for one function after another.
+    leads: Mutex<HashMap<(String, bool), SharedLeads>>,
 }
+
+/// Every thread that asks gets the same ones.
+type SharedLeads = Arc<OnceLock<Leads>>;
 
 /// A file and the secrets in it.
 pub struct Opened<'a> {
@@ -42,10 +45,11 @@ impl<'a> Sources<'a> {
     pub(crate) fn leads_to(
         &self,
         name: &str,
+        is_sure: bool,
         find: impl FnOnce() -> Leads,
-    ) -> Arc<OnceLock<Leads>> {
+    ) -> SharedLeads {
         let mut all = self.leads.lock().unwrap_or_else(PoisonError::into_inner);
-        let leads = Arc::clone(all.entry(name.to_owned()).or_default());
+        let leads = Arc::clone(all.entry((name.to_owned(), is_sure)).or_default());
         drop(all);
         leads.get_or_init(find);
         leads

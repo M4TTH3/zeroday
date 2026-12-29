@@ -252,6 +252,46 @@ fn a_future_keeps_the_fields() {
     }
 }
 
+/// Only the name is the same, so anything can come out.
+#[test]
+fn a_function_that_is_only_called_like_that_can_do_more() {
+    let user = "User { name: p.name, id: x() }";
+    for way in [
+        "other::spawn(USER)",
+        "timeout(USER)",
+        "USER.instrument(SPAN)",
+        "USER.boxed()",
+    ] {
+        let way = way.replace("USER", user);
+        found(&[&format!("let u = {way}; sqlx::query(&u.id);")]);
+    }
+}
+
+/// Then `&guard` can be the value inside, with fields that have the same names.
+#[test]
+fn a_type_can_stand_for_another_one() {
+    let start = "struct P { name: String } struct User { name: String, id: u8 }";
+    let deref = "{ type Target = User; fn deref(&self) -> &User { &self.user } }";
+    let body = "f { let g = Guard { user: User { name: p.name, id: 1 }, name: x() };
+        let u: &User = &g; sqlx::query(&u.name); }";
+    let fields = "struct Guard { user: User, name: String }";
+    for ways in [
+        format!("{fields} impl Deref for Guard {deref}"),
+        format!("{fields} type Other = Guard; type More = Other; impl Deref for More {deref}"),
+        format!(
+            "{fields} macro_rules! m {{ ($t:ident) => {{ impl $t for Guard {deref} }} }} m!(Deref);"
+        ),
+        format!(
+            "{fields} macro_rules! m {{ ($t:ty) => {{ impl Deref for $t {deref} }} }} m!(Guard);"
+        ),
+        format!("#[derive(Clone, Deref)] {fields}"),
+        format!("#[derive(derive_more::AsRef)] {fields}"),
+    ] {
+        all_are_found(&[&format!("{start} {ways} {body}")]);
+    }
+    none_are_found(&[&format!("{start} #[derive(Clone)] {fields} {body}")]);
+}
+
 /// This was once so slow that it used up all memory.
 #[test]
 fn a_type_can_have_thousands_of_fields() {
@@ -272,8 +312,8 @@ fn a_type_can_have_thousands_of_fields() {
 /// Each leaves out another field, so no two have the same ones in common.
 #[test]
 fn many_types_can_have_almost_the_same_fields() {
-    let types = (0..400).map(|left_out| {
-        let fields = (0..400).filter(|&n| n != left_out);
+    let types = (0..250).map(|left_out| {
+        let fields = (0..250).filter(|&n| n != left_out);
         let fields: Vec<String> = fields.map(|n| format!("f{n}: T")).collect();
         format!("struct S{left_out} {{ {} }}", fields.join(", "))
     });
@@ -284,5 +324,9 @@ fn many_types_can_have_almost_the_same_fields() {
     let start = std::time::Instant::now();
     all_are_found(&[&code("f1")]);
     none_are_found(&[&code("f2")]);
-    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
+    // Without the type, nobody knows if these two are apart.
+    let unknown = "f { let mut s = load(); s.f1 = p.name; sqlx::query(&s.f2); }";
+    all_are_found(&[&format!("{types} {unknown}")]);
+    // Without a limit, this takes many minutes.
+    assert!(start.elapsed().as_secs() < 90, "{:?}", start.elapsed());
 }

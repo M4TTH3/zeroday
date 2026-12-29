@@ -27,11 +27,11 @@ pub enum Value {
 
 impl Value {
     /// The same value, read by other code.
-    pub fn read_at(self, node: NodeId) -> Option<Value> {
-        Some(match self {
+    pub fn read_at(self, node: NodeId) -> Value {
+        match self {
             Value::In(var, _, path) => Value::In(var, node, path),
             fixed => fixed,
-        })
+        }
     }
 
     /// A part of the value.

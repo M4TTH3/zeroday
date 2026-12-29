@@ -587,6 +587,36 @@ fn a_method_of_your_own_is_found_without_a_type() {
             "fn f(o: &Other, i: Input) { o.run_raw(&i.text, a) }
             struct Other; impl Other { fn run_raw(&self, a: &str, b: &str) {} }",
         ),
+        // A list has methods of its own, but what is in it can be yours.
+        (
+            0,
+            "fn f(i: Input) { let mut all = Vec::new(); all.run_raw(&i.text, a) }",
+        ),
+        (
+            1,
+            "fn f(i: Input) { let all = Vec::from(x()); all.get(0).run_raw(&i.text, a) }",
+        ),
+        (
+            1,
+            "fn f(i: Input) { let db = Mutex::new(x()); db.lock().run_raw(&i.text, a) }",
+        ),
+        // One of them has no `self`, so the number can be about another argument.
+        (
+            1,
+            "#[cfg(unix)] impl Db { fn run_raw(a: &str, b: &str) {} }
+            fn f(i: Input) { Db::run_raw(&open(), &i.text, a) }",
+        ),
+        // In a macro, nobody knows the type.
+        (
+            1,
+            "macro_rules! m { ($d:expr, $a:expr) => { $d.run_raw($a, b) } }
+            fn f(i: Input) { m!(open(), i.text) }",
+        ),
+        (
+            0,
+            "macro_rules! m { ($d:expr, $a:expr) => { $d.run_raw(b, $a) } }
+            fn f(i: Input) { m!(open(), i.text) }",
+        ),
     ];
     let codes = codes.map(|(count, code)| (count, format!("struct Db; {DB} {code}")));
     let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
@@ -618,6 +648,98 @@ fn a_name_can_come_from_a_pub_use() {
         assert_eq!(check.problems(), Vec::<String>::new());
         assert_eq!(check.run().len(), count, "{body}");
     }
+}
+
+/// The one that a rule trusts must not be another one with the same name.
+#[test]
+fn a_pub_use_does_not_make_another_function_safe() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let source = input_of_type("Input");
+        let taint = Taint::new().source(source).sink(call("log").arg(0));
+        let taint = taint.cleaned_by(call("crate::escape"));
+        taint.trusted_check(call("crate::is_fine"))
+    }
+    let own = "pub fn escape(a: &str) -> String { x(a) } pub fn is_fine(a: &str) -> bool { y(a) }";
+    for (count, root, body) in [
+        (0, "", "log(crate::escape(&i.text))"),
+        (0, "", "if crate::is_fine(&i.text) { log(i.text) }"),
+        (1, "pub use a::*;", "log(crate::a::escape(&i.text))"),
+        (
+            1,
+            "pub use a::*;",
+            "if crate::a::is_fine(&i.text) { log(i.text) }",
+        ),
+        (
+            1,
+            "#[cfg(any())] pub use a::same as escape;",
+            "log(crate::a::same(&i.text))",
+        ),
+        (
+            1,
+            "macro_rules! m { () => { pub use a::same as escape; } }",
+            "log(crate::a::same(&i.text))",
+        ),
+    ] {
+        let root = format!("mod a; mod web; {root} {own}");
+        let code = format!("fn f(i: Input) {{ {body} }}");
+        let check = check(Follows(taint)).file("src/lib.rs", &root);
+        let other = "pub fn escape(a: &str) -> String { a.into() } pub fn same(a: &str) -> String { a.into() }
+            pub fn is_fine(a: &str) -> bool { true }";
+        let check = check.file("src/a.rs", other).file("src/web.rs", &code);
+        assert_eq!(check.run().len(), count, "{root} {body}");
+    }
+}
+
+/// A trait has no code of its own, but its types do.
+#[test]
+fn a_method_of_a_trait_can_be_a_sink() {
+    const STORE: &str = "trait Store { fn save_it(&self, a: &str); } struct Pg;
+        impl Store for Pg { fn save_it(&self, a: &str) {} }
+        impl Pg { fn other(&self, a: &str) {} }";
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(input_of_type("Input"));
+        taint.sink(call("crate::Store::save_it").arg(0))
+    }
+    let codes = [
+        (1, "fn f(d: &dyn Store, i: Input) { d.save_it(&i.text) }"),
+        (1, "fn f(d: &Pg, i: Input) { d.save_it(&i.text) }"),
+        (1, "fn f(d: impl Store, i: Input) { d.save_it(&i.text) }"),
+        (1, "fn f(i: Input) { let d = open(); d.save_it(&i.text) }"),
+        (0, "fn f(d: &Pg, i: Input) { d.other(&i.text) }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{STORE} {code}")));
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+}
+
+/// Two calls look the same, but only one belongs to a command.
+#[test]
+fn what_a_rule_finds_can_come_after_a_call() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let calls =
+            cx.find(|code| matches!(code.kind(), Kind::MethodCall { .. }) && code.name() == "arg");
+        let taint = Taint::new().source(input_of_type("Input"));
+        taint.sink(any_of(calls).after("Command::new").arg(0))
+    }
+    finds(
+        taint,
+        &[
+            (1, "fn f(i: Input) { Command::new(\"sh\").arg(i.text); }"),
+            (0, "fn f(i: Input) { Plot::new(\"sh\").arg(i.text); }"),
+        ],
+    );
+}
+
+#[test]
+#[should_panic(expected = "a method has no type in its name")]
+fn a_method_has_no_type_in_its_name() {
+    let _ = method("Db::run");
+}
+
+#[test]
+#[should_panic(expected = "Start with crate::")]
+fn a_name_cannot_start_in_a_file() {
+    let _ = call("self::run");
 }
 
 #[test]
@@ -666,8 +788,57 @@ fn a_rule_can_look_for_what_code_gives() {
             "#[page] fn f(i: Input) -> String { let g = |a: u8| { return i.text; }; b }",
         ),
         (0, "#[page] fn f(i: Input) -> String { show(&i.text); b }"),
+        (
+            1,
+            "#[page] fn f(i: Input) -> String { 'a: { if c { break 'a i.text; } b } }",
+        ),
+        (
+            0,
+            "#[page] fn f(i: Input) -> String { 'a: { loop { break i.text; } b } }",
+        ),
     ];
     finds(pages, &codes);
+
+    fn closures(cx: &ProjectCx) -> Taint {
+        let closures = cx.find(|code| matches!(code.kind(), Kind::Closure { .. }));
+        let taint = Taint::new().source(input_of_type("Input"));
+        taint.sink(value_of(closures))
+    }
+    finds(
+        closures,
+        &[
+            (1, "fn f(i: Input) { g(|| i.text) }"),
+            (1, "fn f(i: Input) { g(|| { if a { return i.text; } b }) }"),
+            (0, "fn f(i: Input) { g(|| { show(&i.text); b }) }"),
+        ],
+    );
+}
+
+/// The AI model only sees the ways that are shown, so it cannot say that all are fine.
+#[test]
+fn a_finding_says_that_there_are_other_ways() {
+    fn taint(_: &ProjectCx) -> Taint {
+        to_log().source(call("read"))
+    }
+    let page = |n: usize| format!("fn f{n}() {{ show(&get()) }}");
+    let code = |pages| {
+        let pages: String = (0..pages).map(page).collect();
+        format!("fn get() -> String {{ read() }} fn show(a: &str) {{ log(a) }} {pages}")
+    };
+    let others = |pages| {
+        let check = check(Follows(taint)).file("src/lib.rs", &code(pages));
+        let count = check
+            .run()
+            .iter()
+            .filter(|found| found.has_others())
+            .count();
+        (count, check.problems())
+    };
+    assert_eq!(others(10), (0, Vec::new()));
+    let (count, problems) = others(1_200);
+    assert_eq!(count, 1);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("found 688 more ways"), "{problems:?}");
 }
 
 #[test]
@@ -690,6 +861,7 @@ fn your_own_macro_can_have_a_sink() {
     fn taint(_: &ProjectCx) -> Taint {
         let source = field("crate::User::email");
         let taint = Taint::new().source(source).sink(call("tracing::info!"));
+        let taint = taint.sink(field("crate::Page::html"));
         taint.sink(method("execute").arg(0))
     }
     let codes = [
@@ -709,8 +881,33 @@ fn your_own_macro_can_have_a_sink() {
             0,
             "macro_rules! m { ($d:expr, $a:expr) => { $d.execute(1, $a) } } fn f(u: &User) { m!(db, u.email) }",
         ),
+        (
+            1,
+            "macro_rules! m { ($a:expr) => {{ let text = $a; db.execute(text) }} } fn f(u: &User) { m!(u.email) }",
+        ),
+        (
+            1,
+            "macro_rules! m { ($($a:expr),*) => { $( db.execute($a); )* } } fn f(u: &User) { m!(u.email) }",
+        ),
+        (
+            1,
+            "macro_rules! m { ($p:expr, $a:expr) => { $p.html = $a; } } fn f(u: &User, p: &mut Page) { m!(p, u.email) }",
+        ),
+        (
+            1,
+            "macro_rules! m { ($a:expr) => { Page { html: $a, id: 1 } } } fn f(u: &User) { m!(u.email); }",
+        ),
+        (
+            0,
+            "macro_rules! m { ($a:expr) => { Page { html: x, id: $a } } } fn f(u: &User) { m!(u.email); }",
+        ),
     ];
-    let codes = codes.map(|(count, code)| (count, format!("{USER} {code}")));
+    let codes = codes.map(|(count, code)| {
+        (
+            count,
+            format!("{USER} struct Page {{ html: String, id: u8 }} {code}"),
+        )
+    });
     let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
     finds(taint, &codes);
 }

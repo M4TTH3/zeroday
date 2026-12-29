@@ -36,6 +36,7 @@ fn is_foreign(project: &Project, value: Place) -> bool {
 
     let file = project.file(value.file);
     let mut node = value.node;
+    let mut is_direct = true;
     for _ in 0..MAX_STEPS {
         node = match file.tree.kind(node) {
             Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
@@ -53,10 +54,15 @@ fn is_foreign(project: &Project, value: Place) -> bool {
                 if !is_same && (args.is_empty() || !types.is_empty()) {
                     return false;
                 }
+                is_direct = false;
                 *receiver
             }
             Kind::Call { callee, args } => {
                 let at = |node: NodeId| Place { node, ..value };
+                // What comes out of a list can be yours, but a list itself is not.
+                if is_direct && is_a_container(project, at(*callee)) {
+                    return true;
+                }
                 // `Data::new(Store::new())` has the methods of your `Store`.
                 return is_made_elsewhere(project, at(*callee))
                     && !args.iter().any(|&arg| is_ours(project, at(arg)));
@@ -105,6 +111,17 @@ fn is_channel(project: &Project, value: Place) -> bool {
         let last = name.rsplit("::").next().unwrap_or(name);
         !project.is_own(name) && library::is_shared(last)
     })
+}
+
+/// Whether a function makes a standard list, map or text, as `HashMap::new()` does.
+fn is_a_container(project: &Project, callee: Place) -> bool {
+    let mut names = project.file(callee.file).names.globals(callee.node).iter();
+    let mut is_one = names.len() > 0;
+    is_one &= names.all(|name| {
+        let ty = name.rsplit("::").nth(1).unwrap_or("");
+        !project.is_own(name) && library::is_a_plain_container(ty)
+    });
+    is_one
 }
 
 /// Whether a function is one of a type in another package. Not for a type that

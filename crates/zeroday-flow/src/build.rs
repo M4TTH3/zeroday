@@ -374,6 +374,12 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether a value has one of the project's own types.
+    fn is_own_type(&self, node: NodeId) -> bool {
+        let ty = self.project.type_of(self.place(node));
+        ty.is_some_and(|ty| self.project.is_own(&ty.name))
+    }
+
     /// Whether the result of a call has the same fields as what goes in, as in
     /// `pair.clone()` or `Some(pair)`.
     fn keeps_fields(&self, call: NodeId) -> bool {
@@ -382,12 +388,13 @@ impl<'a> Builder<'a> {
                 receiver, method, ..
             } => {
                 let name = self.text(method);
-                (library::keeps_fields(name) || library::runs(name))
+                let runs = || library::runs(name) && !self.is_own_type(receiver);
+                (library::keeps_fields(name) || runs())
                     && !self.project.calls().is_added(name)
                     && !(name == "collect" && self.project.calls().is_added("from_iter"))
                     && !self.is_changing(receiver)
             }
-            Kind::Call { callee, .. } => self.is_wrapper(callee) || self.runs(callee),
+            Kind::Call { callee, ref args } => self.is_wrapper(callee) || self.runs(callee, args),
             Kind::Macro { path, .. } => {
                 let name = library::macro_name(self.project, self.file, path);
                 matches!(name, Some("dbg" | "pin" | "vec"))
@@ -948,12 +955,20 @@ impl<'a> Builder<'a> {
         names.any(|name| library::is_wrapper(name))
     }
 
-    /// Whether a library function only runs what it gets, as in `spawn_blocking(f)`.
-    fn runs(&self, callee: NodeId) -> bool {
+    /// Whether a library function only runs what it gets, as in `spawn_blocking(f)`. The
+    /// name is not enough, because one that we do not know can do more.
+    fn runs(&self, callee: NodeId, args: &[NodeId]) -> bool {
+        let is_code = |&arg: &NodeId| {
+            let kind = self.tree.kind(arg);
+            matches!(kind, Kind::Closure { .. } | Kind::Async { .. })
+        };
+        let has_code = args.iter().any(is_code);
         let names = self.file.names.globals(callee);
         let runs = |name: &String| {
             let last = name.rsplit("::").next().unwrap_or(name);
-            library::runs(last) && !self.project.is_own(name)
+            library::runs(last)
+                && !self.project.is_own(name)
+                && (has_code || library::is_a_runtime(name))
         };
         names.iter().any(runs)
     }
@@ -1162,7 +1177,7 @@ impl<'a> Builder<'a> {
                 // An error is not data, so it does not count as a result.
                 self.go(leave, Some(Test::is(value, false)));
                 self.split(Some(Test::is(value, true)));
-                value.read_at(node).unwrap_or(FIXED)
+                value.read_at(node)
             }
             Kind::Return { value } => {
                 self.jump(node, None, *value, |exit| exit.is_function);
@@ -1237,7 +1252,7 @@ impl<'a> Builder<'a> {
 
     /// A value that comes from another without a step, such as `a.b` from `a`.
     fn same(&mut self, node: NodeId, from: NodeId) -> Value {
-        self.value(from).read_at(node).unwrap_or(FIXED)
+        self.value(from).read_at(node)
     }
 
     /// Forgets what the parts of a value are, if its type turns into something else by
@@ -1426,7 +1441,7 @@ impl<'a> Builder<'a> {
             }
             let input = |param, _| match given.len() {
                 0 | 1 => Some(any),
-                _ => any.read_at(param),
+                _ => Some(any.read_at(param)),
             };
             let by = Some((node, number));
             let results = self.run_closures(&passed.of, &passed.closures, by, input);
@@ -1684,7 +1699,7 @@ impl<'a> Builder<'a> {
             match code {
                 Late::Async(node, bodies) => self.run_later(node, bodies),
                 Late::Closure(node, given) => {
-                    self.closure(node, None, |param, _| given.read_at(param))
+                    self.closure(node, None, |param, _| Some(given.read_at(param)))
                 }
                 Late::Call(node) => self.value(node),
             };

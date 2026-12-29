@@ -18,6 +18,9 @@ pub struct Function {
     /// If it is one of the project's own, the calls that can go to it. This is looked up
     /// before the data is followed.
     pub(crate) own: Option<Arc<Picked>>,
+    /// Whether it makes data safe. Then nothing else may have its name, see
+    /// [`Project::is_surely`].
+    pub(crate) is_safe: bool,
 }
 
 /// How to find it.
@@ -27,7 +30,7 @@ pub(crate) enum Called {
     Name(&'static str),
     /// By the name of a method, whatever type has it.
     Method(&'static str),
-    /// See [`Field`].
+    /// See [`field`].
     Field(&'static str),
     /// The rule found this code by itself, and passed it to `any_of` in this line.
     AnyOf(Arc<[Place]>, &'static Location<'static>),
@@ -94,15 +97,36 @@ impl Picked {
 /// The end of the full name has to match. `Store::save` also finds `x.save()` if
 /// we can tell that `x` is a `Store`.
 ///
-/// Start with `crate::` for a function of your own project. As a source or a sink, it is
-/// then also found in `x.save()` if nobody wrote down what `x` is. If there is no such
-/// function, because it has a new name for example, the manifest says so.
+/// Start with `crate::` for a function of your own project. It can also be the name that a
+/// `use` gives it. As a source or a sink, it is then also found in `x.save()` if nobody
+/// wrote down what `x` is, and for the method of a trait, in each type with the trait. With
+/// more than 16 methods of that name it is not, and the manifest lists the name. If there is
+/// no such function, because it has a new name for example, the manifest says so.
+///
+/// Where it makes data safe, the type has to be written down, and a `use` only counts if it
+/// is `pub` and nothing else can have the name.
+///
+/// # Panics
+///
+/// If nothing can have this name.
+#[track_caller]
 pub fn call(name: &'static str) -> Function {
+    check_name(name.strip_suffix('!').unwrap_or(name));
     Function::new(Called::Name(name))
 }
 
 /// Every `x.name()`, whatever the type of `x` is.
+///
+/// # Panics
+///
+/// If no method can have this name.
+#[track_caller]
 pub fn method(name: &'static str) -> Function {
+    check_name(name);
+    assert!(
+        !name.contains("::"),
+        "a method has no type in its name. Use call({name:?}) for the one of a type"
+    );
     Function::new(Called::Method(name))
 }
 
@@ -117,19 +141,39 @@ pub fn method(name: &'static str) -> Function {
 /// `crate::Token::0`.
 ///
 /// If nobody wrote down the type of `x`, then `x.email` is a source and a sink too.
-pub fn field(name: &'static str) -> Field {
-    Field(name)
+///
+/// # Panics
+///
+/// If no field can have this name.
+#[track_caller]
+pub fn field(name: &'static str) -> ValueOf {
+    check_name(name);
+    ValueOf(Function::new(Called::Field(name)))
 }
 
-/// A field of a type. Made with [`field`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Field(&'static str);
-
-impl Field {
-    fn into_function(self) -> Function {
-        Function::new(Called::Field(self.0))
-    }
+/// Stops at a name that would never be found.
+///
+/// # Panics
+///
+/// If nothing can have this name.
+#[track_caller]
+pub fn check_name(name: &str) {
+    let first = name.split("::").next().unwrap_or(name);
+    assert!(
+        !["self", "super", "Self"].contains(&first),
+        "{name:?} means something else in every file. Start with crate::"
+    );
+    let is_allowed = |letter: char| letter.is_alphanumeric() || letter == '_';
+    let is_word = |word: &str| !word.is_empty() && word.chars().all(is_allowed);
+    assert!(
+        name.split("::").all(is_word),
+        "nothing in Rust can have the name {name:?}. Write my_lib for a library called my-lib"
+    );
 }
+
+/// The value of some code, so it has no arguments. Made with [`field`] or [`value_of`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueOf(Function);
 
 /// Any code that a rule found by itself.
 ///
@@ -143,11 +187,11 @@ pub fn any_of(places: impl IntoIterator<Item = Place>) -> Function {
 }
 
 /// What some code gives, that a rule found by itself. For a function or closure as a sink,
-/// that is everything it returns.
+/// that is everything it returns, except errors.
 #[track_caller]
-pub fn value_of(places: impl IntoIterator<Item = Place>) -> Function {
+pub fn value_of(places: impl IntoIterator<Item = Place>) -> ValueOf {
     let places = places.into_iter().collect();
-    Function::new(Called::ValueOf(places, Location::caller()))
+    ValueOf(Function::new(Called::ValueOf(places, Location::caller())))
 }
 
 /// Every input of these functions and closures, but not `self`.
@@ -163,6 +207,7 @@ impl Function {
             called,
             after: None,
             own: None,
+            is_safe: false,
         }
     }
 
@@ -194,8 +239,9 @@ impl Function {
         }
     }
 
-    /// One of its arguments, counted from 0. The `x` in `x.name()` does not
-    /// count.
+    /// One of its arguments, counted from 0. The `x` in `x.name()` does not count, and
+    /// neither does the one in `Store::name(x)` if `Store` is yours. For a type of a
+    /// library, that `x` is number 0.
     pub fn arg(self, number: usize) -> Argument {
         Argument {
             function: self,
@@ -249,9 +295,9 @@ impl<F: Into<Function>> From<F> for Argument {
     }
 }
 
-impl From<Field> for Argument {
-    fn from(field: Field) -> Self {
-        field.into_function().into()
+impl From<ValueOf> for Argument {
+    fn from(value: ValueOf) -> Self {
+        value.0.into()
     }
 }
 
@@ -282,9 +328,9 @@ pub(crate) enum Origin {
     Function(Function),
 }
 
-impl From<Field> for Source {
-    fn from(field: Field) -> Self {
-        Source(Origin::Function(field.into_function()))
+impl From<ValueOf> for Source {
+    fn from(value: ValueOf) -> Self {
+        Source(Origin::Function(value.0))
     }
 }
 
@@ -333,9 +379,9 @@ pub(crate) enum Clean {
     Function(Function),
 }
 
-impl From<Field> for Cleaner {
-    fn from(field: Field) -> Self {
-        Cleaner(Clean::Function(field.into_function()))
+impl From<ValueOf> for Cleaner {
+    fn from(value: ValueOf) -> Self {
+        Cleaner(Clean::Function(value.0))
     }
 }
 

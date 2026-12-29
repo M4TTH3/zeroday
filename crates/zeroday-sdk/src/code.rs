@@ -210,6 +210,16 @@ impl<'a> Code<'a> {
         self.sources.project().type_of(self.place)
     }
 
+    /// Whether a value has a type, or points to one, as an `Arc<Db>` does to a `Db`. Names
+    /// work like in [`Code::is_named`]. It is `false` if nobody wrote the type down.
+    pub fn has_type(self, wanted: &str) -> bool {
+        let project = self.sources.project();
+        self.type_of().is_some_and(|ty| {
+            let mut all = ty.with_target();
+            all.any(|ty| project.name_ends_with(&ty.name, wanted))
+        })
+    }
+
     /// Whether it is test code. That includes the folders `tests`, `benches` and
     /// `examples`.
     pub fn is_test(self) -> bool {
@@ -243,6 +253,12 @@ impl<'a> Code<'a> {
     /// `query` and `sqlx::query` both fit `sqlx::query(...)`.
     pub fn is_named(self, wanted: &str) -> bool {
         self.sources.project().is_named(self.place, wanted)
+    }
+
+    /// Like [`Code::is_named`], for a name that makes code safe. After `pub use a::check`,
+    /// `crate::check` is only surely that one if nothing else can have the name.
+    pub fn is_surely_named(self, wanted: &str) -> bool {
+        self.sources.project().is_surely_named(self.place, wanted)
     }
 
     /// Where a variable was created, which is a `Let`, `Param`, `For`, `Arm` or

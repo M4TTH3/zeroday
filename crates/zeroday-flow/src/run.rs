@@ -21,8 +21,8 @@ use crate::ways::Ways;
 /// What was found.
 #[derive(Debug, Default)]
 pub struct Outcome {
-    /// The ways from a source to a sink. The shortest between any two places comes
-    /// before all second ones.
+    /// The ways from a source to a sink, by where they end. The shortest between any two
+    /// places comes before all second ones.
     pub routes: Vec<Route>,
     /// Whether there were far too many routes, so that some are left out.
     pub is_cut: bool,
@@ -32,8 +32,8 @@ pub struct Outcome {
     pub common_names: BTreeSet<String>,
     /// Settings that can hide a bug if they are wrong, as text.
     pub settings: Vec<String>,
-    /// Names from the project that a setting has but nobody uses, with the
-    /// setting. They may have a new name.
+    /// Names in settings that the project does not have, and searches of a rule that
+    /// found nothing. Each with its setting.
     pub unused: Vec<(&'static str, String)>,
 }
 
@@ -112,7 +112,9 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     outcome.routes = routes.collect();
     outcome.routes.sort_by_key(|route| {
         let ends = [route.stops.last(), route.stops.first()];
-        ends.map(|stop| stop.map(|stop| stop.place))
+        // A rule can only report so many, so the ones to show come first.
+        let ends = ends.map(|stop| stop.map(|stop| stop.place));
+        (route.is_extra, ends)
     });
     outcome
 }
