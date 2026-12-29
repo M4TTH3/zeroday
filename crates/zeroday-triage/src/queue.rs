@@ -10,9 +10,9 @@ const AT_ONCE: usize = 8;
 /// Jev seems to be down after this many failures in a row.
 const MAX_FAILURES: usize = 5;
 
-/// 10,000 questions cost less than 20 cents, so this is a limit for accidents
+/// 10,000 requests cost less than 20 cents, so this is a limit for accidents
 /// and for somebody who wants to run up a bill.
-const MAX_REQUESTS: usize = 20_000;
+pub const MAX_REQUESTS: usize = 20_000;
 
 /// What happened with a list of requests.
 #[derive(Debug, Default)]
@@ -30,8 +30,13 @@ pub struct Asked {
 }
 
 /// Answers every request, from the cache if possible. Equal requests are only
-/// sent once.
-pub fn ask_all(judge: Result<&dyn Judge, &str>, cache: &Cache, requests: &[Request]) -> Asked {
+/// sent once, and `most` of them in all.
+pub fn ask_all(
+    judge: Result<&dyn Judge, &str>,
+    cache: &Cache,
+    requests: &[Request],
+    most: usize,
+) -> Asked {
     let mut numbers: HashMap<String, usize> = HashMap::new();
     let mut different: Vec<&Request> = Vec::new();
     let mut places = Vec::new();
@@ -54,7 +59,7 @@ pub fn ask_all(judge: Result<&dyn Judge, &str>, cache: &Cache, requests: &[Reque
         Err(why) if !open.is_empty() => work.fail(why.to_owned()),
         Err(_) => {}
         Ok(judge) => {
-            let todo = &open[..open.len().min(MAX_REQUESTS)];
+            let todo = &open[..open.len().min(most)];
             std::thread::scope(|scope| {
                 for _ in 0..AT_ONCE.min(todo.len()) {
                     scope.spawn(|| work.run(judge, cache, todo, &different));
@@ -175,11 +180,15 @@ mod tests {
         Request::new("m", evidence, &[question])
     }
 
+    fn ask(judge: Result<&dyn Judge, &str>, cache: &Cache, requests: &[Request]) -> Asked {
+        ask_all(judge, cache, requests, MAX_REQUESTS)
+    }
+
     #[test]
     fn equal_requests_are_sent_once() {
         let judge = fake(false);
         let requests = ["a", "b", "a"].map(|code| request(code.into()));
-        let asked = ask_all(Ok(&judge), &Cache::none(), &requests);
+        let asked = ask(Ok(&judge), &Cache::none(), &requests);
         assert_eq!(asked.answers.iter().flatten().count(), 3);
         assert_eq!((asked.sent, judge.asked.into_inner()), (2, 2));
         assert_eq!(
@@ -193,9 +202,9 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let cache = Cache::at(folder.path(), "");
         let requests = [request("a".into())];
-        assert_eq!(ask_all(Err("no key"), &cache, &requests).answers, [None]);
-        ask_all(Ok(&fake(false)), &cache, &requests);
-        let asked = ask_all(Err("no key"), &cache, &requests);
+        assert_eq!(ask(Err("no key"), &cache, &requests).answers, [None]);
+        ask(Ok(&fake(false)), &cache, &requests);
+        let asked = ask(Err("no key"), &cache, &requests);
         assert!(asked.answers[0].is_some());
         assert_eq!((asked.sent, asked.from_cache), (0, 1));
         assert_eq!(asked.cost, Cost::default());
@@ -221,10 +230,10 @@ mod tests {
     #[test]
     fn a_scan_has_a_limit() {
         let judge = fake(false);
-        let requests: Vec<_> = (0..=MAX_REQUESTS).map(|n| request(n.to_string())).collect();
-        let asked = ask_all(Ok(&judge), &Cache::none(), &requests);
-        assert_eq!(asked.sent, MAX_REQUESTS);
-        assert_eq!(asked.answers.iter().flatten().count(), MAX_REQUESTS);
+        let requests: Vec<_> = (0..=10).map(|n| request(n.to_string())).collect();
+        let asked = ask_all(Ok(&judge), &Cache::none(), &requests, 10);
+        assert_eq!(asked.sent, 10);
+        assert_eq!(asked.answers.iter().flatten().count(), 10);
         assert!(asked.failure.unwrap().contains("at most 20000"));
     }
 
@@ -243,11 +252,11 @@ mod tests {
         let requests: Vec<_> = (0..100).map(|n| request(format!("bad {n}"))).collect();
         for (is_final, most) in [(true, AT_ONCE), (false, AT_ONCE + MAX_FAILURES)] {
             let judge = fake(is_final);
-            let asked = ask_all(Ok(&judge), &cache, &requests);
+            let asked = ask(Ok(&judge), &cache, &requests);
             assert!(asked.answers.iter().all(Option::is_none));
             assert!(asked.sent <= most, "{}", asked.sent);
             assert_eq!(asked.failure.as_deref(), Some("no"));
         }
-        assert_eq!(ask_all(Err("no key"), &cache, &requests).from_cache, 0);
+        assert_eq!(ask(Err("no key"), &cache, &requests).from_cache, 0);
     }
 }

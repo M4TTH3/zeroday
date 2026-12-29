@@ -97,16 +97,28 @@ fn around_code(
             items.push(item);
         }
     }
+    let text = print_items(sources, &items, Some(place))?;
+    let file = sources.project().file(place.file);
+    let matched = file.tree.node(place.node).span;
+    let secrets = sources.secrets(place.file);
+    let matched = print(&file.tree, matched, None, secrets, MAX_LENGTH)?;
+    Some(Evidence {
+        has_route: items.len() > 1,
+        ..Evidence::of([("matched", matched), ("function", text)])
+    })
+}
+
+/// Writes functions or other items one after the other, below the constants that they
+/// use. `matched` gets marks. Gives `None` if it is too long.
+fn print_items(sources: &Sources, items: &[Place], matched: Option<Place>) -> Option<String> {
     let mut seen: HashSet<Place> = items.iter().copied().collect();
     let mut text = String::new();
-    for &item in &items {
+    for &item in items {
         text += &constants(sources, item, &mut seen)?;
         if text.len() > MAX_LENGTH {
             return None;
         }
     }
-    let file = sources.project().file(place.file);
-    let matched = file.tree.node(place.node).span;
     for (number, &item) in items.iter().enumerate() {
         if number > 0 {
             text += "\n";
@@ -114,19 +126,15 @@ fn around_code(
         let file = sources.project().file(item.file);
         let secrets = sources.secrets(item.file);
         let span = with_attributes(file, item.node);
-        let is_here = item.file == place.file && span.contains(matched);
-        let mark = is_here.then_some(matched);
+        let mark = matched.filter(|matched| matched.file == item.file);
+        let mark = mark.map(|matched| file.tree.node(matched.node).span);
+        let mark = mark.filter(|&mark| span.contains(mark));
         text += &print(&file.tree, span, mark, secrets, MAX_LENGTH)?;
         if text.len() > MAX_LENGTH {
             return None;
         }
     }
-    let secrets = sources.secrets(place.file);
-    let matched = print(&file.tree, matched, None, secrets, MAX_LENGTH)?;
-    Some(Evidence {
-        has_route: items.len() > 1,
-        ..Evidence::of([("matched", matched), ("function", text)])
-    })
+    Some(text)
 }
 
 /// The closest function around some code. If there is none, the whole item, such

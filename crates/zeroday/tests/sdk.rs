@@ -263,6 +263,15 @@ fn two_questions_need_two_names() {
 }
 
 #[test]
+#[should_panic(expected = "does not start with reads_")]
+fn a_question_cannot_have_a_name_of_our_own() {
+    run(&[("src/lib.rs", "fn f() {}")], |cx, out| {
+        let finding = out.report(cx.functions()[0], "");
+        finding.dismiss_if_no("reads_1", "Is it safe?");
+    });
+}
+
+#[test]
 fn a_variable_knows_where_it_was_created() {
     let code = "fn f(Path(id): Path<u8>, n: u64) { let (a, b) = g(); for x in l { x; }
         if let Some(y) = m { y; } a; b; id; n; f; }";

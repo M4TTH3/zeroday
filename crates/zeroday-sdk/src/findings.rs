@@ -130,7 +130,8 @@ impl Finding {
     ///
     /// # Panics
     ///
-    /// If another question of this finding has the same name.
+    /// If another question of this finding has the same name, or if the name starts with
+    /// `reads_`. zeroday uses such names itself.
     pub fn dismiss_if_yes(&mut self, name: &'static str, question: &'static str) -> &mut Self {
         self.ask(name, question, true)
     }
@@ -144,6 +145,11 @@ impl Finding {
     fn ask(&mut self, name: &'static str, text: &'static str, safe_answer: bool) -> &mut Self {
         let is_new = self.questions.iter().all(|known| known.name() != name);
         assert!(is_new, "two questions are called {name}");
+        let is_free = !name.starts_with("reads_");
+        assert!(
+            is_free,
+            "pick a name that does not start with reads_: {name}"
+        );
         self.questions.push(Question::new(name, text, safe_answer));
         self
     }

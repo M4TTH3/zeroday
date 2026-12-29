@@ -43,7 +43,7 @@ fn explain(evidence: &Evidence) -> String {
 pub struct Request {
     model: String,
     state: BTreeMap<&'static str, String>,
-    questions: BTreeMap<&'static str, Value>,
+    questions: BTreeMap<String, Value>,
 }
 
 impl Request {
@@ -53,7 +53,8 @@ impl Request {
         let question = |q: &Question| {
             let text = format!("{start}{}", q.text());
             // `noul` is Jev's name for a yes or no question.
-            (q.name(), json!({ "type": "noul", "instructions": text }))
+            let question = json!({ "type": "noul", "instructions": text });
+            (q.name().to_owned(), question)
         };
         Request {
             model: model.to_owned(),
@@ -74,8 +75,8 @@ impl Request {
     }
 
     /// The name of every question.
-    pub fn names(&self) -> impl Iterator<Item = &'static str> {
-        self.questions.keys().copied()
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.questions.keys().map(String::as_str)
     }
 
     /// The request as JSON.

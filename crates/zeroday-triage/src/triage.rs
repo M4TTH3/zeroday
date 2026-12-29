@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use zeroday_sdk::{Finding, Limits, Sources, Trust};
 
 use crate::evidence::evidence;
-use crate::queue::ask_all;
+use crate::queue::{MAX_REQUESTS, ask_all};
 use crate::{Answers, Cache, Cost, Judge, Request, Status, verdict};
 
 /// How to get answers.
@@ -102,7 +102,7 @@ impl Triage<'_> {
                 None => too_long.push(number),
             }
         }
-        let asked = ask_all(self.judge, self.cache, &requests);
+        let asked = ask_all(self.judge, self.cache, &requests, MAX_REQUESTS);
         for (number, answers) in numbers.into_iter().zip(asked.answers) {
             let case = cases[number];
             let answers = answers.unwrap_or_default();
