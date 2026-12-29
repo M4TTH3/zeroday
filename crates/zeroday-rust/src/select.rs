@@ -68,7 +68,9 @@ impl Translator<'_> {
         let arrow = place(arrow);
         let is_channel = test.iter().any(|part| part.kind() == "->");
         let is_let = test.iter().any(|part| part.kind() == "=");
+        let is_send = is_channel && self.text(*test.first()?) == "send";
         let (before, start) = match () {
+            () if is_send => ("match Sender::", place(*test.first()?).start),
             () if is_channel => ("match ", place(*test.first()?).start),
             () if is_let => ("if let ", place(*test.first()?).start),
             // `else => a()`
@@ -86,7 +88,10 @@ impl Translator<'_> {
             let [name, _, way, ..] = test else {
                 return None;
             };
-            write(place(*name), &vec![b' '; place(*name).len()])?;
+            // And `send(a, b) -> x => ..` is `Sender::send(a, b) { x => ..`.
+            if !is_send {
+                write(place(*name), &vec![b' '; place(*name).len()])?;
+            }
             write(place(*way), b" {")?;
         } else if is_let {
             write(arrow, b" {")?;

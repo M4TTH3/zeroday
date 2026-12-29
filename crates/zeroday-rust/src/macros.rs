@@ -145,7 +145,8 @@ impl Translator<'_> {
             return (Vec::new(), false);
         }
 
-        if self.source(name).ends_with("select")
+        let is_select = |name: &str| name.ends_with("select") || name.ends_with("select_biased");
+        if is_select(self.source(name))
             && let Some(branches) = self.select(group)
         {
             return (branches, true);

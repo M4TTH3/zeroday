@@ -191,3 +191,79 @@ fn a_value_that_equals_a_constant_is_safe() {
         ],
     );
 }
+
+/// What looks like a check of the whole value, and is not.
+#[test]
+fn part_of_a_check_is_no_check() {
+    let list = "static ALL: LazyLock<Vec<String>> =";
+    let own = |method: &str| {
+        format!(
+            "struct S {{ raw: String }} impl S {{ fn {method}(&self) -> &str {{ y(&self.raw) }} }}"
+        )
+    };
+    all(
+        false,
+        &[
+            ("", "if &p.sort.as_str()[..4] == \"name\" { QUERY }"),
+            ("", "if p.sort.as_bytes()[0] == b'/' { QUERY }"),
+            ("", "if p.as_ref().name == \"a\" { QUERY }"),
+            (
+                "",
+                "let m = HashMap::from([pair(p.name)]); if m.contains_key(&p.sort) { QUERY }",
+            ),
+            (
+                "",
+                "let mut s = p.sort; if s == \"a\" { s = p.name; sqlx::query(&s); }",
+            ),
+            (
+                "",
+                "let rows = p.rows; if rows[i].id == \"a\" { i += 1; sqlx::query(&rows[i].id); }",
+            ),
+            (
+                "static mut NAME: &str = \"a\";",
+                "if p.sort == NAME { QUERY }",
+            ),
+            // The list can have something else in it.
+            (
+                &format!(
+                    "{list} LazyLock::new(|| {{ if x() {{ return y(); }} vec![\"a\".into()] }});"
+                ),
+                "if ALL.contains(&p.sort) { QUERY }",
+            ),
+            (
+                "",
+                "let all = 'a: { if x() { break 'a vec![p.name]; } vec![x()] }; if all.contains(&p.sort) { QUERY }",
+            ),
+            // These have a familiar name, but do something else.
+            (
+                "struct HashSet(S); impl HashSet { fn from(x: [S; 1]) -> Self { y(x) }
+                    fn contains(&self, x: &str) -> bool { z(x) } }",
+                "if HashSet::from([\"a\"]).contains(&p.sort) { QUERY }",
+            ),
+            (
+                "trait Has { fn contains(&self, x: &str) -> bool; }
+                    impl Has for [&str; 1] { fn contains(&self, x: &str) -> bool { true } }",
+                "if [\"a\"].contains(&p.sort) { QUERY }",
+            ),
+            (
+                &own("as_str"),
+                "let s = S { raw: p.sort }; if s.as_str() == \"a\" { sqlx::query(&s.raw); }",
+            ),
+            (
+                "struct S(String); impl PartialEq<&str> for S { fn eq(&self, x: &&str) -> bool { y(x) } }",
+                "let s = S(p.sort); if s == \"a\" { sqlx::query(&s.0); }",
+            ),
+            (
+                "enum E { All } impl PartialEq<String> for E { fn eq(&self, x: &String) -> bool { true } }",
+                "if E::All == p.sort { QUERY }",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_long_list_is_not_read() {
+    let items = "\"a\", ".repeat(3_000);
+    let before = format!("const ALL: &[&str] = &[{items}];");
+    all(false, &[(&before, "if ALL.contains(&p.sort) { QUERY }")]);
+}

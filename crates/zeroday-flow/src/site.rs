@@ -216,7 +216,7 @@ impl<'a> Matcher<'a> {
             self.taint.sources.iter().any(|source| match source.0 {
                 Origin::WebRequest => library::is_from_a_visitor(name),
                 Origin::InputOfType(ty) => project.name_ends_with(name, ty),
-                Origin::Function(_) | Origin::PublicInputs => false,
+                _ => false,
             })
         };
         // It can also be in another type, such as `Option<Query<Params>>` or
@@ -548,6 +548,29 @@ impl<'a> Sites<'a> {
             ty.map(Rc::new)
         });
         ty.clone()
+    }
+
+    /// Whether a value has one of the project's own types. Those can change what `*x` or
+    /// `x.to_string()` is.
+    pub fn is_of_own_type(&self, node: NodeId) -> bool {
+        let ty = self.type_of(node);
+        ty.is_some_and(|ty| {
+            let mut all = ty.with_target();
+            all.any(|ty| self.project.is_own(&ty.name))
+        })
+    }
+
+    /// Whether a call gives the same value in another form, as `name.as_str()` does.
+    pub fn is_a_view(&self, call: NodeId) -> bool {
+        let name = self.name(call);
+        let is_other = match *self.file().tree.kind(call) {
+            Kind::MethodCall { receiver, .. } => name != "clone" && self.is_of_own_type(receiver),
+            _ => false,
+        };
+        library::is_a_view(name)
+            && !is_other
+            && self.own_functions(call).is_empty()
+            && !self.project.calls().is_added(name)
     }
 
     /// The inputs of this function that can be functions, by number. That is
@@ -1153,7 +1176,7 @@ impl<'a> Sites<'a> {
                     || names.iter().any(|own| own == name)
             }
             Called::Picked(picked) => picked.sure.contains(&place),
-            Called::Field(_) | Called::AnyOf(_) | Called::InputsOf(_) => false,
+            Called::Field(_) | Called::InputsOf(_) | Called::AnyOf(..) => false,
         }
     }
 

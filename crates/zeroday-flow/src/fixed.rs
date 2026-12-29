@@ -3,6 +3,8 @@
 
 use zeroday_ast::{Kind, NodeId, Place, Project};
 
+use crate::library;
+
 /// How much code to look at. Real lists are far shorter.
 const MAX_NODES: usize = 2_000;
 
@@ -25,13 +27,18 @@ pub fn is_in_a_list(project: &Project, call: Place) -> bool {
         _ => return false,
     };
     let place = |node| Place { node, ..call };
+    // A trait of your own can have a `contains` that does something else.
+    let is_own = project.calls().is_added(tree.text(*method))
+        || !project.calls().definitions(project, call).is_empty();
     args.len() == 1
+        && !is_own
         && items(project, place(*receiver)).is_some_and(|items| {
-            let keys = items.into_iter().filter_map(|item| match is_map {
+            let keys = items.into_iter().map(|item| match is_map {
                 true => first(project, item),
                 false => Some(item),
             });
-            is_fixed(project, keys.collect())
+            let keys = keys.collect::<Option<Vec<_>>>();
+            keys.is_some_and(|keys| is_fixed(project, keys))
         })
 }
 
@@ -81,20 +88,27 @@ fn items(project: &Project, list: Place) -> Option<Vec<Place>> {
             name.map_or("", |name| file.tree.text(name))
         };
         code = match file.tree.kind(code.node) {
+            // Checking a longer one each time would take too long.
+            Kind::List { items } | Kind::Macro { args: items, .. } if items.len() > MAX_NODES => {
+                return None;
+            }
             Kind::List { items } => return Some(items.iter().map(place).collect()),
-            Kind::Macro { args, .. } => {
-                let is_list = matches!(name(code.node), "vec" | "phf_set" | "hashset");
-                let is_own = !project.macros(name(code.node)).is_empty();
-                return (is_list && !is_own).then(|| args.iter().map(place).collect());
+            Kind::Macro { path, args } => {
+                let name = library::macro_name(project, file, *path);
+                let is_list = matches!(name, Some("vec" | "phf_set" | "hashset"));
+                return is_list.then(|| args.iter().map(place).collect());
             }
             Kind::Path { .. } => set_to(project, code)?,
             Kind::Borrow {
                 mutable: false,
                 value,
-            }
-            | Kind::Block {
-                value: Some(value), ..
             } => place(value),
+            // In more code than that, there can be a `return` with something else.
+            Kind::Block {
+                label: None,
+                body,
+                value: Some(value),
+            } if body.is_empty() => place(value),
             Kind::Closure { params, body, .. } if params.is_empty() => place(body),
             Kind::MethodCall { receiver, args, .. } if args.is_empty() => {
                 let is_same = matches!(
@@ -206,7 +220,8 @@ fn is_fixed(project: &Project, mut todo: Vec<Place>) -> bool {
             },
             // `Some("a")` and `String::from("a")`
             Kind::Call { args, .. } => {
-                let is_text = |name: &String| name.ends_with("String::from");
+                let is_text =
+                    |name: &String| name.ends_with("String::from") && !project.is_own(name);
                 if names.is_empty() || !names.iter().all(|name| is_case(name) || is_text(name)) {
                     return false;
                 }

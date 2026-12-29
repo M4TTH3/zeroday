@@ -58,6 +58,7 @@ impl Graph {
             closures: HashMap::new(),
             functions: HashMap::new(),
             late: Some(Vec::new()),
+            other_branches: None,
             values: 0,
             is_cut: false,
             same_fields: HashSet::new(),
@@ -190,6 +191,8 @@ struct Builder<'a> {
     /// Code that may run after what comes below it. `None` while we put that code
     /// where it is run.
     late: Option<Vec<Late<'a>>>,
+    /// Where the branches of a `select!` start, until we know what this one waits for.
+    other_branches: Option<usize>,
     /// How many values there are in all steps.
     values: usize,
     is_cut: bool,
@@ -1155,6 +1158,17 @@ impl<'a> Builder<'a> {
                 FIXED
             }
 
+            // `let user: &User = &guard;`
+            Kind::Let {
+                pattern,
+                ty: Some(_),
+                value: Some(code),
+                otherwise: None,
+            } if self.is_changing(*code) => {
+                let value = self.value(*code).part(Path::VAGUE);
+                self.bind(node, *pattern, value);
+                FIXED
+            }
             Kind::Let {
                 pattern,
                 value,
@@ -1263,8 +1277,13 @@ impl<'a> Builder<'a> {
 
     fn method_call(&mut self, node: NodeId, receiver: NodeId, args: &[NodeId]) -> Value {
         let value = self.value(receiver);
-        // `list.lock()` can change `list` even if that is not `mut`.
         let name = self.name_of(node);
+        // A method that the type does not have is one of the type inside.
+        let value = match name.is_some_and(|name| self.has_method(receiver, name)) {
+            true => value,
+            false => self.unless_changing(receiver, value),
+        };
+        // `list.lock()` can change `list` even if that is not `mut`.
         let opened = match value {
             Value::In(var, code, part) if name.is_some_and(library::opens) => vec![Link {
                 part: self.typed(code, part),
@@ -1279,6 +1298,20 @@ impl<'a> Builder<'a> {
             self.point_to(var, opened);
         }
         result
+    }
+
+    /// Whether a type of the project has a method itself, and not only through a `Deref`.
+    fn has_method(&self, receiver: NodeId, method: &str) -> bool {
+        self.fields.has_changing_types() && {
+            let ty = self.project.type_of(self.place(receiver));
+            ty.is_some_and(|ty| {
+                let mut all = ty.with_target();
+                all.any(|ty| {
+                    let defined = self.project.defined(&format!("{}::{method}", ty.name));
+                    !defined.is_empty()
+                })
+            })
+        }
     }
 
     /// Runs a function. An argument that was already worked out comes with its
@@ -1301,7 +1334,11 @@ impl<'a> Builder<'a> {
             values.push(match known {
                 Some(value) => value,
                 None if !passed.closures.is_empty() && passed.is_plain => FIXED,
-                None => self.value(arg),
+                // `find(&guard)` can be about what is in the guard.
+                None => {
+                    let value = self.value(arg);
+                    self.unless_changing(arg, value)
+                }
             });
         }
         let runs_at_once = |name| library::spawns(name) || matches!(name, "join" | "try_join");
@@ -1709,15 +1746,20 @@ impl<'a> Builder<'a> {
         value
     }
 
-    /// Runs one of several pieces of code.
+    /// Runs one of the branches of `select!`. What the others wait for can have run too,
+    /// as in `select! { _ = timer => a(), _ = read(&mut text) => b() }`.
     fn one_of(&mut self, node: NodeId, all: &[NodeId]) -> Value {
         let result = self.new_value();
         self.set(node, result, Vec::new());
-        let after = self.new_block();
+        let (start, after) = (self.new_block(), self.new_block());
+        self.go(start, None);
+        self.current = start;
         for &code in all {
             let other = self.new_block();
             self.go(other, None);
             self.split(None);
+            let is_waiting = matches!(self.tree.kind(code), Kind::If { .. });
+            self.other_branches = is_waiting.then_some(start);
             let value = self.value(code);
             self.add(node, result, value);
             self.go(after, None);
@@ -1861,6 +1903,9 @@ impl<'a> Builder<'a> {
     /// The value in `sort == "name"`, if this is one that the code compares with a
     /// constant. Gives `None` if both can be anything.
     fn compared(&mut self, left: NodeId, right: NodeId) -> Option<Value> {
+        if self.has_own_equality(left) || self.has_own_equality(right) {
+            return None;
+        }
         let is_constant = |node| fixed::is_a_constant(self.project, self.place(node));
         let other = match (is_constant(left), is_constant(right)) {
             (false, true) => left,
@@ -1868,6 +1913,22 @@ impl<'a> Builder<'a> {
             _ => return None,
         };
         Some(self.value(other))
+    }
+
+    /// Whether somebody wrote down what `==` means for a value. Then two different ones
+    /// can be equal.
+    fn has_own_equality(&self, node: NodeId) -> bool {
+        self.fields.has_own_equality() && {
+            // For `Kind::All`, the type is in the name.
+            let names = self.file.names.globals(self.tree.name_node(node)).iter();
+            let mut owners = names.filter_map(|name| name.rsplit_once("::"));
+            let ty = self.project.type_of(self.place(node));
+            owners.any(|(owner, _)| self.fields.is_equal_by_itself(owner))
+                || ty.is_some_and(|ty| {
+                    let mut all = ty.with_target();
+                    all.any(|ty| self.fields.is_equal_by_itself(&ty.name))
+                })
+        }
     }
 
     fn place(&self, node: NodeId) -> Place {
@@ -1878,7 +1939,12 @@ impl<'a> Builder<'a> {
     }
 
     fn let_condition(&mut self, node: NodeId, pattern: NodeId, code: NodeId, no: usize) {
+        let other_branches = self.other_branches.take();
         let value = self.value(code);
+        if let Some(start) = other_branches {
+            self.go(start, None);
+            self.split(None);
+        }
         let [yes, not] = self.tests(pattern, value);
         self.go(no, not);
         self.split(yes);

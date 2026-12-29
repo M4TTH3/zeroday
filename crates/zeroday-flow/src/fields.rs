@@ -152,6 +152,8 @@ pub struct Fields {
     /// Types that turn into something else by themselves, by their full names. That is
     /// what `Deref`, `Future` and `Iterator` do.
     changing: HashSet<String>,
+    /// Types with a `PartialEq` that somebody wrote, by their full names.
+    comparing: HashSet<String>,
 }
 
 /// Traits that make one value out of another without a call that we can see.
@@ -189,8 +191,11 @@ impl Fields {
             fields.tuples.push(parts.into_values().collect());
         }
         let mut types: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut unions: HashSet<&str> = HashSet::new();
         for file in &found {
             fields.changing.extend(file.changing.iter().cloned());
+            fields.comparing.extend(file.comparing.iter().cloned());
+            unions.extend(file.unions.iter().map(String::as_str));
             for name in &file.used {
                 fields.name(name);
             }
@@ -201,7 +206,15 @@ impl Fields {
         }
         for (ty, names) in types {
             let names: BTreeSet<u32> = names.into_iter().map(|name| fields.name(name)).collect();
-            let parts = fields.new_type(&names);
+            let parts = match unions.contains(ty) {
+                // All fields are at the same place, so none is next to another.
+                true => {
+                    let alone = names.into_iter();
+                    let alone = alone.map(|name| fields.new_type(&BTreeSet::from([name])));
+                    alone.flatten().collect()
+                }
+                false => fields.new_type(&names),
+            };
             fields.types.insert(ty.to_owned(), parts);
         }
         fields.find_plain_ones();
@@ -235,31 +248,45 @@ impl Fields {
     /// Without the type, only names that are next to each other in every type count as
     /// different places.
     fn find_plain_ones(&mut self) {
-        let mut common: Vec<Option<HashSet<u32>>> = vec![None; self.names.len()];
+        // A type with thousands of fields must not have a set for each of them. So these
+        // are numbers of sets, and most fields share one.
+        let mut common: Vec<Option<u32>> = vec![None; self.names.len()];
+        let mut shared: HashMap<(u32, u32), u32> = HashMap::new();
         let mut unsure = HashSet::new();
-        for siblings in &self.siblings {
+        for number in 0..self.siblings.len() as u32 {
+            let names: Vec<u32> = self.siblings[number as usize].iter().copied().collect();
             // `struct Id(u64)` has no second field, and says nothing about pairs.
-            for &name in siblings.iter().filter(|_| siblings.len() > 1) {
-                match &mut common[name as usize] {
-                    Some(known) => {
-                        let before = known.len();
-                        known.retain(|other| siblings.contains(other));
-                        if known.len() != before || siblings.len() != before {
-                            unsure.insert(name);
-                        }
-                    }
-                    none => *none = Some(siblings.clone()),
+            for &name in names.iter().filter(|_| names.len() > 1) {
+                let Some(known) = common[name as usize] else {
+                    common[name as usize] = Some(number);
+                    continue;
+                };
+                let both = shared.entry((known, number));
+                let both = *both.or_insert_with(|| self.in_both(known, number));
+                let size = |set: u32| self.siblings[set as usize].len();
+                if size(both) != size(known) || size(both) != size(number) {
+                    unsure.insert(name);
                 }
+                common[name as usize] = Some(both);
             }
         }
         self.unsure = unsure;
         self.plain.clear();
         for (name, siblings) in common.into_iter().enumerate() {
-            let number = self.siblings.len() as u32;
-            self.siblings.push(siblings.unwrap_or_default());
-            let part = self.new_part(name as u32, number);
+            let part = self.new_part(name as u32, siblings.unwrap_or(0));
             self.plain.push(part);
         }
+    }
+
+    /// The names that are in two sets, as the number of a set.
+    fn in_both(&mut self, one: u32, two: u32) -> u32 {
+        let (a, b) = (&self.siblings[one as usize], &self.siblings[two as usize]);
+        let both: HashSet<u32> = a.intersection(b).copied().collect();
+        if both.len() == a.len() {
+            return one;
+        }
+        self.siblings.push(both);
+        self.siblings.len() as u32 - 1
     }
 
     /// The part with a name, in a value of any type.
@@ -301,6 +328,15 @@ impl Fields {
     /// Whether a type turns into something else, as in `(*guard).name`.
     pub fn is_changing(&self, ty: &str) -> bool {
         self.changing.contains(ty)
+    }
+
+    pub fn has_own_equality(&self) -> bool {
+        !self.comparing.is_empty()
+    }
+
+    /// Whether somebody wrote down what `==` means for a type.
+    pub fn is_equal_by_itself(&self, ty: &str) -> bool {
+        self.comparing.contains(ty)
     }
 
     /// Whether a way says nothing that the other one does not say too. Without an end,
@@ -346,7 +382,9 @@ struct Found {
     used: BTreeSet<String>,
     /// Each type or case of an enum, with some of its fields.
     types: Vec<(String, Vec<String>)>,
+    unions: Vec<String>,
     changing: Vec<String>,
+    comparing: Vec<String>,
 }
 
 impl Found {
@@ -372,6 +410,11 @@ impl Found {
                 Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => {
                     let names = names_of(parts);
                     let types = file.names.globals(tree.name_node(node)).iter();
+                    let name = tree.kind(node).name().map_or(0, |name| name.start);
+                    let before = tree.source().get(..name as usize).unwrap_or_default();
+                    if before.trim_end().ends_with("union") {
+                        found.unions.extend(types.clone().cloned());
+                    }
                     found
                         .types
                         .extend(types.map(|ty| (ty.clone(), names.clone())));
@@ -392,12 +435,13 @@ impl Found {
                 Kind::Impl {
                     interface, target, ..
                 } => {
-                    let is_it = interface.and_then(|of| tree.kind(of).name());
-                    let is_it = is_it.is_some_and(|name| CHANGING.contains(&tree.text(name)));
-                    if is_it {
-                        found
-                            .changing
-                            .extend(file.names.globals(*target).iter().cloned());
+                    let interface = interface.and_then(|of| tree.kind(of).name());
+                    let interface = interface.map_or("", |name| tree.text(name));
+                    let types = file.names.globals(*target).iter().cloned();
+                    match interface {
+                        "PartialEq" => found.comparing.extend(types),
+                        name if CHANGING.contains(&name) => found.changing.extend(types),
+                        _ => {}
                     }
                 }
                 _ => {}

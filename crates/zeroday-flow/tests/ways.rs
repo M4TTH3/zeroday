@@ -440,6 +440,17 @@ fn select_runs_one_of_its_branches() {
             "f {{ loop {{ select! {{ a = go(&p.name) => break {run}(a), _ = b => continue }} }} }}"
         ),
         &format!("f {{ select! {{ recv(p.name) -> a => {run}(a), default => x() }} }}"),
+        &format!("f {{ select_biased! {{ a = go(&p.name) => {run}(a), complete => x() }} }}"),
+        &format!(
+            "f {{ let (s, r) = unbounded(); select! {{ send(s, p.name) -> _ => {{}} }} {run}(r.recv()) }}"
+        ),
+        // Both have started when the first one is done.
+        &format!(
+            "f {{ let mut a = x(); select! {{ _ = b => {{ {run}(&a); }} _ = fill(&mut a, &p.name) => {{}} }} }}"
+        ),
+        &format!(
+            "f {{ let mut a = x(); select! {{ _ = fill(&mut a, &p.name) => {{}} _ = b => {{ {run}(&a); }} }} }}"
+        ),
     ]);
     none_are_found(&[
         // One branch knows nothing of the other.

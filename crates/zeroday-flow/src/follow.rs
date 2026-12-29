@@ -414,6 +414,10 @@ impl<'a> Follower<'a> {
             | Kind::Cast { value, .. }
             | Kind::Unary { value, .. } = tree.kind(node)
             {
+                let is_other = matches!(tree.kind(node), Kind::Unary { .. });
+                if is_other && self.sites.is_of_own_type(*value) {
+                    return None;
+                }
                 node = *value;
             }
             let Some(step) = self.graph.var(var).call else {
@@ -422,17 +426,32 @@ impl<'a> Follower<'a> {
                 // The text of `"{name}"` is one token, so there is none for the name.
                 let path = Some(tree.signature(span)).filter(|path| !path.is_empty());
                 let path = path.unwrap_or_else(|| tree.text(span).to_owned());
-                return is_path.then_some((var, path));
+                return (is_path && !self.has_index(node)).then_some((var, path));
             };
             let Action::Call(call) = &self.graph.step(step).action else {
                 return None;
             };
-            if self.runs(step) && !library::is_a_view(self.name_of(step)) {
+            // `name.as_str()[..8]` is only a part of the name.
+            if node != self.graph.step(step).node {
+                return None;
+            }
+            if self.runs(step) && !self.sites.is_a_view(node) {
                 return None;
             }
             value = *call.args.first()?;
         }
         None
+    }
+
+    /// Whether there is something like `rows[i]` in a path. The `i` can change, and then
+    /// it is another one.
+    fn has_index(&self, path: NodeId) -> bool {
+        let tree = &self.sites.file().tree;
+        let is_open = |node: NodeId| match tree.kind(node) {
+            Kind::Index { index, .. } => !matches!(tree.kind(*index), Kind::Literal(_)),
+            _ => false,
+        };
+        tree.inside(path).any(is_open)
     }
 
     /// Whether a step runs something, and is not only there because of a rule.

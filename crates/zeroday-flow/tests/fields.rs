@@ -12,6 +12,11 @@ const TYPES: &str = "
     struct Only(String);
     enum Way { Two(String, String), Named { name: String, id: String }, None }
     struct Guard { user: User }
+    struct Session { user: User, id: u32 }
+    impl std::ops::Deref for Session { type Target = User; fn deref(&self) -> &User { &self.user } }
+    impl Session { fn number(&self) -> u32 { sqlx::query(&self.id); 1 } }
+    union Same { text: Name, bytes: Name }
+    fn search(user: &User) { sqlx::query(&user.id); }
     impl std::ops::Deref for Guard { type Target = User; fn deref(&self) -> &User { &self.user } }
     impl User {
         fn new(name: String, id: String) -> User { User { name, id } }
@@ -180,4 +185,41 @@ fn a_new_value_replaces_the_old_one() {
         "let mut u = User { name: p.name, id: x() }; u = User { name: x(), id: x() }; sqlx::query(&u.name);",
         "let mut pair = (p.name, x()); pair = (x(), x()); sqlx::query(&pair.0);",
     ]);
+}
+
+/// Both the `Session` and the `User` in it have an `id`.
+#[test]
+fn a_type_inside_can_have_the_same_fields() {
+    found(&[
+        "let s = Session { user: User { name: x(), id: p.id }, id: 1 }; s.search();",
+        "let s = Session { user: User { name: x(), id: p.id }, id: 1 }; search(&s);",
+        "let s = Session { user: User { name: x(), id: p.id }, id: 1 }; let u: &User = &s; sqlx::query(&u.id);",
+        "let s = Session { user: p, id: x() }; sqlx::query(&(*s).id);",
+    ]);
+    not_found(&[
+        "let s = Session { user: p, id: 1 }; s.number();",
+        "let s = Session { user: p, id: 1 }; sqlx::query(&s.id);",
+    ]);
+}
+
+#[test]
+fn fields_of_a_union_are_the_same_place() {
+    found(&["let mut s = Same { text: x() }; s.text = p.name; sqlx::query(&s.bytes);"]);
+}
+
+/// This was once so slow that it used up all memory.
+#[test]
+fn a_type_can_have_thousands_of_fields() {
+    let fields = |end: &str| {
+        let all = (0..20_000).map(|n| format!("f{n}: {end}"));
+        all.collect::<Vec<_>>().join(", ")
+    };
+    let code = format!(
+        "struct Big {{ {} }} struct Other {{ f1: T, f2: T }}
+         f {{ let mut b: Big = x(); b.f1 = p.name; b.f3 = x(); sqlx::query(&b.f1); }}",
+        fields("T")
+    );
+    all_are_found(&[&code]);
+    let code = code.replace("query(&b.f1)", "query(&b.f3)");
+    support::none_are_found(&[&code]);
 }
