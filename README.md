@@ -2,10 +2,20 @@
 
 **zeroday scans Rust code for security bugs, and for mistakes that only matter in your project. It is a cheap extra layer next to the scanner you already have.**
 
-Most scanners make you choose. Some only report what they are sure of, and miss bugs. Others report everything, and bury you in false alarms. zeroday takes two steps instead:
+Most scanners make you choose. Some only report what they are sure of, and miss bugs. Others report everything, and bury you in false alarms. zeroday works in layers instead. The first ones are free and look at all of your code. The expensive ones only see what is left:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/layers-dark.svg">
+    <img src="docs/layers-light.svg" width="600" alt="Rules say what to look for, and you can add your own. Static analysis follows data through all of the code, for free, in 83 seconds. It finds 740 suspicious places, and 327 are worth a question. A small AI model clears false alarms with a yes or no, for 28 cents. 235 places are left. Your AI agent only reads those, judges them, and fixes them.">
+  </picture>
+</p>
+
+*This is what the built in rules did on the 15 projects of our [benchmark](bench/README.md), with 3.9 million lines.*
 
 1. **Fast rules report anything suspicious.** They can follow data through the whole project, such as from a web request to a SQL query.
-2. **A small AI model looks for the false alarms.** It reads the code around a report, if that is not too long, and the functions that this code depends on. Then it answers a yes or no question. For 15 projects with 3.9 million lines, that cost 9 cents.
+2. **A small AI model looks for the false alarms.** It reads the code around a report, and the functions that this code depends on. Then it answers yes or no questions.
+3. **Your AI agent judges the rest.** You give it the list with [this prompt](docs/results.md#let-an-ai-agent-go-through-the-list). It starts with the code that the small model saw, which is in the results.
 
 It is worth a try if one of these sounds familiar:
 
@@ -36,54 +46,58 @@ Do you use Semgrep or Aikido? Keep it, and add zeroday on top. zeroday is an ear
 
 ## Tested on 15 real bugs
 
-We took 15 public security bugs in Rust projects and scanned the code from before the fix. **zeroday found 14 of them.** Each of those scans took less than 11 seconds, and cost less than 2 cents.
+We took 15 public security bugs in Rust projects and scanned the code from before the fix. **zeroday found 14 of them**, 6 with the built in rules and 8 with a small rule for that project. Each of those scans took less than 10 seconds, and cost less than 12 cents.
 
 | Project | The bug | Lines | Scan | AI cost |
 |---|---|--:|--:|--:|
 | **Project rule** | *found by a small rule for that project* | | | |
 | [coreutils](https://github.com/advisories/GHSA-4c7q-4928-8445) | `/../` gets around `--preserve-root` | 218k | 0.8&nbsp;s | 0 |
-| [surrealdb](https://github.com/advisories/GHSA-97vg-427p-8hx5) | a redirect can go to a forbidden port | 450k | 7.1&nbsp;s | 0 |
-| [matrix-rust-sdk](https://github.com/advisories/GHSA-275g-g844-73jh) | a function argument becomes SQL | 310k | 2.1&nbsp;s | 0 |
+| [surrealdb](https://github.com/advisories/GHSA-97vg-427p-8hx5) | a redirect can go to a forbidden port | 450k | 6.9&nbsp;s | 0 |
+| [matrix-rust-sdk](https://github.com/advisories/GHSA-275g-g844-73jh) | a function argument becomes SQL | 310k | 2.0&nbsp;s | 0 |
 | [mise](https://github.com/advisories/GHSA-g74g-rg72-j2p3) | a project you don't trust can pick the shell | 208k | 2.8&nbsp;s | 0 |
 | [rmcp](https://github.com/advisories/GHSA-c9xm-49cp-xcr9) | the client opens any address a server sends | 55k | 0.9&nbsp;s | 0 |
 | [fallow](https://github.com/advisories/GHSA-h4fr-cmh5-qr62) | a pattern with `.*` gets out of the folder | 1.1M | 3.8&nbsp;s | 0 |
 | [crw](https://github.com/advisories/GHSA-5jp3-339h-vxqw) | the browser follows redirects without a check | 91k | 0.5&nbsp;s | 0 |
 | [prompty](https://github.com/advisories/GHSA-wxhm-2mq7-7697) | a prompt file can include any other file | 35k | 0.2&nbsp;s | 0 |
 | **Built in rule** | *found without any setup* | | | |
-| [uv](https://github.com/advisories/GHSA-2cv4-cqwr-gwf7) | a file in an archive lands outside the folder | 546k | 10&nbsp;s | 0.67¢ |
-| [lemmy](https://github.com/advisories/GHSA-jvxv-2jjp-jxc3) | a query changes an address the server opens | 56k | 0.4&nbsp;s | 0.15¢ |
-| [mistral.rs](https://github.com/advisories/GHSA-wfgq-w7cq-qj7j) | the address of an image can be a local file | 296k | 5.2&nbsp;s | 0.97¢ |
-| [zip2](https://github.com/advisories/GHSA-hjqx-j4rw-g7xv) | links in an archive get around the path check | 24k | 0.2&nbsp;s | 0.61¢ |
-| [atomic-server](https://github.com/advisories/GHSA-8vc4-8hjq-988p) | text that a user saved becomes a file path | 24k | 0.7&nbsp;s | 1.52¢ |
-| [sevenz-rust2](https://github.com/advisories/GHSA-qh76-45cr-8xrc) | a name in an archive becomes a file path | 8k | 0.1&nbsp;s | 0.16¢ |
+| [uv](https://github.com/advisories/GHSA-2cv4-cqwr-gwf7) | a file in an archive lands outside the folder | 546k | 9.8&nbsp;s | 1.07¢ |
+| [lemmy](https://github.com/advisories/GHSA-jvxv-2jjp-jxc3) | a query changes an address the server opens | 56k | 0.4&nbsp;s | 0.18¢ |
+| [mistral.rs](https://github.com/advisories/GHSA-wfgq-w7cq-qj7j) | the address of an image can be a local file | 296k | 4.7&nbsp;s | 11.76¢ |
+| [zip2](https://github.com/advisories/GHSA-hjqx-j4rw-g7xv) | links in an archive get around the path check | 24k | 0.2&nbsp;s | 0.60¢ |
+| [atomic-server](https://github.com/advisories/GHSA-8vc4-8hjq-988p) | text that a user saved becomes a file path | 24k | 0.7&nbsp;s | 1.40¢ |
+| [sevenz-rust2](https://github.com/advisories/GHSA-qh76-45cr-8xrc) | a name in an archive becomes a file path | 8k | 0.1&nbsp;s | 0.17¢ |
 | **Missed** | | | | |
-| [codewhale](https://github.com/advisories/GHSA-3mgh-93r5-r7jf) | a list of safe commands has unsafe ones | 539k | 30&nbsp;s | 3.78¢ |
+| [codewhale](https://github.com/advisories/GHSA-3mgh-93r5-r7jf) | a list of safe commands has unsafe ones | 539k | 30&nbsp;s | 3.10¢ |
 
 *The time is without the wait for the AI model. Answers are saved, so scanning the same code again costs nothing.*
 
 Good to know:
 
 - **The project rules are small and exact.** Each has about 30 lines at most, and reports 7 places at most. We wrote them after we knew the fix, like you would after fixing a bug.
-- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix. In a large project, the path that the data takes is often too long to send to the AI model. Those reports stay on the list, so it can be long.
+- **The built in rules are noisier.** We tuned them on ten of these bugs, and they found none of the other five. They still report four of their six after the fix. Most of what is left on the list is not a bug. AI agents read 178 of the 235 places, and about one in three was worth a look. So were 10 of 105 that zeroday had called `unlikely`.
 - **Semgrep's free rules and CodeQL found none of the 15.** This isn't a ranking. Semgrep has no free rules for these kinds of bugs in Rust, and both can run your own rules too. We only wrote some for zeroday.
 
 The [benchmark](bench/README.md) has all numbers, and what they can't show.
 
 ## Try it
 
+You need Rust 1.95 or newer, and a C compiler:
+
 ```bash
 cargo install --git https://github.com/M4TTH3/zeroday --tag v0.0.1 zeroday
 ```
+
+For the small AI model, set a key from [OpenRouter](https://openrouter.ai) as `ZERODAY_API_KEY`. Without one, nothing leaves your machine, and the list is longer.
 
 ```bash
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-This runs the [built in rules](docs/rules.md#the-built-in-rules). They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives. One also reports every `unwrap()`, as an example of a simple rule.
+This runs the [built in rules](docs/rules.md#the-built-in-rules). They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives.
 
 ## Add your own rules
 
-You need git, Rust 1.95 or newer, a C compiler, and an AI agent that can edit files.
+You also need git, and an AI agent that can edit files.
 
 1. **Copy the template into your repo**, and follow the short `zeroday/README.md` in it:
 
@@ -123,9 +137,9 @@ You need git, Rust 1.95 or newer, a C compiler, and an AI agent that can edit fi
 </p>
 
 - **You can test a rule on your past.** It should report the code from before a fix, and be quiet after it.
-- **The AI model finds nothing itself.** It only clears false alarms. What it would clear is only marked for review until you decide to trust a rule. If the answer depends on another function of yours, it gets to see that one too.
+- **The small AI model finds nothing itself.** It only clears false alarms. Until you decide to trust a rule, it can't dismiss anything. It can only move an issue to the [`unlikely` ones](docs/results.md#issues-that-are-probably-wrong), which you look at last.
 - **A scan sends nothing** unless you add a key from [OpenRouter](https://openrouter.ai). Then it sends the functions around a suspicious line and other code that matters for the answer, and hides what looks like a password. [What is sent exactly](docs/results.md#what-leaves-your-machine)
-- **It never changes your code.** You get one JSON file for each issue, and your AI agent can fix it from there.
+- **It never changes your code.** You get one JSON file for each issue, and your AI agent takes it from there.
 
 ## Read more
 

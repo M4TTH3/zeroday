@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="376" viewBox="0 0 600 376" role="img" aria-labelledby="t">
+<title id="t">The layers of zeroday, and how many places are left after each one</title>
+<style>text{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif}.b{font-weight:600}.n{font-size:13px}</style>
+<rect x="20.5" y="0.5" width="420" height="56" rx="5" fill="#f6f8fa" stroke="#afb8c1"/>
+<text x="230.5" y="23.5" text-anchor="middle" class="b" fill="#1f2328">Rules</text>
+<text x="230.5" y="42.5" text-anchor="middle" class="n" fill="#1f2328">say what to look for, and you can add your own</text>
+<text x="456" y="33.5" class="n" fill="#59636e">free</text>
+<path d="M230.5 57.0V100.5" fill="none" stroke="#59636e"/><path d="M230.5 106.0l-4 -8h8z" fill="#59636e"/>
+<rect x="20.5" y="106.5" width="420" height="56" rx="5" fill="#f6f8fa" stroke="#afb8c1"/>
+<text x="230.5" y="129.5" text-anchor="middle" class="b" fill="#1f2328">Static analysis</text>
+<text x="230.5" y="148.5" text-anchor="middle" class="n" fill="#1f2328">follows data through all of the code</text>
+<text x="456" y="139.5" class="n" fill="#59636e">free, 83 seconds</text>
+<path d="M230.5 163.0V206.5" fill="none" stroke="#59636e"/><path d="M230.5 212.0l-4 -8h8z" fill="#59636e"/>
+<text x="242" y="190.5" class="n" fill="#59636e">740 suspicious places, 327 worth a question</text>
+<rect x="80.5" y="212.5" width="300" height="56" rx="5" fill="#f6f8fa" stroke="#afb8c1"/>
+<text x="230.5" y="235.5" text-anchor="middle" class="b" fill="#1f2328">Small AI model</text>
+<text x="230.5" y="254.5" text-anchor="middle" class="n" fill="#1f2328">clears false alarms with a yes or no</text>
+<text x="456" y="245.5" class="n" fill="#59636e">28 cents</text>
+<path d="M230.5 269.0V312.5" fill="none" stroke="#59636e"/><path d="M230.5 318.0l-4 -8h8z" fill="#59636e"/>
+<text x="242" y="296.5" class="n" fill="#59636e">235 places left</text>
+<rect x="120.5" y="318.5" width="220" height="56" rx="5" fill="#f6f8fa" stroke="#afb8c1"/>
+<text x="230.5" y="341.5" text-anchor="middle" class="b" fill="#1f2328">Your AI agent</text>
+<text x="230.5" y="360.5" text-anchor="middle" class="n" fill="#1f2328">judges the rest, and fixes it</text>
+<text x="456" y="351.5" class="n" fill="#59636e">only reads what is left</text>
+</svg>
