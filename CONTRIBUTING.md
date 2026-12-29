@@ -1,10 +1,18 @@
 # Working on zeroday
 
+With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you Rust and a C compiler. With direnv, run `direnv allow` once instead. CI uses the same shell, so `nix flake update` changes the version of Rust for both.
+
+```bash
+cargo test
+```
+
+This also scans zeroday with its own rules. If a decision in `zeroday/src/main.rs` is wrong, change it there.
+
 | Folder | What it does |
 |---|---|
 | `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
 | `crates/zeroday-rust` | Turns Rust code into that tree |
-| `crates/zeroday-flow` | Follows data through functions |
+| `crates/zeroday-flow` | Follows data through functions. To add a library, see `src/library.rs` in it |
 | `crates/zeroday-scip` | Reads an index, such as one from rust-analyzer |
 | `crates/zeroday-sdk` | What rules are written with |
 | `crates/zeroday-triage` | Asks the AI model, and saves its answers |
@@ -15,50 +23,37 @@
 | `template` | What people copy to write their own rules |
 | `action.yml`, `action` | The GitHub Action |
 
-With [Nix](https://nixos.org/download) and flakes, `nix develop` gives you Rust and a C compiler. With direnv, run `direnv allow` once instead. The tests in CI use the same shell, so `nix flake update` changes the version of Rust for both.
+## Tests
 
-```bash
-cargo test
-```
-
-This also scans zeroday with its own rules. If a decision in `zeroday/src/main.rs` is wrong, change it there.
-
-Many system tests scan a small repo from `crates/system-tests/tests/fixtures`, where a note says what should be found on that line:
+Many system tests scan a small repo from `crates/system-tests/tests/fixtures`, where a note says what should be found on that line. A missing issue fails the test, and so does one without a note:
 
 ```rust,ignore
 id.unwrap() // expect: unwrap
 ```
 
-A missing issue fails the test, and so does one without a note. A `// route: sql-injection` marks the lines on the way to an issue. If you change the output on purpose, save a new copy and look at the diff:
+A `// route: sql-injection` marks the lines on the way to an issue.
+
+If a large project shows a mistake in zeroday, write a small version of it in the folder `real_bugs` and work with that. A scan of the project itself takes long.
+
+Some changes need more than `cargo test`:
 
 ```bash
-UPDATE_SNAPSHOTS=1 cargo test output_format
-```
+# You changed the output on purpose. Look at the diff after this.
+UPDATE_SNAPSHOTS=1 cargo test format
 
-The folder `real_bugs` has small versions of real bugs, from before and after their fix. If a large project shows a mistake in zeroday, write a small version of it there and work with that, because the project itself takes long to scan.
-
-To teach zeroday a new library, add its functions to `crates/zeroday-flow/src/library.rs`.
-
-To see how long following data takes, scan a large project with rules that follow far more than usual, one speed at a time:
-
-```bash
-RULES=busy-normal cargo run --release -p system-tests -- scan path/to/repo --out zeroday-out --no-triage
-```
-
-The others are `busy-fast` and `busy-precise`.
-
-After a change to what the model gets to see, try the real one on 55 small examples. This needs a key and costs less than a cent:
-
-```bash
-RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests -- check-questions
-```
-
-`cargo run -p zeroday -- check-questions` does the same for the built in rules.
-
-To test the GitHub Action without GitHub, run this. It needs rustup and jq:
-
-```bash
+# The GitHub Action, without GitHub. This needs rustup and jq.
 action/test.sh
+
+# What the model gets to see. This asks the real one about 55 small examples,
+# so it needs a key. It costs less than a cent.
+RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests -- check-questions
+
+# The questions of the built in rules. This needs a key too.
+cargo run -p zeroday -- check-questions
+
+# How long following data takes. Use a large project, and also try
+# busy-fast and busy-precise. They follow far more than usual.
+RULES=busy-normal cargo run --release -p system-tests -- scan path/to/repo --out zeroday-out --no-triage
 ```
 
 ## Release a new version
