@@ -27,6 +27,9 @@ fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
         let defined: Vec<NameAt> = defined.iter().map(|text| at(text)).collect();
         methods.add(at(used), &defined);
     }
+    for byte in 0..CODE.len() as u32 {
+        methods.saw(NameAt { file: 0, byte });
+    }
     let files = vec![("a.rs".to_owned(), zeroday_rust::read(CODE.to_owned()))];
     let project = Project::with_known(files, Vec::new(), methods);
     let (file, found) = project.files().next().unwrap();
@@ -72,4 +75,171 @@ fn one_answer_replaces_the_guess() {
 fn a_trait_stands_for_all_of_its_types() {
     let of_trait: &[(&str, &[&str])] = &[("x().|run", &["trait T { fn |run"])];
     assert_eq!(targets("x().run()", of_trait), (vec![], vec![5, 6]));
+}
+
+/// Whether the call in `last` can only be `A::go`. The index says so, but it has not seen the
+/// lines with a `#[cfg(windows)]`.
+fn is_sure(code: &str, last: &str) -> bool {
+    let types = "struct A; impl A { fn go(&self) {} }\nstruct B; impl B { fn go(&self) {} }";
+    let code = format!("{types}\n{code}\nfn last(b: B) {{ {last} }}");
+    let mut methods = KnownMethods::default();
+    let mut start = 0;
+    for line in code.lines() {
+        if !line.contains("windows") {
+            for byte in start..start + line.len() {
+                let byte = byte as u32;
+                methods.saw(NameAt { file: 0, byte });
+            }
+        }
+        start += line.len() + 1;
+    }
+    let at = |byte: usize| NameAt {
+        file: 0,
+        byte: byte as u32,
+    };
+    let used = code.rfind(".go()").unwrap() + 1;
+    methods.add(at(used), &[at(code.find("go").unwrap())]);
+    let project = Project::with_known(
+        vec![("a.rs".to_owned(), zeroday_rust::read(code.clone()))],
+        Vec::new(),
+        methods,
+    );
+    let (file, found) = project.files().next().unwrap();
+    let is_it = |&node: &_| found.tree.node(node).span.end as usize == used + 4;
+    let is_call = |node: &_| matches!(found.tree.kind(*node), Kind::MethodCall { .. });
+    let mut calls = found.tree.nodes().filter(is_it).filter(is_call);
+    let node = calls.next().unwrap();
+    !project
+        .calls()
+        .definitions(&project, Place { file, node })
+        .is_empty()
+}
+
+#[test]
+fn another_type_in_code_that_was_not_seen_counts() {
+    let open = "#[cfg(unix)] fn open() -> A { A }";
+    let sure = [
+        (open, "open().go();"),
+        ("#[cfg(windows)] fn other() -> B { B }", "make().go();"),
+        ("#[cfg(windows)] fn open() -> B { B }", "make().go();"),
+        ("#[cfg(windows)] struct C { b: B }", "make().go();"),
+        ("#[cfg(windows)] use x::B as C;", "make().go();"),
+        // The types of a function and of a `match` are the same on every computer.
+        (
+            "fn open() -> A { \n #[cfg(windows)] { return B.into(); } \n A }",
+            "make().go();",
+        ),
+        (
+            "fn open() { \n #[cfg(windows)] { let b = B; } \n }",
+            "make().go();",
+        ),
+    ];
+    for (code, last) in sure {
+        assert!(is_sure(code, last), "{code}");
+    }
+
+    let unsure = [
+        "#[cfg(unix)] fn open() -> A { A }\n#[cfg(windows)] fn open() -> B { B }",
+        "struct S; #[cfg(unix)] impl S { fn open() -> A { A } }
+         #[cfg(windows)] impl S { fn open() -> B { B } }",
+        "#[cfg(unix)] type Db = A;\n#[cfg(windows)] type Db = B;",
+        "mod m { pub use super::B; } #[cfg(unix)] use self::A as Db;
+         #[cfg(windows)] use self::m::B as Db;",
+        "struct S { #[cfg(unix)] db: A,\n#[cfg(windows)] db: B, }",
+        "#[cfg(unix)] struct S { db: A }\n#[cfg(windows)] struct S { db: B }",
+        "fn f() { let db = A; \n #[cfg(windows)] let db = B; \n db.x(); }",
+        "fn other() -> B { B } fn f() { let db = A; \n #[cfg(windows)] let db = other(); \n }",
+        "fn f() { let db = {\n #[cfg(windows)] { B } \n #[cfg(unix)] { A } }; }",
+        "fn f(#[cfg(unix)] db: A, \n #[cfg(windows)] db: B) {}",
+        "cfg_if! { if #[cfg(unix)] { type Db = A; } else {\n type Db = B; /* windows */ \n} }",
+    ];
+    for code in unsure {
+        assert!(!is_sure(code, "make().go();"), "{code}");
+    }
+}
+
+/// The index can be about the code as it is for tests, where another type has the name.
+#[test]
+fn a_type_that_only_tests_use_is_no_answer() {
+    let files = [
+        (
+            "src/lib.rs",
+            "#[cfg(test)] mod fake; mod real; fn f() { x().go(); }",
+        ),
+        (
+            "src/fake.rs",
+            "pub struct A; impl A { pub fn go(&self) {} }",
+        ),
+        (
+            "src/real.rs",
+            "pub struct A; impl A { pub fn go(&self) {} }",
+        ),
+    ];
+    let at = |file: usize| {
+        let name = if file == 0 { ".go" } else { " go" };
+        let byte = files[file].1.find(name).unwrap() + 1;
+        NameAt {
+            file,
+            byte: byte as u32,
+        }
+    };
+    let is_known = |defined_in: usize| {
+        let mut methods = KnownMethods::default();
+        for (file, (_, code)) in files.iter().enumerate() {
+            for byte in 0..code.len() as u32 {
+                methods.saw(NameAt { file, byte });
+            }
+        }
+        methods.add(at(0), &[at(defined_in)]);
+        let read = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code.to_owned())));
+        let project = Project::with_known(read.into(), Vec::new(), methods);
+        let (file, found) = project.files().next().unwrap();
+        let is_call = |node: &_| matches!(found.tree.kind(*node), Kind::MethodCall { .. });
+        let node = found.tree.nodes().find(is_call).unwrap();
+        project.known_method(Place { file, node }).is_some()
+    };
+    assert!(is_known(2));
+    assert!(!is_known(1));
+}
+
+/// The condition is in another file, at the `mod`.
+#[test]
+fn a_file_for_another_system_has_the_same_method() {
+    let files = [
+        (
+            "src/lib.rs",
+            "#[cfg(unix)] #[path = \"unix.rs\"] mod sys;
+             #[cfg(windows)] #[path = \"windows.rs\"] mod sys;
+             fn f() { x().go(); }",
+        ),
+        (
+            "src/unix.rs",
+            "pub struct A; impl A { pub fn go(&self) {} }",
+        ),
+        (
+            "src/windows.rs",
+            "pub struct A; impl A { pub fn go(&self) {} }",
+        ),
+    ];
+    let at = |file: usize, name: &str| NameAt {
+        file,
+        byte: (files[file].1.find(name).unwrap() + 1) as u32,
+    };
+    let mut methods = KnownMethods::default();
+    for (file, (_, code)) in files.iter().enumerate().take(2) {
+        for byte in 0..code.len() as u32 {
+            methods.saw(NameAt { file, byte });
+        }
+    }
+    methods.add(at(0, ".go"), &[at(1, " go")]);
+    let read = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code.to_owned())));
+    let project = Project::with_known(read.into(), Vec::new(), methods);
+    let (file, found) = project.files().next().unwrap();
+    let is_function = |node: &_| matches!(found.tree.kind(*node), Kind::Function { .. });
+    let node = found.tree.nodes().find(is_function).unwrap();
+    let all = project.calls().targets_of(Place { file, node }, |_| true);
+    let all = all.flat_map(|found| found.functions);
+    let mut all: Vec<&str> = all.map(|at| &*project.file(at.file).path).collect();
+    all.sort_unstable();
+    assert_eq!(all, ["src/unix.rs", "src/windows.rs"]);
 }

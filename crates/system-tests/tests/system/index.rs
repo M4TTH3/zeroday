@@ -67,11 +67,25 @@ fn an_index_that_is_older_than_the_code_is_an_error() {
     test.write("src/far.rs", &code);
     let found = scan(&test, &[]);
     assert_eq!(found.exit_code, 2);
-    let why = "index.scip: src/far.rs is newer or gone, so make a new one";
+    let why = "index.scip: src/far.rs is newer than the index, or not in this folder. Make a new \
+               index in the folder that you scan";
     assert!(found.stderr.contains(why), "{}", found.stderr);
 
     touch(&test);
     assert_eq!(scan(&test, &[]).exit_code, 0);
+    // Another version of a library can have other types.
+    let manifest = std::fs::read_to_string(test.repo().join("Cargo.toml")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    test.write("Cargo.toml", &manifest);
+    let found = scan(&test, &[]);
+    assert_eq!(found.exit_code, 2);
+    assert!(
+        found.stderr.contains("Cargo.toml is newer"),
+        "{}",
+        found.stderr
+    );
+
+    touch(&test);
     std::fs::rename(
         test.repo().join("src/far.rs"),
         test.repo().join("src/near.rs"),

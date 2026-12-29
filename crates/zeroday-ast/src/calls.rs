@@ -422,9 +422,9 @@ impl Calls {
             let names = file.names.globals(known.node).iter();
             let twins = names.flat_map(|name| project.defined(name));
             let is_conditional = |place: &&Place| {
-                let tree = &project.file(place.file).tree;
-                let mut around = tree.around(place.node);
-                tree.is_conditional(place.node) || around.any(|id| tree.is_conditional(id))
+                let file = project.file(place.file);
+                let mut around = std::iter::once(place.node).chain(file.tree.around(place.node));
+                file.is_conditional || around.any(|id| file.tree.is_conditional(id))
             };
             let twins = twins
                 .filter(|&&place| place != known)

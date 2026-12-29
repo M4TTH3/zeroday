@@ -56,6 +56,9 @@ pub fn look_up(indexes: &[Index], files: &[(String, Tree)]) -> Indexed {
                 Some(found) => {
                     known_files.insert(file);
                     names.extend(found);
+                    for at in definitions(document, file, &files[file].1) {
+                        result.methods.saw(at);
+                    }
                 }
                 None => {
                     other_files.insert(file);
@@ -92,6 +95,20 @@ pub fn look_up(indexes: &[Index], files: &[(String, Tree)]) -> Indexed {
         methods: result.methods.len(),
     };
     result
+}
+
+/// Where a file defines something that the index knows.
+fn definitions<'a>(
+    document: &'a Document,
+    file: usize,
+    tree: &'a Tree,
+) -> impl Iterator<Item = NameAt> + 'a {
+    let names = document.names.iter().filter(|name| name.is_definition);
+    let places = names.filter_map(|name| document.place(name, tree.source(), tree.line_starts()));
+    places.map(move |place| NameAt {
+        file,
+        byte: place.start as u32,
+    })
 }
 
 /// Every function and method that an index has a name for.

@@ -1,117 +1,172 @@
-//! The other names that things have after a `pub use`.
+//! The other names that things have after a `use` or `type`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::{Kind, Project};
+use crate::{Kind, NodeId, Place, Project};
 
-/// How many other names to keep. Real projects have a few thousand at most.
-const MAX_NAMES: usize = 200_000;
-
-/// The real full names of what a module passes on. The key is its other name, without what
-/// `crate` stands for.
-///
-/// After `pub use db::User` in `lib.rs`, `User` is `my_app::db::User`.
+/// What the modules of a project pass on. After `pub use db::User` in `lib.rs`, `User` is
+/// `my_app::db::User`. Without `pub`, only the project itself can use that name.
 #[derive(Debug, Default)]
-pub struct PassedOn(HashMap<String, HashSet<String>>);
+pub struct PassedOn {
+    /// By the module and the new name.
+    named: HashMap<(String, String), Vec<Target>>,
+    /// The modules that a module passes everything on of.
+    stars: HashMap<String, Vec<Target>>,
+    /// What we already looked up.
+    known: RwLock<HashMap<String, Arc<Real>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Target {
+    name: String,
+    /// Whether it is `pub` and always compiled, and not only a part of a macro or a test.
+    is_sure: bool,
+}
+
+/// What a name such as `crate::User::load` is really called.
+#[derive(Debug, Default)]
+struct Real {
+    all: HashSet<String>,
+    /// Those that nobody can have added by accident, or to get around a rule.
+    sure: HashSet<String>,
+}
 
 impl PassedOn {
     pub fn of(project: &Project) -> Self {
-        let mut found = Found::default();
-        for (_, file) in project.files() {
-            let is_public = |&id: &_| {
-                matches!(file.tree.kind(id), Kind::Import { .. }) && file.tree.marks(id).public
-            };
-            for id in file.tree.nodes().filter(is_public) {
-                let Kind::Import { path, alias, star } = file.tree.kind(id) else {
-                    continue;
+        let mut found = PassedOn::default();
+        for (id, file) in project.files() {
+            for node in file.tree.nodes() {
+                let (code, name, star) = match file.tree.kind(node) {
+                    Kind::Import { path, alias, star } => {
+                        (node, alias.or(path.last().copied()), *star)
+                    }
+                    // `type Db = db::Database;`
+                    Kind::TypeAlias { name, ty, .. } => (*ty, Some(*name), false),
+                    _ => continue,
                 };
-                let inner = file.names.module_at(&file.tree, id);
+                let inner = file.names.module_at(&file.tree, node);
                 let inner = inner.map(|index| file.names.module_name(index));
                 let modules: Vec<&str> = match inner {
                     Some(name) => vec![name],
                     None => file.modules.iter().map(String::as_str).collect(),
                 };
-                let name = alias.or(path.last().copied());
                 let name = name.map_or("", |name| file.tree.text(name));
-                let targets = file.names.globals(id);
+                let is_public = file.tree.marks(node).public;
+                let is_sure = is_public && is_always_there(project, Place { file: id, node });
                 for module in modules {
-                    let targets = targets.iter().map(String::as_str);
-                    if *star {
-                        found.stars.entry(module).or_default().extend(targets);
-                    } else {
-                        let named = targets.map(|target| (name, target));
-                        found.named.entry(module).or_default().extend(named);
-                    }
+                    let targets = file.names.globals(code).iter().map(|name| Target {
+                        name: name.clone(),
+                        is_sure,
+                    });
+                    let all = match star {
+                        true => found.stars.entry(module.to_owned()).or_default(),
+                        false => {
+                            let key = (module.to_owned(), name.to_owned());
+                            found.named.entry(key).or_default()
+                        }
+                    };
+                    all.extend(targets);
                 }
             }
         }
-        for name in project.defined_names() {
-            if let Some((module, name)) = name.rsplit_once("::") {
-                found.defined.entry(module).or_default().push(name);
-            }
+        found
+    }
+
+    /// Whether `wanted` is another name for `full_name`. It has no `crate::` in front.
+    pub fn is_same(&self, project: &Project, full_name: &str, wanted: &str) -> bool {
+        self.real(project, wanted)
+            .is_some_and(|real| real.all.contains(full_name))
+    }
+
+    /// The same, but only if it cannot be anything else.
+    pub fn is_surely_same(&self, project: &Project, full_name: &str, wanted: &str) -> bool {
+        self.real(project, wanted)
+            .is_some_and(|real| real.sure.contains(full_name))
+    }
+
+    fn real(&self, project: &Project, wanted: &str) -> Option<Arc<Real>> {
+        if self.named.is_empty() && self.stars.is_empty() {
+            return None;
         }
-        found.all(project)
+        let known = self.known.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(real) = known.get(wanted) {
+            return Some(Arc::clone(real));
+        }
+        drop(known);
+        let real = Arc::new(self.look_up(project, wanted));
+        let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
+        known.insert(wanted.to_owned(), Arc::clone(&real));
+        Some(real)
     }
 
-    /// Whether `wanted` is another name for `full_name`.
-    pub fn is_same(&self, full_name: &str, wanted: &str) -> bool {
-        let ends = wanted.match_indices("::").map(|(end, _)| end);
-        !self.0.is_empty()
-            && ends.chain([wanted.len()]).any(|end| {
-                let (start, rest) = wanted.split_at(end);
-                let real = full_name.strip_suffix(rest);
-                real.is_some_and(|real| {
-                    let names = self.0.get(start);
-                    names.is_some_and(|names| names.contains(real))
-                })
-            })
-    }
-}
-
-/// What is in each module, by its full name.
-#[derive(Default)]
-struct Found<'a> {
-    /// The new name, and what it stands for.
-    named: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
-    /// The modules it passes everything on of.
-    stars: HashMap<&'a str, Vec<&'a str>>,
-    defined: HashMap<&'a str, Vec<&'a str>>,
-}
-
-impl Found<'_> {
-    fn all(&self, project: &Project) -> PassedOn {
-        let mut all: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut left = MAX_NAMES;
-        let modules: HashSet<&str> = self
-            .named
-            .keys()
-            .chain(self.stars.keys())
-            .copied()
-            .collect();
-        for start in modules {
-            let mut add = |name: &str, target: String| {
-                let other = format!("{start}::{name}");
-                let other = project.without_root(&other);
-                if let Some(other) = other.filter(|_| left > 0) {
-                    left -= 1;
-                    all.entry(other.to_owned()).or_default().insert(target);
-                }
+    fn look_up(&self, project: &Project, wanted: &str) -> Real {
+        let mut real = Real::default();
+        let mut by_root = Vec::new();
+        for root in project.roots() {
+            let all = self.follow(root, wanted, false);
+            let mut defined = all.clone();
+            defined.retain(|name| project.is_defined(name));
+            by_root.push((root, defined, self.follow(root, wanted, true)));
+            real.all.extend(all);
+        }
+        // A second thing with that name can be there by accident, or to get around a rule.
+        // So this has to be the only one, or at least the only one in its package.
+        let everything: HashSet<&String> = by_root.iter().flat_map(|(_, all, _)| all).collect();
+        for (root, defined, sure) in &by_root {
+            let is_from_here = |name: &String| {
+                let rest = name.strip_prefix(root);
+                rest.is_some_and(|rest| rest.starts_with("::"))
             };
-            let mut seen = HashSet::from([start]);
-            let mut todo = vec![start];
-            while let Some(module) = todo.pop() {
-                for (name, target) in self.named.get(module).into_iter().flatten() {
-                    add(name, (*target).to_owned());
-                }
-                // The names of its own things are the real ones.
-                let defined = self.defined.get(module).filter(|_| module != start);
-                for name in defined.into_iter().flatten() {
-                    add(name, format!("{module}::{name}"));
-                }
-                let stars = self.stars.get(module).into_iter().flatten();
-                todo.extend(stars.copied().filter(|star| seen.insert(star)));
-            }
+            let mut only = defined
+                .iter()
+                .filter(|name| everything.len() == 1 || defined.len() == 1 && is_from_here(name));
+            real.sure
+                .extend(only.next().filter(|name| sure.contains(*name)).cloned());
         }
-        PassedOn(all)
+        real
     }
+
+    /// Every full name that `wanted` can have in the package `root`.
+    fn follow(&self, root: &str, wanted: &str, only_sure: bool) -> HashSet<String> {
+        let mut found = HashSet::from([root.to_owned()]);
+        for part in wanted.split("::") {
+            let mut next = HashSet::new();
+            let start = found.iter().map(|module| (module.clone(), part.to_owned()));
+            let mut todo: Vec<(String, String)> = start.collect();
+            while let Some(at) = todo.pop() {
+                let full = format!("{}::{}", at.0, at.1);
+                if !next.insert(full) {
+                    continue;
+                }
+                let named = self.named.get(&at).into_iter().flatten();
+                let named = named.filter(|target| target.is_sure || !only_sure);
+                todo.extend(named.filter_map(|target| {
+                    let (module, name) = target.name.rsplit_once("::")?;
+                    Some((module.to_owned(), name.to_owned()))
+                }));
+                let stars = self.stars.get(&at.0).into_iter().flatten();
+                let stars = stars.filter(|target| target.is_sure || !only_sure);
+                todo.extend(stars.map(|target| (target.name.clone(), at.1.clone())));
+            }
+            found = next;
+        }
+        found
+    }
+}
+
+/// Whether some code is part of every program, whatever it is compiled for.
+fn is_always_there(project: &Project, at: Place) -> bool {
+    let file = project.file(at.file);
+    let tree = &file.tree;
+    let is_optional = |id: NodeId| {
+        let is_macro = match tree.kind(id) {
+            Kind::Macro { .. } => true,
+            Kind::Other { name, .. } => *name == "macro_rules",
+            _ => false,
+        };
+        is_macro || tree.is_conditional(id)
+    };
+    let mut around = std::iter::once(at.node).chain(tree.around(at.node));
+    !file.is_conditional && !file.is_test(at.node) && !around.any(is_optional)
 }

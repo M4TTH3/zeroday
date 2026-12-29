@@ -81,11 +81,14 @@ enum Command {
         /// It cannot be inside the scanned folder.
         #[arg(long, value_name = "FOLDER")]
         cache: Option<PathBuf>,
-        /// A SCIP file about this code, from `rust-analyzer scip`.
+        /// A SCIP file about this code, from `rust-analyzer scip`. Can be used several
+        /// times.
         ///
         /// It says what a method is where nobody wrote down the type, so there are
-        /// fewer guesses. It has to be newer than the code. If you build your code with
-        /// several sets of features, give an index for each.
+        /// fewer guesses. Make it in the scanned folder, after the last change. If
+        /// features or systems change your types, give one for each, or it can hide a
+        /// bug. rust-analyzer runs build scripts and macros, so only use it on code that
+        /// you trust.
         #[arg(long, value_name = "FILE", conflicts_with = "strict")]
         index: Vec<PathBuf>,
     },
@@ -321,7 +324,10 @@ fn read_index(source: &Folder, path: &Path) -> Result<Index> {
     let known = index.documents.iter().map(|document| &*document.path);
     let all = files.filter(is_code).chain(known);
     if let Some(changed) = files::changed_since(source.root, all, time) {
-        let why = format!("{changed} is newer or gone, so make a new one");
+        let why = format!(
+            "{changed} is newer than the index, or not in this folder. Make a new index in the \
+             folder that you scan"
+        );
         return Err(anyhow!(why)).with_context(about);
     }
     Ok(index)

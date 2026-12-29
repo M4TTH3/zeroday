@@ -15,7 +15,7 @@ use crate::modules::{self, Home, NO_PACKAGE, Package};
 use crate::names::{Names, Surroundings};
 use crate::passed_on::PassedOn;
 use crate::reach::Reach;
-use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names};
+use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names, unseen};
 
 /// The number of a file in its [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -51,6 +51,8 @@ pub struct File {
     pub(crate) packages: Vec<Option<usize>>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
+    /// Whether a `#[cfg]` decides if it is compiled.
+    pub(crate) is_conditional: bool,
     /// Whether other packages can use what is in it.
     is_library: bool,
 }
@@ -159,6 +161,7 @@ impl Project {
                 names: names.unwrap_or_default(),
                 is_test: homes.iter().all(|home| home.is_test),
                 is_library: homes.iter().any(|home| home.is_library),
+                is_conditional: homes.iter().any(|home| home.is_conditional),
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
                 modules: homes.iter().map(|home| home.module.clone()).collect(),
                 packages: homes.iter().map(|home| home.package).collect(),
@@ -259,6 +262,7 @@ impl Project {
             }
         }
         let is_test = |at: &Place| self.file(at.file).is_test(at.node);
+        let unseen = unseen::methods(self, &known);
         let place = |(used, defined): (NameAt, Vec<NameAt>)| {
             let call = *calls.get(&used)?;
             let all = defined.iter().map(|at| functions.get(at).copied());
@@ -266,8 +270,13 @@ impl Project {
             let all = all.collect::<Option<Vec<Place>>>()?;
             // The other program can look at the code as it is for tests.
             let is_only_for_tests = !all.is_empty() && all.iter().all(is_test) && !is_test(&call);
+            let method = self.file(call.file).tree.kind(call.node).name()?;
+            let method = self.file(call.file).tree.text(method);
+            let others = unseen.get(method).map_or(&[][..], Vec::as_slice);
+            let has_seen_all = others.iter().all(|other| all.contains(other));
             // One of your macros can use its input for several types. It only saw one.
-            (!is_only_for_tests && !self.is_in_own_macro(call)).then_some((call, all))
+            let is_clear = has_seen_all && !is_only_for_tests && !self.is_in_own_macro(call);
+            is_clear.then_some((call, all))
         };
         known.into_iter().filter_map(place).collect()
     }
@@ -321,6 +330,17 @@ impl Project {
         self.definitions.get(full_name).map_or(&[], Vec::as_slice)
     }
 
+    /// What `crate` can stand for.
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &str> {
+        let roots = self.roots.iter().map(String::as_str);
+        roots.chain([NO_PACKAGE])
+    }
+
+    /// Whether something in the project has this full name.
+    pub(crate) fn is_defined(&self, full_name: &str) -> bool {
+        self.definitions.contains_key(full_name) || self.cases.contains_key(full_name)
+    }
+
     /// The full name of everything in the project that has one.
     pub(crate) fn defined_names(&self) -> impl Iterator<Item = &str> {
         self.definitions.keys().map(String::as_str)
@@ -329,8 +349,16 @@ impl Project {
     /// Everything defined with a full name that ends with `wanted`, see
     /// [`Project::name_ends_with`].
     pub fn named(&self, wanted: &str) -> Vec<Place> {
-        let all = self.definitions.iter();
-        let found = all.filter(|(name, _)| self.name_ends_with(name, wanted));
+        self.all_defined(|name| self.name_ends_with(name, wanted))
+    }
+
+    /// The same for [`Project::is_surely`].
+    pub fn surely_named(&self, wanted: &str) -> Vec<Place> {
+        self.all_defined(|name| self.is_surely(name, wanted))
+    }
+
+    fn all_defined(&self, fits: impl Fn(&str) -> bool) -> Vec<Place> {
+        let found = self.definitions.iter().filter(|(name, _)| fits(name));
         found.flat_map(|(_, places)| places).copied().collect()
     }
 
@@ -464,8 +492,16 @@ impl Project {
     /// Whether one of the full names ends with `wanted`. The name in the code
     /// counts too, if a `pub use` leads from there to the real one.
     pub fn is_named(&self, at: Place, wanted: &str) -> bool {
+        self.has_name(at, wanted, |name| self.name_ends_with(name, wanted))
+    }
+
+    /// The same for [`Project::is_surely`].
+    pub fn is_surely_named(&self, at: Place, wanted: &str) -> bool {
+        self.has_name(at, wanted, |name| self.is_surely(name, wanted))
+    }
+
+    fn has_name(&self, at: Place, wanted: &str, fits: impl Fn(&str) -> bool) -> bool {
         let file = self.file(at.file);
-        let fits = |name: &str| self.name_ends_with(name, wanted);
         match file.tree.kind(at.node) {
             // Finding the type takes longer than comparing the name.
             Kind::MethodCall { method, .. } => {
@@ -485,11 +521,27 @@ impl Project {
     /// match a whole name in one of the project's own packages, or the one that a
     /// `pub use` gives it. And `std` is always the real one, also if it is called `core`.
     pub fn name_ends_with(&self, full_name: &str, wanted: &str) -> bool {
+        self.ends_with(full_name, wanted, PassedOn::is_same)
+    }
+
+    /// Like [`Project::name_ends_with`], for a name that makes code safe. If a `pub use`
+    /// gives something that name, it has to be the only thing with it, and it has to be
+    /// there always. So nobody can add another one by accident, or to get around a rule.
+    pub fn is_surely(&self, full_name: &str, wanted: &str) -> bool {
+        self.ends_with(full_name, wanted, PassedOn::is_surely_same)
+    }
+
+    fn ends_with(
+        &self,
+        full_name: &str,
+        wanted: &str,
+        is_passed_on: fn(&PassedOn, &Project, &str, &str) -> bool,
+    ) -> bool {
         let wanted = &*std_names::without_core(wanted);
         match self.own_name(full_name, wanted) {
             Some((name, wanted)) => {
                 let passed_on = || self.passed_on.get_or_init(|| PassedOn::of(self));
-                name == wanted || passed_on().is_same(full_name, wanted)
+                name == wanted || is_passed_on(passed_on(), self, full_name, wanted)
             }
             None if wanted.starts_with("std::") => std_names::is_same(full_name, wanted),
             None => match full_name.strip_suffix(wanted) {

@@ -2,8 +2,9 @@
 //! to, for any language. A program that knows the types writes them, such as
 //! `rust-analyzer scip`, `scip-typescript` or `scip-python`.
 //!
-//! Only what zeroday needs is kept: where each name is, and its symbol. A name in a
-//! function that nothing outside can see, such as a local variable, is left out.
+//! Only what zeroday needs is kept: where each name is, and its symbol. For something that
+//! nothing outside of a function can see, such as a local variable, that is only the place
+//! that defines it.
 
 mod symbol;
 mod wire;
@@ -157,7 +158,7 @@ impl Document {
 }
 
 impl Name {
-    /// `None` for a local variable, or a name with several lines.
+    /// `None` for the use of a local variable, or a name with several lines.
     fn read(bytes: &[u8], id: &mut impl FnMut(&str) -> SymbolId) -> Result<Option<Self>, Broken> {
         const DEFINITION: u64 = 1;
 
@@ -174,7 +175,12 @@ impl Name {
                 _ => {}
             }
         }
-        if symbol.is_empty() || symbol.starts_with("local ") {
+        let is_definition = roles & DEFINITION != 0;
+        if symbol.starts_with("local ") {
+            // The rest is a number that only means something in this file.
+            symbol = "local";
+        }
+        if symbol.is_empty() || symbol == "local" && !is_definition {
             return Ok(None);
         }
         let place = place.iter().map(|&number| u32::try_from(number).ok());
@@ -186,7 +192,7 @@ impl Name {
         };
         Ok(Some(Name {
             symbol: id(symbol),
-            is_definition: roles & DEFINITION != 0,
+            is_definition,
             line,
             start,
             end,
@@ -205,7 +211,12 @@ mod tests {
 
     /// An index with one name in one file.
     fn index(unit: u8, place: &[u8], symbol: &str) -> Index {
-        let name = [field(1, place), field(2, symbol.as_bytes())].concat();
+        with_role(unit, place, symbol, 0)
+    }
+
+    fn with_role(unit: u8, place: &[u8], symbol: &str, role: u8) -> Index {
+        let role = vec![3 << 3, role];
+        let name = [field(1, place), field(2, symbol.as_bytes()), role].concat();
         let document = [field(1, b"a.rs"), field(2, &name), vec![6 << 3, unit]].concat();
         Index::read(&[field(1, b""), field(2, &document)].concat()).unwrap()
     }
@@ -237,8 +248,11 @@ mod tests {
     }
 
     #[test]
-    fn local_names_are_left_out() {
+    fn local_names_have_no_symbol() {
         assert_eq!(index(1, &[1, 2, 3], "local 1").documents[0].names, []);
+        let local = with_role(1, &[1, 2, 3], "local 1", 1);
+        let name = local.documents[0].names[0];
+        assert!(name.is_definition && local.symbol(name.symbol).is_none());
         let odd = index(1, &[1, 2, 3], "odd");
         assert_eq!(odd.symbol(odd.documents[0].names[0].symbol), None);
     }

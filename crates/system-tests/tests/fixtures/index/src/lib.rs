@@ -175,6 +175,36 @@ pub fn keep(Query(p): Query<Params>, any: Any) {
     dispatch!(any, x, x.keep(&p.name));
 }
 
+// The type of a value can also be another one there.
+pub struct Table;
+
+impl Table {
+    pub fn rename(&self, text: &str) {
+        sqlx::query(text); // expect: sql-injection untriaged
+    }
+}
+
+pub struct Folder;
+
+impl Folder {
+    pub fn rename(&self, _text: &str) {}
+}
+
+#[cfg(windows)]
+fn open() -> Table {
+    Table
+}
+
+#[cfg(not(windows))]
+fn open() -> Folder {
+    Folder
+}
+
+pub fn rename(Query(p): Query<Params>) {
+    let opened = make!(open());
+    opened.rename(&p.name);
+}
+
 // This is in another file.
 pub fn put(Query(p): Query<Params>) {
     let far = make!(far::Far);

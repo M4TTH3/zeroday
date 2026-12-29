@@ -13,9 +13,10 @@ fn names() -> Vec<(usize, String, String, bool)> {
     let mut documents = index.documents.iter();
     let document = documents.find(|document| document.path == "src/lib.rs");
     let document = document.unwrap();
-    let names = document.names.iter().map(|name| {
+    let names = document.names.iter().filter_map(|name| {
         let place = document.place(name, &text, &lines).unwrap();
-        let symbol = index.symbol(name.symbol).unwrap();
+        // A local variable has none.
+        let symbol = index.symbol(name.symbol)?;
         let parts = symbol.parts.iter().map(|part| match part.kind {
             PartKind::Method => format!("{}()", part.name),
             _ => part.name.clone(),
@@ -23,7 +24,7 @@ fn names() -> Vec<(usize, String, String, bool)> {
         let parts = parts.collect::<Vec<_>>().join(" ");
         let line = text[..place.start].matches('\n').count() + 1;
         let full = format!("{} {parts}", symbol.package);
-        (line, text[place].to_owned(), full, name.is_definition)
+        Some((line, text[place].to_owned(), full, name.is_definition))
     });
     names.collect()
 }

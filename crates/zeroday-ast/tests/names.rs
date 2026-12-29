@@ -632,6 +632,8 @@ fn what_a_module_passes_on_has_two_names() {
         ("crate::far", "web::deep::far"),
         ("crate::web::far", "web::deep::far"),
         ("crate::web::deep::page", "web::page"),
+        // Only the project itself can use this one.
+        ("crate::private", "db::private"),
     ] {
         let places = project.named(wanted);
         assert_eq!(places.len(), 1, "{wanted}");
@@ -642,15 +644,63 @@ fn what_a_module_passes_on_has_two_names() {
         );
     }
     assert!(project.name_ends_with("sqlx::query", "crate::query"));
-    for wanted in [
-        "crate::load",
-        "crate::private",
-        "crate::deep",
-        "crate::Use",
-        "crate::ser",
-    ] {
+    for wanted in ["crate::load", "crate::deep", "crate::Use", "crate::ser"] {
         assert_eq!(project.named(wanted), [], "{wanted}");
     }
+}
+
+/// A second thing with a name must not make code safe.
+#[test]
+fn a_name_that_makes_code_safe_has_to_be_clear() {
+    let db = "pub fn check() {} pub struct Db; impl Db { pub fn check(&self) {} }";
+    let other = "pub fn check() {} fn hidden() {}";
+    let surely = |root: &str, wanted: &str| {
+        let files = [
+            ("src/lib.rs", root),
+            ("src/db.rs", db),
+            ("src/other.rs", other),
+        ];
+        project(&files).surely_named(wanted).len()
+    };
+    for (count, root) in [
+        (1, "mod db; mod other; pub use db::check;"),
+        (1, "mod db; mod other; pub use db::*;"),
+        // Two that can be it.
+        (0, "mod db; mod other; pub use db::check; pub use other::*;"),
+        (0, "mod db; mod other; pub use db::*; pub use other::*;"),
+        // Nobody else can use it, or it is not always there.
+        (0, "mod db; mod other; use db::check;"),
+        (0, "mod db; mod other; pub(crate) use db::check;"),
+        (0, "mod db; mod other; #[cfg(unix)] pub use db::check;"),
+        (
+            0,
+            "mod db; mod other; macro_rules! m { () => { pub use db::check; } }",
+        ),
+        // The real one counts, whatever has that name too.
+        (1, "mod db; mod other; pub use db::*; pub fn check() {}"),
+    ] {
+        assert_eq!(surely(root, "crate::check"), count, "{root}");
+    }
+    let root = "mod db; mod other; pub use db::Db; pub type Data = db::Db;";
+    assert_eq!(surely(root, "crate::Db::check"), 1);
+    assert_eq!(surely(root, "crate::Data::check"), 1);
+    assert_eq!(surely(root, "crate::db::check"), 1);
+}
+
+/// This once took minutes, and then left out names at random.
+#[test]
+fn thousands_of_modules_can_pass_on_everything() {
+    let mut root = "pub mod db; pub use db::run;".to_owned();
+    for number in 0..3_000 {
+        root += &format!("pub mod m{number} {{ pub use super::*; }} pub use m{number}::*;");
+    }
+    let files = [("src/lib.rs", &*root), ("src/db.rs", "pub fn run() {}")];
+    let start = std::time::Instant::now();
+    let project = project(&files);
+    for wanted in ["crate::run", "crate::m2999::run", "crate::m7::run"] {
+        assert_eq!(project.named(wanted).len(), 1, "{wanted}");
+    }
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
 
 #[test]
