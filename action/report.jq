@@ -2,10 +2,12 @@
 # the page of the run ("summary"), or into "passed" or "failed" ("result").
 
 # Text from the scanned code must not look like a command or like Markdown.
-# Some letters turn the text after them around.
-def plain: gsub("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; "?");
+# Nobody sees some letters, and a few of those turn the text after them around.
+def plain: gsub("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]"; "?");
 def for_log: plain | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
 def for_setting: for_log | gsub(":"; "%3A") | gsub(","; "%2C");
+# GitHub makes a link out of a name such as www.example.com, but not in code.
+def as_code: plain | gsub("[`\\s]+"; " ") | "`\(.)`";
 def for_table: plain | gsub("\\s+"; " ") | gsub("(?<sign>[^\\w\\s./-]|_)"; "\\\(.sign)");
 
 # The one in an issue starts at the scanned folder.
@@ -51,6 +53,6 @@ $manifest[0].new_since as $since
     else empty end),
     ($manifest[0].problems | if length > 0 then
       "\n**Not everything could be checked:**\n",
-      list(20; "- \("\(.path) \(.what)" | for_table)")
+      list(20; "- \(.path | as_code) \(.what | for_table)")
     else empty end)
   end

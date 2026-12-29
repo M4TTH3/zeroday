@@ -102,8 +102,7 @@ pub fn list(mut items: Vec<String>) -> String {
 pub fn printable(text: &str) -> String {
     let mut result = String::new();
     for letter in text.chars() {
-        // Some letters turn the text after them around.
-        let is_odd = letter.is_control() || is_a_direction(letter);
+        let is_odd = letter.is_control() || is_hidden(letter);
         match is_odd && letter != '\n' {
             true => result.extend(letter.escape_default()),
             false => result.push(letter),
@@ -112,8 +111,10 @@ pub fn printable(text: &str) -> String {
     result
 }
 
-fn is_a_direction(letter: char) -> bool {
-    matches!(letter, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// Letters that nobody sees. Some of them turn the text after them around. The action has
+/// the same list.
+fn is_hidden(letter: char) -> bool {
+    matches!(letter, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 /// The same for a text that has to stay on one line, such as a file name.
@@ -162,5 +163,9 @@ mod tests {
         assert_eq!(one_line("a\n::error"), "a\\n::error");
         // The end of this would come first on the screen.
         assert_eq!(printable("a\u{202e}sr.b"), "a\\u{202e}sr.b");
+        assert_eq!(
+            printable("a\u{200b}b, größe 日本"),
+            "a\\u{200b}b, größe 日本"
+        );
     }
 }
