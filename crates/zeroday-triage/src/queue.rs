@@ -154,8 +154,8 @@ mod tests {
                 false => Ok(Reply {
                     answers: Answers::from([("q".into(), 1.0)]),
                     cost: Cost {
-                        tokens: 10,
-                        dollars: 0.25,
+                        tokens: Some(10),
+                        dollars: Some(0.25),
                     },
                 }),
             }
@@ -182,7 +182,10 @@ mod tests {
         let asked = ask_all(Ok(&judge), &Cache::none(), &requests);
         assert_eq!(asked.answers.iter().flatten().count(), 3);
         assert_eq!((asked.sent, judge.asked.into_inner()), (2, 2));
-        assert_eq!((asked.cost.tokens, asked.cost.dollars), (20, 0.5));
+        assert_eq!(
+            (asked.cost.tokens, asked.cost.dollars),
+            (Some(20), Some(0.5))
+        );
     }
 
     #[test]

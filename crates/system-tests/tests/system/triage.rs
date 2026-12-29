@@ -177,7 +177,7 @@ fn same_code_is_not_asked_again() {
     let second = test.scan();
     assert_eq!(second.issues(), issues);
     assert_eq!(test.jev_requests().len(), 1);
-    let expected = json!({ "asked": 0, "saved": 1, "tokens": 0, "dollars": 0.0 });
+    let expected = json!({ "asked": 0, "saved": 1 });
     assert_eq!(second.manifest()["questions"], expected);
     let line = "Questions for the AI model: 0 asked, 1 already answered\n";
     assert!(second.stdout.contains(line), "{}", second.stdout);

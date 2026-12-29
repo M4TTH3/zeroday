@@ -1,10 +1,10 @@
 //! Finds places that many issues share. One look there can settle all of them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
-use crate::issue::{Issue, RouteStep};
+use crate::issue::Issue;
 
 /// With fewer issues than this, nobody needs help to see what they share.
 const MIN_ISSUES: usize = 3;
@@ -38,47 +38,52 @@ pub fn groups(issues: &[Issue]) -> Vec<Group> {
     groups
 }
 
-fn of_one_rule(mut rest: Vec<&Issue>) -> Vec<Group> {
+fn of_one_rule(issues: Vec<&Issue>) -> Vec<Group> {
+    // Comparing numbers is a lot faster than comparing code.
+    let mut numbers = HashMap::new();
+    let mut routes: Vec<Vec<usize>> = Vec::new();
+    for issue in &issues {
+        let places = issue.route.iter().map(|step| {
+            let next = numbers.len();
+            let place = (&step.path, step.line, &step.code);
+            *numbers.entry(place).or_insert(next)
+        });
+        routes.push(places.collect());
+    }
+    let mut rest: Vec<usize> = (0..issues.len()).collect();
     let mut groups = Vec::new();
     while groups.len() < MAX_GROUPS {
-        let mut counts: HashMap<_, usize> = HashMap::new();
-        for issue in &rest {
+        let mut counts = vec![0; numbers.len()];
+        for &issue in &rest {
             // A route can go through a step twice.
-            let mut steps: Vec<_> = issue.route.iter().map(place).collect();
-            steps.sort_unstable();
-            steps.dedup();
-            for step in steps {
-                *counts.entry(step).or_default() += 1;
-            }
+            let steps: BTreeSet<usize> = routes[issue].iter().copied().collect();
+            steps.into_iter().for_each(|step| counts[step] += 1);
         }
-        let most = counts.values().copied().max().unwrap_or_default();
+        let most = counts.iter().copied().max().unwrap_or_default();
         if most < MIN_ISSUES {
             break;
         }
-        let is_shared = |step: &&RouteStep| counts[&place(step)] == most;
-        let mut steps = rest.iter().flat_map(|issue| {
-            let shared = issue.route.iter().rfind(is_shared);
-            shared.map(|step| (issue.rule, step))
+        let mut shared = rest.iter().filter_map(|&issue| {
+            let last = routes[issue].iter().rposition(|&step| counts[step] == most);
+            last.map(|last| (issue, last))
         });
-        let Some((rule, step)) = steps.next() else {
+        let Some((issue, last)) = shared.next() else {
             break;
         };
-        let shares_it = |issue: &&Issue| issue.route.iter().any(|s| place(s) == place(step));
+        let place = routes[issue][last];
+        let shares_it = |&issue: &usize| routes[issue].contains(&place);
         let (inside, outside): (Vec<_>, Vec<_>) = rest.iter().copied().partition(shares_it);
+        let step = &issues[issue].route[last];
         groups.push(Group {
-            rule,
+            rule: issues[issue].rule,
             path: step.path.clone(),
             line: step.line,
             code: step.code.clone(),
-            issues: inside.iter().map(|issue| issue.id.clone()).collect(),
+            issues: inside.iter().map(|&n| issues[n].id.clone()).collect(),
         });
         rest = outside;
     }
     groups
-}
-
-fn place(step: &RouteStep) -> (&str, usize, &str) {
-    (&step.path, step.line, &step.code)
 }
 
 #[cfg(test)]
@@ -86,6 +91,7 @@ mod tests {
     use zeroday_triage::{Answers, Status};
 
     use super::*;
+    use crate::issue::RouteStep;
     use crate::seen::Seen;
 
     /// An issue whose route goes through these lines.

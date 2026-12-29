@@ -102,12 +102,18 @@ pub fn list(mut items: Vec<String>) -> String {
 pub fn printable(text: &str) -> String {
     let mut result = String::new();
     for letter in text.chars() {
-        match letter.is_control() && letter != '\n' {
+        // Some letters turn the text after them around.
+        let is_odd = letter.is_control() || is_a_direction(letter);
+        match is_odd && letter != '\n' {
             true => result.extend(letter.escape_default()),
             false => result.push(letter),
         }
     }
     result
+}
+
+fn is_a_direction(letter: char) -> bool {
+    matches!(letter, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The same for a text that has to stay on one line, such as a file name.
@@ -154,5 +160,7 @@ mod tests {
     fn control_letters_are_made_visible() {
         assert_eq!(printable("a\u{1b}[2Jé\n"), "a\\u{1b}[2Jé\n");
         assert_eq!(one_line("a\n::error"), "a\\n::error");
+        // The end of this would come first on the screen.
+        assert_eq!(printable("a\u{202e}sr.b"), "a\\u{202e}sr.b");
     }
 }

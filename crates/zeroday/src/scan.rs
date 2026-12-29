@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use zeroday_scip::Index;
 use zeroday_sdk::{Finding, Notes, Sources, Trust};
-use zeroday_triage::{Case, Status, Triage, Triaged};
+use zeroday_triage::{Case, Cost, Status, Triage, Triaged};
 
-use crate::group::{Group, groups};
+use crate::group::Group;
 use crate::index::Used;
 use crate::issue::{Issue, Opinion, give_ids};
 use crate::load::{Loaded, PlainTexts, load};
@@ -27,7 +27,8 @@ pub struct Report {
     /// Whether settings that can hide a bug were ignored.
     pub strict: bool,
     pub issues: Vec<Issue>,
-    /// Places that many of the issues share.
+    /// Places that many of the issues share. Empty until the status of each issue is
+    /// clear, which a comparison can change.
     pub groups: Vec<Group>,
     pub problems: Vec<Problem>,
     /// Findings that were left out because they are in test code.
@@ -59,19 +60,12 @@ pub struct Questions {
     pub asked: usize,
     /// Answered from the cache, which is free.
     pub saved: usize,
-    /// How much text the model read and wrote.
-    pub tokens: u64,
-    /// What that cost.
-    #[serde(serialize_with = "rounded")]
-    pub dollars: f64,
+    /// What the answers of the model took.
+    #[serde(flatten)]
+    pub cost: Cost,
     /// Why some have no answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
-}
-
-/// The sum can differ in the last digits, because answers come back in any order.
-fn rounded<S: Serializer>(dollars: &f64, to: S) -> Result<S::Ok, S::Error> {
-    to.serialize_f64((dollars * 1e6).round() / 1e6)
 }
 
 /// The settings of one rule.
@@ -84,6 +78,13 @@ pub struct RuleInfo {
     /// Its dataflow settings that can hide a bug.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     settings: BTreeSet<String>,
+    /// How many files it may not report anything in.
+    #[serde(skip_serializing_if = "is_zero")]
+    files_left_out: usize,
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -116,6 +117,7 @@ impl RuleInfo {
             id: rule.id,
             triage: (!asked.is_empty() || !rule.examples.is_empty()).then(triage),
             settings: notes.settings.clone(),
+            files_left_out: notes.files_left_out,
         }
     }
 
@@ -235,7 +237,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
         index,
         lines_scanned,
         strict: options.strict,
-        groups: groups(&issues),
+        groups: Vec::new(),
         issues,
         problems,
         skipped_in_tests: outcome.skipped_in_tests,
@@ -243,8 +245,7 @@ pub fn scan(source: &dyn Source, rules: &[Rule], options: &Options) -> Result<Re
         questions: Questions {
             asked: triaged.asked,
             saved: triaged.from_cache,
-            tokens: triaged.cost.tokens,
-            dollars: triaged.cost.dollars,
+            cost: triaged.cost,
             failure: triaged.failure,
         },
         rules: infos,

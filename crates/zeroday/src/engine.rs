@@ -53,8 +53,9 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome 
             with_tests,
         });
         let cx = ProjectCx::new(sources, &run, rule.plugin);
-        let files = cx.files().filter(|file| rule.covers(file.path()));
-        let files: Vec<FileCx> = files.collect();
+        let all = cx.files();
+        let (files, left_out): (Vec<FileCx>, Vec<FileCx>) =
+            all.partition(|file| rule.covers(file.path()));
         let mut runs: Vec<Run> = files
             .par_iter()
             .map(|file| {
@@ -68,7 +69,10 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, is_strict: bool) -> Outcome 
         }));
         let paths = cx.checked_paths(with_tests);
         let covers_nothing = !paths.is_empty() && !paths.iter().any(|path| rule.covers(path));
-        run.note(|notes| notes.covers_nothing = covers_nothing);
+        run.note(|notes| {
+            notes.covers_nothing = covers_nothing;
+            notes.files_left_out = left_out.len();
+        });
         outcome.notes.push(run.take());
 
         let crashed = runs.iter().filter(|run| run.crash.is_some()).count();

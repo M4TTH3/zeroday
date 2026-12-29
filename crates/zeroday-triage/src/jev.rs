@@ -182,7 +182,10 @@ mod tests {
         let (reply, _) = ask(&[(200, GOOD)]);
         let reply = reply.unwrap();
         assert_eq!(reply.answers, Answers::from([("a".into(), 0.9)]));
-        assert_eq!((reply.cost.tokens, reply.cost.dollars), (320, 0.5));
+        assert_eq!(
+            (reply.cost.tokens, reply.cost.dollars),
+            (Some(320), Some(0.5))
+        );
     }
 
     #[test]

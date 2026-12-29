@@ -123,6 +123,9 @@ fn settings_that_leave_nothing_are_a_problem() {
         .file("docs/a.md", "DROP");
     let scan = test.scan();
     assert_eq!(scan.ids().len(), 1, "only the rule that looks at text");
+    let rules = scan.manifest()["rules"].clone();
+    let left_out = |rule: usize| rules[rule]["files_left_out"].clone();
+    assert_eq!([left_out(0), left_out(1)], [1, 1], "{rules}");
     assert_eq!(
         scan.problems(),
         [

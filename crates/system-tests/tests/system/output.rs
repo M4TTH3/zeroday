@@ -262,3 +262,24 @@ fn clean(name: &str) -> String {{ name.trim().to_owned() }}
     assert_eq!(scan.manifest()["groups"], json!([]));
     assert!(!scan.stdout.contains("go through"), "{}", scan.stdout);
 }
+
+/// A comment only counts once it is approved, so a comparison can open issues again.
+#[test]
+fn reopened_issues_are_in_a_group() {
+    let query = "// zeroday: allow(sql-injection) the names are ours
+sqlx::query(&p.name).execute(&db).await;\n";
+    let code = format!(
+        "async fn f(Query(p): Query<P>, db: Db) {{\n{}}}\n",
+        query.repeat(3)
+    );
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/other.rs", "");
+    test.commit("before");
+    test.write("src/lib.rs", &code);
+    assert_eq!(test.scan().manifest()["groups"], json!([]));
+    let scan = test.scan_with(&["--approved-in", "before"]);
+    assert_eq!(scan.manifest()["counts"]["ignored"], 0);
+    let issues = scan.manifest()["groups"][0]["issues"].clone();
+    assert_eq!(issues.as_array().map(Vec::len), Some(3));
+}

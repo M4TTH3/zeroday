@@ -14,6 +14,7 @@ use zeroday_triage::Status;
 use crate::compare::{Commits, compare};
 use crate::files::{self, Folder};
 use crate::git::{self, Commit};
+use crate::group::groups;
 use crate::output::OutputFolder;
 use crate::problem::{one_line, printable};
 use crate::questions::{self, Tried};
@@ -322,13 +323,14 @@ fn scan_folder(
         let report = scan::scan(&source, rules, options);
         let mut report = report.with_context(|| format!("cannot scan {}", root.display()))?;
         compare(&mut report, commits, rules, options);
+        report.groups = groups(&report.issues);
         Ok::<_, anyhow::Error>(report)
     })?;
     output.write(&report, &git::prefix_of(root))?;
     Ok(report)
 }
 
-/// The groups to print. The manifest has all of them.
+/// The groups to print. The manifest has more.
 const MAX_GROUPS: usize = 3;
 
 fn print_summary(
@@ -372,7 +374,7 @@ fn print_summary(
             to,
             "Questions for the AI model: {} asked{}, {} already answered",
             questions.asked,
-            price(questions.dollars),
+            price(questions.cost.dollars),
             questions.saved
         )?;
     }
@@ -397,12 +399,12 @@ fn print_summary(
     Ok(())
 }
 
-fn price(dollars: f64) -> String {
-    match dollars {
+fn price(dollars: Option<f64>) -> String {
+    match dollars.unwrap_or_default() {
         // The service did not say, or it was free.
         0.0 => String::new(),
         ..0.0001 => " for less than $0.0001".to_owned(),
-        _ => format!(" for ${dollars:.4}"),
+        dollars => format!(" for ${dollars:.4}"),
     }
 }
 
@@ -433,9 +435,9 @@ mod tests {
 
     #[test]
     fn small_prices_are_not_zero() {
-        assert_eq!(price(0.0), "");
-        assert_eq!(price(0.000_006), " for less than $0.0001");
-        assert_eq!(price(0.01234), " for $0.0123");
+        assert_eq!(price(None), "");
+        assert_eq!(price(Some(0.000_006)), " for less than $0.0001");
+        assert_eq!(price(Some(0.01234)), " for $0.0123");
     }
 
     #[test]

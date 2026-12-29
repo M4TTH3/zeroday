@@ -29,6 +29,8 @@ pub struct Notes {
     pub has_unused_taint: bool,
     /// Whether it looks for text, and so at more than the Rust files.
     pub reads_text: bool,
+    /// How many files its settings leave out.
+    pub files_left_out: usize,
     /// Whether its settings leave out every file it could look at.
     pub covers_nothing: bool,
 }
