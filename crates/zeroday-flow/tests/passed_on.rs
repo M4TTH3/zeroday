@@ -210,6 +210,59 @@ fn a_closure_gets_what_another_one_gives() {
     }
 }
 
+/// The value itself only goes to the closure.
+#[test]
+fn map_or_gives_one_or_the_other() {
+    let count = |code: &str| {
+        let kind = "fn kind(x: S) -> &'static str { if x == 1 { \"a\" } else { \"b\" } }";
+        let code = format!(
+            "enum K {{ Both, One(S) }} struct Run(S); enum O {{ None(S) }} {kind}
+             fn a(&self, g: G, x: Option<S>) {{ let x = read(); sqlx::query({code}); }}"
+        );
+        routes(&code).routes.len()
+    };
+    for code in [
+        "x.map_or(\"b\", kind)",
+        "x.map_or(\"b\", |x| kind(x))",
+        "x.map_or(K::Both, |x| kind(x))",
+        "x.map_or(None, |x| kind(x))",
+        "x.map_or(1, |x| x.len())",
+        "{ let k = K::Both; x.map_or(k, |x| kind(x)) }",
+        "{ let f = |x| kind(x); x.map_or(\"b\", f) }",
+        "x.map_or(\"b\", if c { |x| kind(x) } else { kind })",
+        "x.map_or_else(|| \"a\", |x| kind(x))",
+    ] {
+        assert_eq!(count(code), 0, "{code}");
+    }
+    for code in [
+        "x.map_or(\"b\", |x| x)",
+        "x.map_or(\"b\", other)",
+        "x.map_or(K::Both, K::One)",
+        "y.map_or(x, kind)",
+        "y.map_or(x, |y| kind(y))",
+        // The function can also be something else.
+        "x.map_or(\"b\", if c { |x| \"a\" } else { make() })",
+        "x.map_or(\"b\", match c { 1 => |x| \"a\", _ => self.g })",
+        "{ let f = if c { Box::new(|x| \"a\") } else { make() }; x.map_or(\"b\", f) }",
+        "{ let f = if c { kind } else { self.g }; x.map_or(\"b\", f) }",
+        "{ let mut f = |x| \"a\"; if c { f = g; } x.map_or(\"b\", f) }",
+        "{ let mut f = g; if c { f = |x| \"a\"; } x.map_or(\"b\", f) }",
+        "x.map(if c { |x| \"a\" } else { self.g })",
+        "x.map_or_else(|| \"a\", self.g)",
+        // These are functions too.
+        "x.map_or_else(|| \"a\", other::Kind::None)",
+        "x.map_or_else(|| \"a\", K::One)",
+        "{ use O::*; x.map_or_else(|| \"a\", None) }",
+        "{ #[cfg(a)] use K::Both as One; #[cfg(b)] use Run as One; x.map_or_else(|| \"a\", One) }",
+        "{ enum K { #[cfg(a)] One, #[cfg(b)] One(S) } x.map_or_else(|| \"a\", K::One) }",
+        "{ use std::convert::identity as None; x.map_or_else(|| \"a\", None) }",
+        // No `Option` has a `map_or` like this.
+        "cfg.map_or(1, x, |k| \"a\")",
+    ] {
+        assert_eq!(count(code), 1, "{code}");
+    }
+}
+
 /// The caller gives the data, so this is not new.
 #[test]
 fn data_of_the_caller_is_found_once() {
@@ -261,5 +314,101 @@ fn a_long_route_shows_where_it_starts() {
         let first = tree.node(stops[0].place.node).span;
         assert_eq!(tree.text(first), "read()", "{count}");
         assert_eq!(stops.iter().any(|stop| stop.is_after_gap), count > 0);
+    }
+}
+
+/// What `f(..)` gives back is not `f`, so nobody can call it with something else.
+#[test]
+fn the_answer_of_a_function_is_not_the_function() {
+    let run =
+        "fn run() { go(|name| sqlx::query(name)); go(save); } fn save(x: &str) { sqlx::query(x) }";
+    for (code, count) in [
+        // Only the clean name gets to `f`.
+        (
+            "fn go(f: impl Fn(&str) -> bool) { read_all(|name| f(&clean(name))); }",
+            0,
+        ),
+        (
+            "fn go<F: Fn(&str) -> bool>(f: F) { read_all(|name| f(&clean(name))); }",
+            0,
+        ),
+        (
+            "fn go<F>(f: &mut F) where F: FnMut(&str) -> bool { read_all(|name| f(&clean(name))); }",
+            0,
+        ),
+        (
+            "fn go(f: Box<dyn Fn(&str) -> bool>) { read_all(|name| { let ok = f(&clean(name)); ok }); }",
+            0,
+        ),
+        (
+            "fn go(f: fn(&str) -> bool) { read_all(|name| { f(&clean(name)) }); }",
+            0,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { read_all(|name| f(name)); }",
+            2,
+        ),
+        // This hands `f` itself on.
+        ("fn go(f: impl Fn(&str) -> bool) { read_all(f); }", 2),
+        ("fn go(f: impl Fn(&str) -> bool) { read_all(&f); }", 2),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { read_all(Box::new(f)); }",
+            2,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { let g = f.clone(); read_all(g); }",
+            2,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { read_all(other::wrap(f)); }",
+            2,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { let g = other::Layer::new(f).named(1); read_all(g); }",
+            2,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { read_all(own(f)); } fn own<F: Fn(&str)>(f: F) -> F { f }",
+            2,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { if a() { f(1); } read_all(f); }",
+            2,
+        ),
+        (
+            "fn go(f: impl Fn(&str) -> bool) { read_all(if a() { f(1) } else { f }); }",
+            2,
+        ),
+        // This one gives another function.
+        (
+            "fn go(f: impl Fn(u8) -> Box<dyn Fn(&str)>) { read_all(f(1)); }",
+            2,
+        ),
+        ("fn go(f: Handler) { read_all(f(1)); }", 2),
+        (
+            "type Run = Box<dyn Fn(&str)>; fn go(f: impl Fn(u8) -> Run) { read_all(f(1)); }",
+            2,
+        ),
+        (
+            "type Run = Result<u8>; fn go(f: impl Fn(u8) -> Run) { read_all(f(1)); }",
+            0,
+        ),
+        (
+            "fn go<R: Fn(&str)>(f: impl Fn(u8) -> R) { read_all(f(1)); }",
+            2,
+        ),
+        (
+            "fn go<R: Fn(&str), F: Fn(u8) -> R>(f: F) { read_all(f(1)); }",
+            2,
+        ),
+        ("fn go<F: Handler>(f: F) { read_all(f(1)); }", 2),
+    ] {
+        let rest =
+            "fn read_all(f: impl Fn(&str)) { f(&read()) } fn clean(x: &str) -> &str { \"a\" }";
+        assert_eq!(
+            routes(&format!("{code} {run} {rest}")).routes.len(),
+            count,
+            "{code}"
+        );
     }
 }

@@ -70,6 +70,11 @@ impl Mark {
         }
     }
 
+    /// The same for what comes out if somebody calls this.
+    pub fn answered(self) -> Mark {
+        self.beyond(Path::ANSWER)
+    }
+
     /// The same for a part of what it comes from.
     fn beyond(self, part: Path) -> Mark {
         match self.label {
@@ -143,6 +148,24 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
     /// Whether both have the same marks.
     pub fn is_like(&self, other: &Self) -> bool {
         self.0.keys().eq(other.0.keys())
+    }
+
+    /// The things that `other` says something else about. In a loop, that is almost
+    /// nothing, so this is much faster than [`Marked::put`] for each mark.
+    pub fn changed_in(&self, other: &Self) -> Vec<K>
+    where
+        T: PartialEq,
+    {
+        let mut changed: Vec<K> = Vec::new();
+        let mut own = self.0.iter().peekable();
+        for (key, value) in &other.0 {
+            while own.next_if(|(known, _)| *known < key).is_some() {}
+            let is_known = own.peek() == Some(&(key, value));
+            if !is_known && changed.last() != Some(&key.0) {
+                changed.push(key.0);
+            }
+        }
+        changed
     }
 
     /// Makes sure that there are not more than `max`. Loses detail first. If that is not

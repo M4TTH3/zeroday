@@ -58,6 +58,7 @@ impl Graph {
             exits: Vec::new(),
             closures: HashMap::new(),
             functions: HashMap::new(),
+            unclear: HashSet::new(),
             late: Some(Vec::new()),
             other_branches: None,
             values: 0,
@@ -189,6 +190,8 @@ struct Builder<'a> {
     closures: HashMap<Var, Vec<NodeId>>,
     /// The functions a variable can be, as in `let run = sqlx::query`.
     functions: HashMap<Var, Vec<NodeId>>,
+    /// The variables that can also hold something else, which we cannot read.
+    unclear: HashSet<Var>,
     /// Code that may run after what comes below it. `None` while we put that code
     /// where it is run.
     late: Option<Vec<Late<'a>>>,
@@ -853,8 +856,12 @@ impl<'a> Builder<'a> {
             closures,
             functions,
             is_all,
+            is_unclear,
             ..
         } = self.passed(code);
+        if is_unclear {
+            self.unclear.insert(var);
+        }
         let add = |all: &mut HashMap<Var, Vec<NodeId>>, new: Vec<NodeId>| {
             let known = all.entry(var).or_default();
             for code in new {
@@ -892,6 +899,7 @@ impl<'a> Builder<'a> {
             count += 1;
             if count > MAX_NODES {
                 passed.is_all = false;
+                passed.is_unclear = true;
                 break;
             }
             match self.tree.kind(code) {
@@ -929,21 +937,27 @@ impl<'a> Builder<'a> {
                         let closures = self.closures.get(&var);
                         let functions = self.functions.get(&var);
                         passed.is_all &= closures.is_some() && functions.is_none();
+                        passed.is_unclear |= closures.is_none() && functions.is_none();
+                        passed.is_unclear |= self.unclear.contains(&var);
                         passed.closures.extend(closures.into_iter().flatten());
                         passed.functions.extend(functions.into_iter().flatten());
                         passed.of.push(var);
                     }
                     None => {
                         passed.is_all = false;
-                        let has_name = !self.file.names.globals(code).is_empty();
+                        let names = self.file.names.globals(code);
                         let name = self.tree.kind(code).name();
                         let name = name.map_or("", |name| self.text(name));
-                        if has_name && !library::is_constant(name) {
+                        if !names.is_empty() && !library::is_plain_value(self.project, name, names)
+                        {
                             passed.functions.push(code);
                         }
                     }
                 },
-                _ => passed.is_all = false,
+                _ => {
+                    passed.is_all = false;
+                    passed.is_unclear = true;
+                }
             }
         }
         passed
@@ -1034,6 +1048,7 @@ impl<'a> Builder<'a> {
             to,
             args: vec![value],
             closures: Vec::new(),
+            is_unclear: false,
             changes: Vec::new(),
             shared: Vec::new(),
             functions: Vec::new(),
@@ -1092,6 +1107,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Unary { op, value } => match (self.text(*op), self.same(node, *value)) {
                 ("!", Value::Fixed(known)) => Value::Fixed(known.map(|known| !known)),
+                ("!", value) => self.made_of(node, vec![value]),
                 ("*", pointed) => self.unless_changing(*value, pointed),
                 (_, value) => value,
             },
@@ -1131,7 +1147,12 @@ impl<'a> Builder<'a> {
                 self.make(node, parts)
             }
             Kind::Call { callee, args } => self.call(node, *callee, args),
-            Kind::MethodCall { receiver, args, .. } => self.method_call(node, *receiver, args),
+            Kind::MethodCall { receiver, args, .. } => match args[..] {
+                [value] if self.is_like_if(node, *receiver, value) => {
+                    self.if_then(node, *receiver, value)
+                }
+                _ => self.method_call(node, *receiver, args),
+            },
             Kind::Macro { path, args } => self.macro_call(node, *path, args),
             Kind::Closure { body, .. } => {
                 // Nobody calls it here, so nothing is known about its inputs.
@@ -1511,6 +1532,13 @@ impl<'a> Builder<'a> {
             Some(Value::In(var, ..)) => self.functions.get(&var).cloned().unwrap_or_default(),
             _ => Vec::new(),
         };
+        // Most arguments are no functions at all, such as the first one of `map_or`.
+        let is_function = |passed: &Passed| {
+            let has_none = passed.closures.is_empty() && passed.functions.is_empty();
+            !has_none || self.name_of(node) == Some("map_or_else")
+        };
+        let mut arguments = passed.iter().skip(usize::from(has_receiver));
+        let is_unclear = arguments.any(|passed| passed.is_unclear && is_function(passed));
         let functions = passed.into_iter().map(|passed| passed.functions);
         let functions = functions.chain([called]).enumerate();
         let functions =
@@ -1524,6 +1552,7 @@ impl<'a> Builder<'a> {
             to,
             args: values,
             closures,
+            is_unclear,
             changes,
             shared,
             functions,
@@ -2060,6 +2089,47 @@ impl<'a> Builder<'a> {
         Value::In(result, node, Path::WHOLE)
     }
 
+    /// Whether this is `check.then(|| value)` or `check.then_some(value)`.
+    fn is_like_if(&self, call: NodeId, check: NodeId, value: NodeId) -> bool {
+        let ty = self.project.type_of(self.place(check));
+        if ty.is_some_and(|ty| ty.name != "bool") {
+            return false;
+        }
+        // The project can have a method with the same name.
+        let is_from_rust = |id| {
+            let name = self.name_of(id);
+            name.is_some_and(|name| self.project.named(name).is_empty())
+        };
+        let is_it = match (self.name_of(call), self.tree.kind(value)) {
+            (Some("then"), Kind::Closure { params, .. }) => params.is_empty(),
+            // Rust works the value out before it looks at the check, so nothing in there can
+            // do harm.
+            (Some("then_some"), _) => self.tree.inside(value).all(|id| match self.tree.kind(id) {
+                Kind::MethodCall { .. } => {
+                    self.name_of(id).is_some_and(library::only_shows) && is_from_rust(id)
+                }
+                Kind::Path { .. } | Kind::Field { .. } | Kind::Borrow { .. } => true,
+                kind => matches!(kind, Kind::Literal(_)),
+            }),
+            _ => false,
+        };
+        is_it && is_from_rust(call)
+    }
+
+    fn if_then(&mut self, node: NodeId, condition: NodeId, then: NodeId) -> Value {
+        let result = self.new_value();
+        let after = self.new_block();
+        self.condition(condition, after);
+        let values = match self.tree.kind(then) {
+            Kind::Closure { .. } => self.run_closures(&[], &[then], None, |_, _| None),
+            _ => vec![self.value(then)],
+        };
+        self.set(then, result, values);
+        self.go(after, None);
+        self.current = after;
+        Value::In(result, node, Path::WHOLE)
+    }
+
     fn match_arms(&mut self, node: NodeId, on: NodeId, arms: &[NodeId]) -> Value {
         let value = self.value(on);
         let result = self.new_value();
@@ -2295,6 +2365,8 @@ struct Passed {
     functions: Vec<NodeId>,
     /// Whether it can only be one of these closures.
     is_all: bool,
+    /// Whether it can be something else than these closures and functions.
+    is_unclear: bool,
     /// Whether there is no other code to run, as in `Box::new(|x| x + 1)`.
     is_plain: bool,
 }

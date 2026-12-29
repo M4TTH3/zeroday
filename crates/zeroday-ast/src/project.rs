@@ -406,6 +406,17 @@ impl Project {
         self.cases.get(full_name).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether this is a case of an enum with nothing in it, such as `Shape::Empty`. So it
+    /// is a value, and not a function that makes one.
+    pub fn is_empty_case(&self, full_name: &str) -> bool {
+        let cases = self.cases(full_name);
+        let is_empty = |at: &Place| {
+            let code = self.file(at.file).tree.kind(at.node);
+            matches!(code, Kind::Variant { parts, .. } if parts.is_empty())
+        };
+        !cases.is_empty() && cases.iter().all(is_empty)
+    }
+
     /// Every `macro_rules` in the project with this name.
     pub fn macros(&self, name: &str) -> &[Place] {
         self.macros.get(name).map_or(&[], Vec::as_slice)

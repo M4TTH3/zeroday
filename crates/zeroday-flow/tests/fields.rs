@@ -202,6 +202,21 @@ fn a_type_inside_can_have_the_same_fields() {
     ]);
 }
 
+/// `id` is also in a type without a `name`, so only the type tells them apart.
+#[test]
+fn a_default_has_the_fields_of_its_type() {
+    let code = |body: &str| {
+        format!(
+            "#[derive(Default)] struct Page {{ name: String, id: String }}
+            struct Row {{ id: String, size: u8 }} f {{ {body} }}"
+        )
+    };
+    let read_other = "let mut a = Page::default(); a.id = p.name; sqlx::query(&a.name);";
+    let read_same = "let mut a = Page::default(); a.id = p.name; sqlx::query(&a.id);";
+    none_are_found(&[&code(read_other)]);
+    all_are_found(&[&code(read_same)]);
+}
+
 #[test]
 fn fields_of_a_union_are_the_same_place() {
     let body = "let mut s = Same { text: x() }; s.text = p.name; sqlx::query(&s.bytes);";

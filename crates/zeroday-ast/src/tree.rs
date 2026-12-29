@@ -242,6 +242,18 @@ impl Tree {
         name.is_some_and(|name| self.text(name) == "self")
     }
 
+    /// Whether this is a function that takes `self`.
+    pub fn is_method(&self, function: NodeId) -> bool {
+        let first = match self.kind(function) {
+            Kind::Function { params, .. } => params.first(),
+            _ => None,
+        };
+        first.is_some_and(|&first| match self.kind(first) {
+            Kind::Param { pattern, .. } => self.is_self_name(*pattern),
+            _ => false,
+        })
+    }
+
     /// The first byte of each line.
     pub fn line_starts(&self) -> &[u32] {
         &self.line_starts

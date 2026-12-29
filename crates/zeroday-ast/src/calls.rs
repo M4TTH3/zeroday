@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::circles::groups;
 use crate::project::{File, Place, Project};
-use crate::{Kind, NodeId};
+use crate::{Kind, NodeId, Tree};
 
 pub use leads::Leads;
 
@@ -97,6 +97,13 @@ impl Function {
             (place, call.found.sure())
         })
     }
+}
+
+/// Whether something is not always there in its file, such as the methods in a
+/// `#[cfg(windows)] impl User`.
+fn is_conditional(tree: &Tree, node: NodeId) -> bool {
+    let mut nodes = std::iter::once(node).chain(tree.around(node));
+    nodes.any(|id| tree.is_conditional(id))
 }
 
 /// Whether a method is one that the project adds to types of others, as in
@@ -315,10 +322,6 @@ impl Calls {
                         place,
                         calls: Vec::new(),
                     });
-                    let is_self = |&first: &NodeId| match file.tree.kind(first) {
-                        Kind::Param { pattern, .. } => file.tree.is_self_name(*pattern),
-                        _ => false,
-                    };
                     let parent = file.tree.node(node).parent;
                     if let Some(Kind::Impl {
                         interface: Some(interface),
@@ -331,7 +334,7 @@ impl Calls {
                             same.push(number);
                         }
                     }
-                    if params.first().is_some_and(is_self) {
+                    if file.tree.is_method(node) {
                         let name = file.tree.text(*name);
                         let same = methods.by_name.entry(name).or_default();
                         let key = (homes(project, file, node), count(file, &params[1..]));
@@ -421,14 +424,10 @@ impl Calls {
             // There can be another one for `#[cfg(windows)]`.
             let names = file.names.globals(known.node).iter();
             let twins = names.flat_map(|name| project.defined(name));
-            let is_conditional = |place: &&Place| {
-                let file = project.file(place.file);
-                let mut around = std::iter::once(place.node).chain(file.tree.around(place.node));
-                file.is_conditional || around.any(|id| file.tree.is_conditional(id))
-            };
-            let twins = twins
-                .filter(|&&place| place != known)
-                .filter(is_conditional);
+            let twins = twins.filter(|&&at| {
+                let file = project.file(at.file);
+                at != known && (file.is_conditional || is_conditional(&file.tree, at.node))
+            });
             all.extend(twins.filter_map(|place| self.numbers.get(place)).map(one));
         }
         all
@@ -483,6 +482,17 @@ impl Calls {
         numbers
             .map(|&number| self.functions[number].place)
             .collect()
+    }
+
+    /// Whether one of the project's own types always has a method, itself or from a trait.
+    /// If a whole file is not always there, nobody else can tell either, so that counts.
+    pub fn has_method(&self, project: &Project, ty: &str, method: &str) -> bool {
+        let found = self.named(project, &format!("{ty}::{method}"));
+        found.functions.iter().any(|&number| {
+            let place = self.functions[number].place;
+            let file = project.file(place.file);
+            !file.is_test(place.node) && !is_conditional(&file.tree, place.node)
+        })
     }
 
     /// The functions a name can be. A method that a type does not have itself

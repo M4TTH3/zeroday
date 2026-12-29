@@ -340,6 +340,14 @@ fn a_second_way_to_the_same_place_is_noted() {
     assert!(!has_others("one(x); one(x);"));
     assert!(has_others("if a { one(x); } else { two(x); }"));
     assert!(has_others("one(x); two(y);"));
+    // Two ways that meet before the sink.
+    let meets = "fn one(x: &str) -> String { x.into() } fn two(x: &str) -> String { x.into() }
+        fn f(Query(p): Query<P>) {
+            let q = if a { one(&p.name) } else { two(&p.name) };
+            sqlx::query(&q);
+        }";
+    let routes = look(&sql(), meets).routes;
+    assert!(routes[0].stops.iter().any(|stop| stop.has_others));
     // The method can be either of these.
     let two_types = "trait Go { fn go(&self, x: &str) -> S; }
         struct A; impl Go for A { fn go(&self, x: &str) -> S { x.into() } }

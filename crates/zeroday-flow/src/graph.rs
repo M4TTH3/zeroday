@@ -138,6 +138,8 @@ pub struct Call {
     pub args: Vec<Value>,
     /// Which arguments are closures, by number.
     pub closures: Vec<usize>,
+    /// Whether one of them can also be something that we cannot read.
+    pub is_unclear: bool,
     /// The variables it can change.
     pub changes: Vec<Change>,
     /// The same for those that it can only change with something like a `Mutex`

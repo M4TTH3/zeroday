@@ -20,6 +20,8 @@ pub enum Effect {
     First,
     /// What its closure gives back.
     Closure,
+    /// The same, or its second argument, which is the `other` in `x.map_or(other, f)`.
+    ClosureOrOther,
 }
 
 /// The effect of a function or method of the standard library, by its last name.
@@ -75,6 +77,7 @@ pub fn function(name: &str) -> Option<Effect> {
         | "scan" | "fold" | "try_fold" | "spawn" | "spawn_blocking" | "from_fn" | "call_once" => {
             Effect::Closure
         }
+        "map_or" => Effect::ClosureOrOther,
         // The other arguments choose, but are not in the result.
         "bind" | "context" | "with_context" | "wrap_err" | "wrap_err_with" | "map_err"
         | "expect" | "ok_or" | "ok_or_else" | "inspect" | "inspect_err" | "filter" | "find"
@@ -1362,6 +1365,19 @@ pub fn only_shows(method: &str) -> bool {
 /// that way.
 pub fn is_constant(name: &str) -> bool {
     name.len() > 1 && !name.contains(char::is_lowercase)
+}
+
+/// Whether a path is a value and not a function, such as `MAX`, `None` or `Shape::Empty`.
+/// `names` are its full names.
+pub fn is_plain_value(project: &Project, name: &str, names: &[String]) -> bool {
+    let is_none = |name: &str| {
+        matches!(
+            name,
+            "None" | "std::option::Option::None" | "core::option::Option::None"
+        )
+    };
+    let is_empty = |name: &String| is_none(name) || project.is_empty_case(name);
+    is_constant(name) || !names.is_empty() && names.iter().all(is_empty)
 }
 
 /// Whether a function waits for something from somebody else, by its last name.

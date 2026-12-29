@@ -23,6 +23,8 @@ pub struct Path {
     len: u8,
     /// Whether it is about something in there, but we do not know what.
     is_vague: bool,
+    /// Whether it is about what comes out if somebody calls the value, as in `run(name)`.
+    is_answer: bool,
 }
 
 impl Path {
@@ -31,6 +33,7 @@ impl Path {
         parts: [Part(0); MAX_PARTS],
         len: 0,
         is_vague: false,
+        is_answer: false,
     };
 
     /// Comes after all others when they are sorted.
@@ -38,11 +41,18 @@ impl Path {
         parts: [Part(u32::MAX); MAX_PARTS],
         len: u8::MAX,
         is_vague: true,
+        is_answer: true,
     };
 
     /// Something in a value.
     pub const VAGUE: Path = Path {
         is_vague: true,
+        ..Path::WHOLE
+    };
+
+    /// What comes out of a function.
+    pub const ANSWER: Path = Path {
+        is_answer: true,
         ..Path::WHOLE
     };
 
@@ -57,15 +67,22 @@ impl Path {
         self.is_vague
     }
 
+    pub fn is_answer(&self) -> bool {
+        self.is_answer
+    }
+
     /// The first few parts, with everything in there.
     pub fn first(self, count: usize) -> Path {
         if self.parts().len() <= count {
             return self;
         }
         let first = self.parts().iter().take(count);
-        first
-            .fold(Path::WHOLE, |path, &part| path.then(Path::of(part)))
-            .then(Path::VAGUE)
+        let first = first.fold(Path::WHOLE, |path, &part| path.then(Path::of(part)));
+        Path {
+            is_vague: true,
+            is_answer: self.is_answer,
+            ..first
+        }
     }
 
     /// Replaces the last parts.
@@ -83,6 +100,7 @@ impl Path {
 
     /// Goes further into the value.
     pub fn then(mut self, next: Path) -> Path {
+        self.is_answer |= next.is_answer;
         for &part in next.parts() {
             if self.is_vague {
                 return self;
@@ -103,6 +121,7 @@ impl Path {
     pub fn all_of_it(self) -> Path {
         Path {
             is_vague: false,
+            is_answer: false,
             ..self
         }
     }
@@ -113,6 +132,7 @@ impl Path {
             rest = rest.then(Path::of(part));
         }
         rest.is_vague = self.is_vague;
+        rest.is_answer = self.is_answer;
         rest
     }
 }
@@ -409,6 +429,8 @@ impl Fields {
         let mut pairs = inner.parts().iter().zip(outer.parts());
         let (length, longer) = (outer.parts().len(), inner.parts().len());
         pairs.all(|(a, b)| name(a) == name(b))
+            // A function can do more than what comes out of it.
+            && (inner.is_answer || !outer.is_answer)
             && match outer.is_vague {
                 true => length <= longer,
                 false => length == longer && !inner.is_vague,

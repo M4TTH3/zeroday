@@ -482,6 +482,26 @@ impl Search<'_> {
         (is_one && !self.project.cases(name).is_empty()).then(|| Type::plain(owner))
     }
 
+    /// For `Page::default`, the `Page`, if a `derive` writes that function.
+    fn default_of(&self, name: &str) -> Option<Type> {
+        let owner = name.strip_suffix("::default")?;
+        let [place] = self.project.defined(owner)[..] else {
+            return None;
+        };
+        let tree = &self.project.file(place.file).tree;
+        let text = |id: NodeId| tree.text(tree.node(id).span);
+        let derives = |&extra: &NodeId| match tree.kind(extra) {
+            Kind::Attribute { path, .. } => {
+                text(*path) == "derive" && tree.inside(extra).any(|id| text(id) == "Default")
+            }
+            _ => false,
+        };
+        // A trait or a macro can also write one, and that gives anything.
+        let is_derived =
+            self.project.defined(name).is_empty() && tree.extra(place.node).iter().any(derives);
+        is_derived.then(|| Type::plain(owner))
+    }
+
     /// The type of a field, if the type it is in is part of the project. `None` if
     /// it depends on a `#[cfg]`.
     fn field(&self, owner: &Type, name: &str) -> Option<Type> {
@@ -532,7 +552,7 @@ impl Search<'_> {
     fn result(&self, names: &[String]) -> Option<Type> {
         let name = self.project.only_name(names)?;
         let [place] = self.project.defined(name)[..] else {
-            return self.enum_of(name);
+            return self.enum_of(name).or_else(|| self.default_of(name));
         };
         // `Id(1)` for `struct Id(u8);`
         let tree = &self.project.file(place.file).tree;
@@ -628,10 +648,7 @@ impl Search<'_> {
         let Kind::Function { params, .. } = tree.kind(place.node) else {
             return None;
         };
-        let has_self = params.first().is_some_and(|&first| match tree.kind(first) {
-            Kind::Param { pattern, .. } => tree.is_self_name(*pattern),
-            _ => false,
-        });
+        let has_self = tree.is_method(place.node);
         let skipped = usize::from(has_receiver && has_self);
         if has_receiver && !has_self || params.iter().any(|&id| tree.is_conditional(id)) {
             return None;

@@ -73,8 +73,9 @@ pub fn walk<A: Analysis>(graph: &Graph, analysis: &mut A) -> Option<Vec<Option<A
         analysis.leave(&mut fact, number);
         rounds_left = rounds_left.checked_sub(1)?;
         copies_left = copies_left.checked_sub(analysis.size(&fact) * (1 + block.next.len()))?;
-        for arrow in &block.next {
-            let mut fact = fact.clone();
+        // The last one is not a copy.
+        let facts = std::iter::repeat_n(fact, block.next.len());
+        for (mut fact, arrow) in facts.zip(&block.next) {
             if let Some(test) = &arrow.test
                 && !analysis.branch(&mut fact, test)
             {

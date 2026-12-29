@@ -496,10 +496,27 @@ impl Wanted<'_> {
         }
         let ty = self.project.type_of(self.place(*of));
         let is_owner = |ty: &Type| self.is_name_of_owner(&ty.name);
-        match ty.map(|ty| ty.with_target().any(is_owner)) {
-            Some(true) => picked.sure.insert(self.place(code)),
-            Some(false) => false,
-            None => picked.maybe.insert(self.place(code)),
+        // Without a field of that name, it is the one of what a `Deref` leads to.
+        let is_deref = |ty: &Type| {
+            let places = self.project.defined(&ty.name).iter();
+            let mut types = places.filter_map(|at| {
+                let tree = &self.project.file(at.file).tree;
+                match tree.kind(at.node) {
+                    Kind::TypeDef { parts, .. } => Some((tree, parts)),
+                    _ => None,
+                }
+            });
+            types.any(|(tree, parts)| named_parts(tree, parts, self.name).next().is_none())
+        };
+        match ty.map(|ty| {
+            (
+                ty.with_target().any(is_owner),
+                ty.with_target().any(is_deref),
+            )
+        }) {
+            Some((true, _)) => picked.sure.insert(self.place(code)),
+            Some((false, false)) => false,
+            _ => picked.maybe.insert(self.place(code)),
         };
     }
 
@@ -575,6 +592,22 @@ fn named<'a>(tree: &'a Tree, parts: &'a [NodeId], wanted: &'a str) -> impl Itera
         _ => number.is_some_and(|number| at == number || rest.is_some_and(|rest| at > rest)),
     });
     parts.map(|(_, part)| part)
+}
+
+/// The fields of a type with this name or number.
+fn named_parts<'a>(
+    tree: &'a Tree,
+    parts: &'a [NodeId],
+    wanted: &'a str,
+) -> impl Iterator<Item = NodeId> {
+    let parts = parts.iter().enumerate();
+    let parts = parts.filter(move |&(at, &part)| match tree.kind(part) {
+        Kind::FieldDef {
+            name: Some(name), ..
+        } => tree.text(*name) == wanted,
+        _ => wanted.parse() == Ok(at),
+    });
+    parts.map(|(_, &part)| part)
 }
 
 /// Whether a call gives a whole value to code that we cannot read, as in

@@ -35,6 +35,27 @@ fn connections_with_a_type() {
         "use rusqlite; struct QueryStore; f { let c = QueryStore::open(1); c.execute(&p.name, []); }",
         // It leads to the connection inside.
         "struct Db(rusqlite::Connection); fn f(db: Db, Query(p): Query<P>) { db.execute(&p.name, []); }",
+        // Another type also has that method.
+        "struct Db(rusqlite::Connection); struct Job; impl Job { fn execute(&self, a: &str, b: B) {} }
+        fn f(db: Db, Query(p): Query<P>) { db.execute(&p.name, []); }",
+        "#[derive(Default)] struct Db(rusqlite::Connection);
+        struct Job; impl Job { fn execute(&self, a: &str, b: B) {} }
+        f { let db = Db::default(); db.execute(&p.name, []); }",
+    ]);
+    // A method that is not always there says nothing.
+    let db = "struct Db(rusqlite::Connection); fn f(db: Db, Query(p): Query<P>) { db.execute(&p.name, []); }";
+    let method = "fn execute(&self, a: &str, b: B) {}";
+    none_are_found(&[
+        &format!("{db} impl Db {{ {method} }}"),
+        &format!("{db} trait Go {{ {method} }} impl Go for Db {{ {method} }}"),
+    ]);
+    all_are_found(&[
+        &format!("{db} #[cfg(test)] impl Db {{ {method} }}"),
+        &format!("{db} #[cfg(feature = \"mock\")] impl Db {{ {method} }}"),
+        &format!("{db} impl Db {{ #[cfg(test)] {method} }}"),
+        &format!(
+            "{db} #[cfg(test)] mod tests {{ trait Go {{ {method} }} impl Go for super::Db {{ {method} }} }}"
+        ),
     ]);
     none_are_found(&[
         // Another client, and only the name of the scheme.
@@ -47,6 +68,13 @@ fn connections_with_a_type() {
         "fn f(mut s: rusqlite::Statement, Query(p): Query<P>) { s.query(&p.name); }",
         "struct Mail; impl Mail { fn prepare(&self, to: &str) {} } use sqlx;
         fn f(m: Mail, Query(p): Query<P>) { m.prepare(&p.name); }",
+    ]);
+    // It is a method of the trait, whichever type this is.
+    none_are_found(&[
+        "use rusqlite; trait Go { fn execute(&self, a: &str, b: B); }
+        struct One; impl Go for One { fn execute(&self, a: &str, b: B) {} }
+        struct Two; impl Go for Two { fn execute(&self, a: &str, b: B) {} }
+        fn f(go: Box<dyn Go>, Query(p): Query<P>) { go.execute(&p.name, []); }",
     ]);
     // There is too much to read about `C`, so it can be one.
     let bounds = "C: Into<A>, ".repeat(1_000);

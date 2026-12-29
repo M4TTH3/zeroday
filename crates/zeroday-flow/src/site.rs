@@ -1,7 +1,7 @@
 //! What each call in a function means for one rule.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rayon::prelude::*;
@@ -259,9 +259,9 @@ impl<'a> Matcher<'a> {
         let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
             return false;
         };
-        let is_source = |name: &String| {
+        let is_source = |name: &String, is_file: bool| {
             self.taint.sources.iter().any(|source| match source.0 {
-                Origin::WebRequest => library::is_from_a_visitor(name),
+                Origin::WebRequest => !is_file && library::is_from_a_visitor(name),
                 Origin::InputOfType(ty) => project.name_ends_with(name, ty),
                 _ => false,
             })
@@ -294,7 +294,14 @@ impl<'a> Matcher<'a> {
                 continue;
             }
             let is_made = |name: &String| self.visitors.makes(name, is_owned);
-            if names.iter().any(|name| is_source(name) || is_made(name)) {
+            // After `use std::path::*`, nobody says which `Path` this is. The one of a
+            // web framework always has a type in it.
+            let has_none = matches!(file.tree.kind(place.node), Kind::NamedType { types, .. } if types.is_empty());
+            let is_file = |name: &String| has_none && name == "Path";
+            if names
+                .iter()
+                .any(|name| is_source(name, is_file(name)) || is_made(name))
+            {
                 return true;
             }
             for &alias in names.iter().flat_map(|name| project.defined(name)) {
@@ -637,13 +644,10 @@ impl<'a> Sites<'a> {
     }
 
     /// The inputs of this function that can be functions, by number. That is
-    /// something like `impl Fn(u8)`, `Box<dyn Fn(u8)>`, or a type parameter.
-    pub fn inputs_to_call(&self) -> BTreeSet<u32> {
+    /// something like `impl Fn(u8)`, `Box<dyn Fn(u8)>`, or a type parameter. Also says
+    /// whether it is one function for sure, and not several, or one that gives another.
+    pub fn inputs_to_call(&self) -> BTreeMap<u32, bool> {
         let tree = &self.file().tree;
-        let is_generic = |inside: NodeId, name: &str| {
-            let mut around = tree.around(inside);
-            around.any(|id| tree.generics(id).iter().any(|&own| tree.text(own) == name))
-        };
         let steps = self.graph.steps().map(|(_, step)| step);
         let inputs = steps.filter_map(|step| match (&step.action, tree.kind(step.node)) {
             (&Action::Input(_, number), &Kind::Param { ty: Some(ty), .. }) => Some((number, ty)),
@@ -652,14 +656,70 @@ impl<'a> Sites<'a> {
         let callable = inputs.filter(|&(_, ty)| {
             tree.inside(ty).any(|id| match tree.kind(id) {
                 Kind::Other { name, .. } => *name == "function_type",
-                Kind::NamedType { segments, .. } => match segments[..] {
-                    [name] => is_generic(ty, tree.text(name)),
-                    _ => false,
-                },
-                _ => false,
+                _ => self.is_type_parameter(id),
             })
         });
-        callable.map(|(number, _)| number as u32).collect()
+        callable
+            .map(|(number, ty)| (number as u32, self.is_one_function(ty)))
+            .collect()
+    }
+
+    /// Whether a type is a `T` that whoever calls the function chooses.
+    fn is_type_parameter(&self, ty: NodeId) -> bool {
+        let tree = &self.file().tree;
+        let Kind::NamedType { segments, .. } = tree.kind(ty) else {
+            return false;
+        };
+        let [name] = segments[..] else {
+            return false;
+        };
+        let mut around = tree.around(ty);
+        around.any(|id| {
+            let names = tree.generics(id).iter();
+            names
+                .into_iter()
+                .any(|&own| tree.text(own) == tree.text(name))
+        })
+    }
+
+    /// Whether a type is one function, such as `impl Fn(u8)`, `&mut F` with `F: FnMut(u8)`
+    /// or `Box<dyn Fn(u8)>`, and that does not give another function.
+    fn is_one_function(&self, ty: NodeId) -> bool {
+        const FUNCTIONS: [&str; 4] = ["Fn(", "FnMut(", "FnOnce(", "fn("];
+
+        let file = self.file();
+        let text = |file: &'a File, id: NodeId| file.tree.text(file.tree.node(id).span);
+        let mut name = text(file, ty);
+        let before = ["&", "mut ", "Box<", "(", "impl ", "dyn "];
+        while let Some(rest) = before.iter().find_map(|start| name.strip_prefix(start)) {
+            name = rest.trim_start();
+        }
+        let parameter = name.trim_end_matches(['>', ')']);
+        let is_alias_of_one = |full_name: &String| {
+            let mut places = self.project.defined(full_name).iter();
+            places.any(|at| {
+                let file = self.project.file(at.file);
+                let is_alias = matches!(file.tree.kind(at.node), Kind::TypeAlias { .. });
+                is_alias && FUNCTIONS.iter().any(|f| text(file, at.node).contains(f))
+            })
+        };
+        // `node` has the function in it, which starts with `code`.
+        let is_one = |node: NodeId, code: &str| {
+            let count: usize = FUNCTIONS.iter().map(|f| code.matches(f).count()).sum();
+            let can_give_another = file.tree.inside(node).any(|id| {
+                self.is_type_parameter(id) && text(file, id) != parameter
+                    || file.names.globals(id).iter().any(is_alias_of_one)
+            });
+            count == 1 && FUNCTIONS.iter().any(|f| code.starts_with(f)) && !can_give_another
+        };
+        let needs = || bounds(file, ty, parameter);
+        is_one(ty, name)
+            || needs().is_some_and(|all| {
+                all.into_iter().any(|id| {
+                    let needed = text(file, id).split_once(':');
+                    needed.is_some_and(|(_, needed)| is_one(id, needed.trim_start()))
+                })
+            })
     }
 
     /// Whether a call of a function gives untrusted data.
@@ -697,10 +757,11 @@ impl<'a> Sites<'a> {
         };
         let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
         let is_function = |&(_, arg): &(usize, NodeId)| {
+            let names = self.file().names.globals(arg);
             matches!(tree.kind(arg), Kind::Path { .. })
                 && self.file().names.variable(arg).is_none()
-                && !self.file().names.globals(arg).is_empty()
-                && !library::is_constant(self.name(arg))
+                && !names.is_empty()
+                && !library::is_plain_value(self.project, self.name(arg), names)
         };
         // The receiver of a method is number 0.
         let numbered = (usize::from(is_method)..).zip(args.iter().copied());
@@ -1223,7 +1284,8 @@ impl<'a> Sites<'a> {
     fn may_be_connection(&self, call: NodeId, ty: &Type, packages: &[&str]) -> bool {
         ty.with_target().any(|ty| {
             if self.project.is_own(&ty.name) {
-                return self.targets.get(&call).is_none_or(Vec::is_empty);
+                let calls = self.project.calls();
+                return !calls.has_method(self.project, &ty.name, self.name(call));
             }
             if library::is_from(&ty.name, packages) {
                 return !library::is_statement_type(&ty.name);

@@ -167,7 +167,7 @@ pub struct Follower<'a> {
     /// See [`Summary::given`].
     given: BTreeMap<(u32, Option<usize>), (StepId, Handover)>,
     /// The inputs of this function that can be functions themselves, by number.
-    can_be_called: BTreeSet<u32>,
+    can_be_called: BTreeMap<u32, bool>,
     is_cut: bool,
 }
 
@@ -581,13 +581,25 @@ impl<'a> Follower<'a> {
         }
         let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
         let is_text = is_macro || self.name_of(id) == "to_string";
-        let args = call.args.iter().map(|&arg| self.read(fact, arg, is_text));
+        let own_args = self.own_args(node, call);
+        let args = call.args.iter().enumerate().map(|(number, &arg)| {
+            let marks = self.read(fact, arg, is_text);
+            match number < own_args {
+                true => marks,
+                // Something that `f` holds can come out of `f(name)`.
+                false => {
+                    let marks = marks.iter();
+                    marks.map(|(m, &trace)| (m.answered(), trace)).collect()
+                }
+            }
+        });
         let changes = call.changes.iter().map(|change| change.argument);
         let changes = changes.filter(|number| !site.kept.contains(number));
         let given = CallInput {
             args: args.collect(),
             inputs: fact.known.inputs(self.sites, call),
             closures: &call.closures,
+            is_unclear: call.is_unclear,
             // Your own functions say what they change.
             changes: changes.collect(),
             stop: Stop::at(self.place(node)),
@@ -685,11 +697,20 @@ impl<'a> Follower<'a> {
                 Output::Library(Effect::Passes) => came.add(given, &all, shown),
                 Output::Library(Effect::Clean) => {}
                 Output::Library(Effect::First) => came.add(given, &[0], shown),
+                // This is the `map_or` of some other type.
+                Output::Library(Effect::ClosureOrOther) if given.args.len() != 3 => {
+                    came.is_open = true;
+                    came.add(given, &all, Some(guess));
+                }
                 // `x.map(run)` has no closure. What `run` does is added later.
-                Output::Library(Effect::Closure) => {
-                    let is_known = !given.closures.is_empty() || !site.passed.is_empty();
+                Output::Library(effect @ (Effect::Closure | Effect::ClosureOrOther)) => {
+                    let is_known = !given.is_unclear
+                        && (!given.closures.is_empty() || !site.passed.is_empty());
                     let from = if is_known { given.closures } else { &all };
                     came.add(given, from, shown);
+                    if *effect == Effect::ClosureOrOther {
+                        came.add(given, &[1], shown);
+                    }
                 }
                 Output::Guess => {
                     came.is_open = true;
@@ -699,15 +720,20 @@ impl<'a> Follower<'a> {
         }
     }
 
+    /// How many of the values of a call are its arguments. In `f(name)`, the last value is
+    /// `f` itself.
+    fn own_args(&self, node: NodeId, call: &Call) -> usize {
+        match self.sites.file().tree.kind(node) {
+            Kind::Call { args, .. } => args.len().min(call.args.len()),
+            _ => call.args.len(),
+        }
+    }
+
     /// Notes if a call gives untrusted data to something that the caller of this
     /// function passed in. That is `run(name)`, where `run` is an input, or
     /// `each(run)`, where `each` does it.
     fn hand_on(&mut self, fact: &Fact, id: StepId, node: NodeId, call: &Call, given: &CallInput) {
-        // In `f(name)`, the last value is `f` itself.
-        let passed = match self.sites.file().tree.kind(node) {
-            Kind::Call { args, .. } => args.len().min(call.args.len()),
-            _ => call.args.len(),
-        };
+        let passed = self.own_args(node, call);
         // What each function that this can go to gives to its inputs. The first one is
         // enough for a route.
         let mut inside: BTreeMap<(usize, Option<usize>), &'a Trail> = BTreeMap::new();
@@ -717,14 +743,21 @@ impl<'a> Follower<'a> {
         if passed == call.args.len() && inside.is_empty() && self.can_be_called.is_empty() {
             return;
         }
-        // The inputs of this function that each argument can be.
+        // The inputs of this function that each argument can be. What `f(name)` gives back is
+        // from `f`, but it is not `f`, so nobody can call it.
+        let is_it = |mark: &Mark| match mark.label {
+            Label::Input(number) => {
+                !mark.from.is_answer() || !self.can_be_called.get(&number).is_some_and(|&one| one)
+            }
+            Label::Source => false,
+        };
         let inputs_in = |value: &Value| -> Vec<u32> {
             let &Value::In(var, _, part) = value else {
                 return Vec::new();
             };
             let marks = fact.marks.of(var);
             let marks = marks.filter_map(|(mark, _)| mark.read(part, self.fields()));
-            let inputs = marks.filter_map(|mark| match mark.label {
+            let inputs = marks.filter(is_it).filter_map(|mark| match mark.label {
                 Label::Input(number) => Some(number),
                 Label::Source => None,
             });
@@ -733,7 +766,7 @@ impl<'a> Follower<'a> {
         let inputs: Vec<Vec<u32>> = call.args.iter().map(inputs_in).collect();
         // `decompress_with(archive, save)` gives the entries to `save`.
         let is_new = |&number: &u32| {
-            self.can_be_called.contains(&number) && !self.given.contains_key(&(number, None))
+            self.can_be_called.contains_key(&number) && !self.given.contains_key(&(number, None))
         };
         let from_library =
             inputs[..passed].iter().flatten().any(is_new) && self.sites.is_source(node);
@@ -754,7 +787,7 @@ impl<'a> Follower<'a> {
         for (index, numbers) in inputs[..passed].iter().enumerate() {
             let mut callable = numbers
                 .iter()
-                .filter(|n| self.can_be_called.contains(n))
+                .filter(|n| self.can_be_called.contains_key(n))
                 .peekable();
             if callable.peek().is_none() {
                 continue;
@@ -958,6 +991,7 @@ struct CallInput<'a> {
     args: Vec<Marks>,
     inputs: FixedInputs,
     closures: &'a [usize],
+    is_unclear: bool,
     /// The arguments it may change if we cannot read it, by number.
     changes: BTreeSet<usize>,
     /// The call itself.
@@ -1184,8 +1218,10 @@ impl Analysis for Follower<'_> {
 
     fn join(&mut self, into: &mut Fact, other: Fact) -> bool {
         let mut is_new = false;
-        for (var, mark, &trace) in other.marks.iter() {
-            is_new |= self.put(into, var, mark, trace);
+        for var in into.marks.changed_in(&other.marks) {
+            for (mark, &trace) in other.marks.of(var) {
+                is_new |= self.put(into, var, mark, trace);
+            }
         }
         let before = into.safe.len();
         into.safe.retain(|safe| other.safe.contains(safe));
