@@ -88,6 +88,25 @@ This page and the docs describe the newest code. The last version, `v0.1.0-alpha
 - **A new rule cannot dismiss anything.** What the model would clear is marked for review, until you have seen it get real bugs right and decide to trust it.
 - **A scan sends nothing anywhere unless you add a key** from [OpenRouter](https://openrouter.ai). Then only the code around a suspicious line is sent, and text that looks like a password is hidden first. [What is sent exactly](docs/results.md#what-leaves-your-machine)
 
+## How it compares
+
+We took 15 real security bugs from GitHub's advisories for Rust projects, such as uv, coreutils and matrix-rust-sdk, and scanned the code from before and after each fix:
+
+| | Bugs found |
+|---|---|
+| Semgrep with its free Rust rules | 0 of 15 |
+| CodeQL with its `security-extended` queries | 0 of 15 |
+| zeroday with its built in rules | 6 of 15 |
+| zeroday with a small rule for the project too | 14 of 15 |
+
+This isn't a ranking. Semgrep's free rules have none for these kinds of bugs in Rust. zeroday learned from ten of the 15, and all six that its built in rules find are among those. It still reports four of the six after the fix, and it found none of the five that we had set aside. We wrote the rules for the projects after we knew the fix, as you would after fixing a bug.
+
+That is the gap zeroday is for. A mistake that your project made once becomes a small rule, so it doesn't come back. Semgrep and CodeQL can run your own rules too, but we only wrote some for zeroday.
+
+It's also cheap. All 15 projects have 3.9 million lines. Scanning each of them once took 99 seconds on a laptop, without the AI model. Its questions cost 1.4 cents. But for 9 out of 10 reports, the way that the data takes was too long to ask about, so on a large project the built in rules still give you a long list.
+
+The [benchmark](bench/README.md) has all bugs, rules and numbers.
+
 ## Try it without a setup
 
 These rules are built in:
@@ -109,7 +128,7 @@ cargo install --git https://github.com/M4TTH3/zeroday --tag v0.1.0-alpha.1 zerod
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-You get one JSON file for each issue, with the place, the reason, and the way the data took. The first four rules know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq. This program only knows the built in rules. For your own, use the one from the template. `request-forgery` and `archive-path` come with the next version.
+You get one JSON file for each issue, with the place, the reason, and the way the data took. zeroday never changes your code. It only flags, and your AI agent can fix the issue from that file. The first four rules know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq. This program only knows the built in rules. For your own, use the one from the template. `request-forgery` and `archive-path` come with the next version.
 
 ## Read more
 

@@ -1,63 +1,122 @@
 # Benchmark
 
-Five real security bugs in public Rust projects. Each tool scans the version with the
-bug and the version with the fix, with the rules it comes with. A tool finds a bug if
-it reports the right kind of problem in the right function, for the right reason. It
-should also stop reporting it after the fix.
+Fifteen real security bugs in fifteen public Rust projects. Each tool scans the version with
+the bug and the version with the fix. A tool finds a bug if it reports the right kind of
+problem in the right function, for the right reason. It should also stop reporting it after
+the fix.
 
 ## What this can and can't say
 
-We make zeroday, and we picked these five, all of kinds that it looks for. So this
-isn't a ranking, and five bugs are too few for one. Semgrep's free rules for Rust have
-none for these kinds at all. We made the list from the GitHub advisories before any
-tool ran. After the first run we made it stricter: `through` in `bugs.json` says what a
-report has to be about.
+We make zeroday, and fifteen bugs are few. So this isn't a ranking. We wanted to know two
+things: which bugs do general rules miss, and can a small rule for one project catch them?
 
-## The first run
+- **The first five** were picked by hand, all of kinds that zeroday looks for. We changed
+  zeroday until it found four of them, so they only show that this worked.
+- **The other ten** nobody picked by hand. They are the newest advisories for Rust on GitHub
+  about paths, commands, SQL and requests that link to their fix, one for each project. We made
+  the list before any tool ran. On our first run, zeroday crashed on three of them and only found
+  the bug in uv. Then we learned from five and set the other five aside. Until that work was
+  done, we only looked at which of those five it finds, and fixed a crash in one. Later we also
+  used them to remove false alarms.
+- Semgrep ran with its free `rust` and `default` rules from December 2026. They have none for
+  these kinds of bugs in Rust, so it could not find any. We didn't try the ones that you pay
+  for. It only read `.rs` files, and the mistake in mise is in a `.toml`.
+- CodeQL ran with its `security-extended` queries and 7 GB of memory. It has queries for these
+  kinds of bugs, but none of its reports was about one of the fifteen. It took 2 to 64 minutes
+  for each project. For some that it missed, we only scanned the version with the bug.
+- Semgrep and CodeQL can run your own rules too. We only wrote some for zeroday.
 
-Before we changed anything, with the number of reports for the version with the bug.
+## Results
 
-| Project | Bug | zeroday | Semgrep | CodeQL |
-| --- | --- | --- | --- | --- |
-| matrix-rust-sdk | text from a caller in SQL | missed, 9,218 | missed, 64 | missed, 65 |
-| atomic-server | saved text as a file path | found, but also after the fix, 118 | missed, 15 | missed, 10 |
-| sevenz-rust2 | a name in an archive as a path | missed, 39 | missed, 1 | missed, 10 |
-| zip2 | links in an archive | missed, 5 | missed, 18 | missed, 32 |
-| lemmy | text in the address of a request | missed, 10 | missed, 0 | missed, 1 |
+| Project | The mistake | Semgrep | CodeQL | zeroday | A rule for the project |
+| --- | --- | --- | --- | --- | --- |
+| **The first five** | | | | | |
+| matrix-rust-sdk | text from a caller becomes SQL | - | - | - | found |
+| atomic-server | saved text becomes a file path | - | - | found | |
+| sevenz-rust2 | a name in an archive becomes a path | - | - | found * | |
+| zip2 | links in an archive get around a check | - | - | found * | |
+| lemmy | text from a query in an address that the server asks | - | - | found | |
+| **Five more to learn from** | | | | | |
+| crw | the browser follows redirects without a check | - | - | - | found |
+| fallow | a check forgets that `.*` also matches `..` | - | - | - | found |
+| uv | a check of a path forgets `C:` on Windows | - | - | found * | |
+| mistral.rs | an address in a request can also be a file | - | - | found * | |
+| coreutils | `/../` gets around `--preserve-root` | - | - | - | found |
+| **Five that we set aside** | | | | | |
+| codewhale | a list of safe commands has some that start others | - | - | - | - |
+| mise | a project can choose the shell that runs | - | - | - | found |
+| rmcp | the client asks any address that a server names | - | - | - | found |
+| prompty | a prompt file can include any other file | - | - | - | found |
+| surrealdb | a check of a redirect forgets the port | - | - | - | found |
 
-CodeQL also misses all five if files and arguments count as untrusted, which it can do
-with `--threat-model=local`.
+A `-` is a miss. The last column is empty if the built in rules find the bug, so we wrote none.
+With a `*`, zeroday still reports it after the fix, because it doesn't know that the new check
+makes it safe. A rule can name the check with `cleaned_by`. That leaves 4 of 20 reports for zip2,
+and 12 of 15 for sevenz-rust2. The others don't go through the check.
 
-## After we learned from it
+The built in rules found **none of the five that we set aside**. Some of these mistakes only make
+sense in one project, such as a setting without `global_only = true`. Others are more common. A
+general rule could find the ones in rmcp and prompty, but it would also report much more.
 
-These bugs led to two new rules and many fixes. So this only shows that the fixes work,
-not how good zeroday is on code it has never seen. For that we need new bugs, from
-advisories that nobody picks by hand.
+**The rules for a project are in [`rules/src/lib.rs`](rules/src/lib.rs).** We wrote them after
+we knew the fix, so it's no surprise that they find the bug. Each has about 30 lines at most, and
+is quiet in the same place after the fix. For codewhale we have none. Its mistake is in a table
+of commands, and a test checks that better.
 
-| Project | zeroday now | Reports |
-| --- | --- | --- |
-| matrix-rust-sdk | missed. The text comes from a caller of the library, not from a request | 1,465 |
-| atomic-server | found, and gone after the fix | 178 |
-| sevenz-rust2 | found, but also after the fix, because we don't recognize their new check | 54 |
-| zip2 | reports the lines that make the links, but also after the fix, for the same reason | 20 |
-| lemmy | found, and gone after the fix | 15 |
+**Small versions of all 15 bugs are part of our tests**, in
+[`real_bugs`](../crates/system-tests/tests/fixtures/real_bugs). We wrote that code ourselves, with
+the same mistakes, so if a change loses one of the 14 that we find, a test fails.
 
-Most of those reports are `unwrap`, which is not a security rule. No model looked at
-them. In a real scan it reads the ones of the security rules, and clears many that are
-false.
+CodeQL also misses the first five if files and arguments count as untrusted, which it can do
+with `--threat-model=local`. In atomic-server it does report the right function, but because of
+another input, and also after the fix. So that counts as a miss, and we count for zeroday in the
+same way.
 
-In matrix-rust-sdk, the 359 others all start at one small server for logging in. We
-see a value with several parts as one, so if one part is from a visitor, all are.
+## Time, cost and noise
 
-The largest project has 310,000 lines. zeroday takes 3 seconds for it, Semgrep 23, and
-CodeQL 8 minutes.
+This is zeroday with its built in rules, on the version with the fix. It ran on a laptop with a
+Ryzen 7 PRO 7840U and needed 1.7 GB of memory at most. Reports of `unwrap`, which is only an
+example, are left out. Often there are several ways to the same place, and each one is a report.
 
-We used Semgrep 1.190.0 with the packs `rust` and `default`, and CodeQL 2.27.7 with
-`rust-security-extended`, both in December 2026.
+| Project | Lines | Seconds | Reports | Places | Questions | Price in cents |
+| --- | --- | --- | --- | --- | --- | --- |
+| matrix-rust-sdk | 309,590 | 3.9 | 293 | 7 | 16 | 0.09 |
+| atomic-server | 24,509 | 0.8 | 62 | 30 | 42 | 0.19 |
+| sevenz-rust2 | 8,595 | 0.1 | 15 | 3 | 15 | 0.04 |
+| zip2 | 24,203 | 0.3 | 20 | 12 | 20 | 0.08 |
+| lemmy | 56,259 | 0.5 | 5 | 2 | 5 | 0.02 |
+| crw | 91,603 | 1.9 | 161 | 17 | 4 | 0.01 |
+| fallow | 1,065,726 | 5.3 | 0 | 0 | 0 | 0 |
+| uv | 546,067 | 13 | 950 | 239 | 15 | 0.08 |
+| mistral.rs | 295,941 | 6.2 | 990 | 143 | 43 | 0.17 |
+| coreutils | 218,166 | 1.1 | 0 | 0 | 0 | 0 |
+| codewhale | 538,909 | 34 | 1,468 | 234 | 185 | 0.72 |
+| mise | 208,266 | 3.0 | 0 | 0 | 0 | 0 |
+| rmcp | 55,276 | 2.8 | 64 | 8 | 1 | under 0.01 |
+| prompty | 35,024 | 0.3 | 0 | 0 | 0 | 0 |
+| surrealdb | 449,933 | 26 | 1,729 | 45 | 3 | 0.02 |
+| **All** | 3,928,067 | 99 | 5,757 | 740 | 349 | 1.4 |
+
+**It is cheap.** All 15 projects have 3.9 million lines, and the questions for the AI model cost
+1.4 cents together. The answers are saved, so a second scan asks nothing again. The seconds are
+without the questions. The 42 of atomic-server took one or two more.
+
+**The model helps with what it gets to see.** It was sure that 171 of its 349 questions are about
+false alarms. We did not check all of those. The rules are still on trial, so it dismissed none of
+them, and only marked them for review. Of the bugs that zeroday finds, it was asked about four.
+For atomic-server, sevenz-rust2 and lemmy, it always said that the bug is there. For zip2 it said
+so at three of seven places, and would have dismissed two. After the fix of sevenz-rust2, it was
+sure that 13 of the 15 reports there are fine now.
+
+**But it doesn't get to see most of it.** For 5,309 of the 5,757 reports, the way from where the
+data comes from to where it does harm was too long. Nearly always it had more than 50 steps, and
+in the others there was too much code around the steps. zeroday doesn't ask then, and the reports
+stay on the list. That includes the bugs in uv and mistral.rs. So on a large project, the built in
+rules are noisy. A rule for one project isn't: each of ours reported 7 places at most.
 
 ## Run it
 
-You need Nix, `bwrap`, `curl`, `jq`, `python3`, GNU `time`, and about 25 GB of space.
+You need Nix, `bwrap`, `curl`, `jq`, `python3`, GNU `time`, and about 40 GB of space.
 Everything goes into `~/.cache/zeroday-bench`, or into `$BENCH_DIR`.
 
 ```bash
@@ -65,12 +124,13 @@ nix develop -c bench/get.sh
 nix develop -c bench/run.sh zeroday
 nix develop -c bench/run.sh semgrep
 nix develop -c bench/run.sh codeql
+nix develop -c bench/run.sh rules
 python3 -I bench/score.py
 ```
 
-`get.sh` downloads the five projects and Semgrep's rules. It does not install Semgrep
-or CodeQL. Put them in `tools/semgrep` and `tools/codeql` there. We do not keep
-Semgrep's rules here, because their license does not allow it.
+`get.sh` downloads the projects and Semgrep's rules, and builds zeroday. It does not install
+Semgrep or CodeQL. Put them in `tools/semgrep` and `tools/codeql` there. We used Semgrep 1.190.0
+and CodeQL 2.27.7. We do not keep Semgrep's rules here, because their license does not allow it.
 
 CodeQL can run code of the projects it scans. So every tool runs in a box without a
 network. It can read your system, but not your home folder or `/run`, and it can only
