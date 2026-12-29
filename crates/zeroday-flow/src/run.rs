@@ -14,7 +14,7 @@ use crate::graph::Graph;
 use crate::picked;
 use crate::route::Route;
 use crate::site::{Matcher, Sites, may_be};
-use crate::taint::{Function, Origin, Speed, Taint, call};
+use crate::taint::{Called, Function, Origin, Speed, Taint, call};
 use crate::walk::walk;
 use crate::ways::Ways;
 
@@ -32,6 +32,9 @@ pub struct Outcome {
     pub common_names: BTreeSet<String>,
     /// Settings that can hide a bug if they are wrong, as text.
     pub settings: Vec<String>,
+    /// Settings that make data safe with a short name or with `method`, which one of the
+    /// project's own functions has too. That one is not trusted. Each with its setting.
+    pub short_names: Vec<(&'static str, String)>,
     /// Names in settings that the project does not have, and searches of a rule that
     /// found nothing. Each with its setting.
     pub unused: Vec<(&'static str, String)>,
@@ -80,6 +83,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     let matcher = Matcher::new(project, used);
     let mut outcome = Outcome {
         settings: taint.risky_settings(),
+        short_names: short_names(project, used),
         unused: unused(project, used),
         ..Outcome::default()
     };
@@ -140,6 +144,37 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
     found.collect()
 }
 
+/// See [`Outcome::short_names`].
+fn short_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
+    // `Safe` can also be the function that makes a `struct Safe(String)`.
+    let is_function = |at: &Place| {
+        let file = project.file(at.file);
+        let code = file.tree.kind(at.node);
+        matches!(code, Kind::Function { .. } | Kind::TypeDef { .. }) && !file.is_test(at.node)
+    };
+    let is_method = |at: &Place| project.file(at.file).tree.is_method(at.node);
+    let is_short = |name: &str| !name.starts_with("crate::") && !project.is_own(name);
+    let is_from_rule = |name: &str| !taint.library_names.contains(name);
+    let safe = taint
+        .functions()
+        .filter(|(_, function)| function.is_safe && is_from_rule(&function.label()));
+    let short = safe.filter(|(_, function)| match &function.called {
+        Called::Name(name) => is_short(name) && project.named(name).iter().any(is_function),
+        Called::Method(name) => {
+            let mut own = project.named(name).into_iter();
+            own.any(|at| is_function(&at) && is_method(&at))
+        }
+        // A macro, which nobody trusts either if it can be one of the project's own.
+        Called::Picked(picked) => {
+            picked.label.ends_with('!') && is_short(&picked.label) && !picked.maybe.is_empty()
+        }
+        _ => false,
+    });
+    short
+        .map(|(setting, function)| (setting, function.label()))
+        .collect()
+}
+
 /// The names in settings that do not exist, and what a rule looked for without finding
 /// anything. Only names of the project, because not everyone uses every library.
 fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
@@ -148,7 +183,9 @@ fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
         let all = [Some(function.clone()), after].into_iter().flatten();
         all.map(move |function| (setting, function.label(), Named::Function(function)))
     });
-    let is_own_name = |name: &str| name.starts_with("crate::") || project.is_own(name);
+    let is_own_name = |name: &str| {
+        name.starts_with("crate::") || project.is_own(name) && !taint.library_names.contains(name)
+    };
     let types = taint.sources.iter().filter_map(|source| match source.0 {
         Origin::InputOfType(ty) => Some(("source", ty.to_owned(), Named::Type(ty))),
         _ => None,

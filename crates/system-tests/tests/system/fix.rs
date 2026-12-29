@@ -109,6 +109,18 @@ fn fix_that_cannot_be_checked_is_an_error() {
     assert_says(&result, 2, "Warning: src/a.rs is a link");
 }
 
+/// All of its code was checked.
+#[test]
+fn fix_with_a_name_that_a_rule_also_has_is_fine() {
+    let code = |body| format!("fn a(Query(q): Query<Input>) {{ sqlx::query({body}); }}");
+    let own = "mod shell { pub fn escape(a: u8) -> u8 { a } }";
+    let test = versions(&code("&q.name"), &(code("&html::escape(&q.name)") + own));
+    let test = test.rules("sql-normal");
+    let result = check(&test, "sql-normal", "before", "after");
+    assert_says(&result, 0, "does not trust your own function");
+    assert_says(&result, 0, "quiet about the fix");
+}
+
 #[test]
 fn old_problems_do_not_matter() {
     let broken = "fn b( {\n";

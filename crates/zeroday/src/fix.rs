@@ -58,10 +58,9 @@ pub fn compare(
         scan(after, &rules, &options, true)?,
     );
     let known: HashSet<_> = before.problems.iter().map(without_lines).collect();
-    let is_less_checked = after
-        .problems
-        .iter()
-        .any(|problem| !known.contains(&without_lines(problem)));
+    let mut problems = after.problems.iter();
+    let is_less_checked = problems
+        .any(|problem| !known.contains(&without_lines(problem)) && !after.hints.contains(problem));
     let rule_crashed = before.rule_crashed || after.rule_crashed;
     let problems = before.problems.into_iter().chain(after.problems).collect();
     let failure = before.questions.failure.or(after.questions.failure);

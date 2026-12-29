@@ -172,7 +172,7 @@ A name that starts with `crate::` can also come from a `use` or a `type`. After 
 
 If nobody wrote down what `x` is, `x.run_raw(text)` still counts as this source or sink. That is a guess, so it does not work for a name that the standard library has too, such as `next`. If more than 16 of your methods have the name and as many arguments, zeroday does not guess either, and `problems` lists the name.
 
-To make data safe, everything has to be clear. The type has to be written down, and a `use` only counts if it is `pub` and nothing else can have that name. If zeroday does not believe that something is safe, use its full name, such as `crate::files::safe_join`.
+To make data safe, everything has to be clear. The type has to be written down, and a `use` only counts if it is `pub` and nothing else can have that name. So in `cleaned_by` and `trusted_check`, write the full name of your own functions, such as `crate::files::safe_join`. A short name such as `call("safe_join")` only means functions of libraries. `method("clean")` does not work for your own methods either, so use `call("crate::Text::clean")`. If one of yours has a name that you wrote like this, `problems` says so.
 
 In your own `macro_rules`, zeroday finds a sink that gets an input or a variable of the macro. It does not see a source or a cleaner in there, or a function of yours that leads to a sink. If you have such a macro, name it in the rule, as in `.sink(call("crate::save!"))`. `problems` lists the macros where the called function is an input.
 

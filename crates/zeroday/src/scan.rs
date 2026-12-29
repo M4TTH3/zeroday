@@ -32,6 +32,9 @@ pub struct Report {
     /// clear, which a comparison can change.
     pub groups: Vec<Group>,
     pub problems: Vec<Problem>,
+    /// Those of the problems that are about how a rule is written, and not about code that
+    /// nobody checked.
+    pub hints: Vec<Problem>,
     /// Findings that were left out because they are in test code.
     pub skipped_in_tests: usize,
     /// Findings that were left out because a rule found too much.
@@ -339,6 +342,8 @@ impl Found<'_, '_> {
         problems.extend(texts.problems());
         problems.extend(too_long(&cases, &triaged.too_long));
         problems.extend(rule_problems(rules, &outcome.notes));
+        let hints = hints(rules, &outcome.notes);
+        problems.extend(hints.iter().cloned());
         let rule_crashed = !outcome.crashes.is_empty();
         problems.extend(outcome.problems);
         problems.extend(outcome.crashes);
@@ -352,6 +357,7 @@ impl Found<'_, '_> {
             groups: Vec::new(),
             issues,
             problems,
+            hints,
             skipped_in_tests: outcome.skipped_in_tests,
             dropped: outcome.dropped,
             questions: Questions {
@@ -365,6 +371,20 @@ impl Found<'_, '_> {
             new_since: None,
         }
     }
+}
+
+/// Settings that could mean one of the project's own functions, but do not.
+pub fn hints(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
+    let all = rules.iter().zip(notes).flat_map(|(rule, notes)| {
+        notes.short_names.iter().map(|(setting, value)| {
+            Problem::anywhere(format!(
+                "{setting}({value:?}) in rule {} does not trust your own function with that \
+                 name. Start with crate:: if you mean that one, or with the name of a library",
+                rule.id
+            ))
+        })
+    });
+    all.collect()
 }
 
 /// What the rules could not do.

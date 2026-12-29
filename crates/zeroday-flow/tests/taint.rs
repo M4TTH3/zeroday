@@ -3,8 +3,8 @@
 
 use zeroday_ast::{Package, Place, Project};
 use zeroday_flow::{
-    Options, Outcome, Taint, any_of, call, find_routes, input_of_type, method, parse_to_number,
-    value_of, web_request_params,
+    Options, Outcome, Taint, any_of, call, field, find_routes, input_of_type, method,
+    parse_to_number, value_of, web_request_params,
 };
 
 fn project(files: &[(&str, &str)]) -> Project {
@@ -253,6 +253,7 @@ fn functions_that_call_each_other_are_followed() {
 fn every_kind_of_source_is_known() {
     for code in [
         "use axum::extract::Path; fn f(Path(x): Path<String>) { sqlx::query(&x); }",
+        "use axum::extract::*; fn f(Path(x): Path<String>) { sqlx::query(&x); }",
         "use actix_web::web; fn f(x: web::Path<String>) { sqlx::query(&x.into_inner()); }",
         "use actix_web::HttpRequest; fn f(x: HttpRequest) { sqlx::query(x.query_string()); }",
         "use actix_web::HttpRequest; fn f(x: &HttpRequest) { sqlx::query(x.query_string()); }",
@@ -265,6 +266,8 @@ fn every_kind_of_source_is_known() {
     }
     for code in [
         "use std::path::Path; fn f(x: &Path) { sqlx::query(x); }",
+        "use std::path::*; fn f(x: &Path) { sqlx::query(x); }",
+        "use super::*; fn f(x: Option<&Path>) { sqlx::query(x); }",
         "use axum::extract::State; fn f(State(x): State<Db>) { sqlx::query(x.name); }",
         "use axum::extract::State; fn f(State(x): State<Cache<Json<P>>>) { sqlx::query(x.name); }",
         "use axum::extract::Path; fn f(Path(x): Path<u32>) { sqlx::query(&format!(\"{x}\")); }",
@@ -491,8 +494,102 @@ fn a_trusted_check_makes_a_value_safe() {
             "let mut q = p.sort; if is_allowed(&q) { q = p.name; sqlx::query(&q); }",
             1,
         ),
+        (
+            "let q = is_allowed(&p.sort).then_some(p.sort)?; sqlx::query(&q);",
+            0,
+        ),
+        (
+            "let q = is_allowed(&p.sort).then_some(p.sort.as_str())?; sqlx::query(q);",
+            0,
+        ),
+        (
+            "let q = is_allowed(&p.sort).then(|| p.sort.clone())?; sqlx::query(&q);",
+            0,
+        ),
+        ("is_allowed(&p.sort).then(|| sqlx::query(&p.sort));", 0),
+        (
+            "if let Some(q) = is_allowed(&p.sort).then_some(&p.sort) { sqlx::query(q); }",
+            0,
+        ),
+        (
+            "let q = is_allowed(&p.sort).then_some(p.name)?; sqlx::query(&q);",
+            1,
+        ),
+        (
+            "let q = (!is_allowed(&p.sort)).then_some(p.sort)?; sqlx::query(&q);",
+            1,
+        ),
+        ("is_allowed(&p.sort).then(|| sqlx::query(&p.name));", 1),
+        // This runs before anybody looks at the check.
+        ("is_allowed(&p.sort).then_some(sqlx::query(&p.sort));", 1),
+        // This one is not the `then` of `bool`.
+        ("is_allowed(&p.sort).then(|_| sqlx::query(&p.sort));", 1),
+        // A check in a block says the same, also with a `!`.
+        (
+            "let q = { is_allowed(&p.sort) }.then(|| p.sort)?; sqlx::query(&q);",
+            0,
+        ),
+        (
+            "let q = { !is_allowed(&p.sort) }.then(|| p.sort)?; sqlx::query(&q);",
+            1,
+        ),
+        ("if { !is_allowed(&p.sort) } { sqlx::query(&p.sort); }", 1),
+        (
+            "if unsafe { !is_allowed(&p.sort) } { sqlx::query(&p.sort); }",
+            1,
+        ),
+        (
+            "let q = { ![\"a\", \"b\"].contains(&p.sort.as_str()) }.then(|| p.sort)?; sqlx::query(&q);",
+            1,
+        ),
+        ("is_allowed(&p.sort).then_some(1); sqlx::query(&p.sort);", 1),
     ] {
         assert_eq!(count(&rule, body), expected, "{body}");
+    }
+    let own = "trait Then { fn then(&self, f: F) { f() } } impl Then for bool {}
+        fn is_allowed(x: &str) -> bool { x == \"a\" }
+        fn f(Query(p): Query<P>) { is_allowed(&p.sort).then(|| sqlx::query(&p.sort)); }";
+    assert_eq!(look(&rule, own).1.routes.len(), 1);
+    let code = "use sqlx::PgPool; fn is_allowed(x: &str) -> bool { x == \"a\" }
+        fn f(db: PgPool, Query(p): Query<P>) { is_allowed(&p.sort).then_some(db.fetch_all(&p.sort)); }";
+    assert_eq!(look(&rule, code).1.routes.len(), 1);
+    // `other!` writes the `then` of this type.
+    let own = "struct Check(bool); other! { Check } fn is_allowed(x: &str) -> Check { Check(true) }
+        fn f(Query(p): Query<P>) { is_allowed(&p.sort).then(|| sqlx::query(&p.sort)); }";
+    assert_eq!(look(&rule, own).1.routes.len(), 1);
+    let own = "impl Sort { fn clone(&self) -> S { sqlx::query(&self.0); x() } }
+        struct P { sort: Sort } struct Sort(String); fn is_allowed(x: &str) -> bool { x == \"a\" }
+        fn f(Query(p): Query<P>) { is_allowed(&p.sort).then_some(p.sort.clone()); }";
+    assert_eq!(look(&rule, own).1.routes.len(), 1);
+}
+
+/// Otherwise a fake for a test could hide a bug.
+#[test]
+fn a_method_in_a_file_of_tests_does_not_count() {
+    let code = "pub struct Db(rusqlite::Connection);
+        fn f(db: Db, Query(p): Query<P>) { db.execute(&p.name, []); }";
+    let method = "trait Go { fn execute(&self, a: &str); }
+        impl Go for crate::Db { fn execute(&self, a: &str) {} }";
+    for (tests, count) in [("#[cfg(test)] mod other;", 1), ("mod other;", 0)] {
+        let lib = format!("{tests} {code}");
+        let project = project(&[("src/lib.rs", &lib), ("src/other.rs", method)]);
+        let outcome = find_routes(&project, &sql(), Options::default());
+        assert_eq!(outcome.routes.len(), count, "{tests}");
+    }
+}
+
+/// `Path` can be the one of a web framework. A rule that asks for it means every one.
+#[test]
+fn a_rule_can_ask_for_a_type_that_nobody_can_find() {
+    let every = Taint::new()
+        .source(input_of_type("Path"))
+        .sink(call("sqlx::query").arg(0));
+    for code in [
+        "use super::*; fn f(x: &Path) { sqlx::query(x); }",
+        "fn f(x: &Path) { sqlx::query(x); }",
+    ] {
+        assert_eq!(look(&every, code).1.routes.len(), 1, "{code}");
+        assert_eq!(look(&sql(), code).1.routes.len(), 0, "{code}");
     }
 }
 
@@ -587,6 +684,76 @@ fn names_that_nobody_uses_are_listed() {
     ];
     let expected = expected.map(|(setting, name)| (setting, name.to_owned()));
     assert_eq!(outcome.unused, expected);
+}
+
+/// Somebody can scan the library itself, in another version.
+#[test]
+fn names_of_libraries_can_be_missing() {
+    let package = |taint: &Taint| {
+        let package = Package {
+            name: "tar".into(),
+            ..Package::default()
+        };
+        let code = "pub struct Archive; pub struct Path; impl Path { fn tidy(x: u8) {} }";
+        let files = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
+        let project = Project::new(files, vec![package]);
+        find_routes(&project, taint, Options::default())
+    };
+    let rule = Taint::new()
+        .source(call("tar::Archive::entries"))
+        .source(input_of_type("tar::Entry"))
+        .sink(call("std::fs::File::open").arg(0))
+        .cleaned_by(call("Path::tidy"));
+    let outcome = package(&rule);
+    assert_eq!((outcome.unused.len(), outcome.short_names.len()), (2, 1));
+    // What a project adds is still checked.
+    let outcome = package(
+        &rule
+            .names_so_far_are_from_libraries()
+            .source(call("tar::Archive::entires")),
+    );
+    let expected = [("source", "tar::Archive::entires".to_owned())];
+    assert_eq!(outcome.unused, expected);
+    assert_eq!(outcome.short_names, []);
+}
+
+/// Nothing would say why the value is still not safe.
+#[test]
+fn a_short_name_that_is_not_trusted_is_listed() {
+    let taint = sql()
+        .sink(call("save").arg(0))
+        .cleaned_by(call("escape"))
+        .cleaned_by(call("Text::escape"))
+        .cleaned_by(call("tidy!"))
+        .cleaned_by(call("crate::escape"))
+        .cleaned_by(call("other::escape"))
+        .cleaned_by(call("Safe"))
+        .cleaned_by(call("for_tests"))
+        .cleaned_by(method("tidied"))
+        .cleaned_by(method("escape"))
+        .cleaned_by(method("sort"))
+        .cleaned_by(field("crate::Text::safe"))
+        .trusted_check("is_word")
+        .trusted_check("is_fine");
+    let code = "fn save(x: &str) {} fn escape(x: &str) -> String { x.into() }
+        struct Text { safe: String } impl Text {
+            fn escape(x: &str) -> String { x.into() }
+            fn tidied(&self) -> String { self.safe.clone() }
+        }
+        struct Safe(String); fn is_word(x: &str) -> bool { true }
+        #[cfg(test)] mod tests { fn for_tests() {} }
+        macro_rules! tidy { ($x:expr) => { $x } } fn f() { tidy!(1); }";
+    let (_, outcome) = look(&taint, code);
+    let expected = [
+        ("cleaned_by", "escape"),
+        ("cleaned_by", "Text::escape"),
+        ("cleaned_by", "tidy!"),
+        ("cleaned_by", "Safe"),
+        ("cleaned_by", "tidied"),
+        ("trusted_check", "is_word"),
+    ];
+    let expected = expected.map(|(setting, name)| (setting, name.to_owned()));
+    assert_eq!(outcome.short_names, expected);
 }
 
 #[test]

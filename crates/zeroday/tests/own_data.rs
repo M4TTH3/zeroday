@@ -59,6 +59,15 @@ fn a_field_can_be_a_source() {
         (1, "fn f(u: &User) { log(&u.email) }"),
         (0, "fn f(u: &User) { log(&u.name) }"),
         (0, "fn f(u: &Shop) { log(&u.email) }"),
+        // A `Deref` leads to the field.
+        (
+            1,
+            "struct Open { user: User } fn f(o: Open) { log(&o.email) }",
+        ),
+        (
+            1,
+            "#[derive(Default)] struct Open(User); fn f() { let o = Open::default(); log(&o.email) }",
+        ),
         // Nobody wrote down the type.
         (1, "fn f() { let u = load(); log(&u.email) }"),
         (
@@ -161,6 +170,11 @@ fn a_field_can_be_safe() {
         (
             1,
             "struct Input { id: Id, text: String } fn f(i: Input) { log(i.text) }",
+        ),
+        // Nobody knows if a `Deref` leads to the input.
+        (
+            1,
+            "struct Input { id: Id } struct Open { input: Input } fn f(o: Open, i: Input) { let o = Open { input: i }; log(o.id) }",
         ),
         // It can be the `id` of something else.
         (
@@ -648,6 +662,21 @@ fn a_name_can_come_from_a_pub_use() {
         assert_eq!(check.problems(), Vec::<String>::new());
         assert_eq!(check.run().len(), count, "{body}");
     }
+}
+
+#[test]
+fn a_function_that_is_not_trusted_is_a_problem() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = to_log().source(call("read"));
+        taint.cleaned_by(call("escape"))
+    }
+    let code = "fn f() { log(escape(read())) } fn escape(a: &str) -> String { x(a) }";
+    let check = check(Follows(taint)).file("src/lib.rs", code);
+    assert_eq!(check.run().len(), 1);
+    let expected = "cleaned_by(\"escape\") in rule";
+    let problems = check.problems();
+    assert!(problems[0].contains(expected), "{problems:?}");
+    assert!(problems[0].contains("Start with crate::"), "{problems:?}");
 }
 
 /// The one that a rule trusts must not be another one with the same name.

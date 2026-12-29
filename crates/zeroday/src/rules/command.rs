@@ -22,7 +22,7 @@ impl Plugin for CommandInjection {
             .source(web_request_params())
             .sink(call("std::process::Command::new").arg(0))
             .cleaned_by(parse_to_number());
-        for route in cx.taint(command) {
+        for route in cx.taint(command.names_so_far_are_from_libraries()) {
             if route.sink().name() == "new" {
                 out.report_route(&route, "a request chooses which program to run");
             } else {

@@ -4,7 +4,7 @@ use zeroday_sdk::{Finding, Plugin};
 
 use crate::rule::Rule;
 use crate::sample::{Files, try_rule};
-use crate::scan::rule_problems;
+use crate::scan::{hints, rule_problems};
 use crate::{engine, questions};
 
 /// Starts a test of a rule. Its questions are not asked, because the command
@@ -96,9 +96,10 @@ impl Check {
         let rule = self.settings();
         let result = engine::with_big_stacks(|| {
             try_rule(rule, &self.files, |rule, _, _, notes| {
-                let problems =
-                    rule_problems(std::slice::from_ref(rule), std::slice::from_ref(notes));
-                problems.into_iter().map(|problem| problem.what).collect()
+                let (rule, notes) = (std::slice::from_ref(rule), std::slice::from_ref(notes));
+                let problems = rule_problems(rule, notes).into_iter();
+                let problems = problems.chain(hints(rule, notes));
+                problems.map(|problem| problem.what).collect()
             })
         });
         result.unwrap_or_else(|problem| panic!("{problem}"))

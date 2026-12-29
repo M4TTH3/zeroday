@@ -1,6 +1,6 @@
 //! What a rule asks for.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::panic::Location;
 use std::path::Path;
 use std::sync::Arc;
@@ -444,6 +444,8 @@ pub struct Taint {
     /// What a rule had, until somebody changed it.
     lost_sources: Vec<Source>,
     lost_sinks: Vec<Argument>,
+    /// See [`Taint::names_so_far_are_from_libraries`].
+    pub(crate) library_names: BTreeSet<String>,
 }
 
 impl Taint {
@@ -499,8 +501,9 @@ impl Taint {
 
     /// A function that gives `true`, `Ok` or `Some` if its arguments are safe, or
     /// only one of them. With `is_allowed`, `x` is safe inside
-    /// `if is_allowed(&x)` and after `is_allowed(&x)?`. It does not count if the
-    /// answer goes into a variable first.
+    /// `if is_allowed(&x)`, after `is_allowed(&x)?`, and in what
+    /// `is_allowed(&x).then_some(x)` gives. It does not count if the answer goes into a
+    /// variable first, or in `list.filter(is_allowed)`.
     ///
     /// For `can_read(&user, &path)`, use `call("can_read").arg(1)`. Otherwise the
     /// `user` counts as safe too.
@@ -526,6 +529,16 @@ impl Taint {
     /// Only uses the sinks you named.
     pub fn without_library_data(mut self) -> Self {
         self.no_library_sinks = true;
+        self
+    }
+
+    /// Says that all names so far are from libraries. The project can be one of those, in a
+    /// version that does not have all of them. Then a name that is missing is no mistake.
+    #[doc(hidden)]
+    pub fn names_so_far_are_from_libraries(mut self) -> Self {
+        let functions = self.functions().map(|(_, function)| function.label());
+        let sources = self.sources.iter().map(Source::label);
+        self.library_names = functions.chain(sources).collect();
         self
     }
 

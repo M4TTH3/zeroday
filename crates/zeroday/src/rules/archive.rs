@@ -109,7 +109,7 @@ impl Plugin for ArchivePath {
         for &name in ENTRY_TYPES {
             path = path.source(input_of_type(name));
         }
-        for route in cx.taint(path) {
+        for route in cx.taint(path.names_so_far_are_from_libraries()) {
             out.report_route(&route, "the path of this file comes out of an archive")
                 .dismiss_if_yes("stays_inside", STAYS_INSIDE);
         }

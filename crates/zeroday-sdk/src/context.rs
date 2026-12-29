@@ -236,6 +236,9 @@ impl<'a> ProjectCx<'a> {
             let unused = outcome.unused.iter();
             let owned = |(setting, value): &(&str, String)| (setting.to_string(), value.clone());
             notes.unused.extend(unused.map(owned));
+            notes
+                .short_names
+                .extend(outcome.short_names.iter().map(owned));
             notes.too_long.extend(too_long);
             notes.common_names.extend(outcome.common_names);
             notes.is_cut |= outcome.is_cut;

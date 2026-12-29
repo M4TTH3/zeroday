@@ -34,7 +34,7 @@ impl Plugin for RequestForgery {
             .only_passes(method("append_pair").receiver())
             .only_passes(method("clear").receiver())
             .only_passes(call("Url::parse_with_params").arg(0));
-        for route in cx.taint(address) {
+        for route in cx.taint(address.names_so_far_are_from_libraries()) {
             out.report_route(&route, "a visitor can change where this request goes")
                 .dismiss_if_yes("is_fixed", IS_FIXED);
         }

@@ -17,6 +17,9 @@ pub struct Notes {
     pub settings: BTreeSet<String>,
     /// Settings with a value that matches nothing in the project, and the value.
     pub unused: BTreeSet<(String, String)>,
+    /// Settings that make data safe, with a name that one of the project's own functions
+    /// has too. That one is not trusted without its full name.
+    pub short_names: BTreeSet<(String, String)>,
     /// The path and line of each function with too much in it.
     pub too_long: BTreeSet<(String, usize)>,
     /// Names that too many functions have to follow data into each of them.

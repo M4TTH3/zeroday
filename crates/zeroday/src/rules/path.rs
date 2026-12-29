@@ -30,7 +30,7 @@ impl Plugin for PathTraversal {
             .cleaned_by(call("std::path::Path::extension"))
             .cleaned_by(call("std::path::PathBuf::extension"))
             .cleaned_by(call("sanitize_filename::sanitize"));
-        for route in cx.taint(path) {
+        for route in cx.taint(path.names_so_far_are_from_libraries()) {
             out.report_route(&route, "the path of this file comes from a request")
                 .dismiss_if_yes("stays_inside", STAYS_INSIDE);
         }
