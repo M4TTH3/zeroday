@@ -4,17 +4,22 @@
 //! each finding through these steps:
 //!
 //! 1. `evidence` collects the code Jev needs to see.
-//! 2. `request` turns it into a question, always in the same form.
-//! 3. `cache` looks for a saved answer.
-//! 4. `jev` asks, if there is none.
-//! 5. `verdict` turns the number into a status.
+//! 2. `helpers` lists the project's own functions, macros and types that this code uses.
+//! 3. `request` turns both into questions, always in the same form.
+//! 4. `cache` looks for saved answers.
+//! 5. `jev` asks, if there are none.
+//! 6. `verdict` turns the numbers into a status.
+//!
+//! `reading` does this for one finding, and `queue` asks for all of them.
 
 mod cache;
 mod cost;
 mod evidence;
+mod helpers;
 mod jev;
 mod print;
 mod queue;
+mod reading;
 mod request;
 mod triage;
 mod verdict;
@@ -24,8 +29,8 @@ pub use cost::Cost;
 pub use evidence::item_around;
 pub use jev::Jev;
 pub use request::{Answers, Request};
-pub use triage::{Case, Triage, Triaged, Verdict};
-pub use verdict::Status;
+pub use triage::{Case, Triage, Triaged};
+pub use verdict::{HelperInfo, Status, Verdict};
 
 /// Something that answers questions. [`Jev`] is the real one.
 pub trait Judge: Sync {

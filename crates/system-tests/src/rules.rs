@@ -19,6 +19,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
     let mut all = plugins![
         ask("unwrap-in-handler"),
         ask("two-questions"),
+        ask("unwrap-with-helper"),
         UnwrapInHandler {
             limits: strict,
             ..ask("strict-unwrap")
@@ -395,8 +396,14 @@ impl Plugin for UnwrapInHandler {
             "guarded",
             "fn good() { if m.contains_key(&k) { m.get(&k).unwrap(); } }",
         );
+        let mut examples = vec![bug, safe];
+        if self.id == "unwrap-with-helper" {
+            let code = "fn fine() { if is_known(&k) { m.get(&k).unwrap(); } }
+                fn is_known(k: &Key) -> bool { true }";
+            examples.push(Example::safe("guarded", code));
+        }
         match self.examples {
-            true => vec![bug, safe]
+            true => examples
                 .into_iter()
                 .map(|example| example.in_file("src/handlers/user.rs"))
                 .collect(),

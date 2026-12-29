@@ -69,4 +69,4 @@ pub use zeroday_flow::{
     parse_to_number, public_inputs, web_request_params,
 };
 #[doc(hidden)]
-pub use zeroday_flow::{Options, check_name};
+pub use zeroday_flow::{Options, can_be_own, check_name};

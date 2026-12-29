@@ -46,6 +46,45 @@ impl Status {
     }
 }
 
+/// What we think of one finding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Verdict {
+    /// What should happen with it.
+    pub status: Status,
+    /// The answers that led to it.
+    pub answers: Answers,
+    /// What may decide whether the code is safe, but the model did not see it.
+    pub helpers: Vec<HelperInfo>,
+}
+
+impl Verdict {
+    /// For a finding that has no answers.
+    pub fn without_answers(status: Status) -> Self {
+        Verdict {
+            status,
+            answers: Answers::new(),
+            helpers: Vec::new(),
+        }
+    }
+}
+
+/// A function, macro or type of the project that may decide whether some code is safe.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct HelperInfo {
+    /// Its name in the code that uses it.
+    pub name: String,
+    /// The file it is in. `None` if there is more than one, or none that we can see.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Its first line there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    /// How sure the model is that it matters, from 0 to 1. `None` if we did not ask,
+    /// because there are too many or its name is too long.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matters: Option<f64>,
+}
+
 /// Turns answers into a status.
 ///
 /// A finding is only dismissed if every question says so. If they disagree,

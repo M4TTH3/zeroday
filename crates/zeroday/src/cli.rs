@@ -394,7 +394,7 @@ fn print_summary(
     if questions.asked + questions.saved > 0 {
         writeln!(
             to,
-            "Questions for the AI model: {} asked{}, {} already answered",
+            "Requests to the AI model: {} sent{}, {} already answered",
             questions.asked,
             price(questions.cost.dollars),
             questions.saved

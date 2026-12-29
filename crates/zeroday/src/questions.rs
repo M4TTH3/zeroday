@@ -50,13 +50,17 @@ impl Card {
         *count += 1;
         *dismissed += usize::from(was_dismissed);
         let answer = result.answer;
+        let why = match result.unseen.is_empty() {
+            true => String::new(),
+            false => format!(", depends on {}", result.unseen.join(", ")),
+        };
         match (example.is_bug, was_dismissed) {
             (true, true) => self
                 .notes
                 .push(format!("hidden bug, answer {answer:.2}: {about}")),
             (false, false) => self
                 .notes
-                .push(format!("not cleared, answer {answer:.2}: {about}")),
+                .push(format!("not cleared, answer {answer:.2}{why}: {about}")),
             _ => {}
         }
     }
@@ -91,6 +95,8 @@ fn describe(number: usize, example: &Example) -> String {
 struct Outcome {
     is_dismissed: bool,
     answer: f64,
+    /// The helpers that the model would have to see.
+    unseen: Vec<String>,
 }
 
 /// Why an example has no outcome.
@@ -178,6 +184,7 @@ fn ask(
         limits: rule.limits,
         // On trial nothing is dismissed, but we want to know if it would be.
         trust: Trust::Trusted,
+        is_example: true,
     });
     let triaged = triage.run(sources, &cases.collect::<Vec<_>>());
     if !triaged.too_long.is_empty() {
@@ -202,5 +209,6 @@ fn ask(
     Ok(Outcome {
         is_dismissed: verdict.status == Status::Dismissed,
         answer: *answer.ok_or_else(missing)?,
+        unseen: verdict.helpers.into_iter().map(|one| one.name).collect(),
     })
 }

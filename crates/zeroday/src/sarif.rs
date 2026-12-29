@@ -68,10 +68,19 @@ fn result(issue: &Issue, prefix: &str) -> Value {
         "" => issue.rule,
         message => message,
     };
+    let mut message = without_links(message);
+    if let Some(helper) = issue.helpers.first() {
+        let more = match issue.helpers.len() - 1 {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let name = without_links(&helper.name);
+        message += &format!(". The AI model did not see {name}{more}, which may matter here.");
+    }
     let mut result = json!({
         "ruleId": issue.rule,
         "level": if issue.status == Status::Open { "error" } else { "warning" },
-        "message": { "text": without_links(message) },
+        "message": { "text": message },
         "locations": [{ "physicalLocation": place(prefix, &issue.path, issue.line) }],
         // So that GitHub knows it again when the code above it changes.
         "partialFingerprints": { "primaryLocationLineHash": issue.id },

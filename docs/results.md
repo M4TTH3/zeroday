@@ -34,17 +34,30 @@ An issue looks like this:
 
 - `id` stays the same when the code moves in its file, and when only comments or formatting change. It changes with the rule, the file, the function name, the reported code, or the calls that lead to it. For a circle, every function or module in it counts.
 - `function` starts with the `mod`, `impl` or trait around it. It is only empty at the top level of a file.
-- `why`, `route` and `answers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, and what the model said. A step has a `path`, `line` and `code`, and sometimes a `note`, for example if zeroday had to guess.
+- `why`, `route`, `answers` and `helpers` are left out if they are empty. They hold the reason for the rule, the steps that lead to the issue, what the model said, and what it did not see. A step has a `path`, `line` and `code`, and sometimes a `note`, for example if zeroday had to guess.
 
 | Status | Meaning |
 |---|---|
 | `open` | Should be fixed |
 | `untriaged` | The rule has a question, but nobody answered it, or the code was too long to send. Treat it as open |
-| `needs_review` | Somebody should look. The model was not sure, or it may not dismiss this. That is so for a rule on trial, and if data can also get there in ways the model did not see |
+| `needs_review` | Somebody should look. The model was not sure, or it thinks that this is a false alarm but may not dismiss it. That happens if the rule is on trial, if data can also get there in ways the model did not see, or if the issue has `helpers` |
 | `dismissed` | A false alarm |
 | `ignored` | A comment in the code says why this is fine. The reason is in `comment` |
 
 `zeroday.sarif` has everything but the last two, up to the 25,000 issues that GitHub accepts.
+
+### Code that the model did not see
+
+A function called `is_safe` can be wrong, and the model only sees its name. So zeroday also asks about each function, macro and type of your project that the code uses but the model does not see. Does it check or change a value in the reported code, or decide if that code runs? If so, the model cannot dismiss the issue, and `helpers` says what to look at:
+
+```json
+"answers": { "stays_inside": 0.91 },
+"helpers": [{ "name": "is_safe", "path": "src/names.rs", "line": 3, "matters": 0.88 }]
+```
+
+`matters` is how sure the model is of that, from 0 to 1. A function or macro is listed above 0.3, and a type from 0.5. zeroday asks about 100 names at most, and not about those with more than 64 characters. If it did not ask, there is no `matters`. `path` and `line` are left out if there is more than one with that name, or if a macro makes it.
+
+If the function is right, you can [tell the rule about it](rules.md#follow-data), or [ignore the issue](#ignore-one-issue) with a comment.
 
 ## What a scan costs
 
@@ -55,7 +68,7 @@ Scanned 105 files with 24509 lines in 1.5 s, wrote 163 issues to zeroday-out
   115 open
   29 needs_review
   19 untriaged
-Questions for the AI model: 38 asked for $0.0018, 0 already answered
+Requests to the AI model: 38 sent for $0.0018, 0 already answered
 ```
 
 Answers are saved, so the next scan only asks about code that changed. The manifest has these numbers too, except the time. `tokens` is how much text the model read and wrote. It is left out if the service does not say.
@@ -107,7 +120,7 @@ The manifest lists groups under `groups`, with the last step that all of them sh
 | `problems` | Code that was not read or not followed, and settings that match nothing. Look here if a result surprises you |
 | `rules` | For each rule, whether the model may dismiss its findings, its `settings` that can hide a bug, and how many files it leaves out (`files_left_out`) |
 | `new_since` | How many issues are new, if you compared with an earlier commit |
-| `questions` | How many questions the model got (`asked`), how many had a saved answer (`saved`), and why some have no answer (`failure`) |
+| `questions` | How many requests the model got (`asked`), how many had a saved answer (`saved`), and why some have no answer (`failure`) |
 | `skipped_in_tests` | Findings in test code, which are not reported |
 | `dropped` | Findings that were too many to keep |
 | `rule_crashed`, `strict` | Whether a rule crashed, and whether you used `--strict` |
@@ -138,7 +151,7 @@ cargo zeroday scan . --out zeroday-out --fail-on open --new-since main
 
 All issues are still written, and `new` says which ones are new. An issue keeps its `id` when it moves in a file, but it counts as new after you rename the file or the function. It is also new if
 
-- it was dismissed before and is open now, for example because somebody removed a check
+- it was dismissed before and is not any more, for example because somebody removed a check or moved it into another function
 - nobody could say if it was fine, and the code around it changed
 - it has a comment that is not approved yet
 
@@ -160,6 +173,7 @@ Nothing, unless you set a key. Then this goes to OpenRouter for each issue with 
 - the question and the reported code
 - the function around it and the constants it uses, without comments. If the issue has a route, every function it shows
 - outside of functions the whole item, such as an `impl` block. For plain text, the 20 lines above and below
+- a question about each function, macro and type of your project that this code uses. It has the name, not the code
 
 Text that looks like a password or key is replaced first, in the results too. With `scan --no-triage` nothing is sent. `check-rule` and `check-questions` ask the model too.
 

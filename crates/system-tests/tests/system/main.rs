@@ -6,6 +6,7 @@ mod exit_code;
 mod fake_jev;
 mod files;
 mod fix;
+mod helpers;
 mod hidden;
 mod hostile;
 mod ids;

@@ -131,16 +131,13 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    use zeroday_sdk::Question;
-
     use super::*;
     use crate::Answers;
     use crate::evidence::Evidence;
 
     fn request() -> Request {
-        let question = Question::new("a", "?", true);
         let evidence = Evidence::of([("matched", "x".to_owned())]);
-        Request::new("jev-1", evidence, &[question])
+        Request::new("jev-1", evidence, [("a".to_owned(), "?".to_owned())])
     }
 
     const GOOD: &str = r#"{"model": "jev-1-2026", "answers": {"a": {"noul": 0.9}},

@@ -303,6 +303,7 @@ impl Found<'_, '_> {
                 true => Trust::Trusted,
                 false => rules[*number].trust_for(finding),
             },
+            is_example: false,
         });
         let cases: Vec<Case> = cases.collect();
         let triaged = match &options.triage {

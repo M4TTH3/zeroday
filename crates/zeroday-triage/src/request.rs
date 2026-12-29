@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use zeroday_sdk::Question;
 
 use crate::evidence::Evidence;
 
@@ -47,19 +46,22 @@ pub struct Request {
 }
 
 impl Request {
-    /// Asks questions about the evidence.
-    pub(crate) fn new(model: &str, evidence: Evidence, questions: &[Question]) -> Self {
+    /// Asks questions about the evidence. Each has a name and a text.
+    pub(crate) fn new(
+        model: &str,
+        evidence: Evidence,
+        questions: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
         let start = explain(&evidence);
-        let question = |q: &Question| {
-            let text = format!("{start}{}", q.text());
+        let question = |(name, text): (String, String)| {
             // `noul` is Jev's name for a yes or no question.
-            let question = json!({ "type": "noul", "instructions": text });
-            (q.name().to_owned(), question)
+            let question = json!({ "type": "noul", "instructions": format!("{start}{text}") });
+            (name, question)
         };
         Request {
             model: model.to_owned(),
             state: evidence.state,
-            questions: questions.iter().map(question).collect(),
+            questions: questions.into_iter().map(question).collect(),
         }
     }
 

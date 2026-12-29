@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 use zeroday_sdk::{Finding, Step};
-use zeroday_triage::{Answers, Status, Verdict};
+use zeroday_triage::{Answers, HelperInfo, Status, Verdict};
 
 use crate::rule::{Rule, is_rule_id};
 use crate::seen::{Seen, hash};
@@ -49,6 +49,9 @@ pub struct Issue {
     /// How sure the AI model is of a yes to each question, from 0 to 1.
     #[serde(skip_serializing_if = "Answers::is_empty")]
     pub answers: Answers,
+    /// What may decide whether the code is safe, but the model did not see it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<HelperInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub route: Vec<RouteStep>,
 }
@@ -140,6 +143,7 @@ pub fn issues(
             own_status: verdict.status,
             seen,
             answers: verdict.answers,
+            helpers: verdict.helpers,
             path: finding.path().to_owned(),
             line: finding.line(),
             function: finding.function().to_owned(),

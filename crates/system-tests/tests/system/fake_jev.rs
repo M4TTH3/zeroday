@@ -17,7 +17,8 @@ pub struct FakeJev {
 
 #[derive(Default)]
 struct State {
-    /// A question, a text that has to be in the request, and the answer.
+    /// A question, a text that has to be in the request, and the answer. For a question
+    /// about a helper, it is the name of that one. For all others the answer is no.
     answers: Vec<(&'static str, &'static str, f64)>,
     is_down: bool,
     requests: Vec<Value>,
@@ -80,14 +81,21 @@ impl FakeJev {
 impl State {
     fn answer_to(&self, request: &Value) -> Value {
         let seen = request["state"].to_string();
-        let names = request["questions"].as_object().unwrap().keys();
-        let answers: serde_json::Map<String, Value> = names
-            .map(|name| {
-                let fits = |(question, code, _): &&(&str, &str, f64)| {
-                    question == name && seen.contains(code)
+        let questions = request["questions"].as_object().unwrap().iter();
+        let answers: serde_json::Map<String, Value> = questions
+            .map(|(name, question)| {
+                let text = question["instructions"].as_str().unwrap();
+                let is_about_helper = name.starts_with("reads_");
+                let fits = |(about, code, _): &&(&str, &str, f64)| {
+                    let is_it = match is_about_helper {
+                        true => text.contains(&format!("`{about}`")),
+                        false => about == name,
+                    };
+                    is_it && seen.contains(code)
                 };
-                let known = self.answers.iter().find(fits);
-                let (.., answer) = known.unwrap_or_else(|| panic!("no answer to {name}"));
+                let known = self.answers.iter().find(fits).map(|(.., answer)| *answer);
+                let answer = known.or(is_about_helper.then_some(0.02));
+                let answer = answer.unwrap_or_else(|| panic!("no answer to {name}"));
                 (name.clone(), json!({ "noul": answer }))
             })
             .collect();

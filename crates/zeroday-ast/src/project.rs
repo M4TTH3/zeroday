@@ -478,6 +478,16 @@ impl Project {
         packages.any(|name| name == NO_PACKAGE || self.roots.contains(name))
     }
 
+    /// The same for the name of a value or a macro, such as `is_safe` or `ensure!`. Also
+    /// if nobody says where it comes from. A macro may have made it, it is from a
+    /// `use checks::*`, or it belongs to a type parameter.
+    pub fn can_be_own(&self, full_name: &str) -> bool {
+        let first = full_name.split("::").next().unwrap_or(full_name);
+        let is_of_nobody =
+            first == full_name || first.starts_with(|c: char| c == '<' || c.is_uppercase());
+        self.is_own(full_name) || is_of_nobody && !std_names::is_always_there(first)
+    }
+
     /// Whether some code is in a module such as `crate::db`, or in one inside it.
     pub fn is_in(&self, at: Place, module: &str) -> bool {
         let file = self.file(at.file);

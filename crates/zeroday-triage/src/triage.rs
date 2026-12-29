@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use rayon::prelude::*;
 use zeroday_sdk::{Finding, Limits, Sources, Trust};
 
-use crate::evidence::evidence;
 use crate::queue::{MAX_REQUESTS, ask_all};
-use crate::{Answers, Cache, Cost, Judge, Request, Status, verdict};
+use crate::reading::Reading;
+use crate::{Cache, Cost, Judge, Request, Status, Verdict};
 
 /// How to get answers.
 pub struct Triage<'a> {
@@ -26,6 +26,9 @@ pub struct Case<'a> {
     pub limits: Limits,
     /// Whether the model may dismiss it.
     pub trust: Trust,
+    /// Whether the code is only an example. It can leave out imports, so a name that
+    /// nobody explains is from a library.
+    pub is_example: bool,
 }
 
 /// What we think of every finding.
@@ -43,25 +46,6 @@ pub struct Triaged {
     pub failure: Option<String>,
     /// The numbers of findings with too much code around them to ask about.
     pub too_long: Vec<usize>,
-}
-
-/// What we think of one finding.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Verdict {
-    /// What should happen with it.
-    pub status: Status,
-    /// The answers that led to it.
-    pub answers: Answers,
-}
-
-impl Verdict {
-    /// For a finding that has no answers.
-    pub fn without_answers(status: Status) -> Self {
-        Verdict {
-            status,
-            answers: Answers::new(),
-        }
-    }
 }
 
 impl Triaged {
@@ -90,31 +74,23 @@ impl Triage<'_> {
     /// Decides about every finding.
     pub fn run(&self, sources: &Sources, cases: &[Case]) -> Triaged {
         let mut verdicts = undecided(cases);
-        let mut numbers = Vec::new();
+        let mut readings = Vec::new();
         let mut requests = Vec::new();
         let mut too_long = Vec::new();
-        for (number, request) in self.requests(sources, cases) {
-            match request {
-                Some(request) => {
-                    numbers.push(number);
+        for (number, reading) in self.readings(sources, cases) {
+            match reading {
+                Some((reading, request)) => {
+                    readings.push((number, reading));
                     requests.push(request);
                 }
                 None => too_long.push(number),
             }
         }
         let asked = ask_all(self.judge, self.cache, &requests, MAX_REQUESTS);
-        for (number, answers) in numbers.into_iter().zip(asked.answers) {
-            let case = cases[number];
-            let answers = answers.unwrap_or_default();
-            // It cannot dismiss what it did not see.
-            let trust = match case.finding.has_others() {
-                true => Trust::Trial,
-                false => case.trust,
-            };
-            verdicts[number] = Verdict {
-                status: verdict::status(case.finding.questions(), &answers, case.limits, trust),
-                answers,
-            };
+        for ((number, reading), answers) in readings.into_iter().zip(asked.answers) {
+            if let Some(answers) = answers {
+                verdicts[number] = reading.verdict(answers, sources.project());
+            }
         }
         Triaged {
             verdicts,
@@ -128,7 +104,11 @@ impl Triage<'_> {
 
     /// A request for every finding with a question, with its number. It is
     /// `None` if there is too much code.
-    fn requests(&self, sources: &Sources, cases: &[Case]) -> Vec<(usize, Option<Request>)> {
+    fn readings<'c>(
+        &self,
+        sources: &Sources,
+        cases: &[Case<'c>],
+    ) -> Vec<(usize, Option<(Reading<'c>, Request)>)> {
         // By file, so that each is only opened once.
         let mut files: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (number, case) in cases.iter().enumerate() {
@@ -138,13 +118,11 @@ impl Triage<'_> {
         }
         let ask = |(path, numbers): (&str, Vec<usize>)| {
             let opened = sources.open(path)?;
-            let requests = numbers.into_iter().map(|number| {
-                let finding = cases[number].finding;
-                let evidence = evidence(sources, finding, &opened);
-                let request = |evidence| Request::new(self.model, evidence, finding.questions());
-                (number, evidence.map(request))
+            let readings = numbers.into_iter().map(|number| {
+                let reading = Reading::start(self.model, sources, cases[number], &opened);
+                (number, reading)
             });
-            Some(requests.collect::<Vec<_>>())
+            Some(readings.collect::<Vec<_>>())
         };
         files.into_par_iter().filter_map(ask).flatten().collect()
     }

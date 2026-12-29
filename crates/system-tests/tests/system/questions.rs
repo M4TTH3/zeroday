@@ -46,6 +46,18 @@ fn safe_code_that_is_not_cleared_is_shown() {
     assert!(result.stdout.contains(note), "{}", result.stdout);
 }
 
+/// Other words would not help, so the note says why.
+#[test]
+fn an_example_can_depend_on_a_function() {
+    let test = answers(0.02, 0.95)
+        .rules("unwrap-with-helper")
+        .jev_answers_code("guarded", "fn fine", 0.99)
+        .jev_answers("is_known", 0.9);
+    let result = check(&test);
+    let note = "not cleared, answer 0.99, depends on is_known: example 3, fn fine()";
+    assert!(result.stdout.contains(note), "{}", result.stdout);
+}
+
 #[test]
 fn rule_on_trial_is_tried_like_a_trusted_one() {
     let test = answers(0.9, 0.95).rules("trial-unwrap");

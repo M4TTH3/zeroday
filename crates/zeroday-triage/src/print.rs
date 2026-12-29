@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use zeroday_ast::{Span, Tree};
+use zeroday_ast::{Kind, NodeId, Span, Tree};
 use zeroday_sdk::secrets;
 
 /// Writes the code in `span`. The code in `marked` gets `>>>` and `<<<` around
@@ -59,6 +59,20 @@ pub fn print(
         }
     }
     Some(printer.text.trim_end().to_owned())
+}
+
+/// A node and everything in it that [`print`] shows, from top to bottom. That is all but
+/// the documentation.
+pub fn shown_nodes(tree: &Tree, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    let mut hidden = Span::default();
+    tree.inside(id).filter(move |&node| {
+        let span = tree.node(node).span;
+        let is_attribute = matches!(tree.kind(node), Kind::Attribute { .. });
+        if is_attribute && documentation(tree, tree.tokens(span)).is_some() {
+            hidden = span;
+        }
+        !hidden.contains(span)
+    })
 }
 
 /// How many tokens an attribute with documentation has, such as `#[doc = ""]`.

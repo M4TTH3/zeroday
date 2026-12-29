@@ -106,7 +106,6 @@ fn age(path: &Path) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
-    use zeroday_sdk::Question;
 
     use super::*;
     use crate::evidence::Evidence;
@@ -126,7 +125,7 @@ mod tests {
 
     fn request(code: &str) -> Request {
         let evidence = Evidence::of([("matched", code.to_owned())]);
-        Request::new("m", evidence, &[Question::new("a", "?", true)])
+        Request::new("m", evidence, [("a".to_owned(), "?".to_owned())])
     }
 
     fn yes() -> Answers {

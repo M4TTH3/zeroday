@@ -125,7 +125,7 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call that leads into the function with `matched`, or towards it. If data can also get there through other functions, the model cannot dismiss the issue. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters, or a route with more than 50 steps, are not sent, and the issue stays `untriaged`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call that leads into the function with `matched`, or towards it. The model cannot dismiss the issue if data can also get there through other functions, or if the answer depends on a function, macro or type of the project that it does not see. The issue then lists those under `helpers`. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters, or a route with more than 50 steps, are not sent, and the issue stays `untriaged`.
 
 - Ask one thing that can be answered from that code alone.
 - Name `matched` and `function` in the question.
@@ -167,7 +167,7 @@ Z check-questions --rule my-rule
 This asks the real model, so somebody has to set `ZERODAY_API_KEY`. Do not ask for the key in a chat.
 
 - **A hidden bug** means the question is wrong. Change it, even if it clears less.
-- **Safe code that is not cleared** only costs time. Try other words, but stop after a few tries.
+- **Safe code that is not cleared** only costs time. Try other words, but stop after a few tries. If it says `depends on is_safe`, other words do not help. The model did not see that function, so it may not decide. (A function that is not in the example counts as one from a library.)
 
 Small changes in wording matter a lot, so keep a few examples aside and add them last. If those go wrong, the question only fits the ones you wrote it for.
 

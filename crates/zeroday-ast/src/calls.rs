@@ -35,6 +35,9 @@ struct Call {
 /// How many functions one call can go to. Real calls have a few at most.
 const MAX_TARGETS: usize = 16;
 
+/// In place of the name of a type.
+const ANY: &str = "";
+
 /// The project's own functions that a call can go to.
 #[derive(Clone, Debug, Default)]
 struct Found {
@@ -106,17 +109,19 @@ fn is_conditional(tree: &Tree, node: NodeId) -> bool {
     nodes.any(|id| tree.is_conditional(id))
 }
 
-/// Whether a method is one that the project adds to types of others, as in
-/// `impl Users for PgPool`. A trait can have its code too.
-fn is_added(project: &Project, file: &File, method: NodeId) -> bool {
-    file.tree.around(method).any(|id| match file.tree.kind(id) {
-        Kind::Impl { target, .. } => {
-            let mut names = file.names.globals(*target).iter();
-            !names.any(|name| project.is_own(name))
-        }
-        Kind::Interface { .. } => true,
-        _ => false,
-    })
+/// The type or trait in an `impl` or `trait` with a method, if the project adds this method
+/// to types of others, as in `impl Users for PgPool`. A trait can have its code too.
+fn added_by(project: &Project, file: &File, method: NodeId) -> Option<NodeId> {
+    file.tree
+        .around(method)
+        .find_map(|id| match file.tree.kind(id) {
+            Kind::Impl { target, .. } => {
+                let mut names = file.names.globals(*target).iter();
+                (!names.any(|name| project.is_own(name))).then_some(*target)
+            }
+            Kind::Interface { .. } => Some(id),
+            _ => None,
+        })
 }
 
 fn last_of(name: &str) -> String {
@@ -222,15 +227,47 @@ pub struct Calls {
     /// The methods with the same name that a package can use, for all names that
     /// are not too common there.
     same_name: Vec<Vec<usize>>,
-    /// The names of the methods that the project adds to types of others.
-    added: HashSet<String>,
+    /// The names of the methods that the project adds to types of others, with the last
+    /// names of these types. That is `ANY` if it can be all types.
+    added: HashMap<String, HashSet<String>>,
+    /// All functions and methods by their name.
+    by_name: HashMap<String, Vec<Place>>,
+    /// The names of those that a trait has without code.
+    declared: HashSet<String>,
 }
 
 impl Calls {
     /// Whether the project adds a method with this name to a type that is not its
     /// own.
     pub fn is_added(&self, method: &str) -> bool {
-        self.added.contains(method)
+        self.added.contains_key(method)
+    }
+
+    /// The same for one type, by its full name.
+    pub fn is_added_to(&self, method: &str, ty: &str) -> bool {
+        let Some(types) = self.added.get(method) else {
+            return false;
+        };
+        let last = ty.rsplit("::").next().unwrap_or(ty);
+        // It has the methods of what is in it too.
+        let inner = match last {
+            "String" => "str",
+            "PathBuf" => "Path",
+            "OsString" => "OsStr",
+            "Arc" | "Box" | "Cow" | "Rc" => return true,
+            _ => last,
+        };
+        [ANY, last, inner].iter().any(|&name| types.contains(name))
+    }
+
+    /// Whether a trait of the project has a method with this name, but no code for it.
+    pub fn is_declared(&self, method: &str) -> bool {
+        self.declared.contains(method)
+    }
+
+    /// Every function and method of the project that has code and this last name.
+    pub fn with_last_name(&self, name: &str) -> &[Place] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
     }
 
     pub(crate) fn of(project: &Project) -> Self {
@@ -287,6 +324,7 @@ impl Calls {
     fn read_definitions<'a>(&mut self, project: &'a Project) -> Methods<'a> {
         let calls = self;
         let mut methods = Methods::default();
+        let mut added = Vec::new();
         for (id, file) in project.files() {
             for &node in file.names.impls() {
                 if let Kind::Impl {
@@ -309,6 +347,12 @@ impl Calls {
             }
             for &node in file.names.definitions() {
                 let place = Place { file: id, node };
+                if let Kind::Function {
+                    body: None, name, ..
+                } = file.tree.kind(node)
+                {
+                    calls.declared.insert(file.tree.text(*name).to_owned());
+                }
                 if let Kind::Function {
                     body: Some(_),
                     params,
@@ -334,19 +378,42 @@ impl Calls {
                             same.push(number);
                         }
                     }
+                    let name = file.tree.text(*name);
+                    let same = calls.by_name.entry(name.to_owned()).or_default();
+                    same.push(place);
                     if file.tree.is_method(node) {
-                        let name = file.tree.text(*name);
                         let same = methods.by_name.entry(name).or_default();
                         let key = (homes(project, file, node), count(file, &params[1..]));
                         same.entry(key).or_default().push(number);
                         if is_for_any_type(file, node) {
                             methods.of_any_type.insert(name);
                         }
-                        if is_added(project, file, node) {
-                            calls.added.insert(name.to_owned());
+                        if let Some(by) = added_by(project, file, node) {
+                            added.push((name, id, by));
                         }
                     }
                 }
+            }
+        }
+        for (method, file, by) in added {
+            let File { tree, names, .. } = project.file(file);
+            let types = names.globals(by).iter();
+            let types: Vec<&String> = match tree.kind(by) {
+                Kind::Interface { .. } => {
+                    let types = types.filter_map(|name| calls.types.get(name));
+                    types.flatten().collect()
+                }
+                _ => types.collect(),
+            };
+            // A type without a name is something like `[u8]`, and `<T>` can be all types.
+            let last = types.iter().map(|ty| match ty.starts_with('<') {
+                true => ANY.to_owned(),
+                false => last_of(ty),
+            });
+            let all = calls.added.entry(method.to_owned()).or_default();
+            all.extend(last);
+            if types.is_empty() {
+                all.insert(ANY.to_owned());
             }
         }
         methods

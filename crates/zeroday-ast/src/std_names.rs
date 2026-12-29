@@ -108,6 +108,14 @@ pub fn usual(full_name: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether every file can use this without an import, such as `Some` or `assert!`.
+pub fn is_always_there(name: &str) -> bool {
+    match name.strip_suffix('!') {
+        Some(name) => MACROS.contains(&name),
+        None => BY_NAME.contains_key(name),
+    }
+}
+
 /// Whether a name is `wanted`, which starts with `std::`.
 pub fn is_same(full_name: &str, wanted: &str) -> bool {
     let is_macro =

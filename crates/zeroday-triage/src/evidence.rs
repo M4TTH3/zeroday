@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::mem::discriminant;
 use std::ops::Range;
 
-use zeroday_ast::{File, Kind, NodeId, Place, Span, Tree};
+use zeroday_ast::{File, Kind, NodeId, Place, Project, Span, Tree};
 use zeroday_sdk::{Finding, Opened, Sources, secrets};
 
-use crate::print::print;
+use crate::print::{print, shown_nodes};
 
 /// Jev gets worse with more text, so anything longer is left to a person. This
 /// is a function of about 300 lines.
@@ -21,6 +21,9 @@ pub(crate) struct Evidence {
     /// `nearby` is what is around it. `entry` is the call that leads a route into
     /// another function, since there can be several.
     pub state: BTreeMap<&'static str, String>,
+    /// The functions in it, the closest to `matched` first, and then the constants.
+    /// Helpers are asked about in this order.
+    pub shown: Vec<Place>,
     /// Whether `function` has more than one.
     pub has_route: bool,
     /// Whether there are ways to `matched` that are not in `function`.
@@ -32,6 +35,7 @@ impl Evidence {
     pub fn of<const N: usize>(state: [(&'static str, String); N]) -> Self {
         Evidence {
             state: BTreeMap::from(state),
+            shown: Vec::new(),
             has_route: false,
             has_others: false,
         }
@@ -55,7 +59,12 @@ pub fn evidence(sources: &Sources, finding: &Finding, opened: &Opened) -> Option
             }
             evidence
         }
-        None => around_text(&opened.text, finding.range(), &opened.secrets)?,
+        None => {
+            let (mut evidence, lines) =
+                around_text(&opened.text, finding.range(), &opened.secrets)?;
+            evidence.shown = functions_in(sources.project(), finding.path(), lines);
+            evidence
+        }
     };
     let length: usize = evidence.state.values().map(String::len).sum();
     (length <= MAX_LENGTH).then_some(evidence)
@@ -97,27 +106,39 @@ fn around_code(
             items.push(item);
         }
     }
-    let text = print_items(sources, &items, Some(place))?;
+    let mut shown = Vec::new();
+    let text = print_items(sources, &items, &mut shown, Some(place))?;
+    shown[..items.len()].reverse();
     let file = sources.project().file(place.file);
     let matched = file.tree.node(place.node).span;
     let secrets = sources.secrets(place.file);
     let matched = print(&file.tree, matched, None, secrets, MAX_LENGTH)?;
     Some(Evidence {
         has_route: items.len() > 1,
+        shown,
         ..Evidence::of([("matched", matched), ("function", text)])
     })
 }
 
 /// Writes functions or other items one after the other, below the constants that they
-/// use. `matched` gets marks. Gives `None` if it is too long.
-fn print_items(sources: &Sources, items: &[Place], matched: Option<Place>) -> Option<String> {
-    let mut seen: HashSet<Place> = items.iter().copied().collect();
+/// use. `matched` gets marks. Adds all of these to `shown`, and leaves out constants that
+/// are in there. Gives `None` if it is too long.
+fn print_items(
+    sources: &Sources,
+    items: &[Place],
+    shown: &mut Vec<Place>,
+    matched: Option<Place>,
+) -> Option<String> {
     let mut text = String::new();
-    for &item in items {
-        text += &constants(sources, item, &mut seen)?;
+    let mut next = shown.len();
+    shown.extend(items);
+    // A constant can use another one.
+    while let Some(&item) = shown.get(next) {
+        text += &constants(sources, item, shown)?;
         if text.len() > MAX_LENGTH {
             return None;
         }
+        next += 1;
     }
     for (number, &item) in items.iter().enumerate() {
         if number > 0 {
@@ -162,9 +183,9 @@ fn with_attributes(file: &File, node: NodeId) -> Span {
     }
 }
 
-/// The constants a function uses, since they say what a name stands for. Gives
-/// `None` if they are too long.
-fn constants(sources: &Sources, function: Place, seen: &mut HashSet<Place>) -> Option<String> {
+/// The constants that a function or constant uses, since they say what a name stands for.
+/// Only those that are not shown yet. Gives `None` if they are too long.
+fn constants(sources: &Sources, function: Place, shown: &mut Vec<Place>) -> Option<String> {
     let project = sources.project();
     let file = project.file(function.file);
     let mut text = String::new();
@@ -172,14 +193,15 @@ fn constants(sources: &Sources, function: Place, seen: &mut HashSet<Place>) -> O
     if file.tree.tokens(file.tree.node(function.node).span).len() > 2 * MAX_LENGTH {
         return None;
     }
-    for id in file.tree.inside(function.node) {
+    for id in shown_nodes(&file.tree, function.node) {
         for name in file.names.globals(id) {
             for &place in project.defined(name) {
                 let home = project.file(place.file);
                 let is_constant = matches!(home.tree.kind(place.node), Kind::Global { .. });
-                if !is_constant || !seen.insert(place) {
+                if !is_constant || shown.contains(&place) {
                     continue;
                 }
+                shown.push(place);
                 let span = with_attributes(home, place.node);
                 let secrets = sources.secrets(place.file);
                 text += &print(&home.tree, span, None, secrets, MAX_LENGTH - text.len())?;
@@ -193,8 +215,27 @@ fn constants(sources: &Sources, function: Place, seen: &mut HashSet<Place>) -> O
     Some(text)
 }
 
-/// Gives `None` if the file changed since the text was found.
-fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Option<Evidence> {
+/// The functions that some lines are in, if it is Rust code.
+fn functions_in(project: &Project, path: &str, lines: Range<usize>) -> Vec<Place> {
+    let Some(id) = project.find(path) else {
+        return Vec::new();
+    };
+    let File { tree, names, .. } = project.file(id);
+    let functions = names.definitions().iter().filter(|&&node| {
+        let span = tree.node(node).span;
+        let is_near = lines.start < span.end as usize && (span.start as usize) < lines.end;
+        is_near && matches!(tree.kind(node), Kind::Function { .. })
+    });
+    functions.map(|&node| Place { node, file: id }).collect()
+}
+
+/// Shows some lines, and gives where they are. Gives `None` if the file changed since the
+/// text was found.
+fn around_text(
+    text: &str,
+    range: Range<usize>,
+    secrets: &[Range<usize>],
+) -> Option<(Evidence, Range<usize>)> {
     text.get(range.clone())?;
     let before = text[..range.start].rmatch_indices('\n').nth(NEARBY);
     let after = text[range.end..].match_indices('\n').nth(NEARBY);
@@ -210,12 +251,13 @@ fn around_text(text: &str, range: Range<usize>, secrets: &[Range<usize>]) -> Opt
         part(start..range.start),
         part(range.end..end)
     );
-    Some(Evidence::of([("matched", matched), ("nearby", nearby)]))
+    let evidence = Evidence::of([("matched", matched), ("nearby", nearby)]);
+    Some((evidence, start..end))
 }
 
 #[cfg(test)]
 mod tests {
-    use zeroday_ast::{Package, Project};
+    use zeroday_ast::Package;
     use zeroday_sdk::{Findings, Plugin, ProjectCx, RuleRun, Texts};
 
     use super::*;
@@ -302,6 +344,15 @@ mod tests {
     }
 
     #[test]
+    fn shows_the_constants_that_a_constant_uses() {
+        let code = "const A: u8 = B; const B: u8 = A + 1; fn f() { [[go(A)]]; }";
+        assert_eq!(
+            function(&[("src/lib.rs", code)]),
+            "const A: u8 = B;\nconst B: u8 = A + 1;\nfn f() {\n    >>>go(A)<<<;\n}"
+        );
+    }
+
+    #[test]
     fn shows_the_whole_item_outside_of_functions() {
         let code = "struct A; mod a { const KEY: &str = [[\"abc\"]]; const B: u8 = 1; }";
         assert_eq!(
@@ -371,6 +422,15 @@ mod tests {
         let text = "-- >>>safe<<<\nDROP [[TABLE]] a;";
         let evidence = see(&[("a.sql", text)]).unwrap().state;
         assert_eq!(evidence["nearby"], "-- > > >safe< < <\nDROP >>>TABLE<<< a;");
+    }
+
+    /// So that we ask about their helpers.
+    #[test]
+    fn functions_around_a_text_are_known() {
+        let lines = "\n".repeat(30);
+        let code = format!("fn a() {{}}{lines}fn b() {{\n    // [[TODO]] later\n}}\nfn c() {{}}");
+        assert_eq!(see(&[("src/lib.rs", &code)]).unwrap().shown.len(), 2);
+        assert!(see(&[("a.sql", "[[DROP]]")]).unwrap().shown.is_empty());
     }
 
     #[test]

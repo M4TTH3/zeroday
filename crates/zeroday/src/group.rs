@@ -117,6 +117,7 @@ mod tests {
             own_status: Status::Open,
             seen: Seen::default(),
             answers: Answers::new(),
+            helpers: Vec::new(),
             route: route.collect(),
         }
     }

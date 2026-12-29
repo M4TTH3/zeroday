@@ -170,7 +170,7 @@ fn same_code_is_not_asked_again() {
     let (issues, questions) = (first.issues(), first.manifest()["questions"].take());
     let expected = json!({ "asked": 1, "saved": 0, "tokens": 320, "dollars": 0.0125 });
     assert_eq!(questions, expected);
-    let line = "Questions for the AI model: 1 asked for $0.0125, 0 already answered\n";
+    let line = "Requests to the AI model: 1 sent for $0.0125, 0 already answered\n";
     assert!(first.stdout.contains(line), "{}", first.stdout);
 
     // The second time is free.
@@ -179,7 +179,7 @@ fn same_code_is_not_asked_again() {
     assert_eq!(test.jev_requests().len(), 1);
     let expected = json!({ "asked": 0, "saved": 1 });
     assert_eq!(second.manifest()["questions"], expected);
-    let line = "Questions for the AI model: 0 asked, 1 already answered\n";
+    let line = "Requests to the AI model: 0 sent, 1 already answered\n";
     assert!(second.stdout.contains(line), "{}", second.stdout);
 }
 

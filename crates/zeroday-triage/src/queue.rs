@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::{Answers, Cache, Cost, Judge, Reply, Request};
 
-/// How many questions are open at once.
+/// How many requests are open at once.
 const AT_ONCE: usize = 8;
 
 /// Jev seems to be down after this many failures in a row.
 const MAX_FAILURES: usize = 5;
 
-/// 10,000 requests cost less than 20 cents, so this is a limit for accidents
-/// and for somebody who wants to run up a bill.
+/// This usually costs about a dollar, and less than ten if each one is as long as it can
+/// be. So it is a limit for accidents and for somebody who wants to run up a bill.
 pub const MAX_REQUESTS: usize = 20_000;
 
 /// What happened with a list of requests.
@@ -66,7 +66,7 @@ pub fn ask_all(
                 }
             });
             if todo.len() < open.len() {
-                work.fail(format!("a scan sends at most {MAX_REQUESTS} questions"));
+                work.fail(format!("a scan sends at most {MAX_REQUESTS} requests"));
             }
         }
     }
@@ -136,7 +136,6 @@ impl Work {
 
 #[cfg(test)]
 mod tests {
-    use zeroday_sdk::Question;
 
     use super::*;
     use crate::Failure;
@@ -175,9 +174,8 @@ mod tests {
     }
 
     fn request(code: String) -> Request {
-        let question = Question::new("q", "?", true);
         let evidence = Evidence::of([("matched", code)]);
-        Request::new("m", evidence, &[question])
+        Request::new("m", evidence, [("q".to_owned(), "?".to_owned())])
     }
 
     fn ask(judge: Result<&dyn Judge, &str>, cache: &Cache, requests: &[Request]) -> Asked {
