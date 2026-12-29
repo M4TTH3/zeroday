@@ -4,12 +4,16 @@
 cargo zeroday scan . --out zeroday-out
 ```
 
+`cargo zeroday` is the short name from the [template](../template/README.md). If you installed the program, write `zeroday`.
+
 ```text
 zeroday-out/
   manifest.json    the summary, with a list of all issues
   issues/          one file for each issue
   zeroday.sarif    all issues in one file, for GitHub and for editors
 ```
+
+Zeroday never fixes anything by itself. It reports, and you or your AI agent decide what to change.
 
 An issue looks like this:
 
@@ -52,7 +56,7 @@ Scanned 105 files with 24509 lines in 1.5 s, wrote 163 issues to zeroday-out
 Questions for the AI model: 38 asked for $0.0018, 0 already answered
 ```
 
-Answers are saved, so the next scan only asks about code that changed. The manifest has the numbers too, with `tokens` for the length of all questions and answers. Zeroday never fixes anything by itself. It reports, and you or your AI agent decide what to change.
+Answers are saved, so the next scan only asks about code that changed. The manifest has these numbers too, except the time. `tokens` is how much text the model read and wrote. It is left out if the service does not say.
 
 ## Fewer guesses, with rust-analyzer
 
@@ -78,7 +82,21 @@ One place can lead to hundreds of issues, for example a function that every quer
 237 sql-injection issues go through src/server.rs:190
 ```
 
-The manifest lists them under `groups`, with the last step that all of them share and their IDs. Look there first. If the data is harmless at that step, or you make it safe there, all of them are gone. An issue is in one group at most, and those that are `dismissed` or `ignored` are in none.
+The manifest lists them under `groups`, with the last step that all of them share and their IDs. Look there first. If you make the data safe at that step, most of them are gone. Some can stay, if data also gets there another way. An issue is in one group at most, and those that are `dismissed` or `ignored` are in none.
+
+## What else is in the manifest
+
+| Key | Meaning |
+|---|---|
+| `counts` | How many issues have each status |
+| `problems` | Everything that was not read or not done, and settings that match nothing. Look here if a result surprises you |
+| `rules` | For each rule, whether the model may dismiss its findings, its `settings` that can hide a bug, and how many files it leaves out |
+| `new_since` | How many issues are new, if you compared with an earlier commit |
+| `questions` | How many questions the model got, and how many had a saved answer |
+| `skipped_in_tests` | Findings in test code, which are not reported |
+| `dropped` | Findings that were too many to keep |
+| `rule_crashed`, `strict` | Whether a rule crashed, and whether you used `--strict` |
+| `format` | Goes up if a change here could break your programs |
 
 ## Ignore one issue
 

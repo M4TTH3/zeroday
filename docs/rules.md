@@ -114,9 +114,9 @@ The issue then lists each step on the way. If data goes into a function that zer
 
 In a struct or tuple, each field counts by itself. After `User { name: p.name, id }`, only the name is untrusted. A list or map counts as a whole.
 
-It reports too much on purpose. It knows that a value is safe after `if ALLOWED.contains(&x)` or `x == "name"`, as long as the values are written in the code. It does not understand other checks, unless you name them with `trusted_check`. Those are good questions for the AI model.
+It reports too much on purpose. It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. The check has to be in the `if` itself, not in a variable before it. It does not understand other checks, unless you name them with `trusted_check`. Those are good questions for the AI model.
 
-It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name in the packages that this code can use, unless the value clearly comes from somewhere else. With more than 16 of them it looks into none, and `problems` says so.
+It still misses data that goes through a `static`, the text of an error, or a function that is stored in a table. If nobody wrote down the type a method is called on, it looks into every method with that name and as many arguments in the packages that this code can use, unless the value clearly comes from somewhere else. With more than 16 of them it looks into none, and `problems` says so. [An index](results.md#fewer-guesses-with-rust-analyzer) avoids that.
 
 ### Say what is dangerous in your project
 
@@ -126,7 +126,8 @@ Each of these can be a `source`, a `sink`, or something that makes data safe wit
 |---|---|
 | A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. Add `.arg(0)` for one of its arguments |
 | A method, whatever type has it | `method("execute")` |
-| A field | `field("crate::User::email")` |
+| A macro | `call("tracing::info!")` |
+| A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name |
 | Anything else | `any_of(code)`, with code that you find yourself |
 
 These can only be a `source`:
@@ -138,7 +139,7 @@ These can only be a `source`:
 | The inputs of functions that you find yourself | `inputs_of(functions)` |
 | Everything that others can give to your library | `public_inputs()` |
 
-With `any_of` and `inputs_of`, a name is not the limit. This one finds what the tools of an AI agent get, and the address of a user, if it ends up in a log:
+With `any_of` and `inputs_of`, you can look for the code yourself. This rule reports if an input of an AI agent's tool, or the email of a user, ends up in a log:
 
 ```rust
 use zeroday::sdk::{Kind, ProjectCx, Taint, any_of, field, inputs_of};
@@ -160,6 +161,8 @@ fn leaks(cx: &ProjectCx) -> Taint {
 ```
 
 `.trusted_check("crate::is_allowed")` is for a function that says whether a value is fine.
+
+A typo here finds nothing, and that looks like good news. So the manifest lists every name from your project that nobody uses, and in a test, `check(rule).problems()` gives you the same list.
 
 If you call something safe that is not, it hides bugs. So the manifest lists `cleaned_by`, `trusted_check` and some others, and `scan --strict` ignores them.
 
