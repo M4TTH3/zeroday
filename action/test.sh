@@ -10,7 +10,7 @@ export RUNNER_TEMP="${RUNNER_TEMP:-$work}" RUNNER_OS="${RUNNER_OS:-Linux}" RUNNE
 export GITHUB_OUTPUT="$work/output" GITHUB_STEP_SUMMARY="$work/summary"
 export GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=me/shop GITHUB_SHA=abc
 
-mkdir -p "$work/repo/clean" "$work/repo/sql" "$work/repo/a,b" "$work/repo/.cargo"
+mkdir -p "$work/repo/clean" "$work/repo/sql" "$work/repo/long" "$work/repo/a,b" "$work/repo/.cargo"
 cd "$work/repo"
 # Settings for the scanned code must not reach the scanner.
 export RUSTFLAGS="--no-such-flag" RUSTC_WRAPPER=no-such-program
@@ -22,8 +22,14 @@ target = "no-such-target"
 runner = "true"
 TOML
 echo 'pub fn f() {}' >clean/lib.rs
-echo 'fn f(x: Option<u8>) { x.unwrap(); }' >'a,b/x|y.rs'
+echo 'fn f(Query(p): Query<P>) { std::process::Command::new(&p.name); }' >'a,b/x|y.rs'
 echo 'fn f(Query(p): Query<P>) { sqlx::query(&p.name); }' >sql/lib.rs
+# Data that takes far too many steps.
+{
+  echo 'fn f(Query(a0): Query<P>) {'
+  for n in {1..60}; do echo "let a$n = a$((n - 1));"; done
+  echo 'sqlx::query(&a60); }'
+} >long/lib.rs
 
 # What a step before gave to the next ones.
 output() {
@@ -65,7 +71,7 @@ expect() {
 run clean open
 expect "clean code passes" 0 summary "Issues: 0."
 run "./a,b/" open
-expect "an issue fails, and is shown at its line" 1 log "::error file=a%2Cb/x|y.rs,line=1,title=unwrap::"
+expect "an issue fails, and is shown at its line" 1 log "::error file=a%2Cb/x|y.rs,line=1,title=command-injection::"
 expect "there is a file for the Security tab" 1 output "/zeroday.sarif"
 expect "the summary links to the line" 1 summary "](https://github.com/me/shop/blob/abc/a%2Cb/x%7Cy.rs#L1)"
 run "a,b" never
@@ -74,6 +80,8 @@ run sql open
 expect "an issue without an answer fails" 1 log "Set api-key"
 run sql open true
 expect "but not if nobody can add a key" 0 log "do not fail the job"
+run long needs_review
+expect "an unlikely issue does not fail" 0 summary "Issues: 0. Probably wrong, and only in the results: 1."
 run "a,b" open true
 expect "other issues still fail then" 1 log "::error file="
 # Nobody would see the letter in this name, and GitHub would make a link out of the rest.
@@ -121,7 +129,7 @@ save() {
   git -C "$work/origin" commit --quiet --message change
   git -C "$work/origin" rev-parse HEAD
 }
-issue='fn f(x: Option<u8>) { x.unwrap(); }'
+issue='fn f(Query(p): Query<P>) { std::process::Command::new(&p.name); }'
 git init --quiet "$work/origin"
 # GitHub allows this too.
 git -C "$work/origin" config uploadpack.allowAnySHA1InWant true
@@ -155,11 +163,11 @@ run checkout open
 only_new=true
 expect "they fail if you say so" 1 log "::error file=old.rs"
 
-echo "$issue // zeroday: allow(unwrap) it is fine" >"$work/origin/new.rs"
+echo "$issue // zeroday: allow(command-injection) it is fine" >"$work/origin/new.rs"
 save >/dev/null
 merge
 run checkout open
-expect "a pull request cannot ignore its own issue" 1 log "::error file=new.rs,line=1,title=unwrap::unwrap panics if the value is None or Err (a comment ignores this, but"
+expect "a pull request cannot ignore its own issue" 1 log "::error file=new.rs,line=1,title=command-injection::a request chooses which program to run (a comment ignores this, but"
 allow_comments=right-away
 run checkout open
 allow_comments=after-merge

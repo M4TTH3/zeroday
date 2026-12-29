@@ -9,6 +9,5 @@ fn main() -> std::process::ExitCode {
         rules::CommandInjection,
         rules::RequestForgery,
         rules::ArchivePath,
-        rules::Unwrap,
     ])
 }

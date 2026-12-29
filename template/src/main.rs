@@ -3,9 +3,7 @@
 mod rules;
 
 use zeroday::plugins;
-use zeroday::rules::{
-    ArchivePath, CommandInjection, PathTraversal, RequestForgery, SqlInjection, Unwrap,
-};
+use zeroday::rules::{ArchivePath, CommandInjection, PathTraversal, RequestForgery, SqlInjection};
 
 fn main() -> std::process::ExitCode {
     zeroday::run(plugins![
@@ -14,7 +12,6 @@ fn main() -> std::process::ExitCode {
         CommandInjection,
         RequestForgery,
         ArchivePath,
-        Unwrap,
         rules::NoExit,
     ])
 }

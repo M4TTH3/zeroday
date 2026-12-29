@@ -5,9 +5,10 @@ use std::fs;
 use std::process::Command;
 
 #[test]
-fn finds_an_unwrap() {
+fn finds_an_issue() {
     let folder = tempfile::tempdir().unwrap();
-    fs::write(folder.path().join("a.rs"), "fn f() { x.unwrap(); }").unwrap();
+    let code = "fn f(Query(p): axum::extract::Query<P>) { std::process::Command::new(&p.name); }";
+    fs::write(folder.path().join("a.rs"), code).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_zeroday"))
         .current_dir(&folder)
         .args(["scan", "--out", "results", "--fail-on", "open"])
@@ -30,7 +31,6 @@ fn has_all_the_rules() {
             std::process::Command::new(&p.c);
             reqwest::get(&p.d);
             std::fs::write(z.by_index(0)?.name(), a);
-            x.unwrap();
         }";
     fs::write(folder.path().join("a.rs"), code).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_zeroday"))
@@ -51,7 +51,6 @@ fn has_all_the_rules() {
         "path-traversal",
         "request-forgery",
         "sql-injection",
-        "unwrap",
     ];
     assert_eq!(rules, expected);
 }
