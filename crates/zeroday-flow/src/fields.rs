@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{File, Kind, NodeId, Project};
+use zeroday_ast::{File, Kind, NodeId, Place, Project};
 
 /// How many names a path can have. After that, it is about everything below.
 const MAX_PARTS: usize = 3;
@@ -156,6 +156,10 @@ pub struct Fields {
     comparing: HashSet<String>,
 }
 
+/// How many names to compare to find out which ones are always together. Large projects
+/// need about 20,000.
+const MAX_COMPARED: usize = 500_000;
+
 /// Traits that make one value out of another without a call that we can see.
 const CHANGING: &[&str] = &[
     "Deref",
@@ -196,6 +200,14 @@ impl Fields {
             fields.changing.extend(file.changing.iter().cloned());
             fields.comparing.extend(file.comparing.iter().cloned());
             unions.extend(file.unions.iter().map(String::as_str));
+            // A macro that we do not run can be about any type.
+            let own = || project.own_types().map(str::to_owned);
+            if file.changes_any {
+                fields.changing.extend(own());
+            }
+            if file.compares_any {
+                fields.comparing.extend(own());
+            }
             for name in &file.used {
                 fields.name(name);
             }
@@ -253,6 +265,7 @@ impl Fields {
         let mut common: Vec<Option<u32>> = vec![None; self.names.len()];
         let mut shared: HashMap<(u32, u32), u32> = HashMap::new();
         let mut unsure = HashSet::new();
+        let mut left = MAX_COMPARED;
         for number in 0..self.siblings.len() as u32 {
             let names: Vec<u32> = self.siblings[number as usize].iter().copied().collect();
             // `struct Id(u64)` has no second field, and says nothing about pairs.
@@ -262,7 +275,17 @@ impl Fields {
                     continue;
                 };
                 let both = shared.entry((known, number));
-                let both = *both.or_insert_with(|| self.in_both(known, number));
+                let both = *both.or_insert_with(|| {
+                    let size = self.siblings[known as usize].len();
+                    match left.checked_sub(size) {
+                        Some(rest) => {
+                            left = rest;
+                            self.in_both(known, number)
+                        }
+                        // Then it is next to nothing for sure.
+                        None => 0,
+                    }
+                });
                 let size = |set: u32| self.siblings[set as usize].len();
                 if size(both) != size(known) || size(both) != size(number) {
                     unsure.insert(name);
@@ -330,13 +353,26 @@ impl Fields {
         self.changing.contains(ty)
     }
 
-    pub fn has_own_equality(&self) -> bool {
-        !self.comparing.is_empty()
-    }
-
-    /// Whether somebody wrote down what `==` means for a type.
-    pub fn is_equal_by_itself(&self, ty: &str) -> bool {
-        self.comparing.contains(ty)
+    /// Whether somebody wrote down what `==` means for a value. Then two different ones
+    /// can be equal.
+    pub fn has_own_equality(&self, project: &Project, value: Place) -> bool {
+        !self.comparing.is_empty() && {
+            let file = project.file(value.file);
+            let mut code = value.node;
+            while let Kind::Borrow { value, .. } | Kind::Unary { value, .. } = file.tree.kind(code)
+            {
+                code = *value;
+            }
+            // For `Kind::All`, the type is in the name.
+            let names = file.names.globals(file.tree.name_node(code)).iter();
+            let mut owners = names.filter_map(|name| name.rsplit_once("::"));
+            let ty = project.type_of(value);
+            owners.any(|(owner, _)| self.comparing.contains(owner))
+                || ty.is_some_and(|ty| {
+                    let mut all = ty.with_parts();
+                    all.any(|ty| self.comparing.contains(&ty.name))
+                })
+        }
     }
 
     /// Whether a way says nothing that the other one does not say too. Without an end,
@@ -385,6 +421,9 @@ struct Found {
     unions: Vec<String>,
     changing: Vec<String>,
     comparing: Vec<String>,
+    /// The same for a type that only a macro knows, as in `impl Deref for $ty`.
+    changes_any: bool,
+    compares_any: bool,
 }
 
 impl Found {
@@ -410,9 +449,10 @@ impl Found {
                 Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => {
                     let names = names_of(parts);
                     let types = file.names.globals(tree.name_node(node)).iter();
-                    let name = tree.kind(node).name().map_or(0, |name| name.start);
-                    let before = tree.source().get(..name as usize).unwrap_or_default();
-                    if before.trim_end().ends_with("union") {
+                    let start = tree.kind(node).name().map_or(0, |name| name.start);
+                    let words = tree.tokens(tree.node(node).span).iter();
+                    let before = words.take_while(|word| word.start < start).last();
+                    if before.is_some_and(|&word| tree.text(word) == "union") {
                         found.unions.extend(types.clone().cloned());
                     }
                     found
@@ -435,13 +475,25 @@ impl Found {
                 Kind::Impl {
                     interface, target, ..
                 } => {
-                    let interface = interface.and_then(|of| tree.kind(of).name());
-                    let interface = interface.map_or("", |name| tree.text(name));
-                    let types = file.names.globals(*target).iter().cloned();
-                    match interface {
-                        "PartialEq" => found.comparing.extend(types),
-                        name if CHANGING.contains(&name) => found.changing.extend(types),
-                        _ => {}
+                    let Some(interface) = *interface else {
+                        continue;
+                    };
+                    // It can have another name here, as in `use std::ops::Deref as D`.
+                    let written = tree.kind(interface).name().map(|name| tree.text(name));
+                    let names = file.names.globals(interface).iter();
+                    let names = names.filter_map(|name| name.rsplit("::").next());
+                    let names: Vec<&str> = names.chain(written).collect();
+                    // `impl IntoIterator for &List`
+                    let mut inside = tree.inside(*target);
+                    let ty = inside.find(|&id| matches!(tree.kind(id), Kind::NamedType { .. }));
+                    let types = file.names.globals(ty.unwrap_or(*target)).iter().cloned();
+                    let is_any = tree.text(tree.node(*target).span).contains('$');
+                    if names.contains(&"PartialEq") {
+                        found.comparing.extend(types);
+                        found.compares_any |= is_any;
+                    } else if names.iter().any(|name| CHANGING.contains(name)) {
+                        found.changing.extend(types);
+                        found.changes_any |= is_any;
                     }
                 }
                 _ => {}

@@ -2,9 +2,11 @@
 # the page of the run ("summary"), or into "passed" or "failed" ("result").
 
 # Text from the scanned code must not look like a command or like Markdown.
-def for_log: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+# Some letters turn the text after them around.
+def plain: gsub("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"; "?");
+def for_log: plain | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
 def for_setting: for_log | gsub(":"; "%3A") | gsub(","; "%2C");
-def for_table: gsub("\\s+"; " ") | gsub("(?<sign>[^\\w\\s./-]|_)"; "\\\(.sign)");
+def for_table: plain | gsub("\\s+"; " ") | gsub("(?<sign>[^\\w\\s./-]|_)"; "\\\(.sign)");
 
 # The one in an issue starts at the scanned folder.
 def path_in_repo: "\($prefix)\(.path)";

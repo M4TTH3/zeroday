@@ -1,5 +1,7 @@
 # Write your own rules
 
+This page is about the newest code. For `v0.1.0-alpha.1`, read [its own docs](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
+
 First copy the [template](../template) into your repo, as its [README](../template/README.md) says. It is a small Rust program with a list of rules in its `src/main.rs`. Cargo downloads zeroday and compiles it together with your rules, so you get your own scanner.
 
 There are two kinds of rules. A `Decision` is ready-made and only needs a few settings. For anything else, you write a small Rust type.
@@ -129,6 +131,7 @@ Each of these can be a `source`, a `sink`, or something that makes data safe wit
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name |
 | Anything else | `any_of(code)`, with code that you find yourself |
+| What some code gives | `value_of(code)`. For a function as a sink, that is everything it returns |
 
 These can only be a `source`:
 
@@ -162,9 +165,11 @@ fn leaks(cx: &ProjectCx) -> Taint {
 
 `.trusted_check("crate::is_allowed")` is for a function that says whether a value is fine.
 
-A typo here finds nothing, and that looks like good news. So the manifest lists every name from your project that nobody uses, and in a test, `check(rule).problems()` gives you the same list.
+A name that starts with `crate::` can also be the one from a `pub use`. If nobody wrote down what `x` is, then `x.run_raw(text)` counts for `call("crate::Db::run_raw")` as a source or a sink. It never counts as safe that way.
 
-If you call something safe that is not, it hides bugs. So the manifest lists `cleaned_by`, `trusted_check` and some others, and `scan --strict` ignores them.
+A typo here finds nothing, and that looks like good news. So the manifest lists every name from your project that does not exist, and every `any_of`, `value_of` or `inputs_of` that found nothing. In a test, `zeroday::check(rule).file("src/lib.rs", code).problems()` gives you the same list. A typo in the name of a library or in `method` is not noticed.
+
+If you call something safe that is not, it hides bugs. So the manifest lists `cleaned_by`, `trusted_check`, each source or sink that `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
 
 ### Add to a rule that is already there
 

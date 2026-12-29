@@ -61,6 +61,12 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
                 .cleaned_by(any_of(cx.calls("crate::text::excape")))
         }),
         UnwrapInTests("no-data").with_taint(|_, taint| taint),
+        // Only looks at the database, and not at what a visitor sends.
+        Handlers("own-data-less").with_taint(|_, _| {
+            Taint::new()
+                .source(field("crate::User::bio"))
+                .sink(field("crate::Page::html"))
+        }),
         Busy("busy-fast", Taint::fast),
         Busy("busy-normal", |taint| taint),
         Busy("busy-precise", Taint::precise),

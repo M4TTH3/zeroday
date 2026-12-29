@@ -606,6 +606,54 @@ fn a_very_long_chain_of_calls_works() {
 }
 
 #[test]
+fn what_a_module_passes_on_has_two_names() {
+    let project = project(&[
+        (
+            "src/lib.rs",
+            "mod db; mod web; pub use db::{User, load as get}; pub use web::*; use db::private;
+             mod inner { pub use super::db::User as Person; }",
+        ),
+        (
+            "src/db.rs",
+            "pub struct User; impl User { pub fn save(&self) {} } pub fn load() {} pub fn private() {}",
+        ),
+        (
+            "src/web.rs",
+            "pub mod deep; pub use deep::*; pub use sqlx::query; pub fn page() {}",
+        ),
+        ("src/web/deep.rs", "pub use super::*; pub fn far() {}"),
+    ]);
+    for (wanted, name) in [
+        ("crate::User", "db::User"),
+        ("crate::User::save", "db::User::save"),
+        ("crate::inner::Person::save", "db::User::save"),
+        ("crate::get", "db::load"),
+        ("crate::page", "web::page"),
+        ("crate::far", "web::deep::far"),
+        ("crate::web::far", "web::deep::far"),
+        ("crate::web::deep::page", "web::page"),
+    ] {
+        let places = project.named(wanted);
+        assert_eq!(places.len(), 1, "{wanted}");
+        assert!(
+            places
+                .iter()
+                .all(|&at| project.is_named(at, &format!("crate::{name}")))
+        );
+    }
+    assert!(project.name_ends_with("sqlx::query", "crate::query"));
+    for wanted in [
+        "crate::load",
+        "crate::private",
+        "crate::deep",
+        "crate::Use",
+        "crate::ser",
+    ] {
+        assert_eq!(project.named(wanted), [], "{wanted}");
+    }
+}
+
+#[test]
 fn wanted_names_match_whole_parts() {
     let project = project(&[("src/lib.rs", "")]);
     assert!(project.name_ends_with("sqlx::query", "sqlx::query"));

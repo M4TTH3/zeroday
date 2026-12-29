@@ -130,6 +130,7 @@ pub struct Change {
 /// A call. The receiver of a method counts as its first argument.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
+    pub about: About,
     /// Gets the result.
     pub to: Var,
     /// What goes in. For a closure, this is what it gives back. For `run(x)` where
@@ -145,6 +146,17 @@ pub struct Call {
     /// For `run(x)` after `let run = sqlx::query`, the `sqlx::query`. Each comes
     /// with the number of the argument that it is.
     pub functions: Vec<(usize, NodeId)>,
+}
+
+/// Why there is a [`Call`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum About {
+    /// The code runs something.
+    Run,
+    /// A rule asks for the value of the code, which is then the only argument.
+    Value,
+    /// The same, for code that is a source and a sink. This is the source, and comes first.
+    Source,
 }
 
 /// What has to be true to follow an arrow.
@@ -222,13 +234,19 @@ pub struct Graph {
     pub(crate) vars: Vec<Variable>,
 }
 
-/// Whether code runs something. A [`Call`] can also be for other code, if a rule asks
-/// for it. Then its only argument is the value of that code.
+/// Whether code runs something.
 pub fn runs(code: &Kind) -> bool {
     matches!(
         code,
         Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. }
     )
+}
+
+impl Step {
+    /// Whether it runs something, and is not only there because of a rule.
+    pub fn runs(&self) -> bool {
+        matches!(&self.action, Action::Call(call) if call.about == About::Run)
+    }
 }
 
 impl Graph {

@@ -34,6 +34,26 @@ pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
     zeroday_flow::any_of(codes.map(|code| code.place))
 }
 
+/// What some code gives. For [`Taint`](crate::Taint), if [`any_of`] is about something else:
+///
+/// - As a sink, `any_of(calls)` is about what goes into a call. This is about what comes out.
+/// - As a sink, `any_of(functions)` is about every call. This is about what the function
+///   returns, such as the text of a web page.
+///
+/// ```
+/// use zeroday_sdk::{ProjectCx, Taint, value_of, web_request_params};
+///
+/// fn pages(cx: &ProjectCx) -> Taint {
+///     let pages = cx.find(|code| code.attributes().iter().any(|a| a.is_named("page")));
+///     Taint::new().source(web_request_params()).sink(value_of(pages))
+/// }
+/// ```
+#[track_caller]
+pub fn value_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
+    let codes = codes.into_iter().filter(|code| has_value(code.kind()));
+    zeroday_flow::value_of(codes.map(|code| code.place))
+}
+
 fn has_value(code: &Kind) -> bool {
     !matches!(
         code,

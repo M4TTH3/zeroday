@@ -138,14 +138,15 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
     found.collect()
 }
 
-/// The names in settings that nobody uses. Only those of the project, because not
-/// everyone uses every library.
+/// The names in settings that do not exist, and what a rule looked for without finding
+/// anything. Only names of the project, because not everyone uses every library.
 fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
     let functions = taint.functions().flat_map(|(setting, function)| {
         let after = function.after.map(call);
         let all = [Some(function.clone()), after].into_iter().flatten();
         all.map(move |function| (setting, function.label(), Named::Function(function)))
     });
+    let is_own_name = |name: &str| name.starts_with("crate::") || project.is_own(name);
     let types = taint.sources.iter().filter_map(|source| match source.0 {
         Origin::InputOfType(ty) => Some(("source", ty.to_owned(), Named::Type(ty))),
         _ => None,
@@ -155,9 +156,9 @@ fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
         .filter(|(_, name, named)| match named {
             Named::Function(function) => match function.picked() {
                 Some(picked) => picked.is_own,
-                None => name.starts_with("crate::"),
+                None => is_own_name(name),
             },
-            Named::Type(_) => name.starts_with("crate::"),
+            Named::Type(_) => is_own_name(name),
         });
     let files: Vec<_> = project.files().collect();
     let is_used = |named: &Named| {
@@ -177,9 +178,31 @@ fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
             })
         })
     };
-    own.filter(|(_, _, named)| !is_used(named))
+    own.filter(|(_, name, named)| !is_used(named) && !exists(project, name))
         .map(|(setting, name, _)| (setting, name))
         .collect()
+}
+
+/// Whether the project defines this function, macro, type or field.
+fn exists(project: &Project, name: &str) -> bool {
+    let is_field = || {
+        let (owner, field) = name.rsplit_once("::")?;
+        let number: Option<usize> = field.parse().ok();
+        let types = project.named(owner).into_iter();
+        let mut types = types.filter_map(|at| {
+            let tree = &project.file(at.file).tree;
+            match tree.kind(at.node) {
+                Kind::TypeDef { parts, .. } => Some((tree, parts)),
+                _ => None,
+            }
+        });
+        Some(types.any(|(tree, parts)| {
+            let mut names = parts.iter().filter_map(|&part| tree.kind(part).name());
+            number.is_some_and(|number| number < parts.len())
+                || names.any(|name| tree.text(name) == field)
+        }))
+    };
+    project.has(name) || is_field() == Some(true)
 }
 
 /// Something of the project that a setting names.

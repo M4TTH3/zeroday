@@ -204,7 +204,52 @@ fn a_type_inside_can_have_the_same_fields() {
 
 #[test]
 fn fields_of_a_union_are_the_same_place() {
-    found(&["let mut s = Same { text: x() }; s.text = p.name; sqlx::query(&s.bytes);"]);
+    let body = "let mut s = Same { text: x() }; s.text = p.name; sqlx::query(&s.bytes);";
+    found(&[body]);
+    let with_note = TYPES.replace("union Same", "union /* a note */ Same");
+    all_are_found(&[&format!("{with_note} f {{ {body} }}")]);
+    let no_union = TYPES.replace("union Same", "struct /* a union */ Same");
+    none_are_found(&[&format!("{no_union} f {{ {body} }}")]);
+}
+
+/// A macro can write the `Deref`, or it has another name in this file.
+#[test]
+fn a_type_can_change_in_many_ways() {
+    let types =
+        "struct User { name: String, id: String } struct Guard { user: User, name: String }";
+    let read = "let g = Guard { user: User { name: p.name, id: x() }, name: x() }; for a in &g { sqlx::query(&a.name); }";
+    let code = |before: &str| format!("{types} {before} f {{ {read} }}");
+    none_are_found(&[&code("")]);
+    let next = "type Item = User; fn into_iter(self) -> I { y(self) }";
+    all_are_found(&[
+        &code(&format!("impl IntoIterator for &Guard {{ {next} }}")),
+        &code(&format!(
+            "use std::iter::IntoIterator as I; impl I for Guard {{ {next} }}"
+        )),
+        &code(&format!(
+            "macro_rules! all {{ ($t:ty) => {{ impl IntoIterator for &$t {{ {next} }} }} }} all!(Guard);"
+        )),
+    ]);
+}
+
+/// A future gives what is in it, and these only run it.
+#[test]
+fn a_future_keeps_the_fields() {
+    let user = "User { name: p.name, id: x() }";
+    let ways = [
+        "Box::pin(async move { USER }).await",
+        "block_on(async move { USER })",
+        "handle.block_on(async move { USER })",
+        "tokio::spawn(async move { USER }).await.unwrap()",
+        "tokio::task::spawn_blocking(move || USER).await.unwrap()",
+        "tokio::time::timeout(TEN, async move { USER }).await.unwrap()",
+        "async move { USER }.instrument(SPAN).await",
+    ];
+    for way in ways {
+        let way = way.replace("USER", user);
+        found(&[&format!("let u = {way}; sqlx::query(&u.name);")]);
+        not_found(&[&format!("let u = {way}; sqlx::query(&u.id);")]);
+    }
 }
 
 /// This was once so slow that it used up all memory.
@@ -222,4 +267,22 @@ fn a_type_can_have_thousands_of_fields() {
     all_are_found(&[&code]);
     let code = code.replace("query(&b.f1)", "query(&b.f3)");
     support::none_are_found(&[&code]);
+}
+
+/// Each leaves out another field, so no two have the same ones in common.
+#[test]
+fn many_types_can_have_almost_the_same_fields() {
+    let types = (0..400).map(|left_out| {
+        let fields = (0..400).filter(|&n| n != left_out);
+        let fields: Vec<String> = fields.map(|n| format!("f{n}: T")).collect();
+        format!("struct S{left_out} {{ {} }}", fields.join(", "))
+    });
+    let types: String = types.collect();
+    let code = |read| {
+        format!("{types} f {{ let s = S9 {{ f1: p.name, f2: x() }}; sqlx::query(&s.{read}); }}")
+    };
+    let start = std::time::Instant::now();
+    all_are_found(&[&code("f1")]);
+    none_are_found(&[&code("f2")]);
+    assert!(start.elapsed().as_secs() < 15, "{:?}", start.elapsed());
 }

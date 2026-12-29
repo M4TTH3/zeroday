@@ -56,6 +56,11 @@ impl<'a> ProjectCx<'a> {
         self.files().flat_map(|file| file.calls(name)).collect()
     }
 
+    /// Like [`FileCx::macros`], in every file.
+    pub fn macros(self, name: &str) -> Vec<Code<'a>> {
+        self.files().flat_map(|file| file.macros(name)).collect()
+    }
+
     /// Like [`FileCx::uses_of`], in every file.
     pub fn uses_of(self, name: &str) -> Vec<Code<'a>> {
         self.files().flat_map(|file| file.uses_of(name)).collect()
@@ -323,9 +328,9 @@ impl<'a> FileCx<'a> {
         })
     }
 
-    /// Every use of a macro, such as `println`, without the `!`. Names work like
-    /// in [`FileCx::calls`].
+    /// Every use of a macro, such as `println!`. Names work like in [`FileCx::calls`].
     pub fn macros(self, name: &str) -> Vec<Code<'a>> {
+        let name = name.trim_end_matches('!');
         self.find(|code| matches!(code.kind(), Kind::Macro { .. }) && code.is_named(name))
     }
 

@@ -49,7 +49,7 @@ impl Check {
     /// If there are more or fewer, if the rule panics, or if a file cannot be
     /// read, for example because of a syntax error.
     #[track_caller]
-    pub fn finds(self, count: usize) {
+    pub fn finds(&self, count: usize) {
         let found = self.run();
         let list: Vec<String> = found
             .iter()
@@ -77,7 +77,7 @@ impl Check {
     ///
     /// If the rule panics or has bad settings, or if a file cannot be read.
     #[track_caller]
-    pub fn run(self) -> Vec<Finding> {
+    pub fn run(&self) -> Vec<Finding> {
         let rule = self.settings();
         let result =
             engine::with_big_stacks(|| try_rule(rule, &self.files, |_, _, found, _| found));
@@ -92,7 +92,7 @@ impl Check {
     ///
     /// Like [`Check::run`].
     #[track_caller]
-    pub fn problems(self) -> Vec<String> {
+    pub fn problems(&self) -> Vec<String> {
         let rule = self.settings();
         let result = engine::with_big_stacks(|| {
             try_rule(rule, &self.files, |rule, _, _, notes| {
@@ -111,7 +111,7 @@ impl Check {
     ///
     /// If an example does not fit.
     #[track_caller]
-    pub fn examples_fit(self) {
+    pub fn examples_fit(&self) {
         let rule = self.settings();
         let broken = engine::with_big_stacks(|| questions::broken(&rule));
         assert!(broken.is_empty(), "{}", broken.join("\n"));

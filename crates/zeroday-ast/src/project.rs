@@ -4,6 +4,7 @@
 //! `crate::db::query` when `db` has the line `pub use sqlx::query`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -12,6 +13,7 @@ use crate::exports::{self, Part};
 use crate::known::{KnownMethods, NameAt};
 use crate::modules::{self, Home, NO_PACKAGE, Package};
 use crate::names::{Names, Surroundings};
+use crate::passed_on::PassedOn;
 use crate::reach::Reach;
 use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names};
 
@@ -94,6 +96,9 @@ pub struct Project {
     cases: HashMap<String, Vec<Place>>,
     /// Every `macro_rules`, by its name.
     macros: HashMap<String, Vec<Place>>,
+    /// The other names of things after a `pub use`. Only rules that start a name with
+    /// `crate` need them.
+    passed_on: OnceLock<PassedOn>,
     /// Which packages can call which.
     pub(crate) reach: Reach,
     /// The functions that a method is, for those that we were told about.
@@ -222,6 +227,7 @@ impl Project {
             definitions,
             cases,
             macros,
+            passed_on: OnceLock::new(),
             reach: Reach::of(&packages),
             known: HashMap::new(),
             calls: Calls::default(),
@@ -313,6 +319,58 @@ impl Project {
     /// example one for each operating system.
     pub fn defined(&self, full_name: &str) -> &[Place] {
         self.definitions.get(full_name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The full name of everything in the project that has one.
+    pub(crate) fn defined_names(&self) -> impl Iterator<Item = &str> {
+        self.definitions.keys().map(String::as_str)
+    }
+
+    /// Everything defined with a full name that ends with `wanted`, see
+    /// [`Project::name_ends_with`].
+    pub fn named(&self, wanted: &str) -> Vec<Place> {
+        let all = self.definitions.iter();
+        let found = all.filter(|(name, _)| self.name_ends_with(name, wanted));
+        found.flat_map(|(_, places)| places).copied().collect()
+    }
+
+    /// The full names of the project's structs, enums and unions.
+    pub fn own_types(&self) -> impl Iterator<Item = &str> {
+        let is_type = |at: &Place| {
+            let code = self.file(at.file).tree.kind(at.node);
+            matches!(code, Kind::TypeDef { .. })
+        };
+        let all = self.definitions.iter();
+        let types = all.filter(move |(_, places)| places.iter().any(is_type));
+        types.map(|(name, _)| name.as_str())
+    }
+
+    /// The name in a definition, such as `load` for `fn load() {}`.
+    pub fn name_of(&self, definition: Place) -> Option<&str> {
+        let tree = &self.file(definition.file).tree;
+        tree.kind(definition.node)
+            .name()
+            .map(|name| tree.text(name))
+    }
+
+    /// Whether this is a function with `self`.
+    pub fn is_method(&self, function: Place) -> bool {
+        let tree = &self.file(function.file).tree;
+        let Kind::Function { params, .. } = tree.kind(function.node) else {
+            return false;
+        };
+        let first = params.first().map(|&param| tree.kind(param));
+        matches!(first, Some(Kind::Param { pattern, .. })
+            if tree.kind(*pattern).name().is_some_and(|name| tree.text(name) == "self"))
+    }
+
+    /// Whether the project defines something with this name, also a macro or the case of an
+    /// enum. See [`Project::name_ends_with`].
+    pub fn has(&self, wanted: &str) -> bool {
+        let last = wanted.rsplit("::").next().unwrap_or(wanted);
+        let mut all = self.definitions.keys().chain(self.cases.keys());
+        !self.macros(last.trim_end_matches('!')).is_empty() && last.ends_with('!')
+            || all.any(|name| self.name_ends_with(name, wanted))
     }
 
     /// Every case of an enum with this full name.
@@ -424,12 +482,15 @@ impl Project {
 
     /// Whether a full name ends with `wanted`, so `sqlx::query` is found by
     /// `query` and `sqlx::query`. A `wanted` that starts with `crate` has to
-    /// match a whole name in one of the project's own packages, and `std` is
-    /// always the real one, also if it is called `core`.
+    /// match a whole name in one of the project's own packages, or the one that a
+    /// `pub use` gives it. And `std` is always the real one, also if it is called `core`.
     pub fn name_ends_with(&self, full_name: &str, wanted: &str) -> bool {
         let wanted = &*std_names::without_core(wanted);
         match self.own_name(full_name, wanted) {
-            Some((name, wanted)) => name == wanted,
+            Some((name, wanted)) => {
+                let passed_on = || self.passed_on.get_or_init(|| PassedOn::of(self));
+                name == wanted || passed_on().is_same(full_name, wanted)
+            }
             None if wanted.starts_with("std::") => std_names::is_same(full_name, wanted),
             None => match full_name.strip_suffix(wanted) {
                 // A package can be called `folder/name`, see below.
@@ -470,7 +531,7 @@ impl Project {
     }
 
     /// A name without what `crate` stands for. `None` if it is not from here.
-    fn without_root<'a>(&self, full_name: &'a str) -> Option<&'a str> {
+    pub(crate) fn without_root<'a>(&self, full_name: &'a str) -> Option<&'a str> {
         let ends = full_name.match_indices("::").map(|(end, _)| end);
         // `my_app::bin::tool` is the longest one there is.
         let ends: Vec<usize> = ends.take(3).collect();

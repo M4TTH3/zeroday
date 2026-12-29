@@ -48,7 +48,7 @@ pub mod secrets;
 mod sources;
 mod text;
 
-pub use any_of::{any_of, inputs_of};
+pub use any_of::{any_of, inputs_of, value_of};
 pub use code::Code;
 pub use context::{FileCx, ProjectCx};
 pub use example::Example;

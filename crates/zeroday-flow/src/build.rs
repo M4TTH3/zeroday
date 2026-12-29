@@ -8,7 +8,8 @@ use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tre
 use crate::fields::{Fields, Meeting, Path};
 use crate::fixed;
 use crate::graph::{
-    Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var, Variable,
+    About, Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var,
+    Variable,
 };
 use crate::library;
 use crate::shared::SharedTypes;
@@ -28,13 +29,13 @@ const MAX_VALUES_WITH_COPIES: usize = 200_000;
 const MAX_TARGETS: usize = 20;
 
 impl Graph {
-    /// Makes the graph of a function. Gives `None` if it is far too long. The values of
-    /// the code in `picked` get a step of their own.
+    /// Makes the graph of a function. Gives `None` if it is far too long. For `picked`, see
+    /// [`Matcher::picked`](crate::site::Matcher::picked).
     pub fn of(
         project: &Project,
         fields: &Fields,
         shared_types: &SharedTypes,
-        picked: &HashSet<Place>,
+        picked: &HashMap<Place, bool>,
         function: Place,
     ) -> Option<Graph> {
         let file_id = function.file;
@@ -171,7 +172,7 @@ struct Builder<'a> {
     project: &'a Project,
     fields: &'a Fields,
     shared_types: &'a SharedTypes,
-    picked: &'a HashSet<Place>,
+    picked: &'a HashMap<Place, bool>,
     file_id: FileId,
     file: &'a File,
     tree: &'a Tree,
@@ -995,14 +996,26 @@ impl<'a> Builder<'a> {
 
     /// Gives a value a step of its own if a rule asks for this code.
     fn if_picked(&mut self, node: NodeId, value: Value) -> Value {
-        if self.picked.is_empty() || !self.picked.contains(&self.place(node)) {
+        if self.picked.is_empty() {
             return value;
         }
+        match self.picked.get(&self.place(node)) {
+            Some(false) => self.picked(node, value, About::Value),
+            Some(true) => {
+                let value = self.picked(node, value, About::Source);
+                self.picked(node, value, About::Value)
+            }
+            None => value,
+        }
+    }
+
+    fn picked(&mut self, node: NodeId, value: Value, about: About) -> Value {
         let to = self.new_value();
         let targets = self.targets(value);
         self.point_to(to, targets);
         self.note(to).owner = self.owner_of(value);
         let call = Action::Call(Call {
+            about,
             to,
             args: vec![value],
             closures: Vec::new(),
@@ -1492,6 +1505,7 @@ impl<'a> Builder<'a> {
         self.point_to(to, targets);
         self.note(to).owner = owner;
         let call = Action::Call(Call {
+            about: About::Run,
             to,
             args: values,
             closures,
@@ -1928,7 +1942,8 @@ impl<'a> Builder<'a> {
     /// The value in `sort == "name"`, if this is one that the code compares with a
     /// constant. Gives `None` if both can be anything.
     fn compared(&mut self, left: NodeId, right: NodeId) -> Option<Value> {
-        if self.has_own_equality(left) || self.has_own_equality(right) {
+        let has_own = |node| self.fields.has_own_equality(self.project, self.place(node));
+        if has_own(left) || has_own(right) {
             return None;
         }
         let is_constant = |node| fixed::is_a_constant(self.project, self.place(node));
@@ -1938,22 +1953,6 @@ impl<'a> Builder<'a> {
             _ => return None,
         };
         Some(self.value(other))
-    }
-
-    /// Whether somebody wrote down what `==` means for a value. Then two different ones
-    /// can be equal.
-    fn has_own_equality(&self, node: NodeId) -> bool {
-        self.fields.has_own_equality() && {
-            // For `Kind::All`, the type is in the name.
-            let names = self.file.names.globals(self.tree.name_node(node)).iter();
-            let mut owners = names.filter_map(|name| name.rsplit_once("::"));
-            let ty = self.project.type_of(self.place(node));
-            owners.any(|(owner, _)| self.fields.is_equal_by_itself(owner))
-                || ty.is_some_and(|ty| {
-                    let mut all = ty.with_target();
-                    all.any(|ty| self.fields.is_equal_by_itself(&ty.name))
-                })
-        }
     }
 
     fn place(&self, node: NodeId) -> Place {
@@ -2307,7 +2306,7 @@ mod tests {
             &project,
             &fields,
             &SharedTypes::default(),
-            &HashSet::new(),
+            &HashMap::new(),
             place,
         )
         .unwrap();

@@ -606,7 +606,8 @@ impl Calls {
         })
     }
 
-    /// Every call that can go to one of these functions, and whether it does for sure.
+    /// Every call that can go to one of these functions, and whether it is sure that it
+    /// goes nowhere else.
     /// `can_guess` is for [`Calls::targets_of`].
     pub fn callers_of(
         &self,
@@ -621,7 +622,8 @@ impl Calls {
                     node: call.node,
                     ..from.place
                 };
-                let is_sure = call.found.sure().iter().any(is_wanted);
+                let sure = call.found.sure();
+                let is_sure = !sure.is_empty() && sure.iter().all(is_wanted);
                 let mut all = self.functions_of(call, || can_guess(place)).iter();
                 if is_sure || all.any(is_wanted) {
                     found.push((place, is_sure));

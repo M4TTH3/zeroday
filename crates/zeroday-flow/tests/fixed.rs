@@ -206,6 +206,28 @@ fn part_of_a_check_is_no_check() {
         &[
             ("", "if &p.sort.as_str()[..4] == \"name\" { QUERY }"),
             ("", "if p.sort.as_bytes()[0] == b'/' { QUERY }"),
+            ("", "if p.sort.as_str()[..8] == *\"some-one\" { QUERY }"),
+            ("", "if p.sort.replace('a', \"\") == \"name\" { QUERY }"),
+            (
+                "struct S { raw: String } impl std::ops::Not for S { type Output = bool; fn not(self) -> bool { x() } }",
+                "let s = S { raw: p.sort }; if !s == true { sqlx::query(&s.raw); }",
+            ),
+            (
+                "struct S(String); impl S { fn clone(&self) -> String { y(&self.0) } fn as_str(&self) -> &str { \"a\" } }",
+                "let s = S(p.sort); if s.as_str() == \"a\" { sqlx::query(&s.0); }",
+            ),
+            (
+                "trait Look { fn as_str(&self) -> &str; } impl Look for u8 { fn as_str(&self) -> &str { \"a\" } }",
+                "if p.sort.as_str() == \"a\" { QUERY }",
+            ),
+            (
+                "struct String2(S); impl String2 { fn from(x: &str) -> Self { y(x) } }",
+                "if p.sort == String2::from(\"a\") { QUERY }",
+            ),
+            (
+                "mod a { pub struct String(S); impl String { pub fn from(x: &str) -> Self { y(x) } } }",
+                "use a::String; if p.sort == String::from(\"a\") { QUERY }",
+            ),
             ("", "if p.as_ref().name == \"a\" { QUERY }"),
             (
                 "",
@@ -257,8 +279,34 @@ fn part_of_a_check_is_no_check() {
                 "enum E { All } impl PartialEq<String> for E { fn eq(&self, x: &String) -> bool { true } }",
                 "if E::All == p.sort { QUERY }",
             ),
+            (
+                "struct S(String); impl PartialEq for S { fn eq(&self, x: &S) -> bool { true } }
+                 const NAME: S = S(x);",
+                "let s: S = p.sort.into(); if [NAME, NAME].contains(&s) { sqlx::query(&s.0); }",
+            ),
+            (
+                "#[derive(Clone)] enum K { A, B(String) }
+                 use std::cmp::PartialEq as Peq; impl Peq for K { fn eq(&self, x: &K) -> bool { true } }",
+                "let k = K::B(p.sort); if [K::A].contains(&k) { sqlx::query(&k); }",
+            ),
+            (
+                "enum K { A, B(String) } macro_rules! same { ($t:ty) => {
+                    impl PartialEq for $t { fn eq(&self, x: &$t) -> bool { true } } } } same!(K);",
+                "let k = K::B(p.sort); if k == K::A { sqlx::query(&k); }",
+            ),
+            (
+                "use evil::vec;",
+                "if vec![\"a\"].contains(&p.sort) { QUERY }",
+            ),
         ],
     );
+}
+
+/// This made the program go round in circles.
+#[test]
+fn a_broken_matches_is_read_once() {
+    let code = "fn is_prompt(&self) -> bool { matches!( *self.state.read().unwrap(), } }";
+    let _ = support::look(&support::sql(), &format!("struct A; impl A {{ {code}"));
 }
 
 #[test]

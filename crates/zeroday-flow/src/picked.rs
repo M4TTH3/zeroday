@@ -3,23 +3,31 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree, Type};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId};
 
 use crate::foreign;
 use crate::library;
 use crate::taint::{Argument, Called, Clean, Function, Origin, Picked, Taint, label};
 
-/// Looks up the code for everything in a rule that is not the name of a function.
+/// Looks up the code for everything in a rule that is not the name of a function. For one
+/// of your own functions, it also finds the calls where that name is not enough.
 pub fn find(project: &Project, mut taint: Taint) -> Taint {
     let look = |function: &mut Function, role: Role| {
         let picked = match function.called {
             Called::Name(name) => match name.strip_suffix('!') {
                 Some(name) => macros(project, name, function.label(), role),
-                None => return,
+                None => {
+                    function.own = own(project, name).map(Arc::new);
+                    return;
+                }
             },
             Called::Method(_) | Called::Picked(_) => return,
             Called::Field(name) => field(project, name, role),
             Called::AnyOf(ref places, _) => any_of(project, places, function.label(), role),
+            Called::ValueOf(ref places, _) if matches!(role, Role::Source | Role::Cleaner) => {
+                any_of(project, places, function.label(), role)
+            }
+            Called::ValueOf(ref places, _) => value_of(project, places, function.label()),
         };
         function.called = Called::Picked(Arc::new(picked));
     };
@@ -43,14 +51,45 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
         }
     };
     each(&mut taint.sinks, Role::Sink);
-    each(&mut taint.checks, Role::Other);
-    each(&mut taint.passes, Role::Other);
+    each(&mut taint.checks, Role::Check);
+    each(&mut taint.passes, Role::Check);
     for cleaner in &mut taint.cleaners {
         if let Clean::Function(function) = &mut cleaner.0 {
-            look(function, Role::Other);
+            look(function, Role::Cleaner);
         }
     }
     taint
+}
+
+/// The calls of the project's own functions with this name. `None` if there is no such
+/// function.
+fn own(project: &Project, name: &str) -> Option<Picked> {
+    let is_own = name.starts_with("crate::") || project.is_own(name);
+    let functions = if is_own {
+        project.named(name)
+    } else {
+        Vec::new()
+    };
+    let is_function = |at: &Place| {
+        let code = project.file(at.file).tree.kind(at.node);
+        matches!(code, Kind::Function { .. })
+    };
+    let functions: HashSet<Place> = functions.into_iter().filter(is_function).collect();
+    (!functions.is_empty()).then(|| {
+        let mut picked = Picked::new(name.to_owned(), true);
+        add_callers(project, &functions, &mut picked);
+        picked
+    })
+}
+
+fn add_callers(project: &Project, functions: &HashSet<Place>, picked: &mut Picked) {
+    let can_guess = |call| foreign::can_be_own(project, call);
+    for (call, is_sure) in project.calls().callers_of(functions, can_guess) {
+        match is_sure {
+            true => picked.sure.insert(call),
+            false => picked.maybe.insert(call),
+        };
+    }
 }
 
 fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Picked {
@@ -65,15 +104,56 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Pic
         };
     }
     if !functions.is_empty() {
-        let can_guess = |call| foreign::can_be_own(project, call);
-        for (call, is_sure) in project.calls().callers_of(&functions, can_guess) {
-            match is_sure {
-                true => picked.sure.insert(call),
-                false => picked.maybe.insert(call),
-            };
+        add_callers(project, &functions, &mut picked);
+    }
+    picked
+}
+
+fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
+    let mut picked = Picked::new(label, true);
+    for &Place { file, node } in places {
+        let tree = &project.file(file).tree;
+        let found = match tree.kind(node) {
+            Kind::Function { body, .. } => body.map_or(Vec::new(), |body| results(tree, body)),
+            Kind::Closure { body, .. } => results(tree, *body),
+            Kind::Param { .. } => Vec::new(),
+            _ => vec![node],
+        };
+        for node in found {
+            picked.add_value(project, Place { file, node });
         }
     }
     picked
+}
+
+/// Everything that can come out of the body of a function.
+fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
+    let mut found = Vec::new();
+    // The last line, and the last one of each branch in it.
+    let mut last = vec![body];
+    while let Some(node) = last.pop() {
+        match tree.kind(node) {
+            Kind::Block { value, .. } => last.extend(*value),
+            Kind::If {
+                then, otherwise, ..
+            } => last.extend(otherwise.iter().chain([then])),
+            Kind::Match { arms, .. } => last.extend(arms),
+            Kind::Arm { body, .. } => last.push(*body),
+            Kind::Return { .. } => {}
+            _ => found.push(node),
+        }
+    }
+    let mut todo = vec![body];
+    while let Some(node) = todo.pop() {
+        match tree.kind(node) {
+            // A `return` in there is not one of this function.
+            Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. } => continue,
+            Kind::Return { value } => found.extend(*value),
+            _ => {}
+        }
+        tree.each_child(node, &mut |child| todo.push(child));
+    }
+    found
 }
 
 /// Every use of a macro. `name` has no `!`.
@@ -82,25 +162,52 @@ fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
     let mut picked = Picked::new(label, is_full);
     // The code has no `use` for a `macro_rules` of your own, so its name stays short.
     let last = name.rsplit("::").next().unwrap_or(name);
-    let has_own = !project.macros(last).is_empty();
+    let own = project.macros(last);
+    let has_own = !own.is_empty();
+    // Another module can have one that does something else.
+    let has_several = own.iter().any(|at| at.file != own[0].file);
+    let package = name.split_once("::").map(|(package, _)| package);
+    let is_everywhere = !has_own && package.is_some_and(|name| passes_macros(project, name));
     for (file, code) in project.files() {
         for node in code.tree.nodes() {
             if !matches!(code.tree.kind(node), Kind::Macro { .. }) {
                 continue;
             }
             let place = Place { file, node };
-            let is_own = has_own && project.full_names(place).iter().any(|name| name == last);
-            if !project.is_named(place, name) && !(is_full && is_own) {
+            let is_short = || project.full_names(place).iter().any(|name| name == last);
+            let is_own = has_own && is_short();
+            let is_it =
+                project.is_named(place, name) || is_full && is_own || is_everywhere && is_short();
+            if !is_it {
                 continue;
             }
             // One of your own that has the same name by accident is not always safe.
-            match role == Role::Other && !is_full && is_own {
+            let hides = matches!(role, Role::Cleaner | Role::Check);
+            match hides && is_own && (!is_full || has_several) {
                 true => picked.maybe.insert(place),
                 false => picked.sure.insert(place),
             };
         }
     }
     picked
+}
+
+/// Whether every file has the macros of a package, after `#[macro_use] extern crate log;`.
+fn passes_macros(project: &Project, package: &str) -> bool {
+    project.files().any(|(_, file)| {
+        let tree = &file.tree;
+        let is_macro_use = |&id: &NodeId| {
+            matches!(tree.kind(id), Kind::Attribute { path, .. }
+                if tree.text(tree.node(*path).span) == "macro_use")
+        };
+        tree.nodes().any(|id| match tree.kind(id) {
+            Kind::Import { path, .. } => {
+                path.first().is_some_and(|&name| tree.text(name) == package)
+                    && tree.extra(id).iter().any(is_macro_use)
+            }
+            _ => false,
+        })
+    })
 }
 
 fn inputs_of(
@@ -112,10 +219,7 @@ fn inputs_of(
     for function in functions {
         picked.sure.extend(inputs(project, function));
     }
-    Origin::Function(Function {
-        called: Called::Picked(Arc::new(picked)),
-        after: None,
-    })
+    Origin::Function(Function::new(Called::Picked(Arc::new(picked))))
 }
 
 fn inputs(project: &Project, function: Place) -> impl Iterator<Item = Place> {
@@ -142,7 +246,9 @@ enum Role {
     /// Where it is written.
     Sink,
     /// Where it is read by itself.
-    Other,
+    Cleaner,
+    /// The same.
+    Check,
 }
 
 /// The places with a field such as `crate::User::email`.
@@ -154,25 +260,29 @@ fn field(project: &Project, full_name: &'static str, role: Role) -> Picked {
     let is_owner = |name: &str| project.name_ends_with(name, owner);
     let holders = match role {
         Role::Source => holders(project, is_owner),
-        Role::Sink | Role::Other => HashSet::new(),
+        Role::Sink | Role::Cleaner | Role::Check => HashSet::new(),
     };
     // `Token(text)` has no number in it.
     let is_number = name.starts_with(|c: char| c.is_ascii_digit());
     for (id, file) in project.files() {
         let has_it = is_number || role == Role::Source || file.tree.source().contains(name);
-        let wanted = Wanted {
+        let mut wanted = Wanted {
             project,
             id,
             file,
             owner,
             name,
             holders: &holders,
+            aliases: HashSet::new(),
         };
+        if role == Role::Sink && has_it {
+            wanted.aliases = wanted.aliases();
+        }
         for node in file.tree.nodes().filter(|_| has_it) {
             match role {
                 Role::Source => wanted.read(node, &mut picked),
                 Role::Sink => wanted.written(node, &mut picked),
-                Role::Other => wanted.read_alone(node, &mut picked),
+                Role::Cleaner | Role::Check => wanted.read_alone(node, &mut picked),
             }
         }
     }
@@ -189,6 +299,8 @@ struct Wanted<'a> {
     name: &'a str,
     /// See [`holders`].
     holders: &'a HashSet<String>,
+    /// The variables such as `x` after `let x = &mut page.html`.
+    aliases: HashSet<VariableId>,
 }
 
 impl Wanted<'_> {
@@ -235,23 +347,97 @@ impl Wanted<'_> {
         let tree = &self.file.tree;
         match tree.kind(node) {
             Kind::Field { .. } if self.is_target(node) => self.add_if_ours(node, node, picked),
+            // `*x = text` after `let x = &mut page.html`
+            Kind::Unary { value, .. } if self.is_target(node) && self.is_alias(*value) => {
+                picked.sure.insert(self.place(node));
+            }
             // `page.html.push_str(text)`
             Kind::MethodCall {
                 receiver, method, ..
-            } if library::adds_to_it(tree.text(*method)) => {
+            } if library::writes_to_it(tree.text(*method)) => {
                 self.add_if_ours(*receiver, node, picked);
+                if self.is_alias(*receiver) {
+                    picked.sure.insert(self.place(node));
+                }
+            }
+            // `mem::replace(&mut page.html, text)`
+            Kind::Call { args, .. } if self.swaps(node) => {
+                let &[a, b] = &args[..] else {
+                    return;
+                };
+                for (field, other) in [(a, b), (b, a)] {
+                    if let Kind::Borrow { value, .. } = *tree.kind(field) {
+                        let mut found = Picked::new(String::new(), true);
+                        self.add_if_ours(value, other, &mut found);
+                        if !found.is_empty() {
+                            picked.add_value(self.project, self.place(other));
+                        }
+                    }
+                }
             }
             Kind::New { ty, fields, .. } if self.is_owner(*ty) => {
-                let parts = named(tree, fields, self.name);
-                picked.sure.extend(parts.map(|part| self.place(part)));
+                for part in named(tree, fields, self.name) {
+                    picked.add_value(self.project, self.place(part));
+                }
             }
             // `Token(text)`
             Kind::Call { callee, args } if self.is_owner(*callee) => {
                 let part = self.name.parse().ok().and_then(|n: usize| args.get(n));
-                picked.sure.extend(part.map(|&part| self.place(part)));
+                if let Some(&part) = part {
+                    picked.add_value(self.project, self.place(part));
+                }
+            }
+            // `texts.map(Token)`
+            Kind::Path { .. } if self.is_owner(node) && !self.is_called(node) => {
+                picked.sure.insert(self.place(node));
             }
             _ => {}
         }
+    }
+
+    fn aliases(&self) -> HashSet<VariableId> {
+        let tree = &self.file.tree;
+        let alias = |node| {
+            let Kind::Let {
+                pattern,
+                value: Some(value),
+                ..
+            } = *tree.kind(node)
+            else {
+                return None;
+            };
+            let Kind::Borrow {
+                value: field,
+                mutable: true,
+            } = *tree.kind(value)
+            else {
+                return None;
+            };
+            let mut picked = Picked::new(String::new(), true);
+            self.add_if_ours(field, field, &mut picked);
+            let variable = self.file.names.variable(pattern);
+            variable.filter(|_| !picked.is_empty())
+        };
+        tree.nodes().filter_map(alias).collect()
+    }
+
+    fn is_alias(&self, node: NodeId) -> bool {
+        let variable = self.file.names.variable(node);
+        variable.is_some_and(|variable| self.aliases.contains(&variable))
+    }
+
+    /// Whether this is `mem::replace` or `mem::swap`.
+    fn swaps(&self, call: NodeId) -> bool {
+        let names = ["std::mem::replace", "std::mem::swap"];
+        let mut names = names.iter();
+        names.any(|name| self.project.is_named(self.place(call), name))
+    }
+
+    /// Whether this is the `f` in `f(x)`.
+    fn is_called(&self, node: NodeId) -> bool {
+        let tree = &self.file.tree;
+        let parent = tree.node(node).parent.map(|id| tree.kind(id));
+        matches!(parent, Some(Kind::Call { callee, .. }) if *callee == node)
     }
 
     /// Adds some code if `field` is something like `user.email`. If nobody wrote down
@@ -346,8 +532,12 @@ fn leaves(project: &Project, call: Place) -> bool {
     let tree = &project.file(call.file).tree;
     let name = tree.kind(tree.name_node(call.node)).name();
     let name = name.map_or("", |name| tree.text(name));
+    // `Admin(user)` still has the user. But `user.to_string()` is code that we do not have,
+    // also if the type is yours.
     let names = project.full_names(call);
+    let has_code =
+        |name: &String| !project.defined(name).is_empty() || !project.cases(name).is_empty();
     !library::keeps_fields(name)
-        && !names.iter().any(|name| project.is_own(name))
+        && !names.iter().any(has_code)
         && project.calls().definitions(project, call).is_empty()
 }

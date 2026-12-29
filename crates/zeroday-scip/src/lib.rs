@@ -133,16 +133,17 @@ impl Document {
     /// `None` if there is no such place, so the text is another version.
     pub fn place(&self, name: &Name, text: &str, lines: &[u32]) -> Option<std::ops::Range<usize>> {
         let start = *lines.get(name.line as usize)? as usize;
-        let line = text.get(start..)?;
+        let end = lines.get(name.line as usize + 1);
+        let line = text.get(start..end.map_or(text.len(), |&end| end as usize))?;
         let byte = |column: u32| match self.unit {
-            Unit::Bytes => Some(column as usize),
+            Unit::Bytes => Some(column as usize).filter(|&byte| byte <= line.len()),
             Unit::Letters => {
-                let mut letters = line.char_indices().map(|(byte, _)| byte);
-                letters.nth(column as usize)
+                let letters = line.char_indices().map(|(byte, _)| byte);
+                letters.chain([line.len()]).nth(column as usize)
             }
             Unit::Utf16 => {
                 let mut left = column as usize;
-                let mut letters = line.char_indices();
+                let mut letters = line.char_indices().chain([(line.len(), ' ')]);
                 letters.find_map(|(byte, letter)| {
                     let is_it = left == 0;
                     left = left.saturating_sub(letter.len_utf16());

@@ -353,13 +353,21 @@ pub fn macro_name<'a>(project: &'a Project, file: &'a File, path: NodeId) -> Opt
     let full = names.first().map_or(written, |name| name);
     let (owner, name) = full.rsplit_once("::").unwrap_or(("", full));
     let is_same = |other: &String| other.rsplit("::").next() == Some(name);
+    // Another library can have one with that name, and it can do something else.
     let is_from_std = matches!(
         name,
-        "assert" | "panic" | "todo" | "unimplemented" | "unreachable"
+        "assert"
+            | "format"
+            | "matches"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "vec"
     );
     (project.macros(name).is_empty()
         && names.iter().all(is_same)
-        && (!is_from_std || matches!(owner, "" | "core" | "std")))
+        && (!is_from_std || matches!(owner, "" | "alloc" | "core" | "std")))
     .then_some(name)
 }
 
@@ -562,11 +570,14 @@ pub fn keeps_fields(method: &str) -> bool {
     )
 }
 
-/// Methods that put more into a text or list.
-pub fn adds_to_it(method: &str) -> bool {
+/// Methods that write into a text or list.
+pub fn writes_to_it(method: &str) -> bool {
     matches!(
         method,
         "append"
+            | "clone_from"
+            | "clone_from_slice"
+            | "copy_from_slice"
             | "extend"
             | "extend_from_slice"
             | "insert"
@@ -575,6 +586,8 @@ pub fn adds_to_it(method: &str) -> bool {
             | "push_back"
             | "push_front"
             | "push_str"
+            | "replace_range"
+            | "write_str"
     )
 }
 

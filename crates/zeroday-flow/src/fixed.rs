@@ -3,6 +3,7 @@
 
 use zeroday_ast::{Kind, NodeId, Place, Project};
 
+use crate::fields::Fields;
 use crate::library;
 
 /// How much code to look at. Real lists are far shorter.
@@ -10,7 +11,7 @@ const MAX_NODES: usize = 2_000;
 
 /// Whether a method such as `contains` looks for a value in a fixed list. `call` is the
 /// call of the method.
-pub fn is_in_a_list(project: &Project, call: Place) -> bool {
+pub fn is_in_a_list(project: &Project, fields: &Fields, call: Place) -> bool {
     let tree = &project.file(call.file).tree;
     let Kind::MethodCall {
         receiver,
@@ -30,15 +31,18 @@ pub fn is_in_a_list(project: &Project, call: Place) -> bool {
     // A trait of your own can have a `contains` that does something else.
     let is_own = project.calls().is_added(tree.text(*method))
         || !project.calls().definitions(project, call).is_empty();
+    // Two different ones can be equal.
+    let has_own_equality = |&at: &Place| fields.has_own_equality(project, at);
     args.len() == 1
         && !is_own
+        && !has_own_equality(&place(args[0]))
         && items(project, place(*receiver)).is_some_and(|items| {
             let keys = items.into_iter().map(|item| match is_map {
                 true => first(project, item),
                 false => Some(item),
             });
             let keys = keys.collect::<Option<Vec<_>>>();
-            keys.is_some_and(|keys| is_fixed(project, keys))
+            keys.is_some_and(|keys| !keys.iter().any(has_own_equality) && is_fixed(project, keys))
         })
 }
 

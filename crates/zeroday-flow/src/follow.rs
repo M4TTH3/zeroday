@@ -18,7 +18,7 @@ use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Path};
-use crate::graph::{self, Action, Call, Graph, Handed, StepId, Test, Value, Var};
+use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
 use crate::library::{self, Effect};
 use crate::marks::{Label, Mark, Marked};
 use crate::route::{Stop, Trail};
@@ -435,7 +435,7 @@ impl<'a> Follower<'a> {
             if node != self.graph.step(step).node {
                 return None;
             }
-            if self.runs(step) && !self.sites.is_a_view(node) {
+            if self.graph.step(step).runs() && !self.sites.is_a_view(node) {
                 return None;
             }
             value = *call.args.first()?;
@@ -452,12 +452,6 @@ impl<'a> Follower<'a> {
             _ => false,
         };
         tree.inside(path).any(is_open)
-    }
-
-    /// Whether a step runs something, and is not only there because of a rule.
-    fn runs(&self, step: StepId) -> bool {
-        let node = self.graph.step(step).node;
-        graph::runs(self.sites.file().tree.kind(node))
     }
 
     /// The last name of what a step calls.
@@ -582,7 +576,7 @@ impl<'a> Follower<'a> {
             return;
         };
         // Somebody checked `user.name` before, and reads it again.
-        if !self.runs(id) && call.args.iter().any(|&arg| self.is_safe(fact, arg)) {
+        if !self.graph.step(id).runs() && call.args.iter().any(|&arg| self.is_safe(fact, arg)) {
             return;
         }
         let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
@@ -944,7 +938,7 @@ impl<'a> Follower<'a> {
             if !site.checked.is_empty() {
                 return Some((step, is_yes));
             }
-            if self.runs(step) {
+            if self.graph.step(step).runs() {
                 is_yes = is_yes == library::says_the_same(self.name_of(step))?;
             }
             let Action::Call(call) = &self.graph.step(step).action else {

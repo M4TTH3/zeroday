@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::support::SystemTest;
+use crate::support::{Scan, SystemTest};
 
 const BUILT_IN: &str =
     "sql-injection,path-traversal,command-injection,request-forgery,archive-path";
@@ -320,6 +320,26 @@ fn a_rule_can_find_its_own_data() {
     assert_eq!(
         settings.to_string(),
         r#"["cleaned_by crate::text::escape"]"#
+    );
+    assert_eq!(test.scan_with(&["--strict"]).issues().len(), 3);
+}
+
+/// What somebody takes away from a rule is listed, and `--strict` brings it back.
+#[test]
+fn a_rule_can_look_at_less() {
+    let test = SystemTest::fixture("own_data").rules("own-data-less");
+    let scan = test.scan();
+    let paths = |scan: &Scan| -> Vec<String> {
+        let issues = scan.issues().into_iter();
+        issues
+            .map(|issue| issue["route"][0]["code"].to_string())
+            .collect()
+    };
+    assert_eq!(paths(&scan), [r#""let bio = user.bio.trim();""#]);
+    let settings = scan.manifest()["rules"][0]["settings"].to_string();
+    assert!(
+        settings.contains("with_taint removes source inputs_of in rules.rs:"),
+        "{settings}"
     );
     assert_eq!(test.scan_with(&["--strict"]).issues().len(), 3);
 }

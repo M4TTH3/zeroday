@@ -5,7 +5,9 @@ use std::panic::Location;
 use std::path::Path;
 use std::sync::Arc;
 
-use zeroday_ast::Place;
+use zeroday_ast::{Place, Project};
+
+use crate::graph;
 
 /// A function, method or macro, found by its name. Made with [`call`] or [`method`]. It
 /// can also be code that you found by yourself with `any_of`.
@@ -13,6 +15,9 @@ use zeroday_ast::Place;
 pub struct Function {
     pub(crate) called: Called,
     pub(crate) after: Option<&'static str>,
+    /// If it is one of the project's own, the calls that can go to it. This is looked up
+    /// before the data is followed.
+    pub(crate) own: Option<Arc<Picked>>,
 }
 
 /// How to find it.
@@ -26,6 +31,8 @@ pub(crate) enum Called {
     Field(&'static str),
     /// The rule found this code by itself, and passed it to `any_of` in this line.
     AnyOf(Arc<[Place]>, &'static Location<'static>),
+    /// The same with `value_of`.
+    ValueOf(Arc<[Place]>, &'static Location<'static>),
     /// The code for one of the last two, for a macro, or for the inputs of functions. It
     /// is looked up before the data is followed.
     Picked(Arc<Picked>),
@@ -41,6 +48,8 @@ pub(crate) struct Picked {
     pub sure: HashSet<Place>,
     /// Where it can also be something else, because we do not know a type.
     pub maybe: HashSet<Place>,
+    /// Calls where it is about what they give back, and not about what goes in.
+    pub results: HashSet<Place>,
 }
 
 impl Picked {
@@ -50,6 +59,7 @@ impl Picked {
             is_own,
             sure: HashSet::new(),
             maybe: HashSet::new(),
+            results: HashSet::new(),
         }
     }
 
@@ -57,8 +67,24 @@ impl Picked {
         self.sure.contains(&place) || self.maybe.contains(&place)
     }
 
+    /// Adds some code because of its value.
+    pub fn add_value(&mut self, project: &Project, place: Place) {
+        match graph::runs(project.file(place.file).tree.kind(place.node)) {
+            true => self.results.insert(place),
+            false => self.sure.insert(place),
+        };
+    }
+
+    /// Whether it is about the value of this code.
+    pub fn has_value(&self, project: &Project, place: Place) -> bool {
+        match graph::runs(project.file(place.file).tree.kind(place.node)) {
+            true => self.results.contains(&place),
+            false => self.has(place),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.sure.is_empty() && self.maybe.is_empty()
+        self.sure.is_empty() && self.maybe.is_empty() && self.results.is_empty()
     }
 }
 
@@ -68,21 +94,16 @@ impl Picked {
 /// The end of the full name has to match. `Store::save` also finds `x.save()` if
 /// we can tell that `x` is a `Store`.
 ///
-/// Start with `crate::` for a function of your own project. If nobody uses it
-/// there, because it has a new name for example, the manifest says so.
+/// Start with `crate::` for a function of your own project. As a source or a sink, it is
+/// then also found in `x.save()` if nobody wrote down what `x` is. If there is no such
+/// function, because it has a new name for example, the manifest says so.
 pub fn call(name: &'static str) -> Function {
-    Function {
-        called: Called::Name(name),
-        after: None,
-    }
+    Function::new(Called::Name(name))
 }
 
 /// Every `x.name()`, whatever the type of `x` is.
 pub fn method(name: &'static str) -> Function {
-    Function {
-        called: Called::Method(name),
-        after: None,
-    }
+    Function::new(Called::Method(name))
 }
 
 /// A field of a struct, such as `crate::User::email`.
@@ -106,10 +127,7 @@ pub struct Field(&'static str);
 
 impl Field {
     fn into_function(self) -> Function {
-        Function {
-            called: Called::Field(self.0),
-            after: None,
-        }
+        Function::new(Called::Field(self.0))
     }
 }
 
@@ -120,10 +138,16 @@ impl Field {
 /// written for an `Assign`.
 #[track_caller]
 pub fn any_of(places: impl IntoIterator<Item = Place>) -> Function {
-    Function {
-        called: Called::AnyOf(places.into_iter().collect(), Location::caller()),
-        after: None,
-    }
+    let places = places.into_iter().collect();
+    Function::new(Called::AnyOf(places, Location::caller()))
+}
+
+/// What some code gives, that a rule found by itself. For a function or closure as a sink,
+/// that is everything it returns.
+#[track_caller]
+pub fn value_of(places: impl IntoIterator<Item = Place>) -> Function {
+    let places = places.into_iter().collect();
+    Function::new(Called::ValueOf(places, Location::caller()))
 }
 
 /// Every input of these functions and closures, but not `self`.
@@ -134,11 +158,20 @@ pub fn inputs_of(functions: impl IntoIterator<Item = Place>) -> Source {
 }
 
 impl Function {
+    pub(crate) fn new(called: Called) -> Self {
+        Function {
+            called,
+            after: None,
+            own: None,
+        }
+    }
+
     /// How the rule calls it.
     pub(crate) fn label(&self) -> String {
         match &self.called {
             Called::Name(name) | Called::Method(name) | Called::Field(name) => (*name).to_owned(),
             Called::AnyOf(_, line) => label("any_of", line),
+            Called::ValueOf(_, line) => label("value_of", line),
             Called::Picked(picked) => picked.label.clone(),
         }
     }
@@ -472,6 +505,9 @@ impl Taint {
         for (setting, function) in self.functions() {
             let text = match &function.called {
                 Called::AnyOf(places, _) => format!("{setting} any_of ({} places)", places.len()),
+                Called::ValueOf(places, _) => {
+                    format!("{setting} value_of ({} places)", places.len())
+                }
                 _ => format!("{setting} {}", function.label()),
             };
             if !matches!(setting, "source" | "sink") && !all.contains(&text) {

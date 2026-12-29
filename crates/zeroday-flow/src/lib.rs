@@ -44,5 +44,5 @@ pub use route::{Route, Stop};
 pub use run::{Options, Outcome, find_routes};
 pub use taint::{
     Argument, Cleaner, Field, Function, Source, Taint, any_of, call, field, input_of_type,
-    inputs_of, method, parse_to_number, public_inputs, web_request_params,
+    inputs_of, method, parse_to_number, public_inputs, value_of, web_request_params,
 };
