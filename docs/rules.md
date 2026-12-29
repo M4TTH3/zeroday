@@ -231,7 +231,7 @@ export ZERODAY_API_KEY=...
 
 It answers with a number from 0 for no to 1 for yes. At 0.8 or more the issue above is dismissed, and at 0.3 or less it stays open. Anything between needs a review. A rule can set its own limits, but it can never dismiss below 0.7.
 
-The model sees the functions on the route, but only the names of your other functions, macros and types. If the answer depends on one of those, the model cannot dismiss the issue, and [`helpers`](results.md#code-that-the-model-did-not-see) lists it.
+The model sees the function around the issue, or every function on its route. If another function, macro or type of your project matters for the answer, it [gets to see that too](results.md#code-that-matters-for-the-answer).
 
 A bad question could hide a real bug, so a new rule is **on trial** and cannot dismiss anything. To trust it, give it examples of real bugs and safe code, try them with `check-questions`, and return `Trust::Trusted` from `trust`. The [rule guide](../template/.claude/skills/write-zeroday-rule/SKILL.md) shows how.
 

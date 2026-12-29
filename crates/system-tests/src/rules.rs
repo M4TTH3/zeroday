@@ -398,8 +398,12 @@ impl Plugin for UnwrapInHandler {
         );
         let mut examples = vec![bug, safe];
         if self.id == "unwrap-with-helper" {
-            let code = "fn fine() { if is_known(&k) { m.get(&k).unwrap(); } }
-                fn is_known(k: &Key) -> bool { true }";
+            let code = "fn fine(k: &dyn Key) { if k.is_known() { m.get(&k).unwrap(); } }
+                trait Key { fn is_known(&self) -> bool; }";
+            examples.push(Example::safe("guarded", code));
+            // Nobody says where `lookup` comes from.
+            let code = "fn fine_too(k: Key) { if is_in(&k) { m.get(&k).unwrap(); } }
+                fn is_in(k: &Key) -> bool { lookup(k) }";
             examples.push(Example::safe("guarded", code));
         }
         match self.examples {

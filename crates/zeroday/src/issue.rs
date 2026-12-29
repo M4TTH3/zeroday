@@ -49,7 +49,7 @@ pub struct Issue {
     /// How sure the AI model is of a yes to each question, from 0 to 1.
     #[serde(skip_serializing_if = "Answers::is_empty")]
     pub answers: Answers,
-    /// What may decide whether the code is safe, but the model did not see it.
+    /// What may decide whether the code is safe, with what the model could not see of it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub helpers: Vec<HelperInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

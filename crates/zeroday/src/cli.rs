@@ -9,12 +9,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use zeroday_scip::Index;
 use zeroday_sdk::Plugin;
-use zeroday_triage::Status;
+use zeroday_triage::{Missing, Status};
 
 use crate::compare::{Commits, scan_since};
 use crate::files::{self, Folder};
 use crate::git::{self, Commit};
 use crate::group::groups;
+use crate::issue::Issue;
 use crate::output::OutputFolder;
 use crate::problem::{one_line, printable};
 use crate::questions::{self, Tried};
@@ -352,6 +353,12 @@ fn scan_folder(
     Ok(report)
 }
 
+/// Whether the model wanted a function, and we do not know which one is meant.
+fn an_index_can_help(issue: &Issue) -> bool {
+    let mut helpers = issue.helpers.iter();
+    issue.status == Status::Untriaged && helpers.any(|one| one.missing == Some(Missing::TooMany))
+}
+
 /// The groups to print. The manifest has more.
 const MAX_GROUPS: usize = 3;
 
@@ -398,6 +405,20 @@ fn print_summary(
             questions.asked,
             price(questions.cost.dollars),
             questions.saved
+        )?;
+    }
+    let issues = report.issues.iter();
+    let unclear = issues.filter(|issue| an_index_can_help(issue)).count();
+    // With `--new-since`, only this scan would have the index, and old issues could look new.
+    if unclear > 0 && report.index.is_none() && report.new_since.is_none() {
+        writeln!(
+            to,
+            "{} untriaged because a name can mean too many functions. If you trust this \
+             code, --index can help",
+            match unclear {
+                1 => "1 issue is".to_owned(),
+                more => format!("{more} issues are"),
+            }
         )?;
     }
     if let Some(what) = &questions.failure {

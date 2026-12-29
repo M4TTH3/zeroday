@@ -77,7 +77,12 @@ impl SystemTest {
     }
 
     pub fn jev_is_down(self) -> Self {
-        self.jev.go_down();
+        self.jev_goes_down_after(0)
+    }
+
+    /// Answers this many more requests, and then none.
+    pub fn jev_goes_down_after(self, requests: usize) -> Self {
+        self.jev.go_down_after(requests);
         self
     }
 

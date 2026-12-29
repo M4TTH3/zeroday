@@ -13,7 +13,8 @@ pub enum Status {
     NeedsReview,
     /// A false alarm.
     Dismissed,
-    /// There was a question about it, and no answer. Treated like `Open`.
+    /// There was a question about it, but no answer, or the model could not see code that
+    /// matters. Treated like `Open`.
     Untriaged,
     /// Somebody wrote in the code why it is fine.
     Ignored,
@@ -53,7 +54,7 @@ pub struct Verdict {
     pub status: Status,
     /// The answers that led to it.
     pub answers: Answers,
-    /// What may decide whether the code is safe, but the model did not see it.
+    /// What may decide whether the code is safe.
     pub helpers: Vec<HelperInfo>,
 }
 
@@ -83,6 +84,38 @@ pub struct HelperInfo {
     /// because there are too many or its name is too long.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matters: Option<f64>,
+    /// Why the model did not see its code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<Missing>,
+}
+
+/// Why the model did not see the code of a helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Missing {
+    /// We do not have it, for example because a macro makes it.
+    NoCode,
+    /// Too many functions have this name, and we do not know which one is meant.
+    TooMany,
+    /// There was no room left for it, the model already answered too often, or too many
+    /// functions pass it in.
+    TooMuch,
+}
+
+/// Keeps the strictest of two answers to each question. So reading more code can make a
+/// finding look worse, but not better.
+pub fn keep_strictest(questions: &[Question], answers: &mut Answers, new: &Answers) {
+    for question in questions {
+        let name = question.name();
+        let Some(&yes) = new.get(name) else {
+            continue;
+        };
+        let known = answers.entry(name.to_owned()).or_insert(yes);
+        *known = match question.safe_answer() {
+            true => known.min(yes),
+            false => known.max(yes),
+        };
+    }
 }
 
 /// Turns answers into a status.
@@ -160,6 +193,22 @@ mod tests {
             let answers = Answers::from([("b".to_owned(), answer)]);
             let status = status(&questions, &answers, Limits::new(), Trust::Trusted);
             assert_eq!(status, expected, "{answer}");
+        }
+    }
+
+    /// For question b, a yes means that it is a bug.
+    #[test]
+    fn the_strictest_answer_is_kept() {
+        let questions = [Question::new("a", "", true), Question::new("b", "", false)];
+        let all = |a, b| Answers::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let mut answers = Answers::new();
+        for (new, expected) in [
+            (all(0.8, 0.2), all(0.8, 0.2)),
+            (all(0.9, 0.1), all(0.8, 0.2)),
+            (all(0.1, 0.9), all(0.1, 0.9)),
+        ] {
+            keep_strictest(&questions, &mut answers, &new);
+            assert_eq!(answers, expected);
         }
     }
 

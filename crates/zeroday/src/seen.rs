@@ -7,7 +7,6 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 use zeroday_ast::{Place, Tree};
 use zeroday_sdk::{Finding, Sources, Step};
-use zeroday_triage::item_around;
 
 /// Hashes of the code behind a finding. They are never written anywhere, because
 /// they are made from the code with its secrets.
@@ -42,7 +41,7 @@ pub fn seen(sources: &Sources, findings: &[(usize, Finding)]) -> Vec<Seen> {
         let mut known = HashSet::new();
         let mut around = Vec::new();
         for step in steps.map(Step::place).chain([place]) {
-            let node = item_around(tree(step), step.node);
+            let node = tree(step).item_around(step.node);
             let item = Place { node, ..step };
             if known.insert(item) {
                 let hash = functions.entry(item);

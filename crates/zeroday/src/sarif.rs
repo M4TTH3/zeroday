@@ -69,8 +69,9 @@ fn result(issue: &Issue, prefix: &str) -> Value {
         message => message,
     };
     let mut message = without_links(message);
-    if let Some(helper) = issue.helpers.first() {
-        let more = match issue.helpers.len() - 1 {
+    let mut unseen = issue.helpers.iter().filter(|one| one.missing.is_some());
+    if let Some(helper) = unseen.next() {
+        let more = match unseen.count() {
             0 => String::new(),
             more => format!(" and {more} more"),
         };

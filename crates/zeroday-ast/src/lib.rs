@@ -9,6 +9,7 @@
 mod calls;
 mod circles;
 mod exports;
+mod hidden;
 mod kind;
 mod known;
 mod modules;
@@ -22,8 +23,9 @@ mod types;
 mod unseen;
 mod uses;
 
-pub use calls::{Calls, Leads, Targets};
+pub use calls::{Calls, Leads, MAX_TARGETS, Targets};
 pub use circles::{Circles, Use};
+pub use hidden::Hidden;
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};
 pub use modules::{Package, clean_path};

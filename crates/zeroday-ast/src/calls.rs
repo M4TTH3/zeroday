@@ -11,6 +11,7 @@
 mod leads;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -33,7 +34,7 @@ struct Call {
 }
 
 /// How many functions one call can go to. Real calls have a few at most.
-const MAX_TARGETS: usize = 16;
+pub const MAX_TARGETS: usize = 16;
 
 /// In place of the name of a type.
 const ANY: &str = "";
@@ -234,6 +235,8 @@ pub struct Calls {
     by_name: HashMap<String, Vec<Place>>,
     /// The names of those that a trait has without code.
     declared: HashSet<String>,
+    /// For each function, every call that can go to it.
+    callers: OnceLock<Vec<Vec<Place>>>,
 }
 
 impl Calls {
@@ -681,6 +684,27 @@ impl Calls {
                     || call.is_too_common && call.found.is_empty() && can_guess(),
             }
         })
+    }
+
+    /// Every call that can go to a function, with all that [`Calls::targets_of`] can guess.
+    pub fn callers(&self, function: Place) -> &[Place] {
+        let callers = self.callers.get_or_init(|| {
+            let mut callers = vec![Vec::new(); self.functions.len()];
+            for from in &self.functions {
+                for call in &from.calls {
+                    let place = Place {
+                        node: call.node,
+                        ..from.place
+                    };
+                    for &to in self.functions_of(call, || true) {
+                        callers[to].push(place);
+                    }
+                }
+            }
+            callers
+        });
+        let number = self.numbers.get(&function);
+        number.map_or(&[], |&number| &callers[number])
     }
 
     /// Every call that can go to one of these functions, and whether it is sure that it

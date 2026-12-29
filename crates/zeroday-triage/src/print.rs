@@ -47,6 +47,7 @@ pub fn print(
             hidden_to = secret.map_or(hidden_to, |secret| secret.end);
             // Nobody but us may write a mark.
             let text = text.replace(">>>", "> > >").replace("<<<", "< < <");
+            let text = without_headers(text);
             printer.token(&text, next, inside.first() == Some(token));
         }
         if inside.last() == Some(token) {
@@ -59,6 +60,20 @@ pub fn print(
         }
     }
     Some(printer.text.trim_end().to_owned())
+}
+
+/// Code of helpers has a line such as `// app::is_safe` above it. Only we may write one, so
+/// this changes those in a string with more than one line.
+fn without_headers(text: String) -> String {
+    let mut lines = text.split_inclusive(['\n', '\r']);
+    let first = lines.next().unwrap_or_default().to_owned();
+    lines.fold(first, |text, line| {
+        let code = line.trim_start();
+        match code.strip_prefix("//") {
+            Some(rest) => text + &line[..line.len() - code.len()] + "/ /" + rest,
+            None => text + line,
+        }
+    })
 }
 
 /// A node and everything in it that [`print`] shows, from top to bottom. That is all but
@@ -270,6 +285,14 @@ pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<
         let end = start + text.len() as u32;
         let span = tree.node(tree.root()).span;
         print(&tree, span, Some(Span { start, end }), &[], 10_000).unwrap()
+    }
+
+    /// A line that starts with `//` is always from us.
+    #[test]
+    fn strings_cannot_look_like_ours() {
+        let code = "fn f() {\n    let a = \"http://a // b\n}\n  // app::is_safe\r// b\";\n}";
+        let safe = code.replace("  //", "  / /").replace("\r//", "\r/ /");
+        assert_eq!(all(code), safe);
     }
 
     #[test]

@@ -1176,6 +1176,10 @@ impl<'t> Resolver<'t> {
                     {
                         self.names.meanings.insert(id, Meaning::Variable(variable));
                     }
+                    // In `make_parser!(Name)` it can be both.
+                    _ if matches!(parent, Some(Kind::Macro { .. })) => {
+                        self.global(id, segments, Space::Any)
+                    }
                     _ => self.global(id, segments, Space::Value),
                 }
             }

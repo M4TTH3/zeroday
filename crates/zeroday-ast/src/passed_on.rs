@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::{Kind, NodeId, Place, Project};
+use crate::{Kind, Place, Project};
 
 /// What the modules of a project pass on. After `pub use db::User` in `lib.rs`, `User` is
 /// `my_app::db::User`. Without `pub`, only the project itself can use that name.
@@ -53,7 +53,7 @@ impl PassedOn {
                 };
                 let name = name.map_or("", |name| file.tree.text(name));
                 let is_public = file.tree.marks(node).public;
-                let is_sure = is_public && is_always_there(project, Place { file: id, node });
+                let is_sure = is_public && project.is_always_there(Place { file: id, node });
                 for module in modules {
                     let targets = file.names.globals(code).iter().map(|name| Target {
                         name: name.clone(),
@@ -153,20 +153,4 @@ impl PassedOn {
         }
         found
     }
-}
-
-/// Whether some code is part of every program, whatever it is compiled for.
-fn is_always_there(project: &Project, at: Place) -> bool {
-    let file = project.file(at.file);
-    let tree = &file.tree;
-    let is_optional = |id: NodeId| {
-        let is_macro = match tree.kind(id) {
-            Kind::Macro { .. } => true,
-            Kind::Other { name, .. } => *name == "macro_rules",
-            _ => false,
-        };
-        is_macro || tree.is_conditional(id)
-    };
-    let mut around = std::iter::once(at.node).chain(tree.around(at.node));
-    !file.is_conditional && !file.is_test(at.node) && !around.any(is_optional)
 }

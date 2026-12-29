@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::calls::Calls;
 use crate::exports::{self, Part};
+use crate::hidden::Hidden;
 use crate::known::{KnownMethods, NameAt};
 use crate::modules::{self, Home, NO_PACKAGE, Package};
 use crate::names::{Names, Surroundings};
@@ -106,6 +107,7 @@ pub struct Project {
     /// The functions that a method is, for those that we were told about.
     known: HashMap<Place, Vec<Place>>,
     calls: Calls,
+    hidden: OnceLock<Hidden>,
 }
 
 /// What the names in each file mean. A file can be several modules.
@@ -231,6 +233,7 @@ impl Project {
             cases,
             macros,
             passed_on: OnceLock::new(),
+            hidden: OnceLock::new(),
             reach: Reach::of(&packages),
             known: HashMap::new(),
             calls: Calls::default(),
@@ -346,6 +349,12 @@ impl Project {
         self.definitions.keys().map(String::as_str)
     }
 
+    /// Everything that is defined, with its full name.
+    pub(crate) fn definitions(&self) -> impl Iterator<Item = (&str, Place)> {
+        let all = self.definitions.iter();
+        all.flat_map(|(name, places)| places.iter().map(|&at| (name.as_str(), at)))
+    }
+
     /// Everything defined with a full name that ends with `wanted`, see
     /// [`Project::name_ends_with`].
     pub fn named(&self, wanted: &str) -> Vec<Place> {
@@ -371,6 +380,11 @@ impl Project {
         let all = self.definitions.iter();
         let types = all.filter(move |(_, places)| places.iter().any(is_type));
         types.map(|(name, _)| name.as_str())
+    }
+
+    /// Code that runs without a sign of it, see [`Hidden`].
+    pub fn hidden(&self) -> &Hidden {
+        self.hidden.get_or_init(|| Hidden::of(self))
     }
 
     /// The name in a definition, such as `load` for `fn load() {}`.
@@ -495,6 +509,23 @@ impl Project {
         let inner = inner.map(|index| file.names.module_name(index));
         let mut all = file.modules.iter().map(String::as_str).chain(inner);
         all.any(|own| self.name_starts_with(own, module))
+    }
+
+    /// Whether some code is part of every program, so there is no `#[cfg(windows)]` around it,
+    /// and it is not in a test or in a macro.
+    pub fn is_always_there(&self, at: Place) -> bool {
+        let file = self.file(at.file);
+        let tree = &file.tree;
+        let is_optional = |id: NodeId| {
+            let is_macro = match tree.kind(id) {
+                Kind::Macro { .. } => true,
+                Kind::Other { name, .. } => *name == "macro_rules",
+                _ => false,
+            };
+            is_macro || tree.is_conditional(id)
+        };
+        let mut around = std::iter::once(at.node).chain(tree.around(at.node));
+        !file.is_conditional && !file.is_test(at.node) && !around.any(is_optional)
     }
 
     /// The full names a call, macro, definition or name may have, such as

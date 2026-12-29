@@ -199,6 +199,20 @@ impl Tree {
         std::iter::successors(self.node(id).parent, |&id| self.node(id).parent)
     }
 
+    /// The closest function around some code, or the code itself if it is one. If there is
+    /// none, the whole item, such as a `const`.
+    pub fn item_around(&self, node: NodeId) -> NodeId {
+        let mut item = node;
+        for id in std::iter::once(node).chain(self.around(node)) {
+            match self.kind(id) {
+                Kind::Function { .. } => return id,
+                Kind::File { .. } | Kind::Module { .. } => return item,
+                _ => item = id,
+            }
+        }
+        item
+    }
+
     /// The smallest node that has a span in it.
     pub fn node_at(&self, span: Span) -> NodeId {
         let mut found = self.root;

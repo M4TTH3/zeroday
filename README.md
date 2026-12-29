@@ -124,8 +124,8 @@ With `v0.1.0-alpha.1`, old issues fail a pull request too. So first remove the r
 </p>
 
 - **You can test a rule on your past.** It should report the code from before a fix, and be quiet after it.
-- **The AI model finds nothing itself.** It only clears false alarms. What it would clear is only marked for review until you decide to trust a rule, and also if the answer depends on a function that the model did not see.
-- **A scan sends nothing** unless you add a key from [OpenRouter](https://openrouter.ai). Then it sends the functions around a suspicious line, and hides what looks like a password. [What is sent exactly](docs/results.md#what-leaves-your-machine)
+- **The AI model finds nothing itself.** It only clears false alarms. What it would clear is only marked for review until you decide to trust a rule. If the answer depends on another function of yours, it gets to see that one too.
+- **A scan sends nothing** unless you add a key from [OpenRouter](https://openrouter.ai). Then it sends the functions around a suspicious line and other code that matters for the answer, and hides what looks like a password. [What is sent exactly](docs/results.md#what-leaves-your-machine)
 - **It never changes your code.** You get one JSON file for each issue, and your AI agent can fix it from there.
 
 ## Read more

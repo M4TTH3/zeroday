@@ -19,17 +19,20 @@ fn explain(evidence: &Evidence) -> String {
     if evidence.has_others {
         text += "`function` has the functions on one way to `matched`, in order. \
                  There are other ways that it does not show. ";
-    } else if evidence.has_route {
+    } else if evidence.route > 1 {
         text += "`function` has every function on the way to `matched`, in order. ";
     }
     if state.contains_key("entry") {
         text += "The call in `entry` leads to `matched`. ";
     }
-    if let Some(name) = ["function", "nearby"]
-        .iter()
-        .find(|name| state.contains_key(*name))
-    {
+    if let Some(name) = evidence.around() {
         text += &format!("In `{name}`, the code in `matched` is between >>> and <<<. ");
+        if state.contains_key("called") {
+            text += &format!(
+                "`called` has the code of functions, macros and types that `{name}` uses, and \
+                 of those that they use. "
+            );
+        }
     }
     if state.values().any(|code| code.contains("<hidden, ")) {
         text += "A value that looked like a real secret was replaced with <hidden, ...>. ";

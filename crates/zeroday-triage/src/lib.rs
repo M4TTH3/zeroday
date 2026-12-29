@@ -10,13 +10,16 @@
 //! 5. `jev` asks, if there are none.
 //! 6. `verdict` turns the numbers into a status.
 //!
+//! If the answer depends on a helper, its code is added, and steps 2 to 5 run again.
 //! `reading` does this for one finding, and `queue` asks for all of them.
 
 mod cache;
 mod cost;
 mod evidence;
 mod helpers;
+mod inputs;
 mod jev;
+mod macros;
 mod print;
 mod queue;
 mod reading;
@@ -26,11 +29,10 @@ mod verdict;
 
 pub use cache::Cache;
 pub use cost::Cost;
-pub use evidence::item_around;
 pub use jev::Jev;
 pub use request::{Answers, Request};
 pub use triage::{Case, Triage, Triaged};
-pub use verdict::{HelperInfo, Status, Verdict};
+pub use verdict::{HelperInfo, Missing, Status, Verdict};
 
 /// Something that answers questions. [`Jev`] is the real one.
 pub trait Judge: Sync {

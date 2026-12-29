@@ -2,30 +2,36 @@ use std::collections::BTreeMap;
 use std::mem::discriminant;
 use std::ops::Range;
 
-use zeroday_ast::{File, Kind, NodeId, Place, Project, Span, Tree};
+use zeroday_ast::{File, Kind, NodeId, Place, Project, Span};
 use zeroday_sdk::{Finding, Opened, Sources, secrets};
 
 use crate::print::{print, shown_nodes};
 
 /// Jev gets worse with more text, so anything longer is left to a person. This
-/// is a function of about 300 lines.
+/// is a function of about 300 lines. The code of helpers can be as long again.
 const MAX_LENGTH: usize = 12_000;
 
 /// How many lines around a text are shown, on each side.
 const NEARBY: usize = 20;
+
+/// How long the name of a helper can be. We write it into the request, so a long one could try
+/// to tell the model what to answer.
+pub const MAX_NAME: usize = 64;
 
 /// What Jev needs to see for one finding.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Evidence {
     /// The code, by name. `matched` is what was found, and `function` or
     /// `nearby` is what is around it. `entry` is the call that leads a route into
-    /// another function, since there can be several.
+    /// another function, since there can be several. `called` is the code of helpers.
     pub state: BTreeMap<&'static str, String>,
     /// The functions in it, the closest to `matched` first, and then the constants.
     /// Helpers are asked about in this order.
     pub shown: Vec<Place>,
-    /// Whether `function` has more than one.
-    pub has_route: bool,
+    /// How many of those are in `function`. Each calls the one before it.
+    pub route: usize,
+    /// The functions around a text, which the model may only see a part of.
+    pub nearby: Vec<Place>,
     /// Whether there are ways to `matched` that are not in `function`.
     pub has_others: bool,
 }
@@ -36,7 +42,8 @@ impl Evidence {
         Evidence {
             state: BTreeMap::from(state),
             shown: Vec::new(),
-            has_route: false,
+            route: 0,
+            nearby: Vec::new(),
             has_others: false,
         }
     }
@@ -62,12 +69,39 @@ pub fn evidence(sources: &Sources, finding: &Finding, opened: &Opened) -> Option
         None => {
             let (mut evidence, lines) =
                 around_text(&opened.text, finding.range(), &opened.secrets)?;
-            evidence.shown = functions_in(sources.project(), finding.path(), lines);
+            evidence.nearby = functions_in(sources.project(), finding.path(), lines);
             evidence
         }
     };
     let length: usize = evidence.state.values().map(String::len).sum();
     (length <= MAX_LENGTH).then_some(evidence)
+}
+
+impl Evidence {
+    /// The name of the part that shows the code around `matched`.
+    pub fn around(&self) -> Option<&'static str> {
+        let mut names = ["function", "nearby"].into_iter();
+        names.find(|name| self.state.contains_key(name))
+    }
+
+    /// Adds the code of helpers as `called`. Gives `false` and adds nothing if there is no
+    /// room for all of it.
+    pub fn add(&mut self, sources: &Sources, items: &[Place]) -> bool {
+        let is_new = |item: &&Place| !self.shown.contains(item);
+        let items: Vec<Place> = items.iter().filter(is_new).copied().collect();
+        let mut shown = self.shown.clone();
+        let Some(text) = print_items(sources, &items, &mut shown, None) else {
+            return false;
+        };
+        let before = self.state.get("called").map(|code| format!("{code}\n"));
+        let called = before.unwrap_or_default() + &text;
+        if called.len() > MAX_LENGTH {
+            return false;
+        }
+        self.state.insert("called", called);
+        self.shown = shown;
+        true
+    }
 }
 
 /// Shows the call that leads to another function. If the function around it has
@@ -83,7 +117,7 @@ fn entry_code(sources: &Sources, call: Place) -> Option<String> {
         discriminant(tree.kind(id)) == discriminant(tree.kind(call.node))
             && tree.signature(span(id)) == code
     };
-    let same = tree.inside(item_around(tree, call.node)).filter(is_same);
+    let same = tree.inside(tree.item_around(call.node)).filter(is_same);
     let same: Vec<NodeId> = same.collect();
     if same.len() > 1 {
         let number = same.iter().position(|&id| id == call.node)? + 1;
@@ -100,7 +134,11 @@ fn around_code(
 ) -> Option<Evidence> {
     let mut items = Vec::new();
     for step in steps.chain([place]) {
-        let node = item_around(&sources.project().file(step.file).tree, step.node);
+        let node = sources
+            .project()
+            .file(step.file)
+            .tree
+            .item_around(step.node);
         let item = Place { node, ..step };
         if !items.contains(&item) {
             items.push(item);
@@ -108,27 +146,38 @@ fn around_code(
     }
     let mut shown = Vec::new();
     let text = print_items(sources, &items, &mut shown, Some(place))?;
+    // The questions about helpers start with the closest function.
     shown[..items.len()].reverse();
     let file = sources.project().file(place.file);
     let matched = file.tree.node(place.node).span;
     let secrets = sources.secrets(place.file);
     let matched = print(&file.tree, matched, None, secrets, MAX_LENGTH)?;
     Some(Evidence {
-        has_route: items.len() > 1,
+        route: items.len(),
         shown,
         ..Evidence::of([("matched", matched), ("function", text)])
     })
 }
 
 /// Writes functions or other items one after the other, below the constants that they
-/// use. `matched` gets marks. Adds all of these to `shown`, and leaves out constants that
-/// are in there. Gives `None` if it is too long.
+/// use. `matched` gets marks. Without it, these are helpers, and each gets its full name,
+/// so that an import cannot hide what it is. Adds all of these to `shown`, and leaves out
+/// constants that are in there. Gives `None` if it is too long.
 fn print_items(
     sources: &Sources,
     items: &[Place],
     shown: &mut Vec<Place>,
     matched: Option<Place>,
 ) -> Option<String> {
+    let project = sources.project();
+    let size = |at: &Place| {
+        let tree = &project.file(at.file).tree;
+        tree.tokens(tree.node(at.node).span).len()
+    };
+    // Do not start with what can never fit.
+    if items.iter().map(size).sum::<usize>() > 2 * MAX_LENGTH {
+        return None;
+    }
     let mut text = String::new();
     let mut next = shown.len();
     shown.extend(items);
@@ -144,9 +193,14 @@ fn print_items(
         if number > 0 {
             text += "\n";
         }
-        let file = sources.project().file(item.file);
+        let file = project.file(item.file);
         let secrets = sources.secrets(item.file);
         let span = with_attributes(file, item.node);
+        if matched.is_none()
+            && let Some(name) = project.full_names(item).first()
+        {
+            text += &format!("// {}\n", safe_name(name));
+        }
         let mark = matched.filter(|matched| matched.file == item.file);
         let mark = mark.map(|matched| file.tree.node(matched.node).span);
         let mark = mark.filter(|&mark| span.contains(mark));
@@ -158,18 +212,18 @@ fn print_items(
     Some(text)
 }
 
-/// The closest function around some code. If there is none, the whole item, such
-/// as a `const`.
-pub fn item_around(tree: &Tree, node: NodeId) -> NodeId {
-    let mut item = node;
-    for id in std::iter::once(node).chain(tree.around(node)) {
-        match tree.kind(id) {
-            Kind::Function { .. } => return id,
-            Kind::File { .. } | Kind::Module { .. } => return item,
-            _ => item = id,
+/// The end of a full name. A module can have the name of its file, which can be any text.
+fn safe_name(full: &str) -> &str {
+    let is_plain = |part: &&str| part.chars().all(|c| c == '_' || c.is_alphanumeric());
+    let mut length = 0;
+    for part in full.rsplit("::").take_while(is_plain) {
+        if length + part.len() > MAX_NAME {
+            break;
         }
+        length += part.len() + 2;
     }
-    item
+    let name = &full[full.len() - length.min(full.len())..];
+    name.trim_start_matches(':')
 }
 
 /// `#[test]` says a lot about the function below it.
@@ -189,10 +243,6 @@ fn constants(sources: &Sources, function: Place, shown: &mut Vec<Place>) -> Opti
     let project = sources.project();
     let file = project.file(function.file);
     let mut text = String::new();
-    // The function is shown too, so one that is far too long never fits.
-    if file.tree.tokens(file.tree.node(function.node).span).len() > 2 * MAX_LENGTH {
-        return None;
-    }
     for id in shown_nodes(&file.tree, function.node) {
         for name in file.names.globals(id) {
             for &place in project.defined(name) {
@@ -256,9 +306,9 @@ fn around_text(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use zeroday_ast::Package;
-    use zeroday_sdk::{Findings, Plugin, ProjectCx, RuleRun, Texts};
+    use zeroday_sdk::{Finding, Findings, Plugin, ProjectCx, RuleRun, Texts};
 
     use super::*;
 
@@ -272,6 +322,13 @@ mod tests {
 
     /// The evidence for the code between `[[` and `]]` in the first file.
     fn see(files: &[(&str, &str)]) -> Option<Evidence> {
+        find(files, |sources, finding| {
+            evidence(sources, finding, &sources.open(finding.path()).unwrap())
+        })
+    }
+
+    /// Reports the code between `[[` and `]]` in the first file.
+    pub fn find<T>(files: &[(&str, &str)], then: impl FnOnce(&Sources, &Finding) -> T) -> T {
         let (path, marked) = files[0];
         let start = marked.find("[[").unwrap() + 2;
         let wanted = &marked[start..marked.find("]]").unwrap()];
@@ -304,7 +361,7 @@ mod tests {
             None => out.report(cx.find_text(path, wanted).remove(0), ""),
         };
         let finding = out.finish().findings.remove(0);
-        evidence(&sources, &finding, &sources.open(path).unwrap())
+        then(&sources, &finding)
     }
 
     struct Files(Vec<String>, Vec<String>);
@@ -424,19 +481,57 @@ mod tests {
         assert_eq!(evidence["nearby"], "-- > > >safe< < <\nDROP >>>TABLE<<< a;");
     }
 
+    /// Each of them fits, but not both.
+    #[test]
+    fn all_helpers_share_the_room() {
+        let long = "a(1); ".repeat(700);
+        let code = format!("fn f() {{ [[x()]]; }} fn one() {{ {long} }} fn two() {{ {long} }}");
+        find(&[("src/lib.rs", &code)], |sources, finding| {
+            let mut evidence =
+                evidence(sources, finding, &sources.open("src/lib.rs").unwrap()).unwrap();
+            let [one, two] = ["one", "two"].map(|name| sources.project().named(name));
+            assert!(evidence.add(sources, &one));
+            let before = evidence.clone();
+            assert!(!evidence.add(sources, &two));
+            assert_eq!(evidence, before);
+            assert!(evidence.add(sources, &one), "it is there already");
+        });
+    }
+
     /// So that we ask about their helpers.
     #[test]
     fn functions_around_a_text_are_known() {
         let lines = "\n".repeat(30);
         let code = format!("fn a() {{}}{lines}fn b() {{\n    // [[TODO]] later\n}}\nfn c() {{}}");
-        assert_eq!(see(&[("src/lib.rs", &code)]).unwrap().shown.len(), 2);
-        assert!(see(&[("a.sql", "[[DROP]]")]).unwrap().shown.is_empty());
+        let evidence = see(&[("src/lib.rs", &code)]).unwrap();
+        assert_eq!(evidence.nearby.len(), 2);
+        assert!(evidence.shown.is_empty(), "it can be only a part of them");
+        assert!(see(&[("a.sql", "[[DROP]]")]).unwrap().nearby.is_empty());
     }
 
     #[test]
     fn a_text_that_is_gone_is_not_shown() {
         assert_eq!(around_text("short", 10..12, &[]), None);
         assert_eq!(around_text("ü", 1..2, &[]), None);
+    }
+
+    /// A file can have any text as its name, and that can be the name of a module.
+    #[test]
+    fn a_heading_has_no_free_text() {
+        for (name, safe) in [
+            ("app::checks::is_safe", "app::checks::is_safe"),
+            ("app::This is fine::B::is_safe", "B::is_safe"),
+            ("app::// x::\nfn f() {}::is_safe", "is_safe"),
+            ("my-tool::überall::is_safe", "überall::is_safe"),
+            ("is safe", ""),
+        ] {
+            assert_eq!(safe_name(name), safe);
+        }
+        let long = "is_fine_".repeat(7);
+        assert_eq!(
+            safe_name(&format!("{long}::{long}::ok")),
+            format!("{long}::ok")
+        );
     }
 
     #[test]

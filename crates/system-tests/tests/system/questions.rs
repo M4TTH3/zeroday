@@ -48,14 +48,18 @@ fn safe_code_that_is_not_cleared_is_shown() {
 
 /// Other words would not help, so the note says why.
 #[test]
-fn an_example_can_depend_on_a_function() {
+fn an_example_can_depend_on_code_that_is_not_there() {
     let test = answers(0.02, 0.95)
         .rules("unwrap-with-helper")
         .jev_answers_code("guarded", "fn fine", 0.99)
-        .jev_answers("is_known", 0.9);
+        .jev_answers("is_known", 0.9)
+        .jev_answers("is_in", 0.9)
+        .jev_answers("lookup", 0.9);
     let result = check(&test);
-    let note = "not cleared, answer 0.99, depends on is_known: example 3, fn fine()";
+    let note = "not cleared, answer 0.99, depends on is_known: example 3, fn fine(k";
     assert!(result.stdout.contains(note), "{}", result.stdout);
+    // An example can leave out imports, so this function is from a library.
+    assert!(!result.stdout.contains("lookup"), "{}", result.stdout);
 }
 
 #[test]

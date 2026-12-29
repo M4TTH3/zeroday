@@ -20,7 +20,8 @@ struct State {
     /// A question, a text that has to be in the request, and the answer. For a question
     /// about a helper, it is the name of that one. For all others the answer is no.
     answers: Vec<(&'static str, &'static str, f64)>,
-    is_down: bool,
+    /// How many requests it still answers, if it goes down.
+    left: Option<usize>,
     requests: Vec<Value>,
 }
 
@@ -50,8 +51,9 @@ impl FakeJev {
         state.answers.insert(0, (question, code, answer));
     }
 
-    pub fn go_down(&self) {
-        self.state.lock().unwrap().is_down = true;
+    /// Answers this many more requests, and then none.
+    pub fn go_down_after(&self, requests: usize) {
+        self.state.lock().unwrap().left = Some(requests);
     }
 
     /// Everything that was asked so far.
@@ -65,10 +67,11 @@ impl FakeJev {
         };
         let mut state = self.state.lock().unwrap();
         state.requests.push(request.clone());
-        let (status, body) = match state.is_down {
-            true => (401, json!({})),
-            false => (200, state.answer_to(&request)),
+        let (status, body) = match state.left {
+            Some(0) => (401, json!({})),
+            _ => (200, state.answer_to(&request)),
         };
+        state.left = state.left.map(|left| left.saturating_sub(1));
         let body = body.to_string();
         let length = body.len();
         let _ = write!(

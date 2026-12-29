@@ -206,9 +206,13 @@ fn ask(
     })?;
     let answer = verdict.answers.get(example.question);
     let missing = || Trouble::NoAnswer("some questions have no answer".to_owned());
+    let unseen = verdict
+        .helpers
+        .into_iter()
+        .filter(|one| one.missing.is_some());
     Ok(Outcome {
         is_dismissed: verdict.status == Status::Dismissed,
         answer: *answer.ok_or_else(missing)?,
-        unseen: verdict.helpers.into_iter().map(|one| one.name).collect(),
+        unseen: unseen.map(|one| one.name).collect(),
     })
 }

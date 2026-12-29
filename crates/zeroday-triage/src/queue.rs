@@ -66,7 +66,9 @@ pub fn ask_all(
                 }
             });
             if todo.len() < open.len() {
-                work.fail(format!("a scan sends at most {MAX_REQUESTS} requests"));
+                work.fail(format!(
+                    "there were more than {MAX_REQUESTS} requests, so some were not sent"
+                ));
             }
         }
     }
@@ -232,7 +234,7 @@ mod tests {
         let asked = ask_all(Ok(&judge), &Cache::none(), &requests, 10);
         assert_eq!(asked.sent, 10);
         assert_eq!(asked.answers.iter().flatten().count(), 10);
-        assert!(asked.failure.unwrap().contains("at most 20000"));
+        assert!(asked.failure.unwrap().contains("more than 20000"));
     }
 
     #[test]

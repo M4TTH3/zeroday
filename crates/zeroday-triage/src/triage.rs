@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use zeroday_sdk::{Finding, Limits, Sources, Trust};
 
 use crate::queue::{MAX_REQUESTS, ask_all};
-use crate::reading::Reading;
+use crate::reading::{Next, Reading};
 use crate::{Cache, Cost, Judge, Request, Status, Verdict};
 
 /// How to get answers.
@@ -49,66 +49,65 @@ pub struct Triaged {
 }
 
 impl Triaged {
-    /// Leaves every finding with a question untriaged.
+    /// Findings without questions are open. Nobody knows about the others.
     pub fn without_asking(cases: &[Case]) -> Self {
+        let status_of = |case: &Case| match case.finding.questions().is_empty() {
+            true => Status::Open,
+            false => Status::Untriaged,
+        };
+        let verdicts = cases
+            .iter()
+            .map(|case| Verdict::without_answers(status_of(case)));
         Triaged {
-            verdicts: undecided(cases),
+            verdicts: verdicts.collect(),
             ..Triaged::default()
         }
     }
 }
 
-/// Findings without questions are open. Nobody knows about the others.
-fn undecided(cases: &[Case]) -> Vec<Verdict> {
-    let status_of = |case: &Case| match case.finding.questions().is_empty() {
-        true => Status::Open,
-        false => Status::Untriaged,
-    };
-    cases
-        .iter()
-        .map(|case| Verdict::without_answers(status_of(case)))
-        .collect()
-}
-
 impl Triage<'_> {
     /// Decides about every finding.
     pub fn run(&self, sources: &Sources, cases: &[Case]) -> Triaged {
-        let mut verdicts = undecided(cases);
-        let mut readings = Vec::new();
-        let mut requests = Vec::new();
-        let mut too_long = Vec::new();
-        for (number, reading) in self.readings(sources, cases) {
-            match reading {
-                Some((reading, request)) => {
-                    readings.push((number, reading));
-                    requests.push(request);
-                }
-                None => too_long.push(number),
-            }
-        }
-        let asked = ask_all(self.judge, self.cache, &requests, MAX_REQUESTS);
-        for ((number, reading), answers) in readings.into_iter().zip(asked.answers) {
-            if let Some(answers) = answers {
-                verdicts[number] = reading.verdict(answers, sources.project());
-            }
-        }
-        Triaged {
-            verdicts,
-            asked: asked.sent,
-            from_cache: asked.from_cache,
-            cost: asked.cost,
-            failure: asked.failure,
-            too_long,
-        }
+        self.run_up_to(MAX_REQUESTS, sources, cases)
     }
 
-    /// A request for every finding with a question, with its number. It is
-    /// `None` if there is too much code.
+    /// Sends `limit` requests at most, for all rounds together.
+    fn run_up_to(&self, limit: usize, sources: &Sources, cases: &[Case]) -> Triaged {
+        let mut all = Triaged::without_asking(cases);
+        let mut open = Vec::new();
+        for (number, reading) in self.readings(sources, cases) {
+            match reading {
+                Some(reading) => open.push((number, reading)),
+                None => all.too_long.push(number),
+            }
+        }
+        while !open.is_empty() {
+            let requests = open.iter().map(|(_, reading)| reading.request(self.model));
+            let requests: Vec<Request> = requests.collect();
+            let left = limit - all.asked;
+            let asked = ask_all(self.judge, self.cache, &requests, left);
+            all.asked += asked.sent;
+            all.from_cache += asked.from_cache;
+            all.cost += asked.cost;
+            all.failure = all.failure.or(asked.failure);
+            let answered = std::mem::take(&mut open).into_iter().zip(asked.answers);
+            for ((number, reading), answers) in answered {
+                match reading.after(answers, sources) {
+                    Next::Ask(reading) => open.push((number, reading)),
+                    Next::Done(verdict) => all.verdicts[number] = verdict,
+                }
+            }
+        }
+        all
+    }
+
+    /// Every finding with a question, with its number. It is `None` if there is too much
+    /// code.
     fn readings<'c>(
         &self,
         sources: &Sources,
         cases: &[Case<'c>],
-    ) -> Vec<(usize, Option<(Reading<'c>, Request)>)> {
+    ) -> Vec<(usize, Option<Reading<'c>>)> {
         // By file, so that each is only opened once.
         let mut files: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (number, case) in cases.iter().enumerate() {
@@ -119,11 +118,60 @@ impl Triage<'_> {
         let ask = |(path, numbers): (&str, Vec<usize>)| {
             let opened = sources.open(path)?;
             let readings = numbers.into_iter().map(|number| {
-                let reading = Reading::start(self.model, sources, cases[number], &opened);
+                let reading = Reading::start(sources, cases[number], &opened);
                 (number, reading)
             });
             Some(readings.collect::<Vec<_>>())
         };
         files.into_par_iter().filter_map(ask).flatten().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::tests::find;
+    use crate::{Failure, Reply};
+
+    /// Says that every helper matters.
+    struct Yes;
+
+    impl Judge for Yes {
+        fn ask(&self, request: &Request) -> Result<Reply, Failure> {
+            let answers = request.names().map(|name| (name.to_owned(), 1.0));
+            Ok(Reply {
+                answers: answers.collect(),
+                cost: Cost::default(),
+            })
+        }
+    }
+
+    #[test]
+    fn all_rounds_share_one_limit() {
+        let code = "fn f() { [[a()]]; } fn a() { b() } fn b() { c() } fn c() {}";
+        find(&[("src/lib.rs", code)], |sources, finding| {
+            let mut finding = finding.clone();
+            finding.dismiss_if_yes("q", "?");
+            let case = Case {
+                finding: &finding,
+                limits: Limits::new(),
+                trust: Trust::Trusted,
+                is_example: false,
+            };
+            let triage = Triage {
+                judge: Ok(&Yes),
+                model: "m",
+                cache: &Cache::none(),
+            };
+            for (limit, sent, status) in [
+                (5, 4, Status::Dismissed),
+                (4, 4, Status::Dismissed),
+                (3, 3, Status::Untriaged),
+            ] {
+                let all = triage.run_up_to(limit, sources, &[case]);
+                assert_eq!((all.asked, all.verdicts[0].status), (sent, status));
+                assert_eq!(all.failure.is_some(), limit < 4);
+            }
+        });
     }
 }
