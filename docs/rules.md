@@ -131,8 +131,10 @@ Each of these can be a `source`, a `sink`, or something that makes data safe wit
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name |
+| What a function returns, or what a call gives back | `value_of(code)`, with code that you find yourself. Errors do not count |
 | Anything else | `any_of(code)`, with code that you find yourself |
-| What some code gives | `value_of(code)`. For a function as a sink, that is everything it returns |
+
+As a sink, `any_of(calls)` is about what goes into a call, and `value_of(calls)` about what comes out. For example, `value_of(pages)` reports text from a request that a page returns.
 
 These can only be a `source`:
 
@@ -166,7 +168,15 @@ fn leaks(cx: &ProjectCx) -> Taint {
 
 `.trusted_check("crate::is_allowed")` is for a function that says whether a value is fine.
 
-A name that starts with `crate::` can also be the one from a `pub use`. If nobody wrote down what `x` is, then `x.run_raw(text)` counts for `call("crate::Db::run_raw")` as a source or a sink. It never counts as safe that way.
+A name that starts with `crate::` can also come from a `use` or a `type`. After `pub use db::Db` in `lib.rs`, you can write `crate::Db::run_raw` or `crate::db::Db::run_raw`. For the method of a trait, zeroday looks at each type that has the trait.
+
+If nobody wrote down what `x` is, `x.run_raw(text)` still counts as this source or sink. That is a guess, so it does not work for a name that the standard library has too, such as `next`. If more than 16 of your methods have the name and as many arguments, zeroday does not guess either, and `problems` lists the name.
+
+To make data safe, everything has to be clear. The type has to be written down, and a `use` only counts if it is `pub` and nothing else can have that name. If zeroday does not believe that something is safe, use its full name, such as `crate::files::safe_join`.
+
+In your own `macro_rules`, zeroday finds a sink that gets an input or a variable of the macro. It does not see a source or a cleaner in there, or a function of yours that leads to a sink. If you have such a macro, name it in the rule, as in `.sink(call("crate::save!"))`. `problems` lists the macros where the called function is an input.
+
+Report every route that you get. If there are thousands, a rule only gets the shortest ones, so one that picks some of them by their steps can miss a bug. Say it with the source or the sink instead, for example with `any_of`.
 
 A typo here finds nothing, and that looks like good news. So the manifest lists every name from your project that does not exist, and every `any_of`, `value_of` or `inputs_of` that found nothing. In a test, `zeroday::check(rule).file("src/lib.rs", code).problems()` gives you the same list. A typo in the name of a library or in `method` is not noticed.
 

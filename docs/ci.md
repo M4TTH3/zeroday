@@ -91,4 +91,4 @@ cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-o
 
 It exits with 1 if there are open issues, and with 2 if something went wrong. For a pull request, add `--new-since COMMIT --approved-in COMMIT`, with the commit that `git merge-base origin/main HEAD` prints. Many systems only get the newest commit, so let them get all of them first. See [exit codes](results.md#exit-codes).
 
-To [guess less](results.md#fewer-guesses-with-rust-analyzer), make an index first and add `--index index.scip`. Make it again in each run, because an old one is an error. Do not do that for pull requests from strangers, because rust-analyzer runs their code. The GitHub Action cannot use an index yet.
+To [guess less](results.md#fewer-guesses-with-rust-analyzer), make an index first and add `--index index.scip`. Make it again in each run, because an old one is an error. Do not use it together with `--new-since`, because old issues can then fail the job. And do not do it for pull requests from strangers, because rust-analyzer runs their code. The GitHub Action cannot use an index yet.

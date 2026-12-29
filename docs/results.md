@@ -71,11 +71,11 @@ cargo zeroday scan . --out zeroday-out --index index.scip
 
 You do not need this, but it removes false alarms that come from a wrong guess. It also finds bugs behind a method name that is too common to guess. If you do not have the program, `rustup component add rust-analyzer` gets it. Make the index in the folder that you scan, and add `index.scip` to your `.gitignore`.
 
-The index has to be newer than your code, or the scan stops with an error. Making one takes a few seconds for a small project, and minutes for a large one. The manifest says under `index` how many files and methods it explains.
+If a file is newer than the index, or is gone, the scan stops with an error. So make a new one after each change, also of a `Cargo.toml`. That takes a few seconds for a small project, and minutes for a large one. The manifest says under `index` how many files and methods it explains.
 
 An index only replaces guesses. If your code says which type something has, or if the index has no answer, the scan does the same as without one.
 
-rust-analyzer looks at the code the way it compiles on your computer, and as if you were testing it. To scan code for other systems or features too, make one index for each and pass all of them, as in `--index linux.scip --index windows.scip`. To turn on all features and leave out test code, write this into a file such as `scip.json`, and add `--config-path scip.json` when you make the index:
+**An index only knows one way to compile your code.** Normally that is the one for your computer, with the default features and with test code. Zeroday keeps guessing where it can see that a feature or a system decides which type a value has, but it does not see every case, and then the index hides a bug. So if you build your code in several ways, make an index for each, and pass all of them, as in `--index default.scip --index all.scip`. The settings come from a file such as `scip.json`, which you pass to rust-analyzer with `--config-path scip.json`. This one turns on all features and leaves out test code. For another system, add `"target": "x86_64-pc-windows-msvc"` to `cargo`:
 
 ```json
 { "cargo": { "features": "all" }, "cfg": { "setTest": false } }
@@ -85,7 +85,7 @@ Three more things to know:
 
 - rust-analyzer runs the build scripts and macros of a project, which zeroday never does. Only use it on code that you trust, and not on a pull request from a stranger.
 - Only use an index that you made. One that comes with the code can hide bugs. That is also why `--strict` does not accept one.
-- With `--new-since`, the earlier commit is scanned without the index.
+- With `--new-since`, the earlier commit is scanned without the index. So an old bug that only the index finds counts as new, and a new one can count as old if zeroday guessed it before.
 
 ## Many issues, one cause
 
@@ -95,7 +95,7 @@ One place can lead to hundreds of issues, for example a function that every quer
 237 sql-injection issues go through src/server.rs:190
 ```
 
-Data can often get from one place to another in many ways, and each one is an issue. In a very large function that can be thousands, so a rule shows about 1,000 of them. It keeps the shortest, and at least one for every place where the data ends up. The last one has a note that says how many more there are. `--new-since` still looks at all of them.
+Data can often get from one place to another in many ways, and each one is an issue. If a rule finds more than 1,000, it only shows the shortest ones, so one more way can make the list much shorter. There is always at least one for each two places, so with many of those there can be more than 1,000. The last one between two places has a note that says how many are left out, and `problems` has the total. `--new-since` and `--approved-in` still look at all of them.
 
 The manifest lists groups under `groups`, with the last step that all of them share and their IDs. Look there first. If you make the data safe at that step, most of them are gone. Some can stay, if data also gets there another way. An issue is in one group at most, and those that are `dismissed` or `ignored` are in none.
 

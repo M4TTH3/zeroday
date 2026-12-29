@@ -84,7 +84,7 @@ This page and the docs describe the newest code. The last version, `v0.1.0-alpha
 </p>
 
 - **Rules are plain Rust.** AI can write and test them, and you can read them. They see types, who calls whom, and where data goes, through all functions of the project.
-- **The model never finds anything itself.** It only clears false alarms, by answering a question about the code around them. Our 55 test questions cost less than a cent together, and answers are saved.
+- **The model never finds anything itself.** It only clears false alarms, by answering a question about the code around them. Our 61 test questions cost less than a cent together, and answers are saved.
 - **A new rule cannot dismiss anything.** What the model would clear is marked for review, until you have seen it get real bugs right and decide to trust it.
 - **A scan sends nothing anywhere unless you add a key** from [OpenRouter](https://openrouter.ai). Then only the code around a suspicious line is sent, and text that looks like a password is hidden first. [What is sent exactly](docs/results.md#what-leaves-your-machine)
 
@@ -114,7 +114,7 @@ You get one JSON file for each issue, with the place, the reason, and the way th
 ## Read more
 
 - [Write your own rules](docs/rules.md): what a rule can check, how to follow data, and how to ask the model
-- [What a scan gives you](docs/results.md): the files, what each status means, and what is scanned
+- [What a scan gives you](docs/results.md): the files, what each status means, what is scanned, and how to get fewer false alarms with rust-analyzer
 - [Scan in CI](docs/ci.md): all settings of the GitHub Action, and how to use it elsewhere
 - [Work on zeroday](CONTRIBUTING.md), which [checks its own code](zeroday/src/main.rs) with its own rules
 
