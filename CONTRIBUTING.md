@@ -5,6 +5,7 @@
 | `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
 | `crates/zeroday-rust` | Turns Rust code into that tree |
 | `crates/zeroday-flow` | Follows data through functions |
+| `crates/zeroday-scip` | Reads an index, such as one from rust-analyzer |
 | `crates/zeroday-sdk` | What rules are written with |
 | `crates/zeroday-triage` | Asks the AI model, and saves its answers |
 | `crates/zeroday` | The program: finds files, runs rules, writes results |

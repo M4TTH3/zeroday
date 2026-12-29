@@ -1,5 +1,7 @@
 # What a scan gives you
 
+This page is about the newest code. For `v0.1.0-alpha.1`, read [its own docs](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
+
 ```bash
 cargo zeroday scan . --out zeroday-out
 ```
@@ -67,12 +69,23 @@ rust-analyzer scip . --output index.scip
 cargo zeroday scan . --out zeroday-out --index index.scip
 ```
 
-You do not need this, but it removes false alarms that come from a wrong guess. The manifest says under `index` how many files and methods it explains. If a file has changed since, zeroday guesses again for that file, and lists it under `problems`. So make a new index when the code changes. That takes a few seconds for a small project, and minutes for a large one.
+You do not need this, but it removes false alarms that come from a wrong guess. It also finds bugs behind a method name that is too common to guess. If you do not have the program, `rustup component add rust-analyzer` gets it. Make the index in the folder that you scan, and add `index.scip` to your `.gitignore`.
 
-Two things to know:
+The index has to be newer than your code, or the scan stops with an error. Making one takes a few seconds for a small project, and minutes for a large one. The manifest says under `index` how many files and methods it explains.
+
+An index only replaces guesses. If your code says which type something has, or if the index has no answer, the scan does the same as without one.
+
+rust-analyzer looks at the code the way it compiles on your computer, and as if you were testing it. To scan code for other systems or features too, make one index for each and pass all of them, as in `--index linux.scip --index windows.scip`. To turn on all features and leave out test code, write this into a file such as `scip.json`, and add `--config-path scip.json` when you make the index:
+
+```json
+{ "cargo": { "features": "all" }, "cfg": { "setTest": false } }
+```
+
+Three more things to know:
 
 - rust-analyzer runs the build scripts and macros of a project, which zeroday never does. Only use it on code that you trust, and not on a pull request from a stranger.
-- Only use an index that you made. One that comes with the code can hide bugs.
+- Only use an index that you made. One that comes with the code can hide bugs. That is also why `--strict` does not accept one.
+- With `--new-since`, the earlier commit is scanned without the index.
 
 ## Many issues, one cause
 
@@ -82,17 +95,19 @@ One place can lead to hundreds of issues, for example a function that every quer
 237 sql-injection issues go through src/server.rs:190
 ```
 
-The manifest lists them under `groups`, with the last step that all of them share and their IDs. Look there first. If you make the data safe at that step, most of them are gone. Some can stay, if data also gets there another way. An issue is in one group at most, and those that are `dismissed` or `ignored` are in none.
+Data can often get from one place to another in many ways, and each one is an issue. In a very large function that can be thousands, so a rule shows about 1,000 of them. It keeps the shortest, and at least one for every place where the data ends up. The last one has a note that says how many more there are. `--new-since` still looks at all of them.
+
+The manifest lists groups under `groups`, with the last step that all of them share and their IDs. Look there first. If you make the data safe at that step, most of them are gone. Some can stay, if data also gets there another way. An issue is in one group at most, and those that are `dismissed` or `ignored` are in none.
 
 ## What else is in the manifest
 
 | Key | Meaning |
 |---|---|
 | `counts` | How many issues have each status |
-| `problems` | Everything that was not read or not done, and settings that match nothing. Look here if a result surprises you |
-| `rules` | For each rule, whether the model may dismiss its findings, its `settings` that can hide a bug, and how many files it leaves out |
+| `problems` | Code that was not read or not followed, and settings that match nothing. Look here if a result surprises you |
+| `rules` | For each rule, whether the model may dismiss its findings, its `settings` that can hide a bug, and how many files it leaves out (`files_left_out`) |
 | `new_since` | How many issues are new, if you compared with an earlier commit |
-| `questions` | How many questions the model got, and how many had a saved answer |
+| `questions` | How many questions the model got (`asked`), how many had a saved answer (`saved`), and why some have no answer (`failure`) |
 | `skipped_in_tests` | Findings in test code, which are not reported |
 | `dropped` | Findings that were too many to keep |
 | `rule_crashed`, `strict` | Whether a rule crashed, and whether you used `--strict` |
