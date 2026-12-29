@@ -33,13 +33,13 @@ check(MyRule).file("src/a.rs", "code that is fine").finds(0);
 check(MyRule).file("src/a.rs", "code with the bug").finds(1);
 ```
 
-If it asks one, add the case to `examples`, as `Example::safe` or `Example::bug`.
+If it asks one, and only the question has to change, add the case to `examples`, as `Example::safe` or `Example::bug`. The rule has to report every example. So if it should no longer report the case at all, test it with `finds(0)` instead.
 
 - Make the code short, but keep what made it hard to judge. Leave out keys and the names of customers, because examples are sent to the AI model.
 - For each safe case, add a bug that looks almost the same, such as the same code without the check. Otherwise the rule could go quiet about both.
 - Keep all old cases.
 
-Run the tests, and see the new ones fail. Examples can only fail in `Z check-questions --rule my-rule`. This asks the real model, so somebody has to set `ZERODAY_API_KEY`. Do not ask for the key in a chat.
+Run the tests, and see the new ones fail. A wrong answer to an example only shows in `Z check-questions --rule my-rule`. This asks the real model, so somebody has to set `ZERODAY_API_KEY`. Do not ask for the key in a chat.
 
 ## 3. Make the smallest change that helps
 
@@ -51,15 +51,25 @@ Z scan . --out zeroday-out/before
 
 | Why it was wrong | What to change |
 |---|---|
-| It is in code that nobody writes by hand | Leave out the folder with `.except_in("src/generated")`. This works on every rule after `use zeroday::rules::InFiles;` |
+| It is in code that nobody writes by hand | Leave out the folder with `.except_in("src/generated")`. This works on every rule after `use zeroday::rules::Adjust;` |
 | The code itself shows that it is fine | The rule, so that it no longer reports this |
 | One of your functions makes the data safe | `.cleaned_by(..)` or `.trusted_check(..)`. Read that function first |
 | Somebody had to think about it | The question. Ask for the fact that people gave as the reason. If there is no question yet, add one |
 | It missed a bug | What the rule looks for. It may report too much, but it must not miss anything |
 
-A rule that comes from `zeroday::rules`, such as `SqlInjection`, is not in this repo. You can only leave out files. To change more, copy its file from `SRC/crates/zeroday/src/rules` to `zeroday/src/rules`, and use the copy in `src/main.rs`. In the copy, write `zeroday::sdk` instead of `zeroday_sdk` and `zeroday::check` instead of `crate::check`. Keep the ID, so that old issues and comments still fit.
+A rule that comes from `zeroday::rules`, such as `SqlInjection`, is not in this repo. You can still adjust it in `zeroday/src/main.rs`, after `use zeroday::rules::Adjust;`. Leave out files, or tell it about your own functions:
 
-These can hide real bugs, so ask the user before you do one of them: remove an example of a bug, change `limits`, return `Trust::Trusted`, add `.cleaned_by(..)` or `.trusted_check(..)`, or leave out files. Say what the rule no longer finds.
+```rust
+SqlInjection
+    .except_in("src/generated")
+    .with_taint(|_, taint| taint.cleaned_by(call("crate::db::escape"))),
+```
+
+`call` comes from `zeroday::sdk`. To test it, put it in a function in `zeroday/src/rules`, such as `pub fn sql_injection() -> impl Plugin`. Use that in the list, and in `check(sql_injection())`.
+
+To change more, such as the question, copy its file from `SRC/crates/zeroday/src/rules` to `zeroday/src/rules`, add it to `mod.rs` there, and use the copy in `zeroday/src/main.rs`. In the copy, write `zeroday::sdk` instead of `zeroday_sdk` and `zeroday::check` instead of `crate::check`. Keep the ID, so that old issues and comments still fit.
+
+These can hide real bugs, so ask the user before you do one of them: remove an example of a bug, change `limits`, return `Trust::Trusted`, add `.cleaned_by(..)`, `.trusted_check(..)` or `.only_passes(..)`, use `.fast()`, `.unknown_is_clean()` or `.without_library_data()`, take away a source or a sink, or leave out files. Say what the rule no longer finds.
 
 ## 4. See if it is better
 
@@ -74,7 +84,7 @@ Read every issue that is gone. Each one has to be a false alarm. Then:
 
 1. Run `cargo test --manifest-path zeroday/Cargo.toml`.
 2. If the rule asks a question, run `Z check-questions --rule my-rule`. No bug may be hidden, also none of the old ones.
-3. If the rule was made for a bug that somebody fixed, run `Z check-rule` on that fix again.
+3. If the rule was made for a bug that somebody fixed, run `Z check-rule` on that fix again. If the rule has a question, this needs the key too.
 4. Remove the comments for the cases that you fixed, and scan again. `problems` in the manifest lists comments that ignore nothing.
 
 If it did not get better, take back the change, and leave the comments where they are.

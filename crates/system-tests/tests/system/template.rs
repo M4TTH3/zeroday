@@ -52,7 +52,13 @@ fn template_works_in_a_repo_with_its_own_settings() {
 
 #[test]
 fn the_docs_use_the_newest_release() {
-    for path in ["README.md", "docs/ci.md", "template/README.md"] {
+    for path in [
+        "README.md",
+        "docs/ci.md",
+        "docs/results.md",
+        "docs/rules.md",
+        "template/README.md",
+    ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join(path);
@@ -60,9 +66,11 @@ fn the_docs_use_the_newest_release() {
         let after = |start| text.split(start).skip(1);
         let tags = after("zeroday@")
             .chain(after("--tag "))
-            .chain(after("--branch "));
+            .chain(after("--branch "))
+            .chain(after("the docs of `"))
+            .chain(after("zeroday/tree/"));
         let tags: Vec<&str> = tags
-            .filter_map(|text| text.split_whitespace().next())
+            .filter_map(|text| text.split(['`', '/', ' ', '\n']).next())
             .collect();
         assert!(!tags.is_empty(), "{path:?} has no tag");
         assert!(

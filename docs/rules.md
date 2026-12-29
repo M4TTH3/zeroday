@@ -1,6 +1,6 @@
 # Write your own rules
 
-This page is about the newest code. For `v0.1.0-alpha.1`, read [its own docs](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
+This page fits the code next to it. For the last release, read [the docs of `v0.1.0-alpha.1`](https://github.com/M4TTH3/zeroday/tree/v0.1.0-alpha.1/docs).
 
 First copy the [template](../template) into your repo, as its [README](../template/README.md) says. It is a small Rust program with a list of rules in its `src/main.rs`. Cargo downloads zeroday and compiles it together with your rules, so you get your own scanner.
 
@@ -142,7 +142,7 @@ Each of these can be a `source`, a `sink`, or something that makes data safe wit
 
 | What you mean | How to say it |
 |---|---|
-| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. Add `.arg(0)` for one of its arguments |
+| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments |
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name |

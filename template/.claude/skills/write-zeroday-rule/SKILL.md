@@ -17,9 +17,9 @@ If nothing in the code tells the bad from the good, it will not make a good rule
 
 ## 2. Write the rule
 
-Use a `Decision` from `zeroday::rules` if the rule bans something, or is about who may use what, a function everybody has to call, a name, or a length. It only needs an entry in `zeroday/src/main.rs`. `SRC/crates/zeroday/src/rules/decision.rs` explains every check.
+Use a `Decision` from `zeroday::rules` if the rule bans something, or is about who may use what, a function everybody has to call, a call that needs another one with it, a name, or a length. It only needs an entry in `zeroday/src/main.rs`. `SRC/crates/zeroday/src/rules/decision.rs` explains every check.
 
-Then go to step 3. If no commit broke the decision, only scan the repo. Look at `problems` in the manifest too, which lists folders, layers and names that do not exist.
+Then go to step 3. If no commit broke the decision, scan the repo, and test the decision on bad code with `check(decision).file(path, code).finds(1)`. Look at `problems` in the manifest too. It lists layers, folders in `in_files` and names with `crate::` that do not exist, but not a typo in the name of a library.
 
 For anything else, copy `zeroday/src/rules/no_exit.rs`, then add the new rule to `zeroday/src/rules/mod.rs` and `zeroday/src/main.rs`.
 
@@ -33,7 +33,7 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Data that gets from one place to another | `cx.taint(...)`, see below |
 | Recursion | `cx.call_loops()` |
 | Modules that need each other | `cx.module_loops("crate")` |
-| What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")` |
+| What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")`, or `surely_reaches` if the call is what makes the code fine |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
 | The function around some code, or its arguments | `code.function()`, `code.args()` |
@@ -63,14 +63,42 @@ for route in cx.taint(sql) {
 }
 ```
 
-Everything here comes from `zeroday::sdk`. `SRC/crates/zeroday-flow/src/taint.rs` explains every setting, and `sql.rs`, `path.rs` and `command.rs` in `SRC/crates/zeroday/src/rules` are complete rules.
+Everything here comes from `zeroday::sdk`. "Follow data" in `SRC/docs/rules.md` explains what zeroday knows and misses, `SRC/crates/zeroday-flow/src/taint.rs` every setting, and `sql.rs`, `path.rs` and `command.rs` in `SRC/crates/zeroday/src/rules` are complete rules.
+
+If a built-in rule only misses a function of this project, do not write a new one. Adjust it in `zeroday/src/main.rs`, after `use zeroday::rules::Adjust;`:
+
+```rust
+SqlInjection.with_taint(|_, taint| taint.sink(call("crate::db::run_raw").arg(0))),
+```
+
+A source, a sink or something that makes data safe can be:
+
+| You mean | Use |
+|---|---|
+| A function or macro | `call("crate::db::run")`, `call("tracing::info!")` |
+| A method, whatever the type | `method("execute")` |
+| A field | `field("crate::User::email")` |
+| Code that you find yourself | `any_of(cx.find(..))`, or `value_of(..)` for what a function returns or a call gives back |
+
+In a sink, `call("sqlx::query").arg(0)` means only the first argument. The `x` in `x.execute()` does not count, unless you write `method("execute").receiver()`.
+
+These can only be a source:
+
+| You mean | Use |
+|---|---|
+| What a visitor of a website sends | `web_request_params()` |
+| An input with some type | `input_of_type("crate::web::SignedJson")` |
+| The inputs of functions that you find yourself | `inputs_of(functions)` |
+| Everything that others can give to your library | `public_inputs()` |
 
 - The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
+- Report every route that you get. To leave some out, change the source or the sink.
 - Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.
 - Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`.
-- Read the code of a function before you describe it. A wrong description hides bugs. For a function of your project, write `crate::` and its full path, as in `call("crate::db::escape")`.
+- Read the code of a function before you describe it. A wrong description hides bugs. For a function or method of your project, write `crate::` and its full path, as in `call("crate::db::escape")` or `call("crate::Text::clean")`. A short name, and `method("clean")`, do not make data safe if they are your own. For a method, the type of `x` in `x.clean()` has to be written down in the code.
+- A typo finds nothing, and that looks like good news. So look at `problems` in the manifest, or `check(Rule).file(path, code).problems()` in a test. They list names of this project that do not exist, but not a typo in the name of a library or in `method`. So also test the rule on code that it has to find.
 - If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
-- Leave checks such as "is this in a list" to a question for the AI model.
+- It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. Leave other checks, such as a list from a database, to a question for the AI model.
 - `Z scan . --out zeroday-out/strict --strict` ignores your descriptions. Compare it with the normal results to see what they hide.
 
 ## 3. Try it on the real fix
@@ -78,6 +106,8 @@ Everything here comes from `zeroday::sdk`. `SRC/crates/zeroday-flow/src/taint.rs
 ```bash
 Z check-rule my-rule --before COMMIT_WITH_THE_BUG --after COMMIT_WITH_THE_FIX
 ```
+
+If the rule has a question, somebody has to set `ZERODAY_API_KEY` for this. Do not ask for the key in a chat.
 
 It should find the bug and be quiet about the fix. If the fix added a check and left the reported line alone, the rule needs a question first.
 
@@ -95,7 +125,7 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call that leads into the function with `matched`, or towards it. If data can also get there through other functions, the model cannot dismiss the issue. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters are not sent, and the issue stays `untriaged`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, it is every function on the way, and `entry` is the call that leads into the function with `matched`, or towards it. If data can also get there through other functions, the model cannot dismiss the issue. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. More than 12,000 characters, or a route with more than 50 steps, are not sent, and the issue stays `untriaged`.
 
 - Ask one thing that can be answered from that code alone.
 - Name `matched` and `function` in the question.
