@@ -160,6 +160,15 @@ pub fn is_trait_that_makes(owner: &str) -> bool {
     )
 }
 
+/// Whether a function of a type that we do not know surely gives that type. `Message::decode(x)`
+/// does not, because a trait can have it, and then it gives one of your types.
+pub fn makes_its_type(function: &str) -> bool {
+    // `Value::Text(x)` is a case of an enum.
+    let is_case = function.starts_with(char::is_uppercase);
+    let is_usual = matches!(function, "builder" | "connect" | "local" | "new" | "open");
+    is_case || is_usual || function.starts_with("with_")
+}
+
 pub fn is_number(ty: &Type) -> bool {
     NUMBERS.contains(&ty.name.as_str())
 }
@@ -208,10 +217,24 @@ pub fn gets_the_error(method: &str) -> bool {
 
 /// The error of a `Result`, if we know it.
 pub fn error_of(ty: &Type) -> Option<Type> {
+    match ty.name.as_str() {
+        "std::fmt::Result" => return Some(Type::plain("std::fmt::Error")),
+        "std::io::Result" => return Some(Type::plain(std_io::ERROR)),
+        _ => {}
+    }
     let error = ty.args.get(1).filter(|_| ty.is_one_of(&["Result"]));
     error
         .filter(|ty| ty.is_known() && ty.name != UNKNOWN_ERROR)
         .cloned()
+}
+
+/// Whether the error of a method depends on what the code around it wants. The one of
+/// `text.parse()` is one of yours if that has to give a type of yours.
+pub fn has_error_of_result(method: &str) -> bool {
+    matches!(
+        method,
+        "extract" | "extract_parts" | "from_str" | "parse" | "try_from" | "try_into"
+    )
 }
 
 /// Whether a method takes the value out of an `Option` or a `Result`.
@@ -296,7 +319,7 @@ pub fn made(owner: &str, function: &str) -> Option<Type> {
         "bind" | "connect" | "create" | "create_new" | "open"
             if (is_std || is_async) && ty.is_one_of(OPENED) =>
         {
-            let made = can_fail(ty);
+            let made = std_io::can_fail(ty);
             Some(if is_async { future(made) } else { made })
         }
         "now" if is_std => Some(ty),
@@ -847,6 +870,8 @@ fn of_float(owner: &Type, method: &str) -> Option<Type> {
         | "round" | "round_ties_even" | "sin" | "sinh" | "sqrt" | "tan" | "tanh" | "to_degrees"
         | "to_radians" | "trunc" => Some(same()),
         "sin_cos" => Some(Type::new(TUPLE, vec![same(), same()])),
+        // `0.5` can still be both.
+        "to_bits" if owner.is_open() => None,
         "to_bits" if owner.name == "f32" => Some(Type::plain("u32")),
         "to_bits" => Some(Type::plain("u64")),
         "is_finite" | "is_infinite" | "is_nan" | "is_normal" | "is_sign_negative"

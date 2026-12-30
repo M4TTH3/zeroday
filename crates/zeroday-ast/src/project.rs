@@ -16,6 +16,7 @@ use crate::for_others::Exported;
 use crate::hidden::Hidden;
 use crate::known::{KnownMethods, NameAt};
 use crate::leaving::LeavingMacros;
+use crate::macro_inputs::{AllMacroInputs, MacroInputs};
 use crate::modules::{self, Above, Home, NO_PACKAGE, Package};
 use crate::names::{MAX_LENGTH, Names, Surroundings};
 use crate::orders::Orders;
@@ -124,6 +125,7 @@ pub struct Project {
     pub(crate) exported: OnceLock<Exported>,
     pub(crate) passing_macros: OnceLock<PassingMacros>,
     leaving_macros: OnceLock<LeavingMacros>,
+    macro_inputs: OnceLock<AllMacroInputs>,
     /// See [`Project::is_in_a_macro`]. Not in a `OnceLock`, because whoever fills one with
     /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
     in_macros: HashSet<String>,
@@ -317,6 +319,7 @@ impl Project {
             exported: OnceLock::new(),
             passing_macros: OnceLock::new(),
             leaving_macros: OnceLock::new(),
+            macro_inputs: OnceLock::new(),
             reach: Reach::of(&packages),
             known: HashMap::new(),
             calls: Calls::default(),
@@ -481,6 +484,13 @@ impl Project {
     pub(crate) fn leaving_macros(&self) -> &LeavingMacros {
         let find = || LeavingMacros::of(self);
         self.leaving_macros.get_or_init(find)
+    }
+
+    /// What a macro of the project does with its inputs. `call` is a use of it, such as
+    /// `add!(x, y)`.
+    pub fn macro_inputs(&self, call: Place) -> MacroInputs {
+        let find = || AllMacroInputs::of(self);
+        self.macro_inputs.get_or_init(find).at(self, call)
     }
 
     /// Whether some code is in a rule of a `macro_rules` that we could not fully read. Then a

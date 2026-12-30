@@ -742,8 +742,7 @@ impl<'a> Code<'a> {
     /// variable.
     pub(crate) fn each_created_by(self) -> Vec<Code<'a>> {
         let names = &self.source().names;
-        let last = names.variable(self.place.node).into_iter();
-        let all = last.flat_map(|last| names.each_version(last));
+        let all = names.versions_of(self.place.node);
         let is_part =
             |code: &Code| matches!(code.kind(), Kind::Pattern { .. } | Kind::Named { .. });
         let all = all.map(|one| {

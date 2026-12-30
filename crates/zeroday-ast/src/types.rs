@@ -595,7 +595,8 @@ impl<'a> Search<'a> {
     fn plain_number(&self, number: Place, text: &str) -> Option<Type> {
         let tree = &self.project.file(number.file).tree;
         let is_fraction = std_types::is_fraction(text);
-        let fraction = || is_fraction.then(|| Type::plain("f64"));
+        // An `f32` that it meets later makes it one too, as with `total += x`.
+        let fraction = || is_fraction.then(|| Type::plain("f64").open());
         let is_sign = |&id: &NodeId| matches!(tree.kind(id), Kind::Unary { .. });
         let mut inner = number.node;
         let mut around = tree.around(inner).skip_while(|&id| {
@@ -668,8 +669,8 @@ impl<'a> Search<'a> {
             return Some(ty);
         }
         match self.value(right) {
-            // After `let half = 0.5`, an `f32` next to it says that both are one.
-            Some(other) if ty.name == "f64" && other.name == "f32" => Some(other.owned()),
+            // After `let half = 0.5`, the other side says what both are.
+            Some(other) if ty.is_open() && other.is_one_of(&["f32", "f64"]) => Some(other.owned()),
             // `2_u32 * duration` is no number.
             Some(other) => std_types::is_number(&other).then_some(ty),
             None => Some(ty.open()),
@@ -840,6 +841,7 @@ impl<'a> Search<'a> {
                     .or_else(|| self.guess_made(owner, function))
                     .or_else(|| {
                         let is_type = last.starts_with(char::is_uppercase);
+                        let is_type = is_type && std_types::makes_its_type(function);
                         let is_it = is_type && self.are_harmless(callee, args);
                         self.some_of_library(callee, owner).filter(|_| is_it)
                     })
@@ -940,6 +942,44 @@ impl<'a> Search<'a> {
             })
         };
         args.len() <= self.left.get() && args.iter().all(is_harmless)
+    }
+
+    /// Whether only libraries have a say in the error of some code, as with `lib::get(1).send()`.
+    fn has_error_of_library(&self, code: Place) -> bool {
+        let file = self.project.file(code.file);
+        let on = |node| Place { node, ..code };
+        let mut node = code.node;
+        loop {
+            node = match file.tree.kind(node) {
+                Kind::Await { value } => *value,
+                Kind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } if !std_types::has_error_of_result(file.tree.text(*method))
+                    && self.called(on(node)).is_none()
+                    && self.are_harmless(code, args) =>
+                {
+                    *receiver
+                }
+                Kind::Call { callee, args } => {
+                    let names = file.names.globals(*callee);
+                    let can_be_own = |name: &String| {
+                        let last = name.rsplit("::").next().unwrap_or(name);
+                        self.project.can_be_own(name) || std_types::has_error_of_result(last)
+                    };
+                    let is_own = names.is_empty() || names.iter().any(can_be_own);
+                    return !is_own && self.are_harmless(code, args);
+                }
+                Kind::Path { .. } => {
+                    let is_known = |ty: Type| ty.with_parts().all(|ty| ty.parameter().is_none());
+                    let is_plain = self.value(on(node)).is_some_and(is_known);
+                    return is_plain && self.are_harmless(code, &[node]);
+                }
+                _ => return false,
+            }
+        }
     }
 
     /// The types that somebody gives to a type, as in `Vec::<u8>::new()`.

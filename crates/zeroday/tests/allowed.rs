@@ -712,12 +712,18 @@ fn a_macro_can_say_no() {
         ($msg:expr) => {{ return Err(Error::new($msg)); }};
         ($msg:expr, Event $event:tt) => {{ return Err(Error::new($msg).with(Event $event)); }};
     }
-    macro_rules! note { ($msg:expr) => { log($msg) }; ($msg:expr, stop) => { return Err($msg) } }";
+    macro_rules! note { ($msg:expr) => { log($msg) }; ($msg:expr, stop) => { return Err($msg) } }
+    macro_rules! deny { ($msg:literal $(, $r:expr)?) => { error!($msg); $( return $r; )? } }
+    macro_rules! stop { ($($r:expr),+) => { $( error!($r); return Err($r); )+ } }";
     for (no, expected) in [
         ("err!(\"no\");", true),
         ("err!(\"no\", Event { kind: 1 });", true),
         ("note!(\"no\", stop);", true),
         ("note!(\"no\");", false),
+        // What is in `$( .. )?` does not have to be there.
+        ("deny!(\"no\");", false),
+        ("deny!(\"no\"); return Ok(());", true),
+        ("stop!(\"no\");", true),
     ] {
         let body = format!("{own} if !ok(user) {{ {no} }} delete();");
         assert_eq!(is_allowed(&body, "crate::ok"), expected, "{no}");

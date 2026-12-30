@@ -78,7 +78,9 @@ impl<'a> Endpoint<'a> {
 
     /// What may be around it. We cannot tell for a layer in an `if` or behind a `#[cfg]`, and for
     /// a function of a library that gets the router and that we do not know. If nobody calls
-    /// `fn add(scope: Scope) -> Scope`, the `scope` counts too. There are at most 100.
+    /// `fn add(scope: Scope) -> Scope`, the `scope` counts too. If a method of yours adds the
+    /// route, as in `app.get("/a", load)`, and we cannot tell what else it does, that call is in
+    /// here. There are at most 100.
     pub fn possible_layers(self) -> Vec<Code<'a>> {
         self.all(&self.found.possible_layers)
     }
@@ -92,7 +94,9 @@ impl<'a> Endpoint<'a> {
     /// It is `false` if the layer is not always used, as in `option_layer(auth)`, or if it is
     /// only data for others, as in `with_state(auth)` and `Extension(auth)`. We also do not
     /// know what a method of a library does, so `auth.unless("/open")` and `Auth::new().realm("a")`
-    /// do not count. If that is fine, ask for the method: `is_behind("lib::Auth::realm")`.
+    /// do not count. If that is fine, ask for the method: `is_behind("lib::Auth::realm")`. The
+    /// same goes for a layer that a function of yours gets as an input, as in
+    /// `protect(app, from_fn(require_login))`.
     pub fn is_behind(self, name: &str) -> bool {
         self.run.check_name("is_behind", name);
         let project = self.run.sources.project();

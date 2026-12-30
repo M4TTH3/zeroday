@@ -4,6 +4,28 @@ use zeroday_ast::{Gives, Kind, gives};
 
 use crate::Code;
 
+/// Methods of iterators that give the same items, or one of them.
+const KEEP_ITEMS: &[&str] = &[
+    "chain",
+    "enumerate",
+    "filter",
+    "find",
+    "flatten",
+    "last",
+    "next",
+    "next_back",
+    "nth",
+    "peekable",
+    "rev",
+    "rfind",
+    "skip",
+    "skip_while",
+    "step_by",
+    "take",
+    "take_while",
+    "zip",
+];
+
 impl<'a> Code<'a> {
     /// The value without everything that only borrows, copies or opens it. That is `x` for `&x`,
     /// `*x`, `x?`, `x.await`, `x.unwrap()`, `x.clone()`, `x.as_str()`, `x.to_string()`,
@@ -104,9 +126,10 @@ impl<'a> Code<'a> {
     /// Empty if one of them is something else.
     pub(crate) fn each_made_from(self) -> Vec<Code<'a>> {
         let names = &self.source().names;
-        let last = names.variable(self.place.node);
-        let last = last.filter(|_| matches!(self.kind(), Kind::Path { .. }));
-        let all = last.into_iter().flat_map(|last| names.each_version(last));
+        if !matches!(self.kind(), Kind::Path { .. }) {
+            return Vec::new();
+        }
+        let all = names.versions_of(self.place.node);
         let all = all.map(|one| self.at(names.created_at(one)).only_from());
         all.collect::<Option<_>>().unwrap_or_default()
     }
@@ -124,4 +147,87 @@ impl<'a> Code<'a> {
         let is_fixed = matches!(self.kind(), Kind::Binding { mutable: false, .. });
         by.value().filter(|_| is_let && is_fixed)
     }
+
+    /// Whether some code is a variable such as `header: &mut Header`, or the `row` in
+    /// `for row in rows.iter_mut()`.
+    pub(crate) fn is_mutable_reference(self) -> bool {
+        /// How many variables to follow. Real code has a few.
+        const MAX: usize = 10;
+
+        let mut todo = vec![self];
+        for _ in 0..MAX {
+            let Some(code) = todo.pop() else {
+                return false;
+            };
+            let is_variable = matches!(code.kind(), Kind::Path { .. });
+            let Some(by) = code.created_by().filter(|_| is_variable) else {
+                continue;
+            };
+            let from = match *by.kind() {
+                Kind::Param { mutable: true, .. } => return true,
+                Kind::For { over, .. } => Some(by.at(over)),
+                // The `row` in `rows.iter_mut().for_each(|row| ..)`.
+                Kind::Param { .. } => by
+                    .parent()
+                    .filter(|closure| matches!(closure.kind(), Kind::Closure { .. }))
+                    .and_then(|closure| closure.parent()?.receiver()),
+                Kind::Arm { .. } => by.parent().and_then(|parent| match *parent.kind() {
+                    Kind::Match { on, .. } => Some(parent.at(on)),
+                    _ => None,
+                }),
+                _ => by.value(),
+            };
+            let Some(from) = from else {
+                continue;
+            };
+            // Each value that an `if` or a `match` can give.
+            let values = from.source().tree.last_values(from.place.node);
+            for value in values.into_iter().map(|value| from.at(value)) {
+                if value.gives_mutable() {
+                    return true;
+                }
+                if matches!(value.kind(), Kind::Path { .. }) {
+                    todo.push(value);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether some code is like `&mut rows` or `rows.iter_mut().enumerate()`. What is in a field
+    /// after that, or what another method gives, can be a plain number.
+    fn gives_mutable(self) -> bool {
+        let mut code = self;
+        loop {
+            let name = code.name();
+            match code.kind() {
+                Kind::Borrow { mutable: true, .. } => return true,
+                Kind::Field { .. } | Kind::Index { .. } => return false,
+                Kind::Call { .. } | Kind::MethodCall { .. } => {
+                    let bodies = code.possible_bodies().unwrap_or_default();
+                    if name.ends_with("_mut") || bodies.into_iter().any(Code::returns_mutable) {
+                        return true;
+                    }
+                    if !KEEP_ITEMS.contains(&name) && !only_opens(name) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            match code.towards_start() {
+                Some(next) => code = next,
+                None => return false,
+            }
+        }
+    }
+}
+
+/// Whether a method gives what is in a value, and no copy of it.
+fn only_opens(method: &str) -> bool {
+    let is_copy = method.starts_with("to_") || matches!(method, "clone" | "cloned" | "copied");
+    let gives = gives(method).filter(|_| !is_copy);
+    matches!(
+        gives,
+        Some(Gives::Same | Gives::Inside | Gives::InsideOr | Gives::OtherError | Gives::Itself)
+    )
 }

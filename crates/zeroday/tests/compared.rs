@@ -1,7 +1,7 @@
 //! Checks that a rule can trust a comparison with the visitor.
 
 use zeroday::check;
-use zeroday::sdk::{Findings, Plugin, ProjectCx, Taint, any_of, call, input_of_type};
+use zeroday::sdk::{Code, Findings, Kind, Plugin, ProjectCx, Taint, any_of, call, input_of_type};
 
 /// Whoever gets an invoice has to be its owner.
 struct InvoiceNeedsOwner;
@@ -46,8 +46,14 @@ fn finds(count: usize, bodies: &[&str]) {
              fn number(id: Option<u64>) -> u64 {{ id.unwrap_or(0) + 1 }}
              fn twice(id: u64) -> u64 {{ once(id) }}
              fn once(id: u64) -> u64 {{ id }}
+             fn lent(user: &mut User) -> &mut User {{ user }}
+             fn put(user: impl BorrowMut<User>, id: u64) {{ user.borrow_mut().id = id; }}
+             fn renamed(user: &mut User) -> &User {{ user.name = 3; user }}
              fn fill(user: &mut User, id: u64) {{ user.id = id; }}
              fn first(a: u64, b: u64) -> bool {{ a == a }}
+             fn who(user: &User, id: u64) -> Result<u64, u64> {{ if x() {{ return Err(id); }} Ok(user.id) }}
+             macro_rules! set {{ ($a:expr, $b:expr) => {{ $a = $b }}; ($a:ident => $b:expr) => {{ $a = $b }}; }}
+             fn load_user(id: u64) -> User {{ db::load_user(id) }}
              fn owns(invoice: &Invoice, user: &User) -> Result<bool, E> {{ Ok(invoice.owner == user.id) }}
              async fn has(invoice: &Invoice, user: &User) -> Result<bool, E> {{ log(); Ok(invoice.owner == user.id && x()) }}
              fn other(invoice: &Invoice, user: &User) -> Result<bool, E> {{ Ok(invoice.owner != user.id) }}
@@ -258,9 +264,215 @@ fn an_input_that_can_be_changed_is_not_the_visitor_any_more() {
     ] {
         finds(1, &[&with(change)]);
     }
-    for change in ["", "log(user.id);", "user.groups = groups(id);"] {
+    for change in [
+        "",
+        "log(user.id);",
+        "me(user);",
+        "user.groups = groups(id);",
+    ] {
         finds(0, &[&with(change)]);
     }
+}
+
+/// Rust does not let anybody change a `user: User`, whatever the names sound like.
+#[test]
+fn an_input_that_nobody_can_change_stays_the_visitor() {
+    let macros = "macro_rules! count { ($c:expr, $id:expr) => { $c += 1; log($id); } }
+        macro_rules! with { ($u:ident, $b:block) => { let $u = $u.clone(); $b } }";
+    for before in [
+        "count!(seen, user.id);",
+        "with!(user, { log(1) });",
+        "user.read_only();",
+    ] {
+        let checks = "if invoice.owner == user.id { send(invoice); }";
+        finds(0, &[&format!("{macros} {before} {checks}")]);
+    }
+}
+
+/// Another variable can stand for the same user, and change it.
+#[test]
+fn a_variable_with_a_reference_can_change_the_visitor() {
+    let macros = "macro_rules! set { ($a:expr, $b:expr) => { $a.id = $b; } }";
+    let with = |start: &str, change: &str| {
+        format!(
+            "{macros} let mut user = user; {start} {change} if invoice.owner == u.id {{ send(invoice); }}"
+        )
+    };
+    let same = [
+        "let u = &mut user;",
+        "let same = &mut user; let u = same;",
+        "let Some(u) = user.as_mut() else { return Err(E); };",
+        "let u = lent(&mut user);",
+        "let u = match user.as_mut() { Some(u) => u, None => return Err(E) };",
+        "let u = if x() { &mut user } else { return Err(E) };",
+        "let ref mut u = user;",
+        "let u = Arc::get_mut(&mut user).unwrap();",
+    ];
+    for start in same {
+        for change in [
+            "fill(u, id);",
+            "set!(u, id);",
+            "u.id = id;",
+            "u.become(id);",
+            "u.load(id);",
+        ] {
+            finds(1, &[&with(start, change)]);
+        }
+    }
+    for start in [
+        "let u = &user;",
+        "let u = &mut user;",
+        "let u = user.clone();",
+        "let u = renamed(&mut user);",
+    ] {
+        finds(0, &[&with(start, "log(u.id); me(u); u.id();")]);
+    }
+    let groups = "let mut user = user; let groups = &mut user.groups; groups.push(id);
+        if groups.contains(&invoice.owner) { send(invoice); }";
+    let each = "let mut users = vec![user]; for u in users.iter_mut() { u.groups.push(id);
+        if u.groups.contains(&invoice.owner) { send(invoice); return Ok(()); } }";
+    let matched =
+        "let mut user = user; let u = match user.as_mut() { Some(u) => u, None => return Err(E) };
+        u.groups.push(id); if u.groups.contains(&invoice.owner) { send(invoice); }";
+    let pair = "let mut user = user; let (u, _) = (&mut user, 1); fill(u, id);
+        if invoice.owner == u.id { send(invoice); }";
+    let given = with("let u = &mut user;", "put(u, id);");
+    finds(1, &[groups, each, matched, pair, &given]);
+}
+
+/// The user of `session()` is only the visitor if the rule says so.
+#[test]
+fn a_rule_can_name_more_than_one_visitor() {
+    struct Compared(bool);
+
+    impl Plugin for Compared {
+        fn id(&self) -> &'static str {
+            "compared"
+        }
+
+        fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+            let is_input = |code: Code| matches!(code.kind(), Kind::Param { .. });
+            let mut visitors = cx.find(|code| is_input(code) && code.has_type("crate::User"));
+            if self.0 {
+                visitors.extend(cx.calls("crate::session"));
+            }
+            for comparison in cx.compared_with(any_of(visitors)) {
+                out.report(comparison, "asks for the visitor");
+            }
+        }
+    }
+
+    let code = |other: &str| {
+        format!(
+            "pub struct User {{ id: u64 }}
+             fn session() -> User {{ db::session() }}
+             fn load(id: u64) -> User {{ db::load(id) }}
+             fn is_owner(owner: u64, user: &User) -> bool {{ owner == user.id }}
+             fn show(user: User, owner: u64) {{ is_owner(owner, &user); }}
+             fn old(owner: u64, id: u64) {{ let user = {other}; is_owner(owner, &user); }}"
+        )
+    };
+    for (with_session, other, count) in [
+        (true, "session()", 1),
+        (false, "session()", 0),
+        (true, "load(id)", 0),
+    ] {
+        let check = check(Compared(with_session)).file("src/lib.rs", &code(other));
+        check.finds(count);
+    }
+}
+
+/// An error can have another value in it than what went well.
+#[test]
+fn what_is_in_an_error_is_not_the_visitor() {
+    let with =
+        |value: &str| format!("{value} if invoice.owner != me {{ return Err(E); }} send(invoice);");
+    let bad = [
+        "let me = match who(&user, id) { Ok(me) => me, Err(other) => other };",
+        "let me = match who(&user, id) { Ok(me) | Err(me) => me };",
+        "let (Ok(me) | Err(me)) = who(&user, id);",
+        "let mut me = user.id; if let Err(other) = who(&user, id) { me = other; }",
+        "let me = who(&user, id).unwrap_or_else(|other| other);",
+        "let me = who(&user, id).or_else(|other| Ok(other)).unwrap();",
+        "let me = who(&user, id).map_or_else(|other| other, |me| me);",
+        "let me = who(&user, id).unwrap_err();",
+        "let me = who(&user, id).err().unwrap();",
+        "let me = async { if x() { return id; } user.id }.await;",
+    ];
+    let good = [
+        "let me = who(&user, id)?;",
+        "let me = who(&user, id).unwrap();",
+        "let Ok(me) = who(&user, id) else { return Err(E); };",
+        "let me = match who(&user, id) { Ok(me) => me, Err(_) => return Err(E) };",
+        "let me = match who(&user, id) { Ok(me) => me, Err(other) => { log(other); user.id } };",
+        "let me = who(&user, id).unwrap_or_else(|_| user.id);",
+        "let me = who(&user, id).map_or_else(|_| user.id, |me| me);",
+        "let me = match user.parent { Some(me) | Other(me) => me, _ => user.id };",
+        "let me = async { if x() { return user.parent; } user.id }.await;",
+    ];
+    finds(1, &bad.map(with).each_ref().map(String::as_str));
+    finds(0, &good.map(with).each_ref().map(String::as_str));
+    finds(
+        1,
+        &[
+            "if who(&user, id) == Err(invoice.owner) { send(invoice); }",
+            "let owner = invoice.owner; if who(&user, id) == Err(owner) { send(invoice); }",
+            "let owner = Err(invoice.owner); if who(&user, id) == owner { send(invoice); }",
+            "if who(&user, id).is_err_and(|me| me == invoice.owner) { send(invoice); }",
+        ],
+    );
+}
+
+#[test]
+fn a_macro_can_write_into_a_variable() {
+    let with =
+        |value: &str| format!("{value} if invoice.owner != me {{ return Err(E); }} send(invoice);");
+    let bad = [
+        "let mut me = user.id; set!(me, id);",
+        "let mut me = user.id; set!(me => id);",
+        "let me; if x() { me = user.id; } else { set!(me, id); }",
+        "let mut me = user.id.to_string(); write!(me, \"{id}\");",
+        "let mut u = user.clone(); set!(u.id, id); let me = u.id;",
+        "let mut u = user.clone(); fill(&mut u, id); let me = u.id;",
+        "let mut u = user.clone(); let same = &mut u; same.id = id; let me = same.id;",
+        "let mut u = user.clone(); let same = &mut u; same.id = id; let me = u.id;",
+    ];
+    let good = [
+        "let mut me = user.id; println!(\"{}\", me);",
+        "let mut me = user.id; info!(\"{me}\"); assert_eq!(me, 3);",
+        "let mut u = user.clone(); set!(u.seen, id); let me = u.id;",
+        "let mut me = user.id; let mut count = 0; set!(count, id);",
+        "let mut u = user.clone(); let same = &mut u; let me = same.id;",
+    ];
+    finds(1, &bad.map(with).each_ref().map(String::as_str));
+    finds(0, &good.map(with).each_ref().map(String::as_str));
+}
+
+/// A `user: &User` in a helper is another one if the caller gives another one.
+#[test]
+fn a_helper_can_get_another_user() {
+    finds(
+        1,
+        &[
+            "let author = load_user(id); if is_owner(&invoice, &author) { send(invoice); }",
+            "let author = load_user(id); if owns(&invoice, &author)? { send(invoice); }",
+            "let author = load_user(id); if invoice.owner == me(&author) { send(invoice); }",
+            "let author = load_user(id); if invoice.owner == author.id() { send(invoice); }",
+            "if is_owner(&invoice, &load_user(id)) { send(invoice); }",
+            // One caller with another user is enough, because the comparison is for both.
+            "is_owner(&invoice, &load_user(id)); if is_owner(&invoice, &user) { send(invoice); }",
+        ],
+    );
+    finds(
+        0,
+        &[
+            "if is_owner(&invoice, &user) { send(invoice); }",
+            "if owns(&invoice, &user)? { send(invoice); }",
+            "if invoice.owner == me(&user) { send(invoice); }",
+            "let me = &user; if is_owner(&invoice, me) { send(invoice); }",
+            "let copy = user.clone(); if is_owner(&invoice, &copy) { send(invoice); }",
+        ],
+    );
 }
 
 /// One caller that gives a helper the visitor says nothing about the others.

@@ -4,11 +4,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{Gives, Kind, gives};
+use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
 
-use super::names::{Field, Name, Owner, inner, start};
+use super::names::{Field, Name, Owner, start};
 use super::uses::is_used;
-use super::values::can_change_by_name;
 use crate::Code;
 
 /// So that strange code does not take forever. Over this, all of a value can change.
@@ -180,7 +179,7 @@ fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
             }
             // `fill(header)` with a `header: &mut Header`.
             let mut args = code.args();
-            args.retain(|&arg| is_mutable_reference(arg));
+            args.retain(|&arg| arg.is_mutable_reference());
             for arg in args {
                 let all = by_input(code, arg).into_iter();
                 found.extend(all.filter_map(|how| change(arg, how)));
@@ -190,7 +189,7 @@ fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
         Kind::Macro { .. } => {
             let mut args = code.args();
             args.retain(|&arg| can_change(arg));
-            args.retain(|_| changes_inputs(code));
+            args.retain(|_| code.project().macro_inputs(code.place).are_changed);
             let args = args.into_iter();
             args.filter_map(|arg| change(arg, OTHER)).collect()
         }
@@ -202,45 +201,13 @@ fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
 fn targets(target: Code<'_>) -> Vec<Code<'_>> {
     let mut found: Vec<Code> = Vec::new();
     for part in target.inside() {
-        let is_target = matches!(part.kind(), Kind::Path { .. }) || inner(part).is_some();
+        let is_target = matches!(part.kind(), Kind::Path { .. }) || part.towards_start().is_some();
         let end = found.last().map_or(0, |last| last.range().end);
         if is_target && part.range().start >= end {
             found.push(part);
         }
     }
     found
-}
-
-/// Whether a macro of the project can change what it gets, because there is something like
-/// `$x = 1`, `$x.push(1)` or `&mut $x` in it.
-fn changes_inputs(call: Code) -> bool {
-    let Kind::Macro { path, .. } = *call.kind() else {
-        return false;
-    };
-    let project = call.project();
-    let definitions = project.macro_definitions(call.at(path).place).into_iter();
-    let mut definitions = definitions.map(|place| Code { place, ..call }.text());
-    definitions.any(|text| {
-        let inputs = text.match_indices('$');
-        let mut inputs = inputs.map(|(at, _)| (&text[..at], &text[at + 1..]));
-        inputs
-            .any(|(before, after)| before.trim_end().ends_with("&mut") || starts_with_change(after))
-    })
-}
-
-/// Whether some code is like `x = 1`, `x.count += 1` or `x.push(1)`.
-fn starts_with_change(code: &str) -> bool {
-    const ASSIGNS: &[&str] = &[
-        "=", "+=", "*=", "|=", "^=", "<<=", "-=", "/=", "%=", "&=", ">>=",
-    ];
-    let is_name = |one: char| one.is_alphanumeric() || matches!(one, '_' | '.');
-    let end = code.find(|one| !is_name(one)).unwrap_or(code.len());
-    let (name, after) = code.split_at(end);
-    let after = after.trim_start();
-    let mut rest = ASSIGNS.iter().filter_map(|op| after.strip_prefix(op));
-    let method = name.rsplit_once('.').map(|(_, method)| method);
-    rest.any(|rest| !rest.starts_with(['=', '>']))
-        || after.starts_with('(') && method.is_some_and(can_change_by_name)
 }
 
 /// How a method changes what it is called on.
@@ -300,56 +267,5 @@ fn can_change(code: Code) -> bool {
     let created = names.variable(first.place.node);
     let created = created.map(|variable| first.at(names.created_at(variable)));
     let is_mut = |code: Code| matches!(code.kind(), Kind::Binding { mutable: true, .. });
-    created.is_some_and(is_mut) || is_mutable_reference(first)
-}
-
-/// Whether some code is a variable such as `header: &mut Header`, or the `row` in
-/// `for row in rows.iter_mut()`.
-fn is_mutable_reference(code: Code) -> bool {
-    /// How many variables to follow. Real code has a few.
-    const MAX: usize = 10;
-
-    let mut code = code;
-    for _ in 0..MAX {
-        let created_by = code.created_by();
-        let is_variable = matches!(code.kind(), Kind::Path { .. });
-        let Some(by) = created_by.filter(|_| is_variable) else {
-            return false;
-        };
-        let from = match *by.kind() {
-            Kind::Param { mutable: true, .. } => return true,
-            Kind::For { over, .. } => Some(by.at(over)),
-            // The `row` in `rows.iter_mut().for_each(|row| ..)`.
-            Kind::Param { .. } => by
-                .parent()
-                .filter(|closure| matches!(closure.kind(), Kind::Closure { .. }))
-                .and_then(|closure| closure.parent()?.receiver()),
-            Kind::Arm { .. } => by.parent().and_then(|parent| match *parent.kind() {
-                Kind::Match { on, .. } => Some(parent.at(on)),
-                _ => None,
-            }),
-            _ => by.value(),
-        };
-        let Some(from) = from else {
-            return false;
-        };
-        if gives_mutable(from) {
-            return true;
-        }
-        code = from;
-    }
-    false
-}
-
-/// Whether some code is like `&mut rows` or `rows.iter_mut().enumerate()`. What is in a field
-/// after that can be a plain number.
-fn gives_mutable(code: Code) -> bool {
-    let is_field = |code: &Code| matches!(code.kind(), Kind::Field { .. } | Kind::Index { .. });
-    let parts = std::iter::successors(Some(code), |&code| inner(code));
-    let mut parts = parts.take_while(|part| !is_field(part));
-    parts.any(|part| match part.kind() {
-        Kind::Borrow { mutable, .. } => *mutable,
-        Kind::MethodCall { .. } => part.name().ends_with("_mut"),
-        _ => false,
-    })
+    created.is_some_and(is_mut) || first.is_mutable_reference()
 }

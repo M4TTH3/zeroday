@@ -52,6 +52,26 @@ fn finds(count: usize, code: &str) {
     assert_eq!(found.len(), count, "{code}");
 }
 
+/// What `reader()` gives can change, but not a number that somebody reads from it.
+#[test]
+fn a_number_from_an_own_reader_does_not_change() {
+    let with = |last: &str| {
+        format!(
+            "impl Client {{
+                fn reader(&mut self) -> &mut Stream {{ &mut self.stream }}
+                fn page(&mut self) {{
+                    let n = self.reader().read()?;
+                    if n > MAX {{ return Err(E); }}
+                    show(n); self.stats.record(n); {last}
+                }}
+            }}
+            fn show(n: u64) {{}}"
+        )
+    };
+    finds(0, &with("load(n);"));
+    finds(1, &with("load(self.reader().read()?);"));
+}
+
 /// Runs each piece of code after a number `n` was read. `count` is how often it can still be too
 /// large in `load(n)`.
 #[track_caller]
@@ -762,6 +782,7 @@ fn a_change_of_the_whole_value() {
 fn a_change_that_is_hard_to_see() {
     let macros = "
          macro_rules! bump { ($e:expr) => { $e = 1 << 60; } }
+         macro_rules! bump_it { ($e:expr) => { log(); bump!($e); } }
          macro_rules! grow { ($e:expr, $by:expr) => { $e *= $by } }
          macro_rules! read_to { ($($e:expr),*) => { $(r.read_to(&mut $e)?;)* } }
          macro_rules! show { ($e:expr) => { if $e == 3 || $e >= 5 { println!(\"{}\", $e); } } }
@@ -776,12 +797,14 @@ fn a_change_that_is_hard_to_see() {
         "((other, n), _) = r.read()?;",
         "Page { size: n } = r.read()?;",
         "bump!(n);",
+        "bump_it!(n);",
         "grow!(n, other);",
         "read_to!(other, n);",
     ]);
     let fine = with(&[
         "(other, _) = parse(data);",
         "bump!(other);",
+        "bump_it!(other);",
         "show!(n);",
         "println!(\"{}\", n);",
         "names[n] = other;",
@@ -791,6 +814,16 @@ fn a_change_that_is_hard_to_see() {
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
         each(count, macros, &bodies);
     }
+}
+
+/// What is in `$( .. )?` does not have to be there, so the code can go on.
+#[test]
+fn an_own_macro_that_can_return() {
+    let macros = "
+         macro_rules! deny { ($x:literal $(, $r:expr)?) => { error!($x); $( return $r; )? } }
+         macro_rules! stop { ($($r:expr),+) => { $( error!($r); return $r; )+ } }";
+    each(1, macros, &["if n > MAX { deny!(\"large\"); } load(n);"]);
+    each(0, macros, &["if n > MAX { stop!(Err(E)); } load(n);"]);
 }
 
 /// A method of a library, so nobody knows what it does.

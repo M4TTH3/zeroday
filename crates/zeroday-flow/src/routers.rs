@@ -21,6 +21,7 @@ use crate::addresses::{self, UNKNOWN, join};
 use crate::chains::{Branch, Chains, Layer, List, Lists};
 use crate::handlers::{HttpMethod, attributes};
 use crate::library::{self, Around, RouterMethod, RouterPart};
+use crate::own_routes::added_method;
 
 /// A place in the code that has a router, or something that is in one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -174,6 +175,19 @@ impl<'a> RouterWalk<'a> {
             is_rest,
             in_tests,
             calls: 0,
+        })
+    }
+
+    /// The same spot for only one call of the function that it is in, such as `routing::post(run)`
+    /// in a `fn post(self, path: &str, run: H)` for `app.post("/a", add)`.
+    pub fn start_for(&mut self, spot: u32, call: Place) -> u32 {
+        let spot = self.spots[spot as usize];
+        let calls = self.enter(spot, call);
+        let in_tests = self.project.file(call.file).is_test(call.node);
+        self.number(RouterSpot {
+            calls,
+            in_tests,
+            ..spot
         })
     }
 
@@ -871,18 +885,7 @@ impl<'a> RouterWalk<'a> {
         let calls = self.project.calls();
         let mut functions = calls.named_targets(self.project, call);
         if functions.is_empty() {
-            // `impl Protect for Router` adds a method to the type of a library.
-            let tree = &self.project.file(call.file).tree;
-            let name = tree
-                .kind(call.node)
-                .name()
-                .map_or("", |name| tree.text(name));
-            match calls.with_last_name(name) {
-                [only] if calls.is_added(name) && library::router_method(name).is_none() => {
-                    functions.push(*only);
-                }
-                _ => return None,
-            }
+            functions.push(added_method(self.project, call)?);
         }
         let calls = self.enter(spot, call);
         let mut arrows = Vec::new();
@@ -1158,7 +1161,7 @@ impl Arrow {
 }
 
 /// What a call gives to the input with this number. What a method is called on has number 0.
-fn argument(tree: &Tree, call: NodeId, number: usize) -> Option<NodeId> {
+pub fn argument(tree: &Tree, call: NodeId, number: usize) -> Option<NodeId> {
     match tree.kind(call) {
         Kind::Call { args, .. } => args.get(number).copied(),
         Kind::MethodCall { receiver, args, .. } => match number.checked_sub(1) {

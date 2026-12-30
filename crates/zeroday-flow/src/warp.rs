@@ -5,7 +5,7 @@ use std::cell::Cell;
 use zeroday_ast::{FileId, Kind, NodeId, Place, Project};
 
 use crate::library;
-use crate::values::last_value;
+use crate::values::{first_value, last_value};
 
 /// Which inputs of a function that answers requests in warp come from a visitor.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,11 +122,7 @@ fn start_of(project: &Project, chain: Place, depth: usize, left: &Cell<usize>) -
         let goes_on = |place: Place| start_of(project, place, depth - 1, left);
         if let Some(variable) = file.names.variable(node) {
             for one in file.names.each_version(variable) {
-                let around = tree.around(file.names.created_at(one)).next();
-                if let Some(&Kind::Let {
-                    value: Some(node), ..
-                }) = around.map(|id| tree.kind(id))
-                {
+                if let Some(node) = first_value(file, one) {
                     start = start.max(goes_on(Place { node, ..chain }));
                 }
             }

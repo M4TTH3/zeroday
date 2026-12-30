@@ -581,6 +581,21 @@ fn a_value_of_a_library_has_no_methods_of_our_types() {
             "save",
             save,
         ),
+        // A trait can have these too, and then they give what the code around needs.
+        (
+            "fn f(b: &[u8]) { let x = Client::decode(b).unwrap(); x.save(); }",
+            "save",
+            save,
+        ),
+        ("fn f() { Client::parse().save(); }", "save", save),
+        (
+            "fn f(b: &[u8]) { Client::try_from_slice(b)?.save(); }",
+            "save",
+            save,
+        ),
+        // But these make the type itself.
+        ("fn f() { Client::with_limit(5_u8).save(); }", "save", &[]),
+        ("fn f() { Client::Named(5_u8).save(); }", "save", &[]),
         ("fn f() { Shared::with(Mine).save(); }", "save", save),
         ("fn f() { Shared::with(make()).save(); }", "save", save),
         ("fn f() { Shared::with(|| Mine).save(); }", "save", save),
@@ -668,4 +683,44 @@ fn a_pointer_never_goes_to_the_project() {
     check(&code("(db as *const Db).add(1)"), "add", &[]);
     check(&code("(*at).add(1)"), "add", &["sure Db::add"]);
     check(&code("db.add(1)"), "add", &["sure Db::add"]);
+}
+
+/// `0.5` is an `f64` or an `f32`, and code that comes later can say which one.
+#[test]
+fn a_number_with_a_dot_can_be_an_f32() {
+    let own = "trait Half { fn half(self); } impl Half for f32 { fn half(self) {} }
+        impl Half for f64 { fn half(self) {} } fn g(x: f32) {}";
+    let both = &["maybe f32::half", "maybe f64::half"][..];
+    for (code, expected) in [
+        (
+            "fn f(xs: Vec<f32>) { let mut y = 0.0; for x in xs { y += x; } y.half(); }",
+            both,
+        ),
+        ("fn f() { let x = 0.5; g(x); x.half(); }", both),
+        ("fn f() { let x = 0.5; x.sqrt().half(); }", both),
+        (
+            "fn f() { let x: f64 = 0.5; x.half(); }",
+            &["sure f64::half"],
+        ),
+        (
+            "fn f() { let x: f32 = 0.5; x.half(); }",
+            &["sure f32::half"],
+        ),
+        ("fn f() { let x = 0.5_f32; x.half(); }", &["sure f32::half"]),
+        (
+            "fn f(a: f64) { let x = 0.5; (x * a).half(); }",
+            &["sure f64::half"],
+        ),
+        (
+            "fn f(a: f32) { let x = 0.5; (x * a).half(); }",
+            &["sure f32::half"],
+        ),
+        (
+            "fn f(a: f32) { let x = 0.5; (a * x).half(); }",
+            &["sure f32::half"],
+        ),
+        ("fn f(a: f64) { a.sqrt().half(); }", &["sure f64::half"]),
+    ] {
+        check(&format!("{own} {code}"), "half", expected);
+    }
 }

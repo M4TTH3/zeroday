@@ -1,17 +1,18 @@
 //! Finds every endpoint of a web server: the code that answers, its address and method, and
 //! what is around it.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree};
+use zeroday_ast::{FileId, Kind, NodeId, Place, Project, Tree};
 
 use crate::addresses::{self, UNKNOWN, join};
 use crate::chains::{Branch, Layer, List};
 use crate::handlers::{self, HttpMethod, Mark, marks};
 use crate::library::{self, RouterMethod, RouterPart};
 use crate::outside::{self, Way};
-use crate::routers::{Arrow, Goal, RouterWalk};
+use crate::own_routes::{added_method, input_of, keeps, own_verbs};
+use crate::routers::{Arrow, Goal, RouterWalk, argument};
 
 /// Something that answers the requests with one method at one address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,9 +71,9 @@ struct Finder<'a> {
     unclear: Vec<Unclear>,
     /// The functions with an attribute such as `#[get("/a")]` that a router gets.
     given: HashSet<Place>,
-    /// The calls of a method for one verb that also get the address, such as
-    /// `app.get("/a", load)`. The project has to add such a method to axum by itself.
-    own_routes: HashSet<Place>,
+    /// The calls of own methods that are named like a verb, such as `app.get("/a", load)`, by the
+    /// method. What they do is in its body.
+    own_calls: BTreeMap<Place, Vec<Place>>,
 }
 
 /// Finds all endpoints of a project, sorted by their place.
@@ -83,13 +84,14 @@ pub fn find_endpoints(project: &Project) -> Vec<Endpoint> {
         starts: Vec::new(),
         unclear: Vec::new(),
         given: HashSet::new(),
-        own_routes: HashSet::new(),
+        own_calls: BTreeMap::new(),
     };
     for (id, file) in project.files() {
         for node in file.tree.nodes() {
             finder.look_at(id, node);
         }
     }
+    finder.add_own_routes();
     finder.add_unused();
     finder.walk.run();
     for Unclear { given, start } in std::mem::take(&mut finder.unclear) {
@@ -157,9 +159,7 @@ impl Finder<'_> {
         else {
             return;
         };
-        if is_verb && receiver.is_some() && self.adds_a_route(call, args) {
-            self.own_routes.insert(call);
-        } else if is_verb && self.is_own_method(call) {
+        if is_verb && self.keep_own_call(call, receiver) {
             return;
         }
         let place = |node: NodeId| Place { node, ..call };
@@ -196,6 +196,11 @@ impl Finder<'_> {
         if has_address && args.len() < 2 && chain.part != RouterPart::Router {
             return;
         }
+        // An own method with this name can put something around it.
+        let around = match own_verbs(self.project, call).is_empty() {
+            true => 0,
+            false => self.walk.lists.add(unread(call), 0),
+        };
         let own = self.own_addresses(name, args, call, chain.part);
         let mut starts = Vec::new();
         for branch in &chain.branches {
@@ -211,7 +216,7 @@ impl Finder<'_> {
                     code: Vec::new(),
                     methods: methods_of(tree, name, args, &branch.methods, is_sure),
                     address: both.address,
-                    layers: both.layers,
+                    layers: self.walk.lists.join(around, both.layers),
                     input: branch.input,
                     is_sure,
                     can_be_data,
@@ -229,63 +234,160 @@ impl Finder<'_> {
         }
         match method {
             Some(RouterMethod::Adds) if library::is_router(name) => {
-                let is_known = is_sure && !self.is_constant(place(last));
-                for mut start in starts.into_iter().filter(|_| is_known) {
-                    start.at = place(last);
-                    start.spot = Some(self.walk.start(call, false, start.input));
-                    self.starts.push(start);
-                }
+                self.add_unknown_code(starts, call, place(last));
             }
             _ => self.add_routers(&starts, call, args, method),
         }
     }
 
-    /// Whether a call goes to a method of the project. An own type with a router in it can have a
-    /// `get(id)` that sends a request.
-    fn is_own_method(&self, call: Place) -> bool {
-        let targets = self.project.calls().named_targets(self.project, call);
-        let is_method = |at: &Place| self.project.file(at.file).tree.is_method(at.node);
-        !targets.is_empty() && targets.iter().all(is_method)
-    }
-
-    /// Whether a call for one verb also has the address, as `app.get("/a", load)` does. In
-    /// `users.get("7", load)`, there is no address.
-    fn adds_a_route(&self, call: Place, args: &[NodeId]) -> bool {
-        let [first, others @ ..] = args else {
-            return false;
-        };
-        let place = |node: NodeId| Place { node, ..call };
-        let is_function = |at: &Place| {
-            let kind = self.project.file(at.file).tree.kind(at.node);
-            matches!(kind, Kind::Function { .. })
-        };
-        let mut handlers = others.iter().filter_map(|&node| {
-            // The code for this address.
-            handlers::read(self.project, place(node))
-        });
-        handlers.any(|handler| handler.code.iter().any(is_function)) && {
-            let addresses = addresses::read(self.project, place(*first));
-            addresses.iter().all(|address| address.starts_with('/'))
+    /// Adds what a verb such as `get` gets, if we do not know the function behind it.
+    fn add_unknown_code(&mut self, starts: Vec<Start>, call: Place, at: Place) {
+        if self.is_constant(at) {
+            return;
+        }
+        // `get(run.layer(auth))`
+        let handler = handlers::read(self.project, at);
+        for start in starts.into_iter().filter(|start| start.is_sure) {
+            let layers = match &handler {
+                Some(handler) => self.with_layers(handler, start.layers),
+                None => start.layers,
+            };
+            let spot = Some(self.walk.start(call, false, start.input));
+            self.starts.push(Start {
+                at,
+                spot,
+                layers,
+                ..start
+            });
         }
     }
 
-    /// Whether a route is in an own method that gets the code for it, as in
-    /// `fn get(self, path: &str, run: H) -> Self { self.route(path, routing::get(run)) }`, and we
-    /// already have it from each call of that.
-    fn is_found_by_its_calls(&self, start: &Start) -> bool {
-        let File { tree, names, .. } = self.project.file(start.at.file);
-        let created = names
-            .variable(start.at.node)
-            .map(|one| names.created_at(one));
-        let param = created.and_then(|created| tree.node(created).parent);
-        let function = param.and_then(|param| tree.node(param).parent);
-        let Some(node) = function.filter(|_| start.code.is_empty() && !self.own_routes.is_empty())
-        else {
-            return false;
+    /// Keeps the call of an own method until [`Finder::add_own_routes`] reads that method. `false`
+    /// if this is no such call.
+    fn keep_own_call(&mut self, call: Place, receiver: Option<NodeId>) -> bool {
+        let functions = self.own_methods(call, receiver);
+        for &function in &functions {
+            self.own_calls.entry(function).or_default().push(call);
+        }
+        !functions.is_empty()
+    }
+
+    /// The methods of the project that a call goes to. An own type with a router in it can have a
+    /// `get(id)` that sends a request.
+    fn own_methods(&mut self, call: Place, receiver: Option<NodeId>) -> Vec<Place> {
+        let mut targets = self.project.calls().named_targets(self.project, call);
+        // A `client.post("/a", done)` of a library has nothing to do with it.
+        if targets.is_empty()
+            && let Some(node) = receiver
+            && let Some(added) = added_method(self.project, call)
+        {
+            let on = Place { node, ..call };
+            let lists = &mut self.walk.lists;
+            let chain = self.walk.chains.read(self.project, lists, on);
+            let is_router = chain.part == RouterPart::Router;
+            let is_it = is_router || !self.project.full_names(call).is_empty();
+            targets.extend(is_it.then_some(added));
+        }
+        let is_method = |at: &Place| self.project.file(at.file).tree.is_method(at.node);
+        if !targets.iter().all(is_method) {
+            return Vec::new();
+        }
+        targets
+    }
+
+    /// Adds the routes of own methods, with what each call gives to them. What the method puts
+    /// around a route counts for that call too.
+    fn add_own_routes(&mut self) {
+        let mut have_a_route = HashSet::new();
+        for start in std::mem::take(&mut self.starts) {
+            let input = input_of(self.project, start.at).filter(|_| start.code.is_empty());
+            let calls = input.and_then(|(function, _)| self.own_calls.get(&function));
+            let (Some((function, number)), Some(calls)) = (input, calls.cloned()) else {
+                self.starts.push(start);
+                continue;
+            };
+            have_a_route.insert(function);
+            for call in calls {
+                let tree = &self.project.file(call.file).tree;
+                let given = argument(tree, call.node, number);
+                let given = given.map(|node| Place { node, ..call });
+                let Some((at, handler)) =
+                    given.and_then(|at| Some((at, handlers::read(self.project, at)?)))
+                else {
+                    continue;
+                };
+                let layers = self.with_layers(&handler, start.layers);
+                let spot = start.spot.map(|spot| self.walk.start_for(spot, call));
+                self.starts.push(Start {
+                    at,
+                    spot,
+                    code: handler.code,
+                    layers,
+                    ..start.clone()
+                });
+            }
+        }
+        for (function, calls) in std::mem::take(&mut self.own_calls) {
+            if !have_a_route.contains(&function) {
+                for call in calls {
+                    self.add_kept(function, call);
+                }
+            }
+        }
+    }
+
+    /// Adds `app.get("/a", load)` for a router of your own that keeps `load` in a list. We do not
+    /// know what else it does with it. In `users.get("7", load)`, there is no address.
+    fn add_kept(&mut self, function: Place, call: Place) {
+        let tree = &self.project.file(call.file).tree;
+        let Kind::MethodCall { args, method, .. } = tree.kind(call.node) else {
+            return;
         };
-        let function = Place { node, ..start.at };
-        let mut callers = self.project.calls().callers(function).iter().peekable();
-        callers.peek().is_some() && callers.all(|caller| self.own_routes.contains(&caller.call))
+        let [address, others @ ..] = &args[..] else {
+            return;
+        };
+        let place = |node: NodeId| Place { node, ..call };
+        let found = addresses::read(self.project, place(*address));
+        if !found.iter().all(|address| address.starts_with('/')) {
+            return;
+        }
+        for (number, &node) in others.iter().enumerate() {
+            let Some(handler) = handlers::read(self.project, place(node)) else {
+                continue;
+            };
+            let is_function = |at: &Place| {
+                let kind = self.project.file(at.file).tree.kind(at.node);
+                matches!(kind, Kind::Function { .. })
+            };
+            // The first two inputs are `self` and the address.
+            let is_kept = || keeps(self.project, function, number + 2);
+            if !handler.code.iter().any(is_function) || !is_kept() {
+                continue;
+            }
+            let unknown = self.walk.lists.add(unread(call), 0);
+            let layers = self.with_layers(&handler, unknown);
+            let spot = Some(self.walk.start(call, false, None));
+            let methods = methods_of(tree, tree.text(*method), args, &[], true);
+            self.starts.extend(found.iter().map(|address| Start {
+                at: place(node),
+                spot,
+                code: handler.code.clone(),
+                methods: methods.clone(),
+                address: Some(address.clone()),
+                layers,
+                input: None,
+                is_sure: true,
+                can_be_data: false,
+            }));
+        }
+    }
+
+    /// Puts the layers of the code that answers inside of others.
+    fn with_layers(&mut self, handler: &handlers::Handler, others: List) -> List {
+        let layers = handler.layers.iter().rev();
+        layers.fold(others, |all, &at| {
+            self.walk.lists.add(Layer { at, is_sure: true }, all)
+        })
     }
 
     /// The addresses that a method gives to what it adds, as in `route("/a", get(load))`.
@@ -301,7 +403,6 @@ impl Finder<'_> {
             addresses::read(self.project, Place { node, ..call })
         };
         let all = match library::router_method(name) {
-            _ if self.own_routes.contains(&call) => read(),
             Some(RouterMethod::Route) if args.len() > 1 => read(),
             Some(RouterMethod::Nest) if args.len() > 1 => {
                 let mut all = read();
@@ -323,10 +424,7 @@ impl Finder<'_> {
         handler: &handlers::Handler,
         is_rest: bool,
     ) {
-        let mut layers = start.layers;
-        for &at in handler.layers.iter().rev() {
-            layers = self.walk.lists.add(Layer { at, is_sure: true }, layers);
-        }
+        let layers = self.with_layers(handler, start.layers);
         let is_sure = start.is_sure
             || handler.warp.is_some() && !start.can_be_data
             || self.is_own_verb(call, handler);
@@ -627,9 +725,7 @@ impl Finder<'_> {
         let arrows = self.walk.run().to_vec();
         let ways = outside::ways(&arrows, &mut self.walk.lists);
         let mut found = Vec::new();
-        let mut starts = std::mem::take(&mut self.starts);
-        starts.retain(|start| !self.is_found_by_its_calls(start));
-        for start in &starts {
+        for start in &std::mem::take(&mut self.starts) {
             let nowhere = [Way {
                 address: None,
                 drops_slash: false,
@@ -736,6 +832,14 @@ impl Finder<'_> {
                 is_served,
             });
         }
+    }
+}
+
+/// Stands for what an own method does with a route, if we do not know that.
+fn unread(call: Place) -> Layer {
+    Layer {
+        at: call,
+        is_sure: false,
     }
 }
 

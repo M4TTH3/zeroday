@@ -220,6 +220,121 @@ fn a_question_mark_goes_to_the_from_of_the_error() {
     );
 }
 
+/// Everything in `std::fs` and `std::io` has the same error.
+#[test]
+fn an_error_of_a_file_goes_to_its_from() {
+    let own = "use std::{fs::{self, File}, io::{self, Read}}; struct One; struct Bad;
+        impl From<io::Error> for One { fn from(x: io::Error) -> One { One } }
+        impl From<Bad> for One { fn from(x: Bad) -> One { One } }
+        fn load() -> io::Result<u8> { todo!() }";
+    let file = &["sure from 2"][..];
+    check(
+        own,
+        &[
+            (
+                "fn f() -> Result<u8, One> { std::fs::read(\"a\")?; Ok(1) }",
+                file,
+            ),
+            (
+                "fn f() -> Result<File, One> { Ok(File::open(\"a\")?) }",
+                file,
+            ),
+            (
+                "fn f(mut x: File, to: &mut [u8]) -> Result<usize, One> { Ok(x.read(to)?) }",
+                file,
+            ),
+            (
+                "async fn f() -> Result<(), One> { tokio::fs::write(\"a\", \"b\").await?; Ok(()) }",
+                file,
+            ),
+            (
+                "fn f() -> Result<u8, One> { Ok(load()?) }",
+                &["sure from 2", "sure load 4"],
+            ),
+            // These have another error, or stay what they are.
+            (
+                "fn f(x: Result<u8, Bad>) -> Result<u8, One> { Ok(x?) }",
+                &["sure from 3"],
+            ),
+            (
+                "fn f() -> io::Result<Vec<u8>> { Ok(fs::read(\"a\")?) }",
+                &[],
+            ),
+            (
+                "fn f() -> Result<u8, One> { own::fs::read(\"a\")?; Ok(1) }",
+                &[],
+            ),
+            (
+                "fn f(x: &mut std::fmt::Formatter) -> Result<(), One> { x.write_str(\"a\")?; Ok(()) }",
+                &[],
+            ),
+        ],
+    );
+}
+
+/// Web servers often have one error for all others.
+#[test]
+fn any_error_goes_to_a_from_that_takes_all() {
+    let own = "struct Fault; struct Bad; trait Load { fn load(&self) -> Result<u8, Fault>; }
+        impl<E> From<E> for Fault where E: Into<anyhow::Error> { fn from(x: E) -> Fault { Fault } }
+        fn fault() -> Result<u8, Fault> { todo!() }";
+    let sure = &["sure from 2"][..];
+    let maybe = &["one of from 2"][..];
+    check(
+        own,
+        &[
+            (
+                "fn f() -> Result<(), Fault> { std::fs::read(\"a\")?; Ok(()) }",
+                sure,
+            ),
+            (
+                "fn f(x: Result<u8, Bad>) -> Result<u8, Fault> { Ok(x?) }",
+                sure,
+            ),
+            (
+                "fn f(to: &str) -> Result<(), Fault> { http::get(to)?; Ok(()) }",
+                sure,
+            ),
+            (
+                "async fn f(db: http::Client, to: &str) -> Result<(), Fault> { db.get(to).send().await?; Ok(()) }",
+                sure,
+            ),
+            // These could already have the right error.
+            (
+                "fn f() -> Result<(), Fault> { http::get(|| fault())?; Ok(()) }",
+                &["one of from 2", "sure fault 3"],
+            ),
+            ("fn f() -> Result<(), Fault> { make()?; Ok(()) }", maybe),
+            (
+                "fn f<T: Load>(x: T) -> Result<(), Fault> { x.other()?; Ok(()) }",
+                maybe,
+            ),
+            (
+                "fn f(x: &str) -> Result<(), Fault> { let y: Own = x.parse()?; Ok(()) }",
+                maybe,
+            ),
+            (
+                "fn f(x: u8) -> Result<(), Fault> { let y: Own = lib::try_from(x)?; Ok(()) }",
+                maybe,
+            ),
+            // And these do.
+            (
+                "fn f() -> Result<u8, Fault> { Ok(fault()?) }",
+                &["sure fault 3"],
+            ),
+            (
+                "fn f(x: Result<u8, Fault>) -> Result<u8, Fault> { Ok(x?) }",
+                &[],
+            ),
+            // Another error for the function.
+            (
+                "fn f() -> Result<(), Bad> { std::fs::read(\"a\")?; Ok(()) }",
+                &[],
+            ),
+        ],
+    );
+}
+
 #[test]
 fn a_text_goes_to_the_fmt_of_its_values() {
     let own = "use std::{fmt::{self, *}, sync::Arc}; struct Id; struct Other;

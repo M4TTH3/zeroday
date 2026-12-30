@@ -58,6 +58,8 @@ struct Rule<'t> {
     text: &'t [Span],
     /// The same as code. A rule such as `() => {}` has none.
     code: Vec<NodeId>,
+    /// The parts of it that can be missing, see [`optional`].
+    optional: Vec<Span>,
 }
 
 /// How a macro leaves.
@@ -92,7 +94,8 @@ impl LeavingMacros {
             let found = all.iter().filter_map(|(at, rules)| {
                 let tree = &project.file(at.file).tree;
                 let leaving = rules.iter().map(|rule| {
-                    let mut leaving = Order::leaving(project, &known, *at, &rule.code);
+                    let mut leaving =
+                        Order::leaving(project, &known, *at, &rule.code, &rule.optional);
                     if known.unread.has(at.file, rule.span) {
                         leaving.is_not_all(surely_leaves(tree, rule.text));
                     }
@@ -260,9 +263,51 @@ fn rules(tree: &Tree, definition: NodeId) -> Vec<Rule<'_>> {
             },
             text: &tokens[open + 1..number],
             code: std::iter::from_fn(|| children.next_if(is_inside)).collect(),
+            optional: optional(tree, &tokens[open + 1..number]),
         });
     }
     rules
+}
+
+/// The parts of a rule that somebody can leave out, as `$( return $x; )?` and `$( log($x); )*`.
+/// They are in order, and a part in another one is not there again.
+fn optional(tree: &Tree, code: &[Span]) -> Vec<Span> {
+    let text = |number: usize| code.get(number).map_or("", |&token| tree.text(token));
+    // Where each pair of brackets starts, and whether it has arms for a `match` in it. One of
+    // those has to fit.
+    let mut opened: Vec<(usize, bool)> = Vec::new();
+    let mut found: Vec<Span> = Vec::new();
+    for number in 0..code.len() {
+        match text(number) {
+            "=>" => {
+                if let Some((_, has_arms)) = opened.last_mut() {
+                    *has_arms = true;
+                }
+            }
+            word if is_open(word) => opened.push((number, false)),
+            word if is_close(word) => {
+                let Some((open, has_arms)) = opened.pop() else {
+                    continue;
+                };
+                let is_repeated = open > 0 && text(open - 1) == "$" && !has_arms;
+                // Between two of them can be a sign, as in `$( $x ),*`.
+                let how_often = match text(number + 1) {
+                    sign @ ("?" | "*" | "+") => sign,
+                    _ => text(number + 2),
+                };
+                if is_repeated && matches!(how_often, "?" | "*") {
+                    let part = Span {
+                        start: code[open].start,
+                        end: code[number].end,
+                    };
+                    while found.pop_if(|inner| inner.start > part.start).is_some() {}
+                    found.push(part);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// How some code surely leaves the function, if we only look at its words. This is for code that

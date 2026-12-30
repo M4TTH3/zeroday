@@ -207,9 +207,8 @@ fn is_received(project: &Project, value: Place) -> bool {
             Kind::MethodCall { .. } => return true,
             Kind::Call { .. } if library::receives(last_name(node)) => return true,
             Kind::Path { .. } => {
-                let last = file.names.variable(node).into_iter();
                 // It can be from somewhere else in each build.
-                for one in last.flat_map(|last| file.names.each_version(last)) {
+                for one in file.names.versions_of(node) {
                     let binding = file.names.created_at(one);
                     match (made_from(tree, binding), run_by(tree, binding)) {
                         (Some(value), _) => todo.push(value),

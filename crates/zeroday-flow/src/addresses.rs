@@ -3,6 +3,7 @@
 
 use zeroday_ast::{FormatPart, Gives, Kind, Literal, NodeId, Place, Project, gives, macro_name};
 
+use crate::own_routes::added_method;
 use crate::values::{last_value, value_of, values_of};
 
 /// Stands for a part of an address, or of another text, that we do not know.
@@ -203,7 +204,10 @@ fn given_by_caller(
     }
     let function = Place { node, ..at };
     let calls = project.calls();
-    let is_it = |call: &Place| calls.named_targets(project, *call).contains(&function);
+    let is_it = |call: &Place| {
+        calls.named_targets(project, *call).contains(&function)
+            || added_method(project, *call) == Some(function)
+    };
     let call = call.filter(is_it).or_else(|| {
         let callers = calls.callers(function).iter();
         let callers = callers.map(|caller| &caller.call);

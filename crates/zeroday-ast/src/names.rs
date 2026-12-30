@@ -409,6 +409,12 @@ impl Names {
         std::iter::successors(Some(variable), |&one| self.otherwise(one))
     }
 
+    /// The same for the variable that some code names. Empty if it names none.
+    pub fn versions_of(&self, code: NodeId) -> impl Iterator<Item = VariableId> + '_ {
+        let last = self.variable(code).into_iter();
+        last.flat_map(|last| self.each_version(last))
+    }
+
     /// Whether the name is only this short because of an import in the file.
     pub(crate) fn is_through_import(&self, id: NodeId) -> bool {
         self.through_import.contains(&id)

@@ -483,8 +483,7 @@ impl Needed {
                 here(&values.chain(base).collect::<Vec<_>>())
             }
             Kind::Path { .. } => {
-                let variables = file.names.variable(at.node).into_iter();
-                let variables = variables.flat_map(|one| file.names.each_version(one));
+                let variables = file.names.versions_of(at.node);
                 here(&Vec::from_iter(
                     variables.filter_map(|one| first_value(file, one)),
                 ))
@@ -766,10 +765,7 @@ fn layers_of(project: &Project, lists: &mut Lists, at: Place, variable: Variable
         let is_kept = match parent {
             Some(Kind::Block { value, .. }) => *value != Some(node),
             Some(Kind::Assign { value, target, .. }) => {
-                let target = file.names.variable(*target);
-                let mut all = target
-                    .into_iter()
-                    .flat_map(|one| file.names.each_version(one));
+                let mut all = file.names.versions_of(*target);
                 *value == node && all.any(|one| one == variable)
             }
             _ => false,

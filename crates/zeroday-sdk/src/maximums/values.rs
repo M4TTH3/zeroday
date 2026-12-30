@@ -1,15 +1,8 @@
 //! What some code says about its own value.
 
-use zeroday_ast::{Gives, Kind, gives};
+use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
 
 use crate::Code;
-
-/// The first word of methods that change what they are called on, if nobody knows the method.
-const CHANGES: &[&str] = &[
-    "add", "advance", "append", "drain", "extend", "fill", "insert", "next", "pop", "push", "read",
-    "recv", "refill", "remove", "replace", "reserve", "resize", "seek", "set", "skip", "swap",
-    "take", "truncate", "update",
-];
 
 /// Whether a method gives the number that it is called on, as `count.unwrap()` does.
 pub(super) fn gives_the_number(method: &str) -> bool {
@@ -39,13 +32,6 @@ pub(super) fn gives_another(call: Code) -> bool {
     can_change_by_name(call.name())
         || reads.iter().any(|start| call.name().starts_with(start))
         || call.sure_targets().into_iter().any(changes_it)
-}
-
-/// Whether the name of a method sounds as if it changes what it is called on. We cannot say that
-/// of all that we do not know, because most of them only look, as `file.name()` does.
-pub(super) fn can_change_by_name(method: &str) -> bool {
-    let first = method.split('_').next().unwrap_or_default();
-    CHANGES.contains(&first)
 }
 
 /// Whether some code never comes from data, such as `MAX * 2`.

@@ -3,6 +3,8 @@
 //! Those always come before the ones of a trait. So with an `impl<T> Storage for T` in the
 //! project, `map.get("x")` still goes to the `get` of the `HashMap`. Libraries give their own
 //! types the same names, such as the `Sender` of tokio, and then the methods are the same too.
+//!
+//! For methods that nobody knows, [`can_change_by_name`] guesses.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -206,6 +208,20 @@ pub fn has(ty: &str, method: &str) -> bool {
     METHODS
         .get(last)
         .is_some_and(|methods| methods.contains(method))
+}
+
+/// The first word of methods that change what they are called on, if nobody knows the method.
+const CHANGES: &[&str] = &[
+    "add", "advance", "append", "drain", "extend", "fill", "insert", "next", "pop", "push", "read",
+    "recv", "refill", "remove", "replace", "reserve", "resize", "seek", "set", "skip", "swap",
+    "take", "truncate", "update",
+];
+
+/// Whether the name of a method sounds as if it changes what it is called on. We cannot say that
+/// of all that we do not know, because most of them only look, as `file.name()` does.
+pub fn can_change_by_name(method: &str) -> bool {
+    let first = method.split('_').next().unwrap_or_default();
+    CHANGES.contains(&first)
 }
 
 #[cfg(test)]

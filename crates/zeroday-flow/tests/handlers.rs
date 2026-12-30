@@ -140,6 +140,53 @@ fn a_macro_does_not_put_everything_into_a_connection() {
     ]);
 }
 
+/// A macro that gets a variable and a block can put what the block gives into the variable.
+#[test]
+fn a_macro_can_put_a_block_into_a_variable() {
+    let with = |own: &str, call: &str| {
+        format!(
+            "{own} fn f(Json(page): Json<Page>) {{
+                let mut sql = String::new(); {call} sqlx::query(&sql); }}"
+        )
+    };
+    let puts = [
+        "while $x.is_empty() { $x = $b; }",
+        "let new = $b; $x = new;",
+        "$x += $b;",
+        "$x.0[1] = $b;",
+        "$x.push_str(&$b);",
+        "let new = $b; $x.push_str(&new);",
+        "$x.lock().unwrap().push_str(&$b);",
+        "$x.write_str(&$b);",
+        "write!($x, \"{}\", $b);",
+        "fill(&mut $x, $b);",
+        "inner!($x, $b);",
+    ];
+    let only_runs = [
+        "$b;",
+        "{ let $x = $x.get(); $b; }",
+        "if $x == 1 { $b; }",
+        "$x.run(|x| { $b; });",
+        "let old = $x.name.clone(); match $x { Some(y) => $b, _ => {} }",
+        "shown!($x, $b);",
+    ];
+    let own = |code: &str| {
+        format!(
+            "macro_rules! inner {{ ($x:ident, $b:expr) => {{ last!($x, $b) }} }}
+            macro_rules! last {{ ($x:ident, $b:expr) => {{ $x = $b; }} }}
+            macro_rules! shown {{ ($x:ident, $b:expr) => {{ show($x); $b; }} }}
+            macro_rules! own {{ ($x:ident, $b:block) => {{ {code} }} }}"
+        )
+    };
+    for code in puts {
+        all_are_found(&[&with(&own(code), "own!(sql, { page.name });")]);
+        none_are_found(&[&with(&own(code), "own!(sql, { other() });")]);
+    }
+    for code in only_runs {
+        none_are_found(&[&with(&own(code), "own!(sql, { page.name });")]);
+    }
+}
+
 #[test]
 fn types_that_are_made_from_a_request() {
     let page = "struct Page { sort: String }

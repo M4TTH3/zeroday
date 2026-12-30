@@ -268,10 +268,7 @@ fn is_used(project: &Project, code: Place, name: &str, is_method: bool) -> bool 
 /// Whether a variable is a parameter with a type such as `impl Fn(&str) -> bool`.
 pub fn holds_function(project: &Project, variable: Place) -> bool {
     let File { tree, names, .. } = project.file(variable.file);
-    let Some(last) = names.variable(variable.node) else {
-        return false;
-    };
-    let mut versions = names.each_version(last);
+    let mut versions = names.versions_of(variable.node);
     versions.any(|one| is_function_input(project, tree, names.created_at(one)))
 }
 

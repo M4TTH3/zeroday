@@ -31,6 +31,22 @@ impl<'a> ProjectCx<'a> {
     /// If a function such as `check(&invoice, id)` compares its input, each of its callers has
     /// to give it the data. Otherwise a `check(&invoice, form.id)` would count too.
     ///
+    /// That is also so for an `is_owner(&invoice, user: &User)` with `input_of_type`, because
+    /// `is_owner(&invoice, &load_user(form.id))` is about another user. A handler that nobody
+    /// calls has the visitor. But after `let user = session(&request)?`, this does not know that
+    /// it is the visitor either. If some code of a project gets the user that way, ask for both:
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind, ProjectCx, any_of};
+    ///
+    /// fn owner_checks<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     let is_input = |code: Code| matches!(code.kind(), Kind::Param { .. });
+    ///     let mut visitors = cx.find(|code| is_input(code) && code.has_type("crate::User"));
+    ///     visitors.extend(cx.calls("crate::auth::session"));
+    ///     cx.compared_with(any_of(visitors))
+    /// }
+    /// ```
+    ///
     /// It also has the calls of a function that only compares two of its inputs, such as
     /// `same(invoice.owner, user.id)`, or an `owns(&invoice, &user)?` that gives
     /// `Ok(invoice.owner == user.id)`.
@@ -157,8 +173,13 @@ impl<'a> ProjectCx<'a> {
             let taint = Taint::new().source(data.clone());
             let ways = self.taint(taint.sink(value_of(open.drain(..))));
             for way in ways.iter().filter(|way| way.guesses() == 0) {
-                sources.insert(way.source());
-                let input = input_of(way);
+                // A `user: &User` only is the visitor if each caller gives the visitor.
+                let source = way.source();
+                let is_given = is_from_callers(source);
+                if !is_given {
+                    sources.insert(source);
+                }
+                let input = input_of(way).or(is_given.then_some(source));
                 // If there is also a way without a caller, that one is enough.
                 let known = reached.entry(way.sink()).or_insert(input);
                 *known = known.and(input);
@@ -179,7 +200,9 @@ impl<'a> ProjectCx<'a> {
             .filter(|one| reached.contains_key(one))
             .collect();
         let inputs = all.into_iter();
-        let inputs = inputs.filter_map(|one| Some((one, values::inputs_of(one, &is_data)?)));
+        let known = values::Known::default();
+        let inputs =
+            inputs.filter_map(|one| Some((one, values::inputs_of(one, &is_data, &known)?)));
         let inputs: HashMap<Code, Vec<Code>> = inputs.collect();
         // Without the inputs that somebody gives other data, until none is left. This way,
         // a function that calls itself is no problem.
@@ -322,6 +345,16 @@ fn input_of<'a>(way: &Route<'a>) -> Option<Code<'a>> {
     let inputs = function.params();
     let mut steps = way.steps().iter().skip(1).rev();
     steps.find(|step| inputs.contains(step)).copied()
+}
+
+/// Whether some code is an input of a function that something in the project calls.
+fn is_from_callers(input: Code) -> bool {
+    let function = input
+        .function()
+        .filter(|_| matches!(input.kind(), Kind::Param { .. }));
+    function.is_some_and(|function| {
+        function.params().contains(&input) && !function.callers_with(Certainty::OneOfFew).is_empty()
+    })
 }
 
 /// The two values that some code compares.

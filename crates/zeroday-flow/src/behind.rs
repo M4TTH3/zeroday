@@ -39,7 +39,9 @@ pub fn has_input(project: &Project, function: Place, wanted: &str) -> bool {
     else {
         return false;
     };
-    let types = params.iter().filter_map(|&param| match *tree.kind(param) {
+    // With `#[cfg(feature = "auth")] user: User`, one build does not have it.
+    let params = params.iter().filter(|&&param| !tree.is_conditional(param));
+    let types = params.filter_map(|&param| match *tree.kind(param) {
         Kind::Param { ty, .. } => ty,
         _ => None,
     });

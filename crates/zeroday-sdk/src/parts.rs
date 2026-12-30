@@ -1,6 +1,6 @@
 //! What belongs to some code: its fields, inputs, value and body, and what its names stand for.
 
-use zeroday_ast::{Kind, NodeId, Place};
+use zeroday_ast::{Kind, NodeId, Place, Span};
 
 use crate::Code;
 
@@ -101,9 +101,35 @@ impl<'a> Code<'a> {
         code
     }
 
+    /// One step closer to the start of some code, as from `header.count` to `header`.
+    pub(crate) fn towards_start(self) -> Option<Code<'a>> {
+        let next = match *self.kind() {
+            Kind::Field { of, .. } | Kind::Index { of, .. } => of,
+            Kind::MethodCall { receiver, .. } => receiver,
+            Kind::Await { value } | Kind::Borrow { value, .. } | Kind::OrReturn { value } => value,
+            Kind::Unary { op, value } if self.text_of(op) == "*" => value,
+            _ => return None,
+        };
+        Some(self.at(next))
+    }
+
     /// Whether this is an input such as `a: &mut String` or `&mut self`.
     pub(crate) fn is_mutable_input(self) -> bool {
         matches!(self.kind(), Kind::Param { mutable: true, .. })
+    }
+
+    /// Whether a function gives something like `&mut User` or `Option<&mut User>`.
+    pub(crate) fn returns_mutable(self) -> bool {
+        let Some(result) = self.result() else {
+            return false;
+        };
+        let last = self.params().last().map(|last| last.span().end);
+        // The tree only has the `User` of a `&mut User`, so this has the text before it too.
+        let text = self.text_of(Span {
+            start: last.unwrap_or(self.span().start),
+            end: result.span().end,
+        });
+        text.contains("mut ")
     }
 
     /// Whether a pattern is for a good answer such as `Ok(x)`, or for a bad one such as `Err(x)`.

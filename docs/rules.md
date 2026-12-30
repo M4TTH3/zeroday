@@ -162,7 +162,7 @@ It knows axum with `utoipa-axum` and `aide`, actix, rocket and warp, and the usu
 | Which function or closure answers | `handlers()`. Empty if it is from a library |
 | The method and the address | `method()` and `path()`, such as `/api/users/{id}`. `pattern()` is `/api/users/{}`, to find two that are the same. It only leaves out the names, so `/{id}.json` and `/{id}.xml` stay different, and `/{id:[0-9]+}` is `/{:[0-9]+}` |
 | Whether it has an input such as `user: User` | `has_input("crate::auth::User")`. It also counts in `Extension`, `ReqData`, `Arc`, `Box`, `Rc` and tuples. Not in others such as `Option<User>` or `Json<User>`, because that can be anybody |
-| Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")`. Not if it is only data, as in `Extension(auth)`, or if it can be left out, as in `auth.unless("/open")` |
+| Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")`. Not if it is only data, as in `Extension(auth)`, if it can be left out, as in `auth.unless("/open")`, or if a function of yours gets it as an input |
 | Everything around it, such as a layer, a guard or the state | `layers()`, from the inside to the outside |
 | Whether two are in the same server | `server()` |
 
@@ -172,10 +172,10 @@ If it cannot know something, it says so, and a rule should not count that as goo
 
 - `path()` has a `{?}` for each part that it does not know, and `/*` for everything below an address. The `{?}` is also in the texts of `possible_texts()`, and a rule can compare with it as `UNKNOWN`.
 - `method()` can be `Any`, or `Unknown`. `only_reads()` is `false` for both.
-- `possible_layers()` has what is only sometimes there, such as a layer in an `if`, but at most 100. `is_behind` does not count those.
+- `possible_layers()` has what is only sometimes there, such as a layer in an `if`, but at most 100. If a method of yours adds the route and zeroday cannot tell what else it does, the call of that method is in there too. `is_behind` does not count those.
 - `is_served()` is `false` if it does not see where the server starts. Then there can be more in front of the address, and more layers.
 
-It does not find a server that a macro of a library makes, or one with a router of your own.
+It does not find a server that a macro of a library makes. A router of your own is found if a method such as `app.get("/a", load)`, with the address first, stores the function or gives it to a router of a library.
 
 ## Follow data
 

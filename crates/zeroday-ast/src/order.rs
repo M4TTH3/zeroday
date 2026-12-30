@@ -126,14 +126,17 @@ impl Order {
     }
 
     /// How a rule of a `macro_rules` can leave the code that uses it. This is what it turns into,
-    /// and `macros` are the others that we already know.
+    /// and `macros` are the others that we already know. What is in `optional` does not have to be
+    /// there, as in `$( return $x; )?`. These parts are in order, and none is in another one.
     pub(crate) fn leaving(
         project: &Project,
         macros: &LeavingMacros,
         definition: Place,
         rule: &[NodeId],
+        optional: &[Span],
     ) -> Leaving {
         let mut builder = Builder::new(project, macros, definition);
+        builder.optional = optional;
         builder.plan(rule.iter().copied().map(Todo::Visit).collect());
         builder.work();
         let mut exits: Vec<ExitKind> = builder.exits.iter().map(|&(.., kind)| kind).collect();
@@ -452,6 +455,8 @@ struct Builder<'a> {
     returned: HashSet<NodeId>,
     /// Whether there is a `break` or `continue` for a loop that is not in here.
     leaves_loop: bool,
+    /// See [`Order::leaving`].
+    optional: &'a [Span],
     /// The points that lead to the next one. Empty after a `return`.
     current: Vec<u32>,
     saved: Vec<Vec<u32>>,
@@ -481,6 +486,7 @@ impl<'a> Builder<'a> {
             todo: Vec::new(),
             returned: HashSet::new(),
             leaves_loop: false,
+            optional: &[],
         }
     }
 
@@ -678,10 +684,19 @@ impl<'a> Builder<'a> {
     fn visit(&mut self, node: NodeId) {
         // With `#[cfg(unix)]`, it can be missing. An arm is not, see `choice`.
         let is_arm = matches!(self.tree.kind(node), Kind::Arm { .. });
-        match self.tree.is_conditional(node) && !is_arm {
+        match self.tree.is_conditional(node) && !is_arm || self.is_optional(node) {
             true => self.plan(vec![Todo::Save, Todo::Always(node), Todo::Meet]),
             false => self.visit_always(node),
         }
+    }
+
+    fn is_optional(&self, node: NodeId) -> bool {
+        let span = self.tree.node(node).span;
+        let count = self
+            .optional
+            .partition_point(|part| part.start <= span.start);
+        let last = self.optional[..count].last();
+        last.is_some_and(|part| span.end <= part.end)
     }
 
     fn visit_always(&mut self, node: NodeId) {

@@ -217,14 +217,37 @@ impl Search<'_> {
     }
 
     /// The `from` that turns an error into the one of the function. Only if we know both, or
-    /// each `?` of a program could go to it.
+    /// each `?` of a program could go to it. One that takes any error needs no type for that, but
+    /// it does not run if the error already is the right one.
     fn of_question_mark(&self, at: Place, value: Place) -> Option<Implicit> {
         let to = std_types::error_of(&self.result_around(at)?)?;
         if self.of_trait(&to, "From", "from").is_empty() {
             return None;
         }
-        let from = std_types::error_of(&self.value(value)?)?;
-        self.converted(Some(from), &to, "From", "from")
+        let from = self.value(value).and_then(|ty| std_types::error_of(&ty));
+        if from.is_some() {
+            return self.converted(from, &to, "From", "from");
+        }
+        let way = self.only_for_any_error(&to)?;
+        Some(Implicit {
+            calls: vec![vec![way]],
+            is_unsure: !self.has_error_of_library(value),
+        })
+    }
+
+    /// The `from` in `impl<E: Into<Other>> From<E> for Fault`, if there is no other one.
+    fn only_for_any_error(&self, to: &Type) -> Option<Place> {
+        let [way] = self.of_trait(to, "From", "from")[..] else {
+            return None;
+        };
+        let Kind::Function { params, .. } = self.project.file(way.file).tree.kind(way.node) else {
+            return None;
+        };
+        let input = self.value(Place {
+            node: *params.first()?,
+            ..way
+        })?;
+        input.parameter().map(|_| way)
     }
 
     /// The `fmt` for a value. An `Arc<User>` shows the `User`.

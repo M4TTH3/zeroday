@@ -51,7 +51,7 @@ const AUTH: &str = "pub struct User; pub async fn require_login(r: Request, next
     pub async fn log(r: Request, next: Next) -> Response { next.run(r).await }
     pub fn protect(app: Router<App>) -> Router<App> { app.route_layer(axum::middleware::from_fn(require_login)) }";
 
-const USERS: &str = "use axum::{Router, extract::*, routing::{get, post, delete}}; use crate::auth::{self, *};
+const USERS: &str = "use axum::{Router, extract::*, routing::{self, get, post, delete}}; use crate::auth::{self, *};
     pub async fn list() {} pub async fn add(Json(user): Json<New>) {} pub async fn remove(user: User, Path(id): Path<u64>) {}
     pub async fn maybe(user: Option<User>) {} pub async fn sent(Json(user): Json<User>) {}
     pub async fn known(Extension(user): Extension<User>) {} pub async fn both(user: Result<User, Error>, other: &User) {}";
@@ -115,6 +115,24 @@ fn what_changes_something_needs_a_login() {
             0,
             r#"pub fn router() -> Router { auth::protect(Router::new().route("/", post(add))) }"#,
         ),
+        // So does one of your methods.
+        (
+            0,
+            r#"trait Verbs { fn post<H>(self, path: &str, run: H) -> Self; }
+               impl Verbs for Router { fn post<H>(self, path: &str, run: H) -> Self { self.route(path, routing::post(run).layer(axum::middleware::from_fn(require_login))) } }
+               pub fn router() -> Router { Router::new().post("/a", add).post("/b", add) }"#,
+        ),
+        (
+            1,
+            r#"struct App(Router); impl App { fn post<H>(self, path: &str, run: H) -> Self { Self(self.0.route(path, routing::post(run))) } }
+               pub fn router() -> Router { App(Router::new()).post("/a", add).0 }"#,
+        ),
+        // This one sends something.
+        (
+            0,
+            r#"struct Client(Http); impl Client { fn post<F>(&self, path: &str, done: F) { self.0.send(path, done) } }
+               pub fn router() -> Router { let c = Client::new(); c.post("/a", add); Router::new() }"#,
+        ),
         // It is around everything that is nested or merged.
         (
             0,
@@ -176,6 +194,7 @@ fn inputs_with_a_login() {
         "user: Extension<Arc<User>>",
         "user: web::ReqData<User>",
         "(user, new): (User, Json<New>)",
+        "#[cfg(test)] id: Id, user: User",
     ] {
         assert!(is_login(types), "{types}");
     }
@@ -183,6 +202,8 @@ fn inputs_with_a_login() {
         "",
         "user: Option<User>",
         "user: Result<User, Error>",
+        "#[cfg(feature = \"auth\")] user: User",
+        "id: Id, #[cfg(not(test))] Extension(user): Extension<User>",
         "Json(user): Json<User>",
         "ValidJson(user): ValidJson<User>",
         "State(users): State<Repo<User>>",

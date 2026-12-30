@@ -110,8 +110,7 @@ fn is_any_error(pattern: Code) -> bool {
 /// What a variable was made from. If there is one for each system, all of them have to do.
 pub(super) fn about_variable(variable: Code, says: Says) -> Needs {
     let names = &variable.source().names;
-    let last = names.variable(variable.place.node).into_iter();
-    let all = last.flat_map(|last| names.each_version(last));
+    let all = names.versions_of(variable.place.node);
     let all = all.map(|one| made_from(variable.at(names.created_at(one)), says));
     match all.collect::<Option<Vec<_>>>() {
         Some(all) if !all.is_empty() => Needs::All(all),

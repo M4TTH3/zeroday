@@ -155,7 +155,7 @@ fn a_future_has_a_type_of_its_own() {
             ("load().map(|it| it.is_ok())", "std::future::Future<bool>"),
             (
                 "tokio::fs::File::open(text)",
-                "std::future::Future<Result<tokio::fs::File, (error)>>",
+                "std::future::Future<Result<tokio::fs::File, std::io::Error>>",
             ),
             // And after.
             ("load().await", "Result<crate::User, Bad>"),
@@ -1176,6 +1176,7 @@ fn numbers_have_types() {
             ("f64::round(a)", "f64"),
             ("10_f64.powi(3)", "f64"),
             ("a.to_bits()", "u64"),
+            ("let half = 0.5; half.to_bits()", "-"),
             ("a.sin_cos().1", "f64"),
             ("a.is_nan()", "bool"),
             ("n.pow(2)", "u64"),
@@ -1247,9 +1248,9 @@ fn what_formats_has_types() {
             ("g.debug_list().entry(1).entry(2)", "std::fmt::DebugList"),
             (
                 "let mut f = f.debug_tuple(\"X\"); f.field(1); f.finish()",
-                "Result<(tuple), (error)>",
+                "Result<(tuple), std::fmt::Error>",
             ),
-            ("f.write_str(\"x\")", "Result<(tuple), (error)>"),
+            ("f.write_str(\"x\")", "Result<(tuple), std::fmt::Error>"),
             ("f.alternate()", "bool"),
             ("f.width()", "Option<usize>"),
             ("own.field()", "u8"),
@@ -1296,7 +1297,7 @@ fn reading_and_writing_have_types() {
             ("later.read(buf).await?", "usize"),
             (
                 "soon.read(buf)",
-                "std::future::Future<Result<usize, (error)>>",
+                "std::future::Future<Result<usize, std::io::Error>>",
             ),
             // These are something else.
             ("load.read()", "crate::Db"),
@@ -1310,6 +1311,20 @@ fn reading_and_writing_have_types() {
                 "std::sync::RwLockReadGuard<crate::Db>",
             ),
             ("vec![1_u8].iter().take(5)", "Iterator<u8>"),
+        ],
+    );
+    let start = "use std::fs; mod own { pub mod fs { pub fn read(x: u8) -> u8 { x } } } fn f() {";
+    check(
+        start,
+        &[
+            ("fs::read(\"a\")", "Result<Vec<u8>, std::io::Error>"),
+            ("fs::read_to_string(\"a\").unwrap()", "String"),
+            (
+                "tokio::fs::write(\"a\", x).await",
+                "Result<(tuple), std::io::Error>",
+            ),
+            ("own::fs::read(1)", "u8"),
+            ("other::fs::read(1)", "-"),
         ],
     );
     let start = "use std::io::prelude::*; struct Db; trait Load { fn read(&self) -> Db; }

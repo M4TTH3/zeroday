@@ -1377,7 +1377,7 @@ impl<'a> Sites<'a> {
 
     /// Whether this is something like `with_db! { conn: { conn.load(id) } }`, a macro that gets
     /// one variable and blocks. We read the blocks right where they are, so we see how they
-    /// change the variable. What they give is not for it.
+    /// change the variable. What they give is not for it, unless the macro says so.
     fn only_runs_blocks(&self, node: NodeId) -> bool {
         let File { tree, names, .. } = self.file();
         let Kind::Macro { args, .. } = tree.kind(node) else {
@@ -1392,7 +1392,8 @@ impl<'a> Sites<'a> {
         let mut others = others.into_iter().filter(|&&arg| !is_word(arg));
         let first = others.next();
         let is_variable = first.is_none_or(|&arg| names.variable(arg).is_some());
-        !blocks.is_empty() && is_variable && others.next().is_none()
+        let is_this = !blocks.is_empty() && is_variable && others.next().is_none();
+        is_this && !self.project.macro_inputs(self.place(node)).are_mixed
     }
 
     /// See [`Site::emptied`].

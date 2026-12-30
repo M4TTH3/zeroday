@@ -294,6 +294,58 @@ fn an_own_macro_can_leave_the_function() {
             "own!(c); b();",
             "own b | end return",
         ),
+        // `$( .. )?` and `$( .. )*` can be empty.
+        (
+            "($x:expr $(, $r:expr)?) => { log($x); $( return $r; )? }",
+            "own!(1); b();",
+            "own b | end return",
+        ),
+        (
+            "($x:expr $(, $r:expr)*) => {{ $( log($x); return Err($r); )* }}",
+            "own!(1); b();",
+            "own b | end error",
+        ),
+        (
+            "($($r:expr),*) => { $( { log($r); return $r } );* }",
+            "own!(1); b();",
+            "own b | end return",
+        ),
+        (
+            "($($x:expr, $($r:expr)?)+) => { $( log($x); $( return $r; )? )+ }",
+            "own!(1); b();",
+            "own b | end return",
+        ),
+        (
+            "($($x:expr, $($r:expr)?)*) => { $( $( return $r; )? log($x); )* $( log($x); )* }",
+            "own!(1); b();",
+            "own b | end return",
+        ),
+        (
+            "($($r:expr)?) => { $( panic!($r); )? }",
+            "own!(1); b();",
+            "own b | end panic",
+        ),
+        // This one is always there.
+        (
+            "($($r:expr),+) => { $( return $r; )+ }",
+            "own!(1); b();",
+            "own | return",
+        ),
+        (
+            "($r:expr $(, $x:expr)*) => { $( log($x); )* return $r; }",
+            "own!(1); b();",
+            "own | return",
+        ),
+        (
+            "($r:expr $(, $x:expr)?) => { return $r $(.with($x))?; }",
+            "own!(1); b();",
+            "own | return",
+        ),
+        (
+            "($x:expr, $($p:pat, $r:expr),*) => { match $x { $( $p => return $r, )* } }",
+            "own!(1, 2, 3); b();",
+            "own | return",
+        ),
         // With other macros.
         (
             "($x:expr) => { inner!($x) }",

@@ -135,8 +135,7 @@ fn closures_named_in(project: &Project, code: Place) -> Vec<(Place, Place)> {
     let paths = paths.filter(|&node| matches!(tree.kind(node), Kind::Path { .. }));
     // It can be another one in each build.
     let each = paths.flat_map(|node| {
-        let variables = file.names.variable(node).into_iter();
-        let variables = variables.flat_map(|variable| file.names.each_version(variable));
+        let variables = file.names.versions_of(node);
         variables.map(move |variable| (node, file.names.created_at(variable)))
     });
     let names = each.filter_map(|(node, created)| {

@@ -128,7 +128,7 @@ impl<'a> Parts<'a> {
                     is_cut,
                 });
             }
-            let next = inner(at)?;
+            let next = at.towards_start()?;
             let is_part = match *at.kind() {
                 Kind::MethodCall { .. } if gives_the_same(at) => false,
                 Kind::MethodCall { .. } if at.name().ends_with("_mut") || gives_another(at) => {
@@ -195,18 +195,6 @@ fn owners_in<'a>(inputs: &[Code<'a>]) -> Option<Vec<Owner<'a>>> {
 /// The variable at the start of some code, such as the `header` in `header.names[0]`. If there is
 /// none, this is what else it starts with.
 pub(super) fn start(code: Code) -> Code {
-    let all = std::iter::successors(Some(code), |&code| inner(code));
+    let all = std::iter::successors(Some(code), |code| code.towards_start());
     all.last().unwrap_or(code)
-}
-
-/// One step closer to the start of some code, as from `header.count` to `header`.
-pub(super) fn inner(code: Code) -> Option<Code> {
-    let next = match *code.kind() {
-        Kind::Field { of, .. } | Kind::Index { of, .. } => of,
-        Kind::MethodCall { receiver, .. } => receiver,
-        Kind::Await { value } | Kind::Borrow { value, .. } | Kind::OrReturn { value } => value,
-        Kind::Unary { op, value } if code.text_of(op) == "*" => value,
-        _ => return None,
-    };
-    Some(code.at(next))
 }

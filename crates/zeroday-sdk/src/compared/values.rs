@@ -5,10 +5,11 @@
 //! that it can come from. If it does not understand a step, the answer is no, which only gives
 //! one report more.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{ExitKind, Gives, NodeId, VariableId, gives};
+use zeroday_ast::{ExitKind, Gives, NodeId, VariableId, can_change_by_name, gives, only_looks};
 
 use crate::{Code, Kind};
 
@@ -20,6 +21,24 @@ const MAX_STEPS: usize = 500;
 const ONLY_LOOK: [&str; 9] = [
     "cmp", "contains", "eq", "get", "is_empty", "iter", "len", "ne", "trim",
 ];
+
+/// What we know about the variables, so that nobody has to look for it again each time.
+#[derive(Default)]
+pub(super) struct Known<'a> {
+    changes: RefCell<HashMap<Code<'a>, Rc<Vec<Change<'a>>>>>,
+    /// For each function, the names that are in a macro in a way that we cannot read.
+    unread: RefCell<HashMap<Code<'a>, Rc<HashSet<&'a str>>>>,
+}
+
+/// What code writes into a variable.
+struct Change<'a> {
+    /// Where the variable is in that code. `None` for a macro that we cannot read.
+    at: Option<Code<'a>>,
+    /// The `["user", "id"]` of `cx.user.id = 3`.
+    written: Vec<&'a str>,
+    /// `None` if we do not know what it is.
+    value: Option<Code<'a>>,
+}
 
 /// One of the values that something can be.
 #[derive(Clone)]
@@ -54,7 +73,7 @@ impl<'a> Step<'a> {
         Step {
             code,
             parts: Vec::new(),
-            call: self.call.clone(),
+            ..self.clone()
         }
     }
 
@@ -83,6 +102,7 @@ impl<'a> Step<'a> {
 pub(super) fn inputs_of<'a>(
     code: Code<'a>,
     is_data: &dyn Fn(Code<'a>) -> bool,
+    known: &Known<'a>,
 ) -> Option<Vec<Code<'a>>> {
     let mut inputs = Vec::new();
     let mut seen = HashSet::new();
@@ -117,13 +137,13 @@ pub(super) fn inputs_of<'a>(
             }
             continue;
         }
-        todo.extend(before(&step)?);
+        todo.extend(before(&step, known)?);
     }
     Some(inputs)
 }
 
 /// The values that a value can be, one step before. `None` if we do not know.
-fn before<'a>(step: &Step<'a>) -> Option<Vec<Step<'a>>> {
+fn before<'a>(step: &Step<'a>, known: &Known<'a>) -> Option<Vec<Step<'a>>> {
     let code = step.code;
     let each = |nodes: &[NodeId]| Some(nodes.iter().map(|&node| step.at(node)).collect());
     match *code.kind() {
@@ -132,13 +152,13 @@ fn before<'a>(step: &Step<'a>) -> Option<Vec<Step<'a>>> {
         | Kind::OrReturn { value }
         | Kind::Await { value }
         | Kind::Unary { value, .. }
-        | Kind::Async { body: value }
         | Kind::Repeat { item: value, .. }
         | Kind::Block {
             label: None,
             value: Some(value),
             ..
         } if !code.source().tree.is_conditional(value) => each(&[value]),
+        Kind::Async { .. } => exits_of(step, code),
         Kind::Field { of, name } => {
             let mut step = step.at(of);
             step.parts.push(code.text_of(name));
@@ -185,7 +205,7 @@ fn before<'a>(step: &Step<'a>) -> Option<Vec<Step<'a>>> {
             _ => None,
         },
         Kind::Call { .. } | Kind::MethodCall { .. } => given_by(step),
-        Kind::Path { .. } => in_variable(step),
+        Kind::Path { .. } => in_variable(step, known),
         _ => None,
     }
 }
@@ -265,6 +285,7 @@ fn given_by<'a>(step: &Step<'a>) -> Option<Vec<Step<'a>>> {
         ("and_then" | "filter_map" | "flat_map" | "map" | "then", 1) if on.is_some() => given(0),
         ("filter" | "find", 1) if on.is_some() => same(),
         (name, _) if gives(name) == Some(Gives::Around) => same(),
+        ("err" | "expect_err" | "into_err" | "unwrap_err" | "unwrap_err_unchecked", _) => None,
         // The default is something else, and who knows what other closures do.
         (name, _) if gives(name) == Some(Gives::InsideOr) => None,
         _ if args
@@ -292,31 +313,62 @@ fn exits_of<'a>(step: &Step<'a>, function: Code<'a>) -> Option<Vec<Step<'a>>> {
     Some(all)
 }
 
-/// For the `x` in `user.groups.iter().any(|x| ..)`, the call it is from.
+/// For the `x` in `user.groups.iter().any(|x| ..)`, the call it is from. `None` for an error, as
+/// in `load().unwrap_or_else(|x| ..)`.
 fn given_to_closure(param: Code<'_>) -> Option<Code<'_>> {
     let closure = param.parent()?;
     let call = closure.parent()?;
+    let gets_the_error = match call.name() {
+        "inspect_err" | "is_err_and" | "map_err" | "or_else" | "unwrap_or_else" => true,
+        "map_or_else" => call.args().first() == Some(&closure),
+        _ => false,
+    };
+    if gets_the_error {
+        return None;
+    }
     let is_one = matches!(closure.kind(), Kind::Closure { params, .. } if params.len() == 1);
     let is_own = !call.possible_bodies().unwrap_or_default().is_empty();
     call.receiver().filter(|_| is_one && !is_own)
 }
 
 /// What can be in a variable. There can be one for each system.
-fn in_variable<'a>(step: &Step<'a>) -> Option<Vec<Step<'a>>> {
+fn in_variable<'a>(step: &Step<'a>, known: &Known<'a>) -> Option<Vec<Step<'a>>> {
     let names = &step.code.source().names;
     let last = names.variable(step.code.place.node)?;
     let mut all = Vec::new();
     for variable in names.each_version(last) {
         let binding = step.code.at(names.created_at(variable));
-        let changes = changed_to(step, variable, binding)?;
-        let first = created_from(step, binding)?;
-        if first.is_none() && changes.is_empty() {
+        let changes = changed_to(step, &known.changes_of(variable, binding))?;
+        let mut is_empty = changes.is_empty();
+        all.extend(changes);
+        for binding in in_each_option(binding) {
+            let first = created_from(step, binding)?;
+            is_empty &= first.is_none();
+            all.extend(first);
+        }
+        if is_empty {
             return None;
         }
-        all.extend(changes);
-        all.extend(first);
     }
     Some(all)
+}
+
+/// In `Ok(id) | Other(id)`, both of them are the same variable.
+fn in_each_option(binding: Code<'_>) -> Vec<Code<'_>> {
+    let is_pattern = |code: &Code| {
+        matches!(
+            code.kind(),
+            Kind::AnyOf { .. } | Kind::Binding { .. } | Kind::Named { .. } | Kind::Pattern { .. }
+        )
+    };
+    let around = binding.around().take_while(is_pattern);
+    let options = around.filter(|code| matches!(code.kind(), Kind::AnyOf { .. }));
+    let Some(all) = options.last() else {
+        return vec![binding];
+    };
+    let is_same =
+        |code: &Code| matches!(code.kind(), Kind::Binding { .. }) && code.name() == binding.name();
+    all.inside().filter(is_same).collect()
 }
 
 /// The value that a pattern takes a variable from, or the input that it is in. `Some(None)` for
@@ -329,6 +381,8 @@ fn created_from<'a>(step: &Step<'a>, binding: Code<'a>) -> Option<Option<Step<'a
         match *around.kind() {
             Kind::Named { name, .. } => step.parts.push(around.text_of(name)),
             Kind::Pattern { .. } if around.is_for_good() == Some(true) => {}
+            // We do not look for what is in an error.
+            Kind::Pattern { .. } if around.is_for_good() == Some(false) => return None,
             Kind::Pattern { path, ref parts } => {
                 let has_names = path.is_some() && around.text().ends_with('}');
                 let place = parts.iter().position(|&part| code(part) == last)?;
@@ -359,78 +413,172 @@ fn created_from<'a>(step: &Step<'a>, binding: Code<'a>) -> Option<Option<Step<'a
 /// The names of the fields of a tuple.
 const NUMBERS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 
-/// What code writes into a variable, or into the part of it that we read. `None` if something
-/// else can change it.
-fn changed_to<'a>(
-    step: &Step<'a>,
-    variable: VariableId,
-    binding: Code<'a>,
-) -> Option<Vec<Step<'a>>> {
-    let is_borrowed = binding.parent().is_some_and(Code::is_mutable_input);
-    let is_mutable = is_borrowed || matches!(binding.kind(), Kind::Binding { mutable: true, .. });
+/// What code writes into the part of a variable that we read. `None` if something else can
+/// change it.
+fn changed_to<'a>(step: &Step<'a>, changes: &[Change<'a>]) -> Option<Vec<Step<'a>>> {
+    if changes.len() > MAX_STEPS {
+        return None;
+    }
     let mut found = Vec::new();
-    for &one in step.code.source().names.uses_of(variable) {
-        let mut at = step.code.at(one);
-        if !matches!(at.kind(), Kind::Path { .. }) {
+    for change in changes {
+        // For the `user` in `rename(&mut user).id` and `let same = &mut user;`, we look at what
+        // `rename` writes, and at what somebody does with `same`, when we go through them.
+        let is_itself = change.at == Some(step.code);
+        let mut both = change.written.iter().zip(step.parts.iter().rev());
+        if is_itself || both.any(|(written, read)| written != read) {
             continue;
         }
-        // The `["user", "id"]` of `cx.user.id = 3`.
-        let mut written = Vec::new();
-        while let Some(around) = at.parent() {
-            match *around.kind() {
-                Kind::Field { name, .. } => written.push(around.text_of(name)),
-                Kind::Index { of, .. } if around.at(of) == at => {}
-                Kind::Unary { op, .. } if around.text_of(op) == "*" => {}
-                _ => break,
-            }
-            at = around;
-        }
-        let (Some(by), read) = (at.parent(), step.parts.iter().rev()) else {
-            continue;
-        };
-        if written
-            .iter()
-            .zip(read)
-            .any(|(written, read)| written != read)
-        {
-            continue;
-        }
-        match *by.kind() {
-            Kind::Assign { target, value, .. } if by.at(target) == at => {
-                let mut step = step.to(by.at(value));
-                let left = step.parts.len().saturating_sub(written.len());
-                step.parts.truncate(left);
-                found.push(step);
-            }
-            // `(owner, count) = load()`
-            Kind::List { .. } if matches!(by.parent()?.kind(), Kind::Assign { target, .. } if by.at(*target) == by) =>
-            {
-                return None;
-            }
-            Kind::Borrow { mutable: true, .. } => return None,
-            // A `fill(user)` can change a `user: &mut User`.
-            Kind::Call { ref args, .. } | Kind::MethodCall { ref args, .. }
-                if is_borrowed && written.is_empty() && args.contains(&at.place.node) =>
-            {
-                return None;
-            }
-            Kind::MethodCall { receiver, .. } if by.at(receiver) == at => {
-                let bodies = by.possible_bodies().unwrap_or_default();
-                let changes = |function: &Code| {
-                    let first = function.params().first().map(|first| first.text());
-                    first.is_some_and(|first| first.contains('&') && first.contains("mut "))
-                };
-                let is_harmless = |name| gives(name).is_some() || ONLY_LOOK.contains(&name);
-                let can_change = match bodies.is_empty() {
-                    true => by.name().ends_with("_mut") || is_mutable && !is_harmless(by.name()),
-                    false => bodies.iter().any(changes),
-                };
-                if can_change {
-                    return None;
-                }
-            }
-            _ => {}
-        }
+        let mut step = step.to(change.value?);
+        let left = step.parts.len().saturating_sub(change.written.len());
+        step.parts.truncate(left);
+        found.push(step);
     }
     Some(found)
+}
+
+impl<'a> Known<'a> {
+    /// Everything that can change a variable.
+    fn changes_of(&self, variable: VariableId, binding: Code<'a>) -> Rc<Vec<Change<'a>>> {
+        if let Some(known) = self.changes.borrow().get(&binding) {
+            return known.clone();
+        }
+        let uses = binding.source().names.uses_of(variable).iter();
+        let uses = uses.map(|&one| binding.at(one));
+        let uses = uses.filter(|one| matches!(one.kind(), Kind::Path { .. }));
+        let uses: Vec<Code> = uses.collect();
+        // It is the same variable each time, so one use is enough.
+        let is_borrowed = uses.first().is_some_and(|one| one.is_mutable_reference());
+        let is_fixed = is_fixed_input(binding);
+        let is_mutable =
+            is_borrowed || matches!(binding.kind(), Kind::Binding { mutable: true, .. });
+        let is_late = matches!(
+            binding.parent().map(Code::kind),
+            Some(Kind::Let { value: None, .. })
+        );
+        let mut found: Vec<Change> = uses
+            .into_iter()
+            .filter_map(|one| change_by(one, is_borrowed, is_mutable || is_late, is_fixed))
+            .collect();
+        let is_unread = (is_mutable || is_late)
+            && binding
+                .function()
+                .is_some_and(|function| self.unread_in(function).contains(binding.name()));
+        if is_unread {
+            found.push(Change {
+                at: None,
+                written: Vec::new(),
+                value: None,
+            });
+        }
+        let found = Rc::new(found);
+        self.changes.borrow_mut().insert(binding, found.clone());
+        found
+    }
+
+    /// See [`Known::unread`].
+    fn unread_in(&self, function: Code<'a>) -> Rc<HashSet<&'a str>> {
+        if let Some(known) = self.unread.borrow().get(&function) {
+            return known.clone();
+        }
+        let mut found = HashSet::new();
+        for code in function.inside().filter(|&code| can_write(code)) {
+            let paths = code.inside();
+            let paths = paths.filter(|path| matches!(path.kind(), Kind::Path { .. }));
+            let read: HashSet<usize> = paths.map(|path| path.range().start).collect();
+            let words = code.source().tree.tokens(code.span()).iter();
+            let words = words.filter(|word| !read.contains(&(word.start as usize)));
+            found.extend(words.map(|&word| code.text_of(word)));
+        }
+        let found = Rc::new(found);
+        self.unread.borrow_mut().insert(function, found.clone());
+        found
+    }
+}
+
+/// Whether some code is a macro that can write into a variable, as `set!(name, 3)` and
+/// `write!(name, "3")` do.
+fn can_write(code: Code) -> bool {
+    let is_macro = matches!(code.kind(), Kind::Macro { .. });
+    is_macro && !code.library_macro().is_some_and(only_looks)
+}
+
+/// Whether this is an input such as `user: User`, which nobody can change. The type of a variable
+/// or of the input of a closure can still be a `&mut User`.
+fn is_fixed_input(binding: Code) -> bool {
+    let mut around = binding.around();
+    let input = around.find(|code| matches!(code.kind(), Kind::Param { .. }));
+    let is_function = |code: Code| matches!(code.kind(), Kind::Function { .. });
+    input.is_some_and(|input| {
+        input.parent().is_some_and(is_function) && !input.text().contains("mut ")
+    })
+}
+
+/// What the code around a use of a variable writes into it. `is_borrowed` is for a
+/// `user: &mut User`, and `is_fixed` for one that nobody can change.
+fn change_by(
+    used: Code<'_>,
+    is_borrowed: bool,
+    is_mutable: bool,
+    is_fixed: bool,
+) -> Option<Change<'_>> {
+    let mut at = used;
+    let mut written = Vec::new();
+    while let Some(around) = at.parent() {
+        match *around.kind() {
+            Kind::Field { name, .. } => written.push(around.text_of(name)),
+            Kind::Index { of, .. } if around.at(of) == at => {}
+            Kind::Unary { op, .. } if around.text_of(op) == "*" => {}
+            _ => break,
+        }
+        at = around;
+    }
+    let by = at.parent()?;
+    let is_target = |code: Code, value: Code| matches!(code.kind(), Kind::Assign { target, .. } if code.at(*target) == value);
+    let mut value = None;
+    let is_change = match *by.kind() {
+        Kind::Assign { value: new, .. } if is_target(by, at) => {
+            value = Some(by.at(new));
+            true
+        }
+        // `(owner, count) = load()`
+        Kind::List { .. } => by.parent().is_some_and(|around| is_target(around, by)),
+        Kind::Borrow { mutable, .. } => mutable,
+        Kind::Macro { .. } => is_mutable && can_write(by),
+        Kind::Call { ref args, .. } | Kind::MethodCall { ref args, .. }
+            if args.contains(&at.place.node) =>
+        {
+            let functions = by.possible_bodies().unwrap_or_default();
+            // Somebody who gets a `user: &mut User` can change it, but not if they only want a
+            // `&User`. They can also get it as a `T`.
+            let is_given = is_borrowed && at == used;
+            let takes_it = |&function: &Code| {
+                let mut pairs = by.args_for(function).into_iter();
+                pairs.any(|(input, given)| {
+                    let only_looks = input.text().contains('&');
+                    given == at && (input.is_mutable_input() || is_given && !only_looks)
+                })
+            };
+            functions.iter().any(takes_it) || functions.is_empty() && is_given
+        }
+        Kind::MethodCall { receiver, .. } if by.at(receiver) == at => {
+            let bodies = by.possible_bodies().unwrap_or_default();
+            let changes = |function: &Code| {
+                let first = function.params().first().map(|first| first.text());
+                first.is_some_and(|first| first.contains('&') && first.contains("mut "))
+            };
+            let name = by.name();
+            let is_harmless = gives(name).is_some() || ONLY_LOOK.contains(&name);
+            match bodies.is_empty() {
+                true if name.ends_with("_mut") => true,
+                true => !is_harmless && (is_mutable || !is_fixed && can_change_by_name(name)),
+                false => bodies.iter().any(changes),
+            }
+        }
+        _ => false,
+    };
+    is_change.then_some(Change {
+        at: Some(used),
+        written,
+        value,
+    })
 }

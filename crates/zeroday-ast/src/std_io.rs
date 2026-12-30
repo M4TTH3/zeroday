@@ -1,6 +1,6 @@
 //! What the methods of `std::fmt`, `std::io` and `std::process` give, and the same for `tokio`.
 
-use crate::std_types::{can_fail, future, option};
+use crate::std_types::{future, option};
 use crate::ty::{LIST, TUPLE, Type};
 
 /// Where something is that somebody can read or write.
@@ -60,6 +60,13 @@ pub fn from_prelude(name: &str) -> Option<String> {
     matches!(last, "BufRead" | "Read" | "Seek" | "Write").then(|| format!("std::io::{last}"))
 }
 
+/// The error of everything in `std::fs`, `std::io`, `std::net` and `std::process`.
+pub const ERROR: &str = "std::io::Error";
+
+pub fn can_fail(value: Type) -> Type {
+    Type::new("Result", vec![value, Type::plain(ERROR)])
+}
+
 fn unit() -> Type {
     Type::new(TUPLE, Vec::new())
 }
@@ -106,7 +113,10 @@ fn of_format(last: &str, method: &str) -> Option<Type> {
         "debug_tuple" => "DebugTuple",
         _ => "",
     };
-    let done = || Some(can_fail(unit()));
+    let done = || {
+        let error = Type::plain("std::fmt::Error");
+        Some(Type::new("Result", vec![unit(), error]))
+    };
     match (last, method) {
         ("Formatter", _) if !helper.is_empty() => Some(Type::plain(&format!("std::fmt::{helper}"))),
         ("Formatter", "pad" | "pad_integral" | "write_fmt" | "write_str") => done(),
@@ -202,7 +212,28 @@ fn of_part(last: &str, owner: &Type, method: &str, is_async: bool) -> Option<Typ
     }
 }
 
-/// What a function such as `std::io::stdin` gives.
+/// What a function of `std::fs` or `tokio::fs` gives. They have the same names.
+fn of_files(name: &str) -> Option<Type> {
+    let (library, function) = name.split_once("::fs::")?;
+    let given = match function {
+        "canonicalize" | "read_link" => Type::plain("std::path::PathBuf"),
+        "copy" => number("u64"),
+        "create_dir" | "create_dir_all" | "hard_link" | "remove_dir" | "remove_dir_all"
+        | "remove_file" | "rename" | "set_permissions" | "write" => unit(),
+        "metadata" | "symlink_metadata" => Type::plain("std::fs::Metadata"),
+        "read" => Type::new("Vec", vec![number("u8")]),
+        "read_dir" => Type::plain(&format!("{library}::fs::ReadDir")),
+        "read_to_string" => Type::plain("String"),
+        _ => return None,
+    };
+    match library {
+        "std" => Some(can_fail(given)),
+        "tokio" => Some(future(can_fail(given))),
+        _ => None,
+    }
+}
+
+/// What a function such as `std::io::stdin` or `std::fs::read` gives.
 pub fn of_function(name: &str) -> Option<Type> {
     let ty = match name {
         "std::io::empty" => "std::io::Empty",
@@ -211,7 +242,7 @@ pub fn of_function(name: &str) -> Option<Type> {
         "std::io::stderr" => "std::io::Stderr",
         "std::io::stdin" => "std::io::Stdin",
         "std::io::stdout" => "std::io::Stdout",
-        _ => return None,
+        _ => return of_files(name),
     };
     Some(Type::plain(ty))
 }

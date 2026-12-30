@@ -746,7 +746,7 @@ fn addresses_that_we_do_not_know() {
         (
             r#"let mut app = Router::new(); app.get("/a", load); app.get(other(), save); app.get("/c", 7); }
                struct Router { all: Vec<(String, H)> } impl Router { fn new() -> Self { Self { all: vec![] } } fn get<H>(&mut self, p: &str, h: H) { self.all.push((p.to_owned(), h)); } } fn b() {"#,
-            &["GET /a load !"],
+            &[r#"GET /a load [?app.get("/a", load)] !"#],
         ),
         // This one adds to it.
         (
@@ -774,6 +774,143 @@ fn addresses_that_we_do_not_know() {
             &["GET /a load"],
         ),
     ]);
+}
+
+/// A trait can give the router of axum such a method. What it does is in its body.
+#[test]
+fn own_methods_that_add_a_route() {
+    let has = |body: &str, app: &str, wanted: &[&str]| {
+        let code = format!(
+            "let app = Router::new(){app}; }}
+            trait Verbs {{ fn post<H>(self, path: &str, run: H) -> Self; }}
+            impl Verbs for Router {{ fn post<H>(self, path: &str, run: H) -> Self {{ {body} }} }} fn b() {{"
+        );
+        axum(&[(&code, wanted)]);
+    };
+    let two = r#".post("/a", load).post("/b", save)"#;
+    for (body, wanted) in [
+        (
+            "self.route(path, routing::post(run))",
+            ["POST /a load !", "POST /b save !"],
+        ),
+        (
+            r#"self.route(&format!("/api{path}"), routing::post(run))"#,
+            ["POST /api/a load !", "POST /api/b save !"],
+        ),
+        (
+            r#"self.nest("/v1", Router::new().route(path, routing::post(run)))"#,
+            ["POST /v1/a load !", "POST /v1/b save !"],
+        ),
+        (
+            "self.route(&with_slash(path), routing::post(run))",
+            ["POST {?} load !", "POST {?} save !"],
+        ),
+        // A login in there counts.
+        (
+            "self.route(path, routing::post(run).layer(auth))",
+            ["POST /a load [auth] !", "POST /b save [auth] !"],
+        ),
+        (
+            "self.route(path, routing::post(run.layer(auth)))",
+            ["POST /a load [auth] !", "POST /b save [auth] !"],
+        ),
+        (
+            "let one = routing::post(run).layer(auth); self.route(path, one)",
+            ["POST /a load [auth] !", "POST /b save [auth] !"],
+        ),
+        // This one is also around the routes from before.
+        (
+            "self.route(path, routing::post(run)).layer(auth)",
+            ["POST /a load [auth, auth] !", "POST /b save [auth] !"],
+        ),
+    ] {
+        has(body, two, &wanted);
+    }
+    let layered = "self.route(path, routing::post(run)).layer(auth)";
+    has(
+        layered,
+        r#".route("/x", get(load)).post("/b", save)"#,
+        &["GET /x load [auth] !", "POST /b save [auth] !"],
+    );
+    has(
+        layered,
+        r#".post("/a", load.layer(log))"#,
+        &["POST /a load.layer(log) [log, auth] !"],
+    );
+    let sometimes = "let one = match open() { true => routing::post(run), false => routing::post(run).layer(auth) }; self.route(path, one)";
+    has(
+        sometimes,
+        r#".post("/a", load)"#,
+        &["POST /a load !", "POST /a load [auth] !"],
+    );
+    // It does not add anything.
+    has("self", two, &[]);
+    has("self.0.send(path, run); self", two, &[]);
+    // This is a client from a library.
+    let client = r#"; let c = reqwest::Client::new(); c.post("/a", load); other.post("/b", save)"#;
+    let nobody = &["POST {?} run? !"];
+    has("self.route(path, routing::post(run))", client, nobody);
+    let client = r#"; } fn f(c: reqwest::Client) { c.post("/a", load);"#;
+    has("self.route(path, routing::post(run))", client, nobody);
+    let typed = r#"; } fn f(r: Router) { axum::serve(l, r.post("/a", load));"#;
+    has(
+        "self.route(path, routing::post(run))",
+        typed,
+        &["POST /a load"],
+    );
+    // We do not know the type of a field, so this says that something was not read.
+    let field = r#"; } fn f(s: S) { axum::serve(l, s.r.post("/a", load));"#;
+    has(
+        "self.route(path, routing::post(run).layer(auth))",
+        field,
+        &[
+            r#"POST {?} load [?s.r.post("/a", load)]"#,
+            "POST /a run? [auth]",
+        ],
+    );
+    // We do not know which of the two it is.
+    let both = "}
+        } trait More { fn post<H>(self, path: &str, run: H) -> Self; }
+        impl More for Router { fn post<H>(self, path: &str, run: H) -> Self { self.layer(auth)";
+    has(
+        both,
+        r#".post("/a", load)"#,
+        &[r#"POST {?} load [?Router::new().post("/a", load)] !"#],
+    );
+}
+
+/// The router can also be an own type.
+#[test]
+fn own_routers() {
+    let code = |body: &str| {
+        format!(
+            r#"let mut app = Own::new(); app.post("/a", load); app.post("7", save); app.post("/c", 7); }}
+            struct Own {{ all: Vec<Route>, by: HashMap<String, H> }} struct Route(String, H);
+            impl Own {{ fn new() -> Self {{ Self::default() }} fn post<H>(&mut self, path: &str, run: H) {{ {body} }}
+                fn add<H>(&mut self, path: &str, run: H) {{ self.all.push(Route(path.into(), Box::new(run))); }}
+                fn send<H>(&self, path: &str, run: H) {{ run(fetch(path)); }} }} fn b() {{"#
+        )
+    };
+    for body in [
+        "self.all.push(Route(path.to_owned(), Box::new(run)));",
+        "self.by.insert(path.to_owned(), run);",
+        "let route = Route(path.to_owned(), run); self.all.push(route);",
+        "self.all.push(Route(path.to_owned(), Box::new(move |request| run(request))));",
+        "self.add(path, run);",
+    ] {
+        let wanted = r#"POST /a load [?app.post("/a", load)] !"#;
+        axum(&[(&code(body), &[wanted])]);
+    }
+    // A client gives what it got to the function.
+    for body in [
+        "self.0.send(path, run);",
+        "self.send(path, run);",
+        "let answer = fetch(path); run(answer);",
+        "self.sent.push(path.to_owned()); run(fetch(path));",
+        "",
+    ] {
+        axum(&[(&code(body), &[])]);
+    }
 }
 
 #[test]
