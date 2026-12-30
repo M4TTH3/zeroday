@@ -24,6 +24,8 @@ pub struct Notes {
     pub too_long: BTreeSet<(String, usize)>,
     /// Names that too many functions have to follow data into each of them.
     pub common_names: BTreeSet<String>,
+    /// Names that too many functions have to find every call of them.
+    pub missed_calls: BTreeSet<String>,
     /// Whether there were too many routes to keep all of them.
     pub is_cut: bool,
     /// How many ways between two places it did not get, because there are thousands.

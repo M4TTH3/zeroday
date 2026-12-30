@@ -1,7 +1,9 @@
 //! Checks every method a rule can use.
 
 use zeroday::check;
-use zeroday::sdk::{Code, Example, FileCx, Finding, Findings, Kind, Plugin, Taint, TextHit};
+use zeroday::sdk::{
+    Code, Example, FileCx, Finding, Findings, Kind, Plugin, ProjectCx, Route, Taint, TextHit,
+};
 
 /// A rule made from a function, which runs on `src/lib.rs`.
 struct Rule<F>(F);
@@ -38,6 +40,56 @@ fn found(
     };
     let findings = run(&[("src/lib.rs", code)], rule);
     findings.iter().map(|f| f.code().to_owned()).collect()
+}
+
+/// Which calls in a function are before which other ones.
+fn before(body: &str) -> Vec<String> {
+    let code = format!("fn f(x: X) {{ {body} }} fn g() {{ last(); }}");
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let calls = cx.find(|code| matches!(code.kind(), Kind::Call { .. }));
+        for &a in &calls {
+            for &b in calls.iter().filter(|&&b| a.is_before(b)) {
+                assert!(a != b && !b.is_before(a));
+                out.report(a, format!("{} {}", a.name(), b.name()));
+            }
+        }
+    };
+    let findings = run(&[("src/lib.rs", &code)], rule);
+    findings.iter().map(|f| f.message().to_owned()).collect()
+}
+
+#[test]
+fn code_in_one_function_has_an_order() {
+    for body in [
+        "check(); save();",
+        "save(check());",
+        "check(x).then(|| save(x));",
+        "if check() { save(); }",
+        "let a = check()?; return save(a);",
+        "check(x) && save(x)",
+        // What it cannot tell, as the docs say.
+        "if a { check(); } save();",
+        "let a = || check(); save();",
+        "loop { check(); save(); }",
+    ] {
+        assert_eq!(before(body), ["check save"], "{body}");
+    }
+    assert_eq!(before("fn inner() { check(); } save();"), [""; 0]);
+}
+
+#[test]
+fn what_is_inside_comes_first() {
+    let code = "fn f() { -g(); return h(); }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        let function = cx.functions()[0];
+        for call in cx.find(|code| matches!(code.kind(), Kind::Call { .. })) {
+            let around = call.parent().unwrap();
+            assert!(call.is_before(around) && !around.is_before(call));
+            assert!(!function.is_before(call) && !call.is_before(function));
+            out.report(call, "");
+        }
+    });
+    assert_eq!(findings.len(), 2);
 }
 
 /// What `look` says about each function in `src/lib.rs`.
@@ -229,6 +281,105 @@ fn calls_lead_to_functions() {
     assert_eq!((last.path(), last.function()), ("src/auth.rs", "check"));
 }
 
+/// It is no call, so a search for the callers of `b` does not find `b`.
+#[test]
+fn only_calls_have_targets() {
+    let code =
+        "fn a(s: S) { b(); list.map(b); s.c(); } fn b() {} struct S; impl S { fn c(&self) {} }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        for code in cx.find(|code| !code.targets().is_empty()) {
+            out.report(code, "");
+        }
+    });
+    let found: Vec<_> = findings.iter().map(Finding::code).collect();
+    assert_eq!(found, ["b()", "b", "b", "s.c()"]);
+}
+
+/// The calls that go to the function `to` for sure, and all that can.
+fn callers(code: &str, to: &'static str) -> [Vec<String>; 2] {
+    let calls = |find: for<'a> fn(ProjectCx<'a>, Code<'a>) -> Vec<Code<'a>>| {
+        found(code, move |cx| {
+            let functions = cx.functions().into_iter();
+            let functions = functions.filter(|function| function.name() == to);
+            functions.flat_map(|f| find(cx.project(), f)).collect()
+        })
+    };
+    [
+        calls(|cx, function| cx.callers(function)),
+        calls(|cx, function| cx.possible_callers(function)),
+    ]
+}
+
+#[test]
+fn a_function_knows_who_calls_it() {
+    let code = "fn a() { save(1); } fn b() { list.map(save); other(2); } fn save(x: u8) {}
+        mod c { use super::save as s; fn c() { s(3); } } fn d() { d::save(4); }";
+    let expected = ["save(1)", "save", "s(3)"];
+    assert_eq!(callers(code, "save"), [expected, expected]);
+
+    // Nobody wrote down the type of `x`, and `T` can be both.
+    let code = "trait T { fn go(&self); } struct A; struct B; fn f(a: A, t: &dyn T) { a.go(); t.go(); x.go(); }
+        impl T for A { fn go(&self) {} }";
+    let [sure, possible] = callers(code, "go");
+    assert_eq!(sure, ["a.go()"]);
+    assert_eq!(possible, ["a.go()", "t.go()", "x.go()"]);
+    assert_eq!(callers("fn lonely() { x(); }", "lonely"), [[""; 0]; 2]);
+}
+
+/// Without this, a rule that asks everybody who calls a function could miss one.
+#[test]
+fn a_scan_says_if_callers_are_missing() {
+    struct Callers;
+    impl Plugin for Callers {
+        fn id(&self) -> &'static str {
+            "callers"
+        }
+        fn check_project(&self, cx: &ProjectCx, _: &mut Findings) {
+            for function in cx.find(|code| matches!(code.kind(), Kind::Function { .. })) {
+                cx.possible_callers(function);
+            }
+        }
+    }
+    let problems = |types: usize| {
+        let own = |n| format!("struct S{n}; impl S{n} {{ fn load(&self) {{}} }}\n");
+        let own: String = (0..types).map(own).collect();
+        let code = format!("{own} fn f() {{ x.load(); }} fn load() {{}}");
+        check(Callers).file("src/lib.rs", &code).problems()
+    };
+    assert_eq!(problems(16), [""; 0]);
+    let expected = "rule callers could not find every call of functions with these names, because too many share them: load";
+    assert_eq!(problems(17), [expected]);
+}
+
+#[test]
+#[should_panic(expected = "this is not a function")]
+fn only_functions_have_callers() {
+    found("fn f() {}", |cx| cx.project().callers(cx.code()));
+}
+
+/// The way in is often in another function than the problem.
+#[test]
+fn a_rule_can_make_a_route() {
+    let code = "fn page() { save(1); } fn save(x: u8) { x.unwrap(); }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        for call in cx.method_calls("unwrap") {
+            for caller in cx.project().callers(call.function().unwrap()) {
+                let route = Route::new([caller, call]);
+                assert_eq!((route.first(), route.sink()), (caller, call));
+                out.report_route(&route, "");
+            }
+        }
+    });
+    let steps: Vec<_> = findings[0].steps().iter().map(|s| s.code()).collect();
+    assert_eq!(steps, ["save(1)", "x.unwrap()"]);
+}
+
+#[test]
+#[should_panic(expected = "a route needs a step")]
+fn a_route_is_not_empty() {
+    Route::new([]);
+}
+
 #[test]
 fn the_shortest_way_is_shown() {
     let code = "fn a() { b(); d(); } fn b() { c(); } fn c() { d(); } fn d() { x.save(); }";
@@ -309,6 +460,52 @@ fn parameters_and_fields_have_a_type() {
     });
     let types: Vec<&str> = findings.iter().map(Finding::message).collect();
     assert_eq!(types, ["u8", "i64", "Store", "Path"]);
+}
+
+/// A name can start with `crate` or with the package, as in what `full_names` gives.
+#[test]
+fn a_full_name_finds_its_own_code() {
+    let code = "mod file { pub fn copy() {} } fn f() { file::copy(); }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        let call = cx.calls("copy")[0];
+        assert_eq!(call.full_names(), ["my_app::file::copy"]);
+        for name in ["crate::file::copy", "my_app::file::copy"] {
+            assert!(call.is_named(name) && call.is_surely_named(name), "{name}");
+            assert_eq!(cx.project().calls(name), [call]);
+        }
+        out.report(call, "");
+    });
+    assert_eq!(findings.len(), 1);
+}
+
+#[test]
+fn a_type_can_be_inside_another() {
+    let code = "type Many = Vec<Db>; struct Db; struct Dbs(Db);
+        fn f(a: &Db, b: Arc<Db>, c: Option<&Db>, d: Vec<Db>, e: HashMap<u8, (u8, Db)>, f: &[Db],
+            g: Many, h: impl Into<Db>, i: Dbs, j: Option<u8>) { c; }";
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        for input in cx.find(|code| matches!(code.kind(), Kind::Param { .. })) {
+            let answers = [
+                input.has_type("crate::Db"),
+                input.has_type_inside("crate::Db"),
+            ];
+            out.report(input, format!("{answers:?}"));
+        }
+    });
+    let inputs = |wanted: &str| {
+        let fits = findings.iter().filter(|f| f.message() == wanted);
+        fits.map(|f| &f.code()[..1]).collect::<String>()
+    };
+    assert_eq!(inputs("[true, true]"), "ab");
+    assert_eq!(inputs("[false, true]"), "cdefgh");
+    assert_eq!(inputs("[false, false]"), "ij");
+
+    let uses = found(code, |cx| {
+        let names = cx.find(|code| matches!(code.kind(), Kind::Path { .. }));
+        let names = names.into_iter();
+        names.filter(|name| name.has_type_inside("Db")).collect()
+    });
+    assert_eq!(uses, ["c"]);
 }
 
 #[test]

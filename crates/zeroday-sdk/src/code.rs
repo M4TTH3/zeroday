@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -89,13 +90,23 @@ impl<'a> Code<'a> {
     ///
     /// There can be several after an import such as `use sqlx::*`. Empty for a
     /// variable, and for `x.method()` if the type of `x` is not known.
+    ///
+    /// Your own names start with the package, or with `my_app` in a test. Do not compare
+    /// them with a text such as `crate::db::save`. [`Code::is_named`] knows both.
     pub fn full_names(self) -> Vec<String> {
         self.sources.project().full_names(self.place)
     }
 
     /// The functions of this project that a call goes to. Empty if we do not
-    /// know, or if it is in a library.
+    /// know, or if it is in a library. A function that is only named, as in
+    /// `list.map(f)`, counts as called.
+    ///
+    /// [`ProjectCx::callers`](crate::ProjectCx::callers) is the other way around.
     pub fn targets(self) -> Vec<Code<'a>> {
+        // It has the name of a function, but it calls nothing by itself.
+        if let Kind::Function { .. } = self.kind() {
+            return Vec::new();
+        }
         let project = self.sources.project();
         let places = project.calls().definitions(project, self.place).into_iter();
         places.map(|place| Code { place, ..self }).collect()
@@ -134,6 +145,40 @@ impl<'a> Code<'a> {
     pub fn parent(self) -> Option<Code<'a>> {
         let parent = self.source().tree.node(self.place.node).parent?;
         Some(self.at(parent))
+    }
+
+    /// Whether it comes before some other code in the text of the same function. What is
+    /// inside of something comes first, so `check` is before `save` in `check(x)?; save(x)`
+    /// and in `save(check(x))`. `false` if they are not in the same function.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Every `save` without a `check` before it.
+    /// fn unchecked<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let checks = cx.calls("crate::check");
+    ///     let mut saves = cx.calls("crate::save");
+    ///     saves.retain(|&save| !checks.iter().any(|check| check.is_before(save)));
+    ///     saves
+    /// }
+    /// ```
+    ///
+    /// For what is between `a` and `b`, look for code with `a.is_before(code)` and
+    /// `code.is_before(b)`.
+    ///
+    /// **This is about the text, and not about what runs.** To be sure, also look at
+    /// [`Code::around`]:
+    ///
+    /// - In `if a { check(x) } save(x)`, the check does not always run. In
+    ///   `if a { check(x) } else { save(x) }`, only one of them does.
+    /// - A closure or an `async` block can run later or never, as in
+    ///   `let f = || check(x); save(x)`.
+    /// - In `loop { save(x); check(x) }`, the check also runs before the next `save`. This
+    ///   still says `false`.
+    pub fn is_before(self, other: Code<'a>) -> bool {
+        let function = self.function();
+        let end = |code: Code| (code.span().end, Reverse(code.span().start));
+        function.is_some() && function == other.function() && end(self) < end(other)
     }
 
     /// The function it is in. Closures do not count.
@@ -212,10 +257,36 @@ impl<'a> Code<'a> {
 
     /// Whether a value has a type, or points to one, as an `Arc<Db>` does to a `Db`. Names
     /// work like in [`Code::is_named`]. It is `false` if nobody wrote the type down.
+    ///
+    /// An `Option<Db>` is no `Db`, so that is `false` too. See [`Code::has_type_inside`].
     pub fn has_type(self, wanted: &str) -> bool {
         let project = self.sources.project();
         self.type_of().is_some_and(|ty| {
             let mut all = ty.with_target();
+            all.any(|ty| project.name_ends_with(&ty.name, wanted))
+        })
+    }
+
+    /// Like [`Code::has_type`], but the type can also be a part of the written one, as in
+    /// `Option<&Db>`, `Vec<Db>` or `(u8, Db)`. [`input_of_type`](crate::input_of_type)
+    /// finds these too.
+    ///
+    /// It does not look at the fields of a struct. Something like `[Db]` or
+    /// `impl Into<Db>` only counts for the input, field or `let` where it is written, and
+    /// not where somebody uses that.
+    pub fn has_type_inside(self, wanted: &str) -> bool {
+        let written = match self.kind() {
+            Kind::Param { ty, .. } | Kind::Let { ty, .. } | Kind::Global { ty, .. } => *ty,
+            Kind::FieldDef { ty, .. } => Some(*ty),
+            _ => None,
+        };
+        let mut parts = written.into_iter().flat_map(|ty| self.at(ty).inside());
+        if parts.any(|part| part.is_named(wanted)) {
+            return true;
+        }
+        let project = self.sources.project();
+        self.type_of().is_some_and(|ty| {
+            let mut all = ty.with_parts();
             all.any(|ty| project.name_ends_with(&ty.name, wanted))
         })
     }

@@ -128,6 +128,56 @@ impl<'a> ProjectCx<'a> {
             .collect()
     }
 
+    /// Every call that surely goes to this function, also if it is only named, as in
+    /// `list.map(f)`. This is [`Code::targets`] the other way around, so it can miss some.
+    ///
+    /// # Panics
+    ///
+    /// If `function` is not a function.
+    pub fn callers(self, function: Code<'a>) -> Vec<Code<'a>> {
+        let mut calls = self.possible_callers(function);
+        calls.retain(|call| call.targets().contains(&function));
+        calls
+    }
+
+    /// Every call that can go to this function. Use it if a rule must not miss one, for
+    /// example because everybody who calls a function has to check something first:
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// Whether a function checks the permission, or everybody who calls it.
+    /// fn is_checked<'a>(cx: &ProjectCx<'a>, function: Code<'a>) -> bool {
+    ///     let checks = |function| cx.surely_reaches(function, "crate::check_permission");
+    ///     let callers = cx.possible_callers(function);
+    ///     let mut callers = callers.iter().map(|call| call.function());
+    ///     checks(function) || callers.len() > 0 && callers.all(|caller| caller.is_some_and(checks))
+    /// }
+    /// ```
+    ///
+    /// This also has every `x.save()` where nobody wrote down what `x` is, or where it is a
+    /// trait that several types have. So some can go to another `save`.
+    ///
+    /// It has no calls outside of functions, such as in a `static`, and none that a macro
+    /// or a library makes. If more than 16 methods have the same name, it only has the calls
+    /// where the type is clear, and `problems` in the manifest says so. It is empty for a
+    /// function without a body.
+    ///
+    /// # Panics
+    ///
+    /// If `function` is not a function.
+    pub fn possible_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
+        assert_function(function);
+        let calls = self.project().calls();
+        let name = function.name();
+        if calls.is_too_common(name) {
+            self.run
+                .note(|notes| notes.missed_calls.extend([name.to_owned()]));
+        }
+        let callers = calls.callers(function.place).iter();
+        callers.map(|&call| Code::new(self.sources, call)).collect()
+    }
+
     /// Whether a function ends up calling something with this name, directly or
     /// through other functions of the project. It can miss calls, just like
     /// [`ProjectCx::call_loops`]. Macros do not count.
@@ -164,11 +214,7 @@ impl<'a> ProjectCx<'a> {
     }
 
     fn calls_to(self, function: Code<'a>, name: &str, is_sure: bool) -> Option<Vec<Place>> {
-        assert!(
-            matches!(function.kind(), Kind::Function { .. }),
-            "this is not a function: {}",
-            function.outline()
-        );
+        assert_function(function);
         let wanted = |place: Place| {
             let call = Code {
                 sources: self.sources,
@@ -296,6 +342,14 @@ impl<'a> ProjectCx<'a> {
         }
         paths
     }
+}
+
+fn assert_function(code: Code) {
+    assert!(
+        matches!(code.kind(), Kind::Function { .. }),
+        "this is not a function: {}",
+        code.outline()
+    );
 }
 
 /// One Rust file.

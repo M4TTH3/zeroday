@@ -8,6 +8,9 @@ use crate::{Code, Sources};
 /// that untrusted data goes through.
 ///
 /// For calls, a function that is passed on counts too, as in `list.map(f)`.
+///
+/// [`ProjectCx`](crate::ProjectCx) finds most of them. Use [`Route::new`] for one that your
+/// rule found by itself.
 #[derive(Clone, Debug)]
 pub struct Route<'a> {
     steps: Vec<Code<'a>>,
@@ -27,6 +30,20 @@ pub struct Route<'a> {
 }
 
 impl<'a> Route<'a> {
+    /// The calls that lead to a problem, with the code that has it at the end. For example,
+    /// they can come from [`ProjectCx::callers`](crate::ProjectCx::callers).
+    ///
+    /// The first call is part of the issue ID, so that each way in has its own issue.
+    ///
+    /// # Panics
+    ///
+    /// If there is no step.
+    pub fn new(steps: impl IntoIterator<Item = Code<'a>>) -> Self {
+        let steps: Vec<Code> = steps.into_iter().collect();
+        let first = steps.first().expect("a route needs a step");
+        Route::of_calls(first.sources, steps.iter().map(|step| step.place).collect())
+    }
+
     pub(crate) fn of_calls(sources: &'a Sources<'a>, calls: Vec<Place>) -> Self {
         let calls = calls.into_iter().map(|place| Code::new(sources, place));
         let steps: Vec<_> = calls.collect();

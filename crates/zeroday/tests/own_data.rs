@@ -985,3 +985,152 @@ fn a_test_can_look_for_typos() {
         assert!(problem.contains(name), "{problem} and not {name}");
     }
 }
+
+/// Several can come from the same line of a rule.
+#[test]
+fn a_problem_names_the_functions_that_nobody_calls() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let functions = |name: &'static str| {
+            let functions = cx.find(|code| matches!(code.kind(), Kind::Function { .. }));
+            let functions = functions.into_iter();
+            functions.filter(move |function| function.name().starts_with(name))
+        };
+        let mut taint = to_log().source(inputs_of(functions("no_input")));
+        for name in ["save", "many", "used"] {
+            taint = taint.sink(any_of(functions(name)));
+        }
+        taint
+    }
+    let code = "fn f() { log(a); used(1); } fn no_input() {} fn used(a: u8) {} struct Db;
+        impl Db { fn save(&self) {} }
+        fn many1() {} fn many2() {} fn many3() {} fn many4() {} fn many5() {}";
+    let problems = check(Follows(taint)).file("src/lib.rs", code).problems();
+    let expected = [
+        "(my_app::Db::save)",
+        "(my_app::many1, my_app::many2, my_app::many3, 2 more)",
+        "(my_app::no_input)",
+    ];
+    assert_eq!(problems.len(), expected.len(), "{problems:?}");
+    for (problem, names) in problems.iter().zip(expected) {
+        assert!(problem.contains(names), "{problem} and not {names}");
+    }
+}
+
+/// A small test often has no code for what makes data safe, and a typo there hides nothing.
+#[test]
+fn a_test_can_look_only_at_sources_and_sinks() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = to_log().source(field("crate::User::emial"));
+        let taint = taint.source(field("crate::User::email"));
+        let taint = taint.sink(call("crate::save"));
+        taint.cleaned_by(call("crate::escape"))
+    }
+    let code = format!("{USER} fn f(u: &User) {{ log(&u.email) }}");
+    let check = check(Follows(taint)).file("src/lib.rs", &code);
+    assert_eq!(check.problems().len(), 3);
+    let problems = check.source_and_sink_problems();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains("crate::save"), "{problems:?}");
+    assert!(problems[1].contains("crate::User::emial"), "{problems:?}");
+}
+
+/// Nothing after `got 0:` would leave you guessing.
+#[test]
+#[should_panic(
+    expected = "expected 1 findings, got 0:\nMaybe this is why:\n  sink(\"crate::svae\")"
+)]
+fn a_failed_test_says_what_the_rule_did_not_match() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(field("crate::User::email"));
+        taint.sink(call("crate::svae"))
+    }
+    let code = format!("{USER} fn f(u: &User) {{ save(&u.email) }} fn save(a: &str) {{}}");
+    let check = check(Follows(taint)).file("src/lib.rs", &code);
+    check.finds(1);
+}
+
+/// `full_names` gives names like this.
+#[test]
+fn a_name_can_start_with_the_package() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(input_of_type("my_app::Input"));
+        let taint = taint.sink(call("my_app::save").arg(0));
+        taint.cleaned_by(call("my_app::escape"))
+    }
+    let own = "struct Input(String); fn save(a: &str) {} fn escape(a: &str) -> String { x(a) }";
+    let codes = [
+        (1, "fn f(i: Input) { save(&i.0) }"),
+        (0, "fn f(i: Input) { save(&escape(&i.0)) }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{own} {code}")));
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+    let check = check(Follows(taint)).file("src/lib.rs", codes[1].1);
+    assert_eq!(check.problems(), Vec::<String>::new());
+}
+
+/// Nobody has to implement it here, for example if a macro does. `save` is called, so
+/// `problems` would not say that something is missing.
+#[test]
+fn a_function_without_code_can_be_a_sink() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let functions = cx.find(|code| {
+            let is_wanted = ["keep", "save"].contains(&code.name());
+            matches!(code.kind(), Kind::Function { .. }) && is_wanted
+        });
+        let taint = Taint::new().source(field("crate::User::email"));
+        taint.sink(any_of(functions))
+    }
+    let own = "trait Store { fn keep(&self, a: &str); } fn save(a: &str) {} fn g() { save(X) }";
+    let codes = [
+        (1, "fn f(s: &dyn Store, u: &User) { s.keep(&u.email); }"),
+        (1, "fn f<S: Store>(s: S, u: &User) { s.keep(&u.email); }"),
+        (
+            1,
+            "fn f(s: &dyn Store, u: &User) { Store::keep(s, &u.email); }",
+        ),
+        (
+            1,
+            "extern \"C\" { fn keep(a: &str); } fn f(u: &User) { keep(&u.email); }",
+        ),
+        (0, "fn f(s: &dyn Store, u: &User) { s.keep(X); }"),
+        (
+            0,
+            "struct A; impl A { fn other(&self, a: &str) {} } fn f(s: &A, u: &User) { s.other(&u.email); }",
+        ),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{USER} {own} {code}")));
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+}
+
+/// The same by its name.
+#[test]
+fn a_named_function_without_code_can_be_a_sink() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(field("crate::User::email"));
+        taint.sink(call("crate::Store::keep").arg(0))
+    }
+    let own = "trait Store { fn keep(&self, a: &str); }";
+    for code in [
+        "fn f(s: &dyn Store, u: &User) { s.keep(&u.email); }",
+        "fn f<S: Store>(s: S, u: &User) { s.keep(&u.email); }",
+    ] {
+        finds(taint, &[(1, &format!("{USER} {own} {code}"))]);
+    }
+}
+
+/// Another type can do something else, so this alone makes nothing safe.
+#[test]
+fn a_function_without_code_makes_nothing_safe() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let functions =
+            cx.find(|code| matches!(code.kind(), Kind::Function { .. }) && code.name() == "clean");
+        to_log()
+            .source(field("crate::User::email"))
+            .cleaned_by(any_of(functions))
+    }
+    let code = "trait Clean { fn clean(&self, a: &str) -> String; }
+        fn f(c: &dyn Clean, u: &User) { log(&c.clean(&u.email)); }";
+    finds(taint, &[(1, &format!("{USER} {code}"))]);
+}

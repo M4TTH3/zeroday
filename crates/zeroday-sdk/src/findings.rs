@@ -15,6 +15,8 @@ pub struct Findings<'a> {
     in_tests: usize,
     /// Where a finding goes that is not kept.
     ignored: Option<Finding>,
+    /// What each finding says, if somebody changed that.
+    message: Option<&'static str>,
 }
 
 /// What is left of [`Findings`] after a rule is done.
@@ -40,7 +42,15 @@ impl<'a> Findings<'a> {
             dropped: 0,
             in_tests: 0,
             ignored: None,
+            message: None,
         }
+    }
+
+    /// Lets every finding say this. If several ask for it, the first one wins, because a
+    /// change around a rule comes before those in it.
+    #[doc(hidden)]
+    pub fn say(&mut self, message: &'static str) {
+        self.message.get_or_insert(message);
     }
 
     /// Reports a problem. `at` is the code or text it is about.
@@ -56,7 +66,7 @@ impl<'a> Findings<'a> {
     pub fn report(&mut self, at: impl Into<Spot>, message: impl Into<String>) -> &mut Finding {
         let finding = Finding {
             spot: at.into(),
-            message: message.into(),
+            message: self.message.map_or_else(|| message.into(), str::to_owned),
             route: Vec::new(),
             entry: None,
             circle: Vec::new(),
@@ -65,6 +75,8 @@ impl<'a> Findings<'a> {
             is_long: false,
             has_others: false,
             is_extra: false,
+            routes: 0,
+            more_uses: Vec::new(),
             questions: Vec::new(),
         };
         let is_covered = self.covers(finding.path());
@@ -117,6 +129,9 @@ pub struct Finding {
     /// Whether there are ways to it that the route does not show.
     has_others: bool,
     is_extra: bool,
+    routes: usize,
+    /// Where the same data does the same harm later.
+    more_uses: Vec<Step>,
     questions: Vec<Question>,
 }
 
@@ -166,6 +181,7 @@ impl Finding {
     /// data really gets to the end. If not, or if the route is too long, the finding is
     /// `unlikely`.
     pub fn route(&mut self, route: &Route) -> &mut Self {
+        self.routes += 1;
         self.follows_data |= route.is_data();
         self.is_cut |= route.is_cut();
         // With several routes, one short one is enough to look at it.
@@ -178,6 +194,32 @@ impl Finding {
         self.entry = route.entry().map(|call| Step::new(call, None));
         self.circle = route.circle().to_vec();
         self
+    }
+
+    #[doc(hidden)]
+    pub fn has_one_route(&self) -> bool {
+        self.routes == 1
+    }
+
+    /// Whether another finding with the same data is safe if this one is.
+    #[doc(hidden)]
+    pub fn settles(&self, other: &Finding) -> bool {
+        self.message == other.message
+            && self.questions == other.questions
+            && (self.has_others || !other.has_others)
+            && (!self.is_extra || other.is_extra)
+    }
+
+    /// Adds the place of a finding that this one [settles](Finding::settles).
+    #[doc(hidden)]
+    pub fn add_use(&mut self, other: &Finding) {
+        self.more_uses.extend(other.route.last().cloned());
+    }
+
+    /// Where the same data does the same harm later.
+    #[doc(hidden)]
+    pub fn more_uses(&self) -> &[Step] {
+        &self.more_uses
     }
 
     /// If its route goes into another function, the call that leads there. For

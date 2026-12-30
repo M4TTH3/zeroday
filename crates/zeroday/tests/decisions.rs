@@ -785,6 +785,27 @@ fn limits_of_a_rule_can_change() {
 }
 
 #[test]
+fn the_message_of_a_rule_can_change() {
+    use zeroday::rules::{Adjust, SqlInjection, Unwrap};
+
+    let messages = |rule: Box<dyn zeroday::sdk::Plugin>| {
+        let code = "fn f(Query(p): Query<P>) { x.unwrap(); sqlx::query(&p.name); }";
+        let found = check(rule).file("src/lib.rs", code).run();
+        let messages = found.iter().map(|f| f.message().to_owned());
+        messages.collect::<Vec<_>>()
+    };
+    let unwrap = || Unwrap.with_message("use expect").in_files("src");
+    assert_eq!(messages(Box::new(unwrap())), ["use expect"]);
+    let sql = SqlInjection.in_files("src").with_message("use bind");
+    assert_eq!(messages(Box::new(sql)), ["use bind"]);
+    // The last one wins, also around a rule that was changed before.
+    let again = unwrap().with_message("use ?");
+    assert_eq!(messages(Box::new(again)), ["use ?"]);
+    let around = Adjust::with_message(unwrap(), "use ok_or");
+    assert_eq!(messages(Box::new(around)), ["use ok_or"]);
+}
+
+#[test]
 fn rules_can_be_for_some_files_only() {
     use zeroday::rules::{Adjust, SqlInjection, Unwrap, leave_out};
 
