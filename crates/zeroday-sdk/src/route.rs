@@ -33,7 +33,7 @@ pub struct Route<'a> {
 
 impl<'a> Route<'a> {
     /// The calls that lead to a problem, with the code that has it at the end. For example,
-    /// they can come from [`ProjectCx::callers`](crate::ProjectCx::callers).
+    /// they can come from [`ProjectCx::sure_callers`](crate::ProjectCx::sure_callers).
     ///
     /// The first call is part of the issue ID, so that each way in has its own issue.
     ///
@@ -136,7 +136,8 @@ impl<'a> Route<'a> {
         self.guesses
     }
 
-    /// The last call, or where the data does harm.
+    /// The end of the route: where the data does harm, or the last call of a
+    /// [`Walk`](crate::Walk).
     pub fn sink(&self) -> Code<'a> {
         self.steps[self.steps.len() - 1]
     }

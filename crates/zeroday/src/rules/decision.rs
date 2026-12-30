@@ -540,25 +540,19 @@ fn is_name_given(function: Code) -> bool {
     }
 }
 
-/// Whether something with the name `other` always runs before a call, or always after it. For a
-/// call in a closure, it can also run around that.
+/// Whether something with the name `other` always runs before a call, or always after it.
 fn is_with(call: Code, other: &str) -> bool {
     let is_other = |code: Code| does(code, other);
-    let is_block = |code: &Code| matches!(code.kind(), Kind::Closure { .. } | Kind::Async { .. });
-    let mut all = std::iter::once(call).chain(call.around().filter(is_block));
-    all.any(|code| {
-        let is_after = || {
-            // For a closure, both questions would be about what is in it.
-            let is_bad = |kind| matches!(kind, ExitKind::Error | ExitKind::Panic);
-            !is_block(&code)
-                && code.code_after(|_| false).into_iter().any(is_other)
-                && code
-                    .exits_without(is_other)
-                    .iter()
-                    .all(|exit| is_bad(exit.kind))
-        };
-        code.is_always_after(is_other) || is_after()
-    })
+    let is_bad = |kind| matches!(kind, ExitKind::Error | ExitKind::Panic);
+    // A function that always ends with an error has no exit without it either.
+    let is_after = || {
+        let runs = call.code_after(|_| false).into_iter().any(is_other);
+        runs && call
+            .exits_without(is_other)
+            .iter()
+            .all(|exit| is_bad(exit.kind))
+    };
+    call.is_always_after(is_other) || is_after()
 }
 
 /// Whether some code always does something with this name. That can also be in a closure that a

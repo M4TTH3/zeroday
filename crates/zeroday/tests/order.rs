@@ -2,8 +2,6 @@
 
 mod support;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use zeroday::sdk::{Code, FileCx, Findings, Kind};
 
 /// The names of the calls that `find` gives for the first `a()` in a function.
@@ -490,9 +488,6 @@ fn a_check_has_to_be_on_every_way() {
             let is_check = |code: Code| code.is_call_to("can_delete");
             let delete = cx.find(|code| code.is_call_to("delete"))[0];
             let is_after = delete.is_always_after(is_check);
-            // The faster way for many calls says the same.
-            let left = Code::without_before([delete], is_check);
-            assert_eq!(left.is_empty(), is_after);
             out.report(delete, is_after.to_string());
         });
         assert_eq!(found, [is_checked.to_string()], "{body}");
@@ -524,7 +519,6 @@ fn code_that_does_not_run_is_not_checked() {
             )
         }) {
             let is_after = code.is_always_after(is_wanted);
-            assert_eq!(Code::without_before([code], is_wanted).is_empty(), is_after);
             out.report(code, format!("{} {is_after}", code.text()));
         }
     });
@@ -668,27 +662,6 @@ fn a_branch_of_select_can_get_something_else() {
     assert_eq!(found, ["a", "c", "d"]);
 }
 
-/// A rule can ask about each call in a very long function, because we do not go through all of
-/// it again for each.
-#[test]
-fn many_calls_in_one_function_are_looked_at_once() {
-    static LOOKS: AtomicUsize = AtomicUsize::new(0);
-
-    let count = 5_000;
-    let code = format!("fn f() {{ {} z(); a(); }}", "a(); ".repeat(count));
-    let found = messages(&code, |cx, out| {
-        let calls = cx.find(|code| code.is_call_to("a"));
-        let left = Code::without_before(calls, |code| {
-            LOOKS.fetch_add(1, Ordering::Relaxed);
-            code.is_call_to("z")
-        });
-        out.report(left[0], left.len().to_string());
-    });
-    assert_eq!(found, [count.to_string()]);
-    let looks = LOOKS.load(Ordering::Relaxed);
-    assert!((count..10 * count).contains(&looks), "{looks}");
-}
-
 /// Whether the calls of `delete` always come after a `check`, also in a helper.
 fn is_checked(more: &str, body: &str) -> bool {
     let rule = |cx: FileCx, out: &mut Findings| {
@@ -716,6 +689,42 @@ fn is_checked(more: &str, body: &str) -> bool {
 }
 
 #[test]
+fn a_block_starts_before_what_is_in_it() {
+    // Everything that is always after a `check`, by its name or its first word.
+    let rule = |cx: FileCx, out: &mut Findings| {
+        for code in cx.find(|code| code.is_call_to("delete") || is_block(code)) {
+            if code.is_always_after(|before| before.name() == "check") {
+                let first = code.text().split([' ', '(']).next().unwrap_or_default();
+                out.report(code, first.to_owned());
+            }
+        }
+    };
+    for (body, expected) in [
+        ("{ delete(); check(); }", &[][..]),
+        ("if check() { log(); }", &["{"]),
+        ("if check() { log(); } if x { log(); }", &["{", "if", "{"]),
+        ("check(); { delete(); }", &["{", "delete"]),
+        ("delete(check());", &["delete"]),
+        ("loop { delete(); check(); }", &[]),
+        (
+            "check(); for x in list { delete(x); }",
+            &["for", "{", "delete"],
+        ),
+    ] {
+        let code = format!("fn f(x: bool, list: Vec<u8>) {{ {body} }}");
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, expected, "{body}");
+    }
+}
+
+fn is_block(code: Code) -> bool {
+    matches!(
+        code.kind(),
+        Kind::Block { .. } | Kind::If { .. } | Kind::Loop { .. } | Kind::For { .. }
+    )
+}
+
+#[test]
 fn a_check_in_a_helper_counts() {
     for (body, expected) in [
         ("check(x)?;", true),
@@ -738,7 +747,15 @@ fn a_check_in_a_helper_counts() {
         ("strict(x);", true),
         ("simple(x);", true),
         ("let _ = simple(x);", true),
-        ("let _y = first(x);", true),
+        ("let _y = first(x);", false),
+        ("let y = first(x); log(y);", true),
+        ("let _y = first(x); log(_y);", true),
+        ("let _ = first(x).map_err(|e| log(e));", false),
+        ("first(x).context(\"no\").ok();", false),
+        ("first(x).inspect_err(|e| log(e)).ok();", false),
+        ("first(x).unwrap_or_default();", false),
+        ("drop(first(x));", false),
+        ("first(x).map_err(|e| E)?;", true),
         ("if first(x).is_err() { return; }", true),
         ("let Ok(y) = check(x) else { return };", true),
         ("maybe(x)?;", false),
@@ -855,5 +872,31 @@ fn many_conditions_are_no_problem() {
         format!("match x {{ {} _ => a() }}", "1 => b(), ".repeat(count)),
     ] {
         assert!(conditions(&body).len() < 100 * count, "{}", &body[..50]);
+    }
+}
+
+/// `join!` and `select!` have an `.await` in them that nobody sees.
+#[test]
+fn some_macros_also_wait() {
+    for (body, expected) in [
+        ("x.await;", true),
+        ("tokio::join!(a, b);", true),
+        ("use tokio::select; select! { _ = a => {} }", true),
+        ("futures::try_join!(a, b)?;", true),
+        (
+            "use crossbeam::select; select! { recv(a) -> x => {} }",
+            false,
+        ),
+        ("macro_rules! join { () => {}; } join!();", false),
+        ("tokio::pin!(a);", false),
+        ("a.join();", false),
+    ] {
+        let code = format!("async fn f() {{ {body} }}");
+        let found = messages(&code, |cx, out| {
+            for code in cx.find(|code| code.is_await()) {
+                out.report(code, "");
+            }
+        });
+        assert_eq!(found.len(), usize::from(expected), "{body}");
     }
 }

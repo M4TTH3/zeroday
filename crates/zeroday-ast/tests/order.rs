@@ -584,7 +584,7 @@ fn needed_for_a(body: &str) -> String {
 }
 
 fn written(tree: &Tree, answers: &[Answer]) -> String {
-    let answers = answers.iter().map(|&Answer { question, is }| {
+    let answers = answers.iter().map(|&Answer { question, is, .. }| {
         let no = if is { "" } else { "not " };
         format!("{no}{}", tree.text(tree.node(question).span))
     });

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use zeroday_ast::{FileId, Kind, Leads, NodeId, Place, Project};
 use zeroday_flow::Endpoint;
 
+use crate::allowed::Helpers;
 use crate::maximums::FoundMaximum;
 use crate::{Texts, secrets};
 
@@ -22,6 +23,8 @@ pub struct Sources<'a> {
     leads: Mutex<HashMap<(String, bool), SharedLeads>>,
     /// The functions that always call something with a name.
     always: Mutex<HashMap<String, SharedPlaces>>,
+    /// The functions that go by what a check with a name says.
+    helpers: Mutex<HashMap<String, SharedHelpers>>,
     /// The endpoints of web servers, found the first time somebody asks.
     endpoints: OnceLock<Vec<Endpoint>>,
     /// The numbers that have a maximum, found the first time somebody asks.
@@ -38,6 +41,20 @@ pub(crate) struct Defined {
 /// Every thread that asks gets the same ones.
 type SharedLeads = Arc<OnceLock<Leads>>;
 type SharedPlaces = Arc<OnceLock<HashSet<Place>>>;
+type SharedHelpers = Arc<OnceLock<Helpers>>;
+
+/// What is known for a name. Others can look up another name while `find` works.
+fn find_once<T>(
+    all: &Mutex<HashMap<String, Arc<OnceLock<T>>>>,
+    name: &str,
+    find: impl FnOnce() -> T,
+) -> Arc<OnceLock<T>> {
+    let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
+    let one = Arc::clone(all.entry(name.to_owned()).or_default());
+    drop(all);
+    one.get_or_init(find);
+    one
+}
 
 /// A file and the secrets in it.
 pub struct Opened<'a> {
@@ -57,6 +74,7 @@ impl<'a> Sources<'a> {
             defined: project.files().map(|_| OnceLock::new()).collect(),
             leads: Mutex::default(),
             always: Mutex::default(),
+            helpers: Mutex::default(),
             endpoints: OnceLock::new(),
             maximums: OnceLock::new(),
         }
@@ -95,11 +113,13 @@ impl<'a> Sources<'a> {
         name: &str,
         find: impl FnOnce() -> HashSet<Place>,
     ) -> SharedPlaces {
-        let mut all = self.always.lock().unwrap_or_else(PoisonError::into_inner);
-        let places = Arc::clone(all.entry(name.to_owned()).or_default());
-        drop(all);
-        places.get_or_init(find);
-        places
+        find_once(&self.always, name, find)
+    }
+
+    /// The functions that go by what a check with this name says. `find` works it out the first
+    /// time.
+    pub(crate) fn helpers_for(&self, name: &str, find: impl FnOnce() -> Helpers) -> SharedHelpers {
+        find_once(&self.helpers, name, find)
     }
 
     /// The functions and types in a file. Rules can ask this for one function after another.

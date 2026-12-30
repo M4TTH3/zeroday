@@ -21,13 +21,13 @@ pub(crate) const NOTHING_KNOWN: Ask = &|_, _| None;
 /// code has a few, and somebody can ask about everything in a file.
 const MAX: usize = 1_000;
 
-/// The number of a [`Condition`] in its file.
+/// The number of a [`BuildCondition`] in its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConditionId(u32);
 
 /// When some code is part of a build. In Rust, that is what is in `#[cfg(..)]`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Condition {
+pub enum BuildCondition {
     /// If an option is on, such as `unix`. With a value, as in `feature = "web"`, if it is one
     /// of those that the option has.
     Option {
@@ -58,7 +58,7 @@ pub struct Choice {
 /// All conditions in a file, and the code they are about.
 #[derive(Debug, Default)]
 pub(crate) struct Conditions {
-    all: Vec<Condition>,
+    all: Vec<BuildCondition>,
     /// From top to bottom, and the outer ones first.
     choices: Vec<Choice>,
     /// For each choice, the number of the one around it.
@@ -66,7 +66,7 @@ pub(crate) struct Conditions {
 }
 
 impl Conditions {
-    pub fn add(&mut self, condition: Condition) -> ConditionId {
+    pub fn add(&mut self, condition: BuildCondition) -> ConditionId {
         let id = ConditionId(u32::try_from(self.all.len()).expect("files are far smaller"));
         self.all.push(condition);
         id
@@ -111,9 +111,9 @@ impl Conditions {
         while let Some((id, has_parts)) = todo.pop() {
             let condition = &self.all[id.0 as usize];
             let parts = match condition {
-                Condition::All(parts) | Condition::Any(parts) => parts.as_slice(),
-                Condition::Not(part) => std::slice::from_ref(part),
-                Condition::Option { .. } | Condition::Unknown => &[],
+                BuildCondition::All(parts) | BuildCondition::Any(parts) => parts.as_slice(),
+                BuildCondition::Not(part) => std::slice::from_ref(part),
+                BuildCondition::Option { .. } | BuildCondition::Unknown => &[],
             };
             if !has_parts {
                 *left = left.checked_sub(parts.len())?;
@@ -123,11 +123,11 @@ impl Conditions {
             }
             let parts = known.split_off(known.len() - parts.len());
             known.push(match condition {
-                Condition::Option { name, value } => ask(*name, *value),
-                Condition::All(_) => all_of(parts),
-                Condition::Any(_) => opposite(all_of(parts.into_iter().map(opposite))),
-                Condition::Not(_) => opposite(all_of(parts)),
-                Condition::Unknown => None,
+                BuildCondition::Option { name, value } => ask(*name, *value),
+                BuildCondition::All(_) => all_of(parts),
+                BuildCondition::Any(_) => opposite(all_of(parts.into_iter().map(opposite))),
+                BuildCondition::Not(_) => opposite(all_of(parts)),
+                BuildCondition::Unknown => None,
             });
         }
         known.pop().flatten()
@@ -211,7 +211,7 @@ impl Tree {
 
 impl TreeBuilder {
     /// Adds a condition. Those that are a part of it have to be there already.
-    pub fn condition(&mut self, condition: Condition) -> ConditionId {
+    pub fn condition(&mut self, condition: BuildCondition) -> ConditionId {
         self.conditions.add(condition)
     }
 

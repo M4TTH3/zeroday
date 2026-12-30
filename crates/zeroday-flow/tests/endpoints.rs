@@ -403,7 +403,7 @@ fn large_routers() {
     let config = "config.service(web::resource(\"/a\").to(load));".repeat(2_000);
     let deep = format!("{}x{}", "Router::new().merge(".repeat(150), ")".repeat(150));
     let layers = ".layer(auth)".repeat(150);
-    let choices = "if x { app = app.route(\"/a\", get(load)); }".repeat(1_000);
+    let choices = "if x { app = app.route(\"/a\", get(load)).layer(auth); }".repeat(1_000);
     for (code, count) in [
         (
             format!("let mut app = Router::new(); {lines} axum::serve(l, app);"),
@@ -438,6 +438,19 @@ fn large_routers() {
         "use actix_web::web; async fn load() {{}} fn add(config: &mut web::ServiceConfig) {{ {config} }} fn main() {{ HttpServer::new(|| App::new().configure(add)); }}"
     );
     assert_eq!(found(&[("src/main.rs", &code)]).len(), 2_000);
+}
+
+/// Each one goes through all functions that a macro can make.
+#[test]
+fn many_functions_of_a_macro() {
+    let each = |line: fn(usize) -> String| (0..3_000).map(line).collect::<String>();
+    let made = each(|n| format!("make!(load{n}); "));
+    let lines = each(|n| format!("config.service(web::resource(\"/{n}\").to(load{n})); "));
+    let code = format!(
+        "use actix_web::web; macro_rules! make {{ ($name:ident) => {{ async fn $name() {{}} }} }} {made}
+        fn add(config: &mut web::ServiceConfig) {{ {lines} }} fn main() {{ HttpServer::new(|| App::new().configure(add)); }}"
+    );
+    assert_eq!(found(&[("src/main.rs", &code)]).len(), 3_000);
 }
 
 #[test]
@@ -504,5 +517,193 @@ fn own_types_around_a_router() {
                fn main() { let app = Gate::new().route("/a", get(load)).route("/b", post(save)); axum::serve(l, app.router); }"#,
             &["GET {?} load !", "POST {?} save !"],
         )],
+    );
+}
+
+/// What comes from a function's input can already have an address and layers.
+#[test]
+fn a_router_as_an_input() {
+    each_has(
+        "use actix_web::{web, App, HttpServer, Scope}; async fn load() {} async fn save() {} ",
+        "",
+        &[
+            (
+                r#"fn users(s: Scope) -> Scope { s.route("/list", web::post().to(load)) }
+                   fn main() { HttpServer::new(|| App::new().service(users(web::scope("/users"))).service(users(web::scope("/admin").wrap(auth)))); }"#,
+                &["POST /admin/list load [auth]", "POST /users/list load"],
+            ),
+            (
+                r#"fn more(s: Scope) -> Scope { s.service(web::resource("/a").to(load)) } fn all(s: Scope) -> Scope { more(s.wrap(log)).service(web::resource("/b").to(save)) }
+                   fn main() { HttpServer::new(|| App::new().service(all(web::scope("/api").wrap(auth)))); }"#,
+                &["ANY /api/a load [log, auth]", "ANY /api/b save [log, auth]"],
+            ),
+            (
+                r#"fn users(s: Scope) -> Scope { s.route("/list", web::post().to(load)) }
+                   fn main() { HttpServer::new(|| App::new().service(users(lib::scope()))); }"#,
+                &["POST {?}/list load"],
+            ),
+            (
+                r#"pub fn users(s: Scope) -> Scope { s.route("/list", web::post().to(load)) } fn main() {}"#,
+                &["POST {?}/list load [?s: Scope] !"],
+            ),
+            (
+                r#"fn users(s: Scope) -> Scope { web::scope("/out").service(s.route("/list", web::post().to(load))) }
+                   fn main() { HttpServer::new(|| App::new().service(users(web::scope("/in")))); }"#,
+                &["POST /out/{?}/list load [?s: Scope]"],
+            ),
+            (
+                r#"fn main() { HttpServer::new(|| App::new().service(Some(web::scope("/a")).map(|s| s.route("/b", web::get().to(load))).unwrap())); }"#,
+                &["GET /a/b load"],
+            ),
+            // Here, the address is already there.
+            (
+                r#"fn more(c: &mut web::ServiceConfig) { c.route("/a", web::get().to(load)); }
+                   fn main() { HttpServer::new(|| App::new().service(web::scope("/x").configure(more).configure(|c| { c.route("/b", web::get().to(save)); }))); }"#,
+                &["GET /x/a load", "GET /x/b save"],
+            ),
+        ],
+    );
+    each_has(
+        "use salvo::prelude::*; #[handler] async fn load() {} #[handler] async fn auth() {} ",
+        "",
+        &[
+            (
+                r#"fn add(r: Router) -> Router { r.push(Router::with_path("a").post(load)) }
+                   fn main() { let router = Router::new().push(add(Router::with_path("api").hoop(auth))).push(add(Router::with_path("open"))); Server::new(x).serve(router).await; }"#,
+                &["POST /api/a load [auth]", "POST /open/a load"],
+            ),
+            (
+                r#"fn add(r: &mut Router) { r.push(Router::with_path("a").post(load)); }
+                   fn main() { let mut router = Router::with_path("api").hoop(auth); add(&mut router); Server::new(x).serve(router).await; }"#,
+                &["POST /api/a load [auth]"],
+            ),
+        ],
+    );
+    axum(&[
+        (
+            r#"fn add(app: Router) -> Router { app.route("/a", get(load)) } pub fn unused(app: Router) -> Router { app.route("/b", get(save)) }
+               fn main() { axum::serve(l, Router::new().nest("/api", add(Router::new())).layer(auth)); }"#,
+            &["GET /api/a load [auth]", "GET /b save !"],
+        ),
+        (
+            r#"let all = vec![Router::new().route("/a", get(load))]; let app = all.into_iter().fold(Router::new(), |all, one| all.merge(one)).nest("/b", lib::app().route("/c", get(save)));"#,
+            &["GET /a load", "GET /b/c save"],
+        ),
+    ]);
+}
+
+#[test]
+fn addresses_that_we_do_not_know() {
+    each_has(
+        "use actix_web::{web, App, HttpServer, Scope}; async fn load() {} async fn save() {} ",
+        "HttpServer::new(|| app);",
+        &[
+            (
+                r#"fn base(v2: bool) -> Scope { if v2 { return web::scope("/v2").wrap(auth); } web::scope("/v1") }
+                   fn main() { HttpServer::new(|| App::new().service(base(x).service(web::resource("/a").to(load)))); }"#,
+                &["ANY /v1/a load", "ANY /v2/a load [auth]"],
+            ),
+            (
+                r#"let app = App::new().service(other::scope_of("/k").route("/b", web::get().to(load))).service(web::scope("/c").service(lib::routes()));"#,
+                &["GET {?}/b load", "? /c/{?} lib::routes()?"],
+            ),
+            (
+                r#"let scope = if x { web::scope("/a").wrap(auth) } else { web::scope("/b") }; let app = App::new().service(scope.route("/c", web::get().to(load)));"#,
+                &["GET /a/c load [auth]", "GET /b/c load"],
+            ),
+            (
+                r#"let app = App::new().route("/a", web::route().guard(guard::Get()).to(load)).service(web::scope("/b").guard(guard::Post()).default_service(web::to(save)));"#,
+                &[
+                    "GET /a load [guard::Get()]",
+                    "POST /b/* save [guard::Post()]",
+                ],
+            ),
+        ],
+    );
+    axum(&[
+        (
+            r#"let app = Router::new().nest("/api", Router::new().typed_post(save)).nest("/v2", Mine::new().add("/x", get(load)).build()).nest("/v3", Router::new().merge(lib::router()));"#,
+            &[
+                "POST /api/{?} save",
+                "GET /v2/{?} load [?Mine::new().add(\"/x\", get(load)).build()]",
+                "? /v3/{?} lib::router()?",
+            ],
+        ),
+        (
+            r#"let app = Router::new().merge(lib::Routes::new().route("/x", get(load)));"#,
+            &["GET {?}/x load"],
+        ),
+        // An own type around a router has the address of the router.
+        (
+            r#"let two = Gate::of(Router::new().route("/c", get(save))).route("/b", post(save)); let app = two.router; }
+               impl Gate { fn of(router: Router) -> Self { Self { list: Vec::new(), router } } fn route(mut self, path: &str, m: MethodRouter) -> Self { self.router = self.router.route(path, m); self } } fn b() {"#,
+            &["GET /c save !", "POST /b save !"],
+        ),
+        // This `get` sends a request to the router.
+        (
+            r#"let api = Api { router: Router::new().route("/a", get(load)) }; api.get("/a", id); let app = api.router; }
+               struct Api { router: Router } impl Api { fn get(&self, path: &str, id: Uuid) -> Answer { self.router.clone().oneshot(request(path, id)) } } fn b() {"#,
+            &["GET /a load !"],
+        ),
+        // What is in a fallback looks at the whole address.
+        (
+            r#"let files = tower_http::services::ServeDir::new("x").fallback(any(load)); let app = Router::new().fallback_service(files);"#,
+            &["ANY /* load"],
+        ),
+        (
+            r#"let app = Router::new().fallback_service(Router::new().route("/b", get(save)));"#,
+            &["GET /b save"],
+        ),
+        // The router was there before.
+        (
+            r#"let mut s = State::new(); s.private = s.private.route("/q", post(save)); let app = s.private.layer(auth);"#,
+            &["POST /q save [auth]"],
+        ),
+        // The answer in a test has headers.
+        (
+            r#"let app = Router::new().route("/a", get(load)); let response = app.oneshot(request).await.unwrap(); response.headers().get(header::LOCATION);"#,
+            &["GET /a load"],
+        ),
+    ]);
+}
+
+#[test]
+fn both_sides_of_a_filter() {
+    each_has(
+        "use warp::Filter; async fn load() {} async fn save() {} fn auth() -> impl Filter { warp::header(\"a\").and_then(check) } fn with_db(db: Db) -> impl Filter { warp::any().map(move || db.clone()) } ",
+        "",
+        &[
+            (
+                r#"let one = warp::path("admin").and(auth()).or(warp::path("open")).unify().and(warp::post()).and_then(save); warp::serve(one).run(x).await;"#,
+                &["POST /admin save [auth()]", "POST /open save"],
+            ),
+            (
+                r#"fn api(base: BoxedFilter<()>) -> impl Filter { base.clone().and(warp::path("x")).and(warp::get()).and_then(load).or(base.and(warp::path("y")).and(warp::post()).and_then(save)) }
+                   fn main() { let base = warp::path("api").and(auth()).boxed(); warp::serve(api(base)).run(x); }"#,
+                &["GET /api/x load [auth()]", "POST /api/y save [auth()]"],
+            ),
+            (
+                r#"let gets = warp::get().and(warp::path("a").and_then(load).or(warp::path("b").and_then(save))); warp::serve(gets.or(warp::path::end().map(|| "root")).or(warp::any().map(|| "rest"))).run(x);"#,
+                &[
+                    "GET /a load",
+                    "GET /b save",
+                    "ANY / || \"root\"",
+                    "ANY {?} || \"rest\"",
+                ],
+            ),
+            (
+                r#"let files = warp::path("static").and(auth()).and(warp::fs::dir("public")); let index = warp::path::end().and(warp::fs::file("a.html")); warp::serve(files.or(index).or(warp::fs::dir("x"))).run(x);"#,
+                &[
+                    "GET /static/* warp::fs::dir(\"public\")? [auth()]",
+                    "GET / warp::fs::file(\"a.html\")?",
+                    "GET /* warp::fs::dir(\"x\")?",
+                ],
+            ),
+            // A value for the code that answers is no endpoint.
+            (
+                r#"let base = warp::path("a").and(with_db(db)); let one = base.clone().and(warp::any().map(move || cache.clone())).and_then(save); warp::serve(one).run(x);"#,
+                &["ANY /a save [warp::any().map(move || cache.clone()), with_db(db)]"],
+            ),
+        ],
     );
 }

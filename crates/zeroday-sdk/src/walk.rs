@@ -31,6 +31,9 @@ impl<'a, 's> Walk<'a, 's> {
     /// Does not look into this code, and not at what it calls. That can be a call with a closure,
     /// such as `spawn_blocking(|| ..)`, or a whole function. It can be called several times.
     ///
+    /// It asks about every piece of code, also about a block or a variable. So a question that is
+    /// only right for a call has to look at [`Code::kind`] first.
+    ///
     /// If a function of the project only gives its input to such a call, then what goes into that
     /// function is not looked into either.
     pub fn stop_at(mut self, stop: impl Fn(Code<'a>) -> bool + 's) -> Self {

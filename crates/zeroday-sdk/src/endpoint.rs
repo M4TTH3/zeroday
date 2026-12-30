@@ -68,23 +68,29 @@ impl<'a> Endpoint<'a> {
     /// `layer`, `route_layer`, `wrap`, `guard` or `with_state` gets, so `auth` for
     /// `.layer(auth)`. [`Code::parent`] is the call itself.
     ///
-    /// In axum, a layer is only around what was added before it. In actix, rocket and salvo the
-    /// order does not matter.
+    /// In axum, warp and poem, a layer is only around what was added before it. In actix, rocket
+    /// and salvo the order does not matter.
     pub fn layers(self) -> Vec<Code<'a>> {
         self.all(&self.found.layers)
     }
 
     /// What may be around it. We cannot tell for a layer in an `if` or behind a `#[cfg]`, and for
-    /// a function of a library that gets the router and that we do not know.
+    /// a function of a library that gets the router and that we do not know. If nobody calls
+    /// `fn add(scope: Scope) -> Scope`, the `scope` counts too. There are at most 100.
     pub fn possible_layers(self) -> Vec<Code<'a>> {
         self.all(&self.found.possible_layers)
     }
 
-    /// Whether one of the [`Endpoint::layers`] surely uses this function or type.
+    /// Whether every request goes through this function or type first, because it is one of the
+    /// [`Endpoint::layers`].
     ///
     /// It is found in `layer(from_fn(require_login))` and `wrap(Auth::new())`, and also if a
-    /// variable or one of your functions gives the layer. Not in `option_layer(auth)` and the
-    /// like, because then it is not always there.
+    /// variable or one of your functions gives the layer. We do not look at what it does there.
+    ///
+    /// It is `false` if the layer is not always used, as in `option_layer(auth)`, or if it is
+    /// only data for others, as in `with_state(auth)` and `Extension(auth)`. We also do not
+    /// know what a method of a library does, so `auth.unless("/open")` and `Auth::new().realm("a")`
+    /// do not count. If that is fine, ask for the method: `is_behind("lib::Auth::realm")`.
     pub fn is_behind(self, name: &str) -> bool {
         let project = self.run.sources.project();
         let mut layers = self.found.layers.iter();
@@ -92,46 +98,46 @@ impl<'a> Endpoint<'a> {
     }
 
     /// Whether the function that answers has an input with this type, so that nobody gets in
-    /// without it. `Option<User>` does not count, and neither does `Json<User>`, because anybody
-    /// can send one. It is `false` if we do not know the function.
+    /// without it. It is `false` if we do not know the function.
+    ///
+    /// The type also counts behind a reference, as a part of a tuple, and in `Extension`,
+    /// `ReqData`, `Arc`, `Box` or `Rc`. Not in anything else: anybody can send a `Json<User>`,
+    /// and `State<Repo<User>>` only knows the users. If you have such a type yourself, ask for
+    /// it by its own name.
     pub fn has_input(self, ty: &str) -> bool {
-        let can_be_anybody = |code: Code| {
-            matches!(
-                code.name(),
-                "Bytes"
-                    | "Cbor"
-                    | "Either"
-                    | "Form"
-                    | "Json"
-                    | "LazyOption"
-                    | "MsgPack"
-                    | "Multipart"
-                    | "MultipartForm"
-                    | "Option"
-                    | "Path"
-                    | "Protobuf"
-                    | "Query"
-                    | "Result"
-                    | "Vec"
-                    | "Xml"
-                    | "Yaml"
-            )
-        };
-        let is_it = |code: Code| {
-            let params = code.params().into_iter();
-            let mut types = params.filter_map(|param| match *param.kind() {
-                Kind::Param { ty, .. } => ty.map(|ty| param.at(ty)),
-                _ => None,
-            });
-            types.any(|whole| {
-                whole.inside().any(|code| {
-                    let mut around = code.around().take_while(|code| whole.contains(*code));
-                    code.is_surely_named(ty) && !around.any(can_be_anybody)
-                })
-            })
+        let is_it = |param: Code<'a>| {
+            let Kind::Param {
+                ty: Some(whole), ..
+            } = *param.kind()
+            else {
+                return false;
+            };
+            let mut todo = vec![param.at(whole)];
+            while let Some(code) = todo.pop() {
+                if code.is_surely_named(ty) {
+                    return true;
+                }
+                match code.kind() {
+                    Kind::NamedType { types, .. }
+                        if matches!(
+                            code.name(),
+                            "Arc" | "Box" | "Extension" | "Rc" | "ReqData"
+                        ) =>
+                    {
+                        todo.extend(types.iter().map(|&node| code.at(node)));
+                    }
+                    Kind::Other {
+                        name: "tuple_type",
+                        children,
+                    } => todo.extend(children.iter().map(|&node| code.at(node))),
+                    _ => {}
+                }
+            }
+            false
         };
         let handlers = self.handlers();
-        !handlers.is_empty() && handlers.into_iter().all(is_it)
+        let has_it = |handler: Code<'a>| handler.params().into_iter().any(is_it);
+        !handlers.is_empty() && handlers.into_iter().all(has_it)
     }
 
     /// The code that starts its server, such as `axum::serve(listener, app)`. If we do not find

@@ -1,7 +1,7 @@
 //! Rules for the example shop, written like those of a user.
 
 use zeroday::plugins;
-use zeroday::sdk::{Code, Exit, ExitKind, FileCx, Findings, Kind, Plugin, ProjectCx};
+use zeroday::sdk::{Code, Exit, FileCx, Findings, Kind, Plugin, ProjectCx, on_windows};
 
 pub fn all() -> Vec<Box<dyn Plugin>> {
     plugins![
@@ -23,10 +23,10 @@ impl Plugin for DeleteNeedsCheck {
     }
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        let deletes = cx.calls("crate::db::Shop::delete_order");
-        let is_check = |code: Code| code.always_calls("crate::auth::may_change");
-        for delete in Code::without_before(deletes, is_check) {
-            out.report(delete, "call may_change first");
+        for delete in cx.calls("crate::db::Shop::delete_order") {
+            if !delete.is_allowed_by("crate::auth::may_change") {
+                out.report(delete, "ask may_change first");
+            }
         }
     }
 }
@@ -86,7 +86,7 @@ impl Plugin for TransactionNeedsAnEnd {
         };
         for start in cx.method_calls("begin") {
             let mut exits = start.exits_without(is_end);
-            exits.retain(|exit: &Exit| matches!(exit.kind, ExitKind::End | ExitKind::Return));
+            exits.retain(Exit::ends_well);
             if let Some(exit) = exits.first() {
                 let line = exit.code.line();
                 out.report(start, format!("line {line} leaves it open"));
@@ -105,7 +105,7 @@ impl Plugin for NoAwaitWithLock {
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
         for lock in cx.method_calls("lock") {
             let held = lock.code_while_alive().into_iter();
-            let mut waits = held.filter(|code| matches!(code.kind(), Kind::Await { .. }));
+            let mut waits = held.filter(|code| code.is_await());
             if let Some(wait) = waits.next() {
                 let line = wait.line();
                 out.report(lock, format!("others have to wait for line {line}"));
@@ -122,12 +122,6 @@ impl Plugin for BuildsOnWindows {
     }
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        let on_windows = |name: &str, value: Option<&str>| match name {
-            "windows" => Some(true),
-            "unix" => Some(false),
-            "target_os" | "target_family" => Some(value == Some("windows")),
-            _ => None,
-        };
         for usage in cx.uses_of("std::os::unix") {
             if usage.is_built(on_windows) != Some(false) {
                 out.report(usage, "Windows does not have this");

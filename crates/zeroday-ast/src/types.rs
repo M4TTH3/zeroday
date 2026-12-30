@@ -1101,6 +1101,9 @@ impl<'a> Search<'a> {
             } => {
                 return Some(Type::new(TUPLE, self.all_written(place, children)?));
             }
+            Kind::Other {
+                name: "unit_type", ..
+            } => return Some(Type::new(TUPLE, Vec::new())),
             _ => return None,
         };
         // The compiler fills in a `_`.

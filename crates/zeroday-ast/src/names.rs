@@ -307,7 +307,7 @@ impl Names {
     }
 
     /// The module some code is in, if that is written in this file.
-    pub(crate) fn module_at(&self, tree: &Tree, id: NodeId) -> Option<usize> {
+    pub fn module_at(&self, tree: &Tree, id: NodeId) -> Option<usize> {
         let span = tree.node(id).span;
         let mut around = std::iter::once(id).chain(tree.around(id));
         // An attribute above a module is not inside it.

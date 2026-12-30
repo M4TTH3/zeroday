@@ -2,9 +2,9 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Certainty, ExitKind, Guess, Place, Walk};
+use zeroday_ast::{Certainty, Gives, Guess, Place, Walk, gives};
 
-use crate::{Code, Kind, ProjectCx, RuleRun};
+use crate::{Code, Exit, Kind, ProjectCx, RuleRun};
 
 impl<'a> Code<'a> {
     /// Whether this is a call of something with this name, or of a function of yours that always
@@ -63,7 +63,8 @@ impl<'a> Code<'a> {
             && !self.is_error_ignored()
     }
 
-    /// Whether the code goes on if this call gives an error, because nobody looks at that.
+    /// Whether the code goes on if this call gives an error, because nobody looks at that. That is
+    /// so for `check();`, `let _ = check();`, `check().ok();` and `drop(check())`.
     fn is_error_ignored(self) -> bool {
         let is_result = |code: Code| {
             let ty = code.type_of()?;
@@ -74,13 +75,17 @@ impl<'a> Code<'a> {
         let mut is_sure = false;
         while let Some(parent) = at.parent() {
             match *parent.kind() {
-                Kind::Await { .. } => at = parent,
-                // `check().ok();`
-                Kind::MethodCall { receiver, .. }
-                    if receiver == at.place.node && parent.name() == "ok" =>
-                {
-                    is_sure = true;
-                    at = parent;
+                Kind::Await { .. } => {}
+                Kind::MethodCall { receiver, .. } if receiver == at.place.node => {
+                    match gives(parent.name()) {
+                        // Only a `Result` has these.
+                        Some(Gives::OtherError | Gives::InsideOr) => is_sure = true,
+                        Some(Gives::Itself) => is_sure |= is_result(at) == Some(true),
+                        _ => return false,
+                    }
+                }
+                Kind::Call { ref args, .. } if parent.name() == "drop" && args.len() == 1 => {
+                    return is_sure || is_result(at) == Some(true);
                 }
                 Kind::Block { ref body, .. } => {
                     let is_line = body.contains(&at.place.node);
@@ -89,9 +94,18 @@ impl<'a> Code<'a> {
                 Kind::Let { pattern, .. }
                 | Kind::Assign {
                     target: pattern, ..
-                } => return self.at(pattern).text() == "_" && is_result(at) != Some(false),
+                } => {
+                    let name = self.at(pattern);
+                    let is_unused =
+                        || name.text().starts_with('_') && name.variable_uses().is_empty();
+                    return match name.text() {
+                        "_" => is_sure || is_result(at) != Some(false),
+                        _ => is_unused() && (is_sure || is_result(at) == Some(true)),
+                    };
+                }
                 _ => return false,
             }
+            at = parent;
         }
         false
     }
@@ -134,6 +148,17 @@ impl<'a> ProjectCx<'a> {
     /// }
     /// ```
     ///
+    /// To ask it about code before something, write a function with a lifetime. A closure such as
+    /// `|code: Code| ..` does not compile here.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Always, Code};
+    ///
+    /// fn is_after_audit<'a>(code: Code<'a>, audits: &Always<'a, '_>) -> bool {
+    ///     code.is_always_after(|before| audits.done_by(before))
+    /// }
+    /// ```
+    ///
     /// This reads the whole project once, so do not call it for each function.
     ///
     /// # Panics
@@ -161,11 +186,12 @@ impl<'a> Always<'a, '_> {
     }
 }
 
-/// Every function of the project that always does something wanted.
-fn functions_that_always<'a>(
+/// Every function of the project that can end up doing something wanted. One that calls another
+/// comes after that, unless they call each other.
+pub(crate) fn functions_leading_to<'a>(
     run: &'a RuleRun<'a>,
     wanted: impl Fn(Code<'a>) -> bool,
-) -> HashSet<Place> {
+) -> Vec<Code<'a>> {
     let at = |place: Place| Code::new(run, place);
     let project = run.sources.project();
     let calls = project.calls();
@@ -174,7 +200,7 @@ fn functions_that_always<'a>(
         least: Certainty::OneOfFew,
         with_tests: true,
     };
-    let functions: Vec<Place> = calls
+    let mut functions: Vec<Place> = calls
         .in_order(|_| Guess::Any)
         .into_iter()
         .flatten()
@@ -184,15 +210,22 @@ fn functions_that_always<'a>(
     let found = all.filter(|&code| wanted(code)).map(|code| code.place);
     let leads = calls.leading_to(project, found, walk);
     let leads: HashSet<Place> = leads.functions().collect();
+    functions.retain(|place| leads.contains(place));
+    functions.into_iter().map(at).collect()
+}
+
+/// Every function of the project that always does something wanted.
+fn functions_that_always<'a>(
+    run: &'a RuleRun<'a>,
+    wanted: impl Fn(Code<'a>) -> bool,
+) -> HashSet<Place> {
     let mut always = HashSet::new();
-    // A function comes after those that it calls, so we already know about them.
-    for function in functions.into_iter().filter(|place| leads.contains(place)) {
+    // We already know about the functions that this one calls.
+    for function in functions_leading_to(run, &wanted) {
         let is_it =
             |code: Code<'a>| wanted(code) || code.is_any_call() && code.only_goes_to(&always);
-        let exits = at(function).exits_without(is_it);
-        let is_bad = |kind| matches!(kind, ExitKind::Error | ExitKind::Panic);
-        if exits.iter().all(|exit| is_bad(exit.kind)) {
-            always.insert(function);
+        if !function.exits_without(is_it).iter().any(Exit::ends_well) {
+            always.insert(function.place);
         }
     }
     always

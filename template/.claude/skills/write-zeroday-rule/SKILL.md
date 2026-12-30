@@ -25,53 +25,81 @@ For anything else, copy `zeroday/src/rules/no_exit.rs`, then add the new rule to
 
 It may report too much, but it must not miss anything. Write the tests first, with `check(Rule).file(path, code).finds(count)`.
 
+To find code, with `cx` from `check_file` or `check_project`:
+
 | You need | Use |
 |---|---|
 | Calls to a function, under any import name, also if it is passed on | `cx.calls("sqlx::query")` |
 | Calls to a method, whatever the type | `cx.method_calls("unwrap")` |
 | Every use of a library or module | `cx.uses_of("stripe")` |
-| Data that gets from one place to another | `cx.taint(...)`, see below |
-| Every address of a web server, with its method, the function that answers, and the layers around it | `cx.endpoints()`, see "Look at every address" in `SRC/docs/rules.md` |
-| Recursion | `cx.call_loops()` |
-| Modules that need each other | `cx.module_loops("crate")` |
-| What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")`, or `surely_reaches` if the call is what makes the code fine |
-| Who calls a function, for example because all of them have to check something | `cx.project().possible_callers(function)`, or `callers` for only the sure ones |
-| The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..)` or `cx.walk().up_from(..)` in `check_project`. `stop_at` says where not to look |
-| What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
-| What always runs before some code | `code.is_always_after(is_check)`. With `other.always_calls("crate::check")` in `is_check`, it also finds the call in a helper. For many calls, `Code::without_before(calls, is_check)` is faster |
-| What somebody forgot on one of the ways out of a function | `code.exits_without(..)` |
-| What can run after some code, or while a lock is held | `code.code_after(..)`, `lock.code_while_alive()` |
-| What is written first in a function | `a.is_written_before(b)`. It is only about the text, so mostly you want one of the four above |
-| To report the calls that lead to a problem | `out.report_route(&Route::new([call, problem]), "message")` |
-| Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
-| The function or `impl` around some code, or its arguments | `code.function()`, `code.self_type()`, `code.args()` |
+| Anything else | `cx.find(..)` with `code.kind()` |
+| A function or type of your own by its name | `cx.definitions_of("crate::db::save")`, or `cx.has_name(..)` to only see if it exists |
+| Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
+
+To ask about a piece of code:
+
+| You want to know | Use |
+|---|---|
+| Whether it has a name, or is in a module | `code.is_named("crate::db::save")`, `code.is_in("crate::db")`. `code.is_from("std::fs")` is for everything that comes from there. `is_surely_named` is for names that make code fine |
+| Its parts, and what is around it | `code.args()`, `code.arg(0)`, `code.receiver()`, `code.parts()`, `code.inside()`, `code.function()`, `code.self_type()`, `code.parent()`, `code.around()` |
+| The parts of a function or type | `function.params()`, `result()`, `body()`, `signature()`, `is_async()`, `is_unsafe()`, `line_count()`, `constant.value()` |
+| Whether others can use it | `code.is_exported()`, or `is_public()` for only the word `pub` |
+| What it derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.attribute_args("serde")`, `code.attribute_value("serde", "rename")`, `code.docs()`, `code.comments_above()` |
+| Whether it is there on Windows, or with a feature, or is test code | `code.is_built(..)`, `code.is_test()` |
 | A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
-| Whether a value has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
-| The type of a value, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())` |
-| Whether a value is only a reference, as in `tx: &mut Tx` | `code.is_borrowed() == Some(true)` |
-| Where a variable comes from | `code.created_by()` |
-| What a variable was made from, such as `b` in `let a = b` and `if let Some(a) = b` | `code.made_from()` |
+| Every text that it can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{}` for what nobody can know |
+| The number that `4 * 1024` or a constant stands for, or the ends of `..200` | `code.number()`, or `code.possible_numbers()` if a constant has one for each system or feature. `code.range_ends()` |
+| Whether it has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
+| Its type, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())`. `cx.definitions_of_type(&ty)` is where that type is written |
+| Whether it is only a reference, as in `tx: &mut Tx` | `code.is_borrowed() == Some(true)` |
+| Where a variable comes from, and where else it is used | `code.created_by()`, `code.variable_uses()`. `code.made_from()` is the `b` in `let a = b` and `if let Some(a) = b` |
 | A value without `&`, `*`, `?`, `.unwrap()`, `.clone()`, `.as_str()` and the like | `code.unwrapped()` |
-| The start and the end of a range such as `..200` | `code.range_ends()` |
-| The number that `4 * 1024` or a constant stands for | `code.number()`, or `code.possible_numbers()` if a constant has one for each system or feature |
-| Where a number has a maximum, as after `if count > MAX { return; }` | `cx.maximums()` in `check_project` |
-| Every text that some code can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{}` for what nobody can know |
-| What a function gives back and takes, or whether other crates can use it | `function.signature()`, `function.is_exported()` |
-| What a type derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.attribute_args("serde")`, `code.docs()` |
-| Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
-| Where a value is compared with data of the visitor, such as the owner of an invoice | `cx.compared_with(..)` in `check_project`, for `trusted_check_of_part` |
-| The function or type behind a name in the code | `cx.definitions_of("crate::db::save")`, `code.targets()` |
-| Anything else | `cx.find(...)` with `code.kind()` |
+| The function or type behind a name in the code | `code.definitions()` |
+
+To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. If a call makes the code fine, use what is sure, such as `always_calls`. If it is the problem, use what is possible, such as `reaches`:
+
+| You want to know | Use |
+|---|---|
+| Whether some code only runs if a check said yes, such as a permission | `code.is_allowed_by("crate::auth::may_delete")`, also with the check in a helper. For more than a name, `cx.checks(..).allow(code)`. It does not see what the check was asked about |
+| What always runs before some code | `code.is_always_after(is_check)`. `is_check` can be `\|other\| other.is_call_to("crate::check")`, or `always_calls` to also find the call in a helper. It does not matter what the other call says |
+| Whether a function or call always does something | `code.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
+| What a function can end up calling | `cx.project().reaches(function, "sqlx::query")`, or `route_to` for the way there |
+| Which functions a call goes to | `call.possible_targets()`, `call.sure_targets()`, `call.goes_to(function)` |
+| Who calls a function, and what they give it | `cx.project().possible_callers(function)` or `sure_callers`, then `call.args_for(function)` |
+| The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
+| What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
+| What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it |
+| What can run before or after some code, or while a lock is held | `code.code_before(..)`, `code.code_after(..)`, `lock.code_while_alive()`. `code.is_await()` is for `.await`, `join!` and `select!` |
+| What is written first | `a.is_written_before(b)`. It is only about the text, so mostly you want one of the others |
+
+To look at the whole project, in `check_project`. They are too slow to ask again for each file:
+
+| You need | Use |
+|---|---|
+| Data that gets from one place to another | `cx.taint(..)`, see below |
+| Every address of a web server, with its method, the function that answers, and the layers around it | `cx.endpoints()`, see "Look at every address" in `SRC/docs/rules.md` |
+| Where a number has a maximum, as after `if count > MAX { return; }` | `cx.maximums()`, or `cx.limited_numbers()` for `cleaned_by` |
+| Where a value is compared with data of the visitor, such as the owner of an invoice | `cx.compared_with(..)`, for `trusted_check_of_part` |
+| Recursion, and modules that need each other | `cx.call_loops()`, or `call_loops_through` for only some calls, and `cx.module_loops("crate")` |
+
+To report the calls that lead to a problem, use `out.report_route(&Route::new([call, problem]), "message")`.
 
 To see how code looks as a tree, run `Z outline 'text[..200]'`, or `Z outline src/main.rs:12` for a line of a file.
 
 Names of your own code start with `crate::` in a rule. `code.full_names()` gives the name of the package instead, or `my_app` in a test. Do not compare them as text. Use `code.is_named("crate::db::save")`.
 
-For more, read `SRC/crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `SRC/crates/zeroday-ast/src/kind.rs` for every `Kind`.
+Many of these take a name. A single name such as `lock` fits more than a full one such as `crate::db::Store::lock`:
 
-`taint`, `endpoints`, `call_loops`, `module_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
+| | With a single name | Use it for |
+|---|---|---|
+| `cx.calls(name)`, `code.is_named(name)` | Everything whose full name ends with it. For a method, only if the type of `x` in `x.lock()` is known | What may be a problem |
+| `cx.method_calls(name)`, `code.is_call_to(name)` | Every method called that, whatever the type is | What may be a problem, if nobody knows the type |
+| `code.is_surely_named(name)` | The same as `is_named`, but never a guess | What makes code fine |
+| `code.always_calls(name)`, `code.is_allowed_by(name)` | Every call and method called that, also in a helper | What makes code fine |
+
+Each of these has more in its docs, such as what it does not know. To read them, look for the name with `grep -rn "pub fn is_allowed_by" SRC/crates/zeroday-sdk/src`. Every `Kind` is in `SRC/crates/zeroday-ast/src/kind.rs`, and `SRC/crates/system-tests/src/shop.rs` has complete rules.
 
 Run the tests:
 

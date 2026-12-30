@@ -6,15 +6,19 @@
 //! says what is added on the way to the next one.
 //!
 //! All routes in a router go the same way from there, so each spot is only looked at once.
+//!
+//! This is no part of the graph for data, though both go through variables, fields and calls. The
+//! order counts here: a layer is only around the routes that are already there, and `nest` puts
+//! its address in front of the others.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{Kind, NodeId, Order, Place, Project, Tree, VariableId, macro_name};
+use zeroday_ast::{Kind, Literal, NodeId, Order, Place, Project, Tree, VariableId, macro_name};
 
-use crate::addresses;
-use crate::chains::{Chains, Layer, List, Lists};
-use crate::handlers::attributes;
+use crate::addresses::{self, UNKNOWN, join};
+use crate::chains::{Branch, Chains, Layer, List, Lists};
+use crate::handlers::{HttpMethod, attributes};
 use crate::library::{self, Around, RouterMethod, RouterPart};
 
 /// A place in the code that has a router, or something that is in one.
@@ -26,6 +30,9 @@ pub struct Spot {
     pub has: Has,
     /// The number of the field that has it, as in `App { router }`. `None` if it is no struct.
     field: Option<u32>,
+    /// The input of a function that the router comes from, as `scope` in
+    /// `scope.route("/a", load)`. Whoever calls the function can have an address in front.
+    input: Option<Place>,
     /// Whether it only answers the addresses that are left, as in `fallback(missing)`.
     pub is_rest: bool,
     /// Whether it started in test code. Nothing else goes through test code.
@@ -59,6 +66,8 @@ pub struct Arrow {
     pub drops_slash: bool,
     /// What is put around it.
     pub layers: List,
+    /// The methods that it lets in, as in `warp::get().and(routes)`. Empty for all.
+    pub methods: Vec<HttpMethod>,
 }
 
 /// Where an arrow leads.
@@ -135,13 +144,15 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Adds code whose value is something for a router. Gives the number of the spot.
-    pub fn start(&mut self, at: Place, is_rest: bool) -> u32 {
+    /// Adds code whose value is something for a router. `input` is the one that the router
+    /// comes from. Gives the number of the spot.
+    pub fn start(&mut self, at: Place, is_rest: bool, input: Option<Place>) -> u32 {
         let in_tests = self.project.file(at.file).is_test(at.node);
         self.number(Spot {
             at,
             has: Has::It,
             field: None,
+            input,
             is_rest,
             in_tests,
             calls: 0,
@@ -151,13 +162,98 @@ impl<'a> Walk<'a> {
     /// Follows everything that was added, and gives the arrows from each spot.
     pub fn run(&mut self) -> &[Vec<Arrow>] {
         while let Some(&spot) = self.spots.get(self.arrows.len()) {
-            let arrows = match self.arrows.len() < MAX_SPOTS {
+            let mut arrows = match self.arrows.len() < MAX_SPOTS {
                 true => self.next(spot),
                 false => vec![Arrow::to(Goal::Lost(spot.at))],
             };
+            for arrow in &mut arrows {
+                if let Some(input) = spot.input.filter(|_| !matches!(arrow.to, Goal::Spot(_))) {
+                    self.add_unknown(arrow, input);
+                }
+            }
             self.arrows.push(arrows);
         }
         &self.arrows
+    }
+
+    /// Puts what an input can already have around an arrow, if we do not see who gives it.
+    fn add_unknown(&mut self, arrow: &mut Arrow, input: Place) {
+        let branch = self
+            .chains
+            .unknown_input(self.project, &mut self.lists, input);
+        self.add_branch(arrow, &branch);
+    }
+
+    /// The same if the arrow puts another address in front of it.
+    fn add_unknown_inside(&mut self, arrow: &mut Arrow, input: Place) {
+        let branch = self
+            .chains
+            .unknown_input(self.project, &mut self.lists, input);
+        let outer = std::mem::replace(arrow, Arrow::to(arrow.to));
+        self.add_branch(arrow, &branch);
+        let outer = Branch {
+            address: outer.address,
+            layers: outer.layers,
+            methods: outer.methods,
+            input: None,
+        };
+        self.add_branch(arrow, &outer);
+    }
+
+    fn add_branch(&mut self, arrow: &mut Arrow, branch: &Branch) {
+        let inner = (arrow.address.as_deref(), arrow.drops_slash);
+        arrow.drops_slash = match inner {
+            (Some(_), drops_slash) => drops_slash,
+            _ => false,
+        };
+        arrow.address = join(branch.address.as_deref(), inner.0, false);
+        arrow.layers = self.lists.join(arrow.layers, branch.layers);
+        if arrow.methods.is_empty() {
+            arrow.methods.clone_from(&branch.methods);
+        }
+    }
+
+    /// The arrows from a function to a call of it. If the router comes from an input of the
+    /// function, `argument` can already have an address and layers.
+    fn out_of(
+        &mut self,
+        spot: Spot,
+        function: Place,
+        to: Spot,
+        argument: impl Fn(usize) -> Option<NodeId>,
+    ) -> Vec<Arrow> {
+        let tree = &self.project.file(function.file).tree;
+        let number = spot.input.filter(|input| {
+            input.file == function.file && tree.node(input.node).parent == Some(function.node)
+        });
+        let Some(input) = number else {
+            return self.only(to);
+        };
+        let params = match tree.kind(function.node) {
+            Kind::Function { params, .. } | Kind::Closure { params, .. } => &params[..],
+            _ => &[],
+        };
+        let number = params.iter().position(|&param| param == input.node);
+        let to = Spot { input: None, ..to };
+        let Some(node) = number.and_then(argument) else {
+            let mut arrow = self.arrow(to);
+            self.add_unknown(&mut arrow, input);
+            return vec![arrow];
+        };
+        let at = Place { node, ..to.at };
+        let chain = self.chains.read(self.project, &mut self.lists, at);
+        let branches = chain.branches.iter().map(|branch| {
+            let input = branch.input;
+            let mut arrow = self.arrow(Spot { input, ..to });
+            self.add_branch(&mut arrow, branch);
+            arrow
+        });
+        branches.collect()
+    }
+
+    /// The code of a spot.
+    pub fn place(&self, spot: u32) -> Place {
+        self.spots[spot as usize].at
     }
 
     /// Whether a router came through this code.
@@ -230,6 +326,10 @@ impl<'a> Walk<'a> {
                     None => self.changed(spot, target),
                 }
             }
+            // `self.router = self.router.route(..)` puts the old one nowhere.
+            Kind::Assign {
+                target, op: None, ..
+            } if target == node => Vec::new(),
             Kind::Return { .. } => match Order::root_of(tree, parent) {
                 Some(root) => self.leave_function(spot, root),
                 None => lost,
@@ -394,35 +494,44 @@ impl<'a> Walk<'a> {
         };
         let number = params.iter().position(|&one| one == param).unwrap_or(0);
         if matches!(tree.kind(function), Kind::Closure { .. }) {
+            // The router that `configure(|config| ..)` is called on has the address.
             arrows.push(self.arrow(Spot {
                 has: Has::Adds,
+                input: None,
                 ..spot.at_node(function)
             }));
             return arrows;
         }
         for (call, before) in self.callers(spot, function) {
-            let spot = Spot {
+            let to = Spot {
                 at: call,
                 calls: before,
                 ..spot
             };
-            let tree = self.tree(spot);
-            let argument = match tree.kind(call.node) {
-                Kind::Call { args, .. } => args.get(number).copied(),
-                Kind::MethodCall { receiver, args, .. } => match number.checked_sub(1) {
-                    Some(number) => args.get(number).copied(),
-                    None => Some(*receiver),
-                },
-                _ => {
-                    arrows.push(self.arrow(Spot {
-                        has: Has::Adds,
-                        ..spot
-                    }));
-                    continue;
-                }
+            let tree = self.tree(to);
+            if !matches!(
+                tree.kind(call.node),
+                Kind::Call { .. } | Kind::MethodCall { .. }
+            ) {
+                arrows.push(self.arrow(Spot {
+                    has: Has::Adds,
+                    input: None,
+                    ..to
+                }));
+                continue;
+            }
+            let Some(given) = argument(tree, call.node, number) else {
+                continue;
             };
-            if let Some(argument) = argument {
-                arrows.extend(self.changed(spot, argument));
+            for arrow in self.changed(to, given) {
+                let Goal::Spot(next) = arrow.to else {
+                    arrows.push(arrow);
+                    continue;
+                };
+                let next = self.spots[next as usize];
+                let function = spot.at_node(function).at;
+                let argument = |number| argument(tree, call.node, number);
+                arrows.extend(self.out_of(spot, function, next, argument));
             }
         }
         if arrows.is_empty() {
@@ -437,10 +546,21 @@ impl<'a> Walk<'a> {
         let here = spot.at_node(function);
         match file.tree.kind(function) {
             Kind::Closure { .. } => {
-                return self.only(Spot {
+                let to = Spot {
                     has: Has::Makes,
                     ..here
-                });
+                };
+                let around = file.tree.node(function).parent;
+                let around = around.map(|node| file.tree.kind(node));
+                // What `map` is called on gives the address to `scope.map(|scope| ..)`.
+                return match around {
+                    Some(Kind::MethodCall { method, .. })
+                        if matches!(file.tree.text(*method), "map" | "pipe" | "then") =>
+                    {
+                        self.only(Spot { input: None, ..to })
+                    }
+                    _ => self.out_of(spot, here.at, to, |_| None),
+                };
             }
             Kind::Async { .. } => return self.only(here),
             _ => {}
@@ -462,12 +582,14 @@ impl<'a> Walk<'a> {
                 tree.kind(at.node),
                 Kind::Call { .. } | Kind::MethodCall { .. }
             );
-            arrows.push(self.arrow(Spot {
+            let to = Spot {
                 at,
                 has: if is_call { spot.has } else { Has::Makes },
                 calls,
                 ..spot
-            }));
+            };
+            let argument = |number| argument(tree, at.node, number);
+            arrows.extend(self.out_of(spot, here.at, to, argument));
         }
         arrows
     }
@@ -927,7 +1049,7 @@ impl<'a> Walk<'a> {
         let chain = self
             .chains
             .read(self.project, &mut self.lists, place(receiver));
-        let inner = match method {
+        let own = match method {
             Some(RouterMethod::Route | RouterMethod::Nest) if input > 0 => {
                 let last = (spot.calls as usize).checked_sub(1);
                 let call = last.map(|last| self.calls[last].0);
@@ -936,24 +1058,41 @@ impl<'a> Walk<'a> {
             Some(RouterMethod::Rest) if chain.part != RouterPart::Methods => {
                 vec!["/*".to_owned()]
             }
+            // We do not know what `other.add("/a", router)` does.
+            None if input > 0 && matches!(tree.kind(args[0]), Kind::Literal(Literal::Text)) => {
+                vec![UNKNOWN.to_owned()]
+            }
             _ => Vec::new(),
         };
-        let drops_slash = method == Some(RouterMethod::Nest);
-        let mut all = chain.addresses.clone();
-        addresses::add_addresses(&mut all, &inner);
-        let arrow = Arrow {
-            layers: chain.layers,
-            drops_slash,
-            ..self.arrow(given)
+        let own: Vec<Option<String>> = match own.is_empty() {
+            true => vec![None],
+            false => own.into_iter().map(Some).collect(),
         };
-        if all.is_empty() {
-            return vec![arrow];
+        // `builder.serve_with(io, app)` can be about anything.
+        let nothing = [Branch::default()];
+        let branches = match (method, chain.part) {
+            (None, RouterPart::Other) => &nothing[..],
+            _ => &chain.branches,
+        };
+        let mut arrows = Vec::new();
+        for branch in branches {
+            for own in &own {
+                let mut arrow = Arrow {
+                    address: own.clone(),
+                    drops_slash: method == Some(RouterMethod::Nest),
+                    ..self.arrow(Spot {
+                        input: branch.input,
+                        ..given
+                    })
+                };
+                if let Some(input) = spot.input {
+                    self.add_unknown_inside(&mut arrow, input);
+                }
+                self.add_branch(&mut arrow, branch);
+                arrows.push(arrow);
+            }
         }
-        let with = |address: String| Arrow {
-            address: Some(address),
-            ..arrow.clone()
-        };
-        all.into_iter().map(with).collect()
+        arrows
     }
 }
 
@@ -974,7 +1113,20 @@ impl Arrow {
             address: None,
             drops_slash: false,
             layers: 0,
+            methods: Vec::new(),
         }
+    }
+}
+
+/// What a call gives to the input with this number. What a method is called on has number 0.
+fn argument(tree: &Tree, call: NodeId, number: usize) -> Option<NodeId> {
+    match tree.kind(call) {
+        Kind::Call { args, .. } => args.get(number).copied(),
+        Kind::MethodCall { receiver, args, .. } => match number.checked_sub(1) {
+            Some(number) => args.get(number).copied(),
+            None => Some(*receiver),
+        },
+        _ => None,
     }
 }
 

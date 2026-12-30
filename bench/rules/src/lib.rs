@@ -115,7 +115,8 @@ impl Plugin for ShellSetting {
     }
 }
 
-/// Like [`Decision::no_call_without`], for code that is not a call.
+/// Like [`Decision::no_call_without`], for code that is not a call. The other call can be
+/// anywhere in the function, or in what it calls.
 struct Without {
     id: &'static str,
     message: &'static str,
@@ -130,7 +131,7 @@ impl Plugin for Without {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         for code in cx.find(self.does) {
-            let is_safe = |function: Code| function.always_calls(self.calls);
+            let is_safe = |function| cx.reaches(function, self.calls);
             if !code.function().is_some_and(is_safe) {
                 out.report(code, self.message);
             }

@@ -1,9 +1,9 @@
 //! What can run before and after some code.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use zeroday_ast::{After, Answer, ExitKind, NodeId, Order, Place, while_alive};
+use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, while_alive};
 
 use crate::{Code, Kind};
 
@@ -17,6 +17,14 @@ pub struct Exit<'a> {
     pub code: Code<'a>,
     /// How it ends.
     pub kind: ExitKind,
+}
+
+impl Exit<'_> {
+    /// Whether the function did not stop with an error or panic. Its last value can still be an
+    /// `Err(..)` that somebody else made.
+    pub fn ends_well(&self) -> bool {
+        !matches!(self.kind, ExitKind::Error | ExitKind::Panic)
+    }
 }
 
 /// Something that has to be so, or must not be so, for some code to run. See
@@ -34,6 +42,8 @@ pub struct Condition<'a> {
     /// Whether it has to be true, to fit or to go well. A `check(x)?` above only says that it
     /// went well, and not that it gave `true`.
     pub is: bool,
+    /// Whether this is a `check(x)?`, and nothing asks what it gave.
+    pub(crate) only_no_error: bool,
 }
 
 /// Questions about what runs, and not about the text as in [`Code::is_written_before`]:
@@ -135,51 +145,13 @@ impl<'a> Code<'a> {
     /// answer is no.
     ///
     /// This is about what ran, and not about what it said. After `if !check() { log(); }`, the
-    /// answer is yes, because the check ran. For many calls, [`Code::without_before`] is faster.
+    /// answer is yes, because the check ran. For a check that has to say yes, use
+    /// [`Code::is_allowed_by`].
     pub fn is_always_after(self, wanted: impl Fn(Code<'a>) -> bool) -> bool {
         let wanted = |node| wanted(self.at(node));
         let tree = &self.source().tree;
         let mut orders = self.orders_around();
         orders.any(|(order, _, node)| order.is_always_after(tree, node, &wanted))
-    }
-
-    /// The ones of `all` that can run without a `wanted` before them in the same function.
-    ///
-    /// ```
-    /// use zeroday_sdk::{Code, FileCx};
-    ///
-    /// /// Every `delete` that can run without a `check` before it.
-    /// fn unchecked<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
-    ///     let is_check = |code: Code| code.is_call_to("crate::check");
-    ///     Code::without_before(cx.calls("crate::delete"), is_check)
-    /// }
-    /// ```
-    pub fn without_before(
-        all: impl IntoIterator<Item = Code<'a>>,
-        wanted: impl Fn(Code<'a>) -> bool,
-    ) -> Vec<Code<'a>> {
-        // One walk from the start of a function answers it for all code in there.
-        let mut reached: BTreeMap<Place, After> = BTreeMap::new();
-        let mut all: Vec<Code> = all.into_iter().collect();
-        all.retain(|code| {
-            let tree = &code.source().tree;
-            !code.orders_around().any(|(order, root, node)| {
-                let place = Place {
-                    node: root,
-                    ..code.place
-                };
-                let reached = reached.entry(place).or_insert_with(|| {
-                    let stop = |node| wanted(code.at(node));
-                    order.after(tree, root, &stop).unwrap_or_default()
-                });
-                order.piece_of(tree, node).is_some_and(|piece| {
-                    piece != root
-                        && reached.nodes.binary_search(&piece).is_err()
-                        && reached.stops.binary_search(&piece).is_err()
-                })
-            })
-        });
-        all
     }
 
     /// Everything that decides whether this code runs, up to the function that it is in. It also
@@ -205,9 +177,6 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn conditions(self) -> Vec<Condition<'a>> {
-        /// How many variables to look into. Real code has a few.
-        const MAX_VALUES: usize = 100;
-
         // The last one is the next to look at.
         let mut todo = Vec::new();
         let mut at = self;
@@ -220,6 +189,20 @@ impl<'a> Code<'a> {
             todo.extend(answers.into_iter().rev());
             at = self.at(root);
         }
+        self.each_condition(todo)
+    }
+
+    /// The same for the code that runs if this is true, or if it is false.
+    pub(crate) fn conditions_if(self, is: bool) -> Vec<Condition<'a>> {
+        self.each_condition(self.answers_if(is).into_iter().rev().collect())
+    }
+
+    /// The conditions for these answers, and for what variables are made from. It starts with the
+    /// last one.
+    fn each_condition(self, mut todo: Vec<Answer>) -> Vec<Condition<'a>> {
+        /// How many variables to look into. Real code has a few.
+        const MAX_VALUES: usize = 100;
+
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         let mut values = 0;
@@ -239,14 +222,12 @@ impl<'a> Code<'a> {
                 todo.extend(value.answers_if(is).into_iter().rev());
             }
         }
-        // If `x?` is false, that says more than that it went well.
-        found.retain(|one| {
-            let answer = Answer {
-                question: one.code.place.node,
-                is: false,
-            };
-            !one.is || !matches!(one.code.kind(), Kind::OrReturn { .. }) || !seen.contains(&answer)
-        });
+        // If `x?` is true or false, that says more than that there was no error.
+        let has_value = |code: Code| {
+            let question = code.place.node;
+            [true, false].map(|is| seen.contains(&Answer::new(question, is))) != [false, false]
+        };
+        found.retain(|one| !one.only_no_error || !has_value(one.code));
         found
     }
 
@@ -255,28 +236,21 @@ impl<'a> Code<'a> {
         let node = self.place.node;
         match self.order() {
             Some((order, _)) => order.answers_if(&self.source().tree, node, is),
-            None => vec![Answer { question: node, is }],
+            None => vec![Answer::new(node, is)],
         }
     }
 
-    /// The value of a variable that never changes.
+    /// The value of a variable that never changes. `None` if there is one for each system.
     fn only_value(self) -> Option<Code<'a>> {
-        let Kind::Path { .. } = self.kind() else {
+        let [value] = self.each_made_from()[..] else {
             return None;
         };
-        let Kind::Let {
-            pattern,
-            value: Some(value),
-            ..
-        } = *self.created_by()?.kind()
-        else {
-            return None;
+        // In `let Some(a) = b`, `a` is not the same as `b`.
+        let is_same = |by: Code| match *by.kind() {
+            Kind::Let { pattern, .. } => matches!(by.at(pattern).kind(), Kind::Binding { .. }),
+            _ => false,
         };
-        let is_simple = matches!(
-            self.at(pattern).kind(),
-            Kind::Binding { mutable: false, .. }
-        );
-        is_simple.then(|| self.at(value))
+        self.created_by().is_some_and(is_same).then_some(value)
     }
 
     /// Where the function can end after this, without a `wanted` in between. For a function or
@@ -284,17 +258,44 @@ impl<'a> Code<'a> {
     /// out.
     ///
     /// ```
-    /// use zeroday_sdk::{Code, Exit, ExitKind, FileCx};
+    /// use zeroday_sdk::{Code, Exit};
     ///
     /// /// Where a handler ends well, but wrote nothing into the log.
     /// fn silent<'a>(handler: Code<'a>) -> Vec<Exit<'a>> {
     ///     let mut exits = handler.exits_without(|code| code.is_call_to("crate::audit"));
-    ///     exits.retain(|exit| matches!(exit.kind, ExitKind::End | ExitKind::Return));
+    ///     exits.retain(Exit::ends_well);
     ///     exits
     /// }
     /// ```
     pub fn exits_without(self, wanted: impl Fn(Code<'a>) -> bool) -> Vec<Exit<'a>> {
         self.after(&wanted).1
+    }
+
+    /// Whether this waits for something, so that others can run until it goes on. That is an
+    /// `x.await`, and also `join!`, `try_join!`, `select!` and `select_biased!` of `tokio` and
+    /// `futures`. It does not look into your own macros.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Every `lock` that somebody holds while others can run.
+    /// fn held_too_long<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut locks = cx.method_calls("lock");
+    ///     locks.retain(|lock| lock.code_while_alive().into_iter().any(Code::is_await));
+    ///     locks
+    /// }
+    /// ```
+    pub fn is_await(self) -> bool {
+        const LIBRARIES: [&str; 3] = ["tokio", "futures", "futures_util"];
+
+        match self.kind() {
+            Kind::Await { .. } => true,
+            Kind::Macro { .. } => {
+                let is_one = ["join", "try_join", "select", "select_biased"].contains(&self.name());
+                is_one && LIBRARIES.iter().any(|library| self.is_from(library))
+            }
+            _ => false,
+        }
     }
 
     /// Whether the code after this never runs, because this always ends with `return`, `break`,
@@ -456,6 +457,7 @@ impl<'a> Condition<'a> {
             code,
             about: about.map_or(code, |about| code.at(about)),
             is: answer.is,
+            only_no_error: answer.only_no_error,
         }
     }
 

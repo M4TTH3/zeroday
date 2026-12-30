@@ -1348,8 +1348,10 @@ impl<'a> Follower<'a> {
         passed: &PassedFunction,
         given: &CallInput,
     ) {
+        // `from_fn_with_state(app, guard)` gives all of `app` to `State(app)`.
+        let keeps_fields = came.keeps_fields || passed.gets.is_some();
         let (handed, others, all) =
-            self.given_to_passed(fact, id, call, passed.number, given, came.keeps_fields);
+            self.given_to_passed(fact, id, call, passed.number, given, keeps_fields);
         let here = Stop::at(self.place(passed.node));
         if passed.is_sink {
             let inside = Trail::new(vec![(here, None)]);

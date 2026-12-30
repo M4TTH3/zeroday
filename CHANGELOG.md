@@ -20,34 +20,36 @@
 
 **For your own rules**
 
-- A rule can ask who calls a function, and make its own routes.
-- `possible_texts` gives each text that some code can be, such as a query out of `format!`, constants and variables.
-- `unwrapped` gives the `x` in `&x.clone()?`, and `made_from` gives the `b` in `let a = b`.
-- `number` gives what `4 * 1024` or a constant stands for. `possible_numbers` gives all of them if a constant has one for each system or feature.
-- `is_built` says whether some code is there on Windows or with a feature. `derives`, `attribute_args`, `docs`, `signature`, `is_exported` and `definitions` say more about what a function or type is.
-- `compared_with` finds where data is compared with other data, and `trusted_check_of_part` counts such a check for the whole struct.
-- `every_source` gives a route from each source, and `Route::source` says where it starts. If a function has too many, each sink keeps one first.
-- `cleaned_by` goes before a sink, so a place that is both is safe.
-- `[item; length]` is a `Kind::Repeat` now, and no longer a `Kind::List` with two items.
-- `endpoints` lists every address of a web server, with the function that answers and the layers around it.
-- `safe_letters` says that a text of letters and digits is safe.
-- `limited_numbers` finds numbers with a maximum, as after `if count > MAX { return; }`, and `maximums` says more about each.
-- `cx.walk()` follows calls from a function to some code, or from some code up to who gets there. `stop_at` says where not to look.
-- `conditions` gives all that has to be so for some code to run, as after `if !user.is_admin() { return; }`.
-- New questions about the order in which code runs: `is_always_after` for a check that has to come first, `exits_without` for what somebody forgot on a way out, and `code_while_alive` for what runs while a lock is held. With `always_calls`, a check in a helper counts too.
-- `is_written_before` says what comes first in the text of a function. On `main`, it was called `is_before` for a while.
-- `sure_targets` also knows your own operators, such as `a + b` with an `impl Add`.
+A rule can now ask what code does, and not only what it is called. [All questions](docs/rules.md#ask-what-the-code-does)
+
+- What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without`, `code_after`, `code_while_alive` and `conditions` know branches, loops, `return` and `?`. `always_calls` also looks into the functions that are called.
+- Who calls what: `walk` gives the ways from functions to some code, or from some code up to who gets there. `possible_callers`, `possible_targets` and `args_for` are about one call. They also know your own operators, such as `a + b` with an `impl Add`, and functions that your own `macro_rules!` makes.
+- Web servers: `endpoints` lists every address, with the function that answers and the layers around it.
+- Values: `possible_texts` gives each text that some code can be, such as a query out of `format!`, constants and variables. `number` and `possible_numbers` give what `4 * 1024` or a constant stands for. `maximums` and `limited_numbers` find numbers with a maximum, and `compared_with` data that is compared with other data. `unwrapped` gives the `x` in `&x.clone()?`, and `made_from` gives the `b` in `let a = b`.
+- Functions and types: `is_built` says whether some code is there on Windows or with a feature. `definitions`, `derives`, `attribute_args`, `docs`, `signature` and `is_exported` say more about what something is. `attributes` also gives the `#![cfg(unix)]` at the top of a file, module or function.
+- Names: `is_named` and `call("reqwest::Client::get")` also find the last call in `Client::builder().timeout(x).build()?.get(url)`. They take for granted that a method of a library with an input gives the same type again. `is_surely_named` does not. The `email` in `User { email: text }` has the full name of the field, so a rule finds everybody who sets it.
+- Routes: `every_source` gives one from each source, `Route::source` says where it starts, and `trusted_check_of_part` counts a check of one field for the whole struct. `safe_letters` says that a text of letters and digits is safe.
 - `outline` shows how a rule sees some code.
-- `type_of` knows many more types: lists such as `[u8]`, constructors such as `PathBuf::from(..)`, guards such as `std::sync::MutexGuard`, errors, `Self::Item` and own operators. A call of an `async fn` gives a `std::future::Future` now. `has_type` still finds what it gives.
-- `attributes` also gives the `#![cfg(unix)]` at the top of a file, module or function.
-- `is_named` and `call("reqwest::Client::get")` also find the last call in `Client::builder().timeout(x).build()?.get(url)`. They take for granted that a method of a library with an input gives the same type again. `is_surely_named` does not, and such a call is never a sure target.
-- The `email` in `User { email: text }` and `let User { email, .. } = user` has the full name of the field, so a rule finds everybody who sets it.
-- `is_from("std::fs")` also works in a module with `use super::*`.
-- An `impl Load for Vec<u8>` does not count for a `Vec<User>`, and a variable of `select!` has the type after the `.await`.
-- `is_borrowed` tells `&Db` from `Db`, and `outer_type_of` gives the `Arc` of `Arc::new(unknown())`.
-- `has_type("crate::Amount")` also finds `type Amount = i64;`.
-- `without_library_data` is now called `only_named_sinks`.
-- A sink that names only `std::fs::File::open` now finds only files that are read. Add `std::fs::File::create` for those that are changed.
+- `type_of` knows many more types: lists such as `[u8]`, constructors such as `PathBuf::from(..)`, guards such as `std::sync::MutexGuard`, errors, `Self::Item` and own operators. `is_borrowed` tells `&Db` from `Db`, and `outer_type_of` gives the `Arc` of `Arc::new(unknown())`.
+- `problems` in the manifest lists every `crate::` name that a rule asks for and that does not exist. A name that nothing can have, such as `cx.calls("a b")`, fails the test.
+
+**What to change in rules for `v0.0.1`**
+
+| Before | Now |
+|---|---|
+| `code.targets()` | `code.sure_targets()`, or `possible_targets` if the call is the problem |
+| `cx.callers(function)` | `cx.sure_callers(function)`, or `possible_callers` |
+| `cx.surely_reaches(function, name)` | `function.always_calls(name)`, which says no if the call is only in an `if`. If it only has to be somewhere, use `reaches` |
+| `code.is_written_in("std::fs")` | `code.is_from("std::fs")` |
+| `without_library_data()` | `only_named_sinks()` |
+| `Kind::List` for `[item; length]` | `Kind::Repeat` |
+| A place that is a sink and in `cleaned_by` was reported | It is safe |
+| `call.args()[0]` | `call.arg(0)`. `cx.calls` also gives functions that are passed on, and those have no arguments |
+| `must_call` and `no_call_without` | The same, but the other call has to run on every way that does not end in an error |
+| `public_inputs()` | The same, but no functions in a private module that no `pub use` passes on |
+| A call of an `async fn` had the type of its result | It has a `std::future::Future`. `has_type` still finds what it gives |
+| `has_type("crate::Amount")` did not find `type Amount = i64;` | It does |
+| `std::fs::File::open` as a sink also stood for files that are changed | Add `std::fs::File::create` for those |
 
 **For your AI agent**
 

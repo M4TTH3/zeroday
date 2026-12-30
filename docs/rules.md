@@ -79,10 +79,10 @@ The four after `fixed-temp-file` go by the names of variables, functions and lib
 
 ## Write a rule in Rust
 
-For anything else, a rule is a small Rust type. This one finds every order that can be deleted before somebody checked the permission, also if the check is in a helper:
+For anything else, a rule is a small Rust type. This one finds every order that can be deleted although `check_permission` said no, or nobody asked it. The check can also be in a helper:
 
 ```rust
-use zeroday::sdk::{Code, FileCx, Findings, Plugin};
+use zeroday::sdk::{FileCx, Findings, Plugin};
 
 struct DeleteNeedsPermission;
 
@@ -92,9 +92,8 @@ impl Plugin for DeleteNeedsPermission {
     }
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        let is_check = |code: Code| code.always_calls("crate::auth::check_permission");
         for delete in cx.calls("crate::db::delete_order") {
-            if !delete.is_always_after(is_check) {
+            if !delete.is_allowed_by("crate::auth::check_permission") {
                 out.report(delete, "check the permission before you delete something");
             }
         }
@@ -121,7 +120,8 @@ A rule does not have to go by names alone:
 
 | You want to know | Use |
 |---|---|
-| What always runs before some code | `code.is_always_after(..)`, or `Code::without_before` for many calls |
+| Whether some code only runs if a check said yes | `code.is_allowed_by("crate::auth::check")` |
+| What always runs before some code | `code.is_always_after(..)` |
 | Whether a function always does something, itself or through others | `function.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
@@ -159,18 +159,18 @@ It knows axum with `utoipa-axum` and `aide`, actix, rocket and warp, and the usu
 |---|---|
 | Which function or closure answers | `handlers()`. Empty if it is from a library |
 | The method and the address | `method()` and `path()`, such as `/api/users/{id}`. `pattern()` is `/api/users/{}`, to find two that are the same |
-| Whether it has an input such as `user: User` | `has_input("crate::auth::User")`. An `Option<User>` or `Json<User>` does not count, because that can be anybody |
-| Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")` |
+| Whether it has an input such as `user: User` | `has_input("crate::auth::User")`. It also counts in `Extension`, `ReqData`, `Arc`, `Box`, `Rc` and tuples. Not in others such as `Option<User>` or `Json<User>`, because that can be anybody |
+| Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")`. Not if it is only data, as in `Extension(auth)`, or if it can be left out, as in `auth.unless("/open")` |
 | Everything around it, such as a layer, a guard or the state | `layers()`, from the inside to the outside |
 | Whether two are in the same server | `server()` |
 
-In axum, a layer is only around the routes that come before it, and zeroday goes by that. In the others the order does not matter.
+In axum, warp and poem, a layer is only around the routes that come before it, and zeroday goes by that. In the others the order does not matter.
 
 If it cannot know something, it says so, and a rule should not count that as good news:
 
 - `path()` has a `{?}` for each part that it does not know, and `/*` for everything below an address.
 - `method()` can be `Any`, or `Unknown`. `only_reads()` is `false` for both.
-- `possible_layers()` has what is only sometimes there, such as a layer in an `if`. `is_behind` does not count those.
+- `possible_layers()` has what is only sometimes there, such as a layer in an `if`, but at most 100. `is_behind` does not count those.
 - `is_served()` is `false` if it does not see where the server starts. Then there can be more in front of the address, and more layers.
 
 It does not find a server that a macro of a library makes, or one with a router of your own.

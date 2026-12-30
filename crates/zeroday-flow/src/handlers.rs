@@ -3,7 +3,7 @@
 //! It is given to a router, as in `get(load)`, or it has an attribute such as `#[get("/a")]`.
 //! `visitors` needs it for the inputs of that code, and `endpoints` for its address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Tree};
@@ -121,7 +121,7 @@ impl fmt::Display for HttpMethod {
 pub struct Made<'a> {
     /// The functions with a name, each with the macro that it is in.
     functions: HashMap<&'a str, Vec<(&'a str, Place)>>,
-    /// Where each of those macros is used.
+    /// Where each of those macros is used, once for each module.
     uses: HashMap<&'a str, Vec<Place>>,
     /// The names that these get, as in `save!(user)`, each with the macro and where that is. The
     /// macro can have a `fn $name() {}`.
@@ -148,6 +148,7 @@ impl<'a> Made<'a> {
             return made;
         }
         for (id, file) in project.files() {
+            let mut modules = HashSet::new();
             for node in file.tree.nodes() {
                 let Kind::Macro { path, args } = file.tree.kind(node) else {
                     continue;
@@ -158,7 +159,9 @@ impl<'a> Made<'a> {
                     continue;
                 };
                 let at = Place { file: id, node };
-                uses.push(at);
+                if modules.insert((name, file.names.module_at(&file.tree, node))) {
+                    uses.push(at);
+                }
                 for &arg in args {
                     if matches!(file.tree.kind(arg), Kind::Path { .. }) {
                         let given = file.tree.text(file.tree.node(arg).span);

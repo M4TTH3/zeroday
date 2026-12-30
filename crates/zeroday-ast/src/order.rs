@@ -42,6 +42,19 @@ pub struct Answer {
     pub question: NodeId,
     /// Whether it has to be true, to fit or to go well.
     pub is: bool,
+    /// Whether this is only about an `x?` that had no error. Nobody asked what it gave.
+    pub only_no_error: bool,
+}
+
+impl Answer {
+    /// The answer to something that is true or false, or that fits or not.
+    pub fn new(question: NodeId, is: bool) -> Self {
+        Answer {
+            question,
+            is,
+            only_no_error: false,
+        }
+    }
 }
 
 /// A point that a way only gets to with this answer.
@@ -182,7 +195,7 @@ impl Order {
     /// The same for the ways where this code is true, or where it is false. For a true `a && b`,
     /// that is what is needed to get there, and then `a` and `b`.
     pub fn answers_if(&self, tree: &Tree, node: NodeId, is: bool) -> Vec<Answer> {
-        let answer = Answer { question: node, is };
+        let answer = Answer::new(node, is);
         let mut all = self.answers.iter();
         match all.find(|answered| answered.answer == answer) {
             Some(answered) => self.answers_before(std::iter::once(answered.point)),
@@ -210,6 +223,9 @@ impl Order {
 
     /// Whether `wanted` says yes to something on every way from the start to some code. Not for
     /// the function itself, or for code that is not in it.
+    ///
+    /// The arguments of a call run before it. But a block or an `if` starts before what is in it,
+    /// so that does not count for these.
     pub fn is_always_after(
         &self,
         tree: &Tree,
@@ -220,8 +236,25 @@ impl Order {
         if points.first().is_none_or(|&(_, point)| point == START) {
             return false;
         }
+        let starts_first = matches!(
+            tree.kind(to),
+            Kind::Block { .. }
+                | Kind::If { .. }
+                | Kind::Match { .. }
+                | Kind::Loop { .. }
+                | Kind::While { .. }
+                | Kind::For { .. }
+        );
         let mut seen = vec![false; self.nodes.len()];
         let mut todo: Vec<u32> = points.iter().map(|&(_, point)| point).collect();
+        if starts_first {
+            // Only what comes from outside is before it.
+            let inside = tree.inside(to).flat_map(|node| self.points_of(node));
+            todo.extend(inside.map(|&(_, point)| point));
+            for &point in &todo {
+                seen[point as usize] = true;
+            }
+        }
         while let Some(at) = todo.pop() {
             for &from in self.before.from(at) {
                 // One way without it is enough, so there is no need to look at the others.
@@ -259,11 +292,16 @@ impl Order {
     pub(crate) fn piece(&self, tree: &Tree, node: NodeId) -> Option<(NodeId, &[(NodeId, u32)])> {
         let mut around = std::iter::once(node).chain(tree.around(node));
         around.find_map(|node| {
-            let first = self.points.partition_point(|&(other, _)| other < node);
-            let own = self.points[first..].iter();
-            let count = own.take_while(|&&(other, _)| other == node).count();
-            (count > 0).then(|| (node, &self.points[first..first + count]))
+            let points = self.points_of(node);
+            (!points.is_empty()).then_some((node, points))
         })
+    }
+
+    fn points_of(&self, node: NodeId) -> &[(NodeId, u32)] {
+        let first = self.points.partition_point(|&(other, _)| other < node);
+        let own = self.points[first..].iter();
+        let count = own.take_while(|&&(other, _)| other == node).count();
+        &self.points[first..first + count]
     }
 
     /// Follows arrows until `stop` says yes.
@@ -589,7 +627,7 @@ impl<'a> Builder<'a> {
             let is_known = has_parts && self.is_after_answer();
             let point = self.add_point(node);
             self.points.extend(node.map(|node| (node, point)));
-            self.answer(point, Answer { question, is }, !is_known);
+            self.answer(point, Answer::new(question, is), !is_known);
             self.swap();
         }
     }
@@ -849,11 +887,13 @@ impl<'a> Builder<'a> {
             return vec![if is_last { Never } else { Save }, Visit(arm)];
         };
         let is_open = !fits_always(self.tree, pattern);
-        // After `x if guard`, the next one is only tried if the guard says no.
-        let is_sure = is_last || !is_open && guard.is_some();
+        // After `x if guard`, the next one is only tried if the guard says no. But one with a
+        // `#[cfg]` can be missing.
+        let is_there = !self.tree.is_conditional(arm);
+        let is_sure = is_there && (is_last || !is_open && guard.is_some());
         let mut plan = vec![if is_sure { Never } else { Save }, Visit(pattern)];
         // Without this arm, nobody knows if its pattern would fit.
-        if is_open && !self.tree.is_conditional(arm) {
+        if is_open && is_there {
             plan.push(Asked(pattern));
         }
         plan.extend(guard.iter().flat_map(|&guard| [Test(guard), Join]));
@@ -986,8 +1026,8 @@ impl<'a> Builder<'a> {
                 self.leave(point, node, ExitKind::Error, is_sure);
                 let after = self.add_point(None);
                 let answer = Answer {
-                    question: node,
-                    is: true,
+                    only_no_error: true,
+                    ..Answer::new(node, true)
                 };
                 self.answer(after, answer, true);
             }

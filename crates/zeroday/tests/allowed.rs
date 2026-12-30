@@ -1,0 +1,507 @@
+//! Whether some code only runs if a check said yes.
+
+mod support;
+
+use support::{messages, run_once};
+use zeroday::sdk::{FileCx, Findings};
+
+/// What the project has.
+const PROJECT: &str = "
+    pub fn ok(user: &User) -> bool { user.is_admin }
+    pub fn may(user: &User) -> Result<(), Error> { if ok(user) { Ok(()) } else { Err(Error) } }
+    pub fn can(user: &User) -> Result<bool, Error> { Ok(user.is_admin) }
+    pub fn who(user: &User) -> Result<Option<Role>, Error> { Ok(user.role) }
+    pub fn maybe(user: &User) -> Option<bool> { None }
+    pub fn twice(user: &User) -> Result<Result<(), Error>, Error> { Ok(may(user)) }
+    pub async fn wait(user: &User) -> Result<(), Error> { load().await?; Ok(()) }";
+
+fn is_allowed(body: &str, by: &'static str) -> bool {
+    let code = format!("{PROJECT} async fn f(user: &User) -> Result<(), Error> {{ {body} }}");
+    let rule = move |cx: FileCx, out: &mut Findings| {
+        let delete = cx.calls("delete")[0];
+        out.report(delete, delete.is_allowed_by(by).to_string());
+    };
+    messages(&[("src/lib.rs", &code)], rule) == ["true"]
+}
+
+/// All of `cases` with a check for `by`.
+fn check_all(by: &'static str, cases: &[(&str, bool)]) {
+    for &(body, expected) in cases {
+        assert_eq!(is_allowed(body, by), expected, "{by}: {body}");
+    }
+}
+
+#[test]
+fn a_bool_has_to_be_true() {
+    check_all(
+        "crate::ok",
+        &[
+            ("if ok(user) { delete(); }", true),
+            ("if !ok(user) { return Err(Error); } delete();", true),
+            (
+                "if ok(user) == false { return Err(Error); } delete();",
+                true,
+            ),
+            ("if ok(user) != true { return Err(Error); } delete();", true),
+            (
+                "if ok(user) != false { return Err(Error); } delete();",
+                false,
+            ),
+            ("if user.is_new && ok(user) { delete(); }", true),
+            ("if user.is_new || ok(user) { delete(); }", false),
+            ("if ok(user) && a || ok(user) && b { delete(); }", true),
+            ("if ok(user) { log(); } delete();", false),
+            ("if ok(user) { return Ok(()); } delete();", false),
+            ("ok(user); delete();", false),
+            ("assert!(ok(user)); delete();", true),
+            ("ok(user).then(|| delete());", true),
+            ("ok(user).then_some(()).ok_or(Error)?; delete();", true),
+            ("delete(); if ok(user) {}", false),
+            ("match ok(user) { true => delete(), false => {} }", true),
+            ("match ok(user) { true => {}, false => delete() }", false),
+            (
+                "match (ok(user), a) { (true, _) => delete(), _ => {} }",
+                true,
+            ),
+            (
+                "match (ok(user), a) { (_, true) => delete(), _ => {} }",
+                false,
+            ),
+            (
+                "match 1 { _ if !ok(user) => return Err(Error), _ => delete() }",
+                true,
+            ),
+            (
+                "match 1 { #[cfg(unix)] _ if !ok(user) => return Err(Error), _ => delete() }",
+                false,
+            ),
+        ],
+    );
+}
+
+#[test]
+fn an_answer_in_a_variable_is_followed() {
+    check_all(
+        "crate::ok",
+        &[
+            (
+                "let yes = ok(user); if !yes { return Err(Error); } delete();",
+                true,
+            ),
+            (
+                "let mut yes = ok(user); yes = true; if yes { delete(); }",
+                false,
+            ),
+            (
+                "let yes = user.is_new && ok(user); if yes { delete(); }",
+                true,
+            ),
+            (
+                "let yes = if user.is_new { false } else { ok(user) }; if yes { delete(); }",
+                true,
+            ),
+            (
+                "let yes = if user.is_new { true } else { ok(user) }; if yes { delete(); }",
+                false,
+            ),
+            (
+                "let yes = if ok(user) { a() } else { false }; if yes { delete(); }",
+                true,
+            ),
+            (
+                "let no = !ok(user); if no { return Err(Error); } delete();",
+                true,
+            ),
+            ("let no = !ok(user); if no { delete(); }", false),
+            (
+                "let yes = ok(user); let yes = true; if yes { delete(); }",
+                false,
+            ),
+            (
+                "#[cfg(unix)] let yes = true; #[cfg(not(unix))] let yes = ok(user); if yes { delete(); }",
+                false,
+            ),
+            (
+                "#[cfg(unix)] let yes = ok(user); #[cfg(not(unix))] let yes = true; if yes { delete(); }",
+                false,
+            ),
+            (
+                "#[cfg(unix)] let yes = ok(user); #[cfg(not(unix))] let yes = ok(user); if yes { delete(); }",
+                true,
+            ),
+        ],
+    );
+    check_all(
+        "crate::may",
+        &[
+            (
+                "let r = may(user); if r.is_err() { return Err(Error); } delete();",
+                true,
+            ),
+            ("let r = may(user); r?; delete();", true),
+            (
+                "let r = may(user); match r { Ok(()) => delete(), Err(e) => log(e) }",
+                true,
+            ),
+            ("let r = may(user); log(r); delete();", false),
+        ],
+    );
+}
+
+#[test]
+fn a_result_has_to_be_ok() {
+    check_all(
+        "crate::may",
+        &[
+            ("may(user)?; delete();", true),
+            ("may(user).context(\"no\")?; delete();", true),
+            ("may(user).map_err(|_| Error)?; delete();", true),
+            ("may(user).inspect_err(|e| log(e))?; delete();", true),
+            ("may(user).unwrap(); delete();", false),
+            ("let _ = may(user); delete();", false),
+            ("may(user).ok(); delete();", false),
+            (
+                "if may(user).is_err() { return Err(Error); } delete();",
+                true,
+            ),
+            ("if may(user).is_err() { log(); } delete();", false),
+            ("if may(user).is_ok() { delete(); }", true),
+            ("if may(user).is_err() { delete(); }", false),
+            (
+                "if let Err(e) = may(user) { return Err(e); } delete();",
+                true,
+            ),
+            ("if let Err(e) = may(user) { log(e); } delete();", false),
+            (
+                "let Ok(()) = may(user) else { return Ok(()); }; delete();",
+                true,
+            ),
+            (
+                "match may(user) { Ok(()) => delete(), Err(e) => log(e) }",
+                true,
+            ),
+            (
+                "match may(user) { Ok(()) => log(), Err(e) => delete() }",
+                false,
+            ),
+            ("if matches!(may(user), Ok(_)) { delete(); }", true),
+            (
+                "if matches!(may(user), Err(_)) { return Err(Error); } delete();",
+                true,
+            ),
+            ("may(user).and_then(|()| delete());", true),
+            ("may(user).map(|()| delete());", true),
+            ("may(user).map(|()| { fn later() { delete() } });", false),
+            ("may(user).or_else(|_| delete());", false),
+            ("may(user)?; ids.iter().for_each(|id| delete(id));", true),
+            ("may(user)?; tokio::spawn(async move { delete() });", true),
+            ("for id in ids { may(user)?; delete(id); }", true),
+            ("for id in ids { may(user)?; } delete();", false),
+            // Other errors still get there.
+            (
+                "if let Err(E::Banned) = may(user) { return Err(Error); } delete();",
+                false,
+            ),
+            (
+                "match may(user) { Err(E::Banned) => return Err(Error), _ => delete() }",
+                false,
+            ),
+            (
+                "if matches!(may(user), Err(E::Banned)) { return Err(Error); } delete();",
+                false,
+            ),
+        ],
+    );
+}
+
+/// Without an `.await`, nothing ran, and the `map` of a future also runs for an `Err`.
+#[test]
+fn an_answer_has_to_be_there() {
+    check_all(
+        "crate::wait",
+        &[
+            ("wait(user).await?; delete();", true),
+            ("wait(user).await.context(\"no\")?; delete();", true),
+            ("wait(user).map_err(|e| e).await?; delete();", true),
+            (
+                "let r = wait(user).await; if let Err(e) = r { return Err(e); } delete();",
+                true,
+            ),
+            ("wait(user).and_then(|()| async { delete() }).await;", true),
+            ("wait(user); delete();", false),
+            ("wait(user).map(|r| delete()).await;", false),
+            ("wait(user).inspect(|r| delete()).await;", false),
+            ("wait(user).then(|r| async move { delete() }).await;", false),
+        ],
+    );
+}
+
+#[test]
+fn an_ok_can_have_a_no_in_it() {
+    check_all(
+        "crate::can",
+        &[
+            ("can(user)?; delete();", false),
+            ("let yes = can(user)?; delete();", false),
+            ("log(can(user)?); delete();", false),
+            ("let yes = can(user)?; if yes { delete(); }", true),
+            (
+                "let yes = can(user)?; if !yes { return Err(Error); } delete();",
+                true,
+            ),
+            ("let yes = can(user)?; if !yes { delete(); }", false),
+            ("if can(user)? { delete(); }", true),
+            ("if !can(user)? { return Err(Error); } delete();", true),
+            ("if !can(user)? { log(); } delete();", false),
+            ("match can(user)? { true => delete(), false => {} }", true),
+            ("match can(user)? { true => {}, false => delete() }", false),
+            ("if let Ok(yes) = can(user) { delete(); }", false),
+            ("if let Ok(yes) = can(user) { if yes { delete(); } }", true),
+            ("if let Ok(yes) = can(user) && yes { delete(); }", true),
+            ("if let Ok(true) = can(user) { delete(); }", true),
+            ("if let Ok(false) = can(user) { delete(); }", false),
+            (
+                "let Ok(_) = can(user) else { return Ok(()); }; delete();",
+                false,
+            ),
+            (
+                "let Ok(true) = can(user) else { return Ok(()); }; delete();",
+                true,
+            ),
+            ("if matches!(can(user), Ok(false)) { delete(); }", false),
+            ("if matches!(can(user), Ok(true)) { delete(); }", true),
+            (
+                "match can(user) { Ok(true) => log(), Ok(false) => delete(), Err(e) => return Err(e) }",
+                false,
+            ),
+            (
+                "match can(user) { Ok(false) => return Ok(()), Err(e) => return Err(e), _ => delete() }",
+                true,
+            ),
+            (
+                "if can(user).is_err() { return Err(Error); } delete();",
+                false,
+            ),
+            ("if can(user).is_ok() { delete(); }", false),
+            (
+                "if let Err(e) = can(user) { return Err(e); } delete();",
+                false,
+            ),
+            ("if can(user).unwrap_or(false) { delete(); }", true),
+            ("if can(user).unwrap_or(true) { delete(); }", false),
+            ("if can(user).unwrap_or_default() { delete(); }", true),
+            ("if can(user).is_ok_and(|yes| yes) { delete(); }", true),
+            ("if can(user).is_ok_and(|yes| !yes) { delete(); }", false),
+            ("if can(user) == Ok(true) { delete(); }", true),
+            (
+                "if can(user) != Ok(true) { return Ok(()); } delete();",
+                true,
+            ),
+            ("if can(user) != Ok(true) { delete(); }", false),
+            (
+                "if can(user) == Ok(false) { return Ok(()); } delete();",
+                false,
+            ),
+            ("can(user).map(|yes| delete());", false),
+            ("can(user).and_then(|yes| delete());", false),
+        ],
+    );
+    check_all(
+        "crate::maybe",
+        &[
+            ("if let Some(false) = maybe(user) { delete(); }", false),
+            ("if maybe(user).is_some() { delete(); }", false),
+            ("if maybe(user) == Some(true) { delete(); }", true),
+        ],
+    );
+    check_all(
+        "crate::who",
+        &[
+            ("who(user)?; delete();", false),
+            ("if let Ok(None) = who(user) { delete(); }", false),
+            (
+                "match who(user)? { None => delete(), Some(role) => log(role) }",
+                false,
+            ),
+            (
+                "match who(user)? { None => {}, Some(role) => delete() }",
+                true,
+            ),
+            (
+                "let Some(role) = who(user)? else { return Ok(()); }; delete();",
+                true,
+            ),
+            ("if let Ok(Some(role)) = who(user) { delete(); }", true),
+        ],
+    );
+    check_all(
+        "crate::twice",
+        &[
+            ("twice(user)?; delete();", false),
+            ("twice(user)??; delete();", true),
+        ],
+    );
+}
+
+/// What a helper says has to be what the check said.
+#[test]
+fn a_helper_can_ask() {
+    for (helper, body, expected) in [
+        (
+            "fn h(u: &User) -> Result<(), E> { may(u)?; log(); Ok(()) }",
+            "h(user)?; delete();",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> Result<(), E> { may(u) }",
+            "h(user)?; delete();",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> Result<(), E> { let _ = may(u); Ok(()) }",
+            "h(user)?; delete();",
+            false,
+        ),
+        (
+            "fn h(u: &User) -> Result<(), E> { if u.is_new { may(u)?; } Ok(()) }",
+            "h(user)?; delete();",
+            false,
+        ),
+        (
+            "fn h(u: &User) -> Result<(), E> { if may(u).is_err() { return Err(E); } Ok(()) }",
+            "h(user)?; delete();",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> bool { may(u).is_ok() }",
+            "if h(user) { delete(); }",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> bool { may(u).is_ok() && u.is_new }",
+            "if h(user) { delete(); }",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> bool { may(u).is_ok() || u.is_new }",
+            "if h(user) { delete(); }",
+            false,
+        ),
+        (
+            "fn h(u: &User) -> bool { may(u).is_err() }",
+            "if h(user) { delete(); }",
+            false,
+        ),
+        (
+            "fn h(u: &User) -> bool { may(u).is_err() }",
+            "if h(user) { return Err(Error); } delete();",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> bool { if may(u).is_err() { return false; } true }",
+            "if h(user) { delete(); }",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> Result<Context, E> { let ok = may(u).is_ok(); Ok(Context { ok }) }",
+            "h(user)?; delete();",
+            false,
+        ),
+        (
+            "fn h(u: &User) -> Result<bool, E> { let ok = may(u).is_ok(); log(ok)?; Ok(ok) }",
+            "if h(user)? { delete(); }",
+            true,
+        ),
+        (
+            "fn h(u: &User) -> Result<bool, E> { let ok = may(u).is_ok(); log(ok)?; Ok(ok) }",
+            "h(user)?; delete();",
+            false,
+        ),
+        (
+            "async fn h(u: &User) -> Result<(), E> { g(u).await } async fn g(u: &User) -> Result<(), E> { may(u) }",
+            "h(user).await?; delete();",
+            true,
+        ),
+    ] {
+        let body = format!("{body} }} {helper} fn other() {{");
+        assert_eq!(is_allowed(&body, "crate::may"), expected, "{body}");
+    }
+}
+
+/// Nobody knows the type of the answer, so it could be a `false`.
+#[test]
+fn a_check_of_a_library_can_give_anything() {
+    check_all(
+        "lib::check",
+        &[
+            ("lib::check(user)?; delete();", true),
+            (
+                "if lib::check(user).is_err() { return Err(Error); } delete();",
+                true,
+            ),
+            ("if lib::check(user) { delete(); }", true),
+            ("let yes = lib::check(user)?; delete();", false),
+            ("let yes = lib::check(user)?; if yes { delete(); }", true),
+        ],
+    );
+}
+
+/// For more than a name, such as a field or one of several checks.
+#[test]
+fn a_rule_can_say_what_a_check_is() {
+    for (body, expected) in [
+        ("if user.is_admin { delete(); }", true),
+        ("if !user.is_admin { return Err(Error); } delete();", true),
+        ("if user.is_admin || ok(user) { delete(); }", true),
+        ("if user.is_admin || user.is_new { delete(); }", false),
+        ("if user.is_new { delete(); }", false),
+    ] {
+        let code = format!(
+            "{PROJECT} struct User {{ is_admin: bool, is_new: bool }} fn f(user: &User) -> Result<(), Error> {{ {body} }}"
+        );
+        let found = run_once(&[("src/lib.rs", &code)], |cx, out| {
+            let checks = cx.checks(|code| {
+                code.is_surely_named("crate::User::is_admin") || code.is_call_to("crate::ok")
+            });
+            for delete in cx.calls("delete") {
+                if !checks.allow(delete) {
+                    out.report(delete, "");
+                }
+            }
+        });
+        assert_eq!(found.is_empty(), expected, "{body}");
+    }
+}
+
+/// A long function has many conditions, and each can be about the one before.
+#[test]
+fn many_conditions_do_not_take_long() {
+    let steps: String = (1..3_000)
+        .map(|i| format!("let x{i} = x{} && x{}; if x{i} {{ log(); }} ", i - 1, i - 1))
+        .collect();
+    let body = format!("let x0 = ok(user); {steps} if x2999 {{ delete(); }}");
+    assert!(!is_allowed(&body, "crate::ok"));
+}
+
+/// The check can be in each function that calls the one with the `delete`.
+#[test]
+fn a_walk_can_stop_where_a_check_said_yes() {
+    let ways = |callers: &str| {
+        let code = format!("{PROJECT} fn remove(id: u8) {{ delete(id); }} {callers}");
+        let found = run_once(&[("src/lib.rs", &code)], |cx, out| {
+            let walk = cx.walk().stop_at(|code| code.is_allowed_by("crate::may"));
+            for delete in cx.calls("delete") {
+                for way in walk.up_from(delete, |code| code.is_public()) {
+                    out.report_route(&way, "");
+                }
+            }
+        });
+        found.len()
+    };
+    let good = "pub fn a(user: &User) -> R { may(user)?; remove(1); Ok(()) }";
+    let bad = "pub fn b(user: &User) { let _ = may(user); remove(2); }";
+    let deep = "pub fn c() { between(); } fn between() { remove(3); }";
+    assert_eq!(ways(good), 0);
+    assert_eq!(ways(bad), 1);
+    assert_eq!(ways(&format!("{good} {bad} {deep}")), 2);
+}

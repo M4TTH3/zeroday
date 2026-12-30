@@ -1,7 +1,7 @@
 //! Reads `#[cfg(..)]`, `#[cfg_attr(..)]` and the macros that do the same.
 
 use tree_sitter::Node;
-use zeroday_ast::{Choice, Condition, ConditionId, Span};
+use zeroday_ast::{BuildCondition, Choice, ConditionId, Span};
 
 use crate::macros::is_name;
 use crate::parser::{child, is_comment};
@@ -133,9 +133,9 @@ impl<'s> Translator<'s> {
         let mut parts = group.read.into_iter();
         let condition = match (group.name, parts.len()) {
             ("cfg", 1) => return parts.next()?,
-            ("not", 1) => Condition::Not(parts.next()??),
-            ("all", _) => Condition::All(parts.flatten().collect()),
-            ("any", _) => Condition::Any(parts.flatten().collect()),
+            ("not", 1) => BuildCondition::Not(parts.next()??),
+            ("all", _) => BuildCondition::All(parts.flatten().collect()),
+            ("any", _) => BuildCondition::Any(parts.flatten().collect()),
             ("cfg_attr", 1..) => {
                 let is_on = parts.next()??;
                 if let Some(code) = group.attributes {
@@ -146,10 +146,10 @@ impl<'s> Translator<'s> {
                 if others.is_empty() {
                     return None;
                 }
-                let is_off = self.out.condition(Condition::Not(is_on));
-                Condition::Any(vec![is_off, self.all_of(others)])
+                let is_off = self.out.condition(BuildCondition::Not(is_on));
+                BuildCondition::Any(vec![is_off, self.all_of(others)])
             }
-            _ => Condition::Unknown,
+            _ => BuildCondition::Unknown,
         };
         Some(self.out.condition(condition))
     }
@@ -158,27 +158,26 @@ impl<'s> Translator<'s> {
     fn option(&mut self, part: &[Node]) -> ConditionId {
         let condition = match part {
             [word] if word.kind() == "boolean_literal" => match self.text(*word) {
-                "true" => Condition::All(Vec::new()),
-                _ => Condition::Any(Vec::new()),
+                "true" => BuildCondition::All(Vec::new()),
+                _ => BuildCondition::Any(Vec::new()),
             },
-            [name] => {
-                self.option_name(*name)
-                    .map_or(Condition::Unknown, |name| Condition::Option {
-                        name,
-                        value: None,
-                    })
-            }
+            [name] => self
+                .option_name(*name)
+                .map_or(BuildCondition::Unknown, |name| BuildCondition::Option {
+                    name,
+                    value: None,
+                }),
             [name, sign, value] if sign.kind() == "=" => {
                 match (self.option_name(*name), self.plain_text(*value)) {
-                    (Some(name), Some(value)) => Condition::Option {
+                    (Some(name), Some(value)) => BuildCondition::Option {
                         name,
                         value: Some(value),
                     },
-                    _ => Condition::Unknown,
+                    _ => BuildCondition::Unknown,
                 }
             }
             // Something like `version("1.90")`.
-            _ => Condition::Unknown,
+            _ => BuildCondition::Unknown,
         };
         self.out.condition(condition)
     }
@@ -205,12 +204,12 @@ impl<'s> Translator<'s> {
     fn all_of(&mut self, conditions: Vec<ConditionId>) -> ConditionId {
         match conditions[..] {
             [only] => only,
-            _ => self.out.condition(Condition::All(conditions)),
+            _ => self.out.condition(BuildCondition::All(conditions)),
         }
     }
 
     fn unknown(&mut self) -> ConditionId {
-        self.out.condition(Condition::Unknown)
+        self.out.condition(BuildCondition::Unknown)
     }
 
     /// Notes when the code in a macro such as `cfg_if!` is there.
@@ -257,7 +256,7 @@ impl<'s> Translator<'s> {
                 };
                 count += 1;
                 is_left = if count < MAX {
-                    let is_wrong = self.out.condition(Condition::Not(own));
+                    let is_wrong = self.out.condition(BuildCondition::Not(own));
                     self.all_of(vec![is_left, is_wrong])
                 } else {
                     self.unknown()

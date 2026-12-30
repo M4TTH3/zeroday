@@ -64,3 +64,49 @@ fn the_state_of_a_middleware() {
     // Any other function can give everything to it.
     each_has(1, &[&code("own", "sink(request);")]);
 }
+
+/// The fields of a state stay apart, as they do after `with_state(app)`.
+#[test]
+fn a_field_of_the_state() {
+    let code = |given: &str, layer: &str, state: &str, body: &str| {
+        format!(
+            "struct App {{ name: String, token: String }}
+            fn f() -> Router {{ let app = {given}; Router::new().layer(middleware::{layer}) }}
+            async fn guard(State(app): State<{state}>, request: Request, next: Next) -> Response {{ {body} }}"
+        )
+    };
+    let own = "App { name: other(), token: secret() }";
+    let shared = "Arc::new(App { name: other(), token: secret() })";
+    let named = "from_fn_with_state(app.clone(), guard)";
+    let closure = "from_fn_with_state(app, |State(app): State<App>, request: Request, next: Next| async move { sink(&app.token); next.run(request).await })";
+    each_has(
+        1,
+        &[
+            &code(own, named, "App", "sink(&app.token);"),
+            &code(shared, named, "Arc<App>", "sink(&app.token);"),
+            &code(
+                own,
+                "map_request_with_state(app, guard)",
+                "App",
+                "sink(app.token);",
+            ),
+            &code(own, named, "App", "sink(app);"),
+            &code("secret()", named, "App", "sink(&app.name);"),
+            &code(own, closure, "App", ""),
+        ],
+    );
+    each_has(
+        0,
+        &[
+            &code(own, named, "App", "sink(&app.name);"),
+            &code(shared, named, "Arc<App>", "sink(&app.name);"),
+            &code(
+                own,
+                "map_request_with_state(app, guard)",
+                "App",
+                "sink(app.name);",
+            ),
+            &code(own, &closure.replace("token", "name"), "App", ""),
+        ],
+    );
+}

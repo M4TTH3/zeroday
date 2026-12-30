@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::addresses::{UNKNOWN, join};
 use crate::chains::{List, Lists};
+use crate::handlers::HttpMethod;
 use crate::routers::{Arrow, Goal};
 
 /// One way from a place to the outside.
@@ -16,6 +17,8 @@ pub struct Way {
     pub drops_slash: bool,
     /// The layers around it.
     pub layers: List,
+    /// The methods that get through. Empty for all.
+    pub methods: Vec<HttpMethod>,
     /// Where it ends. Never a spot.
     pub end: Goal,
 }
@@ -69,12 +72,13 @@ pub fn ways(arrows: &[Vec<Arrow>], lists: &mut Lists) -> Vec<Vec<Way>> {
 
 /// Goes through all arrows of a spot.
 fn together(arrows: &[Arrow], found: &[Vec<Way>], lists: &mut Lists) -> Vec<Way> {
-    let mut all: BTreeMap<(Option<String>, bool, Goal), List> = BTreeMap::new();
+    let mut all: BTreeMap<(Option<String>, bool, Vec<HttpMethod>, Goal), List> = BTreeMap::new();
     for arrow in arrows {
         let end = [Way {
             address: None,
             drops_slash: false,
             layers: 0,
+            methods: Vec::new(),
             end: arrow.to,
         }];
         let ways = match arrow.to {
@@ -92,17 +96,22 @@ fn together(arrows: &[Arrow], found: &[Vec<Way>], lists: &mut Lists) -> Vec<Way>
                 None => way.drops_slash,
             };
             let layers = lists.join(arrow.layers, way.layers);
-            let others = all.entry((address, drops_slash, way.end));
+            let methods = match arrow.methods.is_empty() {
+                true => way.methods.clone(),
+                false => arrow.methods.clone(),
+            };
+            let others = all.entry((address, drops_slash, methods, way.end));
             others
                 .and_modify(|others| *others = lists.merge(*others, layers))
                 .or_insert(layers);
         }
     }
     let ways = all.into_iter();
-    ways.map(|((address, drops_slash, end), layers)| Way {
+    ways.map(|((address, drops_slash, methods, end), layers)| Way {
         address,
         drops_slash,
         layers,
+        methods,
         end,
     })
     .collect()
@@ -123,6 +132,7 @@ fn one_for_all(ways: &[Way], lists: &mut Lists) -> Vec<Way> {
         address: Some(UNKNOWN.to_owned()),
         drops_slash: true,
         layers: layers.unwrap_or_default(),
+        methods: Vec::new(),
         end,
     }]
 }

@@ -1860,13 +1860,17 @@ impl<'a> Builder<'a> {
             let name = self.name_of(node).filter(|_| has_receiver && number == 1);
             let gets_an_error =
                 name.is_some_and(library::gives_the_error) && self.has_harmless_error(args[0].0);
+            let names = self.file.names.globals(self.tree.name_node(node));
+            let is_state = library::gives_state(names);
             let any = match given[..] {
                 _ if gets_an_error => FIXED,
+                // The others are no state.
+                [state, ..] if is_state => state,
                 [only] => only,
                 _ => self.made_of(node, given.clone()),
             };
             // Your own function can give anything to it.
-            let any = match keeps_fields {
+            let any = match keeps_fields || is_state {
                 true => any,
                 false => any.part(Path::VAGUE),
             };
@@ -1887,10 +1891,8 @@ impl<'a> Builder<'a> {
                 let list = list.collect();
                 self.point_to(any, list);
             }
-            let names = self.file.names.globals(self.tree.name_node(node));
-            let is_state = library::gives_state(names);
             let input = |param, _| match given.len() {
-                _ if is_state && !library::is_state(self.tree, param) => None,
+                _ if is_state => library::is_state(self.tree, param).then_some(any),
                 0 | 1 => Some(any),
                 _ => Some(any.read_at(param)),
             };

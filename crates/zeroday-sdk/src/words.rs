@@ -1,6 +1,6 @@
 /// The words in a name, in lowercase. These are `admin` and `password` for `admin_password`,
-/// `AdminPassword` and `ADMIN_PASSWORD`. A rule that looks for a word misses less than one that
-/// looks for a whole name.
+/// `AdminPassword`, `ADMIN_PASSWORD`, and also for a text such as `admin.password`. A rule that
+/// looks for a word misses less than one that looks for a whole name.
 ///
 /// ```
 /// use zeroday_sdk::{Code, words};
@@ -11,7 +11,8 @@
 /// }
 /// ```
 pub fn words(name: &str) -> impl Iterator<Item = String> {
-    let parts = name.split('_').flat_map(|part| {
+    let parts = name.split(|letter: char| !letter.is_alphanumeric());
+    let parts = parts.flat_map(|part| {
         let mut words = vec![String::new()];
         let mut before = ' ';
         for letter in part.chars() {
@@ -39,6 +40,7 @@ mod tests {
             ("adminPassword2", "admin password2"),
             ("ADMIN_PASSWORD", "admin password"),
             ("__a__b_", "a b"),
+            ("auth.user-id/new Name", "auth user id new name"),
             ("APIKey", "apikey"),
             ("", ""),
         ] {

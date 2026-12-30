@@ -4,6 +4,28 @@ use zeroday_ast::{Kind, Span};
 
 use crate::{Code, TextHit, text};
 
+/// What is on in a program for Windows, for [`Code::is_built`]. `None` for all that has nothing to
+/// do with it, such as a feature.
+///
+/// ```
+/// use zeroday_sdk::{Code, FileCx, on_windows};
+///
+/// /// What uses `libc` in a program for Windows.
+/// fn also_on_windows<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+///     let mut all = cx.uses_of("libc");
+///     all.retain(|code| code.is_built(on_windows) != Some(false));
+///     all
+/// }
+/// ```
+pub fn on_windows(name: &str, value: Option<&str>) -> Option<bool> {
+    match name {
+        "windows" => Some(true),
+        "unix" => Some(false),
+        "target_os" | "target_family" => Some(value == Some("windows")),
+        _ => None,
+    }
+}
+
 impl<'a> Code<'a> {
     /// The docs of an item, field or variant, without the `///`. That includes `/** .. */`,
     /// `#[doc = ".."]`, and `//!` for a file or module. Empty if there are none.
@@ -89,16 +111,14 @@ impl<'a> Code<'a> {
     /// ```
     /// use zeroday_sdk::{Code, FileCx};
     ///
-    /// /// What uses `libc` in a program for Windows.
-    /// fn not_on_windows<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
-    ///     let windows = |name: &str, value: Option<&str>| match name {
-    ///         "windows" => Some(true),
-    ///         "unix" => Some(false),
-    ///         "target_os" | "target_family" => Some(value == Some("windows")),
+    /// /// What uses `redis` if the feature `cache` is off.
+    /// fn without_cache<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let is_on = |name: &str, value: Option<&str>| match (name, value) {
+    ///         ("feature", Some("cache")) => Some(false),
     ///         _ => None,
     ///     };
-    ///     let mut all = cx.uses_of("libc");
-    ///     all.retain(|code| code.is_built(windows) != Some(false));
+    ///     let mut all = cx.uses_of("redis");
+    ///     all.retain(|code| code.is_built(is_on) != Some(false));
     ///     all
     /// }
     /// ```

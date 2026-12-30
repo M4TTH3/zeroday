@@ -21,14 +21,15 @@
 //! For rules about a web server, `endpoints` finds each function that answers requests, with
 //! its address and what is around it. `handlers` knows which code is given to a server, and
 //! `visitors` uses that too. `routers` follows a router from there to the outside, and
-//! `outside` puts together what is on the way. `chains` reads what a router already has,
-//! `addresses` a text such as `"/users/{id}"`, `warp` its filters, and `values` what a variable
-//! stands for.
+//! `outside` puts together what is on the way. `behind` tells whether a layer is a login.
+//! `chains` reads what a router already has, `addresses` a text such as `"/users/{id}"`,
+//! `warp` its filters, and `values` what a variable stands for.
 //!
 //! What callers have to know about a function is kept in a summary, such as
 //! "input 0 reaches the result". So it is not read again for each caller.
 
 mod addresses;
+mod behind;
 mod build;
 mod chains;
 mod constants;
@@ -59,7 +60,8 @@ mod walk;
 mod warp;
 mod ways;
 
-pub use endpoints::{Endpoint, find_endpoints, is_behind};
+pub use behind::is_behind;
+pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
 pub use handlers::HttpMethod;
 pub use route::{Route, Stop};

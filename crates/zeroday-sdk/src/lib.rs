@@ -33,6 +33,7 @@
 //! that one. Test it with `zeroday::check`.
 
 mod about;
+mod allowed;
 mod always;
 mod any_of;
 mod code;
@@ -61,6 +62,8 @@ mod texts;
 mod walk;
 mod words;
 
+pub use about::on_windows;
+pub use allowed::Checks;
 pub use always::Always;
 pub use any_of::{any_of, inputs_of, value_of};
 pub use code::Code;

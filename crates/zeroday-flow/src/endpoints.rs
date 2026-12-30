@@ -6,13 +6,12 @@ use std::rc::Rc;
 
 use zeroday_ast::{FileId, Kind, NodeId, Place, Project, Tree};
 
-use crate::addresses::{self, UNKNOWN, add_addresses, join};
-use crate::chains::{Layer, List};
+use crate::addresses::{self, UNKNOWN, join};
+use crate::chains::{Branch, Layer, List};
 use crate::handlers::{self, HttpMethod, Made, Mark, marks};
 use crate::library::{self, RouterMethod, RouterPart};
 use crate::outside::{self, Way};
-use crate::routers::{Goal, Walk};
-use crate::values::{last_value, value_of};
+use crate::routers::{Arrow, Goal, Walk};
 
 /// Something that answers the requests with one method at one address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +36,7 @@ pub struct Endpoint {
 }
 
 /// Something that is given to a router, without what is around the router.
+#[derive(Clone)]
 struct Start {
     /// See [`Endpoint::at`].
     at: Place,
@@ -44,11 +44,15 @@ struct Start {
     spot: Option<u32>,
     code: Vec<Place>,
     methods: Vec<HttpMethod>,
-    /// The addresses that it has by itself.
-    addresses: Vec<String>,
+    /// The address that it has by itself.
+    address: Option<String>,
     layers: List,
+    /// The input of a function that its router comes from, see [`Branch::input`].
+    input: Option<Place>,
     /// Whether it is really about a server. Otherwise it could be `cache.get(load)`.
     is_sure: bool,
+    /// Whether it can also be something for the code that answers, as `warp::any().map(|| db)`.
+    can_be_data: bool,
 }
 
 /// Something with a name that fits, which can also be a router with endpoints that we know.
@@ -99,7 +103,10 @@ impl Finder<'_> {
         let file = self.project.file(id);
         let at = Place { file: id, node };
         match file.tree.kind(node) {
-            Kind::Call { args, .. } => self.add_call(at, None, args),
+            Kind::Call { args, .. } => {
+                self.add_files(at);
+                self.add_call(at, None, args);
+            }
             Kind::MethodCall { receiver, args, .. } => self.add_call(at, Some(*receiver), args),
             Kind::Macro { path, args } => {
                 let name = file.tree.kind(*path).name();
@@ -110,6 +117,27 @@ impl Finder<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Adds `warp::fs::dir("public")`, which is an endpoint without a function.
+    fn add_files(&mut self, call: Place) {
+        let file = self.project.file(call.file);
+        let names = file.names.globals(file.tree.name_node(call.node)).iter();
+        let Some(address) = names.filter_map(|name| library::gives_files(name)).next() else {
+            return;
+        };
+        let spot = Some(self.walk.start(call, false, None));
+        self.starts.push(Start {
+            at: call,
+            spot,
+            code: Vec::new(),
+            methods: vec![HttpMethod::Get],
+            address: address.map(str::to_owned),
+            layers: 0,
+            input: None,
+            is_sure: true,
+            can_be_data: false,
+        });
     }
 
     /// Adds what a call gives to a router.
@@ -129,7 +157,15 @@ impl Finder<'_> {
         };
         let place = |node: NodeId| Place { node, ..call };
         let found = handlers::in_call(self.project, &self.made, call.file, call.node);
-        if found.is_empty() && is_warp {
+        let takes_routers = method.is_some_and(|method| {
+            !matches!(
+                method,
+                RouterMethod::Layer(_) | RouterMethod::Keeps | RouterMethod::Beside
+            )
+        });
+        if found.is_empty() && (!takes_routers || !self.can_answer(place(last)))
+            || is_warp && self.is_changed_later(call)
+        {
             return;
         }
         let chain = match receiver {
@@ -139,69 +175,92 @@ impl Finder<'_> {
             }
             None => Rc::default(),
         };
-        // `warp::any().map(move || db.clone())` gives something to the code that answers.
-        if is_warp
-            && (self.is_changed_later(call)
-                || chain.addresses.is_empty()
-                    && chain.methods.is_empty()
-                    && self.has_no_input(last, call))
-        {
-            return;
-        }
+        let has_nothing = |branch: &Branch| branch.address.is_none() && branch.methods.is_empty();
+        let can_be_data =
+            is_warp && chain.branches.iter().all(has_nothing) && self.has_no_input(last, call);
         let names = file.names.globals(path);
         let part = names.iter().map(|name| library::router_part(name));
         let is_of_methods =
             receiver.is_none() && part.into_iter().any(|p| p == RouterPart::Methods);
-        let is_sure =
-            is_of_methods || !matches!(chain.part, RouterPart::Other | RouterPart::Layers);
-        let mut start = Start {
-            at: call,
-            spot: None,
-            code: Vec::new(),
-            methods: methods_of(tree, name, args, &chain.methods, is_sure),
-            addresses: chain.addresses.clone(),
-            layers: chain.layers,
-            is_sure,
-        };
-        let is_rest = method == Some(RouterMethod::Rest);
+        let is_sure = !can_be_data
+            && (is_of_methods || !matches!(chain.part, RouterPart::Other | RouterPart::Layers));
         let has_address = matches!(method, Some(RouterMethod::Route | RouterMethod::Nest));
         // `router.at(path)` of `matchit` looks for a route.
         if has_address && args.len() < 2 && chain.part != RouterPart::Router {
             return;
         }
-        let own = match method {
-            Some(RouterMethod::Route) if args.len() > 1 => {
-                addresses::read(self.project, place(args[0]))
+        let own = self.own_addresses(name, args, call, chain.part);
+        let mut starts = Vec::new();
+        for branch in &chain.branches {
+            for address in &own {
+                let inner = Branch {
+                    address: address.clone(),
+                    ..Branch::default()
+                };
+                let both = branch.with(&inner, &mut self.walk.lists);
+                starts.push(Start {
+                    at: call,
+                    spot: None,
+                    code: Vec::new(),
+                    methods: methods_of(tree, name, args, &branch.methods, is_sure),
+                    address: both.address,
+                    layers: both.layers,
+                    input: branch.input,
+                    is_sure,
+                    can_be_data,
+                });
             }
-            Some(RouterMethod::Nest) if args.len() > 1 => {
-                let mut all = addresses::read(self.project, place(args[0]));
-                for address in &mut all {
-                    address.truncate(address.trim_end_matches('/').len());
-                    address.push_str("/*");
-                }
-                all
-            }
-            Some(RouterMethod::Rest) if chain.part != RouterPart::Methods => vec!["/*".to_owned()],
-            _ => Vec::new(),
-        };
-        add_addresses(&mut start.addresses, &own);
-        for handler in &found {
-            self.add_handler(&start, call, handler, is_rest);
         }
-        if !found.is_empty() || !self.can_answer(place(last)) {
+        let is_rest = method == Some(RouterMethod::Rest);
+        for start in &starts {
+            for handler in &found {
+                self.add_handler(start, call, handler, is_rest);
+            }
+        }
+        if !found.is_empty() {
             return;
         }
         match method {
             Some(RouterMethod::Adds) if library::is_router(name) => {
-                if is_sure {
+                // An own type with a router in it can have a `get(id)` that sends a request.
+                let calls = self.project.calls();
+                let is_own = || !calls.sure_targets(self.project, call).is_empty();
+                let is_known = is_sure && !self.is_constant(place(last)) && !is_own();
+                for mut start in starts.into_iter().filter(|_| is_known) {
                     start.at = place(last);
-                    start.spot = Some(self.walk.start(call, false));
+                    start.spot = Some(self.walk.start(call, false, start.input));
                     self.starts.push(start);
                 }
             }
-            Some(RouterMethod::Layer(_) | RouterMethod::Keeps | RouterMethod::Beside) | None => {}
-            _ => self.add_routers(start, call, args, is_rest),
+            _ => self.add_routers(&starts, call, args, method),
         }
+    }
+
+    /// The addresses that a method gives to what it adds, as in `route("/a", get(load))`.
+    fn own_addresses(
+        &self,
+        name: &str,
+        args: &[NodeId],
+        call: Place,
+        part: RouterPart,
+    ) -> Vec<Option<String>> {
+        let read = || {
+            let node = args[0];
+            addresses::read(self.project, Place { node, ..call })
+        };
+        let all = match library::router_method(name) {
+            Some(RouterMethod::Route) if args.len() > 1 => read(),
+            Some(RouterMethod::Nest) if args.len() > 1 => {
+                let mut all = read();
+                all.iter_mut().for_each(add_all_below);
+                all
+            }
+            Some(RouterMethod::Rest) if part != RouterPart::Methods => vec!["/*".to_owned()],
+            // The type of the first input has the address.
+            _ if name.starts_with("typed_") => vec![UNKNOWN.to_owned()],
+            _ => return vec![None],
+        };
+        all.into_iter().map(Some).collect()
     }
 
     fn add_handler(
@@ -215,18 +274,19 @@ impl Finder<'_> {
         for &at in handler.layers.iter().rev() {
             layers = self.walk.lists.add(Layer { at, is_sure: true }, layers);
         }
-        let spot = Some(self.walk.start(call, is_rest));
+        let is_sure = start.is_sure
+            || handler.warp.is_some() && !start.can_be_data
+            || self.is_own_verb(call, handler);
         self.starts.push(Start {
             at: Place {
                 node: handler.at,
                 ..call
             },
-            spot,
+            spot: Some(self.walk.start(call, is_rest, start.input)),
             code: handler.code.clone(),
-            methods: start.methods.clone(),
-            addresses: start.addresses.clone(),
             layers,
-            is_sure: start.is_sure || handler.warp.is_some() || self.is_own_verb(call, handler),
+            is_sure,
+            ..start.clone()
         });
     }
 
@@ -246,9 +306,20 @@ impl Finder<'_> {
 
     /// Adds what `merge(x)`, `service(x)` and the like get. If it is no function with an
     /// attribute, it can be a router of a library, or one with routes that we find.
-    fn add_routers(&mut self, start: Start, call: Place, args: &[NodeId], is_rest: bool) {
+    fn add_routers(
+        &mut self,
+        starts: &[Start],
+        call: Place,
+        args: &[NodeId],
+        method: Option<RouterMethod>,
+    ) {
         let tree = &self.project.file(call.file).tree;
-        let has_address = !start.addresses.is_empty();
+        let has_address = matches!(method, Some(RouterMethod::Route | RouterMethod::Nest));
+        // `get_service(x)` has only one address.
+        let name = tree.kind(tree.name_node(call.node)).name();
+        let name = name.map_or("", |name| tree.text(name));
+        let has_others = method == Some(RouterMethod::Adds)
+            && (name == "add_service" || !name.ends_with("_service"));
         for &arg in args.iter().skip(usize::from(has_address && args.len() > 1)) {
             let items = match tree.kind(arg) {
                 Kind::List { items } => &items[..],
@@ -259,23 +330,31 @@ impl Finder<'_> {
                     continue;
                 }
                 let given = Place { node: item, ..call };
-                if !start.is_sure || !self.can_answer(given) {
+                if !self.can_answer(given) {
                     continue;
                 }
-                let spot = Some(self.walk.start(call, is_rest));
-                let mut own = start.addresses.clone();
-                add_addresses(&mut own, &self.address_of(given));
-                self.unclear.push(Unclear {
-                    given,
-                    start: Start {
+                let mut own = self.address_of(given);
+                // Its addresses are in the library.
+                if own.is_empty() && has_others {
+                    own.push(UNKNOWN.to_owned());
+                }
+                let mut all: Vec<Option<String>> = own.into_iter().map(Some).collect();
+                if all.is_empty() {
+                    all.push(None);
+                }
+                for start in starts.iter().filter(|start| start.is_sure) {
+                    let is_rest = method == Some(RouterMethod::Rest);
+                    let spot = Some(self.walk.start(call, is_rest, start.input));
+                    let starts = all.iter().map(|own| Start {
                         at: given,
                         spot,
-                        code: Vec::new(),
                         methods: vec![HttpMethod::Unknown],
-                        addresses: own,
-                        ..start
-                    },
-                });
+                        address: join(start.address.as_deref(), own.as_deref(), false),
+                        ..start.clone()
+                    });
+                    let unclear = starts.map(|start| Unclear { given, start });
+                    self.unclear.extend(unclear);
+                }
             }
         }
     }
@@ -298,10 +377,7 @@ impl Finder<'_> {
             return Vec::new();
         };
         let mut all = addresses::read(self.project, Place { node, ..at });
-        for address in all.iter_mut().filter(|_| is_open) {
-            address.truncate(address.trim_end_matches('/').len());
-            address.push_str("/*");
-        }
+        all.iter_mut().filter(|_| is_open).for_each(add_all_below);
         all
     }
 
@@ -325,21 +401,22 @@ impl Finder<'_> {
                     }
                     has_mark = true;
                     self.given.insert(function);
-                    let spot = Some(self.walk.start(at, false));
-                    let start = self.marked(function, at, spot, &mark);
-                    self.starts.push(start);
+                    let spot = Some(self.walk.start(at, false, None));
+                    self.add_mark(function, at, spot, &mark);
                 }
             }
             if !has_mark && is_list {
-                let spot = Some(self.walk.start(at, false));
+                let spot = Some(self.walk.start(at, false, None));
                 self.starts.push(Start {
                     at,
                     spot,
                     code,
                     methods: vec![HttpMethod::Unknown],
-                    addresses: Vec::new(),
+                    address: Some(UNKNOWN.to_owned()),
                     layers: 0,
+                    input: None,
                     is_sure: true,
+                    can_be_data: false,
                 });
             }
             has_some |= has_mark;
@@ -347,7 +424,8 @@ impl Finder<'_> {
         has_some
     }
 
-    fn marked(&mut self, function: Place, at: Place, spot: Option<u32>, mark: &Mark) -> Start {
+    /// Adds a function for each address in an attribute of it.
+    fn add_mark(&mut self, function: Place, at: Place, spot: Option<u32>, mark: &Mark) {
         let place = |node: NodeId| Place { node, ..function };
         let mut layers = 0;
         for &layer in mark.layers.iter().rev() {
@@ -359,7 +437,7 @@ impl Finder<'_> {
         }
         let mut found = match mark.address {
             Some(node) => addresses::read(self.project, place(node)),
-            None => Vec::new(),
+            None => vec![UNKNOWN.to_owned()],
         };
         for address in &mut found {
             // Rocket has the names of the query in it, as in `/users?<page>`.
@@ -372,15 +450,17 @@ impl Finder<'_> {
                 *address = UNKNOWN.to_owned();
             }
         }
-        Start {
+        self.starts.extend(found.into_iter().map(|address| Start {
             at,
             spot,
             code: vec![function],
             methods: mark.methods.clone(),
-            addresses: found,
+            address: Some(address),
             layers,
+            input: None,
             is_sure: true,
-        }
+            can_be_data: false,
+        }));
     }
 
     /// Adds the functions with an attribute that we did not see in any router.
@@ -395,8 +475,7 @@ impl Finder<'_> {
                     continue;
                 }
                 for mark in marks(file, node).iter().filter(|mark| !mark.only_describes) {
-                    let start = self.marked(at, at, None, mark);
-                    self.starts.push(start);
+                    self.add_mark(at, at, None, mark);
                 }
             }
         }
@@ -407,6 +486,15 @@ impl Finder<'_> {
     fn can_answer(&self, at: Place) -> bool {
         let tree = &self.project.file(at.file).tree;
         !matches!(tree.kind(at.node), Kind::Literal(_) | Kind::Macro { .. })
+    }
+
+    /// Whether some code is a constant such as `header::LOCATION`, and no function.
+    fn is_constant(&self, at: Place) -> bool {
+        let tree = &self.project.file(at.file).tree;
+        let name = tree.kind(at.node).name().map_or("", |name| tree.text(name));
+        matches!(tree.kind(at.node), Kind::Path { .. })
+            && !name.contains(char::is_lowercase)
+            && name.contains(char::is_uppercase)
     }
 
     fn has_no_input(&self, node: NodeId, call: Place) -> bool {
@@ -433,6 +521,47 @@ impl Finder<'_> {
         false
     }
 
+    /// Whether some code of warp only gives a value to the code that answers, as `with_db()`
+    /// does in `warp::path("a").and(with_db()).and_then(load)`.
+    fn is_data(&self, spot: u32, arrows: &[Vec<Arrow>]) -> bool {
+        /// How many places to look at. Most values go to the next line.
+        const MAX: usize = 200;
+
+        let (mut is_used, mut is_lost) = (false, false);
+        let mut seen = HashSet::from([spot]);
+        let mut todo = vec![spot];
+        while let Some(spot) = todo.pop() {
+            let at = self.walk.place(spot);
+            let tree = &self.project.file(at.file).tree;
+            let parent = tree.node(at.node).parent.map(|parent| tree.kind(parent));
+            if let Some(Kind::MethodCall {
+                receiver, method, ..
+            }) = parent
+            {
+                match tree.text(*method) {
+                    "or" => return false,
+                    "and_then" | "map" | "then" if *receiver == at.node => {
+                        is_used = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            for arrow in &arrows[spot as usize] {
+                match arrow.to {
+                    Goal::Spot(next) if seen.insert(next) => todo.push(next),
+                    Goal::Spot(_) => {}
+                    Goal::Server(_) => return false,
+                    Goal::Lost(_) | Goal::Tests(_) => is_lost = true,
+                }
+            }
+            if seen.len() > MAX {
+                return false;
+            }
+        }
+        is_used || !is_lost
+    }
+
     /// Whether some code is a router that has nothing in it, such as `Router::new()`.
     fn is_empty_router(&mut self, at: Place) -> bool {
         let lists = &mut self.walk.lists;
@@ -450,8 +579,13 @@ impl Finder<'_> {
                 address: None,
                 drops_slash: false,
                 layers: 0,
+                methods: Vec::new(),
                 end: Goal::Lost(start.at),
             }];
+            let is_data = |spot| start.can_be_data && self.is_data(spot, &arrows);
+            if start.spot.is_some_and(is_data) {
+                continue;
+            }
             let ways = start.spot.map_or(&nowhere[..], |spot| &ways[spot as usize]);
             let ways = if ways.is_empty() { &nowhere } else { ways };
             for (number, way) in ways.iter().enumerate() {
@@ -500,8 +634,11 @@ impl Finder<'_> {
             Goal::Spot(_) => (start.at, false),
         };
         // `builder.fallback(load)` can be about anything.
-        let has_own = start.addresses.iter().any(|address| address != "/*");
-        let has_address = way.address.is_some() || has_own;
+        let is_address = |address: &Option<String>| {
+            let address = address.as_deref().unwrap_or_default();
+            !matches!(address, "" | "/*" | "{?}" | "{?}/*")
+        };
+        let has_address = is_address(&way.address) || is_address(&start.address);
         if !start.is_sure && !has_address && !is_served {
             return;
         }
@@ -516,30 +653,41 @@ impl Finder<'_> {
             layers.into_iter().map(|layer| layer.at).collect()
         };
         let (layers, possible_layers) = (places(sure), places(possible));
-        let own: Vec<Option<&str>> = match &start.addresses[..] {
-            [] => vec![None],
-            all => all.iter().map(|address| Some(&**address)).collect(),
+        let own = match &start.address {
+            Some(address) => Some(&**address),
+            // `nest("/api", x)` answers more than `/api`.
+            None if way.drops_slash => Some(UNKNOWN),
+            None => None,
         };
-        for own in own {
-            let path = join(way.address.as_deref(), own, way.drops_slash);
-            let mut path = path.unwrap_or_else(|| UNKNOWN.to_owned());
-            if !path.starts_with('/') && !path.starts_with(UNKNOWN) {
-                path.insert(0, '/');
-            }
-            for &method in &start.methods {
-                found.push(Endpoint {
-                    at: start.at,
-                    code: start.code.clone(),
-                    method,
-                    path: path.clone(),
-                    layers: layers.clone(),
-                    possible_layers: possible_layers.clone(),
-                    server,
-                    is_served,
-                });
-            }
+        let path = join(way.address.as_deref(), own, way.drops_slash);
+        let mut path = path.unwrap_or_else(|| UNKNOWN.to_owned());
+        if !path.starts_with('/') && !path.starts_with(UNKNOWN) {
+            path.insert(0, '/');
+        }
+        let methods = match start.methods[..] {
+            // `warp::get().and(routes)`
+            [HttpMethod::Any | HttpMethod::Unknown] if !way.methods.is_empty() => &way.methods,
+            _ => &start.methods,
+        };
+        for &method in methods {
+            found.push(Endpoint {
+                at: start.at,
+                code: start.code.clone(),
+                method,
+                path: path.clone(),
+                layers: layers.clone(),
+                possible_layers: possible_layers.clone(),
+                server,
+                is_served,
+            });
         }
     }
+}
+
+/// Makes `/a/*` of the address `/a`.
+fn add_all_below(address: &mut String) {
+    address.truncate(address.trim_end_matches('/').len());
+    address.push_str("/*");
 }
 
 /// The methods that a function such as `post` or `on` is for. `before` are those that the
@@ -563,113 +711,4 @@ fn methods_of(
         ("to", _) if !is_sure => vec![HttpMethod::Unknown],
         _ => vec![HttpMethod::Any],
     }
-}
-
-/// Whether a layer surely contains something with this name, such as `require_login` in
-/// `from_fn(require_login)`. Also looks into variables and the project's own functions.
-pub fn is_behind(project: &Project, layer: Place, wanted: &str) -> bool {
-    /// How much code to look at.
-    const MAX: usize = 200;
-
-    let mut todo = vec![layer];
-    for _ in 0..MAX {
-        let Some(at) = todo.pop() else {
-            return false;
-        };
-        let file = project.file(at.file);
-        let tree = &file.tree;
-        let place = |node: NodeId| Place { node, ..at };
-        match tree.kind(at.node) {
-            Kind::Path { .. } => {
-                if is_or_makes(project, at, wanted) {
-                    return true;
-                }
-                todo.extend(value_of(file, at.node).map(place));
-            }
-            Kind::Call { callee, args } => {
-                if is_or_makes(project, at, wanted) || types_are(project, place(*callee), wanted) {
-                    return true;
-                }
-                match project.calls().sure_targets(project, at)[..] {
-                    [] if !is_only_sometimes(tree, at.node) => {
-                        todo.extend(args.iter().map(|&node| place(node)));
-                    }
-                    [function] => {
-                        let value = last_value(project, function);
-                        todo.extend(value.map(|node| Place { node, ..function }));
-                    }
-                    _ => {}
-                }
-            }
-            Kind::MethodCall { receiver, args, .. } => {
-                if project.is_surely_named(at, wanted) {
-                    return true;
-                }
-                if !is_only_sometimes(tree, at.node) {
-                    todo.push(place(*receiver));
-                    todo.extend(args.iter().map(|&node| place(node)));
-                }
-            }
-            Kind::New { .. } if is_or_makes(project, at, wanted) => return true,
-            Kind::List { items } => todo.extend(items.iter().map(|&node| place(node))),
-            Kind::Borrow { value, .. }
-            | Kind::Await { value }
-            | Kind::OrReturn { value }
-            | Kind::Block {
-                value: Some(value), ..
-            } => todo.push(place(*value)),
-            // `from_fn(|request, next| require_login(request, next))`
-            Kind::Closure { body, .. } | Kind::Async { body } => todo.push(place(*body)),
-            // `#[get("/a", wrap = "Auth")]`
-            Kind::Named { value, .. } => {
-                let text = tree.text(tree.node(*value).span).trim_matches('"');
-                let last = |name: &str| name.rsplit("::").next().map(str::to_owned);
-                if last(text) == last(wanted) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Whether a name is the wanted one, or belongs to it, as `Auth::new` does to `Auth`.
-fn is_or_makes(project: &Project, at: Place, wanted: &str) -> bool {
-    if project.is_surely_named(at, wanted) {
-        return true;
-    }
-    let owners = project.full_names(at);
-    let mut owners = owners.iter().filter_map(|name| name.rsplit_once("::"));
-    owners.any(|(owner, _)| project.is_surely(owner, wanted))
-}
-
-/// Whether `from_extractor::<RequireLogin>()` has the wanted type.
-fn types_are(project: &Project, path: Place, wanted: &str) -> bool {
-    match project.file(path.file).tree.kind(path.node) {
-        Kind::Path { types, .. } => types
-            .iter()
-            .any(|&node| project.is_surely_named(Place { node, ..path }, wanted)),
-        _ => false,
-    }
-}
-
-/// Whether a call such as `option_layer(auth)` only uses what it gets under some condition.
-fn is_only_sometimes(tree: &Tree, call: NodeId) -> bool {
-    let path = tree.name_node(call);
-    let text = tree.text(tree.node(path).span);
-    let name = tree.kind(path).name().map_or("", |name| tree.text(name));
-    text.contains("Condition")
-        || matches!(
-            name,
-            "and_then"
-                | "either"
-                | "filter"
-                | "map"
-                | "option_layer"
-                | "or"
-                | "or_else"
-                | "then"
-                | "then_some"
-        )
 }

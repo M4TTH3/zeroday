@@ -3413,12 +3413,147 @@ pub fn router_part(function: &str) -> RouterPart {
     }
 }
 
-/// Whether the order does not matter in a router, so that a layer is also around what comes
-/// after it. By the full name of its type.
-pub fn has_no_order(router: &str) -> bool {
-    ["actix_web::", "rocket::", "salvo"]
-        .iter()
-        .any(|start| router.starts_with(start))
+/// Whether the routers of a library have no address of their own, so that only `nest` or
+/// `mount` gives them one.
+pub fn has_plain_routers(package: &str) -> bool {
+    package.contains("axum") || matches!(package, "aide" | "poem" | "rocket")
+}
+
+/// Whether a router with this type can have an address of its own, as a `Scope` of actix has.
+/// Also for a type that we do not know.
+pub fn can_have_an_address(ty: &str) -> bool {
+    let package = ty.split("::").next().unwrap_or_default();
+    let last = ty.rsplit("::").next().unwrap_or(ty);
+    let has_none = ["alloc", "core", "std", "tower", "tower_http"].contains(&package);
+    match has_plain_routers(package) || has_none {
+        true => false,
+        // The standard library has no package here.
+        false if package == last => matches!(last, "Resource" | "Router" | "Routes" | "Scope"),
+        false => !matches!(last, "App" | "Rocket" | "Route" | "ServiceConfig"),
+    }
+}
+
+/// The address of `warp::fs::dir("public")`, by the full name of the function. `Some(None)` if
+/// it answers all addresses with the same file.
+pub fn gives_files(function: &str) -> Option<Option<&'static str>> {
+    match function {
+        "warp::fs::dir" => Some(Some("/*")),
+        "warp::fs::file" => Some(None),
+        _ => None,
+    }
+}
+
+/// Whether a method of a router gives something else, as the answer in `app.oneshot(request)`.
+pub fn leaves_the_router(method: &str) -> bool {
+    matches!(
+        method,
+        "body"
+            | "call"
+            | "dispatch"
+            | "extensions"
+            | "headers"
+            | "into_body"
+            | "oneshot"
+            | "poll_ready"
+            | "ready_oneshot"
+            | "status"
+    )
+}
+
+/// Whether a router only keeps what this method gets for the code that answers. That keeps
+/// nobody out.
+pub fn router_gets_data(method: &str) -> bool {
+    matches!(
+        method,
+        "add_extension" | "app_data" | "data" | "manage" | "with_state"
+    )
+}
+
+/// Whether a method gives the same layer that it is called on.
+pub fn gives_the_same_layer(method: &str) -> bool {
+    matches!(
+        method,
+        "as_ref"
+            | "boxed"
+            | "build"
+            | "clone"
+            | "cloned"
+            | "expect"
+            | "finish"
+            | "into"
+            | "into_inner"
+            | "to_owned"
+            | "unwrap"
+    )
+}
+
+/// Which arguments of a function every request goes through, if the function makes a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passes {
+    All,
+    AllButTheFirst,
+    Nothing,
+}
+
+/// For a function by its name in the code and how many arguments it gets. For one that we do
+/// not know, only a single argument counts, because `Unless::new("/open", auth)` has a rule in
+/// the others.
+pub fn passes_on(function: &str, args: usize) -> Passes {
+    let name = function.rsplit("::").next().unwrap_or_default();
+    if name.ends_with("_with_state") {
+        return Passes::AllButTheFirst;
+    }
+    let is_known = matches!(name, "from_fn" | "map_request") || function.ends_with("Stack::new");
+    let is_data = has_word(function, &["data", "extension", "state"]);
+    match is_known || args == 1 && !is_data && !can_leave_out(function) {
+        true => Passes::All,
+        false => Passes::Nothing,
+    }
+}
+
+/// Whether the name of a function says that it does not always use what it gets, as in
+/// `option_layer(auth)` and `Auth::optional()`.
+pub fn can_leave_out(function: &str) -> bool {
+    has_word(
+        function,
+        &[
+            "allow",
+            "condition",
+            "conditional",
+            "either",
+            "except",
+            "filter",
+            "if",
+            "ignore",
+            "maybe",
+            "option",
+            "optional",
+            "or",
+            "public",
+            "skip",
+            "sometimes",
+            "then",
+            "unless",
+            "when",
+        ],
+    )
+}
+
+/// Whether one of the words in a name such as `AddExtensionLayer::new` is one of these.
+fn has_word(name: &str, wanted: &[&str]) -> bool {
+    let is_start = |(at, letter): (usize, char)| {
+        (letter.is_uppercase() || !letter.is_alphanumeric()).then_some(at)
+    };
+    let mut starts: Vec<usize> = name.char_indices().filter_map(is_start).collect();
+    starts.push(name.len());
+    let mut from = 0;
+    starts.into_iter().any(|to| {
+        let word = name[from..to].trim_matches(|letter: char| !letter.is_alphanumeric());
+        from = to;
+        wanted
+            .iter()
+            .any(|wanted| wanted.eq_ignore_ascii_case(word))
+    })
 }
 
 /// Whether a method gives what it is called on to a closure, and has the answer of that.

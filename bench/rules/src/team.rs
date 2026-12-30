@@ -5,8 +5,8 @@
 
 use zeroday::plugins;
 use zeroday::sdk::{
-    Code, ExitKind, Findings, HttpMethod, Kind, Plugin, ProjectCx, Taint, any_of, call,
-    input_of_type, value_of, web_request_params,
+    Code, Findings, HttpMethod, Kind, Plugin, ProjectCx, Taint, any_of, call, input_of_type,
+    on_windows, value_of, web_request_params,
 };
 
 /// All of them.
@@ -33,17 +33,11 @@ impl Plugin for AskBeforeDelete {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         for delete in cx.calls("crate::store::delete") {
-            // Only to call it is not enough. It also has to say yes.
-            let is_allowed = delete.conditions().into_iter().any(|one| {
-                // After `if let Err(error) = may_delete(user) { return; }`, that does not fit.
-                let says_yes = one.is != one.code.text().contains("Err(");
-                says_yes && one.about.always_calls("crate::auth::may_delete")
-            });
-            if !is_allowed {
-                out.report(delete, "call auth::may_delete before this");
+            if !delete.is_allowed_by("crate::auth::may_delete") {
+                out.report(delete, "ask auth::may_delete before this");
             }
             for exit in delete.exits_without(|code| code.always_calls("crate::audit::write")) {
-                if matches!(exit.kind, ExitKind::End | ExitKind::Return) {
+                if exit.ends_well() {
                     out.report(
                         exit.code,
                         "call audit::write, because this deleted something",
@@ -75,17 +69,15 @@ impl Plugin for NoWaitWithLock {
         let functions = cx.functions().into_iter().filter(gives_lock);
         locks.extend(functions.flat_map(|function| cx.sure_callers(function)));
         for lock in locks {
-            for wait in lock.code_while_alive().into_iter().filter(waits) {
+            for wait in lock
+                .code_while_alive()
+                .into_iter()
+                .filter(|code| code.is_await())
+            {
                 out.report(wait, "give the lock back before you wait");
             }
         }
     }
-}
-
-/// Whether others can run in between.
-fn waits(code: &Code) -> bool {
-    let macros = ["tokio::join", "tokio::select", "tokio::try_join"];
-    matches!(code.kind(), Kind::Await { .. }) || macros.iter().any(|name| code.is_call_to(name))
 }
 
 /// What takes long in async code stops everybody else on the same thread.
@@ -132,14 +124,8 @@ impl Plugin for RunsOnWindows {
     }
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
-        let windows = |name: &str, value: Option<&str>| match name {
-            "windows" => Some(true),
-            "unix" => Some(false),
-            "target_os" | "target_family" => Some(value == Some("windows")),
-            _ => None,
-        };
         for unix in cx.uses_of("std::os::unix") {
-            if unix.is_built(windows) != Some(false) {
+            if unix.is_built(on_windows) != Some(false) {
                 out.report(
                     unix,
                     "Windows has no std::os::unix, so put #[cfg(unix)] around it",

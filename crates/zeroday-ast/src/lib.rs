@@ -47,7 +47,7 @@ pub use calls::{
     Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, is_text_or_list,
 };
 pub use circles::{Circles, Use};
-pub use condition::{Ask, Choice, Condition, ConditionId};
+pub use condition::{Ask, BuildCondition, Choice, ConditionId};
 pub use ends::{ExitKind, ends, macro_name};
 pub use format::{FormatPart, holes};
 pub use hidden::Hidden;

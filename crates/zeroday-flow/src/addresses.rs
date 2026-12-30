@@ -212,22 +212,6 @@ fn given_by_caller(
     Some(Place { node, ..call })
 }
 
-/// Puts each of the inner addresses behind each of the outer ones.
-pub fn add_addresses(outer: &mut Vec<String>, inner: &[String]) {
-    /// Nobody writes more for one function.
-    const MAX: usize = 100;
-
-    if outer.is_empty() {
-        *outer = inner.to_vec();
-    } else if !inner.is_empty() {
-        let both = outer.iter().flat_map(|outer| {
-            let inner = inner.iter();
-            inner.filter_map(|inner| join(Some(outer), Some(inner), false))
-        });
-        *outer = both.take(MAX).collect();
-    }
-}
-
 /// Puts an address behind the one of the router around it. In `nest("/a", ..)` of axum, a
 /// route `/` has the address `/a`. In a `scope("/a")` of actix, it is `/a/`.
 pub fn join(outer: Option<&str>, inner: Option<&str>, drops_slash: bool) -> Option<String> {
@@ -235,10 +219,10 @@ pub fn join(outer: Option<&str>, inner: Option<&str>, drops_slash: bool) -> Opti
         (Some(outer), Some(inner)) => (outer, inner),
         (one, other) => return one.or(other).map(str::to_owned),
     };
-    // Everything below `/a` is the most that something in there can answer.
+    // A router in `fallback_service(..)` still looks at the whole address.
     let outer = match inner {
-        "/*" => outer.trim_end_matches("/*"),
-        _ => outer,
+        "" => outer,
+        _ => outer.trim_end_matches("/*"),
     };
     let start = outer.trim_end_matches('/');
     if start.ends_with(UNKNOWN) && inner.trim_start_matches('/') == UNKNOWN {

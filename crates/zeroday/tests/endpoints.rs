@@ -156,6 +156,132 @@ fn what_changes_something_needs_a_login() {
     ]);
 }
 
+/// Only what keeps others out counts as a login.
+#[test]
+fn inputs_with_a_login() {
+    let is_login = |types: &str| {
+        let code = format!(
+            "use axum::{{Router, extract::*, routing::post}}; pub struct User; struct Known(User); type Alias = User;
+             async fn save({types}) {{}} async fn main() {{ axum::serve(l, Router::new().route(\"/\", post(save))).await; }}"
+        );
+        let has_input = |cx: &ProjectCx| cx.endpoints()[0].has_input("crate::User");
+        let rule = Asks(has_input);
+        check(rule).file("src/main.rs", &code).run().len() == 1
+    };
+    for types in [
+        "user: User",
+        "Path(id): Path<u32>, user: crate::User",
+        "user: &User",
+        "Extension(user): Extension<User>",
+        "user: Extension<Arc<User>>",
+        "user: web::ReqData<User>",
+        "(user, new): (User, Json<New>)",
+    ] {
+        assert!(is_login(types), "{types}");
+    }
+    for types in [
+        "",
+        "user: Option<User>",
+        "user: Result<User, Error>",
+        "Json(user): Json<User>",
+        "ValidJson(user): ValidJson<User>",
+        "State(users): State<Repo<User>>",
+        "State(user): State<User>",
+        "users: web::Data<Repo<User>>",
+        "Extension(users): Extension<Arc<Repo<User>>>",
+        "Extension(user): Extension<Option<User>>",
+        "find: Box<dyn Fn() -> User>",
+        "user: impl Into<User>",
+        "user: Vec<User>",
+        "user: other::User",
+        // Then the rule can ask for `Known`.
+        "user: Known",
+    ] {
+        assert!(!is_login(types), "{types}");
+    }
+}
+
+/// The login has to be there for every request, and not only as data.
+#[test]
+fn layers_with_a_login() {
+    let is_login = |layer: &str| {
+        let code = format!(
+            "use axum::{{Router, extract::*, routing::post, middleware::*}}; use tower::ServiceBuilder; pub struct Auth;
+             impl Auth {{ pub fn new() -> Self {{ Auth }} pub fn optional() -> Self {{ Auth }} }}
+             pub async fn auth(r: Request, next: Next) -> Response {{ next.run(r).await }} async fn log(r: Request, next: Next) -> Response {{ next.run(r).await }}
+             fn made() -> Auth {{ Auth::new() }} fn both() -> Stack {{ Stack::new(from_fn(auth), Auth) }}
+             async fn main() {{ let kept = Auth::new(); let layer = from_fn(auth); axum::serve(l, Router::new().route(\"/\", post(save)){layer}).await; }}"
+        );
+        let is_behind = |cx: &ProjectCx| {
+            let endpoint = cx.endpoints()[0];
+            endpoint.is_behind("crate::auth") || endpoint.is_behind("crate::Auth")
+        };
+        let rule = Asks(is_behind);
+        check(rule).file("src/main.rs", &code).run().len() == 1
+    };
+    for layer in [
+        ".layer(from_fn(auth))",
+        ".layer(axum::middleware::from_fn(auth))",
+        ".layer(from_fn_with_state(state, auth))",
+        ".layer(from_fn(|r, next| auth(r, next)))",
+        ".layer(from_extractor::<Auth>())",
+        ".layer(from_extractor_with_state::<Auth, _>(state))",
+        ".layer(Auth::new())",
+        ".layer(Auth)",
+        ".layer(kept)",
+        ".layer(kept.clone())",
+        ".layer(layer)",
+        ".layer(made())",
+        ".layer(both())",
+        ".layer(Arc::new(Auth::new()))",
+        ".layer(lib::Authenticated::with(auth))",
+        ".layer(ServiceBuilder::new().layer(from_fn(auth)).timeout(ten).layer(TraceLayer::new()))",
+        ".layer((Trace::new(), from_fn(auth)))",
+    ] {
+        assert!(is_login(layer), "{layer}");
+    }
+    for layer in [
+        "",
+        ".layer(from_fn(log))",
+        // Only data.
+        ".with_state(Auth::new())",
+        ".with_state(kept)",
+        ".layer(Extension(kept.clone()))",
+        ".layer(axum::Extension(Arc::new(Auth::new())))",
+        ".layer(AddExtensionLayer::new(kept))",
+        ".layer(from_fn_with_state(kept.clone(), log))",
+        ".layer(from_fn_with_state(Auth::new(), log))",
+        // Not always.
+        ".layer(lib::Unless::new(\"/x\", from_fn(auth)))",
+        ".layer(from_fn(auth).unless(\"/x\"))",
+        ".layer(Auth::new().skip(\"/x\"))",
+        ".layer(Auth::optional())",
+        ".layer(option_layer(from_fn(auth)))",
+        ".layer(tower::util::option_layer(Some(from_fn(auth))))",
+        ".layer(on.then(|| from_fn(auth)))",
+        ".layer(Condition::new(on, Auth::new()))",
+        ".layer(ServiceBuilder::new().option_layer(on.then_some(from_fn(auth))))",
+        ".layer(ServiceBuilder::new().layer(Extension(kept)))",
+    ] {
+        assert!(!is_login(layer), "{layer}");
+    }
+}
+
+/// Reports the first line if something is so.
+struct Asks<F>(F);
+
+impl<F: Fn(&ProjectCx) -> bool + Send + Sync + 'static> Plugin for Asks<F> {
+    fn id(&self) -> &'static str {
+        "asks"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        if (self.0)(cx) {
+            out.report(cx.endpoints()[0].code(), "yes");
+        }
+    }
+}
+
 #[test]
 fn no_address_is_used_twice() {
     let start = "use axum::{Router, routing::get}; async fn a() {} async fn b() {}";

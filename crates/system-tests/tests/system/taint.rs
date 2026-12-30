@@ -392,6 +392,7 @@ fn settings_for_data_that_do_nothing_are_problems() {
         format!(". {setting} in rule own-data-typo matches nothing it could check. Is it a typo?")
     };
     let expected = [
+        typo(r#"calls("crate::text::excape")"#),
         typo(r#"cleaned_by("any_of in rules.rs:79")"#),
         typo(r#"source("crate::User::boi")"#),
         ". with_taint changes nothing in rule no-data, because it follows no data".to_owned(),
