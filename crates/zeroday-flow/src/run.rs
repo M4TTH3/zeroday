@@ -16,7 +16,7 @@ use crate::marks::Label;
 use crate::picked;
 use crate::route::Route;
 use crate::site::{Made, Matcher, Sites, may_be};
-use crate::taint::{Called, Function, Origin, Speed, Taint, call};
+use crate::taint::{Called, Function, NameFit, Origin, Speed, Taint, call};
 use crate::walk::walk;
 use crate::ways::Ways;
 
@@ -230,7 +230,7 @@ fn short_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> 
     let is_from_rule = |name: &str| !taint.library_names.contains(name);
     let safe = taint
         .functions()
-        .filter(|(_, function)| function.is_safe && is_from_rule(&function.label()));
+        .filter(|(_, function)| function.fit == NameFit::Sure && is_from_rule(&function.label()));
     let short = safe.filter(|(_, function)| match &function.called {
         Called::Name(name) => is_short(name) && project.named(name).iter().any(is_function),
         Called::Method(name) => {

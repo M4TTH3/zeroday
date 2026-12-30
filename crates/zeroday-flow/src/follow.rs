@@ -257,7 +257,7 @@ pub fn follow<'a>(
     let known = walk(graph, &mut follower)?;
     let fields = &sites.matcher.fields;
     let mut summary = Summary {
-        is_cut: follower.is_cut || sites.is_cut.get(),
+        is_cut: follower.is_cut || sites.is_cut(),
         checks: Some(checks(graph, &known)),
         ..Summary::default()
     };
@@ -1032,12 +1032,40 @@ impl<'a> Follower<'a> {
     /// `each(run)`, where `each` does it.
     fn hand_on(&mut self, fact: &Fact, id: StepId, node: NodeId, call: &Call, given: &CallInput) {
         let passed = self.own_args(node, call);
-        let inside: Vec<&Summary> = self.summaries_of(node).collect();
-        let gives_nothing = inside.iter().all(|summary| summary.given.len() == 0);
+        let mut inside = self.summaries_of(node);
+        let gives_nothing = inside.all(|summary| summary.given.len() == 0);
         if passed == call.args.len() && gives_nothing && self.can_be_called.is_empty() {
             return;
         }
-        // The inputs of this function that each argument can be.
+        let inputs = self.inputs_behind(fact, call, given);
+        let (args, called) = inputs.split_at(passed);
+        let mut found: Vec<Handing> = Vec::new();
+        for &number in called.iter().take(1).flatten() {
+            for (input, marks) in given.args[..passed].iter().enumerate() {
+                let marks = marks.iter();
+                found.extend(
+                    marks.map(|(&mark, &trace)| ((number, Some(input)), mark, Some(trace), None)),
+                );
+            }
+        }
+        found.extend(self.handed_on_inside(node, given, &inputs));
+        found.extend(self.handed_on_by_others(id, node, given, args));
+        for (key, mark, trace, inside) in found {
+            let is_known = self.given.of(key).any(|(known, _)| known == mark);
+            if !is_known {
+                let handover = Handover {
+                    step: id,
+                    trace,
+                    inside: inside.cloned(),
+                };
+                let fields = self.fields();
+                self.given.put(key, mark, Rc::new(handover), fields);
+            }
+        }
+    }
+
+    /// The inputs of this function that each argument of a call can be.
+    fn inputs_behind(&self, fact: &Fact, call: &Call, given: &CallInput) -> Vec<BTreeSet<u32>> {
         let inputs_in = |value: &Value| -> BTreeSet<u32> {
             let &Value::In(var, _, part) = value else {
                 return BTreeSet::new();
@@ -1051,16 +1079,19 @@ impl<'a> Follower<'a> {
         for &number in given.closures.iter().filter(|_| !given.is_unclear) {
             inputs[number].clear();
         }
+        inputs
+    }
+
+    /// What your own functions give to an input of this one, as `each` does in `each(run)`.
+    fn handed_on_inside(
+        &self,
+        node: NodeId,
+        given: &CallInput,
+        inputs: &[BTreeSet<u32>],
+    ) -> Vec<Handing<'a>> {
         let mut found: Vec<Handing> = Vec::new();
-        for &number in inputs[passed..].iter().take(1).flatten() {
-            for (input, marks) in given.args[..passed].iter().enumerate() {
-                let marks = marks.iter();
-                found.extend(
-                    marks.map(|(&mark, &trace)| ((number, Some(input)), mark, Some(trace), None)),
-                );
-            }
-        }
-        for (key, mark, trail) in inside.iter().flat_map(|summary| summary.given.iter()) {
+        let inside = self.summaries_of(node);
+        for (key, mark, trail) in inside.flat_map(|summary| summary.given.iter()) {
             for &number in inputs.get(key.0).into_iter().flatten() {
                 let key = (number, key.1);
                 match mark.label {
@@ -1075,10 +1106,23 @@ impl<'a> Follower<'a> {
                 }
             }
         }
+        found
+    }
+
+    /// What code that we cannot read can give to an input of this function. With
+    /// `names.for_each(f)`, that is every other argument.
+    fn handed_on_by_others(
+        &mut self,
+        id: StepId,
+        node: NodeId,
+        given: &CallInput,
+        inputs: &[BTreeSet<u32>],
+    ) -> Vec<Handing<'a>> {
+        let mut found: Vec<Handing> = Vec::new();
         let known = self.known_functions(id);
         // `decompress_with(archive, save)` gives the entries to `save`.
         let mut from_library = None;
-        for (index, numbers) in inputs[..passed].iter().enumerate() {
+        for (index, numbers) in inputs.iter().enumerate() {
             let can_be_called = |number: &&u32| self.can_be_called.contains_key(number);
             let callable: Vec<u32> = numbers.iter().filter(can_be_called).copied().collect();
             if callable.is_empty() {
@@ -1096,8 +1140,7 @@ impl<'a> Follower<'a> {
             if library::may_run_later(name) && !library::keeps_fields(name) {
                 self.kept.extend(&callable);
             }
-            // `names.for_each(f)` can call `f` with every other argument.
-            let others = given.args[..passed].iter().enumerate();
+            let others = given.args[..inputs.len()].iter().enumerate();
             let others = others.filter(|&(other, _)| other != index);
             let others = others.flat_map(|(_, marks)| marks);
             let mut others: Vec<(Mark, TraceId)> =
@@ -1115,18 +1158,7 @@ impl<'a> Follower<'a> {
                     .extend(others.map(|&(mark, trace)| ((number, None), mark, Some(trace), None)));
             }
         }
-        for (key, mark, trace, inside) in found {
-            let is_known = self.given.of(key).any(|(known, _)| known == mark);
-            if !is_known {
-                let handover = Handover {
-                    step: id,
-                    trace,
-                    inside: inside.cloned(),
-                };
-                let fields = self.fields();
-                self.given.put(key, mark, Rc::new(handover), fields);
-            }
-        }
+        found
     }
 
     /// What we know about every function that a call can go to. `None` if it can go to one
@@ -1352,6 +1384,7 @@ impl<'a> Follower<'a> {
         let keeps_fields = came.keeps_fields || passed.gets.is_some();
         let (handed, others, all) =
             self.given_to_passed(fact, id, call, passed.number, given, keeps_fields);
+        let part_of_state = vague(&others);
         let here = Stop::at(self.place(passed.node));
         if passed.is_sink {
             let inside = Trail::new(vec![(here, None)]);
@@ -1367,11 +1400,14 @@ impl<'a> Follower<'a> {
                     let has_result = matches!(output, Output::Own(_));
                     for &function in functions {
                         if let Some(summary) = (self.lookup)(function, &FixedInputs::new()) {
-                            let gets = passed.gets.as_ref();
-                            let marks = |number| match handed.get(&number) {
-                                None if gets.is_some_and(|gets| !gets.contains(&number)) => None,
-                                marks => marks.or(Some(&others)),
+                            let not_handed = |number: usize| match &passed.gets {
+                                None => Some(&others),
+                                Some(gets) => gets.get(&number).map(|&is_all| match is_all {
+                                    true => &others,
+                                    false => &part_of_state,
+                                }),
                             };
+                            let marks = |number| handed.get(&number).or_else(|| not_handed(number));
                             came.add_summary(summary, marks, given.stop, has_result);
                         }
                     }

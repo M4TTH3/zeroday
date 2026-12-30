@@ -60,6 +60,27 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// The `x` in `&x.clone()? as u64`. This is [`Code::unwrapped`], and it also leaves out every
+    /// `as`. A number can be another one after that, as in `300 as u8`.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Every `load(id as u32)`, where nothing else happens to the `id`.
+    /// fn loads<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut loads = cx.calls("crate::load");
+    ///     loads.retain(|load| load.args()[0].without_casts().name() == "id");
+    ///     loads
+    /// }
+    /// ```
+    pub fn without_casts(self) -> Code<'a> {
+        let mut code = self.unwrapped();
+        while let Kind::Cast { value, .. } = *code.kind() {
+            code = code.at(value).unwrapped();
+        }
+        code
+    }
+
     /// Whether a pattern is for a good answer such as `Ok(x)`, or for a bad one such as `Err(x)`.
     pub(crate) fn is_for_good(self) -> Option<bool> {
         let name = match *self.kind() {

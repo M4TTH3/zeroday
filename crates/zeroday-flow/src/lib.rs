@@ -5,7 +5,8 @@
 //! 2. `build` cuts each function into a `graph` of simple steps. `fields` knows which
 //!    parts of a value are apart, such as `user.name` and `user.id`, and `functions`
 //!    which of them only hold functions.
-//! 3. `site` works out what each call means for the rule. `library` knows
+//! 3. `site` works out what each call means for the rule. `origins` goes back to what
+//!    made a value, such as the `Command::new` behind `command.arg(x)`. `library` knows
 //!    common libraries, and `foreign` tells which values they made. `visitors`
 //!    finds the inputs that a web framework fills in. `shared` finds the types
 //!    that can change without `mut`.
@@ -44,6 +45,7 @@ mod handlers;
 mod letters;
 mod library;
 mod marks;
+mod origins;
 mod outgoing;
 mod outside;
 mod picked;

@@ -101,6 +101,31 @@ fn an_item_of_a_list_has_its_fields() {
     ]);
 }
 
+/// `join!` gives a tuple with what each of them gave.
+#[test]
+fn what_runs_together_stays_apart() {
+    let load = "async fn load(q: String) -> Result<String, E> { Ok(q) }";
+    let with = |bodies: &[&str]| -> Vec<String> {
+        let codes = bodies.iter().map(|body| format!("{load} f {{ {body} }}"));
+        codes.collect()
+    };
+    none_are_found(&all(&with(&[
+        "let (a, b) = tokio::join!(load(p.name), x()); sqlx::query(&b);",
+        "let (a, b) = futures::try_join!(load(p.name), x())?; sqlx::query(&b);",
+        "let both = tokio::join!(load(p.name), x()); sqlx::query(&both.1);",
+    ])));
+    all_are_found(&all(&with(&[
+        "let (a, b) = tokio::join!(load(p.name), x()); sqlx::query(&a);",
+        "let (a, b) = futures::try_join!(load(p.name), x())?; sqlx::query(&a);",
+        "let both = tokio::join!(load(p.name), x()); sqlx::query(&both);",
+        "let (a, b) = tokio::join!(async { p.name }, x()); sqlx::query(&a);",
+    ])));
+    // Your own macro can give anything.
+    let own = "macro_rules! join { ($a:expr, $b:expr) => { mix($a, $b) }; }";
+    let code = format!("{own} f {{ let (a, b) = join!(p.name, x()); sqlx::query(&b); }}");
+    all_are_found(&[&code]);
+}
+
 #[test]
 fn nothing_is_left_after_clear() {
     none_are_found(&[

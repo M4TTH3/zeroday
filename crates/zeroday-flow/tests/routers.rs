@@ -110,3 +110,30 @@ fn a_field_of_the_state() {
         ],
     );
 }
+
+/// With `FromRef`, a middleware can take a part of the state. Nobody says which field that is.
+#[test]
+fn a_part_of_the_state() {
+    let code = |more: &str, given: &str, body: &str| {
+        format!(
+            "struct App {{ db: Db, name: String }} struct Db {{ url: String }} {more}
+            async fn guard(State(db): State<Db>, request: Request) {{ {body} }}
+            fn f() {{ let app = App {{ db: Db {{ url: secret() }}, name: other() }};
+                Router::new().layer(middleware::{given}); }}"
+        )
+    };
+    let named = "from_fn_with_state(app.clone(), guard)";
+    let closure = "from_fn_with_state(app, |State(db): State<Db>, request: Request| async move { sink(&db.url) })";
+    let own = "impl FromRef<App> for Db { fn from_ref(app: &App) -> Db { app.db.clone() } }";
+    each_has(
+        1,
+        &[
+            &code("", named, "sink(&db.url);"),
+            &code(own, named, "sink(&db.url);"),
+            &code("", closure, ""),
+            // The whole of it has it too.
+            &code("", named, "sink(db);"),
+        ],
+    );
+    each_has(0, &[&code("", named, "sink(request);")]);
+}

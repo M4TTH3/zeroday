@@ -431,6 +431,11 @@ pub fn puts_side_by_side(method: &str, args: usize) -> Option<(&'static [usize],
     }
 }
 
+/// Macros that wait for all arguments and give a tuple with what each gave.
+pub fn joins(macro_name: &str) -> bool {
+    matches!(macro_name, "join" | "try_join")
+}
+
 /// Whether a function moves whole values, by its full name. All fields stay the same.
 pub fn moves_a_value(function: &str) -> bool {
     let name = function.strip_prefix("std::");
@@ -979,6 +984,18 @@ pub fn without_its_length(method: &str) -> Option<&'static [usize]> {
 /// Methods that take out everything that was in a text or list.
 pub fn empties(method: &str) -> bool {
     method == "clear"
+}
+
+/// Functions that put something new in the place of their first argument, by the full name.
+pub fn puts_a_new_one(function: &str) -> bool {
+    let name = function.strip_prefix("std::mem::");
+    let name = name.or_else(|| function.strip_prefix("core::mem::"));
+    matches!(name, Some("replace" | "take"))
+}
+
+/// The same for the methods of an `Option`. `args` is how many arguments there are.
+pub fn puts_a_new_option(method: &str, args: usize) -> bool {
+    matches!((method, args), ("take", 0) | ("insert" | "replace", 1))
 }
 
 /// The same for methods that put something into a list, a cell or a channel, or take it out
@@ -3161,6 +3178,15 @@ pub fn is_state(tree: &Tree, param: NodeId) -> bool {
     };
     let name = tree.kind(ty).name();
     name.is_none_or(|name| tree.text(name) == "State")
+}
+
+/// Whether an input such as `State(app): State<App>` gets all of the state that a server has. A
+/// `State(db): State<Db>` can get a part of it, with a `FromRef` that we may not see. If a type
+/// is not known, it can be a part too.
+pub fn gets_all_of_state(project: &Project, state: Place, param: Place) -> bool {
+    let wanted = project.outer_type_of(param);
+    let wanted = wanted.as_ref().and_then(|ty| ty.args.first());
+    wanted.is_some() && wanted == project.outer_type_of(state).as_ref()
 }
 
 /// Whether a function by its full name takes the code for one address, as in `get(load)`. What

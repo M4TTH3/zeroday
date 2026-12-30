@@ -60,6 +60,14 @@ fn a_value_without_what_is_around_it() {
         ("it(own.ok())", "own.ok()"),
     ];
     each(&cases, |code| Some(code.unwrapped()));
+    let cases = [
+        ("it(&x)", "x"),
+        ("it(x as u8)", "x"),
+        ("it(&(x.clone() as u8)? as &u64)", "x"),
+        ("it(x as u8 + 1)", "x as u8 + 1"),
+        ("it(u8::from(x))", "u8::from(x)"),
+    ];
+    each(&cases, |code| Some(code.without_casts()));
 }
 
 #[test]

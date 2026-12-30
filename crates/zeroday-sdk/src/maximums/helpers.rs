@@ -1,20 +1,26 @@
 //! Functions that check a number for somebody else, such as `check(count)?`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use zeroday_ast::{Gives, Kind, gives};
 
-use super::names::Name;
+use super::names::{Field, Name};
 use super::smaller::smaller_names;
 use super::values::is_value;
 use crate::Code;
+
+/// So that a function with thousands of conditions does not take forever, because each question
+/// about one goes through what is above it. Real functions have a few hundred. What comes after
+/// that limits nothing.
+const MAX_QUESTIONS: usize = 2000;
 
 /// A number that is not larger than something else.
 #[derive(Clone, Debug)]
 pub(super) struct Limited<'a> {
     pub number: Code<'a>,
     /// What comes after `number`. For `header.check()?`, that can be `.count`.
-    pub field: String,
+    pub field: Field<'a>,
     /// What it is not larger than. `None` if that is how much data there is.
     pub by: Option<Code<'a>>,
     /// What makes sure of it, such as `count > MAX` or `check(count)`.
@@ -32,9 +38,12 @@ impl<'a> Limited<'a> {
     /// The names of all numbers that this limits, and whether nothing else decides how large
     /// they can be.
     pub fn names(&self) -> HashMap<Name<'a>, bool> {
-        let mut names = match &*self.field {
-            "" => smaller_names(self.number),
-            field => HashMap::from([(Name::of(plain(self.number)).with_field(field), true)]),
+        let mut names = match &self.field[..] {
+            [] => smaller_names(self.number),
+            field => HashMap::from([(
+                Name::of(self.number.without_casts()).with_field(field),
+                true,
+            )]),
         };
         names
             .values_mut()
@@ -50,16 +59,16 @@ impl<'a> Limited<'a> {
 
     /// The name of the number itself.
     pub fn name(&self) -> Name<'a> {
-        match &*self.field {
-            "" => Name::of(self.number),
-            field => Name::of(plain(self.number)).with_field(field),
+        match &self.field[..] {
+            [] => Name::of(self.number),
+            field => Name::of(self.number.without_casts()).with_field(field),
         }
     }
 }
 
-/// What a function has to answer, so that a number is fine.
+/// How a call has to end, so that a number is fine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Answer {
+pub(super) enum Outcome {
     /// Anything, as long as it does not panic.
     Any,
     /// `Ok` or `Some`
@@ -68,14 +77,13 @@ pub(super) enum Answer {
     False,
 }
 
-/// What an answer of a function says about one of its inputs.
+/// What the outcome of a call says about one of its inputs.
 #[derive(Clone, Debug)]
 pub(super) struct Promise<'a> {
-    pub answer: Answer,
-    /// The number of the input.
-    pub input: usize,
+    pub outcome: Outcome,
+    pub input: Code<'a>,
     /// What comes after the input in the name of the number, such as `.count`.
-    pub field: String,
+    pub field: Field<'a>,
     pub by: By<'a>,
     /// The check in the function.
     pub check: Code<'a>,
@@ -86,7 +94,7 @@ pub(super) struct Promise<'a> {
 impl Promise<'_> {
     /// Whether the same check says this about the same number.
     pub fn is_same(&self, other: &Self) -> bool {
-        let parts = |one: &Self| (one.input, one.check.place);
+        let parts = |one: &Self| (one.input.place, one.check.place);
         parts(self) == parts(other) && self.field == other.field
     }
 }
@@ -96,7 +104,7 @@ impl Promise<'_> {
 pub(super) enum By<'a> {
     Data,
     /// Another input, as in `check(count, MAX)`.
-    Input(usize),
+    Input(Code<'a>),
     Code(Code<'a>),
 }
 
@@ -106,6 +114,8 @@ pub(super) struct Helpers<'a> {
     promises: HashMap<Code<'a>, Vec<Promise<'a>>>,
     /// The calls that go to one of them, and to nothing else.
     calls: HashMap<Code<'a>, Code<'a>>,
+    /// How many questions there were about the function that we look at.
+    questions: Cell<usize>,
 }
 
 impl<'a> Helpers<'a> {
@@ -115,41 +125,84 @@ impl<'a> Helpers<'a> {
             .extend(calls.iter().map(|&call| (call, function)));
     }
 
+    /// Has to be called before the questions about the next function.
+    pub fn start_function(&self) {
+        self.questions.set(0);
+    }
+
+    /// Whether there can be one more question about the parts of a condition.
+    pub fn can_ask(&self) -> bool {
+        self.questions.update(|count| count + 1);
+        self.questions.get() <= MAX_QUESTIONS
+    }
+
     pub fn has(&self, function: Code<'a>) -> bool {
         self.promises.contains_key(&function)
     }
 
-    /// The numbers that are limited after some code gave this answer.
-    pub fn limited_after(&self, code: Code<'a>, answer: Answer) -> Vec<Limited<'a>> {
-        let call = match answer {
-            Answer::Good => with_same_answer(code),
-            _ => code,
+    /// The numbers that are limited after some code had this outcome.
+    pub fn limited_after(&self, code: Code<'a>, outcome: Outcome) -> Vec<Limited<'a>> {
+        let (call, since) = match outcome {
+            Outcome::Any => (code, None),
+            Outcome::Good => with_same_answer(code),
+            Outcome::False | Outcome::True => (with_answer_inside(code), None),
         };
-        let promises = self.calls.get(&call).and_then(|to| self.promises.get(to));
+        // An `async fn` does nothing until somebody waits for it, as in `spawn(check(count));`.
+        let is_awaited = || {
+            let parent = call.parent();
+            parent.is_some_and(|parent| matches!(parent.kind(), Kind::Await { .. }))
+        };
+        let function = self.calls.get(&call);
+        let function = function.filter(|function| !function.is_async() || is_awaited());
+        let promises = function.and_then(|function| self.promises.get(function));
+        let inputs = match (function, promises) {
+            (Some(&function), Some(_)) => call.args_for(function),
+            _ => Vec::new(),
+        };
+        // What the call gives to an input. A call such as `Header::check(&header)` has it too.
+        let given = |input| {
+            let pair = inputs.iter().find(|(one, _)| *one == input);
+            pair.map(|&(_, given)| given)
+        };
         let promises = promises.into_iter().flatten();
-        let promises = promises.filter(|promise| promise.answer == answer);
+        let promises = promises.filter(|promise| promise.outcome == outcome);
         let limited = promises.filter_map(|promise| {
             let by = match promise.by {
                 By::Data => None,
-                By::Input(number) => Some(input(call, number)?),
+                By::Input(input) => Some(given(input)?),
                 By::Code(code) => Some(code),
             };
             Some(Limited {
-                number: input(call, promise.input)?,
+                number: given(promise.input)?,
                 field: promise.field.clone(),
                 by,
                 check: call,
                 is_sure: promise.is_sure,
                 is_signed: promise.is_signed,
-                since: None,
+                since,
             })
         });
         limited.collect()
     }
 }
 
-/// The `check(x)` in `check(x).await.map_err(Error::Size)`, which is only `Ok` if that one is.
-fn with_same_answer(mut code: Code) -> Code {
+/// The `is_small(x)` in `is_small(x).await?`, for a function that gives a `Result<bool, Error>`.
+fn with_answer_inside(mut code: Code) -> Code {
+    loop {
+        code = match *code.kind() {
+            Kind::Await { value } | Kind::OrReturn { value } => code.at(value),
+            Kind::MethodCall { receiver, .. } if gives(code.name()) == Some(Gives::Inside) => {
+                code.at(receiver)
+            }
+            _ => return code,
+        }
+    }
+}
+
+/// The `check(x)` in `check(x).await.map_err(Error::Size)`, which is only `Ok` if that one is. It
+/// can also be in a variable, and then this says where that was made.
+fn with_same_answer(mut code: Code) -> (Code, Option<usize>) {
+    let mut since = None;
     let is_same = |method: &str| {
         // After an `unwrap` it is about what was in there.
         let is_same = matches!(gives(method), Some(Gives::OtherError | Gives::Itself));
@@ -163,25 +216,24 @@ fn with_same_answer(mut code: Code) -> Code {
             {
                 code.at(receiver)
             }
-            _ => return code,
+            Kind::Path { .. } => {
+                let Some(value) = only_value(code) else {
+                    return (code, since);
+                };
+                since = Some(value.range().end);
+                value
+            }
+            _ => return (code, since),
         }
     }
 }
 
-/// What a call gives to an input of a function. The first one of a method is `self`.
-fn input(call: Code<'_>, number: usize) -> Option<Code<'_>> {
-    match (call.receiver(), number) {
-        (Some(receiver), 0) => Some(receiver),
-        (Some(_), _) => call.args().get(number - 1).copied(),
-        (None, _) => call.args().get(number).copied(),
-    }
-}
-
-/// The `header` in `&header`.
-pub(super) fn plain(code: Code) -> Code {
-    let mut code = code.unwrapped();
-    while let Kind::Cast { value, .. } = *code.kind() {
-        code = code.at(value).unwrapped();
-    }
-    code
+/// The `check(x)` of a variable such as `let checked = check(x);`, but not of `let Some(a) = b;`.
+fn only_value(variable: Code) -> Option<Code> {
+    let created_by = variable.created_by()?;
+    let Kind::Let { pattern, .. } = *created_by.kind() else {
+        return None;
+    };
+    let is_all = matches!(created_by.at(pattern).kind(), Kind::Binding { .. });
+    variable.always_made_from().filter(|_| is_all)
 }

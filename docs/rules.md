@@ -128,7 +128,7 @@ A rule does not have to go by names alone:
 | Which `if` or `match` decides whether some code runs | `code.conditions()` |
 | Who calls a function, and what it can end up calling | `function.possible_callers()`, `function.reaches("sqlx::query")` |
 | What a function ends up doing, or everybody who gets to some code | `cx.walk()` |
-| What a value is without `&`, `?`, `.unwrap()` or `.clone()`, and what a variable was made from | `code.unwrapped()`, `code.made_from()` |
+| What a value is without `&`, `?`, `.unwrap()` or `.clone()`, and what a variable was made from | `code.unwrapped()`, `code.without_casts()`, `code.made_from()` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
 | Where a number has a maximum | `cx.maximums()` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |

@@ -261,14 +261,31 @@ pub struct Needed {
     /// The place of each variable in the sets. Most are only read by the block that sets them,
     /// so nobody needs them at the start of a block, and they have none.
     places: Vec<Option<usize>>,
-    /// Empty if there is too much. Then each variable with a place counts as needed.
-    blocks: Vec<VarSet>,
+    blocks: NeededIn,
+}
+
+/// What each block needs, by the place of a variable.
+#[derive(Debug, Default)]
+enum NeededIn {
+    /// There is too much. Then each variable with a place counts as needed.
+    #[default]
+    Unknown,
+    Sets(Vec<VarSet>),
+    /// Sorted. For many blocks where each only needs a few, as in a function with thousands of
+    /// closures.
+    Lists(Vec<Vec<u32>>),
 }
 
 impl Needed {
     pub fn has(&self, block: usize, var: Var) -> bool {
         let place = self.places[var.0 as usize];
-        place.is_some_and(|place| self.blocks.get(block).is_none_or(|set| set.has(place)))
+        place.is_some_and(|place| match &self.blocks {
+            NeededIn::Unknown => true,
+            NeededIn::Sets(sets) => sets.get(block).is_none_or(|set| set.has(place)),
+            NeededIn::Lists(lists) => lists
+                .get(block)
+                .is_none_or(|list| list.binary_search(&(place as u32)).is_ok()),
+        })
     }
 }
 
@@ -344,7 +361,7 @@ impl Graph {
                     }
                 }
                 let new = match action {
-                    Action::Set(var, _) | Action::Make(var, _) => *var,
+                    Action::Set(var, _) | Action::Make(var, _) | Action::Given(var, _) => *var,
                     Action::Call(call) => call.to,
                     _ => continue,
                 };
@@ -377,16 +394,79 @@ impl Graph {
                 count - 1
             });
         }
-        if self.blocks.len() * count.div_ceil(64) > MAX_SIZE {
-            let blocks = Vec::new();
-            return Needed { places, blocks };
+        // Each block, with the place of the variable.
+        let with_places = |all: Vec<(usize, Var)>| -> Vec<(usize, usize)> {
+            let all = all.into_iter();
+            all.filter_map(|(block, var)| Some((block, places[var.0 as usize]?)))
+                .collect()
+        };
+        let (read, replaced) = (with_places(read), with_places(replaced));
+        let blocks = match self.blocks.len() * count.div_ceil(64) > MAX_SIZE {
+            true => self.needed_lists(count, &read, &replaced),
+            false => NeededIn::Sets(self.needed_sets(count, &read, &replaced)),
+        };
+        Needed { places, blocks }
+    }
+
+    /// Goes back from each block that reads a variable to those that give it a value.
+    fn needed_lists(
+        &self,
+        count: usize,
+        read: &[(usize, usize)],
+        replaced: &[(usize, usize)],
+    ) -> NeededIn {
+        /// How long all lists together can be.
+        const MAX_LENGTH: usize = 4_000_000;
+
+        let by_place = |all: &[(usize, usize)]| {
+            let mut blocks = vec![Vec::new(); count];
+            all.iter()
+                .for_each(|&(block, place)| blocks[place].push(block));
+            blocks
+        };
+        let mut before = vec![Vec::new(); self.blocks.len()];
+        for (number, block) in self.blocks.iter().enumerate() {
+            for arrow in &block.next {
+                before[arrow.to].push(number);
+            }
         }
-        let sets = |all: Vec<(usize, Var)>| {
-            let mut sets = vec![VarSet::new(count); self.blocks.len()];
-            for (block, var) in all {
-                if let Some(place) = places[var.0 as usize] {
-                    sets[block].add(place);
+        let mut lists = vec![Vec::new(); self.blocks.len()];
+        let mut length = 0;
+        // The last variable that got a value in each block.
+        let mut replaced_in = vec![None; self.blocks.len()];
+        let all = by_place(read).into_iter().zip(by_place(replaced));
+        for (place, (mut todo, replaced)) in all.enumerate() {
+            for block in replaced {
+                replaced_in[block] = Some(place);
+            }
+            while let Some(block) = todo.pop() {
+                let list: &mut Vec<u32> = &mut lists[block];
+                if list.last() == Some(&(place as u32)) {
+                    continue;
                 }
+                list.push(place as u32);
+                length += 1;
+                if length > MAX_LENGTH {
+                    return NeededIn::Unknown;
+                }
+                let before = before[block].iter().copied();
+                todo.extend(before.filter(|&block| replaced_in[block] != Some(place)));
+            }
+        }
+        NeededIn::Lists(lists)
+    }
+
+    /// The same with a set for each block, which stays small if all of them need a lot.
+    fn needed_sets(
+        &self,
+        count: usize,
+        read: &[(usize, usize)],
+        replaced: &[(usize, usize)],
+    ) -> Vec<VarSet> {
+        let sets = |all: &[(usize, usize)]| {
+            let mut sets = vec![VarSet::new(count); self.blocks.len()];
+            for &(block, place) in all {
+                sets[block].add(place);
             }
             sets
         };
@@ -405,7 +485,7 @@ impl Graph {
                 }
             }
         }
-        Needed { places, blocks }
+        blocks
     }
 
     /// Every step, in the order they were made.
@@ -420,7 +500,7 @@ mod tests {
 
     /// Each block sets two variables. It reads the first one, and the last block reads the
     /// second ones of all.
-    fn needed(count: usize) -> Needed {
+    fn graph(count: usize) -> Graph {
         let node = zeroday_rust::read(String::new()).root();
         let var = |number: usize| Value::In(Var(number as u32), node, Path::WHOLE);
         let set = |number: usize, from| Step {
@@ -454,7 +534,7 @@ mod tests {
             is_seen_by_caller: false,
             is_own_copy: false,
         };
-        let graph = Graph {
+        Graph {
             blocks,
             result: Var(2 * count as u32),
             end: Some(count),
@@ -464,8 +544,11 @@ mod tests {
             answers: Default::default(),
             steps,
             vars: vec![variable; 2 * count + 1],
-        };
-        graph.needed()
+        }
+    }
+
+    fn needed(count: usize) -> Needed {
+        graph(count).needed()
     }
 
     #[test]
@@ -477,12 +560,70 @@ mod tests {
         assert!((0..4).all(|block| !needed.has(block, Var(0))));
     }
 
+    /// Thousands of closures in one function make as many blocks and variables.
+    #[test]
+    fn many_blocks_that_need_little() {
+        let count = 20_000;
+        let mut graph = graph(count);
+        // Nobody reads the second one of each block any more, except for the first.
+        let node = graph.steps[2 * count].node;
+        let first = vec![Value::In(Var(1), node, Path::WHOLE)];
+        graph.steps[2 * count].action = Action::Set(Var(2 * count as u32), first);
+        // Each block reads the one that the block before it has set.
+        for number in 1..count {
+            let before = Value::In(Var(2 * number as u32 - 1), node, Path::WHOLE);
+            graph.steps[2 * number].action = Action::Set(Var(2 * number as u32), vec![before]);
+        }
+        let needed = graph.needed();
+        assert!(matches!(needed.blocks, NeededIn::Lists(_)));
+        for (block, var, is_needed) in [
+            (0, 1, false),
+            (1, 1, true),
+            (count, 1, true),
+            (7, 13, true),
+            (8, 13, false),
+            (7, 14, false),
+        ] {
+            assert_eq!(needed.has(block, Var(var)), is_needed, "{block} {var}");
+        }
+    }
+
+    #[test]
+    fn lists_and_sets_say_the_same() {
+        let mut graph = graph(6);
+        // A loop, and a way around some of the blocks.
+        for (from, to) in [(4, 1), (0, 5), (2, 2)] {
+            graph.blocks[from].next.push(Arrow { to, test: None });
+        }
+        // By block and place. The third one is read before it gets a new value.
+        let read = [(6, 0), (3, 1), (2, 2), (5, 3), (1, 3)];
+        let replaced = [(0, 0), (3, 0), (1, 1), (2, 2), (4, 3)];
+        let sets = NeededIn::Sets(graph.needed_sets(4, &read, &replaced));
+        let lists = graph.needed_lists(4, &read, &replaced);
+        assert!(matches!(lists, NeededIn::Lists(_)));
+        let places: Vec<Option<usize>> = (0..4).map(Some).collect();
+        let [sets, lists] = [sets, lists].map(|blocks| Needed {
+            places: places.clone(),
+            blocks,
+        });
+        for block in 0..7 {
+            for var in (0..4).map(Var) {
+                let is_same = sets.has(block, var) == lists.has(block, var);
+                assert!(is_same, "{block} {var:?}");
+            }
+        }
+    }
+
     /// With all variables of all blocks, this took gigabytes.
     #[test]
     fn very_many_variables_need_little_memory() {
         for count in [5_000, 40_000] {
             let needed = needed(count);
-            let size: usize = needed.blocks.iter().map(|set| set.0.len()).sum();
+            let size: usize = match &needed.blocks {
+                NeededIn::Unknown => 0,
+                NeededIn::Sets(sets) => sets.iter().map(|set| set.0.len()).sum(),
+                NeededIn::Lists(lists) => lists.iter().map(Vec::len).sum(),
+            };
             assert!(size <= 2_000_000, "{size}");
             assert!(needed.has(count, Var(1)));
             assert!(!needed.has(count, Var(0)));

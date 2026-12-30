@@ -15,7 +15,7 @@ use zeroday_ast::Place;
 
 use crate::{Code, ProjectCx};
 use changes::Changes;
-use signs::can_become_huge;
+use signs::Reads;
 use values::is_fixed;
 
 /// A number that cannot be larger than something else. [`ProjectCx::maximums`] finds them.
@@ -24,6 +24,8 @@ pub struct Maximum<'a> {
     check: Code<'a>,
     by: Vec<Code<'a>>,
     uses: Vec<Code<'a>>,
+    /// Whether the number has a sign, as far as we know.
+    is_signed: bool,
     can_be_negative: bool,
     /// Whether nothing that is not in `by` decides how large it can be.
     is_sure: bool,
@@ -34,6 +36,7 @@ pub(crate) struct FoundMaximum {
     check: Place,
     by: Vec<Place>,
     uses: Vec<Place>,
+    is_signed: bool,
     can_be_negative: bool,
     is_sure: bool,
 }
@@ -45,6 +48,7 @@ impl FoundMaximum {
             check: maximum.check.place,
             by: places(&maximum.by),
             uses: places(&maximum.uses),
+            is_signed: maximum.is_signed,
             can_be_negative: maximum.can_be_negative,
             is_sure: maximum.is_sure,
         }
@@ -58,6 +62,7 @@ impl<'a> Maximum<'a> {
             check: code(&found.check),
             by: found.by.iter().map(code).collect(),
             uses: found.uses.iter().map(code).collect(),
+            is_signed: found.is_signed,
             can_be_negative: found.can_be_negative,
             is_sure: found.is_sure,
         }
@@ -114,12 +119,16 @@ impl<'a> ProjectCx<'a> {
     ///   `count % MAX`
     /// - `check(count)?`, `if !is_small(count) { return }` and the like, for a function of the
     ///   project that does this
+    /// - `wanted.filter(|&count| count <= MAX)`, for all that this gives
     /// - `&data[..count]`, which stops the program if there is less data
     ///
     /// More than 1 GB, such as `u32::MAX`, is no maximum. It also does not know a maximum that
     /// the type has, as for a `u8`, or what is limited after a `match` where several arms go on
     /// and each has another range. A check with a `#[cfg(..)]` of its own only counts for the code
     /// in it.
+    ///
+    /// A number that gets smaller keeps its maximum, as after `count -= 1` or in `count - 1`. For
+    /// a `u64` that was zero, a release build gives a huge number there.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Maximum, ProjectCx};
@@ -168,10 +177,13 @@ impl<'a> ProjectCx<'a> {
     /// counts at all.
     ///
     /// A number such as an `i32` that can be less than zero is left out where it can get to
-    /// something like `count as usize`, because `-1` is huge after that.
+    /// something like `count as usize`, because `-1` is huge after that. For a `u64`, `count - 1`
+    /// still counts as limited, as [`ProjectCx::maximums`] says. If zero does harm there, look for
+    /// the subtraction itself.
     pub fn limited_numbers(self) -> Vec<Code<'a>> {
+        let reads = Reads::new(self);
         let is_safe = |maximum: &Maximum<'a>, code: Code<'a>| {
-            !maximum.can_be_negative || !can_become_huge(&self, code)
+            !maximum.is_signed || !reads.can_become_huge(code, maximum.can_be_negative)
         };
         let all = self.maximums().into_iter().filter(Maximum::is_constant);
         let safe = all.flat_map(|maximum| {

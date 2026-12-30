@@ -18,9 +18,42 @@ pub struct Function {
     /// If it is one of the project's own, the calls that can go to it. This is looked up
     /// before the data is followed.
     pub(crate) own: Option<Arc<Picked>>,
-    /// Whether it makes data safe. Then nothing else may have its name, see
-    /// [`Project::is_surely`].
-    pub(crate) is_safe: bool,
+    pub(crate) fit: NameFit,
+}
+
+/// How well a name in the code has to fit the one in a rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameFit {
+    /// It can be that one, as for a source or a sink. This misses less.
+    Possible,
+    /// Nothing else has this name, as for all that makes data safe.
+    Sure,
+}
+
+impl NameFit {
+    /// Whether some code has the name.
+    pub fn is_named(self, project: &Project, code: Place, name: &str) -> bool {
+        match self {
+            NameFit::Possible => project.is_named(code, name),
+            NameFit::Sure => project.is_surely_named(code, name),
+        }
+    }
+
+    /// The same for a full name.
+    pub fn fits(self, project: &Project, full_name: &str, name: &str) -> bool {
+        match self {
+            NameFit::Possible => project.name_ends_with(full_name, name),
+            NameFit::Sure => project.is_surely(full_name, name),
+        }
+    }
+
+    /// Everything in the project with this name.
+    pub fn all(self, project: &Project, name: &str) -> Vec<Place> {
+        match self {
+            NameFit::Possible => project.named(name),
+            NameFit::Sure => project.surely_named(name),
+        }
+    }
 }
 
 /// How to find it.
@@ -215,7 +248,7 @@ impl Function {
             called,
             after: None,
             own: None,
-            is_safe: false,
+            fit: NameFit::Possible,
         }
     }
 

@@ -4,11 +4,11 @@ use std::collections::HashMap;
 
 use zeroday_ast::{ExitKind, Kind, Literal};
 
-use super::changes::{Changes, ChangesIn};
+use super::changes::{Changes, ChangesIn, Effect};
 use super::checked::Checked;
 use super::checks::{Check, limited_if};
-use super::helpers::{Answer, By, Helpers, Limited, Promise, plain};
-use super::names::Name;
+use super::helpers::{By, Helpers, Limited, Outcome, Promise};
+use super::names::{Field, Name};
 use crate::{Code, Exit, ProjectCx};
 
 /// How many functions can be between a number and its check.
@@ -24,7 +24,7 @@ pub(super) fn checked<'a>(cx: &ProjectCx<'a>, changes: &Changes<'a>) -> Vec<Chec
     let mut todo = cx.functions();
     for depth in 0.. {
         let new = todo.iter();
-        checked.extend(new.map(|&function| (function, Checked::of(function, &helpers))));
+        checked.extend(new.map(|&function| (function, Checked::of(function, &helpers, changes))));
         if depth == MAX_DEPTH || todo.is_empty() {
             break;
         }
@@ -55,6 +55,7 @@ fn promises<'a>(
     changes: &Changes<'a>,
     calls_one: bool,
 ) -> Vec<Promise<'a>> {
+    helpers.start_function();
     let function = checked.function;
     let params = function.params();
     // `count <= MAX` and `check(count)` can be the last value, without an `if`.
@@ -78,22 +79,22 @@ fn promises<'a>(
         return Vec::new();
     }
     let exits = function.exits_without(|_| false);
-    let answers = [Answer::Any, Answer::Good, Answer::True, Answer::False];
+    let outcomes = [Outcome::Any, Outcome::Good, Outcome::True, Outcome::False];
     let mut found = Vec::new();
-    for answer in answers {
+    for outcome in outcomes {
         let mut left: Option<Vec<Promise>> = None;
-        for exit in exits.iter().filter(|exit| can_be(**exit, answer)) {
-            let value = value(*exit);
+        for exit in exits.iter().filter(|exit| can_be(**exit, outcome)) {
+            let value = value(*exit, outcome);
             let before = known.iter().filter(|(check, _)| {
                 let (exit, all) = (exit.code.range(), check.part.code.range());
                 all.start <= exit.start && check.part.start <= exit.end && exit.end <= all.end
             });
             let mut here: Vec<Promise> = before.flat_map(|(_, all)| all).cloned().collect();
-            let by_value = match answer {
-                Answer::Any => Vec::new(),
-                Answer::Good => helpers.limited_after(value, answer),
-                Answer::True => limited_if(value, true, helpers),
-                Answer::False => limited_if(value, false, helpers),
+            let by_value = match outcome {
+                Outcome::Any => Vec::new(),
+                Outcome::Good => helpers.limited_after(value, outcome),
+                Outcome::True => limited_if(value, true, helpers),
+                Outcome::False => limited_if(value, false, helpers),
             };
             let not_negative = by_value.iter().filter_map(Limited::not_negative);
             let not_negative: Vec<Name> = not_negative.collect();
@@ -111,31 +112,36 @@ fn promises<'a>(
             });
         }
         let left = left.unwrap_or_default().into_iter();
-        found.extend(left.map(|promise| Promise { answer, ..promise }));
+        found.extend(left.map(|promise| Promise { outcome, ..promise }));
     }
     found
 }
 
-/// What an exit gives back.
-fn value(exit: Exit<'_>) -> Code<'_> {
-    match *exit.code.kind() {
+/// What an exit gives back. For `true` and `false`, that is the `x` in `Ok(x)`.
+fn value(exit: Exit<'_>, outcome: Outcome) -> Code<'_> {
+    let value = match *exit.code.kind() {
         Kind::Return { value: Some(value) } => exit.code.at(value),
         _ => exit.code,
+    };
+    let is_question = matches!(outcome, Outcome::False | Outcome::True);
+    match (value.name(), &value.args()[..]) {
+        ("Ok" | "Some", &[inside]) if is_question => inside,
+        _ => value,
     }
 }
 
-/// Whether a function can give this answer where it ends.
-fn can_be(exit: Exit, answer: Answer) -> bool {
-    let value = value(exit);
+/// Whether a function can have this outcome where it ends.
+fn can_be(exit: Exit, outcome: Outcome) -> bool {
+    let value = value(exit, outcome);
     let is_bool =
         |text| matches!(value.kind(), Kind::Literal(Literal::Bool)) && value.text() == text;
-    match (exit.kind, answer) {
+    match (exit.kind, outcome) {
         (ExitKind::Panic, _) => false,
-        (_, Answer::Any) => true,
+        (_, Outcome::Any) => true,
         (ExitKind::Error, _) => false,
-        (_, Answer::Good) => value.name() != "None",
-        (_, Answer::True) => !is_bool("false"),
-        (_, Answer::False) => !is_bool("true"),
+        (_, Outcome::Good) => value.name() != "None",
+        (_, Outcome::True) => !is_bool("false"),
+        (_, Outcome::False) => !is_bool("true"),
     }
 }
 
@@ -151,7 +157,7 @@ impl<'a> Inputs<'a> {
         let by = match limited.by {
             None => By::Data,
             Some(by) => {
-                let input = self.input(&Name::of(plain(by)));
+                let input = self.input(&Name::of(by.without_casts()));
                 let input = input.filter(|(_, field)| field.is_empty());
                 input.map_or(By::Code(by), |(input, _)| By::Input(input))
             }
@@ -160,7 +166,7 @@ impl<'a> Inputs<'a> {
         let all = names.filter_map(|(name, is_sure)| {
             let (input, field) = self.input(&name)?;
             Some(Promise {
-                answer: Answer::Any,
+                outcome: Outcome::Any,
                 input,
                 field,
                 by: by.clone(),
@@ -172,12 +178,13 @@ impl<'a> Inputs<'a> {
         all.collect()
     }
 
-    /// The number of the input that a name starts with, and the rest of the name. `None` if it
-    /// can be another value than the one that the caller has.
-    fn input(&self, name: &Name<'a>) -> Option<(usize, String)> {
-        let (created_by, field) = name.parts();
-        let created_by = created_by?;
-        let number = self.params.iter().position(|&param| param == created_by)?;
+    /// The input that a name starts with, and the rest of the name. `None` if it can be another
+    /// value than the one that the caller has.
+    fn input(&self, name: &Name<'a>) -> Option<(Code<'a>, Field<'a>)> {
+        let (created_by, field) = name.parts()?;
+        if !self.params.contains(&created_by) {
+            return None;
+        }
         let Kind::Param {
             pattern, mutable, ..
         } = *created_by.kind()
@@ -188,8 +195,8 @@ impl<'a> Inputs<'a> {
             created_by.at(pattern).kind(),
             Kind::Binding { inner: None, .. }
         );
-        let is_changed = self.changes.of(name).next().is_some();
+        let is_changed = self.changes.of(name, Effect::Smaller).next().is_some();
         let is_same = is_plain && !is_changed && (field.is_empty() || !mutable);
-        is_same.then(|| (number, field.to_owned()))
+        is_same.then(|| (created_by, field.clone()))
     }
 }

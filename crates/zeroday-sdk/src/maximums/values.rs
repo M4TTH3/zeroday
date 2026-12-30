@@ -4,6 +4,13 @@ use zeroday_ast::{Gives, Kind, gives};
 
 use crate::Code;
 
+/// The first word of methods that change what they are called on, if nobody knows the method.
+const CHANGES: &[&str] = &[
+    "add", "advance", "append", "drain", "extend", "fill", "insert", "next", "pop", "push", "read",
+    "recv", "refill", "remove", "replace", "reserve", "resize", "seek", "set", "skip", "swap",
+    "take", "truncate", "update",
+];
+
 /// Whether a method gives the number that it is called on, as `count.unwrap()` does.
 pub(super) fn gives_the_number(method: &str) -> bool {
     match gives(method) {
@@ -18,32 +25,41 @@ pub(super) fn is_value(code: Code) -> bool {
     match code.kind() {
         Kind::Path { .. } => code.created_by().is_some(),
         Kind::Field { .. } => true,
-        Kind::MethodCall { args, .. } => args.is_empty() && !gives_another(code),
+        Kind::MethodCall { args, .. } => {
+            args.is_empty() && !gives_the_number(code.name()) && !gives_another(code)
+        }
         _ => false,
     }
 }
 
-/// Whether a method can give another number each time, such as `r.read_u32()`, or if
-/// it is about the number that it is called on.
-fn gives_another(call: Code) -> bool {
+/// Whether a method can give something else each time, as `r.read_u32()` and `rows.next()` do.
+pub(super) fn gives_another(call: Code) -> bool {
     let reads = ["get_", "next", "read", "try_"];
     let is_mutable = |param: Code| matches!(param.kind(), Kind::Param { mutable: true, .. });
     let changes_it = |function: Code| function.params().into_iter().any(is_mutable);
-    gives_the_number(call.name())
+    can_change_by_name(call.name())
         || reads.iter().any(|start| call.name().starts_with(start))
         || call.sure_targets().into_iter().any(changes_it)
+}
+
+/// Whether the name of a method sounds as if it changes what it is called on. We cannot say that
+/// of all that we do not know, because most of them only look, as `file.name()` does.
+pub(super) fn can_change_by_name(method: &str) -> bool {
+    let first = method.split('_').next().unwrap_or_default();
+    CHANGES.contains(&first)
 }
 
 /// Whether some code never comes from data, such as `MAX * 2`.
 pub(super) fn is_fixed(code: Code) -> bool {
     let is_fixed = |part: Code| match part.kind() {
         Kind::Path { .. } => part.created_by().is_none(),
+        // `!0` is the largest number of all.
+        Kind::Unary { op, .. } => part.text_of(*op) != "!",
         Kind::Literal(_)
         | Kind::Binary { .. }
         | Kind::Borrow { .. }
         | Kind::Cast { .. }
-        | Kind::NamedType { .. }
-        | Kind::Unary { .. } => true,
+        | Kind::NamedType { .. } => true,
         Kind::Call { .. } => matches!(part.name(), "from" | "try_from"),
         Kind::MethodCall { .. } => gives_the_number(part.name()) && part.sure_targets().is_empty(),
         _ => false,

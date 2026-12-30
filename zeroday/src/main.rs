@@ -200,7 +200,7 @@ fn main() -> std::process::ExitCode {
             // These have long lists, such as a case for each kind of code.
             .except_in("crates/zeroday/src/rules/{path,sql}.rs")
             .except_in("crates/zeroday-ast/src/names.rs")
-            .except_in("crates/zeroday-flow/src/{build,library}.rs")
+            .except_in("crates/zeroday-flow/src/library.rs")
             .except_in("crates/zeroday-rust/src/translate.rs"),
         Decision::new("no-long-dashes", "use a comma or a new sentence")
             .no_text("[\u{2013}\u{2014}]")

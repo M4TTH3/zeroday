@@ -251,7 +251,7 @@ impl PanicOnInput {
 fn only_first<'a>(codes: Vec<Code<'a>>, data: fn(Code<'a>) -> Option<Code<'a>>) -> Vec<Code<'a>> {
     let mut seen = HashSet::new();
     let mut is_new = |code: &Code<'a>| {
-        let name = data(*code).map(|data| plain(data).text());
+        let name = data(*code).map(|data| data.without_casts().text());
         seen.insert((code.function(), name))
     };
     codes.into_iter().filter(|code| is_new(code)).collect()
@@ -261,15 +261,6 @@ fn only_first<'a>(codes: Vec<Code<'a>>, data: fn(Code<'a>) -> Option<Code<'a>>) 
 fn function_of(code: Code) -> Option<Code> {
     code.function()
         .filter(|function| function.text().len() <= LONG)
-}
-
-/// The `data` in `&data`, `*data`, `data.as_bytes()` and so on.
-fn plain(code: Code) -> Code {
-    let mut code = code.unwrapped();
-    while let Kind::Cast { value, .. } = *code.kind() {
-        code = code.at(value).unwrapped();
-    }
-    code
 }
 
 fn is_same(a: Code, b: Code) -> bool {
@@ -350,7 +341,7 @@ fn compared<'a>(code: Code<'a>) -> Option<(&'a str, [Code<'a>; 2])> {
 /// The `data` in `data.len()`.
 fn measured(code: Code) -> Option<Code> {
     let is_it = matches!(code.name(), "len" | "remaining");
-    code.receiver().filter(|_| is_it).map(plain)
+    code.receiver().filter(|_| is_it).map(Code::without_casts)
 }
 
 /// Both sides of `a.min(b)` and `min(a, b)`.
@@ -408,10 +399,10 @@ fn cuts_text(cut: Code) -> bool {
     };
     // `text.len().min(200)`, but not `end.min(text.len())`
     let sides = min_of(limit.made_from().unwrap_or(limit));
-    let is_own = |side: &Code| measured(*side).is_some_and(|of| is_same(of, plain(text)));
+    let is_own = |side: &Code| measured(*side).is_some_and(|of| is_same(of, text.without_casts()));
     let is_shorter = sides.iter().any(is_own) && sides.iter().any(|&side| is_fixed(side));
     // It was found in the text, as in `let end = text.find(':')`.
-    let is_found = !is_shorter && has(&origins(limit), plain(text));
+    let is_found = !is_shorter && has(&origins(limit), text.without_casts());
     if is_counted_up(limit) || is_found || written_number(limit) == Some(0) {
         return false;
     }
@@ -427,7 +418,7 @@ fn cuts_text(cut: Code) -> bool {
         "!=" | "==" => true,
         _ => sign == "<" && can_fail(function),
     });
-    let names = [plain(text).name(), function.name()];
+    let names = [text.without_casts().name(), function.name()];
     let mut names = names.into_iter().flat_map(words);
     (is_compared || is_shorter || is_truncated)
         && (is_input || !names.any(|word| ASCII.contains(&&*word)))
@@ -450,7 +441,7 @@ fn lengths_of<'a>(text: Code, function: Code<'a>) -> Vec<(&'a str, Code<'a>)> {
     let sides = comparisons.flat_map(|(sign, [a, b])| [(sign, a, b), (sign, b, a)]);
     let about_text = sides.filter(|&(_, side, _)| {
         let of = measured(side).or_else(|| counted(side));
-        of.is_some_and(|of| is_same(of, plain(text)))
+        of.is_some_and(|of| is_same(of, text.without_casts()))
     });
     about_text.map(|(sign, _, length)| (sign, length)).collect()
 }
@@ -461,7 +452,7 @@ fn counted(code: Code) -> Option<Code> {
     chars
         .receiver()
         .filter(|_| chars.name() == "chars")
-        .map(plain)
+        .map(Code::without_casts)
 }
 
 /// Whether a function has something like `text.is_char_boundary(at)` or
@@ -541,7 +532,7 @@ fn needed(code: Code) -> Option<Code> {
             let is_from_end = |part: Code| match *part.kind() {
                 Kind::Binary { op, left, right } => {
                     let of = measured(part.at(left));
-                    let is_own = of.is_some_and(|of| is_same(of, plain(data)));
+                    let is_own = of.is_some_and(|of| is_same(of, data.without_casts()));
                     part.text_of(op) == "-" && is_own && is_fixed(part.at(right))
                 }
                 _ => false,
@@ -573,7 +564,7 @@ fn needed(code: Code) -> Option<Code> {
 /// Whether some data can have any length, as far as the function around `code` knows, and
 /// whether it can say that something is wrong with it.
 fn is_unknown(code: Code, data: Code) -> bool {
-    let data = plain(data);
+    let data = data.without_casts();
     let Some((function, by)) = function_of(code).zip(data.created_by()) else {
         return false;
     };
@@ -615,7 +606,7 @@ fn is_looked_at(data: Code, before: Code) -> bool {
         return true;
     };
     let all = origins(data);
-    let is_it = |code: Code| all.iter().any(|&one| is_same(one, plain(code)));
+    let is_it = |code: Code| all.iter().any(|&one| is_same(one, code.without_casts()));
     let is_inside = |code: Code| before.inside().any(|part| part == code);
     // `before` can be in one of its branches.
     let starts_before =
@@ -679,7 +670,7 @@ fn is_known_to_callers(function: Code, input: Code) -> bool {
     let calls = function.sure_callers();
     !calls.is_empty()
         && calls.into_iter().all(|call| {
-            let arg = call.args().get(number).copied().map(plain);
+            let arg = call.args().get(number).copied().map(Code::without_casts);
             arg.is_some_and(|arg| match arg.kind() {
                 Kind::Path { .. } => is_looked_at(arg, call),
                 kind => !matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. }),
@@ -720,7 +711,7 @@ fn checks_in(function: Code) -> Vec<Code> {
 /// a check such as `check_remaining(&data, count)?`, or made the data that long.
 fn is_enough(cut: Code, data: Code, end: Code, checks: &[Code]) -> bool {
     let all = origins(data);
-    let is_number = |one: &Code| !is_same(*one, plain(data));
+    let is_number = |one: &Code| !is_same(*one, data.without_casts());
     let numbers: Vec<Code> = variables(end).filter(is_number).collect();
     // The `start` and `count` in `let end = start + count`.
     let parts = summed(end).into_iter().filter(is_number);
@@ -743,17 +734,18 @@ fn is_enough(cut: Code, data: Code, end: Code, checks: &[Code]) -> bool {
         let (args, is_own) = match *code.kind() {
             Kind::OrReturn { value } => {
                 let args = code.at(value).args();
-                let is_own = args.iter().any(|&arg| has(&all, plain(arg)));
+                let is_own = args.iter().any(|&arg| has(&all, arg.without_casts()));
                 (args, is_own)
             }
             _ => (
                 code.args(),
-                code.receiver().is_some_and(|of| has(&all, plain(of))),
+                code.receiver()
+                    .is_some_and(|of| has(&all, of.without_casts())),
             ),
         };
         is_own && args.into_iter().any(has_number)
     };
-    plain(data).made_from().is_some_and(has_number)
+    data.without_casts().made_from().is_some_and(has_number)
         || checks
             .iter()
             .any(|&code| code.is_written_before(cut) && is_check(code))
@@ -785,7 +777,7 @@ fn is_a_byte(code: Code) -> bool {
     let Kind::Index { of, index } = *value.kind() else {
         return false;
     };
-    let by = plain(value.at(of)).created_by();
+    let by = value.at(of).without_casts().created_by();
     let is_bytes = by.is_some_and(|by| match *by.kind() {
         Kind::Param { ty: Some(ty), .. } => {
             let ty = by.at(ty).text();

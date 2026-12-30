@@ -1431,17 +1431,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Borrow { value, .. } | Kind::Cast { value, .. } => self.same(node, *value),
             Kind::Named { value, .. } => self.value(*value),
-            Kind::Index { of, index } => {
-                let value = match self.is_in_a_list(*of, *index) {
-                    true => {
-                        let list = self.same(node, *of);
-                        self.unless_changing(*of, list)
-                    }
-                    false => self.same(node, *of).part(Path::VAGUE),
-                };
-                self.value(*index);
-                value
-            }
+            Kind::Index { of, index } => self.index(node, *of, *index),
             Kind::Unary { op, value } => match (self.text(*op), self.same(node, *value)) {
                 ("!", Value::Fixed(known)) => Value::Fixed(known.map(|known| !known)),
                 ("!", value) => self.made_of(node, vec![value]),
@@ -1457,38 +1447,8 @@ impl<'a> Builder<'a> {
                 self.value(count);
                 self.made_of(node, vec![item])
             }
-            Kind::List { items } => {
-                let parts = self.values(items);
-                if !self.is_tuple(node) {
-                    return self.made_of(node, parts);
-                }
-                let count = parts.len();
-                let parts = parts.into_iter().enumerate();
-                let parts = parts.map(|(number, part)| {
-                    let at = self.about.fields.in_tuple(number, count);
-                    // Only the first few have a place of their own.
-                    match at.is_vague() {
-                        true => (Path::WHOLE, part.part(Path::VAGUE)),
-                        false => (at, part),
-                    }
-                });
-                let parts = parts.collect();
-                self.make(node, parts)
-            }
-            Kind::New { ty, fields, base } => {
-                let types = self.file.names.globals(*ty);
-                let mut parts = Vec::new();
-                for &field in fields {
-                    let name = match self.tree.kind(field) {
-                        Kind::Named { name, .. } => self.text(*name),
-                        _ => "",
-                    };
-                    let at = self.about.fields.part_of(types.iter(), name);
-                    parts.push((at.all_of_it(), self.value(field)));
-                }
-                parts.extend(base.map(|base| (Path::WHOLE, self.value(base))));
-                self.make(node, parts)
-            }
+            Kind::List { items } => self.list(node, items),
+            Kind::New { ty, fields, base } => self.new_struct(node, *ty, fields, *base),
             Kind::Call { callee, args } => {
                 let value = self.call(node, *callee, args);
                 self.end(node);
@@ -1498,18 +1458,7 @@ impl<'a> Builder<'a> {
                 [value] if self.is_like_if(node, *receiver, value) => {
                     self.if_then(node, *receiver, value)
                 }
-                _ => {
-                    let value = self.method_call(node, *receiver, args);
-                    self.end(node);
-                    let is_error = matches!(
-                        self.name_of(node),
-                        Some("err" | "expect_err" | "unwrap_err")
-                    );
-                    match is_error && self.has_harmless_error(*receiver) {
-                        true => FIXED,
-                        false => value,
-                    }
-                }
+                _ => self.method_call(node, *receiver, args),
             },
             Kind::Macro { path, args } => {
                 let value = self.macro_call(node, *path, args);
@@ -1523,7 +1472,14 @@ impl<'a> Builder<'a> {
             }
             Kind::Async { body } => self.run_later(node, std::slice::from_ref(body)),
 
-            // Where it goes next.
+            _ => self.statement(node),
+        }
+    }
+
+    /// The rest of [`Builder::value_of`], for code that decides what runs next or that changes
+    /// a variable.
+    fn statement(&mut self, node: NodeId) -> Value {
+        match self.tree.kind(node) {
             Kind::Block { label, body, value } => self.block(node, *label, body, *value),
             Kind::If {
                 condition,
@@ -1554,14 +1510,7 @@ impl<'a> Builder<'a> {
                 let head = Head::For(*pattern, self.unless_changing(*over, all));
                 self.repeat(node, *label, *body, Some(head))
             }
-            Kind::OrReturn { value } => {
-                let value = self.value(*value);
-                let leave = self.failed();
-                // An error is not data, so it does not count as a result.
-                self.go(leave, Some(Test::is(value, false)));
-                self.split(Some(Test::is(value, true)));
-                value.read_at(node)
-            }
+            Kind::OrReturn { value } => self.or_return(node, *value),
             Kind::Return { value } => {
                 self.jump(node, None, *value, |exit| exit.is_function);
                 FIXED
@@ -1571,11 +1520,7 @@ impl<'a> Builder<'a> {
                 FIXED
             }
             Kind::Continue { label } => {
-                let label = label.map(|label| self.text(label));
-                let mut loops = self.exits.iter().rev().filter(|exit| exit.again.is_some());
-                let exit = loops.find(|exit| label.is_none() || exit.label == label);
-                let again = exit.and_then(|exit| exit.again);
-                self.leave(again);
+                self.go_on(*label);
                 FIXED
             }
 
@@ -1608,17 +1553,11 @@ impl<'a> Builder<'a> {
                 self.assign(node, *target, from, op.is_some());
                 FIXED
             }
-            // In `stream! { yield x; }`, the result of the macro has `x`.
             Kind::Other {
                 name: "yield_expression",
                 children,
             } => {
-                let parts = self.values(children);
-                if let Some(&Exit { result, .. }) = self.exits.last() {
-                    for part in parts {
-                        self.add(node, result, part);
-                    }
-                }
+                self.hand_out(node, children);
                 FIXED
             }
             Kind::Other { children, .. } => {
@@ -1631,6 +1570,89 @@ impl<'a> Builder<'a> {
             // Something defined in a function is not run there.
             _ => FIXED,
         }
+    }
+
+    /// The value of `code?`.
+    fn or_return(&mut self, node: NodeId, code: NodeId) -> Value {
+        let value = self.value(code);
+        let leave = self.failed();
+        // An error is not data, so it does not count as a result.
+        self.go(leave, Some(Test::is(value, false)));
+        self.split(Some(Test::is(value, true)));
+        value.read_at(node)
+    }
+
+    /// Goes to the start of a loop, for a `continue`.
+    fn go_on(&mut self, label: Option<Span>) {
+        let label = label.map(|label| self.text(label));
+        let mut loops = self.exits.iter().rev().filter(|exit| exit.again.is_some());
+        let exit = loops.find(|exit| label.is_none() || exit.label == label);
+        let again = exit.and_then(|exit| exit.again);
+        self.leave(again);
+    }
+
+    /// In `stream! { yield x; }`, the result of the macro has `x`.
+    fn hand_out(&mut self, node: NodeId, given: &[NodeId]) {
+        let parts = self.values(given);
+        if let Some(&Exit { result, .. }) = self.exits.last() {
+            for part in parts {
+                self.add(node, result, part);
+            }
+        }
+    }
+
+    fn index(&mut self, node: NodeId, of: NodeId, index: NodeId) -> Value {
+        let value = match self.is_in_a_list(of, index) {
+            true => {
+                let list = self.same(node, of);
+                self.unless_changing(of, list)
+            }
+            false => self.same(node, of).part(Path::VAGUE),
+        };
+        self.value(index);
+        value
+    }
+
+    /// A list or a tuple.
+    fn list(&mut self, node: NodeId, items: &[NodeId]) -> Value {
+        let parts = self.values(items);
+        if !self.is_tuple(node) {
+            return self.made_of(node, parts);
+        }
+        let count = parts.len();
+        let parts = parts.into_iter().enumerate();
+        let parts = parts.map(|(number, part)| {
+            let at = self.about.fields.in_tuple(number, count);
+            // Only the first few have a place of their own.
+            match at.is_vague() {
+                true => (Path::WHOLE, part.part(Path::VAGUE)),
+                false => (at, part),
+            }
+        });
+        let parts = parts.collect();
+        self.make(node, parts)
+    }
+
+    /// A `User { name, ..base }`.
+    fn new_struct(
+        &mut self,
+        node: NodeId,
+        ty: NodeId,
+        fields: &[NodeId],
+        base: Option<NodeId>,
+    ) -> Value {
+        let types = self.file.names.globals(ty);
+        let mut parts = Vec::new();
+        for &field in fields {
+            let name = match self.tree.kind(field) {
+                Kind::Named { name, .. } => self.text(*name),
+                _ => "",
+            };
+            let at = self.about.fields.part_of(types.iter(), name);
+            parts.push((at.all_of_it(), self.value(field)));
+        }
+        parts.extend(base.map(|base| (Path::WHOLE, self.value(base))));
+        self.make(node, parts)
     }
 
     /// A value that comes from another without a step, such as `a.b` from `a`.
@@ -1735,7 +1757,12 @@ impl<'a> Builder<'a> {
         if let Value::In(var, ..) = result {
             self.point_to(var, opened);
         }
-        result
+        self.end(node);
+        let is_error = matches!(name, Some("err" | "expect_err" | "unwrap_err"));
+        match is_error && self.has_harmless_error(receiver) {
+            true => FIXED,
+            false => result,
+        }
     }
 
     /// What a value has in it as a text, if your own `impl Debug` or `impl Display` only shows
@@ -1775,226 +1802,49 @@ impl<'a> Builder<'a> {
     }
 
     /// Runs a function. An argument that was already worked out comes with its
-    /// value.
+    /// value. For `run(x)` where `run` is a variable, `function` is what `run` is.
     fn add_call(
         &mut self,
         node: NodeId,
         args: Vec<(NodeId, Option<Value>)>,
-        extra: Option<Value>,
+        function: Option<Value>,
         has_receiver: bool,
     ) -> Value {
-        // A closure can get any of the others as its input, so it comes last.
-        let mut passed: Vec<Passed> = args.iter().map(|&(arg, _)| self.passed(arg)).collect();
-        for (&(arg, _), passed) in args.iter().zip(&mut passed) {
-            // Everybody can see that one.
-            passed.functions.retain(|&function| function != arg);
-        }
-        let mut values: Vec<Value> = Vec::new();
-        for (&(arg, known), passed) in args.iter().zip(&passed) {
-            values.push(match known {
-                Some(value) => value,
-                None if !passed.closures.is_empty() && passed.is_plain => FIXED,
-                // `find(&guard)` can be about what is in the guard.
-                None => {
-                    let value = self.value(arg);
-                    self.unless_changing(arg, value)
-                }
-            });
-        }
-        let picked = passed.iter().enumerate().flat_map(|(number, passed)| {
-            let closures = passed.closures.iter().map(move |&code| (number, code));
-            closures.filter(|&(_, code)| self.about.picked.contains_key(&self.place(code)))
-        });
-        let picked: Vec<(usize, NodeId)> = picked.collect();
-        let itself = picked.into_iter();
-        let itself = itself.map(|(number, code)| (number, self.if_picked(code, FIXED)));
-        let itself = itself.collect();
-        let runs_at_once = |name| library::spawns(name) || matches!(name, "join" | "try_join");
-        if self.late.is_some() && self.name_of(node).is_some_and(runs_at_once) {
-            let is_call = |arg: &NodeId| {
-                let kind = self.tree.kind(*arg);
-                matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. })
-                    && self.uses_shared(*arg)
-            };
-            let calls = args.iter().map(|&(arg, _)| arg).filter(is_call);
-            let calls: Vec<_> = calls.map(Late::Call).collect();
-            if let Some(late) = &mut self.late {
-                late.extend(calls);
-            }
-        }
+        let passed = self.passed_to(&args);
+        let values = self.values_of(&args, &passed);
+        let itself = self.picked_closures(&passed);
+        let args: Vec<NodeId> = args.into_iter().map(|(arg, _)| arg).collect();
+        self.note_late_calls(node, &args);
         let keeps_fields = self.keeps_fields(node);
         if keeps_fields {
             self.same_fields.insert(node);
         }
-        let mut closures = Vec::new();
-        let mut given: Vec<Value> = values.iter().copied().chain(extra).collect();
-        // After `handlers.add(|request| ..)`, nobody gives the other handlers to this one. But
-        // the `retain` of a library gives it the names of the handlers.
-        let calls = self.project.calls();
-        let is_own = || {
-            !calls
-                .sure_targets(self.project, self.place(node))
-                .is_empty()
+        let mut open = OpenCall {
+            node,
+            args,
+            has_receiver,
+            function,
+            values,
+            passed,
+            keeps_fields,
         };
-        if has_receiver && !passed.is_empty() && is_own() {
-            let ty = self.project.type_of(self.place(args[0].0));
-            if ty.is_some_and(|ty| self.about.fields.only_holds_functions(&ty.name)) {
-                given[0] = FIXED;
-            }
-        }
-        // `pipe(|| read(), |x| run(x))` can give the result of one to another, so
-        // those without an input come first.
-        let has_input = |&code: &NodeId| match self.tree.kind(code) {
-            Kind::Closure { params, .. } => !params.is_empty(),
-            _ => false,
-        };
-        let mut with_closures: Vec<(usize, &Passed)> = passed.iter().enumerate().collect();
-        with_closures.retain(|(_, passed)| !passed.closures.is_empty());
-        with_closures.sort_by_key(|(_, passed)| passed.closures.iter().any(has_input));
-        // Code that somebody wrote has a few at most.
-        let share_results = with_closures.len() <= MAX_TARGETS
-            && self
-                .name_of(node)
-                .is_none_or(|name| library::function(name).is_none());
-        for (number, passed) in with_closures {
-            let name = self.name_of(node).filter(|_| has_receiver && number == 1);
-            let gets_an_error =
-                name.is_some_and(library::gives_the_error) && self.has_harmless_error(args[0].0);
-            let names = self.file.names.globals(self.tree.name_node(node));
-            let is_state = library::gives_state(names);
-            let any = match given[..] {
-                _ if gets_an_error => FIXED,
-                // The others are no state.
-                [state, ..] if is_state => state,
-                [only] => only,
-                _ => self.made_of(node, given.clone()),
-            };
-            // Your own function can give anything to it.
-            let any = match keeps_fields || is_state {
-                true => any,
-                false => any.part(Path::VAGUE),
-            };
-            // `list.retain_mut(|item| ..)` lets the closure change the list.
-            if has_receiver
-                && self.name_of(node).is_some_and(library::gives_a_part)
-                && let Value::In(any, ..) = any
-            {
-                let list = self.behind(values[0], true).into_iter();
-                let list = list.map(|link| Link {
-                    is_an_item: true,
-                    ..link
-                });
-                let list = list.map(|link| match keeps_fields {
-                    true => link,
-                    false => link.vague(),
-                });
-                let list = list.collect();
-                self.point_to(any, list);
-            }
-            let input = |param, _| match given.len() {
-                _ if is_state => library::is_state(self.tree, param).then_some(any),
-                0 | 1 => Some(any),
-                _ => Some(any.read_at(param)),
-            };
-            let by = (node, number);
-            let results = self.run_closures(&passed.of, &passed.closures, Some(by), input);
-            let may_run_later = self.name_of(node).is_some_and(library::may_run_later);
-            if may_run_later && self.late.is_some() {
-                let used = passed
-                    .closures
-                    .iter()
-                    .filter(|&&code| self.uses_shared(code));
-                let used: Vec<_> = used.map(|&code| Late::Closure(code, any, by)).collect();
-                if let Some(late) = &mut self.late {
-                    late.extend(used);
-                }
-            }
-            values[number] = match results[..] {
-                [result] => result,
-                _ => self.made_of(node, results),
-            };
-            if share_results {
-                given.push(values[number]);
-            }
-            closures.push(number);
-        }
-        closures.sort_unstable();
-
-        // Your own `set!(name)` can have `name = 1` in it.
-        let is_open = matches!(self.tree.kind(node), Kind::Macro { path, .. }
-            if macro_name(self.project, self.file, *path).is_none());
-        let mut changes: Vec<Change> = Vec::new();
-        let mut shared = Vec::new();
-        for (number, &(arg, _)) in args.iter().enumerate() {
-            let is_receiver = has_receiver && number == 0;
-            let is_borrowed = self.is_borrowed(arg);
-            let can_change =
-                is_receiver || is_borrowed || is_open || self.is_reference(values[number]);
-            let known = changes.len();
-            if can_change {
-                changes.extend(self.changes(number, values[number], is_borrowed));
-            }
-            let more = self.changes(number, values[number], true).into_iter();
-            shared.extend(more.filter(|change| !changes[known..].contains(change)));
-        }
-        // `list.get_mut(0)` can give something that is still a part of `list`.
-        let owner = changes
-            .iter()
-            .find(|change| has_receiver && change.argument == 0);
-        // `names.first_mut()` and `names.iter_mut()` are only about some of them.
-        let is_a_part = has_receiver
-            && self
-                .name_of(node)
-                .is_some_and(|name| library::gives_a_part(name) && !library::gives_all(name));
-        let owner = owner.map(|change| Link {
-            part: change.part,
-            is_an_item: is_a_part || !change.is_everything,
-            ..Link::whole(change.var)
-        });
-        // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
-        // `x` points to whatever `writer` does.
-        let mut targets: Vec<Link> = values.iter().flat_map(|&v| self.targets(v)).collect();
-        // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
-        let given = values.iter().skip(usize::from(has_receiver));
-        targets.extend(given.flat_map(|&value| self.owner_of(value)));
-        for link in &mut targets {
-            link.is_an_item |= is_a_part;
-        }
-        let owner = match keeps_fields {
-            true => owner,
-            false => {
-                targets.iter_mut().for_each(|link| *link = link.vague());
-                owner.map(Link::vague)
-            }
-        };
-        self.shift(node, &args, &mut values, &mut changes);
-        values.extend(extra);
-        let called = match extra {
-            Some(Value::In(var, ..)) => self.functions.get(&var).cloned().unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        // Most arguments are no functions at all, such as the first one of `map_or`.
-        let is_function = |passed: &Passed| {
-            let has_none = passed.closures.is_empty() && passed.functions.is_empty();
-            !has_none || self.name_of(node) == Some("map_or_else")
-        };
-        let mut arguments = passed.iter().skip(usize::from(has_receiver));
-        let is_unclear = arguments.any(|passed| passed.is_unclear && is_function(passed))
-            || matches!(extra, Some(Value::In(var, ..)) if self.unclear.contains(&var));
-        let functions = passed.into_iter().map(|passed| passed.functions);
-        let functions = functions.chain([called]).enumerate();
-        let functions =
-            functions.flat_map(|(number, all)| all.into_iter().map(move |f| (number, f)));
-        let functions = functions.collect();
+        // A closure can get any of the others as its input, so it comes last.
+        let closures = self.run_passed(&mut open);
+        let (mut changes, shared) = self.changes_by(&open);
+        let (owner, targets) = self.links_of_result(&open, &changes);
+        self.shift(node, &open.args, &mut open.values, &mut changes);
+        let (functions, is_unclear) = self.functions_in(&open);
         let to = self.new_value();
         if !self.gives_new.contains(&node) {
             self.point_to(to, targets);
             self.note(to).owner = owner;
         }
+        let mut args = open.values;
+        args.extend(function);
         let call = Action::Call(Call {
             about: About::Run,
             to,
-            args: values,
+            args,
             closures,
             itself,
             is_unclear,
@@ -2005,6 +1855,270 @@ impl<'a> Builder<'a> {
         let step = self.step(node, call);
         self.vars[to.0 as usize].call = Some(step);
         Value::In(to, node, Path::WHOLE)
+    }
+
+    /// The closures and functions in each argument.
+    fn passed_to(&mut self, args: &[(NodeId, Option<Value>)]) -> Vec<Passed> {
+        let passed = args.iter().map(|&(arg, _)| {
+            let mut passed = self.passed(arg);
+            // Everybody can see that one.
+            passed.functions.retain(|&function| function != arg);
+            passed
+        });
+        passed.collect()
+    }
+
+    /// What each argument is. That of a closure comes later, because it did not run yet.
+    fn values_of(&mut self, args: &[(NodeId, Option<Value>)], passed: &[Passed]) -> Vec<Value> {
+        let values = args
+            .iter()
+            .zip(passed)
+            .map(|(&(arg, known), passed)| match known {
+                Some(value) => value,
+                None if !passed.closures.is_empty() && passed.is_plain => FIXED,
+                // `find(&guard)` can be about what is in the guard.
+                None => {
+                    let value = self.value(arg);
+                    self.unless_changing(arg, value)
+                }
+            });
+        values.collect()
+    }
+
+    /// The closures that a rule asks for, with the number of the argument. See [`Call::itself`].
+    fn picked_closures(&mut self, passed: &[Passed]) -> Vec<(usize, Value)> {
+        let mut picked = Vec::new();
+        for (number, passed) in passed.iter().enumerate() {
+            for &code in &passed.closures {
+                if self.about.picked.contains_key(&self.place(code)) {
+                    picked.push((number, self.if_picked(code, FIXED)));
+                }
+            }
+        }
+        picked
+    }
+
+    /// Keeps the calls that run next to the code after them, as in `spawn(work(rx))`.
+    fn note_late_calls(&mut self, node: NodeId, args: &[NodeId]) {
+        let runs_at_once = |name| library::spawns(name) || matches!(name, "join" | "try_join");
+        if self.late.is_none() || !self.name_of(node).is_some_and(runs_at_once) {
+            return;
+        }
+        let is_call = |&arg: &NodeId| {
+            let kind = self.tree.kind(arg);
+            matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. }) && self.uses_shared(arg)
+        };
+        let calls = args.iter().copied().filter(is_call).map(Late::Call);
+        let calls: Vec<_> = calls.collect();
+        if let Some(late) = &mut self.late {
+            late.extend(calls);
+        }
+    }
+
+    /// Runs the closures in the arguments, and says which arguments those are. What they give
+    /// back takes the place of the argument.
+    fn run_passed(&mut self, open: &mut OpenCall) -> Vec<usize> {
+        let mut given = self.given_to_closures(open);
+        let mut numbers: Vec<usize> = (0..open.passed.len()).collect();
+        numbers.retain(|&number| !open.passed[number].closures.is_empty());
+        // `pipe(|| read(), |x| run(x))` can give the result of one to another, so
+        // those without an input come first.
+        let has_input = |&code: &NodeId| match self.tree.kind(code) {
+            Kind::Closure { params, .. } => !params.is_empty(),
+            _ => false,
+        };
+        numbers.sort_by_key(|&number| open.passed[number].closures.iter().any(has_input));
+        // Code that somebody wrote has a few at most.
+        let share_results = numbers.len() <= MAX_TARGETS
+            && self
+                .name_of(open.node)
+                .is_none_or(|name| library::function(name).is_none());
+        for &number in &numbers {
+            let result = self.run_argument(open, number, &given);
+            open.values[number] = result;
+            if share_results {
+                given.push(result);
+            }
+        }
+        numbers.sort_unstable();
+        numbers
+    }
+
+    /// Everything that a call can give to its closures.
+    fn given_to_closures(&self, open: &OpenCall) -> Vec<Value> {
+        let mut given: Vec<Value> = open.values.iter().copied().chain(open.function).collect();
+        // After `handlers.add(|request| ..)`, nobody gives the other handlers to this one. But
+        // the `retain` of a library gives it the names of the handlers.
+        let calls = self.project.calls();
+        let is_own = || {
+            !calls
+                .sure_targets(self.project, self.place(open.node))
+                .is_empty()
+        };
+        if let Some(&receiver) = open.receiver()
+            && is_own()
+            && let Some(ty) = self.project.type_of(self.place(receiver))
+            && self.about.fields.only_holds_functions(&ty.name)
+        {
+            given[0] = FIXED;
+        }
+        given
+    }
+
+    /// Runs the closures in one argument. They can get everything that is `given`.
+    fn run_argument(&mut self, open: &OpenCall, number: usize, given: &[Value]) -> Value {
+        let node = open.node;
+        let name = self.name_of(node);
+        let gets_an_error = number == 1
+            && name.is_some_and(library::gives_the_error)
+            && open
+                .receiver()
+                .is_some_and(|&receiver| self.has_harmless_error(receiver));
+        let names = self.file.names.globals(self.tree.name_node(node));
+        let is_state = library::gives_state(names);
+        let any = match *given {
+            _ if gets_an_error => FIXED,
+            // The others are no state.
+            [state, ..] if is_state => state,
+            [only] => only,
+            _ => self.made_of(node, given.to_vec()),
+        };
+        // Your own function can give anything to it.
+        let any = match open.keeps_fields || is_state {
+            true => any,
+            false => any.part(Path::VAGUE),
+        };
+        // `list.retain_mut(|item| ..)` lets the closure change the list, and so can a method of
+        // your own.
+        if open.has_receiver
+            && (name.is_some_and(library::gives_a_part) || self.changes_itself(node))
+            && let Value::In(item, ..) = any
+        {
+            let list = self.behind(open.values[0], true).into_iter();
+            let items = list.map(|link| Link {
+                is_an_item: true,
+                ..link
+            });
+            let items = items.map(|link| open.link(link)).collect();
+            self.point_to(item, items);
+        }
+        let (project, state) = (self.project, self.place(open.args[0]));
+        let input = |param, _| match given.len() {
+            _ if is_state => library::is_state(self.tree, param).then(|| {
+                let param = Place {
+                    node: param,
+                    ..state
+                };
+                match library::gets_all_of_state(project, state, param) {
+                    true => any,
+                    false => any.part(Path::VAGUE),
+                }
+            }),
+            0 | 1 => Some(any),
+            _ => Some(any.read_at(param)),
+        };
+        let by = (node, number);
+        let Passed { of, closures, .. } = &open.passed[number];
+        let results = self.run_closures(of, closures, Some(by), input);
+        if self.late.is_some() && name.is_some_and(library::may_run_later) {
+            let used = closures.iter().filter(|&&code| self.uses_shared(code));
+            let used: Vec<_> = used.map(|&code| Late::Closure(code, any, by)).collect();
+            if let Some(late) = &mut self.late {
+                late.extend(used);
+            }
+        }
+        match results[..] {
+            [result] => result,
+            _ => self.made_of(node, results),
+        }
+    }
+
+    /// Whether this calls a method of the project with `&mut self`.
+    fn changes_itself(&self, call: NodeId) -> bool {
+        let calls = self.project.calls();
+        let targets = calls.sure_targets(self.project, self.place(call));
+        targets.iter().any(|target| {
+            let tree = &self.project.file(target.file).tree;
+            let Kind::Function { params, .. } = tree.kind(target.node) else {
+                return false;
+            };
+            let first = params
+                .first()
+                .map(|&first| tree.text(tree.node(first).span));
+            tree.is_method(target.node)
+                && first.is_some_and(|first| first.contains('&') && first.contains("mut "))
+        })
+    }
+
+    /// What a call can change, for [`Call::changes`] and [`Call::shared`].
+    fn changes_by(&mut self, open: &OpenCall) -> (Vec<Change>, Vec<Change>) {
+        // Your own `set!(name)` can have `name = 1` in it.
+        let is_open = matches!(self.tree.kind(open.node), Kind::Macro { path, .. }
+            if macro_name(self.project, self.file, *path).is_none());
+        let mut changes: Vec<Change> = Vec::new();
+        let mut shared = Vec::new();
+        for (number, (&arg, &value)) in open.args.iter().zip(&open.values).enumerate() {
+            let is_receiver = open.has_receiver && number == 0;
+            let is_borrowed = self.is_borrowed(arg);
+            let can_change = is_receiver || is_borrowed || is_open || self.is_reference(value);
+            let known = changes.len();
+            if can_change {
+                changes.extend(self.changes(number, value, is_borrowed));
+            }
+            let more = self.changes(number, value, true).into_iter();
+            shared.extend(more.filter(|change| !changes[known..].contains(change)));
+        }
+        (changes, shared)
+    }
+
+    /// What the result of a call can still be a part of, and everything it can point to.
+    fn links_of_result(&self, open: &OpenCall, changes: &[Change]) -> (Option<Link>, Vec<Link>) {
+        // `names.first_mut()` and `names.iter_mut()` are only about some of them.
+        let is_a_part = open.has_receiver
+            && self
+                .name_of(open.node)
+                .is_some_and(|name| library::gives_a_part(name) && !library::gives_all(name));
+        // `list.get_mut(0)` can give something that is still a part of `list`.
+        let owner = changes
+            .iter()
+            .find(|change| open.has_receiver && change.argument == 0);
+        let owner = owner.map(|change| Link {
+            part: change.part,
+            is_an_item: is_a_part || !change.is_everything,
+            ..Link::whole(change.var)
+        });
+        // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
+        // `x` points to whatever `writer` does.
+        let mut targets: Vec<Link> = open.values.iter().flat_map(|&v| self.targets(v)).collect();
+        // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
+        let given = open.values.iter().skip(usize::from(open.has_receiver));
+        targets.extend(given.flat_map(|&value| self.owner_of(value)));
+        for link in &mut targets {
+            link.is_an_item |= is_a_part;
+            *link = open.link(*link);
+        }
+        (owner.map(|owner| open.link(owner)), targets)
+    }
+
+    /// The functions that a call can run, for [`Call::functions`] and [`Call::is_unclear`].
+    fn functions_in(&self, open: &OpenCall) -> (Vec<(usize, NodeId)>, bool) {
+        let called = match open.function {
+            Some(Value::In(var, ..)) => Some(var),
+            _ => None,
+        };
+        // Most arguments are no functions at all, such as the first one of `map_or`.
+        let is_function = |passed: &Passed| {
+            let has_none = passed.closures.is_empty() && passed.functions.is_empty();
+            !has_none || self.name_of(open.node) == Some("map_or_else")
+        };
+        let mut arguments = open.passed.iter().skip(usize::from(open.has_receiver));
+        let is_unclear = arguments.any(|passed| passed.is_unclear && is_function(passed))
+            || called.is_some_and(|var| self.unclear.contains(&var));
+        let called = called.and_then(|var| self.functions.get(&var));
+        let all = open.passed.iter().map(|passed| &passed.functions);
+        let all = all.chain(called).enumerate();
+        let functions = all.flat_map(|(number, all)| all.iter().map(move |&f| (number, f)));
+        (functions.collect(), is_unclear)
     }
 
     /// Puts the code of closures here, one after another. While we are in them,
@@ -2038,11 +2152,11 @@ impl<'a> Builder<'a> {
     fn shift(
         &mut self,
         node: NodeId,
-        args: &[(NodeId, Option<Value>)],
+        args: &[NodeId],
         values: &mut [Value],
         changes: &mut Vec<Change>,
     ) {
-        let is_conditional = |&(arg, _): &(NodeId, Option<Value>)| self.tree.is_conditional(arg);
+        let is_conditional = |&arg: &NodeId| self.tree.is_conditional(arg);
         let Some(first) = args.iter().position(is_conditional) else {
             return;
         };
@@ -3072,6 +3186,36 @@ enum Head {
     While(NodeId),
     /// The pattern and the list.
     For(NodeId, Value),
+}
+
+/// A call that has no step yet.
+struct OpenCall {
+    node: NodeId,
+    /// The code of each argument. The receiver of a method is the first one.
+    args: Vec<NodeId>,
+    has_receiver: bool,
+    /// For `run(x)` where `run` is a variable, what `run` is.
+    function: Option<Value>,
+    /// What each argument is. For a closure that ran, that is what it gave back.
+    values: Vec<Value>,
+    /// What each argument can run.
+    passed: Vec<Passed>,
+    /// See [`Graph::keeps_fields`].
+    keeps_fields: bool,
+}
+
+impl OpenCall {
+    fn receiver(&self) -> Option<&NodeId> {
+        self.args.first().filter(|_| self.has_receiver)
+    }
+
+    /// The same link for the result, which can have other fields.
+    fn link(&self, link: Link) -> Link {
+        match self.keeps_fields {
+            true => link,
+            false => link.vague(),
+        }
+    }
 }
 
 /// What an argument can run.

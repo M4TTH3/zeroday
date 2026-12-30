@@ -218,6 +218,18 @@ fn a_short_file_cannot_take_forever() {
     }
 }
 
+/// From 2,500 closures on, each block had the data of all of them. That was too much work, so
+/// the query at the end was never looked at.
+#[test]
+fn a_function_can_have_thousands_of_closures() {
+    let one = |number| format!("let c{number} = move |n: u8| g(n, q.clone()); run(c{number}); ");
+    let closures: String = (0..3_000).map(one).collect();
+    let code =
+        format!("fn f(Query(p): Query<P>) {{ let q = p.name; {closures} sqlx::query(&q); }}");
+    let time = work_time(|| assert_eq!(look(&sql(), &code).routes.len(), 1));
+    assert!(time.as_secs() < 15, "{time:?}");
+}
+
 /// Each name or word went through all others, which took half a minute or more for these.
 #[test]
 fn a_text_or_list_can_have_thousands_of_parts() {

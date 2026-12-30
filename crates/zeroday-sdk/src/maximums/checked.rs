@@ -1,12 +1,13 @@
 //! What one function says about its numbers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use zeroday_ast::Kind;
 
 use super::Maximum;
-use super::changes::{Changes, ChangesIn};
-use super::checks::{Check, Part, checks, cut_to};
+use super::changes::{Changes, ChangesIn, Effect};
+use super::checks::{Check, checks, cut_to, limited_if};
 use super::helpers::{Helpers, Limited};
 use super::names::Name;
 use super::values::{is_fixed, is_positive, is_signed, is_value};
@@ -20,31 +21,44 @@ const MAX_CHANGES: usize = 50;
 pub(super) struct Checked<'a> {
     pub function: Code<'a>,
     pub checks: Vec<Check<'a>>,
-    /// Where a number is not less than another one such as zero.
-    not_negative: HashMap<Name<'a>, Vec<Part<'a>>>,
+    /// From where to where a number is not less than another one such as zero.
+    not_negative: HashMap<Name<'a>, Vec<Range<usize>>>,
+    filters: Vec<Maximum<'a>>,
 }
 
 impl<'a> Checked<'a> {
-    pub fn of(function: Code<'a>, helpers: &Helpers<'a>) -> Self {
+    pub fn of(function: Code<'a>, helpers: &Helpers<'a>, changes: &Changes<'a>) -> Self {
+        helpers.start_function();
         let checks = own_code(function).flat_map(|code| checks(code, helpers));
         let checks: Vec<Check> = checks.take(MAX_USES).collect();
-        let mut not_negative: HashMap<Name, Vec<Part>> = HashMap::new();
-        for check in &checks {
-            if let Some(name) = check.limited.not_negative() {
-                not_negative.entry(name).or_default().push(check.part);
+        let mut not_negative: HashMap<Name, Vec<Range<usize>>> = HashMap::new();
+        let known = checks.iter();
+        let known = known.filter_map(|check| Some((check, check.limited.not_negative()?)));
+        let known: Vec<(&Check, Name)> = known.collect();
+        // Most functions have none, and then nobody has to know what changes.
+        if !known.is_empty() {
+            let changes = changes.in_function(function);
+            for (check, name) in known {
+                if let Some(end) = end_of(check, &name, &changes, Effect::Written) {
+                    let parts = not_negative.entry(name).or_default();
+                    parts.push(check.part.start..end);
+                }
             }
         }
         Checked {
             function,
             checks,
             not_negative,
+            filters: own_code(function)
+                .flat_map(|code| filtered(code, helpers))
+                .collect(),
         }
     }
 
-    /// Whether the function answers with `true` or `false`.
+    /// Whether the function answers with `true` or `false`, maybe in a `Result`.
     pub fn is_question(&self) -> bool {
         let result = self.function.result();
-        result.is_some_and(|result| result.text() == "bool")
+        result.is_some_and(|result| result.inside().any(|part| part.text() == "bool"))
     }
 
     /// Whether a number can be less than zero at some byte of the file, as far as we know.
@@ -56,12 +70,13 @@ impl<'a> Checked<'a> {
     fn is_not_negative(&self, name: &Name<'a>, at: usize) -> bool {
         let parts = self.not_negative.get(name).into_iter().flatten();
         let mut parts = parts.take(MAX_CHANGES);
-        parts.any(|part| part.start <= at && at <= part.end())
+        parts.any(|part| part.start <= at && at <= part.end)
     }
 
     pub fn maximums(&self, changes: &Changes<'a>) -> Vec<Maximum<'a>> {
         let mut all: Vec<Maximum> = own_code(self.function)
             .filter_map(|code| self.cut(code))
+            .chain(self.filters.iter().cloned())
             .collect();
         if self.checks.is_empty() {
             return all;
@@ -73,39 +88,42 @@ impl<'a> Checked<'a> {
         let changes = changes.in_function(self.function);
         let mut left = MAX_USES;
         for check in &self.checks {
-            let mut maximum = Maximum {
-                check: check.limited.check,
-                by: check.limited.by.into_iter().collect(),
-                uses: Vec::new(),
-                can_be_negative: self.can_be_negative(&check.limited, check.part.end()),
-                is_sure: true,
-            };
-            let mut unsure = Vec::new();
+            let own = check.limited.name();
+            // By whether something else decides about the number, and whether it can be negative.
+            let mut found: BTreeMap<(bool, bool), Vec<Code>> = BTreeMap::new();
             for (name, is_sure) in check.limited.names() {
-                let Some(end) = end_of(check, &name, &changes) else {
+                let Some(end) = end_of(check, &name, &changes, Effect::Smaller) else {
                     continue;
                 };
+                // After `let all = n * 4; if all < 0 { return; }`, `n -= 1` does not change `all`.
+                let same_sign = match name == own {
+                    true => Some(end),
+                    false => end_of(check, &name, &changes, Effect::Written),
+                };
                 let safe = uses.get(&name).into_iter().flatten().copied();
-                let safe = safe.filter(|one| (check.part.start..end).contains(&one.range().start));
-                match is_sure {
-                    true => maximum.uses.extend(safe),
-                    false => unsure.extend(safe),
+                for one in safe.filter(|one| (check.part.start..end).contains(&one.range().start)) {
+                    let at = one.range().start;
+                    let has_same_sign = same_sign.is_some_and(|end| at < end);
+                    let is_negative = self.can_be_negative(&check.limited, at)
+                        || check.limited.is_signed && !has_same_sign;
+                    let group = found.entry((!is_sure, is_negative)).or_default();
+                    group.push(one);
                 }
             }
-            left = left.saturating_sub(maximum.uses.len() + unsure.len());
+            left = left.saturating_sub(found.values().map(Vec::len).sum());
             if left == 0 {
                 break;
             }
-            let other = Maximum {
-                uses: unsure,
-                is_sure: false,
-                ..maximum.clone()
-            };
-            for mut found in [maximum, other] {
-                if !found.uses.is_empty() {
-                    found.uses.sort_unstable_by_key(|code| code.range().start);
-                    all.push(found);
-                }
+            for ((is_unsure, can_be_negative), mut uses) in found {
+                uses.sort_unstable_by_key(|code| code.range().start);
+                all.push(Maximum {
+                    check: check.limited.check,
+                    by: check.limited.by.into_iter().collect(),
+                    uses,
+                    is_signed: check.limited.is_signed,
+                    can_be_negative,
+                    is_sure: !is_unsure,
+                });
             }
         }
         all
@@ -114,13 +132,15 @@ impl<'a> Checked<'a> {
     /// Something like `count.min(MAX)`, that is not larger than any of its parts.
     fn cut(&self, code: Code<'a>) -> Option<Maximum<'a>> {
         let by = cut_to(code)?;
+        let is_signed = |part: Code<'a>| is_signed(part) && !is_fixed(part);
         let is_negative = |&part: &Code<'a>| {
             let place = code.range().start;
             let is_checked = self.is_not_negative(&Name::of(part), place) || is_positive(part);
-            is_signed(part) && !is_checked && !is_fixed(part)
+            is_signed(part) && !is_checked
         };
         Some(Maximum {
             check: code,
+            is_signed: by.iter().any(|&part| is_signed(part)),
             can_be_negative: !is_positive(code) && by.iter().any(is_negative),
             by,
             uses: vec![code],
@@ -129,10 +149,53 @@ impl<'a> Checked<'a> {
     }
 }
 
-/// Where a number can be larger again, because of a change after the check. `None` if there are
-/// too many changes.
-fn end_of<'a>(check: &Check<'a>, name: &Name<'a>, changes: &ChangesIn<'a>) -> Option<usize> {
-    let changes: Vec<Code> = changes.of(name).take(MAX_CHANGES + 1).collect();
+/// What `wanted.filter(|&count| count <= MAX)` gives, if some code is that.
+fn filtered<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Maximum<'a>> {
+    let args = code.args();
+    let &[closure] = &args[..] else {
+        return Vec::new();
+    };
+    let is_filter = code.name() == "filter" && code.sure_targets().is_empty();
+    let (Some(body), &[input]) = (closure.body(), &closure.params()[..]) else {
+        return Vec::new();
+    };
+    if !is_filter {
+        return Vec::new();
+    }
+    let limited = limited_if(body, true, helpers);
+    let is_input = |name: &Name<'a>| {
+        let parts = name.parts();
+        parts.is_some_and(|(by, field)| by == input && field.is_empty())
+    };
+    let mut not_negative = limited.iter().filter_map(Limited::not_negative);
+    let is_checked = not_negative.any(|name| is_input(&name));
+    // The input of a closure mostly has no type, but what it comes from can have one.
+    let is_signed = code.inside().any(|part| is_value(part) && is_signed(part));
+    let all = limited.iter().filter_map(|limited| {
+        let mut names = limited.names().into_iter();
+        let (_, is_sure) = names.find(|(name, _)| is_input(name))?;
+        Some(Maximum {
+            check: limited.check,
+            by: limited.by.into_iter().collect(),
+            uses: vec![code],
+            is_signed,
+            can_be_negative: is_signed && !is_checked,
+            is_sure,
+        })
+    });
+    all.collect()
+}
+
+/// Where a check says nothing about a number any more, because of a change after it that can do
+/// harm. `None` if there are too many changes.
+fn end_of<'a>(
+    check: &Check<'a>,
+    name: &Name<'a>,
+    changes: &ChangesIn<'a>,
+    harmless: Effect,
+) -> Option<usize> {
+    let changes = changes.of(name, harmless);
+    let changes: Vec<Code> = changes.take(MAX_CHANGES + 1).collect();
     let start = check.limited.since.unwrap_or(check.part.start);
     let places = changes
         .iter()

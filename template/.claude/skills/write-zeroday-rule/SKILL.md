@@ -55,7 +55,7 @@ To ask about a piece of code:
 | Its type, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())`. `cx.definitions_of_type(&ty)` is where that type is written |
 | Whether it is only a reference, as in `tx: &mut Tx` | `code.is_borrowed() == Some(true)` |
 | Where a variable comes from, and where else it is used | `code.created_by()`, `code.variable_uses()`. `code.made_from()` is the `b` in `let a = b` and `if let Some(a) = b` |
-| A value without `&`, `*`, `?`, `.unwrap()`, `.clone()`, `.as_str()` and the like | `code.unwrapped()` |
+| A value without `&`, `*`, `?`, `.unwrap()`, `.clone()`, `.as_str()` and the like | `code.unwrapped()`, or `code.without_casts()` to leave out `as u64` too |
 | The function or type behind a name in the code | `code.definitions()` |
 
 To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. If a call makes the code fine, use what is sure, such as `always_calls`. If it is the problem, use what is possible, such as `reaches`:

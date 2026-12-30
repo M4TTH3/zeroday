@@ -1,6 +1,6 @@
 //! What each call in a function means for one rule.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -13,10 +13,11 @@ use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
 use crate::letters::{Filter, Letters};
 use crate::library::{self, Effect, SINKS};
+use crate::origins::{MadeBy, MadeFrom, Origins, Through, fits_end};
 use crate::outgoing::{self, Outgoing};
 use crate::route::Trail;
 use crate::shared::SharedTypes;
-use crate::taint::{Argument, Called, Clean, Function, Origin, Speed, Taint, Which};
+use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
 
 /// Finds what a rule named.
@@ -517,12 +518,6 @@ fn pairs<'a, A, B>(a: &'a [A], b: &'a [B]) -> impl Iterator<Item = (&'a A, &'a B
     a.iter().flat_map(move |a| b.iter().map(move |b| (a, b)))
 }
 
-/// Whether a full name ends with another one.
-fn fits_end(full: &str, end: &str) -> bool {
-    let before = full.strip_suffix(end);
-    before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
-}
-
 /// See [`Matcher::compared`].
 fn compared(project: &Project, taint: &Taint) -> HashSet<Place> {
     let is_comparison = |place: &Place| {
@@ -579,10 +574,7 @@ fn has_name(project: &Project, call: Place, function: &Function) -> bool {
         (_, Called::Picked(picked)) => picked.has(call),
         (Kind::MethodCall { method, .. }, Called::Method(name)) => tree.text(*method) == *name,
         (Kind::MethodCall { .. } | Kind::Call { .. } | Kind::Path { .. }, Called::Name(name)) => {
-            match function.is_safe {
-                true => project.is_surely_named(call, name),
-                false => project.is_named(call, name),
-            }
+            function.fit.is_named(project, call, name)
         }
         _ => false,
     }
@@ -616,8 +608,21 @@ pub struct PassedFunction {
     pub is_sink: bool,
     pub outputs: Vec<Output>,
     /// The only inputs that get the other arguments, by number, as `State(app)` in
-    /// `from_fn_with_state(app, guard)`. `None` if any of them can.
-    pub gets: Option<HashSet<usize>>,
+    /// `from_fn_with_state(app, guard)`. Each says whether it gets all of `app`, and not only a
+    /// part of it. `None` if any input can get them.
+    pub gets: Option<HashMap<usize, bool>>,
+}
+
+/// What the first argument of a call is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    /// What a method belongs to, as in `x.save(a)`, or in `Store::save(x, a)` with your own
+    /// `Store`.
+    Receiver,
+    /// One like the others.
+    Normal,
+    /// It can be both, because a `#[cfg]` chooses between two functions.
+    Both,
 }
 
 /// An argument that is safe after some answer of a call.
@@ -696,35 +701,15 @@ pub struct Sites<'a> {
     pub file_id: FileId,
     /// The project's own functions that each call can go to, by number.
     pub targets: &'a HashMap<NodeId, Vec<usize>>,
-    /// What each variable is set to, wherever that is.
-    values: OnceCell<HashMap<Var, Vec<Value>>>,
+    origins: Origins<'a>,
     /// See [`Sites::all_changed`].
     changed: OnceCell<HashSet<Var>>,
-    types: RefCell<HashMap<NodeId, Option<Rc<Type>>>>,
-    origins: RefCell<HashMap<(Var, bool), Origins>>,
     /// See [`Sites::bounds_of`].
     bounds: RefCell<HashMap<String, Rc<Option<Vec<String>>>>>,
     /// See [`Sites::all`].
     all: OnceCell<HashMap<StepId, Site>>,
     /// See [`Graph::needed`].
     needed: OnceCell<Needed>,
-    /// Whether something was left out, because there was too much.
-    pub is_cut: Cell<bool>,
-}
-
-type Origins = Rc<Vec<MadeFrom>>;
-
-/// Where a value comes from.
-#[derive(Clone, PartialEq)]
-enum MadeFrom {
-    /// It has this type, or is a part of something with this type.
-    Type(Rc<Type>),
-    /// This call to a function made it.
-    Call(NodeId),
-    /// This call to a method gave it, but it is not the same value.
-    Method(NodeId),
-    /// That method was `build`, and this is its builder.
-    Builder(Value),
 }
 
 impl<'a> Sites<'a> {
@@ -741,15 +726,17 @@ impl<'a> Sites<'a> {
             graph,
             file_id,
             targets,
-            values: OnceCell::new(),
+            origins: Origins::new(project, graph, file_id),
             changed: OnceCell::new(),
-            types: RefCell::default(),
-            origins: RefCell::default(),
             bounds: RefCell::default(),
             all: OnceCell::new(),
             needed: OnceCell::new(),
-            is_cut: Cell::new(graph.is_cut),
         }
+    }
+
+    /// Whether something was left out, because there was too much.
+    pub fn is_cut(&self) -> bool {
+        self.graph.is_cut || self.origins.is_cut()
     }
 
     pub fn file(&self) -> &'a File {
@@ -765,12 +752,7 @@ impl<'a> Sites<'a> {
 
     /// The type of some code, if it is written down.
     pub fn type_of(&self, node: NodeId) -> Option<Rc<Type>> {
-        let mut types = self.types.borrow_mut();
-        let ty = types.entry(node).or_insert_with(|| {
-            let ty = self.project.type_of(self.place(node));
-            ty.map(Rc::new)
-        });
-        ty.clone()
+        self.origins.type_of(node)
     }
 
     /// The parts of an untrusted input that can hold text. In `Json<User>`, that can be the
@@ -986,8 +968,8 @@ impl<'a> Sites<'a> {
         let mut sinks = Vec::new();
         for danger in self.dangers(node, first) {
             let mut numbers = self.numbers(node, &call.args, danger);
-            let is_only_method = self.is_method(node) == (true, false);
-            if danger == Which::All && !numbers.is_empty() && is_only_method {
+            let has_receiver = self.first_argument(node) == First::Receiver;
+            if danger == Which::All && !numbers.is_empty() && has_receiver {
                 numbers.remove(0);
             }
             sinks.extend(numbers);
@@ -1025,7 +1007,7 @@ impl<'a> Sites<'a> {
             let checks = checks.iter().filter(fits);
             checks.flat_map(move |check| {
                 // A rule that finds `a.ne(&b)` means the same as with `a != b`.
-                let is_ne = self.is_method(node).0 && self.name(node) == "ne";
+                let is_ne = self.name(node) == "ne" && self.first_argument(node) != First::Normal;
                 let answer = !is_ne || check.function.picked().is_none();
                 let numbers = self.numbers(node, &call.args, check.which).into_iter();
                 numbers.map(move |number| Checked {
@@ -1239,6 +1221,7 @@ impl<'a> Sites<'a> {
             let places = places.iter().map(|&place| fields.in_tuple(place, length));
             return places.collect();
         }
+        let is_it = is_it || self.joins(node);
         let numbers = 0..if is_it { count } else { 0 };
         let is_case = names.iter().any(|name| fields.is_case(name));
         let places = numbers.map(|number| match is_case {
@@ -1246,6 +1229,16 @@ impl<'a> Sites<'a> {
             false => fields.in_tuple(number, count),
         });
         places.collect()
+    }
+
+    /// Whether this is `join!(load(), save())`, which gives a tuple.
+    fn joins(&self, node: NodeId) -> bool {
+        match *self.file().tree.kind(node) {
+            Kind::Macro { path, .. } => {
+                macro_name(self.project, self.file(), path).is_some_and(library::joins)
+            }
+            _ => false,
+        }
     }
 
     /// The arguments of a `format!` that can change where an address leads. An escaped
@@ -1281,11 +1274,11 @@ impl<'a> Sites<'a> {
                 return false;
             }
             let Some(step) = self.graph.var(var).call else {
-                let values = self.values.get_or_init(|| self.all_values());
-                match values.get(&var) {
-                    Some(values) if !values.is_empty() => todo.extend(values),
-                    _ => return false,
+                let values = self.origins.set_to(var);
+                if values.is_empty() {
+                    return false;
                 }
+                todo.extend(values);
                 continue;
             };
             let step = self.graph.step(step);
@@ -1353,10 +1346,13 @@ impl<'a> Sites<'a> {
     fn emptied(&self, node: NodeId, call: &Call) -> Vec<usize> {
         let mut emptied = Vec::new();
         if library::empties(self.name(node))
-            && self.is_method(node) == (true, false)
+            && self.first_argument(node) == First::Receiver
             && !self.is_own(node)
             && self.own_functions(node).is_empty()
         {
+            emptied.push(0);
+        }
+        if self.puts_a_new_one(node) {
             emptied.push(0);
         }
         let first = call.args.first().copied();
@@ -1416,37 +1412,35 @@ impl<'a> Sites<'a> {
         match which {
             Which::All => (0..args.len()).collect(),
             Which::Receiver => vec![0],
-            Which::Number(number) => {
-                let (method, other) = self.is_method(call);
-                let shifts = [(other, 0), (method, 1)].into_iter();
-                let shifts = shifts.filter(|(is_so, _)| *is_so);
-                shifts.map(|(_, shift)| number + shift).collect()
-            }
+            Which::Number(number) => match self.first_argument(call) {
+                First::Normal => vec![number],
+                First::Receiver => vec![number + 1],
+                First::Both => vec![number, number + 1],
+            },
         }
     }
 
-    /// Whether the first argument can be what a method belongs to, as in `x.save(a)` or in
-    /// `Store::save(x, a)` with your own `Store`. Then whether it can also be a normal one.
-    /// Both are so if a `#[cfg]` chooses between two functions.
-    fn is_method(&self, call: NodeId) -> (bool, bool) {
+    /// What the first argument of a call is.
+    fn first_argument(&self, call: NodeId) -> First {
         match self.file().tree.kind(call) {
-            Kind::MethodCall { .. } => (true, false),
+            Kind::MethodCall { .. } => First::Receiver,
             Kind::Call { .. } => {
                 let names = self.project.full_names(self.place(call));
                 let places = names.iter().flat_map(|name| self.project.defined(name));
                 let kinds: Vec<bool> = places.map(|&at| self.project.is_method(at)).collect();
-                let has = |kind| kinds.contains(&kind);
-                (has(true), has(false) || kinds.is_empty())
+                match (kinds.contains(&true), kinds.contains(&false)) {
+                    (true, true) => First::Both,
+                    (true, false) => First::Receiver,
+                    (false, _) => First::Normal,
+                }
             }
-            _ => (false, true),
+            _ => First::Normal,
         }
     }
 
     /// The last name of a function, method or macro.
     pub fn name(&self, node: NodeId) -> &'a str {
-        let tree = &self.file().tree;
-        let name = tree.kind(tree.name_node(node)).name();
-        name.map_or("", |name| tree.text(name))
+        self.origins.name(node)
     }
 
     /// What comes out of some code, if the rule says so.
@@ -1518,7 +1512,7 @@ impl<'a> Sites<'a> {
         let Some(&first) = args.first().filter(|_| is_it) else {
             return false;
         };
-        let origins = self.origins(first, true);
+        let origins = self.origins.of(first, Through::AnyMethod);
         !origins.is_empty()
             && origins.iter().all(|origin| match origin {
                 MadeFrom::Type(ty) => library::is_of_a_hash(&ty.name),
@@ -1588,10 +1582,10 @@ impl<'a> Sites<'a> {
             let from = MadeBy {
                 call: None,
                 ty,
-                any_method: true,
-                is_safe: true,
+                through: Through::AnyMethod,
+                fit: NameFit::Sure,
             };
-            self.comes_from(value, from)
+            self.origins.is_from(value, from)
         })
     }
 
@@ -1605,19 +1599,32 @@ impl<'a> Sites<'a> {
     }
 
     /// See [`PassedFunction::gets`].
-    fn inputs_with_state(&self, call: NodeId, function: NodeId) -> Option<HashSet<usize>> {
+    fn inputs_with_state(&self, call: NodeId, function: NodeId) -> Option<HashMap<usize, bool>> {
         let tree = &self.file().tree;
         if !library::gives_state(self.file().names.globals(tree.name_node(call))) {
             return None;
         }
+        let state = match tree.kind(call) {
+            Kind::Call { args, .. } => self.place(*args.first()?),
+            _ => return None,
+        };
         let calls = self.project.calls();
         let functions = calls.sure_targets(self.project, self.place(function));
-        let mut found = HashSet::new();
+        let mut found = HashMap::new();
         for function in &functions {
             let tree = &self.project.file(function.file).tree;
-            if let Kind::Function { params, .. } = tree.kind(function.node) {
-                let numbers = 0..params.len();
-                found.extend(numbers.filter(|&number| library::is_state(tree, params[number])));
+            let Kind::Function { params, .. } = tree.kind(function.node) else {
+                continue;
+            };
+            for (number, &param) in params.iter().enumerate() {
+                if library::is_state(tree, param) {
+                    let param = Place {
+                        node: param,
+                        ..*function
+                    };
+                    let is_all = library::gets_all_of_state(self.project, state, param);
+                    *found.entry(number).or_insert(true) &= is_all;
+                }
             }
         }
         (!functions.is_empty()).then_some(found)
@@ -1799,6 +1806,42 @@ impl<'a> Sites<'a> {
             && !foreign::is_of_others(self.project, self.place(node))
     }
 
+    /// Whether nothing of the first argument is left where it was, as after
+    /// `mem::take(&mut name)` or `name.take()`. But `name.as_mut().take()` only takes the
+    /// reference, and the name is still there.
+    fn puts_a_new_one(&self, node: NodeId) -> bool {
+        let tree = &self.file().tree;
+        let has_a_name = |value: NodeId| {
+            let mut value = value;
+            while let Kind::Borrow { value: inner, .. } | Kind::Unary { value: inner, .. } =
+                *tree.kind(value)
+            {
+                value = inner;
+            }
+            matches!(tree.kind(value), Kind::Path { .. })
+        };
+        match *tree.kind(node) {
+            Kind::MethodCall {
+                receiver, ref args, ..
+            } => {
+                let is_option = |ty: Rc<Type>| {
+                    let ty = ty.with_target().last();
+                    ty.is_some_and(|ty| ty.name == "Option")
+                };
+                library::puts_a_new_option(self.name(node), args.len())
+                    && has_a_name(receiver)
+                    && self.type_of(receiver).is_some_and(is_option)
+            }
+            Kind::Call { callee, ref args } => {
+                let names = self.file().names.globals(callee);
+                !names.is_empty()
+                    && names.iter().all(|name| library::puts_a_new_one(name))
+                    && args.first().is_some_and(|&first| has_a_name(first))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a call of a function we know surely gives back what was there before.
     fn gives_the_old_one(&self, node: NodeId) -> bool {
         let is_sure = |count| library::gives_the_old_one(self.name(node), count);
@@ -1892,7 +1935,7 @@ impl<'a> Sites<'a> {
             let ty = self.type_of(*receiver);
             ty.is_some_and(|ty| {
                 ty.with_target()
-                    .any(|ty| self.is_type(&ty.name, owner, false))
+                    .any(|ty| self.origins.is_type(&ty.name, owner, NameFit::Possible))
             })
         };
         let name = self.name(node);
@@ -1901,7 +1944,7 @@ impl<'a> Sites<'a> {
             Some(owner) if library::is_no_method(owner, name) => false,
             Some(owner) => {
                 has_type(owner)
-                    || first.is_some_and(|first| self.is_a(first, owner, false))
+                    || first.is_some_and(|first| self.origins.is_a(first, owner, NameFit::Possible))
                     || !danger.used_by.is_empty()
                         && first.is_some_and(|first| self.may_be_lent(node, first, &danger.used_by))
             }
@@ -1935,7 +1978,7 @@ impl<'a> Sites<'a> {
         while let Some(Kind::MethodCall { receiver, .. }) = start.map(|node| tree.kind(node)) {
             start = Some(*receiver);
         }
-        let starts = self.origins(value, true);
+        let starts = self.origins.of(value, Through::AnyMethod);
         let is_other = starts.iter().any(|origin| match origin {
             MadeFrom::Type(ty) => is_other_type(ty),
             MadeFrom::Call(node) | MadeFrom::Method(node) => names(*node).any(|name| {
@@ -1950,7 +1993,8 @@ impl<'a> Sites<'a> {
         if is_other || start.is_some_and(|ty| is_other_type(&ty)) {
             return false;
         }
-        self.origins(value, false)
+        self.origins
+            .of(value, Through::SameValue)
             .iter()
             .all(|origin| match origin {
                 MadeFrom::Type(_) => true,
@@ -2051,7 +2095,7 @@ impl<'a> Sites<'a> {
     fn fits_by_type(&self, node: NodeId, first: Option<Value>, function: &Function) -> bool {
         let is_of_type = |name: &str| {
             let (owner, name) = name.rsplit_once("::")?;
-            Some(self.name(node) == name && self.is_a(first?, owner, function.is_safe))
+            Some(self.name(node) == name && self.origins.is_a(first?, owner, function.fit))
         };
         has_name(self.project, self.place(node), function)
             || match (self.file().tree.kind(node), &function.called) {
@@ -2067,202 +2111,10 @@ impl<'a> Sites<'a> {
             let wanted = MadeBy {
                 call: Some(after),
                 ty: after.rsplit_once("::").map_or(after, |(ty, _)| ty),
-                any_method: true,
-                is_safe: function.is_safe,
+                through: Through::AnyMethod,
+                fit: function.fit,
             };
-            first.is_some_and(|first| self.comes_from(first, wanted))
+            first.is_some_and(|first| self.origins.is_from(first, wanted))
         })
     }
-
-    /// Whether a value is of a type, because somebody wrote it down or because
-    /// it was made with a function of the type.
-    fn is_a(&self, value: Value, ty: &str, is_safe: bool) -> bool {
-        let last = ty.rsplit("::").next().unwrap_or(ty);
-        // Modules and functions do not have methods.
-        if !last.starts_with(char::is_uppercase) {
-            return false;
-        }
-        let from = MadeBy {
-            call: None,
-            ty,
-            any_method: library::is_a_builder(ty),
-            is_safe,
-        };
-        self.comes_from(value, from)
-    }
-
-    fn comes_from(&self, value: Value, wanted: MadeBy) -> bool {
-        let names = &self.file().names;
-        let tree = &self.file().tree;
-        let origins = self.origins(value, wanted.any_method);
-        let builders = origins.iter().filter_map(|origin| match origin {
-            MadeFrom::Builder(builder) => Some(self.origins(*builder, true)),
-            _ => None,
-        });
-        let builders: Vec<Origins> = builders.collect();
-        let mut all = origins
-            .iter()
-            .chain(builders.iter().flat_map(|all| all.iter()));
-        all.any(|origin| match origin {
-            MadeFrom::Type(ty) => {
-                let mut types = ty.with_target();
-                types.any(|ty| self.is_type(&ty.name, wanted.ty, wanted.is_safe))
-            }
-            // This is a guess, and those must not make anything safe.
-            MadeFrom::Method(node) if !wanted.is_safe => library::method_gives(self.name(*node))
-                .is_some_and(|ty| self.is_type(ty, wanted.ty, false)),
-            MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
-            MadeFrom::Call(node) => {
-                let mut names = names.globals(tree.name_node(*node)).iter();
-                names.any(|name| match wanted.call {
-                    Some(call) => self.has_name_of(name, call, wanted.is_safe),
-                    None => {
-                        let owner = name.rsplit_once("::").map(|(owner, _)| owner);
-                        let ty = library::gives(name).or(owner);
-                        ty.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.is_safe))
-                    }
-                })
-            }
-        })
-    }
-
-    /// Goes back to everything a value can come from. With `any_method`, that is
-    /// through all methods, and otherwise only those that give the same value.
-    fn origins(&self, value: Value, any_method: bool) -> Origins {
-        /// Real code needs about ten steps. A router with many routes needs one for each.
-        const MAX_STEPS: usize = 1_000;
-
-        let Value::In(var, node, _) = value else {
-            return Rc::default();
-        };
-        if let Some(ty) = self.type_of(node) {
-            return Rc::new(vec![MadeFrom::Type(ty)]);
-        }
-        if let Some(known) = self.origins.borrow().get(&(var, any_method)) {
-            return known.clone();
-        }
-        let mut found = Vec::new();
-        let mut seen = HashSet::from([var]);
-        let mut todo = Vec::new();
-        self.look_before(var, any_method, &mut found, &mut todo);
-        while let Some(value) = todo.pop() {
-            let Value::In(var, node, _) = value else {
-                continue;
-            };
-            if let Some(ty) = self.type_of(node) {
-                found.push(MadeFrom::Type(ty));
-                continue;
-            }
-            if !seen.insert(var) {
-                continue;
-            }
-            if seen.len() > MAX_STEPS || found.len() > MAX_STEPS {
-                self.is_cut.set(true);
-                break;
-            }
-            match self.origins.borrow().get(&(var, any_method)) {
-                Some(known) => {
-                    for origin in known.iter() {
-                        if !found.contains(origin) {
-                            found.push(origin.clone());
-                        }
-                    }
-                }
-                None => self.look_before(var, any_method, &mut found, &mut todo),
-            }
-        }
-        let found = Rc::new(found);
-        let key = (var, any_method);
-        self.origins.borrow_mut().insert(key, found.clone());
-        found
-    }
-
-    /// Adds what gave its value to a variable, and what is still to do before that.
-    fn look_before(
-        &self,
-        var: Var,
-        any_method: bool,
-        found: &mut Vec<MadeFrom>,
-        todo: &mut Vec<Value>,
-    ) {
-        let Some(step) = self.graph.var(var).call else {
-            let values = self.values.get_or_init(|| self.all_values());
-            let values = values.get(&var).into_iter().flatten();
-            todo.extend(values);
-            return;
-        };
-        let step = self.graph.step(step);
-        let code = self.file().tree.kind(step.node);
-        if !step.runs() {
-            todo.extend(step.action.values());
-            return;
-        }
-        let is_method = matches!(code, Kind::MethodCall { .. });
-        let is_same = || {
-            let known = library::function(self.name(step.node));
-            matches!(known, Some(Effect::Passes | Effect::First))
-        };
-        let Action::Call(call) = &step.action else {
-            return;
-        };
-        let first = call.args.first();
-        match is_method {
-            true => match any_method || is_same() {
-                true => todo.extend(first),
-                false => {
-                    found.push(MadeFrom::Method(step.node));
-                    if library::builds(self.name(step.node))
-                        && let Some(&builder) = first
-                    {
-                        found.push(MadeFrom::Builder(builder));
-                    }
-                }
-            },
-            false => {
-                found.push(MadeFrom::Call(step.node));
-                let name = self.file().tree.name_node(step.node);
-                let mut names = self.file().names.globals(name).iter();
-                if names.any(|name| library::is_wrapper(name)) {
-                    todo.extend(first);
-                }
-            }
-        }
-    }
-
-    /// Whether a type can be the one that is wanted. Without an import that we can
-    /// see, `Command` is all there is of its name.
-    fn is_type(&self, name: &str, wanted: &str, is_safe: bool) -> bool {
-        self.has_name_of(name, wanted, is_safe) || fits_end(wanted, name)
-    }
-
-    /// Whether a full name is the `wanted` one of a rule.
-    fn has_name_of(&self, name: &str, wanted: &str, is_safe: bool) -> bool {
-        match is_safe {
-            true => self.project.is_surely(name, wanted),
-            false => self.project.name_ends_with(name, wanted),
-        }
-    }
-
-    fn all_values(&self) -> HashMap<Var, Vec<Value>> {
-        let mut all: HashMap<Var, Vec<Value>> = HashMap::new();
-        for (_, step) in self.graph.steps() {
-            if let Action::Set(var, _) | Action::Make(var, _) = &step.action {
-                all.entry(*var).or_default().extend(step.action.values());
-            }
-        }
-        all
-    }
-}
-
-/// Where a value has to come from.
-#[derive(Clone, Copy)]
-struct MadeBy<'a> {
-    /// A function that gives it. Without it, any function of the type counts.
-    call: Option<&'a str>,
-    ty: &'a str,
-    /// Whether to go back through all methods, or only those that give the same
-    /// value again.
-    any_method: bool,
-    /// See [`Function::is_safe`].
-    is_safe: bool,
 }

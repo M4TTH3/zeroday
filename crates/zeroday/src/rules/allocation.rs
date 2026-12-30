@@ -293,7 +293,10 @@ async fn read_message(stream: &mut TcpStream) -> Result<BytesMut, Error> {
             r#"
 fn read_index(input: &mut impl Read, size: usize) -> Result<Vec<u64>, Error> {
     let entries = input.read_u64::<LittleEndian>()? as usize;
-    let entries = Some(entries).filter(|&entries| entries <= size / 8).ok_or(Error::TooLarge)?;
+    match entries.cmp(&(size / 8)) {
+        Ordering::Greater => return Err(Error::TooLarge),
+        Ordering::Less | Ordering::Equal => {}
+    }
     let mut index = Vec::with_capacity(entries);
     for _ in 0..entries {
         index.push(input.read_u64::<LittleEndian>()?);

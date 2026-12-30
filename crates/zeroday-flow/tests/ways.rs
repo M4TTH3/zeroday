@@ -558,6 +558,36 @@ fn what_was_there_before_comes_out() {
     ]);
 }
 
+/// `mem::take` leaves an empty value, and `mem::replace` another one.
+#[test]
+fn nothing_is_left_after_it_was_taken() {
+    none_are_found(&[
+        "f { let mut a = p.name; let b = std::mem::take(&mut a); sqlx::query(&a); }",
+        "use std::mem; f { let mut a = p.name; mem::take(&mut a); sqlx::query(&a); }",
+        "f { let mut a = p.name; let b = std::mem::replace(&mut a, x()); sqlx::query(&a); }",
+        "f { let mut a = Some(p.name); let b = a.take(); sqlx::query(&a); }",
+        "f { let mut a: Option<String> = Some(p.name); a.replace(x()); sqlx::query(&a); }",
+        "f { let mut a: Option<String> = Some(p.name); a.insert(x()); sqlx::query(&a); }",
+    ]);
+    all_are_found(&[
+        "f { let mut a: Option<String> = Some(p.name); let b = a.take(); sqlx::query(&b); }",
+        "f { let mut a: Option<String> = Some(x()); a.replace(p.name); sqlx::query(&a); }",
+        "f { let mut a: Option<String> = Some(x()); a.insert(p.name); sqlx::query(&a); }",
+        "f { let mut a = p.name; if x() { std::mem::take(&mut a); } sqlx::query(&a); }",
+        // The others in the list are still there.
+        "f { let mut a = vec![p.name]; std::mem::take(&mut a[0]); sqlx::query(&a[1]); }",
+        // Only a reference or a copy is gone.
+        "f { let mut a = Some(p.name); a.as_mut().take(); sqlx::query(&a); }",
+        "f { let mut a = Some(p.name); a.as_deref_mut().take(); sqlx::query(&a); }",
+        "f { let mut a = Some(p.name); a.clone().take(); sqlx::query(&a); }",
+        "f { let mut a = Some(p.name); std::mem::take(&mut a.as_mut()); sqlx::query(&a); }",
+        // These do something else.
+        "f { let mut a = p.name; let b = a.replace('x', y()); sqlx::query(&a); }",
+        "f { let mut a = p.name; let b = other::mem::take(&mut a); sqlx::query(&a); }",
+        "struct Q { x: String } impl Q { fn take(&mut self) {} } f { let mut a = Q { x: p.name }; a.take(); sqlx::query(&a.x); }",
+    ]);
+}
+
 /// Only one of the patterns fits, so the second does not replace what the first one gives.
 #[test]
 fn a_name_can_be_in_two_patterns() {

@@ -4,6 +4,30 @@ mod support;
 
 use support::{all_are_found, look, none_are_found, sql, work_time};
 
+/// A method with `&mut self` can lend a part of itself to a closure.
+#[test]
+fn a_closure_can_change_what_a_method_lends() {
+    let with = |method: &str, body: &str| {
+        format!(
+            "struct S {{ a: String, b: String }} impl S {{ {method} }}
+             fn f(Query(p): Query<P>, mut s: S) {{ {body} }}"
+        )
+    };
+    let lends = "fn with(&mut self, run: impl FnOnce(&mut String)) { run(&mut self.b) }";
+    let all = "fn with(&mut self, run: impl FnOnce(&mut Self)) { run(self) }";
+    let other = "fn with(&self, run: impl FnOnce(&mut String)) { run(&mut String::new()) }";
+    all_are_found(&[
+        &with(lends, "s.with(|b| *b = p.name); sqlx::query(&s.b);"),
+        &with(lends, "s.with(|b| b.push_str(&p.name)); sqlx::query(&s.b);"),
+        &with(all, "s.with(|s| s.a = p.name); sqlx::query(&s.a);"),
+    ]);
+    none_are_found(&[
+        &with(other, "s.with(|b| *b = p.name); sqlx::query(&s.b);"),
+        &with(lends, "s.with(|b| { let n = p.name; }); sqlx::query(&s.b);"),
+        &with(lends, "s.with(|b| *b = x()); sqlx::query(&s.b);"),
+    ]);
+}
+
 #[test]
 fn own_methods_with_familiar_names() {
     let disk = "struct Disk; impl Disk { fn get(&self, k: &str) { sqlx::query(k); } }";

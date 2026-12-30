@@ -8,13 +8,13 @@ use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree, Type, Variab
 use crate::foreign;
 use crate::library;
 use crate::shown;
-use crate::taint::{Argument, Called, Clean, Function, Origin, Picked, Taint, label};
+use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Picked, Taint, label};
 
 /// Looks up the code for everything in a rule that is not the name of a function. For one
 /// of your own functions, it also finds the calls where that name is not enough.
 pub fn find(project: &Project, mut taint: Taint) -> Taint {
     let look = |function: &mut Function, role: Role| {
-        function.is_safe = role.is_safe();
+        function.fit = role.fit();
         let picked = match function.called {
             Called::Name(name) => match name.strip_suffix('!') {
                 Some(name) => macros(project, name, function.label(), role),
@@ -80,10 +80,7 @@ fn own(project: &Project, name: &str, role: Role) -> Option<Picked> {
     if !name.starts_with("crate::") && !project.is_own(name) {
         return None;
     }
-    let mut functions = match role.is_safe() {
-        true => project.surely_named(name),
-        false => project.named(name),
-    };
+    let mut functions = role.fit().all(project, name);
     if !role.is_safe()
         && let Some((owner, method)) = name.rsplit_once("::")
     {
@@ -344,10 +341,7 @@ fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
             let place = Place { file, node };
             let is_short = || project.full_names(place).iter().any(|name| name == last);
             let is_own = has_own && is_short();
-            let is_named = match role.is_safe() {
-                true => project.is_surely_named(place, name),
-                false => project.is_named(place, name),
-            };
+            let is_named = role.fit().is_named(project, place, name);
             if !is_named && !(is_full && is_own) && !(is_everywhere && is_short()) {
                 continue;
             }
@@ -428,6 +422,13 @@ impl Role {
     /// Whether it makes data safe.
     fn is_safe(self) -> bool {
         matches!(self, Role::Cleaner | Role::Check)
+    }
+
+    fn fit(self) -> NameFit {
+        match self.is_safe() {
+            true => NameFit::Sure,
+            false => NameFit::Possible,
+        }
     }
 }
 
@@ -789,10 +790,7 @@ impl Wanted<'_> {
     }
 
     fn is_name_of_owner(&self, name: &str) -> bool {
-        match self.role.is_safe() {
-            true => self.project.is_surely(name, self.owner),
-            false => self.project.name_ends_with(name, self.owner),
-        }
+        self.role.fit().fits(self.project, name, self.owner)
     }
 
     /// Whether this is the left side of an `=`.
