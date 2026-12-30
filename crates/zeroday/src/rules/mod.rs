@@ -4,6 +4,7 @@
 //! They know axum, actix-web, rocket and other web frameworks. [`ArchivePath`] does
 //! the same with what is in an archive, such as a zip file. [`HugeAllocation`] follows
 //! numbers out of a file or message, up to where they decide how much memory is used.
+//! [`FixedTempFile`] follows the name of a file in `/tmp` to the place that makes the file.
 //!
 //! [`SecretInLog`], [`IncompleteAddressCheck`], [`NoCertificateCheck`] and
 //! [`EndlessNesting`] do not follow data. They look at names, types and calls.
@@ -25,6 +26,7 @@ mod redirect;
 mod request;
 mod secret;
 mod sql;
+mod temp;
 mod unwrap;
 
 /// How many letters a function can have if a rule looks through all of it for every call in
@@ -45,4 +47,5 @@ pub use redirect::OpenRedirect;
 pub use request::RequestForgery;
 pub use secret::SecretInLog;
 pub use sql::SqlInjection;
+pub use temp::FixedTempFile;
 pub use unwrap::Unwrap;

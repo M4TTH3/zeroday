@@ -11,6 +11,7 @@ fn main() -> std::process::ExitCode {
         rules::OpenRedirect,
         rules::ArchivePath,
         rules::HugeAllocation,
+        rules::FixedTempFile,
         rules::SecretInLog,
         rules::IncompleteAddressCheck,
         rules::NoCertificateCheck,

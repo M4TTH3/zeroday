@@ -32,6 +32,7 @@ fn has_all_the_rules() {
             reqwest::get(&p.d);
             axum::response::Redirect::to(&p.e);
             std::fs::write(z.by_index(0)?.name(), a);
+            std::fs::write(\"/tmp/app.pid\", a);
             tracing::info!(\"{}\", p.api_key);
             reqwest::Client::builder().danger_accept_invalid_certs(true);
         }
@@ -55,6 +56,7 @@ fn has_all_the_rules() {
         "archive-path",
         "command-injection",
         "endless-nesting",
+        "fixed-temp-file",
         "huge-allocation",
         "incomplete-address-check",
         "no-certificate-check",

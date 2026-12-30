@@ -29,6 +29,11 @@ fn huge_allocation() {
 }
 
 #[test]
+fn fixed_temp_file() {
+    check("fixed_temp_file", "fixed-temp-file", "is_own", 0.02);
+}
+
+#[test]
 fn secret_in_log() {
     check("secret_in_log", "secret-in-log", "is_secret", 0.98);
 }

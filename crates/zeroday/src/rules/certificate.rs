@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx};
 
@@ -16,6 +17,11 @@ use super::LONG;
 /// an option that gets a variable, and code that only runs for a setting with a name such
 /// as `insecure` or `skip_verify`. It does not look at what is in the variable, or at the
 /// `sslmode` of a database.
+///
+/// It does look at the name of the variable. `verify_hostname(accept_invalid)` is the wrong
+/// way around, because the check is then off for everybody who did not ask for that. To fix
+/// it, write `verify_hostname(!accept_invalid)`. It leaves out a name that can mean both,
+/// such as `tls_mode`, or that has a word which it does not know, as in `lax_verification`.
 pub struct NoCertificateCheck;
 
 const IS_WANTED: &str = "Does `function` only turn off the check in `matched` if a setting, a flag \
@@ -36,6 +42,21 @@ enum Missing {
 }
 
 impl Missing {
+    /// For a value that is the wrong way around.
+    fn turned_around(self) -> &'static str {
+        match self {
+            Missing::Certificate | Missing::Key => {
+                "this value is the wrong way around, so nobody checks the certificate when it asks \
+                 for the check, and somebody on the way can pretend to be the server"
+            }
+            Missing::Name => {
+                "this value is the wrong way around, so when it asks for the check, nobody checks \
+                 that the certificate is for this server, and somebody on the way can use the one \
+                 of their own website"
+            }
+        }
+    }
+
     fn message(self) -> &'static str {
         match self {
             Missing::Certificate => {
@@ -93,6 +114,17 @@ const SWITCHES: Options = &[
     ("enable_server_cert_auth", "false", Missing::Certificate),
     // ldap3
     ("set_no_tls_verify", "true", Missing::Certificate),
+    // pulsar
+    (
+        "with_allow_insecure_connection",
+        "true",
+        Missing::Certificate,
+    ),
+    (
+        "with_tls_hostname_verification_enabled",
+        "false",
+        Missing::Name,
+    ),
     // redis
     ("set_danger_accept_invalid_hostnames", "true", Missing::Name),
     // openssl, boring
@@ -187,6 +219,65 @@ const ONLY_IN: &[(&str, &[&str])] = &[
     ("verify_hostname", &["boring", "openssl"]),
 ];
 
+/// Words in the name of a value that asks for the check, such as `verify_tls`.
+const ASKS_FOR_IT: &[&str] = &[
+    "check",
+    "checks",
+    "strict",
+    "validate",
+    "validation",
+    "verification",
+    "verify",
+];
+
+/// Words that turn those around, as in `skip_verify`.
+const NOT: &[&str] = &[
+    "bypass", "disable", "disabled", "ignore", "no", "not", "off", "omit", "skip", "without",
+];
+
+/// Words in the name of a value that asks for no check, such as `accept_invalid_certs`.
+const ASKS_FOR_NONE: &[&str] = &[
+    "all",
+    "any",
+    "insecure",
+    "invalid",
+    "selfsigned",
+    "signed",
+    "untrusted",
+];
+
+/// Other words that such a name can have. With any that is not in these lists, as in
+/// `never_verify`, the name does not count, because it can mean something else.
+const NEUTRAL: &[&str] = &[
+    "accept",
+    "allow",
+    "ca",
+    "cert",
+    "certificate",
+    "certificates",
+    "certs",
+    "danger",
+    "dangerous",
+    "domain",
+    "enable",
+    "enabled",
+    "host",
+    "hostname",
+    "hostnames",
+    "hosts",
+    "https",
+    "is",
+    "name",
+    "peer",
+    "self",
+    "server",
+    "should",
+    "ssl",
+    "tls",
+    "trust",
+    "use",
+];
+
 /// Parts of a name or condition which say that somebody wants no check. Without `_`.
 const WANTED: &[&str] = &[
     "acceptany",
@@ -230,8 +321,9 @@ impl Plugin for NoCertificateCheck {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let mut known = HashSet::new();
         let mut found = Vec::new();
-        for code in cx.find(|code| turned_off(cx, code).is_some()) {
-            found.extend(turned_off(cx, code).map(|missing| (missing, code)));
+        let libraries = Libraries::new(cx);
+        for code in cx.find(|code| turned_off(&libraries, code).is_some()) {
+            found.extend(turned_off(&libraries, code).map(|missing| (missing, code)));
         }
         found.extend(
             verifiers(cx)
@@ -245,6 +337,13 @@ impl Plugin for NoCertificateCheck {
         );
         // One place can turn off both, and then the certificate matters more.
         found.sort_by_key(|&(missing, _)| missing);
+
+        for code in cx.find(|code| wrong_way(&libraries, code).is_some()) {
+            // The names say it all, so there is nothing to ask.
+            if let Some(missing) = wrong_way(&libraries, code) {
+                out.report(code, missing.turned_around());
+            }
+        }
 
         let mut seen = HashSet::new();
         for (missing, code) in found {
@@ -406,7 +505,7 @@ fn open(host: &str, known: &[u8]) -> Result<SslStream<TcpStream>, Error> {
 }
 
 /// What this code turns off with an option of a library.
-fn turned_off(cx: &ProjectCx, code: Code) -> Option<Missing> {
+fn turned_off(libraries: &Libraries, code: Code) -> Option<Missing> {
     let pick = |list: Options, name: &str, fits: &dyn Fn(&str) -> bool| {
         let mut all = list.iter();
         let found = all.find(|(known, value, _)| *known == name && fits(value));
@@ -445,7 +544,7 @@ fn turned_off(cx: &ProjectCx, code: Code) -> Option<Missing> {
             let is_text = |arg: Code, text: &str| arg.quoted() == Some(text);
             match args[..] {
                 [] => {
-                    let is_it = AT_ONCE.contains(&name) && is_in_use(cx, name);
+                    let is_it = AT_ONCE.contains(&name) && libraries.have(name);
                     is_it.then_some(Missing::Certificate)
                 }
                 [key, value] if name == "set" => {
@@ -458,20 +557,101 @@ fn turned_off(cx: &ProjectCx, code: Code) -> Option<Missing> {
                         Kind::Closure { .. } => last,
                         _ => *last.targets().first()?,
                     };
-                    let is_it = says_yes(asked) && !is_server(code) && is_in_use(cx, name);
+                    let is_it = says_yes(asked) && !is_server(code) && libraries.have(name);
                     is_it.then_some(Missing::Certificate)
                 }
-                [first, ..] => switch(name, first).filter(|_| is_in_use(cx, name)),
+                [first, ..] => switch(name, first).filter(|_| libraries.have(name)),
             }
         }
         _ => None,
     }
 }
 
-/// Whether the project uses a library that has this method.
-fn is_in_use(cx: &ProjectCx, name: &str) -> bool {
-    let library = ONLY_IN.iter().find(|(known, _)| *known == name);
-    library.is_none_or(|(_, all)| all.iter().any(|library| !cx.uses_of(library).is_empty()))
+/// What nobody checks if a value for an option is the wrong way around, as in
+/// `verify_hostname(accept_invalid_hostnames)`.
+fn wrong_way(libraries: &Libraries, code: Code) -> Option<Missing> {
+    let (name, value) = match code.kind() {
+        Kind::Named { name, value } => match code.parent()?.kind() {
+            Kind::New { ty, .. } if !code.at(*ty).is_written_in("crate") => {
+                (code.text_of(*name), code.at(*value))
+            }
+            _ => return None,
+        },
+        Kind::Assign { target, value, .. } => (code.at(*target).name(), code.at(*value)),
+        Kind::Call { .. } | Kind::MethodCall { .. } => (code.name(), *code.args().first()?),
+        _ => return None,
+    };
+    let (_, off, missing) = SWITCHES.iter().find(|(known, ..)| *known == name)?;
+    let is_wrong = asks_for_check(value)? != (*off == "false") && libraries.have(name);
+    is_wrong.then_some(*missing)
+}
+
+/// Whether a value asks for the check, going by its name. `None` if that is not clear.
+fn asks_for_check(mut code: Code) -> Option<bool> {
+    let mut is_turned = false;
+    loop {
+        let inside = match code.kind() {
+            Kind::Unary { op, value } => {
+                is_turned ^= code.text_of(*op) == "!";
+                *value
+            }
+            Kind::Borrow { value, .. } => *value,
+            Kind::Call { args, .. } if code.name() == "Some" => *args.first()?,
+            Kind::MethodCall { receiver, .. }
+                if ["clone", "unwrap_or", "unwrap_or_default"].contains(&code.name()) =>
+            {
+                *receiver
+            }
+            Kind::MethodCall { args, .. } if !args.is_empty() => return None,
+            Kind::Path { .. } | Kind::Field { .. } | Kind::MethodCall { .. } => {
+                return Some(name_asks_for_check(code.name())? != is_turned);
+            }
+            _ => return None,
+        };
+        code = code.at(inside);
+    }
+}
+
+fn name_asks_for_check(name: &str) -> Option<bool> {
+    let name = name.to_lowercase();
+    let count = |list: &[&str]| name.split('_').filter(|word| list.contains(word)).count();
+    let (yes, not, none) = (count(ASKS_FOR_IT), count(NOT), count(ASKS_FOR_NONE));
+    if yes + not + none + count(NEUTRAL) < name.split('_').count() {
+        return None;
+    }
+    match (yes > 0, not, none > 0) {
+        (true, 0, false) => Some(true),
+        // `insecure_skip_verify` means the same as `skip_verify`.
+        (true, 1, _) | (false, 0, true) => Some(false),
+        // `no_insecure` is the other way around, but `ignore_invalid` is not.
+        (false, 1, true) if name.starts_with("ignore_invalid") => Some(false),
+        _ => None,
+    }
+}
+
+/// The libraries that a project uses. Looks for each of them only once, because that goes
+/// through all files.
+struct Libraries<'a> {
+    cx: &'a ProjectCx<'a>,
+    known: RefCell<HashMap<&'static str, bool>>,
+}
+
+impl<'a> Libraries<'a> {
+    fn new(cx: &'a ProjectCx<'a>) -> Self {
+        let known = RefCell::default();
+        Libraries { cx, known }
+    }
+
+    /// Whether one of them has this option, or if the name says enough by itself.
+    fn have(&self, name: &str) -> bool {
+        let option = ONLY_IN.iter().find(|(known, _)| *known == name);
+        let is_used = |library: &&'static str| {
+            let mut known = self.known.borrow_mut();
+            let is_new = || !self.cx.uses_of(library).is_empty();
+            *known.entry(library).or_insert_with(is_new)
+        };
+        option.is_none_or(|(_, all)| all.iter().any(is_used))
+    }
 }
 
 /// Whether the function around it sets up a server.
@@ -759,6 +939,8 @@ mod tests {
             "TlsOptions { allow_invalid_certificates: Some(true), ..Default::default() }",
             "ConnectionAddr::TcpTls { host, port, insecure: true, tls_params: None }",
             "addr.set_danger_accept_invalid_hostnames(true)",
+            "Pulsar::builder(url, executor).with_allow_insecure_connection(true)",
+            "Pulsar::builder(url, executor).with_tls_hostname_verification_enabled(false)",
             "ClusterClientBuilder::new(nodes).tls(TlsMode::Insecure).build()",
             "ClientConfig::new().set(\"enable.ssl.certificate.verification\", \"false\")",
             "SessionBuilder::default().known_hosts_check(KnownHosts::Accept)",
@@ -827,6 +1009,57 @@ mod tests {
         let both =
             "SslConnector::builder(SslMethod::tls())?.set_verify(SslVerifyMode::NONE); x.accept()";
         finds(&format!("fn f() {{ {both}; }}"), 1);
+    }
+
+    #[test]
+    fn a_value_can_be_the_wrong_way_around() {
+        for code in [
+            "config.set_verify_hostname(accept_invalid_hostnames)",
+            "config.set_verify_hostname(*accept_invalid_hostnames)",
+            "config.set_verify_hostname(!self.verify_hostname)",
+            "easy.ssl_verify_peer(c.insecure)",
+            "easy.ssl_verify_peer(!c.verify_tls())",
+            "b.danger_accept_invalid_certs(verify_tls)",
+            "b.danger_accept_invalid_certs(c.tls_verify)",
+            "b.danger_accept_invalid_certs(!c.skip_verify)",
+            "easy.ssl_verify_peer(c.insecure_skip_verify)",
+            "easy.ssl_verify_peer(c.allow_self_signed)",
+            "b.danger_accept_invalid_certs(!insecure)",
+            "b.danger_accept_invalid_certs(c.verify.unwrap_or(true))",
+            "config.accept_invalid_certs = c.strict_ssl",
+            "TlsOptions { allow_invalid_certificates: Some(verify), ..Default::default() }",
+        ] {
+            finds(&format!("fn f(c: &C) {{ {code}; }}"), 1);
+        }
+        for code in [
+            "config.set_verify_hostname(!accept_invalid_hostnames)",
+            "config.set_verify_hostname(!*accept_invalid_hostnames)",
+            "config.set_verify_hostname(self.verify_hostname)",
+            "easy.ssl_verify_peer(!c.insecure)",
+            "easy.ssl_verify_peer(!c.skip_verify)",
+            "easy.ssl_verify_peer(!c.no_verify)",
+            "b.danger_accept_invalid_certs(!verify_tls)",
+            "b.danger_accept_invalid_certs(c.accept_invalid_certs)",
+            "b.danger_accept_invalid_certs(c.ignore_invalid_certs)",
+            "b.danger_accept_invalid_certs(c.skip_tls_verification)",
+            "config.accept_invalid_certs = !c.strict_ssl",
+            "TlsOptions { allow_invalid_certificates: Some(!verify), ..Default::default() }",
+            // These names do not say which way around they are.
+            "b.danger_accept_invalid_certs(c.tls)",
+            "b.danger_accept_invalid_certs(!c.no_insecure)",
+            "b.danger_accept_invalid_certs(!c.reject_unknown)",
+            "b.danger_accept_invalid_certs(c.never_verify)",
+            "b.danger_accept_invalid_certs(c.lax_verification)",
+            "b.danger_accept_invalid_certs(c.verify_none)",
+            "b.danger_accept_invalid_certs(c.non_strict)",
+            "b.danger_accept_invalid_certs(c.verify == Verify::Off)",
+        ] {
+            finds(&format!("fn f(c: &C) {{ {code}; }}"), 0);
+        }
+        let code = "fn f() { c.set_verify_hostname(accept_invalid_hostnames); }";
+        let found = check(NoCertificateCheck).file("src/lib.rs", code).run();
+        assert!(found[0].message().contains("the wrong way around"));
+        assert!(found[0].questions().is_empty());
     }
 
     #[test]
@@ -942,5 +1175,14 @@ mod tests {
             .finds(1);
         // Of a websocket.
         finds("fn f() { s.handshake()?; }", 0);
+    }
+
+    /// It looked through all files again for each of these lines, which took minutes.
+    #[test]
+    fn many_options_are_not_slow() {
+        let calls = "c.verify_hostname(false); c.verify_hostname(!verify); ".repeat(5_000);
+        let code = format!("use openssl::ssl; fn f() {{ {calls} }}");
+        let found = check(NoCertificateCheck).file("src/lib.rs", &code).run();
+        assert!(found.len() > 1);
     }
 }

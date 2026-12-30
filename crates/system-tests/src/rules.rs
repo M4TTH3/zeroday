@@ -152,6 +152,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         ),
         rules::OpenRedirect,
         rules::HugeAllocation,
+        rules::FixedTempFile,
         rules::SecretInLog,
         rules::IncompleteAddressCheck,
         rules::NoCertificateCheck,
