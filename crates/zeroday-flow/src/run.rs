@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Calls, Kind, NodeId, Place, Project};
+use zeroday_ast::{Calls, Guess, Kind, NodeId, Place, Project};
 
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
 use crate::graph::Graph;
+use crate::marks::Label;
 use crate::picked;
 use crate::route::Route;
-use crate::site::{Matcher, Sites, may_be};
+use crate::site::{Made, Matcher, Sites, may_be};
 use crate::taint::{Called, Function, Origin, Speed, Taint, call};
 use crate::walk::walk;
 use crate::ways::Ways;
@@ -93,7 +94,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
         false => taint,
     };
     let used = &picked::find(project, used.clone());
-    let matcher = Matcher::new(project, used);
+    let mut matcher = Matcher::new(project, used);
     let mut outcome = Outcome {
         settings: taint.risky_settings(),
         short_names: short_names(project, used),
@@ -104,17 +105,15 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
         let file = project.file(function.file);
         options.with_tests || !file.is_only_a_test(function.node)
     };
+    matcher.set_made(made_from_requests(project, &matcher, is_wanted));
     let mut sources = functions_with_a_source(project, &matcher);
     sources.retain(is_wanted);
     if sources.is_empty() {
         return outcome;
     }
     let mut work = Work::new(project, &matcher, &sources, is_wanted);
-    if used.speed == Speed::Precise {
-        work.find_known_inputs();
-    }
     let mut ways = Ways::new(options.every_way, MAX_ROUTES);
-    work.read_all(&mut ways);
+    work.read_all(&mut ways, &HashSet::new());
     let mut ways = ways.sorted();
     outcome.is_cut = ways.len() > MAX_ROUTES;
     ways.truncate(MAX_ROUTES);
@@ -134,6 +133,46 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
         (route.is_extra, ends)
     });
     outcome
+}
+
+/// Reads the methods that make one of the project's own types from a request, such as
+/// `from_request_parts`. Often most of a `User` comes from the database, and not from the
+/// visitor.
+fn made_from_requests(
+    project: &Project,
+    matcher: &Matcher,
+    is_wanted: impl Fn(&Place) -> bool,
+) -> HashMap<Place, Made> {
+    let mut makers = matcher.makers();
+    makers.retain(&is_wanted);
+    let can_guess = |call: Place| foreign::guess(project, call);
+    let mut used = makers.clone();
+    let mut todo: Vec<Place> = makers.iter().copied().collect();
+    while let Some(function) = todo.pop() {
+        for call in project.calls().targets_of(function, can_guess) {
+            let new = call.functions.into_iter();
+            todo.extend(new.filter(|&to| is_wanted(&to) && used.insert(to)));
+        }
+    }
+    if makers.is_empty() {
+        return HashMap::new();
+    }
+    let mut work = Work::new(project, matcher, &makers, |place| used.contains(place));
+    work.read_all(&mut Ways::new(false, 0), &makers);
+    let made = work.functions.iter().zip(&work.summaries);
+    let made = made.filter(|(function, _)| makers.contains(&function.place));
+    let made = made.filter_map(|(function, summaries)| {
+        let summary = summaries.get(&FixedInputs::new())?;
+        // The first input is the request, whatever its type is. The second one is what the
+        // server has.
+        let marks = summary
+            .result
+            .iter()
+            .filter(|(_, mark, _)| matches!(mark.label, Label::Source | Label::Input(0)));
+        let parts = marks.map(|(_, mark, trail)| (mark.at, trail.clone()));
+        (!summary.is_cut).then(|| (function.place, parts.collect()))
+    });
+    made.collect()
 }
 
 /// The functions with something that a rule calls a source.
@@ -329,7 +368,7 @@ impl Known {
 /// are not wanted are left out.
 fn functions_that_matter(
     calls: &Calls,
-    can_guess: &(impl Fn(Place) -> bool + Copy),
+    can_guess: &(impl Fn(Place) -> Guess + Copy),
     sources: &HashSet<Place>,
     is_wanted: impl Fn(&Place) -> bool,
 ) -> Vec<Vec<Place>> {
@@ -366,7 +405,7 @@ impl<'a> Work<'a> {
         is_wanted: impl Fn(&Place) -> bool,
     ) -> Self {
         let calls = project.calls();
-        let can_guess = |call: Place| foreign::can_be_own(project, call);
+        let can_guess = |call: Place| foreign::guess(project, call);
         let groups = functions_that_matter(calls, &can_guess, sources, is_wanted);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();
@@ -474,11 +513,15 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Reads every function, from the bottom up.
-    fn read_all(&mut self, ways: &mut Ways) {
+    /// Reads every function, from the bottom up. Only the summaries of `kept` are still there
+    /// after it.
+    fn read_all(&mut self, ways: &mut Ways, kept: &HashSet<Place>) {
         /// Each function can have a thousand hits, so not all are kept at once.
         const AT_ONCE: usize = 1_000;
 
+        if self.matcher.taint.speed == Speed::Precise {
+            self.find_known_inputs();
+        }
         let levels = std::mem::take(&mut self.levels);
         let mut not_needed = self.not_needed_after(&levels);
         for (number, level) in levels.iter().enumerate() {
@@ -494,7 +537,9 @@ impl<'a> Work<'a> {
                 }
             }
             for function in std::mem::take(&mut not_needed[number]) {
-                self.summaries[function].clear();
+                if !kept.contains(&self.functions[function].place) {
+                    self.summaries[function].clear();
+                }
             }
         }
     }

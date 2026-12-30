@@ -64,7 +64,8 @@ fn a_route_is_asked_about_once() {
             .collect()
     };
     let test = says(handler("sql-list"), 0.1, 0.1).jev_answers("is_safe", 0.9);
-    assert_eq!(status(&test), "open");
+    let test = test.jev_answers("fixed_list", 0.5);
+    assert_eq!(status(&test), "needs_review");
     assert_eq!(names(&test), [true, false]);
     let test = says(handler("sql-list"), 0.9, 0.9).jev_answers("is_safe", 0.9);
     assert_eq!(status(&test), "unlikely");

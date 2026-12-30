@@ -54,6 +54,8 @@ fn methods_of_another_package() {
     for body in [
         "reqwest::Client::new().post(U).json(&p).send();",
         "let c = reqwest::Client::builder().build()?; c.post(U).json(&p).send();",
+        "let c = { let mut b = reqwest::Client::builder(); b = b.timeout(1); b }.build()?;
+        c.post(U).json(&p).send();",
         "axum::HttpResponse::Ok().body(p.name);",
         "let (tx, rx) = tokio::sync::mpsc::channel(8); let tx = tx; tx.body(p.name);",
         "other::Shared::new(other::Part::new()).body(&p.name);",
@@ -70,6 +72,7 @@ fn methods_of_another_package() {
         "other::Shared::new(Job::new()).body(&p.name);",
         "let job: Job = make(); other::Shared::new(&job).body(&p.name);",
         "let job = make().await; job.body(&p.name);",
+        "let job = { let all = reqwest::Client::new(); make() }; job.body(&p.name);",
         "let job = reqwest::Client::new().get(U).await?; job.body(&p.name);",
         "all().for_each(|job| job.body(&p.name));",
         "let (a, b) = pair; a.body(&p.name);",
@@ -88,6 +91,52 @@ fn methods_of_another_package() {
     all_are_found(&[
         "struct Job; impl Job { fn body(&self, q: &str) { sqlx::query(q); } } fn channel() -> Ends { go() }
         f { let (a, b) = channel(); a.body(&p.name); }",
+    ]);
+}
+
+/// A trait can add a method to a type of others, but then only this type has it.
+#[test]
+fn methods_that_a_trait_adds() {
+    let with = |to: &str, value: &str| {
+        format!(
+            "use std::io::BufWriter; trait Flush {{ fn flush(&self); }}
+            impl{to} {{ fn flush(&self) {{ sqlx::query(self); }} }}
+            f {{ let mut w = {value}; w.fill(p.name); w.flush(); }}"
+        )
+    };
+    let writer = "BufWriter::new(x())";
+    none_are_found(&[
+        &with(" Flush for Vec<Job>", writer),
+        &with(" Job", writer),
+        // The trait adds nothing to a type of others.
+        &with(" Flush for Job", writer),
+        // It adds one, but `Job` has the one with the query.
+        &(with(" Job", writer) + " impl<W> Flush for BufWriter<W> { fn flush(&self) {} }"),
+        // Text and bytes are never a `Job`.
+        "impl Job { fn at(&self, q: &str) { sqlx::query(q); } } f { x().as_bytes().at(&p.name); }",
+        "impl Job { fn at(&self, q: &str) { sqlx::query(q); } } f { x().to_string().at(&p.name); }",
+    ]);
+    all_are_found(&[
+        &with("<W> Flush for BufWriter<W>", writer),
+        &with("<T: Write> Flush for T", writer),
+        &with(" Flush for Vec<Job>", "Vec::new()"),
+        // Nobody knows the type.
+        &with(" Flush for Vec<Job>", "x()"),
+    ]);
+}
+
+/// A macro that writes `User::builder` also writes the methods of the builder.
+#[test]
+fn builders_that_a_macro_makes() {
+    let build = "struct Job { q: S } impl Job { fn build(self) { sqlx::query(&self.q); } } #[derive(Builder)] struct User { q: S }";
+    let run = "f { User::builder().q(p.name).build(); }";
+    none_are_found(&[
+        &format!("{build} {run}"),
+        &format!("{build} f {{ User::admin_builder().q(p.name).build(); }}"),
+    ]);
+    all_are_found(&[
+        &format!("{build} impl User {{ fn builder() -> Job {{ Job::new() }} }} {run}"),
+        &format!("{build} f {{ x().q(p.name).build(); }}"),
     ]);
 }
 

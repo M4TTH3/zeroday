@@ -40,7 +40,7 @@ mod visitors;
 mod walk;
 mod ways;
 
-pub use foreign::can_be_own;
+pub use foreign::{can_be_own, guess};
 pub use route::{Route, Stop};
 pub use run::{Options, Outcome, find_routes};
 pub use taint::{

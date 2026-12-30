@@ -64,6 +64,7 @@ impl Graph {
             values: 0,
             is_cut: false,
             same_fields: HashSet::new(),
+            inputs_of_closures: HashMap::new(),
         };
         let result = builder.new_value();
         if let Kind::Function { params, body, .. } = file.tree.kind(function) {
@@ -202,6 +203,8 @@ struct Builder<'a> {
     is_cut: bool,
     /// See [`Graph::keeps_fields`].
     same_fields: HashSet<NodeId>,
+    /// See [`Graph::inputs_of_closures`].
+    inputs_of_closures: HashMap<StepId, Handed>,
 }
 
 /// Code that a function starts, and that shares a value with what comes after it.
@@ -724,26 +727,23 @@ impl<'a> Builder<'a> {
             }
             Kind::Pattern { path, parts } => {
                 let is_apart = self.takes_apart(pattern, *path, parts);
+                let types = path.map_or(&[][..], |path| self.file.names.globals(path));
+                let at = |name: &str| value.part(self.fields.part_of(types.iter(), name));
                 let mut is_after_rest = false;
                 for (number, &part) in parts.iter().enumerate() {
                     is_after_rest |= self.text(self.tree.node(part).span) == "..";
-                    let value = match self.tree.kind(part) {
-                        Kind::Named { .. } => value,
-                        _ => match is_apart {
-                            Some(false) => value,
-                            Some(true) if !is_after_rest => {
-                                value.part(self.fields.part(&number.to_string()))
-                            }
-                            _ => value.part(Path::VAGUE),
-                        },
+                    if let Kind::Named { name, value } = self.tree.kind(part) {
+                        let picked = self.if_picked(part, at(self.text(*name)));
+                        self.bind(step, *value, picked);
+                        continue;
+                    }
+                    let value = match is_apart {
+                        Some(false) => value,
+                        Some(true) if !is_after_rest => at(&number.to_string()),
+                        _ => value.part(Path::VAGUE),
                     };
                     self.bind(step, part, value);
                 }
-            }
-            Kind::Named { name, value: part } => {
-                let value = value.part(self.fields.part(self.text(*name)));
-                let value = self.if_picked(pattern, value);
-                self.bind(step, *part, value);
             }
             _ => {}
         }
@@ -1656,18 +1656,17 @@ impl<'a> Builder<'a> {
                 continue;
             };
             let value = input(param, number).unwrap_or(FIXED);
+            let first = self.steps.len();
             self.bind(param, pattern, value);
             if let Some((call, argument)) = by {
-                let input = Some(number);
-                self.hand_over(
-                    param,
-                    pattern,
-                    Handed {
-                        call,
-                        argument,
-                        input,
-                    },
-                );
+                let handed = Handed {
+                    call,
+                    argument,
+                    input: Some(number),
+                };
+                let steps = (first..self.steps.len()).map(|step| (StepId(step as u32), handed));
+                self.inputs_of_closures.extend(steps);
+                self.hand_over(param, pattern, handed);
             }
         }
         let done = self.new_block();
@@ -1785,7 +1784,7 @@ impl<'a> Builder<'a> {
             self.current = after;
             return FIXED;
         }
-        if name == Some("select") {
+        if matches!(name, Some("select" | "select_biased")) {
             return self.one_of(node, args);
         }
         if name.is_none() {
@@ -2342,6 +2341,7 @@ impl<'a> Builder<'a> {
             result,
             end: seen[END].then_some(numbers[END]),
             keeps_fields: self.same_fields,
+            inputs_of_closures: self.inputs_of_closures,
             is_cut: self.is_cut,
             steps: self.steps,
             vars: self.vars,

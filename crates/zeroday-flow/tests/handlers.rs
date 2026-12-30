@@ -15,6 +15,9 @@ fn bodies_of_requests() {
         "fn guard(req: ServiceRequest) { sqlx::query(req.path()); }",
         "fn app() { Router::new().route(\"/\", post(save)); } fn save(b: Option<String>) { sqlx::query(&b?); }",
         "fn app() { Router::new().route(\"/\", post(save)); } fn save(b: Result<Bytes, E>) { sqlx::query(&b?); }",
+        "fn f() { axum::Router::new().route_layer(|r: Request| sqlx::query(r.uri())); }",
+        "fn f() { let all = my::Router::new().each(|r: Request| r.uri()); sqlx::query(all); }",
+        "struct Service<T> { body: T } fn f(s: Service<Request<Body>>) { sqlx::query(s.body.uri()); }",
     ]);
     none_are_found(&[
         // These are about a list.
@@ -25,6 +28,21 @@ fn bodies_of_requests() {
         // What the server keeps.
         "fn f(req: HttpRequest) { sqlx::query(req.app_data::<Config>().unwrap()); }",
         "use app::Message; fn f(msg: Message) { sqlx::query(&msg); }",
+        // What somebody sends does not come out of the router.
+        "fn f() { let app = axum::Router::new().route_layer(|r: Request| r.uri()); sqlx::query(app.name()); }",
+        "use tower_http::trace::TraceLayer; fn f() {
+            let layer = TraceLayer::new_for_http().make_span_with(|r: &Request<Body>| span(r.uri())); sqlx::query(layer); }",
+        "fn f() { let app = axum::Router::new().route(\"/\", get(load)); sqlx::query(app.name()); }
+            async fn load(Query(p): Query<P>) -> S { p.name }",
+        "fn set(c: &mut actix_web::web::ServiceConfig) { c.service(other).service(load); sqlx::query(c.name()); }
+            #[get(\"/\")] async fn load(p: Query<P>) -> S { p.name }",
+        // The answer is not what the visitor sent.
+        "async fn f(s: S, r: Request<Body>) { let answer = s.oneshot(r).await?; sqlx::query(&answer.text()); }",
+        "async fn f(s: S, r: Request<Body>) { let answer = s.inner.call(r).await?; sqlx::query(&answer.text()); }",
+        "fn f() { let s = service_fn(|r: Request<Body>| async { r.uri() }); let done = http.serve_connection(io, s); sqlx::query(&done.x); }",
+        // It answers requests, and is none.
+        "fn run<S>(app: S) where S: tower::Service<http::Request<Body>> { sqlx::query(app.name()); }",
+        "fn run(app: Box<dyn Service<Request<Body>>>) { sqlx::query(app.name()); }",
     ]);
 }
 
@@ -60,6 +78,83 @@ fn types_that_are_made_from_a_request() {
         "#[derive(Clone)] struct Page { sort: S } fn f(page: Page) { sqlx::query(&page.sort); }",
         "struct Db(sqlx::PgConnection); impl<S> FromRequestParts<S> for Db {}
         fn list(db: Db) { let q = db.table(); sqlx::query(&q); }",
+    ]);
+}
+
+#[test]
+fn only_what_a_type_takes_from_the_request_counts() {
+    let user = "struct User { id: Uid, name: String, agent: String }
+        impl<S> FromRequestParts<S> for User {
+            type Rejection = E;
+            async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, E> {
+                let token = parts.headers.get(\"token\").ok_or(E::Missing)?.to_str()?;
+                let row = sqlx::query(\"select ..\").bind(token).fetch_one(&state.db).await?;
+                let agent = parts.headers.get(\"agent\").unwrap().to_str()?.to_string();
+                Ok(User { id: row.id, name: row.name, agent })
+            }
+        }
+        ";
+    let with = |code: &str| format!("{user} {code}");
+    all_are_found(&[
+        &with("async fn f(user: User) { sqlx::query(&user.agent); }"),
+        &with("async fn f(User { agent, .. }: User) { sqlx::query(&agent); }"),
+        &with("async fn f(user: Option<User>) { sqlx::query(&user.unwrap().agent); }"),
+        &with("async fn f(user: Result<User, E>) { sqlx::query(&user?.agent); }"),
+        &with("async fn f(user: User) { log(user) } fn log(u: User) { sqlx::query(&u.agent); }"),
+        &with("fn f() { get(|user: User| async move { sqlx::query(&user.agent) }); }"),
+        &with("fn f() { get(|User { agent, .. }: User| async move { sqlx::query(&agent) }); }"),
+        // Another of the project's own types is in it.
+        &with(
+            "struct Admin(User); impl<S> FromRequestParts<S> for Admin {
+                async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, E> {
+                    let user = User::from_request_parts(parts, state).await?;
+                    Ok(Admin(user)) } }
+            async fn f(admin: Admin) { sqlx::query(&admin.0.agent); }",
+        ),
+        // We cannot see how it is made.
+        "struct Page { sort: S } impl<S> FromRequestParts<S> for Page { make!(); }
+            async fn f(page: Page) { sqlx::query(&page.sort); }",
+        // Its first input is the request, even if we do not know the type.
+        "struct Page { sort: S } impl FromRequest for Page {
+            fn from_request(r: &RequestLike, p: &mut Payload) -> Self::Future { ready(Ok(Page { sort: r.q() })) } }
+            async fn f(page: Page) { sqlx::query(&page.sort); }",
+    ]);
+    none_are_found(&[
+        &with("async fn f(user: User) { sqlx::query(&user.name); }"),
+        &with("async fn f(User { name, .. }: User) { sqlx::query(&name); }"),
+        &with("fn f() { get(|user: User| async move { sqlx::query(&user.name) }); }"),
+        &with("struct Mini { name: String }
+            impl From<User> for Mini { fn from(user: User) -> Self { Mini { name: user.name } } }
+            async fn f(user: User) { sqlx::query(&Mini::from(user).name); }"),
+        // The server put it there.
+        "#[derive(Clone)] struct Session { name: String } impl<S> FromRequestParts<S> for Session {
+            async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, E> {
+                parts.extensions.get::<Session>().cloned().ok_or(E::Missing) } }
+            async fn f(session: Session) { sqlx::query(&session.name); }",
+        "struct Table(String); impl<S> FromRequestParts<S> for Table {
+            async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, E> { Ok(Table(state.table.clone())) } }
+            async fn f(table: Table) { sqlx::query(&table.0); }",
+    ]);
+}
+
+#[test]
+fn what_a_framework_does_with_a_request() {
+    all_are_found(&[
+        "struct Next; impl Next { fn run(&self, r: Request) -> String { r.uri().path().to_owned() } }
+            fn f(next: Next, r: Request) { sqlx::query(&next.run(r)); }",
+        "async fn f(r: Request) { sqlx::query(std::iter::from_fn(|| r.uri())); }",
+        "async fn f(Json(v): Json<Value>) { sqlx::query(v[\"a\"].as_str()); }",
+        "async fn f(Json(v): Json<Value>) { let mut b = SqlBuilder::select_from(\"a\"); b.and_where_like_left(v.a, \"b\"); sqlx::query(&b.sql()?); }",
+        "async fn f(Json(v): Json<Value>) { let mut b = SqlBuilder::select_from(\"a\"); b.and_where_eq(\"b\", v.a); sqlx::query(&b.sql()?); }",
+    ]);
+    none_are_found(&[
+        "use axum::middleware::Next; async fn f(r: Request, next: Next) { let answer = next.run(r).await; sqlx::query(answer.x()); }",
+        "use axum::middleware; fn f(r: Request) { sqlx::query(middleware::from_fn(move |r: Request, n: Next| async { r.uri() })); }",
+        "async fn f(r: Request) { sqlx::query(&r.extensions().get::<Config>().unwrap().table); }",
+        "async fn f(mut r: Request) { sqlx::query(&r.extensions_mut().remove::<Config>().unwrap().table); }",
+        "async fn f(Json(v): Json<Value>) { sqlx::query(&format!(\"{}\", v[\"a\"].as_bool().unwrap())); }",
+        // It escapes the value.
+        "async fn f(Json(v): Json<Value>) { let mut b = SqlBuilder::select_from(\"a\"); b.and_where_like_left(\"b\", v.a); sqlx::query(&b.sql()?); }",
     ]);
 }
 
@@ -263,6 +358,26 @@ fn requests_that_the_program_sends() {
     ]);
 }
 
+/// A program has many addresses of its own.
+#[test]
+fn addresses_that_nobody_sent() {
+    let nodes = "struct Nodes { all: HashMap<u8, Uri> }
+        impl Nodes { fn set(&mut self, all: HashMap<u8, Uri>) { sqlx::query(&all[0]); } }
+        fn start(n: &mut Nodes) { n.set(read_config()); }";
+    none_are_found(&[
+        &format!("use http::Uri; {nodes}"),
+        &format!("use tonic::transport::Uri; {nodes}"),
+        "impl tower::Service<http::Uri> for Tunnel { fn call(&mut self, to: http::Uri) { sqlx::query(to.path()); } }",
+    ]);
+    // axum only calls functions that are `async`.
+    none_are_found(&["fn new(to: http::Uri) { sqlx::query(to.path()); }"]);
+    all_are_found(&[
+        "async fn list(to: axum::http::Uri) { sqlx::query(to.path()); }",
+        "fn list(to: http::Uri) -> impl Future<Output = S> { sqlx::query(to.path()); x() }",
+        "#[get(\"/\")] fn list(to: http::Uri) { sqlx::query(to.path()); }",
+    ]);
+}
+
 /// An answer has headers too. The caller knows whose they are.
 #[test]
 fn headers_of_an_answer() {
@@ -277,4 +392,21 @@ fn headers_of_an_answer() {
         ),
     ]);
     none_are_found(&[&format!("{read} fn f() {{ read(ask().headers()); }}")]);
+}
+
+/// Nobody in the program gets what a function answers to a visitor.
+#[test]
+fn answers_do_not_come_out_of_a_server() {
+    let code = |run: &str| {
+        format!(
+            "async fn load(Query(p): axum::extract::Query<P>) -> String {{ p.name }}
+            fn f() {{ let server = {run}; sqlx::query(&server.x); }}"
+        )
+    };
+    none_are_found(&[
+        &code("axum::Router::new().fallback(load)"),
+        &code("axum::Router::new().route(\"/\", get(load)).fallback(load).with_state(s)"),
+        &code("service_fn(load)"),
+    ]);
+    all_are_found(&[&code("run(load)"), &code("x.then(load)")]);
 }

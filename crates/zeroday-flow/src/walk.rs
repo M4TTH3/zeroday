@@ -162,6 +162,7 @@ mod tests {
             end: Some(blocks - 1),
             is_cut: false,
             keeps_fields: Default::default(),
+            inputs_of_closures: Default::default(),
             steps: vec![step; blocks],
             vars: vec![Variable {
                 is_named: false,

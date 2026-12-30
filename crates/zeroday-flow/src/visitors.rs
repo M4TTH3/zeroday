@@ -4,7 +4,7 @@
 //! Rocket it is every name in `#[get("/users/<name>")]`.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
@@ -17,10 +17,14 @@ pub struct Visitors {
     /// The function and closure inputs with it.
     inputs: HashSet<Place>,
     /// The project's own types that are made from a request, by full name.
-    types: HashSet<String>,
+    types: HashMap<String, Maker>,
     /// Those that a function gets as `&Page`.
-    lent_types: HashSet<String>,
+    lent_types: HashMap<String, Maker>,
 }
+
+/// The method that makes a value from a request, such as `from_request_parts`. `None` if we
+/// do not see it.
+type Maker = Option<Place>;
 
 impl Visitors {
     /// Finds them. With `is_about_paths`, only what can lead out of a folder
@@ -50,8 +54,8 @@ impl Visitors {
             inputs: named.chain(inputs).collect(),
             ..Visitors::default()
         };
-        for (_, file) in files {
-            visitors.add_types(project, file);
+        for (id, file) in files {
+            visitors.add_types(project, id, file);
         }
         visitors
     }
@@ -61,14 +65,21 @@ impl Visitors {
         self.inputs.contains(&param)
     }
 
-    /// Whether a type is one of the project's own that are made from a request. A
+    /// What makes a type, if it is one of the project's own that are made from a request. A
     /// framework gives those away for good, so `&Page` is mostly no such input.
-    pub fn makes(&self, ty: &str, is_owned: bool) -> bool {
-        self.types.contains(ty) && is_owned || self.lent_types.contains(ty)
+    pub fn maker(&self, ty: &str, is_owned: bool) -> Option<Maker> {
+        let owned = self.types.get(ty).filter(|_| is_owned);
+        owned.or_else(|| self.lent_types.get(ty)).copied()
+    }
+
+    /// Everything that makes a type.
+    pub fn makers(&self) -> impl Iterator<Item = Place> {
+        let all = self.types.values().chain(self.lent_types.values());
+        all.copied().flatten()
     }
 
     /// Finds `impl FromRequest for Page` and `#[derive(FromRequest)] struct Page`.
-    fn add_types(&mut self, project: &Project, file: &File) {
+    fn add_types(&mut self, project: &Project, id: FileId, file: &File) {
         let tree = &file.tree;
         let reads = |node| {
             let name = tree.kind(node).name();
@@ -86,6 +97,7 @@ impl Visitors {
             let Kind::Impl {
                 target,
                 interface: Some(interface),
+                ref items,
                 ..
             } = *tree.kind(node)
             else {
@@ -101,9 +113,16 @@ impl Visitors {
                     false => &mut self.types,
                 };
                 let names = file.names.globals(target).iter();
-                let is_new = names.filter(|name| !types.contains(*name));
+                let is_new = names.filter(|name| !types.contains_key(*name));
                 let is_new: Vec<_> = is_new.filter(holds_text).cloned().collect();
-                types.extend(is_new);
+                let is_maker = |&&item: &&NodeId| {
+                    let name = tree.kind(tree.name_node(item)).name();
+                    let has_body = matches!(tree.kind(item), Kind::Function { body: Some(_), .. });
+                    has_body && name.is_some_and(|name| library::makes_a_value(tree.text(name)))
+                };
+                let maker = items.iter().find(is_maker);
+                let maker = maker.map(|&node| Place { file: id, node });
+                types.extend(is_new.into_iter().map(|name| (name, maker)));
             }
         }
         for &node in file.names.definitions() {
@@ -116,7 +135,8 @@ impl Visitors {
                 && tree.extra(node).iter().any(|extra| is_derived(&extra))
             {
                 let names = file.names.globals(tree.name_node(node)).iter();
-                self.types.extend(names.filter(holds_text).cloned());
+                let names = names.filter(holds_text);
+                self.types.extend(names.map(|name| (name.clone(), None)));
             }
         }
     }

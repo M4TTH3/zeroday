@@ -22,7 +22,7 @@ use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
 use crate::library::{self, Effect};
 use crate::marks::{Label, Mark, Marked};
 use crate::route::{Stop, Trail};
-use crate::site::{Output, PassedFunction, Site, Sites};
+use crate::site::{Output, PassedFunction, Site, Sites, Untrusted};
 use crate::walk::{Analysis, walk};
 
 /// What callers have to know about a function.
@@ -37,11 +37,14 @@ pub struct Summary {
     /// Which inputs reach a sink, and where that is. The mark says which part of the
     /// input does.
     pub sinks: Marked<(usize, Place), Trail>,
-    /// The untrusted data that it calls an input with, as in
+    /// The data that it calls an input with, as in
     /// `fn each(f: impl Fn(String)) { f(read()) }`. Has the number of the input
     /// that is called, and which of its own inputs gets the data. That is `None` if
     /// it can be any of them, as in `names.for_each(f)`.
-    pub given: BTreeMap<(usize, Option<usize>), Trail>,
+    pub given: Marked<(usize, Option<usize>), Trail>,
+    /// The inputs that can also be called with something that is not in `given`, such as one
+    /// that is kept for later.
+    pub kept: BTreeSet<usize>,
     /// Whether something was left out, because there was too much.
     pub is_cut: bool,
 }
@@ -52,7 +55,8 @@ impl Summary {
         self.result.is_like(&other.result)
             && self.changes.is_like(&other.changes)
             && self.sinks.is_like(&other.sinks)
-            && self.given.keys().eq(other.given.keys())
+            && self.given.is_like(&other.given)
+            && self.kept == other.kept
     }
 
     /// How much callers have to look at.
@@ -72,9 +76,10 @@ impl Summary {
         for (of, mark, trail) in earlier.sinks.iter() {
             self.sinks.put(of, mark, trail.clone(), fields);
         }
-        for (key, trail) in earlier.given {
-            self.given.entry(key).or_insert(trail);
+        for (key, mark, trail) in earlier.given.iter() {
+            self.given.put(key, mark, trail.clone(), fields);
         }
+        self.kept.extend(earlier.kept);
     }
 
     /// Leaves out what is too much. Each caller copies all of this.
@@ -83,10 +88,7 @@ impl Summary {
 
         self.is_cut |= self.changes.limit(MAX, fields)
             | self.sinks.limit(MAX, fields)
-            | (self.given.len() > MAX);
-        while self.given.len() > MAX {
-            self.given.pop_last();
-        }
+            | self.given.limit(MAX, fields);
     }
 }
 
@@ -168,18 +170,33 @@ pub struct Follower<'a> {
     /// The same for each input. The mark says which part of it.
     sinks: Marked<(u32, Place), Rc<(StepId, Reached)>>,
     /// See [`Summary::given`].
-    given: BTreeMap<(u32, Option<usize>), (StepId, Handover)>,
+    given: Marked<(u32, Option<usize>), Rc<Handover>>,
     /// The inputs of this function that can be functions themselves, by number.
     can_be_called: BTreeMap<u32, bool>,
+    /// Those that go to something that can keep them for later.
+    kept: BTreeSet<u32>,
+    /// The step of each call. `None` if there are several, such as in a closure that is
+    /// called twice.
+    steps_of_calls: HashMap<NodeId, Option<StepId>>,
     is_cut: bool,
 }
 
-/// How untrusted data gets to an input that is called.
-enum Handover {
-    /// This function calls it.
-    Here(TraceId),
-    /// Another function does, which gets the input from here.
-    Inside(Trail),
+/// Which input gets a mark, the way to it, and how that goes on in the function that is
+/// called. See [`Handover`].
+type Handing<'a> = (
+    (u32, Option<usize>),
+    Mark,
+    Option<TraceId>,
+    Option<&'a Trail>,
+);
+
+/// How data gets to an input that is called.
+struct Handover {
+    step: StepId,
+    /// The way to this step. `None` if the data comes out of a function that is called here.
+    trace: Option<TraceId>,
+    /// How it goes on, if this function does not call the input by itself.
+    inside: Option<Trail>,
 }
 
 /// Whether a value cannot hold text that a visitor chose.
@@ -213,8 +230,10 @@ pub fn follow<'a>(
         hits: BTreeMap::new(),
         seen: HashMap::new(),
         sinks: Marked::default(),
-        given: BTreeMap::new(),
+        given: Marked::default(),
         can_be_called: sites.inputs_to_call(),
+        kept: BTreeSet::new(),
+        steps_of_calls: steps_of_calls(graph),
         is_cut: false,
     };
     let known = walk(graph, &mut follower)?;
@@ -253,16 +272,7 @@ pub fn follow<'a>(
             .sinks
             .put((number as usize, sink), mark, trail, fields);
     }
-    for (&(number, input), (step, handover)) in &follower.given {
-        let trail = match handover {
-            Handover::Here(trace) => follower.trail(*trace, Some((*step, &None))),
-            Handover::Inside(inside) => {
-                let stop = Stop::at(follower.place(graph.step(*step).node));
-                Trail::new(vec![(stop, Some(inside.clone()))])
-            }
-        };
-        summary.given.insert((number as usize, input), trail);
-    }
+    follower.what_inputs_get(&mut summary);
     summary.limit(fields);
     let hits = follower.hits.iter().map(|(&(step, sink), reached)| {
         let trail = follower.trail(reached.0, Some((step, &reached.1)));
@@ -270,6 +280,18 @@ pub fn follow<'a>(
     });
     let hits = hits.collect();
     Some((summary, hits))
+}
+
+/// See [`Follower::steps_of_calls`].
+fn steps_of_calls(graph: &Graph) -> HashMap<NodeId, Option<StepId>> {
+    let mut found = HashMap::new();
+    for (id, step) in graph.steps().filter(|(_, step)| step.runs()) {
+        let known = found.entry(step.node).or_insert(Some(id));
+        if *known != Some(id) {
+            *known = None;
+        }
+    }
+    found
 }
 
 impl<'a> Follower<'a> {
@@ -523,6 +545,30 @@ impl<'a> Follower<'a> {
         }
     }
 
+    /// Marks what is untrusted in an input. `is_all_of_it` is not set for a variable that has
+    /// some part of the input.
+    fn mark_untrusted(
+        &mut self,
+        fact: &mut Fact,
+        step: StepId,
+        var: Var,
+        untrusted: Option<Untrusted>,
+        is_all_of_it: bool,
+    ) {
+        let stop = Stop::at(self.place(self.graph.step(step).node));
+        let source = Mark::new(Label::Source);
+        match untrusted {
+            None => {}
+            Some(Untrusted::All) => self.mark_new(fact, step, var, source, stop, None),
+            Some(Untrusted::Parts(parts)) => {
+                for &(part, ref trail) in parts {
+                    let part = if is_all_of_it { part } else { Path::WHOLE };
+                    self.mark_new(fact, step, var, source.inside(part), stop, Some(trail));
+                }
+            }
+        }
+    }
+
     /// Puts a mark on a variable that does not come from another one.
     fn mark_new(
         &mut self,
@@ -664,10 +710,15 @@ impl<'a> Follower<'a> {
         let mut came = CallOutput::new(self.fields());
         self.come_out(&mut came, &given, &site);
         self.hand_on(fact, id, node, call, &given);
+        let before = (came.result.len(), came.sources.len());
         for passed in &site.passed {
-            self.run_passed(&mut came, id, node, passed, &given);
+            self.run_passed(&mut came, fact, id, node, passed, &given);
         }
-        for (kept, other) in came.met {
+        if site.drops_answers() {
+            came.result.truncate(before.0);
+            came.sources.truncate(before.1);
+        }
+        for (kept, other) in std::mem::take(&mut came.met) {
             self.meet(kept, other);
             self.replace(other, kept);
         }
@@ -693,6 +744,19 @@ impl<'a> Follower<'a> {
             let mark = Mark::new(Label::Source).inside(*at);
             self.mark_new(fact, id, call.to, mark, *stop, inside.as_ref());
         }
+        self.change_inputs(fact, id, call, &came, given.stop, &site);
+    }
+
+    /// Marks what a call writes into its inputs, as in `read(&mut name)`.
+    fn change_inputs(
+        &mut self,
+        fact: &mut Fact,
+        id: StepId,
+        call: &Call,
+        came: &CallOutput,
+        stop: Stop,
+        site: &Site,
+    ) {
         let shared = call.shared.iter().map(|change| (change, false));
         let changes = call.changes.iter().map(|change| (change, came.is_open));
         for (change, is_open) in changes.chain(shared) {
@@ -701,16 +765,16 @@ impl<'a> Follower<'a> {
             if is_open || came.writable.contains(&number) || site.borrowed.contains(&number) {
                 no_longer_safe(fact, var);
             }
-            for (marks, stop, inside) in came.changes.get(&number).into_iter().flatten() {
+            for (marks, from, inside) in came.changes.get(&number).into_iter().flatten() {
                 if !marks.is_empty() {
                     no_longer_safe(fact, var);
-                    self.mark(fact, id, (var, part), marks, Some(*stop), inside.as_ref());
+                    self.mark(fact, id, (var, part), marks, Some(*from), inside.as_ref());
                 }
             }
             for (at, inside) in came.source_changes.get(&number).into_iter().flatten() {
                 no_longer_safe(fact, var);
                 let mark = Mark::new(Label::Source).inside(*at).inside(part);
-                self.mark_new(fact, id, var, mark, given.stop, Some(inside));
+                self.mark_new(fact, id, var, mark, stop, Some(inside));
             }
         }
     }
@@ -750,6 +814,9 @@ impl<'a> Follower<'a> {
                 Output::Library(Effect::Passes) => came.add(given, &all, shown),
                 Output::Library(Effect::Clean) => {}
                 Output::Library(Effect::First) => came.add(given, &[0], shown),
+                Output::Library(Effect::FirstTwo) => {
+                    came.add(given, &all[..all.len().min(2)], shown);
+                }
                 // This is the `map_or` of some other type.
                 Output::Library(Effect::ClosureOrOther) if given.args.len() != 3 => {
                     came.is_open = true;
@@ -782,79 +849,212 @@ impl<'a> Follower<'a> {
         }
     }
 
-    /// Notes if a call gives untrusted data to something that the caller of this
+    /// Adds what the functions get that this one has as inputs.
+    fn what_inputs_get(&self, summary: &mut Summary) {
+        let fields = self.fields();
+        for ((number, input), mark, handover) in self.given.iter() {
+            let &Handover {
+                step,
+                trace,
+                ref inside,
+            } = &**handover;
+            let trail = match trace {
+                Some(trace) => self.trail(trace, Some((step, inside))),
+                None => {
+                    let stop = Stop::at(self.place(self.graph.step(step).node));
+                    Trail::new(vec![(stop, inside.clone())])
+                }
+            };
+            let key = (number as usize, input);
+            summary.given.put(key, mark, trail, fields);
+        }
+        let kept_in_result = match self.sites.gives_nothing() {
+            true => None,
+            false => Some(summary.result.iter().map(|(_, mark, _)| mark)),
+        };
+        let kept_in_result = kept_in_result.into_iter().flatten();
+        let kept_in_input = summary.changes.iter().map(|(_, mark, _)| mark);
+        let kept = kept_in_result.chain(kept_in_input);
+        let kept = kept.filter_map(|mark| self.input_behind(&mark));
+        let kept = kept.chain(self.kept.iter().copied());
+        // A struct can have a function in it, and we do not see who calls that.
+        let inputs = self
+            .graph
+            .steps()
+            .filter_map(|(_, step)| match step.action {
+                Action::Input(_, number) => Some(number as u32),
+                _ => None,
+            });
+        let unclear = inputs.filter(|number| !self.can_be_called.contains_key(number));
+        summary.kept = kept.chain(unclear).map(|number| number as usize).collect();
+    }
+
+    /// The input of this function that a mark is about, if somebody can call it. What
+    /// `f(name)` gives back is from `f`, but it is not `f`.
+    fn input_behind(&self, mark: &Mark) -> Option<u32> {
+        match mark.label {
+            Label::Input(number) => {
+                let is_one = self.can_be_called.get(&number).copied();
+                (!mark.from.is_answer() || is_one != Some(true)).then_some(number)
+            }
+            Label::Source => None,
+        }
+    }
+
+    /// Notes if a call gives data to something that the caller of this
     /// function passed in. That is `run(name)`, where `run` is an input, or
     /// `each(run)`, where `each` does it.
     fn hand_on(&mut self, fact: &Fact, id: StepId, node: NodeId, call: &Call, given: &CallInput) {
         let passed = self.own_args(node, call);
-        // What each function that this can go to gives to its inputs. The first one is
-        // enough for a route.
-        let mut inside: BTreeMap<(usize, Option<usize>), &'a Trail> = BTreeMap::new();
-        for (&key, trail) in self.summaries_of(node).flat_map(|summary| &summary.given) {
-            inside.entry(key).or_insert(trail);
-        }
-        if passed == call.args.len() && inside.is_empty() && self.can_be_called.is_empty() {
+        let inside: Vec<&Summary> = self.summaries_of(node).collect();
+        let gives_nothing = inside.iter().all(|summary| summary.given.len() == 0);
+        if passed == call.args.len() && gives_nothing && self.can_be_called.is_empty() {
             return;
         }
-        // The inputs of this function that each argument can be. What `f(name)` gives back is
-        // from `f`, but it is not `f`, so nobody can call it.
-        let is_it = |mark: &Mark| match mark.label {
-            Label::Input(number) => {
-                !mark.from.is_answer() || !self.can_be_called.get(&number).is_some_and(|&one| one)
-            }
-            Label::Source => false,
-        };
-        let inputs_in = |value: &Value| -> Vec<u32> {
+        // The inputs of this function that each argument can be.
+        let inputs_in = |value: &Value| -> BTreeSet<u32> {
             let &Value::In(var, _, part) = value else {
-                return Vec::new();
+                return BTreeSet::new();
             };
             let marks = fact.marks.of(var);
             let marks = marks.filter_map(|(mark, _)| mark.read(part, self.fields()));
-            let inputs = marks.filter(is_it).filter_map(|mark| match mark.label {
-                Label::Input(number) => Some(number),
-                Label::Source => None,
-            });
-            inputs.collect()
+            marks.filter_map(|mark| self.input_behind(&mark)).collect()
         };
-        let inputs: Vec<Vec<u32>> = call.args.iter().map(inputs_in).collect();
-        // `decompress_with(archive, save)` gives the entries to `save`.
-        let is_new = |&number: &u32| {
-            self.can_be_called.contains_key(&number) && !self.given.contains_key(&(number, None))
-        };
-        let from_library =
-            inputs[..passed].iter().flatten().any(is_new) && self.sites.is_source(node);
-        let from_library = from_library.then(|| {
-            let stop = Stop::at(self.place(node));
-            self.new_trace(None, stop, None)
-        });
-        let source = |number: usize| source_in(&given.args[number]);
-        let mut add = |key, handover: &dyn Fn() -> Handover| {
-            self.given.entry(key).or_insert_with(|| (id, handover()));
-        };
+        let inputs: Vec<BTreeSet<u32>> = call.args.iter().map(inputs_in).collect();
+        let mut found: Vec<Handing> = Vec::new();
         for &number in inputs[passed..].iter().take(1).flatten() {
-            for (input, trace) in (0..passed).filter_map(|input| Some((input, source(input)?))) {
-                add((number, Some(input)), &|| Handover::Here(trace));
+            for (input, marks) in given.args[..passed].iter().enumerate() {
+                let marks = marks.iter();
+                found.extend(
+                    marks.map(|(&mark, &trace)| ((number, Some(input)), mark, Some(trace), None)),
+                );
             }
         }
-        // `names.for_each(f)` can call `f` with every other argument.
+        for (key, mark, trail) in inside.iter().flat_map(|summary| summary.given.iter()) {
+            for &number in inputs.get(key.0).into_iter().flatten() {
+                let key = (number, key.1);
+                match mark.label {
+                    Label::Source => found.push((key, mark, None, Some(trail))),
+                    Label::Input(from) => {
+                        let marks = given.args.get(from as usize).into_iter().flatten();
+                        found.extend(marks.filter_map(|(own, &trace)| {
+                            let own = own.read(mark.from, self.fields())?.inside(mark.at);
+                            Some((key, own, Some(trace), Some(trail)))
+                        }));
+                    }
+                }
+            }
+        }
+        let known = self.known_functions(id);
+        // `decompress_with(archive, save)` gives the entries to `save`.
+        let mut from_library = None;
         for (index, numbers) in inputs[..passed].iter().enumerate() {
-            let mut callable = numbers
-                .iter()
-                .filter(|n| self.can_be_called.contains_key(n))
-                .peekable();
-            if callable.peek().is_none() {
+            let can_be_called = |number: &&u32| self.can_be_called.contains_key(number);
+            let callable: Vec<u32> = numbers.iter().filter(can_be_called).copied().collect();
+            if callable.is_empty() {
                 continue;
             }
-            let mut others = (0..passed).filter(|&other| other != index);
-            if let Some(trace) = others.find_map(source).or(from_library) {
-                callable.for_each(|&number| add((number, None), &|| Handover::Here(trace)));
+            // We see everything that these do with it.
+            if let Some(known) = &known {
+                if known.iter().any(|summary| summary.kept.contains(&index)) {
+                    self.kept.extend(callable);
+                }
+                continue;
+            }
+            // `queue.send(Job { f, name })` can keep it for later, with the data.
+            let name = self.name_of(id);
+            if library::may_run_later(name) && !library::keeps_fields(name) {
+                self.kept.extend(&callable);
+            }
+            // `names.for_each(f)` can call `f` with every other argument.
+            let others = given.args[..passed].iter().enumerate();
+            let others = others.filter(|&(other, _)| other != index);
+            let others = others.flat_map(|(_, marks)| marks);
+            let mut others: Vec<(Mark, TraceId)> =
+                others.map(|(mark, &trace)| (mark.vague(), trace)).collect();
+            if self.sites.is_source(node) {
+                let trace = *from_library.get_or_insert_with(|| {
+                    let stop = Stop::at(self.place(node));
+                    self.new_trace(None, stop, None)
+                });
+                others.push((Mark::new(Label::Source), trace));
+            }
+            for number in callable {
+                let others = others.iter();
+                found
+                    .extend(others.map(|&(mark, trace)| ((number, None), mark, Some(trace), None)));
             }
         }
-        for ((argument, input), trail) in inside {
-            for &number in inputs.get(argument).into_iter().flatten() {
-                add((number, input), &|| Handover::Inside(trail.clone()));
+        for (key, mark, trace, inside) in found {
+            let is_known = self.given.of(key).any(|(known, _)| known == mark);
+            if !is_known {
+                let handover = Handover {
+                    step: id,
+                    trace,
+                    inside: inside.cloned(),
+                };
+                let fields = self.fields();
+                self.given.put(key, mark, Rc::new(handover), fields);
             }
         }
+    }
+
+    /// What we know about every function that a call can go to. `None` if it can go to one
+    /// that we cannot read.
+    fn known_functions(&self, id: StepId) -> Option<Vec<&'a Summary>> {
+        let site = self.calls.get(&id)?;
+        let mut known = Vec::new();
+        for output in &site.outputs {
+            let Output::Own(functions) = output else {
+                return None;
+            };
+            for &function in functions {
+                let summary = (self.lookup)(function, &FixedInputs::new())?;
+                known.push(Some(summary).filter(|summary| !summary.is_cut)?);
+            }
+        }
+        (!known.is_empty()).then_some(known)
+    }
+
+    /// The marks that a call gives to an input of a function that it gets. `None` if we do
+    /// not know that. Then it can be anything that the call gets.
+    ///
+    /// This is without the data that comes out of a function by itself, see
+    /// [`Follower::handed`].
+    fn given_by(&mut self, fact: &Fact, step: StepId, handed: Handed) -> Option<Marks> {
+        let id = (*self.steps_of_calls.get(&handed.call)?)?;
+        let known = self.known_functions(id)?;
+        let graph = self.graph;
+        let Action::Call(call) = &graph.step(id).action else {
+            return None;
+        };
+        let keeps_it = |summary: &&Summary| summary.kept.contains(&handed.argument);
+        if call.is_unclear || known.iter().any(keeps_it) {
+            return None;
+        }
+        let stop = Stop::at(self.place(handed.call));
+        let mut found = Marks::new();
+        for summary in known {
+            let keys = [handed.input, None].map(|input| (handed.argument, input));
+            let keys = &keys[usize::from(handed.input.is_none())..];
+            for (mark, trail) in keys.iter().flat_map(|&key| summary.given.of(key)) {
+                let Label::Input(from) = mark.label else {
+                    continue;
+                };
+                let Some(&value) = call.args.get(from as usize) else {
+                    continue;
+                };
+                for (own, before) in self.read(fact, value, false) {
+                    if let Some(own) = own.read(mark.from, self.fields()) {
+                        let mark = own.inside(mark.at);
+                        let var = call.to;
+                        let trace = self.trace(step, var, mark, Some(before), stop, Some(trail));
+                        found.entry(mark).or_insert(trace);
+                    }
+                }
+            }
+        }
+        Some(found)
     }
 
     /// What is known about the project's own functions that a call can go to.
@@ -867,7 +1067,10 @@ impl<'a> Follower<'a> {
     /// Untrusted data that a function gives to one of its arguments by itself.
     fn handed(&mut self, id: StepId, handed: Handed) -> Option<TraceId> {
         let mut trails = self.summaries_of(handed.call).filter_map(|summary| {
-            let given = |input| summary.given.get(&(handed.argument, input));
+            let given = |input| {
+                let mut marks = summary.given.of((handed.argument, input));
+                marks.find_map(|(mark, trail)| (mark.label == Label::Source).then_some(trail))
+            };
             given(handed.input).or_else(|| given(None))
         });
         let trail = trails.next().cloned();
@@ -892,48 +1095,57 @@ impl<'a> Follower<'a> {
     fn run_passed(
         &mut self,
         came: &mut CallOutput,
+        fact: &Fact,
         id: StepId,
         call: NodeId,
         passed: &PassedFunction,
         given: &CallInput,
     ) {
-        let mut others = Marks::new();
-        for marks in &given.args {
-            // It can get any part of them.
-            self.merge(&mut others, &vague(marks));
-        }
+        let argument = passed.number;
+        let handed_to = |input| Handed {
+            call,
+            argument,
+            input,
+        };
+        let mut others = match self.given_by(fact, id, handed_to(None)) {
+            Some(known) => known,
+            None => {
+                let mut others = Marks::new();
+                for marks in &given.args {
+                    // It can get any part of them.
+                    self.merge(&mut others, &vague(marks));
+                }
+                others
+            }
+        };
         let inputs = self
             .summaries_of(call)
-            .flat_map(|summary| summary.given.keys());
-        let inputs = inputs.filter(|(argument, _)| *argument == passed.number);
+            .flat_map(|summary| summary.given.iter().map(|(key, ..)| key));
+        let inputs = inputs.filter(|(number, _)| *number == argument);
         // The one for any input comes first.
-        let mut inputs: BTreeSet<Option<usize>> = inputs.map(|&(_, input)| input).collect();
+        let mut inputs: BTreeSet<Option<usize>> = inputs.map(|(_, input)| input).collect();
         if self.sites.is_source(call) {
             inputs.insert(None);
         }
         let mut handed: BTreeMap<usize, Marks> = BTreeMap::new();
         let mut all = others.clone();
         for input in inputs {
-            let argument = passed.number;
-            let one = Handed {
-                call,
-                argument,
-                input,
+            let mut marks = match input {
+                Some(_) => self.given_by(fact, id, handed_to(input)),
+                None => None,
             };
-            let Some(trace) = self.handed(id, one) else {
+            if let Some(trace) = self.handed(id, handed_to(input)) {
+                let source = Mark::new(Label::Source);
+                let marks = marks.get_or_insert_with(|| others.clone());
+                marks.entry(source).or_insert(trace);
+            }
+            let Some(marks) = marks else {
                 continue;
             };
-            let source = Mark::new(Label::Source);
-            all.entry(source).or_insert(trace);
+            self.merge(&mut all, &marks);
             match input {
-                Some(input) => {
-                    let mut marks = others.clone();
-                    marks.entry(source).or_insert(trace);
-                    handed.insert(input, marks);
-                }
-                None => {
-                    others.entry(source).or_insert(trace);
-                }
+                Some(input) => drop(handed.insert(input, marks)),
+                None => others = marks,
             }
         }
         let here = Stop::at(self.place(passed.node));
@@ -1088,13 +1300,6 @@ struct CallInput<'a> {
 fn vague(marks: &Marks) -> Marks {
     let marks = marks.iter();
     marks.map(|(mark, &trace)| (mark.vague(), trace)).collect()
-}
-
-/// Untrusted data anywhere in a value.
-fn source_in(marks: &Marks) -> Option<TraceId> {
-    let mut marks = marks.iter();
-    let found = marks.find(|(mark, _)| mark.label == Label::Source);
-    found.map(|(_, &trace)| trace)
 }
 
 /// What comes out of one call.
@@ -1264,26 +1469,39 @@ impl Analysis for Follower<'_> {
         let graph = self.graph;
         let step = graph.step(id);
         let stop = Stop::at(self.place(step.node));
-        let is_source = matches!(self.sites.file().tree.kind(step.node), Kind::Param { .. })
-            && self.sites.matcher.is_source(self.sites.project, stop.place);
+        let matcher = self.sites.matcher;
+        let untrusted = match self.sites.file().tree.kind(step.node) {
+            Kind::Param { .. } => matcher.untrusted(self.sites.project, stop.place),
+            _ => None,
+        };
         match &step.action {
             &Action::Input(var, number) => {
                 // Data that is untrusted by its type is followed from here, and
                 // not again from each caller.
-                let label = match is_source {
-                    true => Label::Source,
-                    false => Label::Input(number as u32),
-                };
-                self.mark_new(fact, id, var, Mark::new(label), stop, None);
+                if !matches!(untrusted, Some(Untrusted::All)) {
+                    let mark = Mark::new(Label::Input(number as u32));
+                    self.mark_new(fact, id, var, mark, stop, None);
+                }
+                self.mark_untrusted(fact, id, var, untrusted, true);
             }
             Action::Set(var, from) => {
-                let marks = self.read_all(fact, from);
+                let handed = graph.inputs_of_closures.get(&id);
+                let known = handed.and_then(|&handed| self.given_by(fact, id, handed));
+                let marks = known.unwrap_or_else(|| self.read_all(fact, from));
                 self.clear(fact, *var);
                 // A value without a name is no step of its own.
                 let shown = graph.var(*var).is_named.then_some(stop);
                 self.mark(fact, id, (*var, Path::WHOLE), &marks, shown, None);
-                if is_source {
-                    self.mark_new(fact, id, *var, Mark::new(Label::Source), stop, None);
+                let tree = &self.sites.file().tree;
+                let is_in_closure = tree
+                    .around(step.node)
+                    .next()
+                    .is_some_and(|around| matches!(tree.kind(around), Kind::Closure { .. }));
+                // The variables in the pattern of a function get this from its input.
+                if is_in_closure {
+                    let is_all_of_it = matches!(tree.kind(step.node), Kind::Param { pattern, .. }
+                        if matches!(tree.kind(*pattern), Kind::Binding { .. }));
+                    self.mark_untrusted(fact, id, *var, untrusted, is_all_of_it);
                 }
             }
             Action::Make(var, parts) => {

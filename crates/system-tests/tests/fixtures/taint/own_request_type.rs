@@ -6,8 +6,11 @@ pub struct Page {
 }
 
 impl<S> FromRequestParts<S> for Page {
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Error> {
-        parse(parts.uri.query())
+    async fn from_request_parts(
+        parts: &mut Parts, // route: sql-injection
+        _: &S,
+    ) -> Result<Self, Error> {
+        parse(parts.uri.query()) // route: sql-injection
     }
 }
 

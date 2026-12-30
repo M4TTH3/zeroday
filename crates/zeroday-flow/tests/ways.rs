@@ -468,5 +468,8 @@ fn select_runs_one_of_its_branches() {
         ),
         &format!("f {{ let a = select! {{ a = go(&p.name) => 1, b = c => b }}; {run}(a) }}"),
         &format!("f {{ select! {{ a = go(&p.id) => {{ let n: i64 = a; {run}(n) }} }} }}"),
+        &format!(
+            "struct Q {{ a: S, b: S, c: C, d: S }} f {{ let mut q = Q::new(); q.a = p.name; select_biased! {{ x = q.c.next() => {{ q.d = x; }} }} {run}(&q.b) }}"
+        ),
     ]);
 }

@@ -13,6 +13,7 @@ use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, StepId, Value, Var};
 use crate::library::{self, Effect, SINKS};
 use crate::outgoing::{self, Outgoing};
+use crate::route::Trail;
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Called, Clean, Function, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
@@ -37,11 +38,22 @@ pub struct Matcher<'a> {
     /// but can give back something else.
     lookalikes: HashSet<&'a str>,
     visitors: Visitors,
+    /// What the project's own types get from a request. `None` until we know.
+    made: Option<HashMap<Place, Made>>,
     pub shared_types: SharedTypes,
     pub fields: Fields,
     /// Whether the project uses a database.
     has_database: bool,
     outgoing: Outgoing,
+}
+
+/// The parts of a value that come from a request, and how they got there.
+pub type Made = Vec<(Path, Trail)>;
+
+/// Which part of an input is untrusted.
+pub enum Untrusted<'a> {
+    All,
+    Parts(&'a [(Path, Trail)]),
 }
 
 /// A dangerous function.
@@ -130,9 +142,21 @@ impl<'a> Matcher<'a> {
                 true => Visitors::of(project, is_about_paths),
                 false => Visitors::default(),
             },
+            made: None,
         };
         matcher.dangerous_macros = matcher.find_macros(project);
         matcher
+    }
+
+    /// The methods that make one of the project's own types from a request.
+    pub fn makers(&self) -> HashSet<Place> {
+        self.visitors.makers().collect()
+    }
+
+    /// Says what comes out of each of [`Matcher::makers`]. Everything can come out of those
+    /// that are not in there. Before this, their types are no source.
+    pub fn set_made(&mut self, made: HashMap<Place, Made>) {
+        self.made = Some(made);
     }
 
     /// Looks into each `macro_rules` for a sink that gets something like `$x` or a
@@ -252,12 +276,17 @@ impl<'a> Matcher<'a> {
 
     /// Whether a function or closure input holds untrusted data.
     pub fn is_source(&self, project: &Project, param: Place) -> bool {
+        self.untrusted(project, param).is_some()
+    }
+
+    /// Which part of a function or closure input is untrusted.
+    pub fn untrusted(&self, project: &Project, param: Place) -> Option<Untrusted<'_>> {
         let file = project.file(param.file);
         if self.visitors.has_input(param) || self.is_picked_source(param) {
-            return true;
+            return Some(Untrusted::All);
         }
         let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
-            return false;
+            return None;
         };
         let is_source = |name: &String, is_file: bool| {
             self.taint.sources.iter().any(|source| match source.0 {
@@ -272,7 +301,7 @@ impl<'a> Matcher<'a> {
         let mut todo = vec![Place { node: ty, ..param }];
         let name = file.tree.text(file.tree.node(ty).span);
         let Some(bounds) = bounds(file, ty, name) else {
-            return true;
+            return Some(Untrusted::All);
         };
         todo.extend(bounds.into_iter().map(|node| Place { node, ..param }));
         let is_owned = visitors::is_owned(file, param.node);
@@ -293,16 +322,25 @@ impl<'a> Matcher<'a> {
             if self.outgoing.has(project, place, param) {
                 continue;
             }
-            let is_made = |name: &String| self.visitors.makes(name, is_owned);
             // After `use std::path::*`, nobody says which `Path` this is. The one of a
             // web framework always has a type in it.
-            let has_none = matches!(file.tree.kind(place.node), Kind::NamedType { types, .. } if types.is_empty());
-            let is_file = |name: &String| has_none && name == "Path";
-            if names
-                .iter()
-                .any(|name| is_source(name, is_file(name)) || is_made(name))
-            {
-                return true;
+            let is_bare = matches!(file.tree.kind(place.node), Kind::NamedType { types, .. } if types.is_empty());
+            let is_file = |name: &String| is_bare && name == "Path";
+            if names.iter().any(|name| is_source(name, is_file(name))) {
+                return Some(Untrusted::All);
+            }
+            let mut makers = names.iter();
+            if let Some(maker) = makers.find_map(|name| self.visitors.maker(name, is_owned)) {
+                let made = self.made.as_ref();
+                match (made, maker.and_then(|maker| made?.get(&maker))) {
+                    // The callers of a helper know what they give it.
+                    _ if self.outgoing.is_only_called(project, param) => {}
+                    (_, Some(parts)) if !parts.is_empty() => {
+                        return Some(Untrusted::Parts(parts));
+                    }
+                    (Some(_), None) => return Some(Untrusted::All),
+                    _ => {}
+                }
             }
             for &alias in names.iter().flat_map(|name| project.defined(name)) {
                 if let Kind::TypeAlias { ty, .. } = project.file(alias.file).tree.kind(alias.node) {
@@ -312,12 +350,13 @@ impl<'a> Matcher<'a> {
             let is_own = names.iter().any(|name| project.is_own(name));
             let last = file.tree.kind(place.node).name();
             let last = last.map_or("", |name| file.tree.text(name));
-            if is_own || !library::is_from_the_server(last) {
+            let has_none = library::is_from_the_server(last) || library::gets_requests(last);
+            if is_own || !has_none {
                 file.tree
                     .each_child(place.node, &mut |node| todo.push(Place { node, ..place }));
             }
         }
-        false
+        None
     }
 
     /// Whether a type cannot hold any text that does harm, such as a number.
@@ -542,6 +581,16 @@ pub struct Site {
     pub kept: Vec<usize>,
 }
 
+impl Site {
+    /// Whether nobody gets what the functions in `passed` give back, as in
+    /// `Router::new().fallback(load)`.
+    pub fn drops_answers(&self) -> bool {
+        let is_dropped =
+            |output: &Output| matches!(output, Output::Library(Effect::Clean | Effect::First));
+        self.outputs.iter().all(is_dropped)
+    }
+}
+
 /// Looks at the calls of one function.
 pub struct Sites<'a> {
     pub project: &'a Project,
@@ -662,6 +711,18 @@ impl<'a> Sites<'a> {
         callable
             .map(|(number, ty)| (number as u32, self.is_one_function(ty)))
             .collect()
+    }
+
+    /// Whether a function with inputs has no result, as in `fn each(f: impl Fn(u8)) { .. }`.
+    pub fn gives_nothing(&self) -> bool {
+        let tree = &self.file().tree;
+        let mut steps = self.graph.steps().map(|(_, step)| step);
+        let input = steps.find(|step| matches!(step.action, Action::Input(..)));
+        input.is_some_and(|input| {
+            let mut around = tree.around(input.node).map(|id| tree.kind(id));
+            let function = around.find(|kind| matches!(kind, Kind::Function { .. }));
+            matches!(function, Some(Kind::Function { result: None, .. }))
+        })
     }
 
     /// Whether a type is a `T` that whoever calls the function chooses.
@@ -894,8 +955,8 @@ impl<'a> Sites<'a> {
                 Kind::TypeDef { .. } | Kind::Variant { .. }
             )
         };
+        let names = self.project.full_names(place);
         let is_it = matches!(self.file().tree.kind(node), Kind::Call { .. }) && {
-            let names = self.project.full_names(place);
             let places = |name: &String| {
                 let defined = self.project.defined(name).iter();
                 defined.chain(self.project.cases(name))
@@ -904,7 +965,12 @@ impl<'a> Sites<'a> {
             places.next().is_some_and(is_case) && places.all(is_case)
         };
         let numbers = 0..if is_it { count } else { 0 };
-        let places = numbers.map(|number| self.matcher.fields.in_tuple(number, count));
+        let fields = &self.matcher.fields;
+        let is_case = names.iter().any(|name| fields.is_case(name));
+        let places = numbers.map(|number| match is_case {
+            true => fields.part_of(names.iter(), &number.to_string()),
+            false => fields.in_tuple(number, count),
+        });
         places.collect()
     }
 
@@ -987,10 +1053,16 @@ impl<'a> Sites<'a> {
         all
     }
 
-    /// The arguments that a method of a database connection leaves as they are.
+    /// The arguments that a method leaves as they are, if it is one that fills a list, or
+    /// one of a database connection.
     fn kept(&self, call: NodeId, args: &[Value], borrowed: &HashSet<usize>) -> Vec<usize> {
         let name = self.name(call);
         let is_method = matches!(self.file().tree.kind(call), Kind::MethodCall { .. });
+        if is_method && library::fills(name) {
+            // What was in the list does not get into a new item.
+            let items = 1..args.len();
+            return items.filter(|number| !borrowed.contains(number)).collect();
+        }
         if !self.matcher.has_database || !is_method {
             return Vec::new();
         }
@@ -1086,6 +1158,7 @@ impl<'a> Sites<'a> {
             return vec![output];
         }
         match self.own_functions(node) {
+            [] if self.sets_up_a_server(node, args) => vec![Output::Library(Effect::First)],
             [] => vec![self.library(node)],
             own if self.is_own(node) => vec![Output::Own(own.to_vec())],
             own => match self.library(node) {
@@ -1095,6 +1168,25 @@ impl<'a> Sites<'a> {
                 library => vec![library, Output::Own(own.to_vec())],
             },
         }
+    }
+
+    /// Whether a function is for later, as in `Router::new().route("/", get(load))`. What it
+    /// answers to a visitor does not come out of the router.
+    fn sets_up_a_server(&self, node: NodeId, args: &[Value]) -> bool {
+        // Without another argument, nothing goes in.
+        matches!(self.file().tree.kind(node), Kind::MethodCall { args, .. } if !args.is_empty())
+            && args.first().is_some_and(|&first| {
+                let mut types = library::PARTS_OF_A_SERVER.iter();
+                types.any(|ty| {
+                    let from = MadeBy {
+                        call: None,
+                        ty,
+                        any_method: true,
+                        is_safe: true,
+                    };
+                    self.comes_from(first, from)
+                })
+            })
     }
 
     /// Whether a function or macro is one of the project's, by its full name.
@@ -1120,9 +1212,21 @@ impl<'a> Sites<'a> {
             } => {
                 let known = library::function(name);
                 let has_many = library::has_many_meanings(name);
+                let tree = &self.file().tree;
+                let field = tree.kind(tree.name_node(receiver)).name();
+                // The server puts something in `request.extensions`, and gets it by its type.
+                if args.is_empty()
+                    && has_many
+                    && field.is_some_and(|f| tree.text(f) == "extensions")
+                {
+                    return Output::Library(Effect::Clean);
+                }
                 let is_other = match self.type_of(receiver) {
                     // Also if only an index knows whose method it is.
                     _ if self.is_own(node) => has_many || known != Some(Effect::Passes),
+                    Some(ty) if library::answers(&ty.name, name) => {
+                        return Output::Library(Effect::Clean);
+                    }
                     Some(ty) => has_many && !self.is_well_known(&ty),
                     None => {
                         self.matcher.lookalikes.contains(name)
@@ -1130,6 +1234,9 @@ impl<'a> Sites<'a> {
                             || library::is_another(name, self.file(), args)
                     }
                 };
+                if self.matcher.numbers_are_clean && library::gives_a_number(name) {
+                    return Output::Library(Effect::Clean);
+                }
                 known.filter(|_| !is_other)
             }
             // `Part::Err(x)` of your own can be anything that has an `x`. For other
@@ -1158,6 +1265,12 @@ impl<'a> Sites<'a> {
             library::cannot_hold_text(owner)
                 && !(self.matcher.is_about_urls && library::is_an_address(owner))
         };
+        // What is in a file does not come from its path.
+        let is_clean_by_name =
+            |name: &String| library::only_uses_a_path(name) || library::is_middleware(name);
+        if !names.is_empty() && names.iter().all(is_clean_by_name) {
+            return Some(Effect::Clean);
+        }
         // `Uuid::parse_str(text)` gives a `Uuid`.
         if self.matcher.numbers_are_clean && !owners.is_empty() && owners.iter().all(is_clean) {
             return Some(Effect::Clean);
@@ -1250,7 +1363,8 @@ impl<'a> Sites<'a> {
             MadeFrom::Call(node) | MadeFrom::Method(node) => names(*node).any(|name| {
                 let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
                 library::is_other_client(name)
-                    || !self.project.is_own(name) && library::is_statement_type(owner)
+                    || !self.project.is_own(name)
+                        && (library::is_statement_type(owner) || library::starts_a_query(name))
             }),
             MadeFrom::Builder(_) => false,
         });

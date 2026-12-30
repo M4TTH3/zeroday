@@ -85,6 +85,34 @@ fn connections_with_a_type() {
 }
 
 #[test]
+fn a_query_of_diesel_is_no_connection() {
+    // Here `execute` gets the connection, and we think that this holds the data.
+    let with = |start: &str, uses: &str| {
+        format!(
+            "{uses} use postgres; f {{ let mut c = db(); c.save(p.name); {start}.execute(&mut c); }}"
+        )
+    };
+    let query = |start: &str| with(start, "use diesel::prelude::*;");
+    none_are_found(&[
+        &query("diesel::update(users::table).filter(id.eq(1)).set(seen)"),
+        &query("diesel::insert_into(users::table).values(a).on_conflict(id).do_nothing()"),
+        &query("diesel::delete(users::table)"),
+        &with(
+            "replace_into(users::table).values(a)",
+            "use diesel::dsl::*;",
+        ),
+        &with("update(users::table).set(seen)", "use diesel::update;"),
+    ]);
+    all_are_found(&[
+        &query("connect(url).open()"),
+        &query("pool.update(url).open()"),
+        &with("update(url).open()", "use postgres_tools::update;"),
+        // The text itself is still a problem.
+        "use postgres; f { diesel::sql_query(&p.name).execute(&mut c); }",
+    ]);
+}
+
+#[test]
 fn a_connection_does_not_keep_the_data() {
     none_are_found(&[
         "use diesel::*; f { let mut c = pool()?; diesel::insert_into(users).values(&p).execute(&mut c)?;
@@ -117,5 +145,21 @@ fn a_connection_does_not_keep_the_data() {
         "use sqlx; f { let mut q = sq::Select::new(); q.query_raw(&p.name); sqlx::query(&q.build()); }",
         "fn fill(c: &C, q: &mut S, x: &S) { c.fetch_into(q, x); }
             f { let mut q = S::new(); fill(&c(), &mut q, &p.name); sqlx::query(&q); }",
+    ]);
+}
+
+/// What is in a file does not come from its path.
+#[test]
+fn the_text_in_a_file_is_not_its_path() {
+    none_are_found(&[
+        "f { let text = std::fs::read_to_string(&p.name)?; sqlx::query(&text); }",
+        "use tokio::fs; f { let text = fs::read(&p.name).await?; sqlx::query(&text); }",
+        "f { let file = std::fs::File::open(&p.name)?; sqlx::query(&read(file)); }",
+    ]);
+    all_are_found(&[
+        "f { for file in std::fs::read_dir(&p.name)? { sqlx::query(file?.path()); } }",
+        "f { let path = std::fs::canonicalize(&p.name)?; sqlx::query(path.x()); }",
+        "mod fs { pub fn read(name: &str) -> &str { name } } f { sqlx::query(fs::read(&p.name)); }",
+        "fn f(r: actix_web::HttpRequest) { let mut text = String::new(); r.body.read_to_string(&mut text); sqlx::query(&text); }",
     ]);
 }

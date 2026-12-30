@@ -18,6 +18,8 @@ pub enum Effect {
     Clean,
     /// Only the first one is in it, which is `x` for `x.name()`.
     First,
+    /// The first two, which are `x` and `a` in `x.name(a, b)`.
+    FirstTwo,
     /// What its closure gives back.
     Closure,
     /// The same, or its second argument, which is the `other` in `x.map_or(other, f)`.
@@ -30,9 +32,21 @@ pub fn function(name: &str) -> Option<Effect> {
     Some(match name {
         // An error is a message, and not data to work with.
         "Err" => Effect::Clean,
-        // In actix, `request.app_data()` gives what the server keeps.
-        "app_data" => Effect::Clean,
+        // In actix, `request.app_data()` gives what the server keeps. In others, the code
+        // that runs before puts it into `request.extensions()`.
+        "app_data" | "extensions" | "extensions_mut" => Effect::Clean,
+        // The program picks the name of a temporary file.
+        "into_temp_path" => Effect::Clean,
+        // In tower, these give a request to a client or a server. The answer is not what the
+        // visitor sent.
+        "call" | "oneshot" => Effect::Clean,
+        // These answer requests later. No request comes out of them.
+        "make_service_fn"
+        | "serve_connection"
+        | "serve_connection_with_upgrades"
+        | "service_fn" => Effect::Clean,
         "len"
+        | "as_bool"
         | "is_empty"
         | "contains"
         | "contains_key"
@@ -78,6 +92,26 @@ pub fn function(name: &str) -> Option<Effect> {
             Effect::Closure
         }
         "map_or" => Effect::ClosureOrOther,
+        // From `sql_builder`, which escapes the value, but not the name of the column.
+        "and_where_in_quoted"
+        | "and_where_like"
+        | "and_where_like_any"
+        | "and_where_like_left"
+        | "and_where_like_right"
+        | "and_where_not_in_quoted"
+        | "and_where_not_like"
+        | "and_where_not_like_any"
+        | "and_where_not_like_left"
+        | "and_where_not_like_right"
+        | "or_where_like"
+        | "or_where_like_any"
+        | "or_where_like_left"
+        | "or_where_like_right"
+        | "or_where_not_like"
+        | "or_where_not_like_any"
+        | "or_where_not_like_left"
+        | "or_where_not_like_right"
+        | "set_str" => Effect::FirstTwo,
         // The other arguments choose, but are not in the result.
         "bind" | "context" | "with_context" | "wrap_err" | "wrap_err_with" | "map_err"
         | "expect" | "ok_or" | "ok_or_else" | "inspect" | "inspect_err" | "filter" | "find"
@@ -221,6 +255,28 @@ pub fn function(name: &str) -> Option<Effect> {
     })
 }
 
+/// Whether a function only sets up what is done with each request, by its full name.
+pub fn is_middleware(function: &str) -> bool {
+    let mut parts = function.rsplit("::");
+    let name = parts.next().unwrap_or_default();
+    let makes_it = ["from_extractor", "from_fn", "map_request", "map_response"]
+        .iter()
+        .any(|start| name.starts_with(start));
+    makes_it && parts.next() == Some("middleware")
+}
+
+/// Whether a method of a type gives a request to the code that answers it. The answer is
+/// not what the visitor sent.
+pub fn answers(ty: &str, method: &str) -> bool {
+    ty.ends_with("::Next") && matches!(method, "call" | "run")
+}
+
+/// Whether a method gives a number, by its name, as `value.as_u64()` does for JSON.
+pub fn gives_a_number(method: &str) -> bool {
+    let ty = method.strip_prefix("as_");
+    ty.is_some_and(|ty| cannot_hold_text(ty) && ty.starts_with(|c: char| c.is_ascii_lowercase()))
+}
+
 /// Methods that do something else on other types. `map.get(key)` gives something
 /// from the map, but `client.get(url)` can give anything.
 pub fn has_many_meanings(method: &str) -> bool {
@@ -269,6 +325,23 @@ fn is_data(file: &File, arg: NodeId) -> bool {
         Kind::Closure { .. } | Kind::Literal(_) => false,
         Kind::Path { .. } => file.names.variable(arg).is_some(),
         _ => true,
+    }
+}
+
+/// Whether a function gets a path and gives back something else, such as `std::fs::read`.
+pub fn only_uses_a_path(function: &str) -> bool {
+    let (owner, name) = function.rsplit_once("::").unwrap_or_default();
+    let (package, ty) = owner.rsplit_once("::").unwrap_or_default();
+    let is_files = |owner: &str| {
+        matches!(
+            owner,
+            "async_std::fs" | "fs_err" | "fs_err::tokio" | "std::fs" | "tokio::fs"
+        )
+    };
+    match ty {
+        "File" => is_files(package),
+        // `read_dir` gives longer paths.
+        _ => is_files(owner) && !matches!(name, "canonicalize" | "read_dir" | "read_link"),
     }
 }
 
@@ -356,7 +429,9 @@ pub fn says_the_same(method: &str) -> Option<bool> {
 pub fn macro_(name: &str) -> Option<Effect> {
     Some(match name {
         "format" | "format_args" | "concat" | "vec" | "write" | "writeln" | "json" | "dbg"
-        | "try_join" | "join" | "try" | "ready" | "pin" => Effect::Passes,
+        | "try_join" | "join" | "try" | "ready" | "pin" | "params" | "named_params" => {
+            Effect::Passes
+        }
         "print" | "println" | "eprint" | "eprintln" | "panic" | "unreachable" | "todo"
         | "unimplemented" | "assert" | "assert_eq" | "assert_ne" | "debug_assert"
         | "debug_assert_eq" | "debug_assert_ne" | "matches" | "trace" | "debug" | "info"
@@ -636,6 +711,15 @@ pub fn writes_to_it(method: &str) -> bool {
             | "replace_range"
             | "write_str"
     )
+}
+
+/// Methods that put something into a list or a channel, and do not change it.
+pub fn fills(method: &str) -> bool {
+    let sends = matches!(
+        method,
+        "blocking_send" | "send" | "try_send" | "unbounded_send"
+    );
+    sends || writes_to_it(method)
 }
 
 /// Methods that give the same value in another form.
@@ -1207,6 +1291,18 @@ pub fn takes_a_command(name: &str) -> bool {
     is_it || name == "prep" || name.starts_with("prepare")
 }
 
+/// Whether a function starts a query that diesel builds, by its full name. `execute` gets the
+/// connection there, as in `update(users).set(..).execute(&mut db)`.
+pub fn starts_a_query(name: &str) -> bool {
+    let (owner, name) = name.rsplit_once("::").unwrap_or(("", name));
+    let is_it = matches!(
+        name,
+        "delete" | "insert_into" | "insert_or_ignore_into" | "replace_into" | "select" | "update"
+    );
+    // Without an owner, it is from `use diesel::dsl::*`.
+    is_it && (owner.is_empty() || owner.split("::").next() == Some("diesel"))
+}
+
 /// Whether a type is a statement and not a connection, by its full name.
 pub fn is_statement_type(ty: &str) -> bool {
     let last = ty.rsplit("::").next().unwrap_or(ty);
@@ -1326,6 +1422,8 @@ pub enum HeldBy {
     Client,
     /// A server or a client.
     Both,
+    /// Anybody, and in a server only a function that answers requests.
+    Function,
 }
 
 /// Whether a function escapes every letter that means something in an address. It still
@@ -1394,6 +1492,17 @@ pub fn is_of_a_server(ty: &str) -> bool {
     ty.starts_with("pingora") || ty.split("::").skip(1).any(|part| part == "server")
 }
 
+/// Types that hold the code that answers requests. We follow that code by itself, and it does
+/// not come out again.
+pub const PARTS_OF_A_SERVER: &[&str] = &[
+    "actix_web::App",
+    "actix_web::Scope",
+    "actix_web::web::ServiceConfig",
+    "axum::Router",
+    "tower::ServiceBuilder",
+    "tower_http::trace::TraceLayer",
+];
+
 /// `None` if the type is only for servers. `body` is the `T` of a `Request<T>`.
 pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
     let ends = |full: &str| {
@@ -1402,10 +1511,13 @@ pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
         (package.to_owned(), name.to_owned())
     };
     let (package, name) = ends(ty);
+    if name == "Uri" && matches!(&*package, "" | "axum" | "http" | "hyper" | "tonic") {
+        return Some(HeldBy::Function);
+    }
     if !matches!(&*package, "" | "axum" | "http" | "hyper") {
         return None;
     }
-    if matches!(&*name, "HeaderMap" | "Uri") {
+    if name == "HeaderMap" {
         return Some(HeldBy::Both);
     }
     let (from, body) = ends(body.filter(|_| name == "Request")?);
@@ -1422,6 +1534,15 @@ pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
 /// itself, whatever is in it.
 pub fn is_from_the_server(name: &str) -> bool {
     matches!(name, "State" | "Extension" | "Data")
+}
+
+/// Whether the last name of an input's type says that it answers requests, such as
+/// `impl Service<Request<Body>>`. It does not have one itself.
+pub fn gets_requests(name: &str) -> bool {
+    matches!(
+        name,
+        "Endpoint" | "Handler" | "HttpService" | "Layer" | "MakeService" | "Service"
+    )
 }
 
 /// Attributes that make a function answer a request, by their last name.
@@ -1462,6 +1583,11 @@ pub fn reads_a_request(name: &str) -> bool {
         name,
         "FromData" | "FromRequest" | "FromRequestParts" | "OptionalFromRequestParts" | "TypedPath"
     )
+}
+
+/// Whether a method makes a value from a request, by its name in one of those traits.
+pub fn makes_a_value(method: &str) -> bool {
+    matches!(method, "from_data" | "from_request" | "from_request_parts")
 }
 
 /// Types that cannot hold text a visitor chose.

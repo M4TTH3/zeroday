@@ -165,8 +165,10 @@ pub struct Fields {
     plain: Vec<Part>,
     /// The names that only some types have next to each other.
     unsure: HashSet<u32>,
-    /// The parts of each type, by its full name.
+    /// The parts of each type, by its full name. That can also be a case of an enum.
     types: HashMap<String, HashMap<u32, Part>>,
+    /// The full names of all cases of enums.
+    cases: HashSet<String>,
     /// For tuples of each length, the parts.
     tuples: Vec<Vec<Part>>,
     /// Types that turn into something else by themselves, by their full names. That is
@@ -232,7 +234,11 @@ impl Fields {
                 let known = types.entry(ty).or_default();
                 known.extend(names.iter().map(String::as_str));
             }
+            fields.cases.extend(file.cases.iter().cloned());
         }
+        let (cases, types): (Vec<_>, Vec<_>) = types
+            .into_iter()
+            .partition(|(ty, _)| fields.cases.contains(*ty));
         // A macro that we do not run can be about any type.
         let own = || project.own_types().map(str::to_owned);
         if found.iter().any(|file| file.changes_any) {
@@ -257,7 +263,34 @@ impl Fields {
         }
         fields.follow_aliases(project);
         fields.find_plain_ones();
+        fields.add_cases(cases);
         fields
+    }
+
+    /// Adds the parts of each case, sorted by its full name. A value is only one case at a
+    /// time, so `0` in `Shape::Round(x)` is another place than in `Shape::Named(x)`.
+    fn add_cases(&mut self, cases: Vec<(&str, BTreeSet<&str>)>) {
+        let owner = |case: &str| case.rsplit_once("::").map_or(0, |(owner, _)| owner.len());
+        for cases in cases.chunk_by(|(a, _), (b, _)| a[..owner(a)] == b[..owner(b)]) {
+            let mut names = Vec::new();
+            for (case, parts) in cases {
+                for part in parts {
+                    let plain = self.name(part);
+                    let full = self.name(&format!("{}::{part}", &case[owner(case)..]));
+                    names.push((case, plain, full));
+                }
+            }
+            let parts = self.new_type(&names.iter().map(|&(_, _, full)| full).collect());
+            for (case, plain, full) in names {
+                let known = self.types.entry((*case).to_owned()).or_default();
+                known.insert(plain, parts[&full]);
+            }
+        }
+    }
+
+    /// Whether this is the full name of a case of an enum.
+    pub fn is_case(&self, name: &str) -> bool {
+        self.cases.contains(name)
     }
 
     /// The number of a name.
@@ -467,6 +500,7 @@ struct Found {
     used: BTreeSet<String>,
     /// Each type or case of an enum, with some of its fields.
     types: Vec<(String, Vec<String>)>,
+    cases: Vec<String>,
     unions: Vec<String>,
     changing: Vec<String>,
     comparing: Vec<String>,
@@ -480,25 +514,17 @@ impl Found {
     fn in_file(file: &File) -> Self {
         let tree = &file.tree;
         let mut found = Found::default();
-        let text = |span| tree.text(span).to_owned();
-        let names_of = |nodes: &[NodeId]| {
-            let names = nodes.iter().filter_map(|&node| match *tree.kind(node) {
-                Kind::Named { name, .. }
-                | Kind::FieldDef {
-                    name: Some(name), ..
-                } => Some(text(name)),
-                _ => None,
-            });
-            names.collect::<Vec<_>>()
-        };
         for node in tree.nodes() {
             match tree.kind(node) {
                 Kind::Field { name, .. } => {
-                    found.used.insert(text(*name));
+                    found.used.insert(tree.text(*name).to_owned());
                 }
-                Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => {
-                    let names = names_of(parts);
+                Kind::TypeDef { parts, .. } => {
+                    let names = names_of(tree, parts);
                     let types = file.names.globals(tree.name_node(node)).iter();
+                    for &case in parts {
+                        found.add_case(tree, types.as_slice(), case);
+                    }
                     let start = tree.kind(node).name().map_or(0, |name| name.start);
                     let words = tree.tokens(tree.node(node).span).iter();
                     let before = words.take_while(|word| word.start < start).last();
@@ -516,7 +542,7 @@ impl Found {
                     found.used.extend(names);
                 }
                 Kind::New { ty, fields, .. } => {
-                    let names = names_of(fields);
+                    let names = names_of(tree, fields);
                     let types = file.names.globals(*ty).iter();
                     found
                         .types
@@ -526,7 +552,7 @@ impl Found {
                 Kind::Pattern {
                     path: Some(_),
                     parts,
-                } => found.used.extend(names_of(parts)),
+                } => found.used.extend(names_of(tree, parts)),
                 Kind::Impl {
                     interface, target, ..
                 } => {
@@ -564,6 +590,35 @@ impl Found {
         }
         found
     }
+
+    /// The parts of one case of an enum, which has the names `types`.
+    fn add_case(&mut self, tree: &Tree, types: &[String], case: NodeId) {
+        let Kind::Variant { name, parts, .. } = tree.kind(case) else {
+            return;
+        };
+        let mut names = names_of(tree, parts);
+        if names.is_empty() {
+            names.extend((0..parts.len()).map(|number| number.to_string()));
+        }
+        self.used.extend(names.iter().cloned());
+        for ty in types {
+            let case = format!("{ty}::{}", tree.text(*name));
+            self.types.push((case.clone(), names.clone()));
+            self.cases.push(case);
+        }
+    }
+}
+
+/// The names of fields, where they are defined, filled or matched.
+fn names_of(tree: &Tree, fields: &[NodeId]) -> Vec<String> {
+    let names = fields.iter().filter_map(|&node| match *tree.kind(node) {
+        Kind::Named { name, .. }
+        | Kind::FieldDef {
+            name: Some(name), ..
+        } => Some(tree.text(name).to_owned()),
+        _ => None,
+    });
+    names.collect()
 }
 
 /// Whether a `#[derive(..)]` of a type has one of these names.

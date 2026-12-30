@@ -71,6 +71,50 @@ fn another_field_is_not_untrusted() {
     ]);
 }
 
+/// A value is only one case of an enum at a time.
+#[test]
+fn another_case_is_not_untrusted() {
+    let all = "enum Page { Text(String), Raw(String), Sent { to: String }, Kept { to: String, id: String } }
+        impl Page {
+            fn of(name: String) -> Result<Page, E> { if name.is_empty() { return Ok(Self::Text(name)); } Ok(Self::Raw(x())) }
+            fn go(&self) { match self { Page::Raw(q) => { sqlx::query(q); } _ => {} } }
+        }";
+    let with = |body: &str| format!("{all} use Page::Raw; f {{ {body} }}");
+    for body in [
+        "if let Page::Raw(q) = Page::Text(p.name) { sqlx::query(&q); }",
+        "if let Raw(q) = Page::Text(p.name) { sqlx::query(&q); }",
+        "if let Page::Raw(q) = Page::of(p.name)? { sqlx::query(&q); }",
+        "Page::Text(p.name).go();",
+        "Page::Sent { to: p.name }.go();",
+        "if let Page::Kept { to, .. } = (Page::Sent { to: p.name }) { sqlx::query(&to); }",
+        "if let Page::Kept { id, .. } = (Page::Kept { to: p.name, id: x() }) { sqlx::query(&id); }",
+        "let all = vec![Page::Text(p.name)]; for one in all { one.go(); }",
+    ] {
+        none_are_found(&[&with(body)]);
+    }
+    for body in [
+        "if let Page::Raw(q) = Page::Raw(p.name) { sqlx::query(&q); }",
+        "if let Raw(q) = Page::Raw(p.name) { sqlx::query(&q); }",
+        "if let Page::Raw(q) = Raw(p.name) { sqlx::query(&q); }",
+        "if let Page::Text(q) = Page::of(p.name)? { sqlx::query(&q); }",
+        "Page::Raw(p.name).go();",
+        "if let Page::Kept { to: q, .. } = (Page::Kept { to: p.name, id: x() }) { sqlx::query(&q); }",
+        "match Page::Raw(p.name) { Page::Text(q) | Page::Raw(q) => { sqlx::query(&q); } _ => {} }",
+        // Anything can be in there.
+        "let page: Page = serde_json::from_str(&p.name)?; page.go();",
+        "let page: Page = p.name.into(); page.go();",
+        "let page = Some(p.name).map(Page::Raw)?; page.go();",
+    ] {
+        all_are_found(&[&with(body)]);
+    }
+    // A macro made one of them, or it has another name.
+    all_are_found(&[
+        "make! { enum Way { One(S) } } f { if let Way::One(q) = Way::One(p.name) { sqlx::query(&q); } }",
+        "enum Way { One(S), Two(S) } type Road = Way;
+            f { if let Way::One(q) = Road::One(p.name) { sqlx::query(&q); } }",
+    ]);
+}
+
 #[test]
 fn the_same_field_is_untrusted() {
     found(&[
@@ -344,4 +388,18 @@ fn many_types_can_have_almost_the_same_fields() {
     all_are_found(&[&format!("{types} {unknown}")]);
     // Without a limit, this takes many minutes.
     assert!(start.elapsed().as_secs() < 90, "{:?}", start.elapsed());
+}
+
+/// What a list already has does not get into the next thing that is added.
+#[test]
+fn adding_to_a_list_changes_only_the_list() {
+    let code = |sink: &str| {
+        format!(
+            "struct Repo {{ all: Vec<String>, next: String }}
+            f {{ let mut r = Repo {{ all: vec![], next: x() }}; r.all.push(p.name);
+                loop {{ sqlx::query(&{sink}); r.all.push(r.next.clone()); }} }}"
+        )
+    };
+    none_are_found(&[&code("r.next")]);
+    all_are_found(&[&code("r.all")]);
 }

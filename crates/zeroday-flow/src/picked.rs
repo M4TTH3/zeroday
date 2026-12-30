@@ -36,11 +36,12 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
         match &mut source.0 {
             Origin::PublicInputs => {
                 let functions = project.public_functions();
-                source.0 = inputs_of(project, functions, "public_inputs".to_owned());
+                source.0 = origin(inputs_of(project, functions, "public_inputs".to_owned()));
             }
             Origin::InputsOf(functions, line) => {
-                let functions = functions.iter().copied();
-                source.0 = inputs_of(project, functions, label("inputs_of", line));
+                let all = functions.iter().copied();
+                let picked = inputs_of(project, all, label("inputs_of", line));
+                source.0 = origin(with_names(project, picked, functions));
             }
             Origin::Function(function) => look(function, Role::Source),
             Origin::WebRequest | Origin::InputOfType(_) => {}
@@ -84,7 +85,7 @@ fn own(project: &Project, name: &str, role: Role) -> Option<Picked> {
     let functions: HashSet<Place> = functions.into_iter().filter(is_function).collect();
     (!functions.is_empty()).then(|| {
         let mut picked = Picked::new(name.to_owned(), true);
-        add_callers(project, &functions, &mut picked);
+        add_callers(project, &functions, role, &mut picked);
         picked
     })
 }
@@ -114,14 +115,81 @@ fn in_impls_of(project: &Project, owner: &str, method: &str) -> Vec<Place> {
     found
 }
 
-fn add_callers(project: &Project, functions: &HashSet<Place>, picked: &mut Picked) {
-    let can_guess = |call| foreign::can_be_own(project, call);
+fn add_callers(project: &Project, functions: &HashSet<Place>, role: Role, picked: &mut Picked) {
+    let can_guess = |call| foreign::guess(project, call);
     for (call, is_sure) in project.calls().callers_of(functions, can_guess) {
         match is_sure {
             true => picked.sure.insert(call),
             false => picked.maybe.insert(call),
         };
     }
+    // Nobody knows what those without code do, so they make nothing safe.
+    if !role.is_safe() {
+        add_declared(project, functions, picked);
+    }
+}
+
+/// Adds the calls of functions without code. Those of a trait can have it in a macro, and
+/// others are in a library, as in `extern "C" { fn run(..); }`.
+fn add_declared(project: &Project, functions: &HashSet<Place>, picked: &mut Picked) {
+    let is_declared = |at: &&Place| {
+        let code = project.file(at.file).tree.kind(at.node);
+        matches!(code, Kind::Function { body: None, .. })
+    };
+    let declared = functions.iter().filter(is_declared);
+    let names: HashSet<String> = declared.flat_map(|&at| project.full_names(at)).collect();
+    if names.is_empty() {
+        return;
+    }
+    let is_last = |method: &str| {
+        names
+            .iter()
+            .any(|name| name.rsplit("::").next() == Some(method))
+    };
+    for (file, code) in project.files() {
+        for node in code.tree.nodes() {
+            let place = Place { file, node };
+            let method = match code.tree.kind(node) {
+                Kind::MethodCall { method, .. } => Some(code.tree.text(*method)),
+                Kind::Call { .. } => None,
+                _ => continue,
+            };
+            if names.iter().any(|name| project.is_named(place, name)) {
+                picked.sure.insert(place);
+            } else if method.is_some_and(is_last)
+                && project.method_names(place).is_empty()
+                && foreign::can_be_own(project, place)
+            {
+                // Nobody wrote down the type, or it is the `T` of `fn f<T: Store>(x: T)`.
+                picked.maybe.insert(place);
+            }
+        }
+    }
+}
+
+/// If nothing came out of the code that a rule found, for example because nobody calls
+/// these functions, the label also says which code that was.
+fn with_names(project: &Project, mut picked: Picked, places: &[Place]) -> Picked {
+    const SHOWN: usize = 3;
+
+    if !picked.is_empty() || places.is_empty() {
+        return picked;
+    }
+    let name = |&place: &Place| {
+        let tree = &project.file(place.file).tree;
+        let text = || tree.signature(tree.node(place.node).span);
+        project
+            .full_names(place)
+            .into_iter()
+            .next()
+            .unwrap_or_else(text)
+    };
+    let mut names: Vec<String> = places.iter().take(SHOWN).map(name).collect();
+    if places.len() > SHOWN {
+        names.push(format!("{} more", places.len() - SHOWN));
+    }
+    picked.label = format!("{} ({})", picked.label, names.join(", "));
+    picked
 }
 
 fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Picked {
@@ -136,9 +204,9 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Pic
         };
     }
     if !functions.is_empty() {
-        add_callers(project, &functions, &mut picked);
+        add_callers(project, &functions, role, &mut picked);
     }
-    picked
+    with_names(project, picked, places)
 }
 
 fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
@@ -155,7 +223,7 @@ fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
             picked.add_value(project, Place { file, node });
         }
     }
-    picked
+    with_names(project, picked, places)
 }
 
 /// Everything that can come out of the body of a function.
@@ -249,11 +317,15 @@ fn inputs_of(
     project: &Project,
     functions: impl IntoIterator<Item = Place>,
     label: String,
-) -> Origin {
+) -> Picked {
     let mut picked = Picked::new(label, true);
     for function in functions {
         picked.sure.extend(inputs(project, function));
     }
+    picked
+}
+
+fn origin(picked: Picked) -> Origin {
     Origin::Function(Function::new(Called::Picked(Arc::new(picked))))
 }
 

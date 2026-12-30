@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use zeroday_ast::{Kind, Literal, NodeId, Place, Project, Tree, Type};
 
-use crate::library::{self, HeldBy};
+use crate::library::{self, Effect, HeldBy};
 
 /// What the program sends.
 #[derive(Default)]
@@ -32,11 +32,38 @@ impl Outgoing {
         // Your own `Full` can be anything.
         let body = body.filter(|body| !project.is_own(body));
         let mut held_by = names.iter().filter_map(|name| library::held_by(name, body));
-        match held_by.next() {
-            Some(HeldBy::Client) => true,
-            Some(HeldBy::Both) => self.is_made_by_callers(project, param),
-            None => false,
+        let Some(held_by) = held_by.next() else {
+            return false;
+        };
+        match held_by {
+            HeldBy::Client => true,
+            HeldBy::Both => self.is_made_by_callers(project, param),
+            // Such as `call(&mut self, to: Uri)` of a client that opens a connection.
+            HeldBy::Function => {
+                cannot_answer(project, param) || self.is_made_by_callers(project, param)
+            }
         }
+    }
+
+    /// The calls of a function that only the project calls itself.
+    fn calls_of(&self, project: &Project, function: Place) -> Option<&Vec<Place>> {
+        let called = self.called.get_or_init(|| {
+            let is_real = |from: Place| !project.file(from.file).is_only_a_test(from.node);
+            project.calls().called_directly(project, is_real)
+        });
+        called.get(&function)
+    }
+
+    /// Whether only the project itself calls the function with this input, so that no
+    /// framework can fill it in.
+    pub fn is_only_called(&self, project: &Project, param: Place) -> bool {
+        let tree = &project.file(param.file).tree;
+        let function = tree.around(param.node).next();
+        function.is_some_and(|node| {
+            matches!(tree.kind(node), Kind::Function { .. })
+                && !has_route(tree, node)
+                && self.calls_of(project, Place { node, ..param }).is_some()
+        })
     }
 
     /// Whether only the project itself calls the function with this input, and with
@@ -58,24 +85,10 @@ impl Outgoing {
             let name = interface.and_then(|interface| tree.kind(interface).name());
             name.is_some_and(|name| tree.text(name) == "Service")
         });
-        let has_route = tree
-            .extra(node)
-            .iter()
-            .any(|&extra| match tree.kind(extra) {
-                Kind::Attribute { path, .. } => {
-                    let name = tree.kind(*path).name();
-                    name.is_some_and(|name| library::answers_requests(tree.text(name)))
-                }
-                _ => false,
-            });
-        if is_service || has_route {
+        if is_service || has_route(tree, node) {
             return false;
         }
-        let called = self.called.get_or_init(|| {
-            let is_real = |from: Place| !project.file(from.file).is_only_a_test(from.node);
-            project.calls().called_directly(project, is_real)
-        });
-        let Some(calls) = called.get(&Place { node, ..param }) else {
+        let Some(calls) = self.calls_of(project, Place { node, ..param }) else {
             return false;
         };
         // Counted from the end, the `self` of a method makes no difference.
@@ -90,6 +103,33 @@ impl Outgoing {
             arg.is_some_and(|&node| is_received(project, Place { node, ..call }))
         })
     }
+}
+
+/// Whether an attribute such as `#[get("/")]` says that a function answers requests.
+fn has_route(tree: &Tree, function: NodeId) -> bool {
+    let mut extra = tree.extra(function).iter();
+    extra.any(|&extra| match tree.kind(extra) {
+        Kind::Attribute { path, .. } => {
+            let name = tree.kind(*path).name();
+            name.is_some_and(|name| library::answers_requests(tree.text(name)))
+        }
+        _ => false,
+    })
+}
+
+/// Whether an input is one of a function that axum cannot call for a request. Such a function
+/// has no `self`, and has to be `async`.
+fn cannot_answer(project: &Project, param: Place) -> bool {
+    let tree = &project.file(param.file).tree;
+    let function = tree.around(param.node).next();
+    function.is_some_and(|node| {
+        let Kind::Function { result, .. } = *tree.kind(node) else {
+            return false;
+        };
+        let result = result.map_or("", |ty| tree.text(tree.node(ty).span));
+        let is_async = tree.marks(node).asynchronous || result.contains("Future");
+        (project.is_method(Place { node, ..param }) || !is_async) && !has_route(tree, node)
+    })
 }
 
 /// Whether a value looks like somebody else sent it, as in
@@ -142,12 +182,7 @@ fn is_received(project: &Project, value: Place) -> bool {
                 match (from.flatten(), run_by(tree, binding)) {
                     (Some(value), _) => value,
                     // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
-                    (None, Some((call, receiver)))
-                        if last_name(call) == "for_each"
-                            || library::function(last_name(call)).is_some() =>
-                    {
-                        receiver
-                    }
+                    (None, Some((call, receiver))) if gives_parts(last_name(call)) => receiver,
                     // In `serve(|request| log(request.headers()))`, nobody wrote down
                     // what `request` is.
                     (None, Some(_)) => {
@@ -160,6 +195,12 @@ fn is_received(project: &Project, value: Place) -> bool {
         };
     }
     false
+}
+
+/// Whether a method such as `map` gives a part of its value to a closure.
+fn gives_parts(method: &str) -> bool {
+    let known = library::function(method);
+    method == "for_each" || known.is_some_and(|effect| effect != Effect::Clean)
 }
 
 /// The call that gets the closure with this input, and the value that it is a method

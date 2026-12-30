@@ -119,6 +119,61 @@ fn wrappers_pass_it_on() {
     }
 }
 
+/// The other arguments of the call do not get to it.
+#[test]
+fn a_closure_only_gets_what_the_function_gives_to_it() {
+    let helpers = "fn with(db: Db, x: String, f: impl Fn(Db, String)) { f(db, x) }
+        fn inside(db: Db, x: String, f: impl Fn(Db, String)) { with(db, x, f) }
+        fn by_name(db: Db, x: P, f: impl Fn(String)) { f(x.name) }
+        fn pair(db: Db, x: String, f: impl Fn((Db, String))) { f((db, x)) }
+        fn one(x: String, y: String, f: impl Fn(String)) { f(y); go(x) }
+        fn both(x: String, y: String, f: impl Fn(String)) { f(y); one(y, x, f) }
+        fn clean(x: String, f: impl Fn(u64)) { f(x.len()) }
+        fn list(x: String, y: Vec<String>, f: impl Fn(String)) { y.into_iter().for_each(f) }
+        fn each_of(y: Vec<String>, f: impl Fn(String)) -> Iter { y.into_iter().other(f) }
+        fn later(x: String, f: impl Fn(String)) { QUEUE.send(Job { f, x }); }
+        fn keep(x: String, f: impl Fn(String)) -> Job { Job { f, x } }
+        fn known(x: String, f: impl Fn(Db, String)) { let db = pool(); f(db, x) }
+        struct P { name: String, sort: String }
+        fn run(d: Db, n: String) { sqlx::query(n); } fn first(d: Db, n: String) { sqlx::query(d); }";
+    for (code, count) in [
+        ("with(db, x, |d, n| { sqlx::query(n); })", 1),
+        ("with(db, x, |d, n| { sqlx::query(d); })", 0),
+        ("with(db, x, run)", 1),
+        ("with(db, x, first)", 0),
+        ("inside(db, x, |d, n| { sqlx::query(n); })", 1),
+        ("inside(db, x, |d, n| { sqlx::query(d); })", 0),
+        ("inside(db, x, run)", 1),
+        ("inside(db, x, first)", 0),
+        (
+            "by_name(db, P { name: x, sort: a }, |n| { sqlx::query(n); })",
+            1,
+        ),
+        (
+            "by_name(db, P { name: a, sort: x }, |n| { sqlx::query(n); })",
+            0,
+        ),
+        ("pair(db, x, |(d, n)| { sqlx::query(n); })", 1),
+        ("one(a, x, |n| { sqlx::query(n); })", 1),
+        ("one(x, a, |n| { sqlx::query(n); })", 0),
+        ("both(x, a, |n| { sqlx::query(n); })", 1),
+        ("clean(x, |n| { sqlx::query(n); })", 0),
+        ("list(a, x, |n| { sqlx::query(n); })", 1),
+        ("list(x, a, |n| { sqlx::query(n); })", 0),
+        ("each_of(x, |n| { sqlx::query(n); })", 1),
+        ("known(x, |d, n| { sqlx::query(n); })", 1),
+        ("known(x, |d, n| { sqlx::query(d); })", 0),
+        // It is there with the data, and nobody sees who runs it.
+        ("later(x, |n| { sqlx::query(n); })", 1),
+        ("keep(x, |n| { sqlx::query(n); })", 1),
+        // This one is not ours.
+        ("other(db, x, |d, n| { sqlx::query(d); })", 1),
+    ] {
+        let code = format!("{helpers} fn start(db: Db, a: String) {{ let x = read(); {code}; }}");
+        assert_eq!(routes(&code).routes.len(), count, "{code}");
+    }
+}
+
 /// Another function, or one of a library, can do the last step.
 #[test]
 fn the_function_can_go_somewhere_else_with_the_data() {

@@ -1,13 +1,17 @@
 //! Tells which values are made by another package, so that their methods are not
 //! the project's own.
 
-use zeroday_ast::{Kind, NodeId, Place, Project};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project};
 
 use crate::library;
 
-/// Whether to follow a method of an unknown type into every one of the project
-/// that has its name.
+/// Whether a method of an unknown type can be one of the project.
 pub fn can_be_own(project: &Project, call: Place) -> bool {
+    guess(project, call) != Guess::Nothing
+}
+
+/// Which methods of the project one of an unknown type can be.
+pub fn guess(project: &Project, call: Place) -> Guess {
     let file = project.file(call.file);
     let Kind::MethodCall {
         receiver,
@@ -16,21 +20,35 @@ pub fn can_be_own(project: &Project, call: Place) -> bool {
         ..
     } = file.tree.kind(call.node)
     else {
-        return false;
+        return Guess::Nothing;
     };
     let name = file.tree.text(*method);
     let value = Place {
         node: *receiver,
         ..call
     };
-    library::is_likely_own(name, file, args)
-        // Your trait can add a method to any type.
-        && (project.calls().is_added(name) || !is_foreign(project, value))
+    if !library::is_likely_own(name, file, args) {
+        return Guess::Nothing;
+    }
+    // Your trait can add a method to a type of others.
+    let calls = project.calls();
+    match made_by_others(project, value) {
+        None => Guess::Any,
+        Some(Foreign::Type(ty)) if calls.is_added_to(name, &ty) => Guess::Added(Some(ty)),
+        Some(Foreign::Unknown) if calls.is_added(name) => Guess::Added(None),
+        Some(_) => Guess::Nothing,
+    }
 }
 
-/// Whether a value is made by another package, as in
-/// `Client::new().post(url).json(&form)`.
-fn is_foreign(project: &Project, value: Place) -> bool {
+/// The type of a value that another package made.
+enum Foreign {
+    /// Its last name.
+    Type(String),
+    Unknown,
+}
+
+/// Looks if a value is made by another package, as in `Client::new().post(url).json(&form)`.
+fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
     /// No real chain is longer.
     const MAX_STEPS: usize = 100;
 
@@ -40,6 +58,10 @@ fn is_foreign(project: &Project, value: Place) -> bool {
     for _ in 0..MAX_STEPS {
         node = match file.tree.kind(node) {
             Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
+            // `let client = { let mut b = Client::builder(); b.timeout(1) };`
+            Kind::Block {
+                value: Some(value), ..
+            } => *value,
             // What comes out of a request can be anything.
             Kind::Await { value } if matches!(file.tree.kind(*value), Kind::Call { .. }) => *value,
             Kind::MethodCall {
@@ -52,7 +74,7 @@ fn is_foreign(project: &Project, value: Place) -> bool {
                 let is_same = matches!(name, "build" | "expect" | "unwrap");
                 // `x.json(&form)` adds something, and `x.json()` gives something.
                 if !is_same && (args.is_empty() || !types.is_empty()) {
-                    return false;
+                    return None;
                 }
                 is_direct = false;
                 *receiver
@@ -60,18 +82,21 @@ fn is_foreign(project: &Project, value: Place) -> bool {
             Kind::Call { callee, args } => {
                 let at = |node: NodeId| Place { node, ..value };
                 // What comes out of a list can be yours, but a list itself is not.
-                if is_direct && is_a_container(project, at(*callee)) {
-                    return true;
-                }
+                let is_list = is_direct && is_a_container(project, at(*callee));
                 // `Data::new(Store::new())` has the methods of your `Store`.
-                return is_made_elsewhere(project, at(*callee))
-                    && !args.iter().any(|&arg| is_ours(project, at(arg)));
+                let is_foreign = is_list
+                    || is_a_made_up_builder(project, at(*callee))
+                    || is_made_elsewhere(project, at(*callee))
+                        && !args.iter().any(|&arg| is_ours(project, at(arg)));
+                let name = file.names.globals(*callee).iter().next();
+                let ty = name.and_then(|name| name.rsplit("::").nth(1));
+                return is_foreign.then(|| match ty.filter(|_| is_direct) {
+                    Some(ty) => Foreign::Type(ty.to_owned()),
+                    None => Foreign::Unknown,
+                });
             }
             Kind::Path { .. } => {
-                let Some(variable) = file.names.variable(node) else {
-                    return false;
-                };
-                let created = file.names.created_at(variable);
+                let created = file.names.created_at(file.names.variable(node)?);
                 let mut around = file.tree.around(created);
                 match around.next().map(|id| file.tree.kind(id)) {
                     Some(&Kind::Let {
@@ -79,26 +104,22 @@ fn is_foreign(project: &Project, value: Place) -> bool {
                     }) => value,
                     // After `let (tx, rx) = channel()`, a `tx` has its own methods.
                     Some(Kind::Pattern { path: None, .. }) => {
-                        return around.next().is_some_and(|id| match file.tree.kind(id) {
-                            Kind::Let {
-                                value: Some(node), ..
-                            } => is_channel(
-                                project,
-                                Place {
-                                    node: *node,
-                                    ..value
-                                },
-                            ),
-                            _ => false,
-                        });
+                        let Kind::Let {
+                            value: Some(node), ..
+                        } = *file.tree.kind(around.next()?)
+                        else {
+                            return None;
+                        };
+                        let channel = Place { node, ..value };
+                        return is_channel(project, channel).then_some(Foreign::Unknown);
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
-            _ => return false,
+            _ => return None,
         };
     }
-    false
+    None
 }
 
 fn is_channel(project: &Project, value: Place) -> bool {
@@ -110,6 +131,19 @@ fn is_channel(project: &Project, value: Place) -> bool {
     names.any(|name| {
         let last = name.rsplit("::").next().unwrap_or(name);
         !project.is_own(name) && library::is_shared(last)
+    })
+}
+
+/// Whether this is `User::builder` or `User::admin_builder` of your own `User`, and a macro
+/// made it. Then it also made the methods of the builder.
+fn is_a_made_up_builder(project: &Project, callee: Place) -> bool {
+    let mut names = project.file(callee.file).names.globals(callee.node).iter();
+    names.any(|name| {
+        name.rsplit_once("::").is_some_and(|(ty, function)| {
+            function.ends_with("builder")
+                && !project.defined(ty).is_empty()
+                && project.defined(name).is_empty()
+        })
     })
 }
 

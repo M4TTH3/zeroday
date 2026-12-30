@@ -355,6 +355,9 @@ pub fn web_request_params() -> Source {
 
 /// Each input of a function or closure with this type, such as your own
 /// `crate::web::SignedJson`.
+///
+/// The type can also be a part of the written one, as in `Option<&SignedJson>` or
+/// `Vec<SignedJson>`. `has_type` of a rule does not count those, but `has_type_inside` does.
 pub fn input_of_type(name: &'static str) -> Source {
     Source(Origin::InputOfType(name))
 }

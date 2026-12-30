@@ -232,6 +232,9 @@ pub struct Graph {
     /// The calls that give something with the same fields as what goes in, as in
     /// `pair.clone()`.
     pub keeps_fields: HashSet<NodeId>,
+    /// The steps that give a closure its input, if a call runs it. They say that it gets any
+    /// other argument of the call, which is only right if we cannot read what is called.
+    pub inputs_of_closures: HashMap<StepId, Handed>,
     pub(crate) steps: Vec<Step>,
     pub(crate) vars: Vec<Variable>,
 }
