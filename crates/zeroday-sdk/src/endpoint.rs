@@ -1,9 +1,9 @@
 use std::fmt;
 
-use zeroday_ast::{Kind, Place};
+use zeroday_ast::Place;
 use zeroday_flow::HttpMethod;
 
-use crate::{Code, RuleRun, UNKNOWN};
+use crate::{Code, RuleRun};
 
 /// Something that answers the requests with one method at one address of a web server. You get
 /// them from [`ProjectCx::endpoints`](crate::ProjectCx::endpoints).
@@ -48,20 +48,22 @@ impl<'a> Endpoint<'a> {
     /// The whole address as it is written in the code, such as `/api/users/{id}`, also if the
     /// parts of it are in different functions.
     ///
-    /// There is an [`UNKNOWN`], which is `{?}`, for each part that we do not know, and `/*` at the end stands for
-    /// everything below it. If [`Endpoint::is_served`] is `false`, there can be more in front.
+    /// Each part that we do not know is [`UNKNOWN`](crate::UNKNOWN), which is `{?}`, and `/*` at
+    /// the end stands for everything below it. If [`Endpoint::is_served`] is `false`, there can be
+    /// more in front.
     pub fn path(self) -> &'a str {
         &self.found.path
     }
 
-    /// The address without the names in it, such as `/users/{}` for `/users/{id}` and
-    /// `/users/<name>`. A server cannot tell two endpoints apart if this is the same.
+    /// The address without the names in it, such as `/users/{}` for `/users/{id}`,
+    /// `/users/:id` and `/users/<name>`. A server cannot tell two endpoints apart if this is the
+    /// same.
+    ///
+    /// Everything else stays, because a server can tell that apart: `/files/{name}.json` is
+    /// `/files/{}.json`, `/users/{id:[0-9]+}` is `/users/{:[0-9]+}`, and `/files/{*rest}` is
+    /// `/files/{*}`.
     pub fn pattern(self) -> String {
-        let parts = self.path().split('/').map(|part| {
-            let is_input = part.starts_with([':', '<', '{']) && !part.contains(UNKNOWN);
-            if is_input { "{}" } else { part }
-        });
-        parts.collect::<Vec<_>>().join("/")
+        without_names(self.path())
     }
 
     /// What is around it for sure, from the inside to the outside. Each is what a method such as
@@ -107,39 +109,10 @@ impl<'a> Endpoint<'a> {
     /// it by its own name.
     pub fn has_input(self, ty: &str) -> bool {
         self.run.check_name("has_input", ty);
-        let is_it = |param: Code<'a>| {
-            let Kind::Param {
-                ty: Some(whole), ..
-            } = *param.kind()
-            else {
-                return false;
-            };
-            let mut todo = vec![param.at(whole)];
-            while let Some(code) = todo.pop() {
-                if code.is_surely_named(ty) {
-                    return true;
-                }
-                match code.kind() {
-                    Kind::NamedType { types, .. }
-                        if matches!(
-                            code.name(),
-                            "Arc" | "Box" | "Extension" | "Rc" | "ReqData"
-                        ) =>
-                    {
-                        todo.extend(types.iter().map(|&node| code.at(node)));
-                    }
-                    Kind::Other {
-                        name: "tuple_type",
-                        children,
-                    } => todo.extend(children.iter().map(|&node| code.at(node))),
-                    _ => {}
-                }
-            }
-            false
-        };
-        let handlers = self.handlers();
-        let has_it = |handler: Code<'a>| handler.params().into_iter().any(is_it);
-        !handlers.is_empty() && handlers.into_iter().all(has_it)
+        let project = self.run.sources.project();
+        let has_it = |&handler: &Place| zeroday_flow::has_input(project, handler, ty);
+        let handlers = &self.found.code;
+        !handlers.is_empty() && handlers.iter().all(has_it)
     }
 
     /// The code that starts its server, such as `axum::serve(listener, app)`. If we do not find
@@ -157,6 +130,70 @@ impl<'a> Endpoint<'a> {
     }
 }
 
+/// See [`Endpoint::pattern`].
+fn without_names(path: &str) -> String {
+    let mut found = String::new();
+    let mut rest = path;
+    while let Some(first) = rest.chars().next() {
+        let is_start = found.is_empty() || found.ends_with('/');
+        let end = match first {
+            '{' | '<' => end_of_input(rest),
+            // `:id` and `*rest`, but not the `/*` for everything below an address. In poem, a
+            // `:id<[0-9]+>` can come with a rule.
+            ':' | '*' if is_start => rest.find(['/', '<']).or(Some(rest.len())),
+            _ => None,
+        };
+        let input = end.map_or("", |end| &rest[..end]);
+        match (first, input.len()) {
+            (_, 0 | 1) => found.push(first),
+            (':', _) => found.push_str("{}"),
+            ('*', _) => found.push_str("{*}"),
+            (_, len) => match without_name(&input[1..len - 1]) {
+                Some(inside) => found.extend(["{", &inside, "}"]),
+                None => found.push_str(input),
+            },
+        }
+        rest = &rest[input.len().max(first.len_utf8())..];
+    }
+    found
+}
+
+/// Where the bracket at the start of a text closes. There can be others inside, as in
+/// `{id:[0-9]{4}}`. `None` if it does not close.
+fn end_of_input(text: &str) -> Option<usize> {
+    let (open, close) = match text.starts_with('{') {
+        true => ('{', '}'),
+        false => ('<', '>'),
+    };
+    let mut depth = 0_usize;
+    let mut is_escaped = false;
+    for (at, letter) in text.char_indices() {
+        if letter == '\\' || is_escaped {
+            is_escaped = !is_escaped;
+        } else if letter == open {
+            depth += 1;
+        } else if letter == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at + letter.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// What is left of `*rest`, `path..` or `id:[0-9]+` without the name. `None` if there is no
+/// name in it, as in `{{`, which stands for a bracket in axum.
+fn without_name(input: &str) -> Option<String> {
+    let is_mark = |letter: char| matches!(letter, '*' | '+' | '?');
+    let is_name = |letter: char| letter.is_alphanumeric() || matches!(letter, '_' | '-');
+    let named = input.trim_start_matches(is_mark);
+    let rule = named.trim_start_matches(is_name);
+    let is_rule = matches!(rule, "" | "..") || rule.starts_with([':', '|']);
+    let marks = &input[..input.len() - named.len()];
+    is_rule.then(|| format!("{marks}{rule}"))
+}
+
 impl fmt::Display for Endpoint<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.method(), self.path())
@@ -166,5 +203,46 @@ impl fmt::Display for Endpoint<'_> {
 impl fmt::Debug for Endpoint<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self} at {:?}", self.code())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_names;
+
+    #[test]
+    fn a_pattern_only_leaves_out_the_names() {
+        for (path, expected) in [
+            ("/", "/"),
+            ("/users/{id}/edit", "/users/{}/edit"),
+            ("/users/:id/edit", "/users/{}/edit"),
+            ("/users/<user-id>/edit", "/users/{}/edit"),
+            ("/users/{}", "/users/{}"),
+            // The text around it is a part of the address.
+            ("/files/{name}.json", "/files/{}.json"),
+            ("/v{major}.{minor}", "/v{}.{}"),
+            ("/items/{id}:cancel", "/items/{}:cancel"),
+            ("/items:all", "/items:all"),
+            // The rules say which requests it is for.
+            ("/users/{id:[0-9]+}", "/users/{:[0-9]+}"),
+            ("/users/{id:[^/]+}/a", "/users/{:[^/]+}/a"),
+            ("/users/{id:[0-9]{4}}/a", "/users/{:[0-9]{4}}/a"),
+            (r"/users/{id:\{x}/a", r"/users/{:\{x}/a"),
+            ("/users/{id|[a-z]+}", "/users/{|[a-z]+}"),
+            ("/users/:id<[0-9]+>/a", "/users/{}<[0-9]+>/a"),
+            // More than one part.
+            ("/files/{*rest}", "/files/{*}"),
+            ("/files/*rest", "/files/{*}"),
+            ("/files/<path..>", "/files/{..}"),
+            // Everything below it, and what we do not know.
+            ("/files/*", "/files/*"),
+            ("{?}/a{?}/{id}", "{?}/a{?}/{}"),
+            // No input, or not a whole one.
+            ("/a/{{id}}", "/a/{{id}}"),
+            ("/a/{id", "/a/{id"),
+            ("/ä/{größe}/é", "/ä/{}/é"),
+        ] {
+            assert_eq!(without_names(path), expected, "{path}");
+        }
     }
 }

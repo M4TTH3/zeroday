@@ -8,10 +8,10 @@ use zeroday_ast::{FileId, Kind, NodeId, Place, Project, Tree};
 
 use crate::addresses::{self, UNKNOWN, join};
 use crate::chains::{Branch, Layer, List};
-use crate::handlers::{self, HttpMethod, Made, Mark, marks};
+use crate::handlers::{self, HttpMethod, Mark, marks};
 use crate::library::{self, RouterMethod, RouterPart};
 use crate::outside::{self, Way};
-use crate::routers::{Arrow, Goal, Walk};
+use crate::routers::{Arrow, Goal, RouterWalk};
 
 /// Something that answers the requests with one method at one address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +65,7 @@ struct Unclear {
 /// Finds the starts.
 struct Finder<'a> {
     project: &'a Project,
-    made: Made<'a>,
-    walk: Walk<'a>,
+    walk: RouterWalk<'a>,
     starts: Vec<Start>,
     unclear: Vec<Unclear>,
     /// The functions with an attribute such as `#[get("/a")]` that a router gets.
@@ -77,8 +76,7 @@ struct Finder<'a> {
 pub fn find_endpoints(project: &Project) -> Vec<Endpoint> {
     let mut finder = Finder {
         project,
-        made: Made::of(project),
-        walk: Walk::new(project),
+        walk: RouterWalk::new(project),
         starts: Vec::new(),
         unclear: Vec::new(),
         given: HashSet::new(),
@@ -148,15 +146,18 @@ impl Finder<'_> {
         let name = tree.kind(path).name().map_or("", |name| tree.text(name));
         let method = library::router_method(name);
         let is_verb = library::is_router(name) || library::can_get_a_handler(name);
-        let is_warp = matches!(name, "and_then" | "map" | "then");
+        let is_warp = library::maps_a_filter(name);
         let Some(&last) = args
             .last()
             .filter(|_| method.is_some() || is_verb || is_warp)
         else {
             return;
         };
+        if is_verb && self.is_own_method(call) {
+            return;
+        }
         let place = |node: NodeId| Place { node, ..call };
-        let found = handlers::in_call(self.project, &self.made, call.file, call.node);
+        let found = handlers::in_call(self.project, call.file, call.node);
         let takes_routers = method.is_some_and(|method| {
             !matches!(
                 method,
@@ -222,10 +223,7 @@ impl Finder<'_> {
         }
         match method {
             Some(RouterMethod::Adds) if library::is_router(name) => {
-                // An own type with a router in it can have a `get(id)` that sends a request.
-                let calls = self.project.calls();
-                let is_own = || !calls.sure_targets(self.project, call).is_empty();
-                let is_known = is_sure && !self.is_constant(place(last)) && !is_own();
+                let is_known = is_sure && !self.is_constant(place(last));
                 for mut start in starts.into_iter().filter(|_| is_known) {
                     start.at = place(last);
                     start.spot = Some(self.walk.start(call, false, start.input));
@@ -234,6 +232,14 @@ impl Finder<'_> {
             }
             _ => self.add_routers(&starts, call, args, method),
         }
+    }
+
+    /// Whether a call goes to a method of the project. An own type with a router in it can have a
+    /// `get(id)` that sends a request. If it adds to the router, we find that in there.
+    fn is_own_method(&self, call: Place) -> bool {
+        let targets = self.project.calls().sure_targets(self.project, call);
+        let is_method = |at: &Place| self.project.file(at.file).tree.is_method(at.node);
+        !targets.is_empty() && targets.iter().all(is_method)
     }
 
     /// The addresses that a method gives to what it adds, as in `route("/a", get(load))`.
@@ -388,7 +394,7 @@ impl Finder<'_> {
         for &node in args {
             let at = Place { file, node };
             let is_path = matches!(self.project.file(file).tree.kind(node), Kind::Path { .. });
-            let code = match handlers::read(self.project, &self.made, at) {
+            let code = match handlers::read(self.project, at) {
                 Some(handler) if is_path => handler.code,
                 _ => continue,
             };
@@ -513,7 +519,7 @@ impl Finder<'_> {
             && *receiver == node
         {
             match tree.text(*method) {
-                "and_then" | "map" | "then" => return true,
+                method if library::maps_a_filter(method) => return true,
                 "or" => return false,
                 _ => node = parent,
             }
@@ -540,7 +546,7 @@ impl Finder<'_> {
             {
                 match tree.text(*method) {
                     "or" => return false,
-                    "and_then" | "map" | "then" if *receiver == at.node => {
+                    method if library::maps_a_filter(method) && *receiver == at.node => {
                         is_used = true;
                         continue;
                     }

@@ -38,9 +38,9 @@ pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
         },
         Kind::Call { callee, .. } => {
             let names = file.names.globals(callee);
-            let is_end = |name: &String| {
+            let is_end = |name: &&String| {
                 matches!(
-                    &**name,
+                    &***name,
                     "libc::_exit"
                         | "libc::abort"
                         | "libc::exit"
@@ -51,7 +51,13 @@ pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
                         | "std::process::exit"
                 )
             };
-            let is_sure = !names.is_empty() && names.iter().all(is_end);
+            let end = names.iter().find(is_end);
+            // After `use axum::routing::*`, it can also be `axum::routing::std::process::exit`.
+            let is_same = |name: &String, end: &str| {
+                let before = name.strip_suffix(end);
+                before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
+            };
+            let is_sure = end.is_some_and(|end| names.iter().all(|name| is_same(name, end)));
             (is_sure || never_comes_back(project, at)).then_some((ExitKind::Panic, true))
         }
         Kind::MethodCall { .. } => never_comes_back(project, at).then_some((ExitKind::Panic, true)),

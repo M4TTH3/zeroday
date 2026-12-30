@@ -209,8 +209,10 @@ fn layers_with_a_login() {
             "use axum::{{Router, extract::*, routing::post, middleware::*}}; use tower::ServiceBuilder; pub struct Auth;
              impl Auth {{ pub fn new() -> Self {{ Auth }} pub fn optional() -> Self {{ Auth }} }}
              pub async fn auth(r: Request, next: Next) -> Response {{ next.run(r).await }} async fn log(r: Request, next: Next) -> Response {{ next.run(r).await }}
+             macro_rules! open {{ ($r:ident, $n:ident) => {{ if is_open(&$r) {{ return $n.run($r).await; }} }} }} macro_rules! say {{ ($r:ident) => {{ log(&$r) }} }}
              fn made() -> Auth {{ Auth::new() }} fn both() -> Stack {{ Stack::new(from_fn(auth), Auth) }}
-             async fn main() {{ let kept = Auth::new(); let layer = from_fn(auth); axum::serve(l, Router::new().route(\"/\", post(save)){layer}).await; }}"
+             async fn main() {{ let kept = Auth::new(); let layer = from_fn(auth);
+             let guard = from_fn(|r: Request, n: Next| async move {{ match r.uri().path() {{ \"/a\" => return n.run(r).await, _ => {{}} }} auth(r, n).await }}); axum::serve(l, Router::new().route(\"/\", post(save)){layer}).await; }}"
         );
         let is_behind = |cx: &ProjectCx| {
             let endpoint = cx.endpoints()[0];
@@ -224,6 +226,11 @@ fn layers_with_a_login() {
         ".layer(axum::middleware::from_fn(auth))",
         ".layer(from_fn_with_state(state, auth))",
         ".layer(from_fn(|r, next| auth(r, next)))",
+        ".layer(from_fn(|r: Request, n: Next| async move { auth(r, n).await }))",
+        ".layer(from_fn(move |r, n| { let state = state.clone(); async move { log(); auth(r, n).await } }))",
+        ".layer(from_fn(|r: Request, n: Next| async move { if is_bad(&r) { return Err(E); } auth(r, n).await }))",
+        ".layer(from_fn(|r: Request, n: Next| async move { let all = r.iter().map(|x| { return x; }); auth(r, n).await }))",
+        ".layer(from_fn(|r: Request, n: Next| async move { say!(r); auth(r, n).await }))",
         ".layer(from_extractor::<Auth>())",
         ".layer(from_extractor_with_state::<Auth, _>(state))",
         ".layer(Auth::new())",
@@ -251,6 +258,14 @@ fn layers_with_a_login() {
         ".layer(AddExtensionLayer::new(kept))",
         ".layer(from_fn_with_state(kept.clone(), log))",
         ".layer(from_fn_with_state(Auth::new(), log))",
+        // Some requests go past it.
+        ".layer(from_fn(|r: Request, n: Next| async move { if r.uri().path() == \"/a\" { return n.run(r).await; } auth(r, n).await }))",
+        ".layer(from_fn(|r: Request, n: Next| async move { let Some(u) = user(&r) else { return n.run(r).await }; auth(r, n).await }))",
+        ".layer(from_fn(|r: Request, n: Next| async move { match user(&r) { Some(_) => n.run(r).await, None => auth(r, n).await } }))",
+        ".layer(from_fn(|r: Request, n: Next| async move { 'a: { if ok(&r) { break 'a n.run(r).await; } auth(r, n).await } }))",
+        ".layer(from_fn(|r: Request, n: Next| { if ok(&r) { return n.run(r); } auth(r, n) }))",
+        ".layer(guard)",
+        ".layer(from_fn(|r: Request, n: Next| async move { open!(r, n); auth(r, n).await }))",
         // Not always.
         ".layer(lib::Unless::new(\"/x\", from_fn(auth)))",
         ".layer(from_fn(auth).unless(\"/x\"))",
@@ -305,6 +320,19 @@ fn no_address_is_used_twice() {
     ] {
         println!("{code}");
         let code = format!("{start} async fn main() {{ axum::serve(listener, {code}).await; }}");
+        check(UsedTwice).file("src/main.rs", &code).finds(count);
+    }
+    // Actix can tell the first two apart by the text around the name, and the next two by the rule.
+    for (count, one, other) in [
+        (0, "/f/{name}.json", "/f/{name}.xml"),
+        (0, "/u/{id:[0-9]+}", "/u/{name:[a-z]+}"),
+        (1, "/u/{id:[^/]+}/a", "/u/{name:[^/]+}/a"),
+        (1, "/v{x}", "/v{y}"),
+    ] {
+        let code = format!(
+            r#"use actix_web::{{App, HttpServer, web}}; async fn a() {{}} async fn b() {{}} fn main() {{
+                HttpServer::new(|| App::new().route("{one}", web::get().to(a)).route("{other}", web::get().to(b))); }}"#
+        );
         check(UsedTwice).file("src/main.rs", &code).finds(count);
     }
 }

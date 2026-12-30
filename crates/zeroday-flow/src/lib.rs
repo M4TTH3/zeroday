@@ -63,7 +63,7 @@ mod warp;
 mod ways;
 
 pub use addresses::UNKNOWN;
-pub use behind::is_behind;
+pub use behind::{has_input, is_behind};
 pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
 pub use handlers::HttpMethod;

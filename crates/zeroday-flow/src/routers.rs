@@ -2,7 +2,7 @@
 //!
 //! This goes from the inside to the outside. In `Router::new().nest("/api", users()).layer(auth)`,
 //! what `users` gives comes to the call of `nest`, which adds an address, and from there to
-//! the call of `layer`, which adds a layer. Each of these places is a [`Spot`], and an [`Arrow`]
+//! the call of `layer`, which adds a layer. Each of these places is a [`RouterSpot`], and an [`Arrow`]
 //! says what is added on the way to the next one.
 //!
 //! All routes in a router go the same way from there, so each spot is only looked at once.
@@ -11,6 +11,7 @@
 //! order counts here: a layer is only around the routes that are already there, and `nest` puts
 //! its address in front of the others.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -23,7 +24,7 @@ use crate::library::{self, Around, RouterMethod, RouterPart};
 
 /// A place in the code that has a router, or something that is in one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Spot {
+pub struct RouterSpot {
     /// The code.
     pub at: Place,
     /// How it has the router.
@@ -37,7 +38,7 @@ pub struct Spot {
     pub is_rest: bool,
     /// Whether it started in test code. Nothing else goes through test code.
     pub in_tests: bool,
-    /// The calls that it is in, see [`Walk::calls`].
+    /// The calls that it is in, see [`RouterWalk::calls`].
     calls: u32,
 }
 
@@ -84,14 +85,14 @@ pub enum Goal {
 }
 
 /// Finds the way that routers take.
-pub struct Walk<'a> {
+pub struct RouterWalk<'a> {
     project: &'a Project,
     /// What routers already have.
     pub chains: Chains,
     /// The lists of layers.
     pub lists: Lists,
-    spots: Vec<Spot>,
-    numbers: HashMap<Spot, u32>,
+    spots: Vec<RouterSpot>,
+    numbers: HashMap<RouterSpot, u32>,
     /// The code of all spots.
     seen: HashSet<Place>,
     /// The arrows from each spot, for those that were looked at.
@@ -104,7 +105,7 @@ pub struct Walk<'a> {
     variables: HashMap<Place, Rc<Uses>>,
     /// The names of fields, with their numbers.
     fields: HashMap<&'a str, u32>,
-    /// How often a variable had a value that gets to many uses, see [`Walk::enter_variable`].
+    /// How often a variable had a value that gets to many uses, see [`RouterWalk::enter_variable`].
     wide: HashMap<Place, usize>,
     /// Who calls each function, without and with the callers in test code.
     callers: HashMap<(Place, bool), Rc<[Place]>>,
@@ -117,6 +118,23 @@ struct Uses {
     all: Vec<NodeId>,
     /// Whether it gets another value somewhere.
     changes: bool,
+    /// Where each of them is in a function, for the functions that we needed so far.
+    places: RefCell<HashMap<NodeId, Rc<Places>>>,
+}
+
+impl Uses {
+    fn places_in(&self, root: NodeId, read: impl FnOnce() -> Places) -> Rc<Places> {
+        let mut places = self.places.borrow_mut();
+        Rc::clone(places.entry(root).or_insert_with(|| Rc::new(read())))
+    }
+}
+
+/// The uses of a variable by the piece of an [`Order`] that they are in.
+#[derive(Default)]
+struct Places {
+    in_piece: HashMap<NodeId, Vec<NodeId>>,
+    /// They are in another function, and that can run at any time.
+    always: Vec<NodeId>,
 }
 
 /// How many spots to look at. The largest projects have some 10,000.
@@ -125,9 +143,9 @@ const MAX_SPOTS: usize = 500_000;
 /// How many calls to remember on the way into functions.
 const MAX_CALLS: usize = 6;
 
-impl<'a> Walk<'a> {
+impl<'a> RouterWalk<'a> {
     pub fn new(project: &'a Project) -> Self {
-        Walk {
+        RouterWalk {
             project,
             chains: Chains::default(),
             lists: Lists::default(),
@@ -148,7 +166,7 @@ impl<'a> Walk<'a> {
     /// comes from. Gives the number of the spot.
     pub fn start(&mut self, at: Place, is_rest: bool, input: Option<Place>) -> u32 {
         let in_tests = self.project.file(at.file).is_test(at.node);
-        self.number(Spot {
+        self.number(RouterSpot {
             at,
             has: Has::It,
             field: None,
@@ -217,9 +235,9 @@ impl<'a> Walk<'a> {
     /// function, `argument` can already have an address and layers.
     fn out_of(
         &mut self,
-        spot: Spot,
+        spot: RouterSpot,
         function: Place,
-        to: Spot,
+        to: RouterSpot,
         argument: impl Fn(usize) -> Option<NodeId>,
     ) -> Vec<Arrow> {
         let tree = &self.project.file(function.file).tree;
@@ -234,7 +252,7 @@ impl<'a> Walk<'a> {
             _ => &[],
         };
         let number = params.iter().position(|&param| param == input.node);
-        let to = Spot { input: None, ..to };
+        let to = RouterSpot { input: None, ..to };
         let Some(node) = number.and_then(argument) else {
             let mut arrow = self.arrow(to);
             self.add_unknown(&mut arrow, input);
@@ -244,7 +262,7 @@ impl<'a> Walk<'a> {
         let chain = self.chains.read(self.project, &mut self.lists, at);
         let branches = chain.branches.iter().map(|branch| {
             let input = branch.input;
-            let mut arrow = self.arrow(Spot { input, ..to });
+            let mut arrow = self.arrow(RouterSpot { input, ..to });
             self.add_branch(&mut arrow, branch);
             arrow
         });
@@ -261,7 +279,7 @@ impl<'a> Walk<'a> {
         self.seen.contains(&at)
     }
 
-    fn number(&mut self, spot: Spot) -> u32 {
+    fn number(&mut self, spot: RouterSpot) -> u32 {
         self.seen.insert(spot.at);
         *self.numbers.entry(spot).or_insert_with(|| {
             self.spots.push(spot);
@@ -270,17 +288,17 @@ impl<'a> Walk<'a> {
     }
 
     /// An arrow that adds nothing.
-    fn arrow(&mut self, spot: Spot) -> Arrow {
+    fn arrow(&mut self, spot: RouterSpot) -> Arrow {
         Arrow::to(Goal::Spot(self.number(spot)))
     }
 
     /// The only way goes to this spot, and adds nothing.
-    fn only(&mut self, spot: Spot) -> Vec<Arrow> {
+    fn only(&mut self, spot: RouterSpot) -> Vec<Arrow> {
         vec![self.arrow(spot)]
     }
 
     /// Where the router goes from a spot.
-    fn next(&mut self, spot: Spot) -> Vec<Arrow> {
+    fn next(&mut self, spot: RouterSpot) -> Vec<Arrow> {
         let tree = self.tree(spot);
         let node = spot.at.node;
         let lost = vec![Arrow::to(Goal::Lost(spot.at))];
@@ -345,10 +363,10 @@ impl<'a> Walk<'a> {
             Kind::List { ref items } => self.enter_list(spot, parent, items),
             Kind::Field { name, .. } => match (spot.has, spot.field) {
                 (Has::Part(part), _) if tree.text(name) == part.to_string() => {
-                    self.only(Spot { has: Has::It, ..up })
+                    self.only(RouterSpot { has: Has::It, ..up })
                 }
                 (Has::It, Some(field)) => match self.field(tree.text(name)) == field {
-                    true => self.only(Spot { field: None, ..up }),
+                    true => self.only(RouterSpot { field: None, ..up }),
                     false => Vec::new(),
                 },
                 _ => lost,
@@ -357,10 +375,12 @@ impl<'a> Walk<'a> {
             Kind::Named { name, .. } if spot.has == Has::It && spot.field.is_none() => {
                 let field = Some(self.field(tree.text(name)));
                 match tree.node(parent).parent {
-                    Some(new) if matches!(tree.kind(new), Kind::New { .. }) => self.only(Spot {
-                        field,
-                        ..spot.at_node(new)
-                    }),
+                    Some(new) if matches!(tree.kind(new), Kind::New { .. }) => {
+                        self.only(RouterSpot {
+                            field,
+                            ..spot.at_node(new)
+                        })
+                    }
                     _ => lost,
                 }
             }
@@ -384,12 +404,12 @@ impl<'a> Walk<'a> {
         *self.fields.entry(name).or_insert(next)
     }
 
-    fn tree(&self, spot: Spot) -> &'a Tree {
+    fn tree(&self, spot: RouterSpot) -> &'a Tree {
         &self.project.file(spot.at.file).tree
     }
 
     /// A tuple such as `(router, docs)`, or a list with several routers.
-    fn enter_list(&mut self, spot: Spot, list: NodeId, items: &[NodeId]) -> Vec<Arrow> {
+    fn enter_list(&mut self, spot: RouterSpot, list: NodeId, items: &[NodeId]) -> Vec<Arrow> {
         let tree = self.tree(spot);
         let up = spot.at_node(list);
         let number = items.iter().position(|&item| item == spot.at.node);
@@ -398,11 +418,11 @@ impl<'a> Walk<'a> {
             Some(number) if is_tuple && spot.has == Has::It => Has::Part(number),
             _ => spot.has,
         };
-        self.only(Spot { has, ..up })
+        self.only(RouterSpot { has, ..up })
     }
 
     /// A line of its own, such as `config.service(load);`.
-    fn leave_line(&mut self, spot: Spot, block: NodeId) -> Vec<Arrow> {
+    fn leave_line(&mut self, spot: RouterSpot, block: NodeId) -> Vec<Arrow> {
         /// How many lines after it to look at.
         const MAX: usize = 50;
 
@@ -430,7 +450,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The variable in `routes.push(x)` or `add(&mut routes)` has the router now.
-    fn changed(&mut self, spot: Spot, code: NodeId) -> Vec<Arrow> {
+    fn changed(&mut self, spot: RouterSpot, code: NodeId) -> Vec<Arrow> {
         let file = self.project.file(spot.at.file);
         let mut node = code;
         let mut field = spot.field;
@@ -447,7 +467,7 @@ impl<'a> Walk<'a> {
             };
         };
         match variable {
-            Some(variable) => self.only(Spot {
+            Some(variable) => self.only(RouterSpot {
                 has: Has::Variable,
                 field,
                 ..spot.at_node(file.names.created_at(variable))
@@ -458,14 +478,14 @@ impl<'a> Walk<'a> {
 
     /// Whoever uses a changed variable gets the router. If it is an input such as
     /// `config: &mut ServiceConfig`, so does whoever calls the function.
-    fn leave_variable(&mut self, spot: Spot) -> Vec<Arrow> {
+    fn leave_variable(&mut self, spot: RouterSpot) -> Vec<Arrow> {
         let file = self.project.file(spot.at.file);
         let tree = &file.tree;
         let created = spot.at.node;
         let Some(variable) = file.names.variable(created) else {
             return Vec::new();
         };
-        let spot = Spot {
+        let spot = RouterSpot {
             has: Has::It,
             ..spot
         };
@@ -495,7 +515,7 @@ impl<'a> Walk<'a> {
         let number = params.iter().position(|&one| one == param).unwrap_or(0);
         if matches!(tree.kind(function), Kind::Closure { .. }) {
             // The router that `configure(|config| ..)` is called on has the address.
-            arrows.push(self.arrow(Spot {
+            arrows.push(self.arrow(RouterSpot {
                 has: Has::Adds,
                 input: None,
                 ..spot.at_node(function)
@@ -503,7 +523,7 @@ impl<'a> Walk<'a> {
             return arrows;
         }
         for (call, before) in self.callers(spot, function) {
-            let to = Spot {
+            let to = RouterSpot {
                 at: call,
                 calls: before,
                 ..spot
@@ -513,7 +533,7 @@ impl<'a> Walk<'a> {
                 tree.kind(call.node),
                 Kind::Call { .. } | Kind::MethodCall { .. }
             ) {
-                arrows.push(self.arrow(Spot {
+                arrows.push(self.arrow(RouterSpot {
                     has: Has::Adds,
                     input: None,
                     ..to
@@ -541,12 +561,12 @@ impl<'a> Walk<'a> {
     }
 
     /// What a function or closure gives goes to whoever calls it.
-    fn leave_function(&mut self, spot: Spot, function: NodeId) -> Vec<Arrow> {
+    fn leave_function(&mut self, spot: RouterSpot, function: NodeId) -> Vec<Arrow> {
         let file = self.project.file(spot.at.file);
         let here = spot.at_node(function);
         match file.tree.kind(function) {
             Kind::Closure { .. } => {
-                let to = Spot {
+                let to = RouterSpot {
                     has: Has::Makes,
                     ..here
                 };
@@ -557,7 +577,7 @@ impl<'a> Walk<'a> {
                     Some(Kind::MethodCall { method, .. })
                         if matches!(file.tree.text(*method), "map" | "pipe" | "then") =>
                     {
-                        self.only(Spot { input: None, ..to })
+                        self.only(RouterSpot { input: None, ..to })
                     }
                     _ => self.out_of(spot, here.at, to, |_| None),
                 };
@@ -582,7 +602,7 @@ impl<'a> Walk<'a> {
                 tree.kind(at.node),
                 Kind::Call { .. } | Kind::MethodCall { .. }
             );
-            let to = Spot {
+            let to = RouterSpot {
                 at,
                 has: if is_call { spot.has } else { Has::Makes },
                 calls,
@@ -596,7 +616,7 @@ impl<'a> Walk<'a> {
 
     /// Every call that a function can go back to, with the number of the calls around it.
     /// Also where it is only named, as in `configure(add)`.
-    fn callers(&mut self, spot: Spot, function: NodeId) -> Vec<(Place, u32)> {
+    fn callers(&mut self, spot: RouterSpot, function: NodeId) -> Vec<(Place, u32)> {
         if let Some(last) = (spot.calls as usize).checked_sub(1) {
             return vec![self.calls[last]];
         }
@@ -627,7 +647,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The number for the calls around a function that this call enters.
-    fn enter(&mut self, spot: Spot, call: Place) -> u32 {
+    fn enter(&mut self, spot: RouterSpot, call: Place) -> u32 {
         let mut depth = 0;
         let mut at = spot.calls;
         while let Some(last) = (at as usize).checked_sub(1) {
@@ -643,7 +663,12 @@ impl<'a> Walk<'a> {
     }
 
     /// Takes a value apart, as in `let (router, docs) = ..`. `from` is the line that does it.
-    fn enter_pattern(&mut self, spot: Spot, pattern: NodeId, from: Option<NodeId>) -> Vec<Arrow> {
+    fn enter_pattern(
+        &mut self,
+        spot: RouterSpot,
+        pattern: NodeId,
+        from: Option<NodeId>,
+    ) -> Vec<Arrow> {
         let file = self.project.file(spot.at.file);
         let tree = &file.tree;
         let mut spot = spot;
@@ -655,7 +680,7 @@ impl<'a> Walk<'a> {
                     let Some(variable) = file.names.variable(pattern) else {
                         return Vec::new();
                     };
-                    return self.enter_variable(Spot { has, ..spot }, variable, from);
+                    return self.enter_variable(RouterSpot { has, ..spot }, variable, from);
                 }
                 // `Ok(router)` and `Some(router)`.
                 Kind::Pattern {
@@ -702,7 +727,7 @@ impl<'a> Walk<'a> {
     /// Every place that can get the router out of a variable.
     fn enter_variable(
         &mut self,
-        spot: Spot,
+        spot: RouterSpot,
         variable: VariableId,
         from: Option<NodeId>,
     ) -> Vec<Arrow> {
@@ -720,12 +745,12 @@ impl<'a> Walk<'a> {
                     .is_some_and(|&count| count > MANY);
                 let reached = match is_wide {
                     true => Vec::new(),
-                    false => self.uses_after(spot, variable, &uses.all, from),
+                    false => self.uses_after(spot, variable, &uses, from),
                 };
                 if is_wide || reached.len() > MANY {
                     *self.wide.entry(created.at).or_default() += 1;
                     // Then we forget the order.
-                    return self.only(Spot {
+                    return self.only(RouterSpot {
                         has: Has::Variable,
                         ..created
                     });
@@ -742,7 +767,7 @@ impl<'a> Walk<'a> {
         arrows
     }
 
-    fn uses(&mut self, spot: Spot, variable: VariableId) -> Rc<Uses> {
+    fn uses(&mut self, spot: RouterSpot, variable: VariableId) -> Rc<Uses> {
         let file = self.project.file(spot.at.file);
         let tree = &file.tree;
         let created = Place {
@@ -753,6 +778,7 @@ impl<'a> Walk<'a> {
             let mut uses = Uses {
                 all: Vec::new(),
                 changes: false,
+                places: RefCell::default(),
             };
             for &node in file.names.uses_of(variable) {
                 if !matches!(tree.kind(node), Kind::Path { .. }) {
@@ -774,15 +800,15 @@ impl<'a> Walk<'a> {
     /// The uses that can come after a line, before the variable gets another value.
     fn uses_after(
         &mut self,
-        spot: Spot,
+        spot: RouterSpot,
         variable: VariableId,
-        uses: &[NodeId],
+        uses: &Uses,
         from: NodeId,
     ) -> Vec<NodeId> {
         let file = self.project.file(spot.at.file);
         let tree = &file.tree;
         let Some(root) = Order::root_of(tree, from) else {
-            return uses.to_vec();
+            return uses.all.clone();
         };
         let order = self.project.order_of(Place {
             node: root,
@@ -800,18 +826,29 @@ impl<'a> Walk<'a> {
             _ => false,
         };
         let Some(after) = order.after(tree, from, &is_new_value) else {
-            return uses.to_vec();
+            return uses.all.clone();
         };
-        let is_after = |node: &NodeId| match order.piece_of(tree, *node) {
-            Some(piece) => piece == root || after.nodes.binary_search(&piece).is_ok(),
-            // It is in another function, and that can run at any time.
-            None => true,
-        };
-        uses.iter().copied().filter(is_after).collect()
+        let places = uses.places_in(root, || {
+            let mut places = Places::default();
+            for &node in &uses.all {
+                match order.piece_of(tree, node).filter(|&piece| piece != root) {
+                    Some(piece) => places.in_piece.entry(piece).or_default().push(node),
+                    None => places.always.push(node),
+                }
+            }
+            places
+        });
+        // After `app = app.route(..)`, there is mostly one line until the next one. So this does
+        // not go through all uses again.
+        let reached = after.nodes.iter();
+        let reached = reached.filter_map(|piece| places.in_piece.get(piece));
+        let mut found: Vec<NodeId> = reached.flatten().chain(&places.always).copied().collect();
+        found.sort_unstable();
+        found
     }
 
     /// The router is in the input of a macro.
-    fn enter_macro(&mut self, spot: Spot, call: NodeId) -> Vec<Arrow> {
+    fn enter_macro(&mut self, spot: RouterSpot, call: NodeId) -> Vec<Arrow> {
         let file = self.project.file(spot.at.file);
         let up = spot.at_node(call);
         let path = file.tree.name_node(call);
@@ -828,7 +865,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The router is an input of one of the project's own functions.
-    fn enter_own(&mut self, spot: Spot, call: Place, input: usize) -> Option<Vec<Arrow>> {
+    fn enter_own(&mut self, spot: RouterSpot, call: Place, input: usize) -> Option<Vec<Arrow>> {
         let calls = self.project.calls();
         let mut functions = calls.sure_targets(self.project, call);
         if functions.is_empty() {
@@ -860,7 +897,7 @@ impl<'a> Walk<'a> {
                 });
             match pattern.filter(|_| body.is_some()) {
                 Some(pattern) => {
-                    let inside = Spot { at, calls, ..spot };
+                    let inside = RouterSpot { at, calls, ..spot };
                     arrows.extend(self.enter_pattern(inside, pattern, None));
                 }
                 None => arrows.push(Arrow::to(Goal::Lost(call))),
@@ -870,11 +907,11 @@ impl<'a> Walk<'a> {
     }
 
     /// The router is an input of a function, or the function itself.
-    fn enter_call(&mut self, spot: Spot, call: NodeId, args: &[NodeId]) -> Vec<Arrow> {
+    fn enter_call(&mut self, spot: RouterSpot, call: NodeId, args: &[NodeId]) -> Vec<Arrow> {
         let file = self.project.file(spot.at.file);
         let tree = &file.tree;
         let up = spot.at_node(call);
-        let given = Spot {
+        let given = RouterSpot {
             has: match spot.has {
                 Has::Part(_) => spot.has,
                 _ => Has::It,
@@ -932,7 +969,7 @@ impl<'a> Walk<'a> {
 
     /// We do not know what a function of a library does with a router, so it can put something
     /// around it.
-    fn maybe_around(&mut self, spot: Spot, code: Place) -> Vec<Arrow> {
+    fn maybe_around(&mut self, spot: RouterSpot, code: Place) -> Vec<Arrow> {
         let layer = Layer {
             at: code,
             is_sure: false,
@@ -945,7 +982,7 @@ impl<'a> Walk<'a> {
     }
 
     /// A method is called on the router, such as `router.layer(auth)`.
-    fn on_router(&mut self, spot: Spot, call: NodeId, args: &[NodeId]) -> Vec<Arrow> {
+    fn on_router(&mut self, spot: RouterSpot, call: NodeId, args: &[NodeId]) -> Vec<Arrow> {
         let tree = self.tree(spot);
         let up = spot.at_node(call);
         let name = tree.kind(call).name().map_or("", |name| tree.text(name));
@@ -956,7 +993,7 @@ impl<'a> Walk<'a> {
             return vec![Arrow::to(Goal::Server(up.at))];
         }
         if name == "split_for_parts" {
-            return self.only(Spot {
+            return self.only(RouterSpot {
                 has: Has::Part(0),
                 ..up
             });
@@ -1003,7 +1040,7 @@ impl<'a> Walk<'a> {
     /// The router is an input of a method, such as `app.nest("/api", router)`.
     fn enter_method(
         &mut self,
-        spot: Spot,
+        spot: RouterSpot,
         call: NodeId,
         receiver: NodeId,
         args: &[NodeId],
@@ -1024,7 +1061,7 @@ impl<'a> Walk<'a> {
         let place = |node: NodeId| Place { node, ..up.at };
         let method = library::router_method(name);
         let is_rest = spot.is_rest || method == Some(RouterMethod::Rest);
-        let given = Spot {
+        let given = RouterSpot {
             has: Has::It,
             is_rest,
             ..up
@@ -1080,7 +1117,7 @@ impl<'a> Walk<'a> {
                 let mut arrow = Arrow {
                     address: own.clone(),
                     drops_slash: method == Some(RouterMethod::Nest),
-                    ..self.arrow(Spot {
+                    ..self.arrow(RouterSpot {
                         input: branch.input,
                         ..given
                     })
@@ -1096,10 +1133,10 @@ impl<'a> Walk<'a> {
     }
 }
 
-impl Spot {
+impl RouterSpot {
     /// The same for other code in the file.
     fn at_node(self, node: NodeId) -> Self {
-        Spot {
+        RouterSpot {
             at: Place { node, ..self.at },
             ..self
         }

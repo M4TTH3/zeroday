@@ -6,9 +6,9 @@ use zeroday_flow::{Source, Taint};
 use crate::{Code, ProjectCx, Route, value_of};
 
 impl<'a> ProjectCx<'a> {
-    /// Every `a == b`, `a != b`, `a.eq(b)`, `a.ne(b)` and `list.contains(a)` where one side is
-    /// this data, or a part of it. This is how code asks whether something belongs to the
-    /// visitor:
+    /// Every `a == b`, `a != b`, `a.eq(b)`, `a.ne(b)`, `list.contains(a)` and `assert_eq!(a, b)`
+    /// where one side is this data, or a part of it. This is how code asks whether something
+    /// belongs to the visitor:
     ///
     /// ```
     /// use zeroday_sdk::{ProjectCx, Taint, any_of, call, input_of_type};
@@ -28,6 +28,22 @@ impl<'a> ProjectCx<'a> {
     ///
     /// If a function such as `check(&invoice, id)` compares its input, each of its callers has
     /// to give it the data. Otherwise a `check(&invoice, form.id)` would count too.
+    ///
+    /// It also has the calls of a function that only compares two of its inputs, such as
+    /// `same(invoice.owner, user.id)`, or an `owns(&invoice, &user)?` that gives
+    /// `Ok(invoice.owner == user.id)`.
+    ///
+    /// Some code asks for the owner in a way that we do not follow, so it is still reported:
+    ///
+    /// - `find(id).filter(|invoice| invoice.owner == user.id)`, and other closures that a
+    ///   library calls
+    /// - `owns(&request.invoice, &user)?`, as only a variable can be the whole invoice
+    /// - `let (owner, invoice) = find(id)`, where the owner is no part of the invoice
+    /// - `matches!(owns(&invoice, &user), Ok(true))` and a `match` with such a pattern, but a
+    ///   `match owns(&invoice, &user)?` with `true` is fine
+    /// - `let owner = invoice.owner.unwrap()`, but `let Some(owner) = invoice.owner` is fine
+    /// - a function with `return Ok(true)` before the comparison
+    /// - `debug_assert_eq!`, which is not in a release build
     ///
     /// The comparison has to say yes on each way to the sink. After
     /// `if invoice.owner != user.id && !user.is_admin { return; }` an admin gets there without
@@ -49,11 +65,52 @@ impl<'a> ProjectCx<'a> {
             self.run.note(|notes| notes.unused.extend(owned));
             return Vec::new();
         }
+        let helpers: Vec<_> = all.iter().flat_map(|&(code, _)| self.asked(code)).collect();
         let sides = all.iter().flat_map(|&(_, sides)| sides);
-        let reached = self.always_reached(data.into(), sides.collect());
+        let given = helpers.iter().flat_map(|helper| helper.given);
+        let reached = self.always_reached(data.into(), sides.chain(given).collect());
         let has_data = |sides: &[Code; 2]| sides.iter().any(|side| reached.contains(side));
         let compared = all.into_iter().filter(|(_, sides)| has_data(sides));
-        compared.map(|(code, _)| code).collect()
+        let mut found: Vec<Code> = compared.map(|(code, _)| code).collect();
+        // For `owns(&invoice, &user)`, the comparison in there says whether it is about the data.
+        let known: HashSet<Code> = found.iter().copied().collect();
+        let helpers = helpers.into_iter().filter(|helper| match helper.has_parts {
+            true => known.contains(&helper.comparison),
+            false => has_data(&helper.given),
+        });
+        found.extend(helpers.map(|helper| helper.call));
+        found
+    }
+
+    /// The calls that ask for exactly this comparison, as `same(invoice.owner, user.id)` does
+    /// after `fn same(a: u64, b: u64) -> bool { a == b }`.
+    fn asked(self, comparison: Code<'a>) -> Vec<Asked<'a>> {
+        let Some((function, inputs, is_wrapped)) = only_compares(comparison) else {
+            return Vec::new();
+        };
+        let has_parts = inputs.iter().any(|input| input.is_part);
+        // The flow already looks into a function that gives a plain yes or no.
+        if has_parts && !is_wrapped {
+            return Vec::new();
+        }
+        let calls = self.sure_callers(function).into_iter();
+        let asked = calls.filter_map(|call| {
+            let pairs = call.args_for(function);
+            let given = |input: &Input<'a>| {
+                let pair = pairs.iter().find(|(param, _)| *param == input.param);
+                let given = pair.map(|&(_, given)| given)?;
+                (!input.is_part || is_all_of_one(given)).then_some(given)
+            };
+            // The `ne` of a type says the opposite.
+            (call.name() != "ne").then_some(())?;
+            Some(Asked {
+                call,
+                comparison,
+                given: [given(&inputs[0])?, given(&inputs[1])?],
+                has_parts,
+            })
+        });
+        asked.collect()
     }
 
     /// The code that has the data whoever calls the function it is in.
@@ -127,6 +184,100 @@ impl<'a> ProjectCx<'a> {
     }
 }
 
+/// A call of a function that only compares its inputs.
+struct Asked<'a> {
+    call: Code<'a>,
+    /// The code in that function.
+    comparison: Code<'a>,
+    given: [Code<'a>; 2],
+    /// Whether it compares something like `invoice.owner`, and not the inputs themselves.
+    has_parts: bool,
+}
+
+/// An input that a function compares.
+struct Input<'a> {
+    param: Code<'a>,
+    /// Whether that is a field of it.
+    is_part: bool,
+}
+
+/// The function that some code is in, if a yes from it says that two inputs are the same, and it
+/// has no others. Then what it compares, and whether the answer is in an `Ok` or `Some`.
+fn only_compares<'a>(comparison: Code<'a>) -> Option<(Code<'a>, [Input<'a>; 2], bool)> {
+    let is_same = match comparison.kind() {
+        Kind::Binary { op, .. } => comparison.text_of(*op) == "==",
+        Kind::MethodCall { .. } => comparison.name() != "ne",
+        _ => false,
+    };
+    let function = comparison.function().filter(|_| is_same)?;
+    let params = function.params();
+    if params.len() != 2 || !matches!(function.kind(), Kind::Function { .. }) {
+        return None;
+    }
+    let [left, right] = sides(comparison)?;
+    let inputs = [input_in(left, &params)?, input_in(right, &params)?];
+    // `a == b && c` is only a yes if `a == b` is one.
+    let mut code = comparison;
+    let mut is_wrapped = false;
+    loop {
+        let around = code.parent()?;
+        match around.kind() {
+            _ if around == function => break,
+            Kind::Binary { op, .. } if !is_wrapped && around.text_of(*op) == "&&" => {}
+            Kind::Call { .. } if !is_wrapped && matches!(around.name(), "Ok" | "Some") => {
+                is_wrapped = true;
+            }
+            Kind::Block { value, .. } if value.map(|value| around.at(value)) == Some(code) => {}
+            _ => return None,
+        }
+        code = around;
+    }
+    let mut inside = function.inside();
+    let has_other = inside.any(|code| matches!(code.kind(), Kind::Return { .. }));
+    let is_apart = inputs[0].param != inputs[1].param;
+    (is_apart && !has_other).then_some((function, inputs, is_wrapped))
+}
+
+/// For `a` or `a.owner`, where `a` is an input that never changes.
+fn input_in<'a>(side: Code<'a>, params: &[Code<'a>]) -> Option<Input<'a>> {
+    let side = side.unwrapped();
+    let (of, is_part) = match side.kind() {
+        Kind::Field { of, .. } => (side.at(*of).unwrapped(), true),
+        _ => (side, false),
+    };
+    let param = of.created_by()?;
+    let is_plain = match *param.kind() {
+        Kind::Param { pattern, .. } => {
+            let pattern = param.at(pattern);
+            matches!(pattern.kind(), Kind::Binding { .. }) && !pattern.text().starts_with("mut ")
+        }
+        _ => false,
+    };
+    (is_plain && params.contains(&param)).then_some(Input { param, is_part })
+}
+
+/// Whether some code is a variable with a whole value. After `let invoice = order.invoice`, who
+/// has the `invoice` says nothing about the `order`.
+fn is_all_of_one(given: Code) -> bool {
+    let given = given.unwrapped();
+    let by = given
+        .created_by()
+        .filter(|_| matches!(given.kind(), Kind::Path { .. }));
+    by.is_some_and(|by| match *by.kind() {
+        Kind::Param { .. } => true,
+        Kind::Let {
+            pattern,
+            value: Some(value),
+            ..
+        } => {
+            let value = by.at(value).unwrapped();
+            matches!(by.at(pattern).kind(), Kind::Binding { .. })
+                && !matches!(value.kind(), Kind::Field { .. })
+        }
+        _ => false,
+    })
+}
+
 /// The input that brings the data into the function where a way ends. `None` if the data is from
 /// that function, or if something that it calls gave it.
 fn input_of<'a>(way: &Route<'a>) -> Option<Code<'a>> {
@@ -146,6 +297,9 @@ fn sides(code: Code<'_>) -> Option<[Code<'_>; 2]> {
             if matches!(code.name(), "contains" | "contains_key" | "eq" | "ne") =>
         {
             (*receiver, *args.first()?)
+        }
+        Kind::Macro { args, .. } if code.library_macro() == Some("assert_eq") => {
+            (*args.first()?, *args.get(1)?)
         }
         _ => return None,
     };

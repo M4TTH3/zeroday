@@ -693,11 +693,42 @@ fn addresses_that_we_do_not_know() {
                impl Gate { fn of(router: Router) -> Self { Self { list: Vec::new(), router } } fn route(mut self, path: &str, m: MethodRouter) -> Self { self.router = self.router.route(path, m); self } } fn b() {"#,
             &["GET /c save !", "POST /b save !"],
         ),
+        // Who gets no address does not get here.
+        (
+            r#"let app = Router::new().route(path(x), get(load)).route(other(x), get(save)).route(third(x), get(auth)); }
+               fn path(x: Option<u8>) -> &'static str { match x { Some(_) => "/a", None => panic!("no") } }
+               fn other(x: Option<u8>) -> &'static str { match x { Some(_) => "/b", None => std::process::exit(1) } }
+               fn third(x: Option<u8>) -> &'static str { if x.is_none() { stop() } else { "/c" } } fn stop() -> ! { loop {} } fn b() {"#,
+            &["GET /a load !", "GET /b save !", "GET /c auth !"],
+        ),
+        // One module has the function of a macro, and the other one does not.
+        (
+            r#"let app = Router::new().route("/a", get(first::open)).route("/b", get(third::open)); }
+               macro_rules! make { ($name:ident) => { pub async fn $name() {} pub async fn all() {} } }
+               mod first { make!(open); } mod third { pub fn other() {} } fn b() {"#,
+            &["GET /a first::open !", "GET /b third::open? !"],
+        ),
         // This `get` sends a request to the router.
         (
             r#"let api = Api { router: Router::new().route("/a", get(load)) }; api.get("/a", id); let app = api.router; }
                struct Api { router: Router } impl Api { fn get(&self, path: &str, id: Uuid) -> Answer { self.router.clone().oneshot(request(path, id)) } } fn b() {"#,
             &["GET /a load !"],
+        ),
+        (
+            r#"let a = Repo { r: Router::new().route("/x", get(load)) }; a.get("7", load); let app = a.r; }
+               struct Repo { r: Router } impl Repo { fn get(&self, id: &str, f: F) -> u8 { 1 } } fn b() {"#,
+            &["GET /x load !"],
+        ),
+        (
+            r#"let a = Repo { r: Router::new().route("/x", get(load)) }; Repo::get(&a, "7", load); let app = a.r; }
+               struct Repo { r: Router } impl Repo { fn get(&self, id: &str, f: F) -> u8 { 1 } } fn b() {"#,
+            &["GET /x load !"],
+        ),
+        // This one adds to it.
+        (
+            r#"let a = Repo { r: Router::new().route("/x", get(load)) }; let app = a.get("/y", save).r; }
+               struct Repo { r: Router } impl Repo { fn get<H>(mut self, n: &str, h: H) -> Self { self.r = self.r.route(n, get(h)); self } } fn b() {"#,
+            &["GET /x load !", "GET /y h? !"],
         ),
         // What is in a fallback looks at the whole address.
         (

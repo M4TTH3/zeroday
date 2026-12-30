@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
 
-use crate::handlers::{self, Made, attributes};
+use crate::handlers::{self, attributes};
 use crate::library;
 use crate::warp::WarpInputs;
 
@@ -45,10 +45,9 @@ impl Visitors {
             };
             file.tree.nodes().flat_map(look)
         });
-        let made = &Made::of(project);
         let handlers = files.par_iter().flat_map_iter(|&(id, file)| {
             let nodes = file.tree.nodes();
-            let handlers = nodes.flat_map(move |node| handlers::in_call(project, made, id, node));
+            let handlers = nodes.flat_map(move |node| handlers::in_call(project, id, node));
             handlers.flat_map(|handler| {
                 let code = handler.code.into_iter();
                 code.map(move |code| (code, handler.warp))

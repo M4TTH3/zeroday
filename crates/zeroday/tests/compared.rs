@@ -37,7 +37,13 @@ fn finds(count: usize, bodies: &[&str]) {
                  if invoice.owner != id {{ return Err(E); }}
                  Ok(())
              }}
-             fn show(user: User, id: u64) -> Result<(), E> {{ let invoice = find(id); {body} Ok(()) }}"
+             fn same(a: u64, b: u64) -> bool {{ a == b }}
+             fn first(a: u64, b: u64) -> bool {{ a == a }}
+             fn owns(invoice: &Invoice, user: &User) -> Result<bool, E> {{ Ok(invoice.owner == user.id) }}
+             async fn has(invoice: &Invoice, user: &User) -> Result<bool, E> {{ log(); Ok(invoice.owner == user.id && x()) }}
+             fn other(invoice: &Invoice, user: &User) -> Result<bool, E> {{ Ok(invoice.owner != user.id) }}
+             fn early(invoice: &Invoice, user: &User) -> Result<bool, E> {{ if x() {{ return Ok(true); }} Ok(invoice.owner == user.id) }}
+             async fn show(user: User, id: u64) -> Result<(), E> {{ let invoice = find(id); {body} Ok(()) }}"
         );
         check(InvoiceNeedsOwner)
             .file("src/lib.rs", &code)
@@ -60,6 +66,20 @@ fn a_comparison_with_the_visitor_is_a_check() {
             "if invoice.owner.eq(&user.id) { send(invoice); }",
             "if invoice.owner.ne(&user.id) { return Err(E); } send(invoice);",
             "if !invoice.owner.ne(&user.id) { send(invoice); }",
+            // The answer of a function is in an `Ok`, or it only gets the numbers.
+            "if !owns(&invoice, &user)? { return Err(E); } send(invoice);",
+            "if owns(&invoice, &user)? { send(invoice); }",
+            "if !has(&invoice, &user).await? { return Err(E); } send(invoice);",
+            "if !same(invoice.owner, user.id) { return Err(E); } send(invoice);",
+            // The owner is in a variable of its own.
+            "let owner = invoice.owner; if owner != user.id { return Err(E); } send(invoice);",
+            "let owner = invoice.owner.clone(); if owner != user.id { return Err(E); } send(invoice);",
+            "match invoice.owner { id if id == user.id => send(invoice), _ => {} }",
+            "let Invoice { owner, .. } = &invoice; if *owner != user.id { return Err(E); } send(invoice);",
+            "let Invoice { owner, is_paid } = invoice; if owner != user.id { return Err(E); } send(is_paid);",
+            // This stops by itself.
+            "assert_eq!(invoice.owner, user.id); send(invoice);",
+            "assert_eq!(user.id, invoice.owner, \"not {}\", id); send(invoice);",
         ],
     );
 }
@@ -76,6 +96,36 @@ fn another_comparison_is_none() {
             "if user.id == 0 { return Err(E); } send(invoice);",
             "check(&invoice, id)?; send(invoice);",
             "if invoice.owner.ne(&user.id) { send(invoice); }",
+            "if other(&invoice, &user)? { send(invoice); }",
+            "if early(&invoice, &user)? { send(invoice); }",
+            "if owns(&invoice, &user)? { return Err(E); } send(invoice);",
+            "if owns(&invoice, &user).is_ok() { send(invoice); }",
+            "owns(&invoice, &user)?; send(invoice);",
+            "if let Ok(is_mine) = owns(&invoice, &user) { log(is_mine); send(invoice); }",
+            "let is_mine = owns(&invoice, &user)?; send(invoice);",
+            "if owns(&invoice, &find(3))? { send(invoice); }",
+            "if same(invoice.owner, id) { send(invoice); }",
+            "if first(invoice.owner, user.id) { send(invoice); }",
+            "if same(user.id, id) { send(invoice); }",
+            // The owner is from another one.
+            "let owner = invoice.owner; let invoice = find(3); if owner != user.id { return Err(E); } send(invoice);",
+            "let mut invoice = invoice; let owner = invoice.owner; invoice = find(3); if owner != user.id { return Err(E); } send(invoice);",
+            "let mut owner = invoice.owner; owner = 3; if owner != user.id { return Err(E); } send(invoice);",
+            "let mut owner = invoice.owner; owner += 1; if owner != user.id { return Err(E); } send(invoice);",
+            "let mut owner = invoice.owner; owner.push(3); if owner != user.id { return Err(E); } send(invoice);",
+            "let mut owner = invoice.owner; let same = &mut owner; *same = 3; if owner != user.id { return Err(E); } send(invoice);",
+            "let mut owner = 3; if x() { owner = invoice.owner; } if owner != user.id { return Err(E); } send(invoice);",
+            "let mut owner = 3; for i in all() { if owner == user.id { send(find(1)); } owner = invoice.owner; }",
+            "let mut invoice = invoice; let owner = invoice.owner; reload(&mut invoice); if owner != user.id { return Err(E); } send(invoice);",
+            "let order = Order { invoice, id }; let owner = order.id.owner; if owner != user.id { return Err(E); } send(order);",
+            "let Invoice { owner, .. } = find(3); if owner != user.id { return Err(E); } send(invoice);",
+            "assert_eq!(invoice.owner, id); send(invoice);",
+            "assert_ne!(invoice.owner, user.id); send(invoice);",
+            "debug_assert_eq!(invoice.owner, user.id); send(invoice);",
+            "assert_eq!(user.id, 1, \"{}\", invoice.owner); send(invoice);",
+            // The docs say that we do not follow these.
+            "let Some(invoice) = Some(invoice).filter(|one| one.owner == user.id) else { return Err(E); }; send(invoice);",
+            "let request = Request { invoice }; if !owns(&request.invoice, &user)? { return Err(E); } send(request.invoice);",
             // An admin gets there without the comparison, and only the author of the rule knows
             // whether that is fine.
             "if invoice.owner != user.id && !user.is_admin { return Err(E); } send(invoice);",

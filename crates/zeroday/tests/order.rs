@@ -817,6 +817,10 @@ fn what_decides_about_some_code() {
         ("let mut ok = x.ok(); ok = y; if ok { a(); }", "ok"),
         ("if y { a(); }", "y"),
         ("let y = y; if y { a(); }", "y, y"),
+        // Another build does not have the first arm.
+        ("match x { #[cfg(unix)] _ if y => {} _ => a() }", ""),
+        ("match y { #[cfg(unix)] true => {} _ => a() }", ""),
+        ("match x { _ if y => {} _ => a() }", "not y"),
         // It says what a pattern is for.
         (
             "if let Some(z) = x.get() { a(); }",

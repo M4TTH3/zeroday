@@ -453,6 +453,26 @@ fn a_trusted_check_makes_a_value_safe() {
         ("check(&p.sort)?; sqlx::query(&p.sort);", 0),
         ("check(&p.sort).map_err(|_| x)?; sqlx::query(&p.sort);", 0),
         (
+            "check(&p.sort).wrap_err_with(|| x)?; sqlx::query(&p.sort);",
+            0,
+        ),
+        (
+            "check(&p.sort).inspect(|_| log()).context(x)?; sqlx::query(&p.sort);",
+            0,
+        ),
+        ("check(&p.sort).ok().ok_or(x)?; sqlx::query(&p.sort);", 0),
+        // We do not know yet that nothing goes on after this.
+        ("check(&p.sort).unwrap(); sqlx::query(&p.sort);", 1),
+        // It goes on without a yes.
+        (
+            "check(&p.sort).unwrap_or_default(); sqlx::query(&p.sort);",
+            1,
+        ),
+        (
+            "check(&p.sort).or_else(|_| other())?; sqlx::query(&p.sort);",
+            1,
+        ),
+        (
             "if check(&p.sort).is_err() { return; } sqlx::query(&p.sort);",
             0,
         ),

@@ -1,7 +1,7 @@
 //! Reads the addresses of a web server, such as `"/users/{id}"`, also if a constant or a
 //! `format!` has a part of it.
 
-use zeroday_ast::{FormatPart, Kind, Literal, NodeId, Place, Project, macro_name};
+use zeroday_ast::{FormatPart, Gives, Kind, Literal, NodeId, Place, Project, gives, macro_name};
 
 use crate::values::{last_value, value_of};
 
@@ -109,9 +109,7 @@ fn pieces(project: &Project, at: Place, call: Option<Place>) -> Option<Vec<Piece
             args,
             ..
         } => match (tree.text(*method), &args[..]) {
-            ("as_ref" | "as_str" | "clone" | "into" | "to_owned" | "to_string" | "to_str", []) => {
-                Some(vec![code(*receiver)])
-            }
+            (name, []) if gives(name) == Some(Gives::Same) => Some(vec![code(*receiver)]),
             ("concat", []) => match tree.kind(*receiver) {
                 Kind::List { items } => Some(all(items)),
                 _ => None,
@@ -193,7 +191,9 @@ fn given_by_caller(
     let Kind::Function { params, .. } = tree.kind(node) else {
         return None;
     };
-    let number = params.iter().position(|&one| one == param)?;
+    if !params.contains(&param) {
+        return None;
+    }
     let function = Place { node, ..at };
     let calls = project.calls();
     let is_it = |call: &Place| calls.sure_targets(project, *call).contains(&function);
@@ -204,12 +204,9 @@ fn given_by_caller(
         let only = callers.next().filter(|_| callers.next().is_none());
         only.copied()
     })?;
-    let node = match project.file(call.file).tree.kind(call.node) {
-        Kind::Call { args, .. } => *args.get(number)?,
-        Kind::MethodCall { args, .. } => *args.get(number.checked_sub(1)?)?,
-        _ => return None,
-    };
-    Some(Place { node, ..call })
+    let inputs = project.inputs_of_call(call, function);
+    let given = inputs.into_iter().find(|&(input, _)| input == param);
+    given.map(|(_, node)| Place { node, ..call })
 }
 
 /// Puts an address behind the one of the router around it. In `nest("/a", ..)` of axum, a

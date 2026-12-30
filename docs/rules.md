@@ -159,7 +159,7 @@ It knows axum with `utoipa-axum` and `aide`, actix, rocket and warp, and the usu
 | You want to know | Use |
 |---|---|
 | Which function or closure answers | `handlers()`. Empty if it is from a library |
-| The method and the address | `method()` and `path()`, such as `/api/users/{id}`. `pattern()` is `/api/users/{}`, to find two that are the same |
+| The method and the address | `method()` and `path()`, such as `/api/users/{id}`. `pattern()` is `/api/users/{}`, to find two that are the same. It only leaves out the names, so `/{id}.json` and `/{id}.xml` stay different |
 | Whether it has an input such as `user: User` | `has_input("crate::auth::User")`. It also counts in `Extension`, `ReqData`, `Arc`, `Box`, `Rc` and tuples. Not in others such as `Option<User>` or `Json<User>`, because that can be anybody |
 | Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")`. Not if it is only data, as in `Extension(auth)`, or if it can be left out, as in `auth.unless("/open")` |
 | Everything around it, such as a layer, a guard or the state | `layers()`, from the inside to the outside |

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Kind, NodeId, Place, Project, macro_name};
+use zeroday_ast::{Gives, Kind, NodeId, Place, Project, gives, macro_name};
 
 use crate::fields::Fields;
 
@@ -284,7 +284,7 @@ fn is_fixed(project: &Project, mut todo: Vec<Place>) -> bool {
                 args,
                 ..
             } if args.is_empty() => match file.tree.text(*method) {
-                "to_string" | "to_owned" | "into" | "as_str" => todo.push(place(receiver)),
+                name if gives(name) == Some(Gives::Same) => todo.push(place(receiver)),
                 _ => return false,
             },
             _ => return false,

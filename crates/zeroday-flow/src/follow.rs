@@ -154,6 +154,10 @@ pub struct Fact {
     marks: Marked<Var, TraceId>,
     /// Values that passed a check, such as `p.name`.
     safe: BTreeSet<(Var, String)>,
+    /// The variables that still have a part of another value, as after `let owner = file.owner`
+    /// and `let File { owner, name } = file`. Only if a rule has a
+    /// [`Taint::trusted_check_of_part`](crate::Taint::trusted_check_of_part).
+    parts: BTreeMap<Var, (Var, String)>,
     pub known: Constants,
 }
 
@@ -495,15 +499,16 @@ impl<'a> Follower<'a> {
         if fact.safe.is_empty() {
             return false;
         }
-        let Some((var, path)) = self.path_of(value) else {
-            return false;
+        let is_in = |(var, path): &(Var, String)| {
+            let of_var = fact.safe.range((*var, String::new())..);
+            let mut of_var = of_var.take_while(|(other, _)| other == var);
+            of_var.any(|(_, safe)| {
+                let rest = path.strip_prefix(safe.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(" ."))
+            })
         };
-        let of_var = fact.safe.range((var, String::new())..);
-        let mut of_var = of_var.take_while(|(other, _)| *other == var);
-        of_var.any(|(_, safe)| {
-            let rest = path.strip_prefix(safe.as_str());
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(" ."))
-        })
+        let path = self.path_of(value);
+        path.is_some_and(|path| is_in(&path) || fact.parts.get(&path.0).is_some_and(is_in))
     }
 
     /// The variable and field a value is, such as `p.name` for
@@ -575,6 +580,36 @@ impl<'a> Follower<'a> {
             {
                 self.path_of(call.args[0])
             }
+            _ => None,
+        }
+    }
+
+    /// The same, and also `file` for `owner` after `let owner = file.owner`.
+    fn paths_of_owners(&self, fact: &Fact, value: Value) -> Vec<(Var, String)> {
+        let path = self.path_of_owner(value);
+        // For `user.id`, that is the whole `user`, and not what the `user` is from.
+        let is_whole = self.path_of(value) == path;
+        let from = path.as_ref().filter(|_| is_whole);
+        let from = from.and_then(|(var, _)| fact.parts.get(var)).cloned();
+        path.into_iter().chain(from).collect()
+    }
+
+    /// For a variable with this value, what it is a part of, see [`Fact::parts`].
+    fn part_of(&self, value: Value) -> Option<(Var, String)> {
+        let Value::In(from, _, part) = value else {
+            return None;
+        };
+        let (var, path) = self.path_of(value)?;
+        // After `file.owner.clone()`, `part` is only about the copy.
+        let known = match self.graph.var(from).call {
+            Some(_) => 0,
+            None => path.matches(" . ").count(),
+        };
+        let is_clear = !part.is_vague() && !part.is_answer();
+        match part.parts().len().checked_sub(known) {
+            Some(0) if is_clear && path.contains(" . ") => Some((var, owner_of(&path).to_owned())),
+            // `let File { owner, .. } = file`
+            Some(1) if is_clear => Some((var, path)),
             _ => None,
         }
     }
@@ -851,6 +886,13 @@ impl<'a> Follower<'a> {
             self.mark_new(fact, id, call.to, mark, *stop, inside.as_ref());
         }
         self.change_inputs(fact, id, call, &came, given.stop, site);
+        // This one asks by itself, so there is no `if` for the answer.
+        if is_macro && !site.checked.is_empty() && self.name_of(id) == "assert_eq" {
+            let same = call.args.iter().take(2);
+            let same = same.flat_map(|&arg| self.paths_of_owners(fact, arg));
+            let same: Vec<_> = same.collect();
+            fact.safe.extend(same);
+        }
     }
 
     /// Marks what a call writes into its inputs, as in `read(&mut name)`.
@@ -876,6 +918,7 @@ impl<'a> Follower<'a> {
         let changes = call.changes.iter().map(|change| (change, came.is_open));
         for (change, is_open) in changes.chain(shared) {
             let (number, var, part) = (change.argument, change.var, change.part);
+            fact.parts.remove(&var);
             // Who knows what `mix(&mut name)` does to a name that was checked.
             if is_open || came.writable.contains(&number) || site.borrowed.contains(&number) {
                 no_longer_safe(fact, var);
@@ -1813,6 +1856,8 @@ fn is_bool(ty: &Type) -> bool {
 
 fn no_longer_safe(fact: &mut Fact, var: Var) {
     fact.safe.retain(|(other, _)| *other != var);
+    fact.parts
+        .retain(|part, (owner, _)| *part != var && *owner != var);
 }
 
 impl Analysis for Follower<'_> {
@@ -1846,6 +1891,12 @@ impl Analysis for Follower<'_> {
                 let known = handed.and_then(|&handed| self.given_by(fact, id, handed));
                 let marks = known.unwrap_or_else(|| self.read_all(fact, from));
                 self.clear(fact, *var);
+                if let [value] = from[..]
+                    && !matcher.taint.part_checks.is_empty()
+                {
+                    let part = self.part_of(value).filter(|(owner, _)| owner != var);
+                    fact.parts.extend(part.map(|part| (*var, part)));
+                }
                 // A value without a name is no step of its own.
                 let shown = graph.var(*var).is_named.then_some(stop);
                 self.mark(fact, id, (*var, Path::WHOLE), &marks, shown, None);
@@ -1873,6 +1924,8 @@ impl Analysis for Follower<'_> {
             }
             Action::Add(var, part, from) | Action::Replace(var, _, part, from) => {
                 let marks = self.read(fact, *from, false);
+                // After `owner += 1`, it is no longer the owner of the file.
+                fact.parts.remove(var);
                 if !marks.is_empty() {
                     no_longer_safe(fact, *var);
                 }
@@ -1907,10 +1960,13 @@ impl Analysis for Follower<'_> {
                 is_new |= self.put(into, var, mark, trace);
             }
         }
-        let before = into.safe.len();
+        let size = |fact: &Fact| fact.safe.len() + fact.parts.len();
+        let before = size(into);
         into.safe.retain(|safe| other.safe.contains(safe));
+        into.parts
+            .retain(|var, part| other.parts.get(var) == Some(part));
         let known = into.known.join(&other.known);
-        is_new || known || into.safe.len() != before
+        is_new || known || size(into) != before
     }
 
     fn enter(&mut self, fact: &mut Fact, block: usize) {
@@ -1918,7 +1974,7 @@ impl Analysis for Follower<'_> {
     }
 
     fn size(&self, fact: &Fact) -> usize {
-        fact.marks.len() + fact.safe.len() + fact.known.len()
+        fact.marks.len() + fact.safe.len() + fact.parts.len() + fact.known.len()
     }
 
     fn is_too_much(&self) -> bool {
@@ -1941,13 +1997,14 @@ impl Analysis for Follower<'_> {
             let site = &self.calls[&step];
             let checked = site.checked.iter();
             let checked = checked.filter(|checked| checked.answer == answer);
-            let checked = checked.filter_map(|checked| {
-                let arg = *call.args.get(checked.number)?;
+            let checked = checked.flat_map(|checked| {
+                let arg = call.args.get(checked.number).copied();
                 match checked.is_part {
-                    true => self.path_of_owner(arg),
-                    false => self.path_of(arg),
+                    true => arg.map_or_else(Vec::new, |arg| self.paths_of_owners(fact, arg)),
+                    false => arg.and_then(|arg| self.path_of(arg)).into_iter().collect(),
                 }
             });
+            let checked: Vec<_> = checked.collect();
             fact.safe.extend(checked);
             let text = call.args.first();
             let text = text.filter(|_| site.lets_through == Some(answer));

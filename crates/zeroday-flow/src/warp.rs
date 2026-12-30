@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 use zeroday_ast::{FileId, Kind, NodeId, Place, Project};
 
+use crate::library;
 use crate::values::last_value;
 
 /// Which inputs of a function that answers requests in warp come from a visitor.
@@ -53,8 +54,10 @@ pub fn inputs(project: &Project, id: FileId, call: NodeId) -> Option<WarpInputs>
         };
         match (file.tree.text(*method), &args[..]) {
             ("and", &[arg]) if !found.has_start => added.push(start_of(arg)),
-            ("and_then" | "map" | "then", &[arg]) if has_code(arg) => found.has_start = true,
-            ("and_then" | "map" | "then", _) => found.can_be_arc = true,
+            (name, &[arg]) if library::maps_a_filter(name) && has_code(arg) => {
+                found.has_start = true;
+            }
+            (name, _) if library::maps_a_filter(name) => found.can_be_arc = true,
             _ => {}
         }
     }
@@ -102,7 +105,7 @@ fn start_of(project: &Project, chain: Place, depth: usize, left: &Cell<usize>) -
     {
         let method = tree.text(*method);
         has_more |= matches!(method, "and" | "or");
-        has_value |= matches!(method, "and_then" | "map" | "then");
+        has_value |= library::maps_a_filter(method);
         node = *receiver;
     }
     let names = file.names.globals(tree.name_node(node));

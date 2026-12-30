@@ -13,7 +13,7 @@ use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tre
 use crate::addresses::{self, UNKNOWN, join};
 use crate::handlers::HttpMethod;
 use crate::library::{self, Around, RouterMethod, RouterPart};
-use crate::values::{all_values, is_nothing, value_of};
+use crate::values::{all_values, is_none, is_nothing, value_of};
 
 /// Something around a router, such as `auth` in `layer(auth)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -456,7 +456,12 @@ impl Needed {
             | Kind::Cast { value, .. } => here(&[value]),
             Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
                 let mut values = tree.last_values(at.node);
-                values.retain(|&value| value != at.node && !is_nothing(tree, value));
+                let is_empty = |node| {
+                    node == at.node
+                        || is_none(tree, node)
+                        || is_nothing(project, Place { node, ..at })
+                };
+                values.retain(|&value| !is_empty(value));
                 here(&values)
             }
             Kind::New {
@@ -485,7 +490,10 @@ impl Needed {
         let [function] = project.calls().sure_targets(project, at)[..] else {
             return None;
         };
-        let values = all_values(project, function);
+        // A `None` is no router.
+        let tree = &project.file(function.file).tree;
+        let mut values = all_values(project, function);
+        values.retain(|&value| !is_none(tree, value));
         let there = |node: NodeId| Place { node, ..function };
         (!values.is_empty()).then(|| Needed {
             values: values.into_iter().map(there).collect(),

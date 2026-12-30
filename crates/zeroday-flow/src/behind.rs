@@ -1,5 +1,5 @@
 //! Tells whether something around an endpoint is a certain function or type, such as
-//! `require_login` in `layer(from_fn(require_login))`.
+//! `require_login` in `layer(from_fn(require_login))`, or an input such as `user: User`.
 //!
 //! A wrong yes hides an open address, so what we do not know is a no. That is so for a method
 //! or function of a library that can leave the login out, as in `auth.unless("/open")`.
@@ -27,6 +27,40 @@ pub fn is_behind(project: &Project, layer: Place, wanted: &str) -> bool {
             return true;
         }
         inside(project, at, &mut todo);
+    }
+    false
+}
+
+/// Whether a function has an input with this type, such as `User`, so that nobody gets in without
+/// it. Also behind a reference, in a tuple and in an `Extension<User>`.
+pub fn has_input(project: &Project, function: Place, wanted: &str) -> bool {
+    let tree = &project.file(function.file).tree;
+    let (Kind::Function { params, .. } | Kind::Closure { params, .. }) = tree.kind(function.node)
+    else {
+        return false;
+    };
+    let types = params.iter().filter_map(|&param| match *tree.kind(param) {
+        Kind::Param { ty, .. } => ty,
+        _ => None,
+    });
+    let mut todo: Vec<NodeId> = types.collect();
+    while let Some(node) = todo.pop() {
+        let place = Place { node, ..function };
+        if project.is_surely_named(place, wanted) {
+            return true;
+        }
+        let kind = tree.kind(node);
+        let name = kind.name().map_or("", |name| tree.text(name));
+        match kind {
+            Kind::NamedType { types, .. } if library::only_holds_an_input(name) => {
+                todo.extend(types);
+            }
+            Kind::Other {
+                name: "tuple_type",
+                children,
+            } => todo.extend(children),
+            _ => {}
+        }
     }
     false
 }
@@ -98,10 +132,15 @@ fn inside(project: &Project, at: Place, todo: &mut Vec<Place>) {
         | Kind::Await { value }
         | Kind::OrReturn { value }
         | Kind::Block {
-            value: Some(value), ..
+            label: None,
+            value: Some(value),
+            ..
         } => todo.push(place(*value)),
-        // `from_fn(|request, next| require_login(request, next))`
-        Kind::Closure { body, .. } | Kind::Async { body } => todo.push(place(*body)),
+        // `from_fn(|request, next| require_login(request, next))`, but only if there is no
+        // `return next.run(request).await` in it.
+        Kind::Closure { .. } | Kind::Async { .. } => {
+            todo.extend(last_value(project, at).map(place));
+        }
         _ => {}
     }
 }

@@ -53,6 +53,21 @@ fn the_state_of_a_middleware() {
         )
     };
     each_has(1, &[&code("from_fn_with_state", "sink(app);")]);
+    // Another name for the type.
+    let renamed = |alias: &str| {
+        let code = code("from_fn_with_state", "sink(app);");
+        format!("{alias} {}", code.replace("app): State<App>", "app): St"))
+    };
+    each_has(
+        1,
+        &[
+            &renamed("type St = State<App>;"),
+            &renamed("type St = axum::extract::State<App>;"),
+            &renamed("type Other = State<App>; type St = Other;"),
+            &renamed("use axum::extract::State as St;"),
+        ],
+    );
+    each_has(0, &[&renamed("type St = Json<App>;")]);
     each_has(
         0,
         &[

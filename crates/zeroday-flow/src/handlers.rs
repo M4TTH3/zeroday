@@ -3,7 +3,6 @@
 //! It is given to a router, as in `get(load)`, or it has an attribute such as `#[get("/a")]`.
 //! `visitors` needs it for the inputs of that code, and `endpoints` for its address.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Tree};
@@ -115,107 +114,9 @@ impl fmt::Display for HttpMethod {
     }
 }
 
-/// The functions that a `macro_rules` of the project makes. We only see them where the macro
-/// is written, and not in the modules that use it.
-#[derive(Default)]
-pub struct Made<'a> {
-    /// The functions with a name, each with the macro that it is in.
-    functions: HashMap<&'a str, Vec<(&'a str, Place)>>,
-    /// Where each of those macros is used, once for each module.
-    uses: HashMap<&'a str, Vec<Place>>,
-    /// The names that these get, as in `save!(user)`, each with the macro and where that is. The
-    /// macro can have a `fn $name() {}`.
-    given: HashMap<&'a str, Vec<(&'a str, Place)>>,
-}
-
-impl<'a> Made<'a> {
-    /// Reads all macros.
-    pub fn of(project: &'a Project) -> Self {
-        let mut made = Made::default();
-        for (name, places) in project.all_macros() {
-            for &place in places {
-                let tree = &project.file(place.file).tree;
-                for node in tree.inside(place.node) {
-                    if let Kind::Function { name: function, .. } = tree.kind(node) {
-                        let functions = made.functions.entry(tree.text(*function)).or_default();
-                        functions.push((name, Place { node, ..place }));
-                        made.uses.entry(name).or_default();
-                    }
-                }
-            }
-        }
-        if made.uses.is_empty() {
-            return made;
-        }
-        for (id, file) in project.files() {
-            let mut modules = HashSet::new();
-            for node in file.tree.nodes() {
-                let Kind::Macro { path, args } = file.tree.kind(node) else {
-                    continue;
-                };
-                let name = file.tree.kind(*path).name();
-                let name = name.map_or("", |name| file.tree.text(name));
-                let Some(uses) = made.uses.get_mut(name) else {
-                    continue;
-                };
-                let at = Place { file: id, node };
-                if modules.insert((name, file.names.module_at(&file.tree, node))) {
-                    uses.push(at);
-                }
-                for &arg in args {
-                    if matches!(file.tree.kind(arg), Kind::Path { .. }) {
-                        let given = file.tree.text(file.tree.node(arg).span);
-                        made.given.entry(given).or_default().push((name, at));
-                    }
-                }
-            }
-        }
-        made
-    }
-
-    /// The functions that a name such as `generated::load` can be. If we do not find a macro
-    /// in that module, these are all with its last name.
-    fn with_name(&self, project: &Project, file: &File, path: NodeId) -> Vec<Place> {
-        let name = file.tree.kind(path).name();
-        let name = name.map_or("", |name| file.tree.text(name));
-        let all = self.functions.get(name).into_iter().flatten().copied();
-        let given = self.given.get(name).into_iter().flatten();
-        let with_input = given.flat_map(|&(from, _)| {
-            let functions = self.functions.iter();
-            let functions = functions.filter(|(name, _)| name.starts_with('$'));
-            let functions = functions.flat_map(|(_, all)| all).copied();
-            functions.filter(move |&(other, _)| other == from)
-        });
-        let mut all: Vec<(&str, Place)> = all.chain(with_input).collect();
-        all.sort_unstable();
-        all.dedup();
-        let names = file.names.globals(path);
-        if !names.is_empty() && !names.iter().any(|name| project.can_be_own(name)) {
-            return Vec::new();
-        }
-        let modules = names.iter().filter_map(|name| name.rsplit_once("::"));
-        let modules: Vec<&str> = modules.map(|(module, _)| module).collect();
-        let is_used_there = |(name, _): &&(&str, Place)| {
-            let uses = self.uses.get(name);
-            uses.into_iter()
-                .flatten()
-                .any(|&at| modules.iter().any(|module| project.is_in(at, module)))
-        };
-        let here: Vec<Place> = all
-            .iter()
-            .filter(is_used_there)
-            .map(|&(_, at)| at)
-            .collect();
-        match here.is_empty() {
-            true => all.iter().map(|&(_, at)| at).collect(),
-            false => here,
-        }
-    }
-}
-
 /// The functions and closures that a call gives to a server, such as `post(save)` or
 /// `warp::path("a").map(|name| name)`.
-pub fn in_call(project: &Project, made: &Made, id: FileId, call: NodeId) -> Vec<Handler> {
+pub fn in_call(project: &Project, id: FileId, call: NodeId) -> Vec<Handler> {
     let file = project.file(id);
     let tree = &file.tree;
     let (args, is_method): (&[NodeId], bool) = match tree.kind(call) {
@@ -225,10 +126,9 @@ pub fn in_call(project: &Project, made: &Made, id: FileId, call: NodeId) -> Vec<
     };
     let name = tree.kind(tree.name_node(call)).name();
     let name = name.map_or("", |name| tree.text(name));
-    let warp = match name {
-        "and_then" | "map" | "then" => warp::inputs(project, id, call),
-        _ => None,
-    };
+    let warp = library::maps_a_filter(name)
+        .then(|| warp::inputs(project, id, call))
+        .flatten();
     // `list.any(f)` is about a list.
     let is_router = library::is_router(name) && !(is_method && name == "any");
     let needs_mark = library::can_get_a_handler(name);
@@ -242,7 +142,7 @@ pub fn in_call(project: &Project, made: &Made, id: FileId, call: NodeId) -> Vec<
         args.len()
     };
     let handlers = args.iter().take(count).filter_map(|&at| {
-        let mut handler = read(project, made, Place { file: id, node: at })?;
+        let mut handler = read(project, Place { file: id, node: at })?;
         if needs_mark && !is_router {
             handler.code.retain(|&code| is_marked(project, code));
         }
@@ -261,7 +161,7 @@ fn is_marked(project: &Project, function: Place) -> bool {
 
 /// Finds the function or closure behind an argument. `None` if it cannot be one, such as a
 /// text.
-pub fn read(project: &Project, made: &Made, at: Place) -> Option<Handler> {
+pub fn read(project: &Project, at: Place) -> Option<Handler> {
     /// How many variables and functions to go through.
     const MAX: usize = 10;
 
@@ -302,7 +202,7 @@ pub fn read(project: &Project, made: &Made, at: Place) -> Option<Handler> {
             Kind::Path { .. } => match value_of(file, at.node) {
                 Some(value) => value,
                 None => {
-                    handler.code = functions(project, made, at);
+                    handler.code = functions(project, at);
                     break;
                 }
             },
@@ -323,7 +223,7 @@ pub fn read(project: &Project, made: &Made, at: Place) -> Option<Handler> {
 }
 
 /// The project's own functions that a path such as `users::load` stands for.
-fn functions(project: &Project, made: &Made, path: Place) -> Vec<Place> {
+fn functions(project: &Project, path: Place) -> Vec<Place> {
     let file = project.file(path.file);
     if file.names.variable(path.node).is_some() {
         return Vec::new();
@@ -341,10 +241,7 @@ fn functions(project: &Project, made: &Made, path: Place) -> Vec<Place> {
         .collect();
     found.sort_unstable();
     found.dedup();
-    match found.is_empty() {
-        true => made.with_name(project, file, path.node),
-        false => found,
-    }
+    found
 }
 
 /// The attributes of some code, and their last names.
