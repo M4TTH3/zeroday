@@ -150,7 +150,7 @@ impl<'a> Checks<'a> {
         for _ in 0..3 {
             let mut next = Vec::new();
             for callee in last {
-                let calls = cx.callers(callee).into_iter().filter_map(function);
+                let calls = cx.sure_callers(callee).into_iter().filter_map(function);
                 for caller in calls.filter(|&caller| caller != callee) {
                     callers.entry(callee).or_insert_with(Vec::new).push(caller);
                     callees.entry(caller).or_insert_with(Vec::new).push(callee);
@@ -460,7 +460,7 @@ impl<'a> Function<'a> {
         self.gets_ipv6 |= ["lookup_host", "to_socket_addrs"].contains(&name);
         match code.kind() {
             // Your own method with this name is one of the functions.
-            Kind::MethodCall { .. } if code.targets().is_empty() && is_of_address(code) => {
+            Kind::MethodCall { .. } if code.sure_targets().is_empty() && is_of_address(code) => {
                 let [is_4, is_6] = versions(code);
                 let mut add = |own: Own| {
                     self.knows.insert(own);

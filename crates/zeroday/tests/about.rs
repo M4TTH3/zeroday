@@ -895,9 +895,58 @@ fn a_call_is_written_in_a_library() {
         let calls = found(code, |cx| {
             cx.find(|code| {
                 let is_call = !matches!(code.kind(), Kind::Path { .. } | Kind::Import { .. });
-                is_call && code.is_written_in("std::fs")
+                is_call && code.is_from("std::fs")
             })
         });
         assert_eq!(calls.join(", "), expected, "{code}");
     }
+}
+
+/// `user.email` is the `email` of a `User`, however the code gets there.
+#[test]
+fn a_field_has_the_name_of_its_type() {
+    let types = "use std::{ops::Deref, sync::{Arc, Mutex}}; use lib::Other;
+        struct User { it: u8 } struct Pair(u8, u8); enum Way { One { it: u8 } }
+        struct App { user: Arc<User>, own: Holder, other: Other, more: Mutex<User> }
+        struct Holder(User); impl Deref for Holder { type Target = User; fn deref(&self) -> &User { &self.0 } }";
+    let names = |body: &str| {
+        let code =
+            format!("{types} fn f(app: &App, user: &User, pair: Pair, t: (u8, u8)) {{ {body}; }}");
+        let found = found(&code, |cx| {
+            // Not the one in the `Deref` above.
+            let mut fields = cx.find(|code| matches!(code.kind(), Kind::Field { .. }));
+            fields.retain(|field| {
+                !field.text().starts_with("self") && !field.full_names().is_empty()
+            });
+            // The first one is the whole `app.user.it`.
+            fields.truncate(1);
+            fields
+        });
+        found.join(" ")
+    };
+    for body in [
+        "user.it",
+        "app.user.it",
+        "app.own.it",
+        "app.more.lock().unwrap().it",
+    ] {
+        let code = format!("{types} fn f(app: &App, user: &User) {{ {body}; }}");
+        let is_it = |code: Code| {
+            let is_field = matches!(code.kind(), Kind::Field { .. });
+            assert!(!is_field || !code.is_named("crate::Pair::it"));
+            is_field && code.is_named("crate::User::it")
+        };
+        assert_eq!(found(&code, move |cx| cx.find(is_it)), [body], "{code}");
+    }
+    for (body, expected) in [
+        ("pair.1", "pair.1"),
+        ("app.other.it", "app.other.it"),
+        ("lib::make().it", ""),
+        ("t.0", ""),
+        ("user.no", ""),
+    ] {
+        assert_eq!(names(body), expected, "{body}");
+    }
+    let defined = found(types, |cx| cx.find(|code| code.is_named("crate::User::it")));
+    assert_eq!(defined, ["it: u8"]);
 }

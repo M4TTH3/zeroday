@@ -1,11 +1,12 @@
 //! Which argument of a call becomes which input of a function.
 
+use crate::std_types::operator;
 use crate::{Kind, NodeId, Place, Project};
 
 impl Project {
     /// The inputs of a function or closure, each with what a call gives for it. The `x` in
-    /// `x.save(1)` is the one for `self`. Empty if the numbers do not fit, as for a function
-    /// that is only passed on.
+    /// `x.save(1)` is the one for `self`, and so is the one in `x + 1`. Empty if the numbers do
+    /// not fit, as for a function that is only passed on.
     pub fn inputs_of_call(&self, call: Place, function: Place) -> Vec<(NodeId, NodeId)> {
         let tree = &self.file(call.file).tree;
         let given: Vec<NodeId> = match tree.kind(call.node) {
@@ -13,7 +14,10 @@ impl Project {
             Kind::MethodCall { receiver, args, .. } => {
                 std::iter::once(receiver).chain(args).copied().collect()
             }
-            _ => return Vec::new(),
+            _ => match operator(tree, call.node) {
+                Some((_, on, other)) => std::iter::once(on).chain(other).collect(),
+                None => return Vec::new(),
+            },
         };
         let tree = &self.file(function.file).tree;
         let (Kind::Function { params, .. } | Kind::Closure { params, .. }) =

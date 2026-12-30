@@ -1,6 +1,6 @@
 //! Checks in which order code can run. The code comes from the Rust reader.
 
-use zeroday_ast::{ExitKind, FileId, Kind, NodeId, Order, Place, Project, Tree};
+use zeroday_ast::{Answer, ExitKind, FileId, Kind, NodeId, Order, Place, Project, Tree};
 
 /// The first call or macro with this name.
 fn find(tree: &Tree, name: &str) -> NodeId {
@@ -89,6 +89,17 @@ fn what_comes_after() {
         ("a(); panic!(); b();", "panic | panic"),
         ("a(); bail!(\"no\"); b();", "bail | error"),
         ("a(); ensure!(b()); c();", "b ensure c | end error"),
+        ("a(); assert!(b()); c();", "b assert c | end panic"),
+        // The text is only made if it is needed.
+        (
+            "a(); assert_eq!(b(), 1, \"{}\", z()); c();",
+            "b assert_eq c | end",
+        ),
+        // A release build does not have it.
+        ("a(); debug_assert!(z()); b();", "debug_assert b | end"),
+        ("a(); todo!(); b();", "todo | panic"),
+        ("a(); unimplemented!(); b();", "unimplemented | panic"),
+        ("a(); unreachable!(); b();", "unreachable | panic"),
         ("a(); return Err(b()); c();", "b Err | error"),
         ("a(); Err(b())?; c();", "b Err | error"),
         ("a(); Err(b())", "b Err | error"),
@@ -102,10 +113,18 @@ fn what_comes_after() {
             "abort | panic",
         ),
         ("a(); use std::process::exit; exit(1); b();", "exit | panic"),
+        (
+            "a(); std::panic::resume_unwind(x); b();",
+            "resume_unwind | panic",
+        ),
         // Functions and macros of the project itself.
         ("a(); stop(); b();", "stop | panic"),
         ("a(); exit(1); b();", "exit b | end"),
         ("a(); own_bail!(); b();", "own_bail b | end"),
+        (
+            "macro_rules! leave { () => { return }; } a(); b();",
+            "b | end",
+        ),
         // Only one of the arms runs.
         ("match x { 1 => a(), _ => b() } c();", "c | end"),
         (
@@ -119,7 +138,9 @@ fn what_comes_after() {
         ),
         // What is on the right does not always run.
         ("a(); x && z(); b();", "b | end"),
+        ("a(); x || z(); b();", "b | end"),
         ("a(); z() && x; b();", "|"),
+        ("x[b()] = a();", "b | end"),
         (
             "let Some(y) = a() else { return b(); }; c();",
             "b c | end return",
@@ -136,15 +157,23 @@ fn what_comes_after() {
             "b a c | end",
         ),
         ("while b() { a(); } c();", "b a c | end"),
+        ("while true { b(); a(); break; } c();", "c | end"),
         ("for y in b() { a(); } c();", "a c | end"),
         ("a(); for y in x { z(); } b();", "b | end"),
         ("'o: loop { loop { a(); break 'o; } b(); } c();", "c | end"),
         ("'o: loop { b(); loop { a(); continue 'o; } c(); }", "b a |"),
         ("'o: { a(); if x { break 'o; } b(); } c();", "b c | end"),
+        ("loop { 'o: { a(); break; } b(); } c();", "c | end"),
         // These run later or never.
         ("a(); let f = || b(); c();", "c | end"),
         ("a(); spawn(async { b() }); fn g() { c(); }", "spawn | end"),
+        ("a(); static X: u8 = b(); c();", "c | end"),
         ("a(); #[cfg(unix)] z(); b();", "b | end"),
+        // Only one of them is compiled.
+        (
+            "#[cfg(unix)] { a(); } #[cfg(not(unix))] { b(); } c();",
+            "c | end",
+        ),
         // It waits for `b` and `d` at the same time.
         (
             "a(); select! { y = b() => c(), _ = d() => z() } e();",
@@ -185,8 +214,6 @@ fn what_comes_before() {
         ("while z() { a(); }", ""),
         ("for y in z() { a(); }", "a"),
         ("for y in x { z(); } a();", "(start)"),
-        ("x && z(); a();", "(start)"),
-        ("z() && a();", ""),
         ("a(z());", ""),
         ("return; a();", ""),
         // The name of a function runs nothing.
@@ -194,8 +221,89 @@ fn what_comes_before() {
         ("z; a();", "(start)"),
         ("select! { y = z() => a(), _ = d() => c() }", ""),
         ("select! { y = b() => a(), _ = z() => c() }", "(start) b"),
+        ("select! { _ = b() => z(), _ = c() => z() } a();", "select"),
     ] {
         assert_eq!(around_a(body)[1], expected, "{body}");
+    }
+}
+
+/// Whether `a()` only runs after `z()`.
+#[test]
+fn a_condition_has_two_answers() {
+    for (condition, if_true, if_false) in [
+        ("z()", true, true),
+        ("x && z()", true, false),
+        ("x || z()", false, true),
+        ("!(x && z())", false, true),
+        ("x && !z()", true, false),
+        ("!x || !z()", false, true),
+        ("(x || y) && z()", true, false),
+        ("x && z() || y && z()", true, false),
+        ("x && z() || y", false, false),
+        ("x && (y || z())", false, false),
+        ("let Some(y) = x && z(y)", true, false),
+        ("let Some(y) = z() && y", true, true),
+        ("matches!(x, Some(y) if z(y))", true, false),
+        ("!matches!(x, Some(y) if y && z(y))", false, true),
+        // Here it is a value like others.
+        ("{ let y = x && z(); y }", false, false),
+        ("check(x && z())", false, false),
+    ] {
+        let is_after = |body: String| !around_a(&body)[1].contains("(start)");
+        for (body, expected) in [
+            (format!("if {condition} {{ a(); }}"), if_true),
+            (format!("while {condition} {{ a(); }}"), if_true),
+            (
+                format!("match x {{ y if {condition} => a(), _ => b() }}"),
+                if_true,
+            ),
+            (format!("if {condition} {{}} else {{ a(); }}"), if_false),
+            (format!("if {condition} {{ return; }} a();"), if_false),
+            (format!("while {condition} {{}} a();"), if_false),
+            (
+                format!("match x {{ y if {condition} => {{}}, _ => a() }}"),
+                if_false,
+            ),
+        ] {
+            assert_eq!(is_after(body.clone()), expected, "{body}");
+        }
+        if !condition.contains("let ") {
+            for body in [
+                format!("assert!({condition}); a();"),
+                format!("ensure!({condition}, \"no\"); a();"),
+            ] {
+                assert_eq!(is_after(body.clone()), if_true, "{body}");
+            }
+        }
+    }
+}
+
+/// Whether `a()` only runs after `z()`, however this is compiled.
+#[test]
+fn pieces_with_a_cfg_belong_together() {
+    for (before, expected) in [
+        ("#[cfg(unix)] z();", false),
+        ("#[cfg(unix)] z(); #[cfg(not(unix))] z();", true),
+        ("#[cfg(not(unix))] { z(); } #[cfg(unix)] let y = z();", true),
+        ("#[cfg(unix)] z(); #[cfg(not(unix))] b();", false),
+        ("#[cfg(unix)] z(); #[cfg(windows)] z();", false),
+        (
+            "#[cfg(unix)] z(); #[cfg(windows)] z(); #[cfg(not(any(unix, windows)))] return;",
+            true,
+        ),
+        (
+            "#[cfg(feature = \"a\")] z(); #[cfg(not(feature = \"b\"))] z();",
+            false,
+        ),
+        // Nobody can say what this is.
+        ("#[cfg(unix)] z(); #[cfg_attr(windows, cfg(b))] z();", false),
+        ("match x { #[cfg(unix)] 1 => z(), _ => z() }", true),
+        ("match x { #[cfg(unix)] 1 => b(), _ => z() }", false),
+        ("cfg_if! { if #[cfg(unix)] { z(); } else { z(); } }", true),
+        ("cfg_if! { if #[cfg(unix)] { z(); } }", false),
+    ] {
+        let [_, back] = around_a(&format!("{before} a();"));
+        assert_eq!(!back.contains("(start)"), expected, "{before}");
     }
 }
 
@@ -293,5 +401,170 @@ fn a_lot_of_code_is_no_problem() {
         let order = Order::of(&project, Place { file, node });
         let ways = order.after(tree, find(tree, "a"), &|_| false).unwrap();
         assert!(ways.nodes.contains(&find(tree, "c")), "{one}");
+        // Without a limit, there would be millions of arrows.
+        assert!(order.len() < 5 * tree.size(), "{one} {}", order.len());
+    }
+}
+
+/// The answers that are needed to get to `a()`.
+fn needed_for_a(body: &str) -> String {
+    let (project, file) = project(format!("fn f(x: X) {{ {body} }}"));
+    let tree = &project.file(file).tree;
+    assert_eq!(tree.unread(), [], "{body}");
+    let node = function(tree);
+    let order = Order::of(&project, Place { file, node });
+    written(tree, &order.answers_for(tree, find(tree, "a")))
+}
+
+fn written(tree: &Tree, answers: &[Answer]) -> String {
+    let answers = answers.iter().map(|&Answer { question, is }| {
+        let no = if is { "" } else { "not " };
+        format!("{no}{}", tree.text(tree.node(question).span))
+    });
+    answers.collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn what_has_to_be_so() {
+    for (body, expected) in [
+        ("a();", ""),
+        ("if x { a(); }", "x"),
+        ("if x { b(); } else { a(); }", "not x"),
+        ("if x { b(); } a();", ""),
+        ("if x { return; } a();", "not x"),
+        ("if x { panic!(); } a();", "not x"),
+        ("if x { b()?; } a();", ""),
+        ("if x { a(); return; } b();", "x"),
+        ("if x { return; } if y { a(); }", "not x, y"),
+        ("if x { if y { return; } } a();", ""),
+        ("if x { return; } else { b(); } a();", "not x"),
+        ("if x {} else if y { a(); }", "not x, y"),
+        ("if a() { b(); }", ""),
+        // Parts of a condition.
+        ("if x && y { a(); }", "x, y"),
+        ("if x || y { a(); }", "x || y"),
+        ("if x && y { return; } a();", "not x && y"),
+        ("if x || y { return; } a();", "not x, not y"),
+        ("if !x { a(); }", "not x"),
+        ("if !(x || !y) { a(); }", "not x, y"),
+        ("if x && (y || z) { a(); }", "x, y || z"),
+        ("if x && a() {}", "x"),
+        ("if x || a() {}", "not x"),
+        ("let b = x && a();", "x"),
+        ("let b = x || a();", "not x"),
+        // Patterns.
+        ("if let Some(y) = x { a(); }", "let Some(y) = x"),
+        (
+            "let Some(y) = x else { return; }; a();",
+            "let Some(y) = x else { return; };",
+        ),
+        (
+            "let Some(y) = x else { a(); return; };",
+            "not let Some(y) = x else { a(); return; };",
+        ),
+        ("match x { 1 => a(), _ => {} }", "1"),
+        ("match x { 1 => {} 2 => a(), _ => {} }", "not 1, 2"),
+        ("match x { 1 => {} 2 => {} _ => a() }", "not 1, not 2"),
+        ("match x { 1 => {} y => a() }", "not 1"),
+        ("match x { 1 | 2 => return, _ => {} } a();", "not 1 | 2"),
+        ("match x { 1 => {} _ => {} } a();", ""),
+        ("match x { 1 if y => a(), _ => {} }", "1, y"),
+        ("match x { 1 if y => {} _ => a() }", ""),
+        ("match x { z if y => {} _ => a() }", "not y"),
+        ("match x { #[cfg(unix)] 1 => {} _ => a() }", ""),
+        // Checks that end the function.
+        ("b()?; a();", "b()?"),
+        ("b(a()?);", ""),
+        ("assert!(x); a();", "x"),
+        ("assert!(x && !y, \"no {}\", z); a();", "x, not y"),
+        ("assert!(x, \"{}\", a());", "not x"),
+        ("assert_eq!(x, 1); a();", "assert_eq!(x, 1)"),
+        ("ensure!(x, Error); a();", "x"),
+        ("debug_assert!(x); a();", ""),
+        // Loops.
+        ("while x { a(); }", "x"),
+        ("while x { b(); } a();", "not x"),
+        ("while x { if y { break; } } a();", ""),
+        ("loop { if x { break; } b(); } a();", "x"),
+        ("loop { if x { break; } a(); }", "not x"),
+        ("for y in x { if y { continue; } a(); }", "not y"),
+        ("for y in x { if y { return; } } a();", ""),
+        ("'o: { if x { break 'o; } a(); }", "not x"),
+        ("'o: { if x { break 'o; } b(); } a();", ""),
+        ("#[cfg(unix)] if x { return; } a();", ""),
+        ("while true { a(); }", ""),
+        // Two questions about the same code.
+        ("if b()? { a(); }", "b()?, b()?"),
+        ("if b()? { return; } a();", "b()?, not b()?"),
+        ("if let Some(y) = b()? { a(); }", "b()?, let Some(y) = b()?"),
+        ("if b()? && y { a(); }", "b()?, b()?, y"),
+        ("if b()? || y { a(); }", "b()?, b()? || y"),
+        ("if b(y?) { a(); }", "y?, b(y?)"),
+        // `matches!` is the same as a `match`.
+        ("if matches!(x, Some(_)) { a(); }", "Some(_)"),
+        ("if !matches!(x, Some(_)) { a(); }", "not Some(_)"),
+        ("if matches!(x, Some(z) if z) { a(); }", "Some(z), z"),
+        ("if matches!(x, z if z) { return; } a();", "not z"),
+        ("assert_matches!(x, Some(_)); a();", "Some(_)"),
+        // What `select!` waits for.
+        (
+            "select! { Some(y) = b() => a(), else => c() }",
+            "Some(y) = b()",
+        ),
+        // Never runs.
+        ("if x { return; a(); }", ""),
+    ] {
+        assert_eq!(needed_for_a(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn what_has_to_be_so_for_a_value() {
+    for (value, if_true, if_false) in [
+        ("x", "x", "not x"),
+        ("!x", "not x", "x"),
+        ("x && !y", "x, not y", "not x && !y"),
+        ("x || y", "x || y", "not x, not y"),
+        ("matches!(x, Some(_))", "Some(_)", "not Some(_)"),
+        ("x.ok()?", "x.ok()?", "not x.ok()?"),
+    ] {
+        let (project, file) = project(format!("fn f() {{ if z {{ let b = {value}; }} }}"));
+        let tree = &project.file(file).tree;
+        let node = function(tree);
+        let order = Order::of(&project, Place { file, node });
+        let of_let = |id| match *tree.kind(id) {
+            Kind::Let { value, .. } => value,
+            _ => None,
+        };
+        let node = tree.nodes().find_map(of_let).unwrap();
+        for (is, expected) in [(true, if_true), (false, if_false)] {
+            let answers = order.answers_if(tree, node, is);
+            assert_eq!(written(tree, &answers), format!("z, {expected}"), "{value}");
+        }
+    }
+}
+
+/// Written by somebody who wants us to be slow.
+#[test]
+fn a_lot_of_questions_are_no_problem() {
+    let count = 5_000;
+    for (before, one, after) in [
+        ("match x {", "1 if b() => {}, ", "_ => {} }"),
+        ("match x {", "1 => {}, ", "_ => {} }"),
+        ("loop {", "if b() { break; } ", "}"),
+        ("if x", " && b()", "{}"),
+        ("if x", " || b()", "{}"),
+        ("", "if b() { return; } ", ""),
+        ("", "if b() { b(); } else { b(); } ", ""),
+        ("", "while b() { b(); } ", ""),
+        ("", "b()?; ", ""),
+    ] {
+        let body = format!("a(); {before}{} {after} c();", one.repeat(count));
+        let (project, file) = project(format!("fn f(x: X) {{ {body} }}"));
+        let tree = &project.file(file).tree;
+        let node = function(tree);
+        let order = Order::of(&project, Place { file, node });
+        let answers = order.answers_for(tree, find(tree, "c"));
+        assert!(answers.len() <= count, "{one}");
     }
 }

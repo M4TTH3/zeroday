@@ -61,7 +61,7 @@ fn ways_with(code: &str, least: Certainty) -> Vec<String> {
             .at_least(least);
         let ways = walk.down_to(is_end);
         let from = ways.from(function(cx, "f"));
-        let first = ways.first_from(function(cx, "f"));
+        let first = ways.shortest_from(function(cx, "f"));
         let shortest = from.iter().map(|way| way.steps().len()).min();
         assert_eq!(first.map(|way| way.steps().len()), shortest);
         from.iter().map(shown).collect()
@@ -274,7 +274,10 @@ fn a_walk_can_start_in_a_part_of_a_function() {
         let found = lines(&code, |cx| {
             let ways = cx.walk().down_to(is_end);
             let one = cx.find(|code| matches!(code.kind(), Kind::Loop { .. }))[0];
-            assert_eq!(ways.first_from(one).is_some(), !ways.from(one).is_empty());
+            assert_eq!(
+                ways.shortest_from(one).is_some(),
+                !ways.from(one).is_empty()
+            );
             ways.from(one).iter().map(shown).collect()
         });
         assert_eq!(found, expected, "{code}");
@@ -361,19 +364,20 @@ fn a_macro_is_reached_too() {
         macro_rules! fail { ($x:expr) => { tracing::error!($x) }; () => {} }
         macro_rules! ask { () => { check() } } fn stop() { fail!(1); ask!(); } fn check() {}";
     for (from, name, reaches, surely) in [
-        ("page", "sqlx::query", true, false),
+        ("page", "sqlx::query", true, true),
         ("page", "sqlx::query!", true, true),
-        ("page", "query", true, false),
+        ("page", "query", true, true),
         ("page", "sqlx::other", false, false),
         ("page", "load!", false, false),
         ("page", "crate::load", true, true),
-        // The other rule of `fail` does nothing.
+        // The other arm of `fail` does nothing.
         ("stop", "tracing::error!", true, false),
-        ("stop", "crate::check", true, true),
+        // Only `reaches` looks into the project's own macros.
+        ("stop", "crate::check", true, false),
     ] {
         let found = lines(code, move |cx| {
             let from = function(cx, from);
-            let found = (cx.reaches(from, name), cx.surely_reaches(from, name));
+            let found = (cx.reaches(from, name), from.always_calls(name));
             vec![format!("{found:?}")]
         });
         assert_eq!(found, [format!("{:?}", (reaches, surely))], "{from} {name}");
@@ -401,7 +405,7 @@ fn a_long_chain_of_calls_is_no_problem() {
         let lengths = cx
             .functions()
             .into_iter()
-            .map(|one| ways.first_from(one).map_or(0, |way| way.steps().len()));
+            .map(|one| ways.shortest_from(one).map_or(0, |way| way.steps().len()));
         vec![lengths.max().unwrap().to_string()]
     });
     assert_eq!(found, [(count + 2).to_string()]);
@@ -454,10 +458,10 @@ fn a_call_gives_something_for_each_input() {
         let found = lines(&code, |cx| {
             let calls = function(cx, "f").inside();
             // The others are inside of it.
-            let is_own = |code: &Code| !code.targets().is_empty() && code.parent().is_some();
+            let is_own = |code: &Code| !code.sure_targets().is_empty() && code.parent().is_some();
             let call = calls.filter(is_own).max_by_key(|call| call.text().len());
             let call = call.unwrap();
-            let pairs = call.args_for(call.targets()[0]).into_iter();
+            let pairs = call.args_for(call.sure_targets()[0]).into_iter();
             let pairs = pairs.map(|(input, given)| format!("{} = {}", input.text(), given.text()));
             vec![pairs.collect::<Vec<_>>().join(", ")]
         });
@@ -480,7 +484,7 @@ impl Plugin for EachWay {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         for call in cx.find(|code| matches!(code.kind(), Kind::Call { .. })) {
             let ends = call
-                .targets()
+                .sure_targets()
                 .into_iter()
                 .filter(|target| target.name() == "end");
             for end in ends {
@@ -526,7 +530,7 @@ fn a_trait_can_reach_what_its_types_do() {
             let from = function(cx, "f");
             let found = (
                 cx.reaches(from, "sqlx::query"),
-                cx.surely_reaches(from, "sqlx::query"),
+                from.always_calls("sqlx::query"),
             );
             vec![format!("{found:?}")]
         });

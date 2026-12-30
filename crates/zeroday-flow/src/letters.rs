@@ -357,7 +357,7 @@ pub fn gives_all_letters(project: &Project, call: Place) -> bool {
     let calls = project.calls();
     library::gives_all_letters(method)
         && !calls.is_added(method)
-        && calls.definitions(project, call).is_empty()
+        && calls.sure_targets(project, call).is_empty()
 }
 
 /// Whether there are only letters or digits from one character to another.

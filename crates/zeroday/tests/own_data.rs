@@ -319,6 +319,9 @@ fn others_can_call_a_library() {
             (1, "pub fn f(a: &str) { log(a) }"),
             (0, "fn f(a: &str) { log(a) }"),
             (0, "pub(crate) fn f(a: &str) { log(a) }"),
+            (0, "mod a { pub fn f(a: &str) { log(a) } }"),
+            (1, "mod a { pub fn f(a: &str) { log(a) } } pub use a::f;"),
+            (1, "pub mod a { pub fn f(a: &str) { log(a) } }"),
             (0, "pub fn f(a: u32) { log(a) }"),
             (1, "pub fn f(a: &str) { g(a) } fn g(a: &str) { log(a) }"),
             (
@@ -542,7 +545,7 @@ fn all_of_a_value_can_get_lost() {
     fn taint(_: &ProjectCx) -> Taint {
         to_log().source(field("crate::User::email"))
     }
-    let own = "impl Display for User { fn fmt(&self, f: &mut F) -> R { x(f) } }";
+    let own = "impl Display for User { fn fmt(&self, f: &mut F) -> R { x(f, self) } }";
     let codes = [
         (1, "fn f(u: &User) { log(u.to_string()) }"),
         (1, "fn f(u: &User) { log(u.encode_to_vec()) }"),

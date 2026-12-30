@@ -1,0 +1,1002 @@
+//! Follows a router from where something is added to it to where the server starts.
+//!
+//! This goes from the inside to the outside. In `Router::new().nest("/api", users()).layer(auth)`,
+//! what `users` gives comes to the call of `nest`, which adds an address, and from there to
+//! the call of `layer`, which adds a layer. Each of these places is a [`Spot`], and an [`Arrow`]
+//! says what is added on the way to the next one.
+//!
+//! All routes in a router go the same way from there, so each spot is only looked at once.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use zeroday_ast::{Kind, NodeId, Order, Place, Project, Tree, VariableId, macro_name};
+
+use crate::addresses;
+use crate::chains::{Chains, Layer, List, Lists};
+use crate::handlers::attributes;
+use crate::library::{self, Around, RouterMethod, RouterPart};
+
+/// A place in the code that has a router, or something that is in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Spot {
+    /// The code.
+    pub at: Place,
+    /// How it has the router.
+    pub has: Has,
+    /// The number of the field that has it, as in `App { router }`. `None` if it is no struct.
+    field: Option<u32>,
+    /// Whether it only answers the addresses that are left, as in `fallback(missing)`.
+    pub is_rest: bool,
+    /// Whether it started in test code. Nothing else goes through test code.
+    pub in_tests: bool,
+    /// The calls that it is in, see [`Walk::calls`].
+    calls: u32,
+}
+
+/// How a place has a router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Has {
+    /// Its value is the router.
+    It,
+    /// Its value has several parts, and the one with this number is the router.
+    Part(u32),
+    /// It is a function that gives the router.
+    Makes,
+    /// It is a function that adds to the router that it gets, as in `configure(add)`.
+    Adds,
+    /// It is a variable that was changed, as in `routes.push(x);`.
+    Variable,
+}
+
+/// The way from one place to the next one.
+#[derive(Clone, Debug)]
+pub struct Arrow {
+    pub to: Goal,
+    /// The address that is put before the ones inside.
+    pub address: Option<String>,
+    /// Whether `/` means nothing behind this address.
+    pub drops_slash: bool,
+    /// What is put around it.
+    pub layers: List,
+}
+
+/// Where an arrow leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Goal {
+    /// The spot with this number.
+    Spot(u32),
+    /// The code that starts the server.
+    Server(Place),
+    /// We do not know what happens to the router after this place.
+    Lost(Place),
+    /// Only tests use the router after this place.
+    Tests(Place),
+}
+
+/// Finds the way that routers take.
+pub struct Walk<'a> {
+    project: &'a Project,
+    /// What routers already have.
+    pub chains: Chains,
+    /// The lists of layers.
+    pub lists: Lists,
+    spots: Vec<Spot>,
+    numbers: HashMap<Spot, u32>,
+    /// The code of all spots.
+    seen: HashSet<Place>,
+    /// The arrows from each spot, for those that were looked at.
+    arrows: Vec<Vec<Arrow>>,
+    /// The call through which a function was entered, and the number of the one before it.
+    /// What a function gives back only goes there. The first one has the number 1, and 0 is
+    /// for no call.
+    calls: Vec<(Place, u32)>,
+    call_numbers: HashMap<(Place, u32), u32>,
+    orders: HashMap<Place, Rc<Order>>,
+    variables: HashMap<Place, Rc<Uses>>,
+    /// The names of fields, with their numbers.
+    fields: HashMap<&'a str, u32>,
+    /// How often a variable had a value that gets to many uses, see [`Walk::enter_variable`].
+    wide: HashMap<Place, usize>,
+    /// Who calls each function, without and with the callers in test code.
+    callers: HashMap<(Place, bool), Rc<[Place]>>,
+}
+
+/// What is done with a variable.
+struct Uses {
+    /// The uses that can take the router to another place. Leaves out lines such as
+    /// `config.service(load);`, which only add to it.
+    all: Vec<NodeId>,
+    /// Whether it gets another value somewhere.
+    changes: bool,
+}
+
+/// How many spots to look at. The largest projects have some 10,000.
+const MAX_SPOTS: usize = 500_000;
+
+/// How many calls to remember on the way into functions.
+const MAX_CALLS: usize = 6;
+
+impl<'a> Walk<'a> {
+    pub fn new(project: &'a Project) -> Self {
+        Walk {
+            project,
+            chains: Chains::default(),
+            lists: Lists::default(),
+            spots: Vec::new(),
+            numbers: HashMap::new(),
+            seen: HashSet::new(),
+            arrows: Vec::new(),
+            calls: Vec::new(),
+            call_numbers: HashMap::new(),
+            orders: HashMap::new(),
+            variables: HashMap::new(),
+            fields: HashMap::new(),
+            wide: HashMap::new(),
+            callers: HashMap::new(),
+        }
+    }
+
+    /// Adds code whose value is something for a router. Gives the number of the spot.
+    pub fn start(&mut self, at: Place, is_rest: bool) -> u32 {
+        let in_tests = self.project.file(at.file).is_test(at.node);
+        self.number(Spot {
+            at,
+            has: Has::It,
+            field: None,
+            is_rest,
+            in_tests,
+            calls: 0,
+        })
+    }
+
+    /// Follows everything that was added, and gives the arrows from each spot.
+    pub fn run(&mut self) -> &[Vec<Arrow>] {
+        while let Some(&spot) = self.spots.get(self.arrows.len()) {
+            let arrows = match self.arrows.len() < MAX_SPOTS {
+                true => self.next(spot),
+                false => vec![Arrow::to(Goal::Lost(spot.at))],
+            };
+            self.arrows.push(arrows);
+        }
+        &self.arrows
+    }
+
+    /// Whether a router came through this code.
+    pub fn was_at(&self, at: Place) -> bool {
+        self.seen.contains(&at)
+    }
+
+    fn number(&mut self, spot: Spot) -> u32 {
+        self.seen.insert(spot.at);
+        *self.numbers.entry(spot).or_insert_with(|| {
+            self.spots.push(spot);
+            u32::try_from(self.spots.len() - 1).expect("there are fewer spots")
+        })
+    }
+
+    /// An arrow that adds nothing.
+    fn arrow(&mut self, spot: Spot) -> Arrow {
+        Arrow::to(Goal::Spot(self.number(spot)))
+    }
+
+    /// The only way goes to this spot, and adds nothing.
+    fn only(&mut self, spot: Spot) -> Vec<Arrow> {
+        vec![self.arrow(spot)]
+    }
+
+    /// Where the router goes from a spot.
+    fn next(&mut self, spot: Spot) -> Vec<Arrow> {
+        let tree = self.tree(spot);
+        let node = spot.at.node;
+        let lost = vec![Arrow::to(Goal::Lost(spot.at))];
+        if spot.has == Has::Variable {
+            return self.leave_variable(spot);
+        }
+        let Some(parent) = tree.node(node).parent else {
+            return lost;
+        };
+        let up = spot.at_node(parent);
+        match *tree.kind(parent) {
+            Kind::Block { value, .. } if value == Some(node) => self.only(up),
+            Kind::Block { .. } => self.leave_line(spot, parent),
+            Kind::If { condition, .. } if condition != node => self.only(up),
+            Kind::Match { on, ref arms } if on == node => {
+                let arms = arms.iter().filter_map(|&arm| match *tree.kind(arm) {
+                    Kind::Arm { pattern, .. } => Some(pattern),
+                    _ => None,
+                });
+                arms.flat_map(|pattern| self.enter_pattern(spot, pattern, None))
+                    .collect()
+            }
+            Kind::Match { .. }
+            | Kind::OrReturn { .. }
+            | Kind::Await { .. }
+            | Kind::Async { .. }
+            | Kind::Cast { .. }
+            | Kind::Borrow { mutable: true, .. }
+            | Kind::Unary { .. }
+            | Kind::Other { .. } => self.only(up),
+            // Looking at a router puts it nowhere. A list or function can still be used.
+            Kind::Borrow { .. } if matches!(spot.has, Has::It | Has::Part(_)) => Vec::new(),
+            Kind::Borrow { .. } => self.only(up),
+            Kind::Arm { body, .. } if body == node => self.only(up),
+            Kind::Let { pattern, .. } => self.enter_pattern(spot, pattern, Some(parent)),
+            Kind::LetCondition { pattern, .. } | Kind::For { pattern, .. } => {
+                self.enter_pattern(spot, pattern, None)
+            }
+            Kind::Assign { target, value, .. } if value == node => {
+                match self.project.file(spot.at.file).names.variable(target) {
+                    Some(variable) => self.enter_variable(spot, variable, Some(parent)),
+                    // `*router = ..`
+                    None => self.changed(spot, target),
+                }
+            }
+            Kind::Return { .. } => match Order::root_of(tree, parent) {
+                Some(root) => self.leave_function(spot, root),
+                None => lost,
+            },
+            Kind::Break { .. } => {
+                let mut around = tree.around(parent);
+                match around.find(|&id| matches!(tree.kind(id), Kind::Loop { .. })) {
+                    Some(node) => self.only(spot.at_node(node)),
+                    None => lost,
+                }
+            }
+            Kind::Function { .. } | Kind::Closure { .. } => self.leave_function(spot, parent),
+            Kind::List { ref items } => self.enter_list(spot, parent, items),
+            Kind::Field { name, .. } => match (spot.has, spot.field) {
+                (Has::Part(part), _) if tree.text(name) == part.to_string() => {
+                    self.only(Spot { has: Has::It, ..up })
+                }
+                (Has::It, Some(field)) => match self.field(tree.text(name)) == field {
+                    true => self.only(Spot { field: None, ..up }),
+                    false => Vec::new(),
+                },
+                _ => lost,
+            },
+            // `App { router }`
+            Kind::Named { name, .. } if spot.has == Has::It && spot.field.is_none() => {
+                let field = Some(self.field(tree.text(name)));
+                match tree.node(parent).parent {
+                    Some(new) if matches!(tree.kind(new), Kind::New { .. }) => self.only(Spot {
+                        field,
+                        ..spot.at_node(new)
+                    }),
+                    _ => lost,
+                }
+            }
+            // `App { name, ..app }`
+            Kind::New { base, .. } if base == Some(node) => self.only(up),
+            Kind::Macro { .. } => self.enter_macro(spot, parent),
+            Kind::Call { ref args, .. } => self.enter_call(spot, parent, args),
+            Kind::MethodCall {
+                receiver, ref args, ..
+            } if receiver == node => self.on_router(spot, parent, args),
+            Kind::MethodCall {
+                receiver, ref args, ..
+            } => self.enter_method(spot, parent, receiver, args),
+            _ => lost,
+        }
+    }
+
+    /// The number of a field with this name.
+    fn field(&mut self, name: &'a str) -> u32 {
+        let next = u32::try_from(self.fields.len()).expect("there are fewer fields");
+        *self.fields.entry(name).or_insert(next)
+    }
+
+    fn tree(&self, spot: Spot) -> &'a Tree {
+        &self.project.file(spot.at.file).tree
+    }
+
+    /// A tuple such as `(router, docs)`, or a list with several routers.
+    fn enter_list(&mut self, spot: Spot, list: NodeId, items: &[NodeId]) -> Vec<Arrow> {
+        let tree = self.tree(spot);
+        let up = spot.at_node(list);
+        let number = items.iter().position(|&item| item == spot.at.node);
+        let is_tuple = tree.text(tree.node(list).span).starts_with('(');
+        let has = match number.and_then(|number| u32::try_from(number).ok()) {
+            Some(number) if is_tuple && spot.has == Has::It => Has::Part(number),
+            _ => spot.has,
+        };
+        self.only(Spot { has, ..up })
+    }
+
+    /// A line of its own, such as `config.service(load);`.
+    fn leave_line(&mut self, spot: Spot, block: NodeId) -> Vec<Arrow> {
+        /// How many lines after it to look at.
+        const MAX: usize = 50;
+
+        let tree = self.tree(spot);
+        let node = spot.at.node;
+        let Kind::Block { body, value, .. } = tree.kind(block) else {
+            return Vec::new();
+        };
+        // In `{ #[cfg(a)] { one } #[cfg(not(a))] { other } }`, both are the value.
+        if tree.is_conditional(node) {
+            let place = body.partition_point(|&line| line < node);
+            let mut later = body[place..]
+                .iter()
+                .chain(value)
+                .filter(|&&line| line != node);
+            let is_last = later
+                .by_ref()
+                .take(MAX)
+                .all(|&line| tree.is_conditional(line));
+            if is_last && later.next().is_none() {
+                return self.only(spot.at_node(block));
+            }
+        }
+        self.changed(spot, node)
+    }
+
+    /// The variable in `routes.push(x)` or `add(&mut routes)` has the router now.
+    fn changed(&mut self, spot: Spot, code: NodeId) -> Vec<Arrow> {
+        let file = self.project.file(spot.at.file);
+        let mut node = code;
+        let mut field = spot.field;
+        let variable = loop {
+            node = match *file.tree.kind(node) {
+                Kind::MethodCall { receiver, .. } => receiver,
+                // `self.router = ..`
+                Kind::Field { of, name } if field.is_none() => {
+                    field = Some(self.field(file.tree.text(name)));
+                    of
+                }
+                Kind::Borrow { value, .. } | Kind::Unary { value, .. } => value,
+                _ => break file.names.variable(node),
+            };
+        };
+        match variable {
+            Some(variable) => self.only(Spot {
+                has: Has::Variable,
+                field,
+                ..spot.at_node(file.names.created_at(variable))
+            }),
+            None => vec![Arrow::to(Goal::Lost(spot.at))],
+        }
+    }
+
+    /// Whoever uses a changed variable gets the router. If it is an input such as
+    /// `config: &mut ServiceConfig`, so does whoever calls the function.
+    fn leave_variable(&mut self, spot: Spot) -> Vec<Arrow> {
+        let file = self.project.file(spot.at.file);
+        let tree = &file.tree;
+        let created = spot.at.node;
+        let Some(variable) = file.names.variable(created) else {
+            return Vec::new();
+        };
+        let spot = Spot {
+            has: Has::It,
+            ..spot
+        };
+        let parent = tree.node(created).parent;
+        // A closure has no types most of the time, as in `configure(|config| ..)`.
+        let is_lent = match (parent.map(|param| tree.kind(param)), tree.kind(created)) {
+            (Some(Kind::Param { mutable: true, .. }), _) => true,
+            (Some(Kind::Param { ty: None, .. }), Kind::Binding { mutable, .. }) => !mutable,
+            _ => false,
+        };
+        let mut arrows = Vec::new();
+        let Some(param) = parent.filter(|_| is_lent) else {
+            let uses = self.uses(spot, variable);
+            for &node in &uses.all {
+                arrows.push(self.arrow(spot.at_node(node)));
+            }
+            return arrows;
+        };
+        let function = tree.node(param).parent;
+        let Some(function) = function else {
+            return arrows;
+        };
+        let (Kind::Function { params, .. } | Kind::Closure { params, .. }) = tree.kind(function)
+        else {
+            return arrows;
+        };
+        let number = params.iter().position(|&one| one == param).unwrap_or(0);
+        if matches!(tree.kind(function), Kind::Closure { .. }) {
+            arrows.push(self.arrow(Spot {
+                has: Has::Adds,
+                ..spot.at_node(function)
+            }));
+            return arrows;
+        }
+        for (call, before) in self.callers(spot, function) {
+            let spot = Spot {
+                at: call,
+                calls: before,
+                ..spot
+            };
+            let tree = self.tree(spot);
+            let argument = match tree.kind(call.node) {
+                Kind::Call { args, .. } => args.get(number).copied(),
+                Kind::MethodCall { receiver, args, .. } => match number.checked_sub(1) {
+                    Some(number) => args.get(number).copied(),
+                    None => Some(*receiver),
+                },
+                _ => {
+                    arrows.push(self.arrow(Spot {
+                        has: Has::Adds,
+                        ..spot
+                    }));
+                    continue;
+                }
+            };
+            if let Some(argument) = argument {
+                arrows.extend(self.changed(spot, argument));
+            }
+        }
+        if arrows.is_empty() {
+            arrows.push(Arrow::to(Goal::Lost(spot.at_node(function).at)));
+        }
+        arrows
+    }
+
+    /// What a function or closure gives goes to whoever calls it.
+    fn leave_function(&mut self, spot: Spot, function: NodeId) -> Vec<Arrow> {
+        let file = self.project.file(spot.at.file);
+        let here = spot.at_node(function);
+        match file.tree.kind(function) {
+            Kind::Closure { .. } => {
+                return self.only(Spot {
+                    has: Has::Makes,
+                    ..here
+                });
+            }
+            Kind::Async { .. } => return self.only(here),
+            _ => {}
+        }
+        if attributes(file, function).any(|(_, name)| library::gives_to_a_server(name)) {
+            return vec![Arrow::to(Goal::Server(here.at))];
+        }
+        let callers = self.callers(spot, function);
+        if callers.is_empty() {
+            return vec![Arrow::to(match self.project.calls().callers(here.at) {
+                [] => Goal::Lost(here.at),
+                _ => Goal::Tests(here.at),
+            })];
+        }
+        let mut arrows = Vec::new();
+        for (at, calls) in callers {
+            let tree = &self.project.file(at.file).tree;
+            let is_call = matches!(
+                tree.kind(at.node),
+                Kind::Call { .. } | Kind::MethodCall { .. }
+            );
+            arrows.push(self.arrow(Spot {
+                at,
+                has: if is_call { spot.has } else { Has::Makes },
+                calls,
+                ..spot
+            }));
+        }
+        arrows
+    }
+
+    /// Every call that a function can go back to, with the number of the calls around it.
+    /// Also where it is only named, as in `configure(add)`.
+    fn callers(&mut self, spot: Spot, function: NodeId) -> Vec<(Place, u32)> {
+        if let Some(last) = (spot.calls as usize).checked_sub(1) {
+            return vec![self.calls[last]];
+        }
+        let function = Place {
+            node: function,
+            ..spot.at
+        };
+        let project = self.project;
+        let read = || {
+            let calls = project.calls();
+            let is_used = |at: &&Place| spot.in_tests || !project.file(at.file).is_test(at.node);
+            let all = calls.callers(function).iter();
+            let all = all.map(|caller| &caller.call).filter(is_used);
+            let mut all: Vec<Place> = all.copied().collect();
+            all.sort_unstable();
+            all.dedup();
+            // A method of another type can have the same name.
+            let is_sure = |at: &&Place| calls.sure_targets(project, **at).contains(&function);
+            let sure: Rc<[Place]> = all.iter().filter(is_sure).copied().collect();
+            if sure.is_empty() { all.into() } else { sure }
+        };
+        let callers = self.callers.entry((function, spot.in_tests));
+        callers
+            .or_insert_with(read)
+            .iter()
+            .map(|&at| (at, 0))
+            .collect()
+    }
+
+    /// The number for the calls around a function that this call enters.
+    fn enter(&mut self, spot: Spot, call: Place) -> u32 {
+        let mut depth = 0;
+        let mut at = spot.calls;
+        while let Some(last) = (at as usize).checked_sub(1) {
+            at = self.calls[last].1;
+            depth += 1;
+        }
+        // Then we forget them, and what comes back goes to every caller.
+        let before = if depth < MAX_CALLS { spot.calls } else { 0 };
+        *self.call_numbers.entry((call, before)).or_insert_with(|| {
+            self.calls.push((call, before));
+            u32::try_from(self.calls.len()).expect("there are fewer calls")
+        })
+    }
+
+    /// Takes a value apart, as in `let (router, docs) = ..`. `from` is the line that does it.
+    fn enter_pattern(&mut self, spot: Spot, pattern: NodeId, from: Option<NodeId>) -> Vec<Arrow> {
+        let file = self.project.file(spot.at.file);
+        let tree = &file.tree;
+        let mut spot = spot;
+        let mut has = spot.has;
+        let mut pattern = pattern;
+        loop {
+            match tree.kind(pattern) {
+                Kind::Binding { inner: None, .. } => {
+                    let Some(variable) = file.names.variable(pattern) else {
+                        return Vec::new();
+                    };
+                    return self.enter_variable(Spot { has, ..spot }, variable, from);
+                }
+                // `Ok(router)` and `Some(router)`.
+                Kind::Pattern {
+                    path: Some(path),
+                    parts,
+                } if parts.len() == 1 && !tree.text(tree.node(*path).span).ends_with("Err") => {
+                    pattern = parts[0];
+                }
+                // `let App { router, .. } = app`
+                Kind::Pattern {
+                    path: Some(_),
+                    parts,
+                } if spot.field.is_some() => {
+                    let part = parts.iter().find_map(|&part| match *tree.kind(part) {
+                        Kind::Named { name, value } => {
+                            (Some(self.field(tree.text(name))) == spot.field).then_some(value)
+                        }
+                        _ => None,
+                    });
+                    let Some(part) = part else {
+                        return Vec::new();
+                    };
+                    pattern = part;
+                    spot.field = None;
+                }
+                Kind::Pattern { path: None, parts } => {
+                    let Has::Part(part) = has else {
+                        return Vec::new();
+                    };
+                    let is_rest = |id: &NodeId| tree.text(tree.node(*id).span) == "..";
+                    let start = parts.iter().take(part as usize + 1);
+                    match parts.get(part as usize) {
+                        Some(&next) if !start.into_iter().any(is_rest) => pattern = next,
+                        _ => return vec![Arrow::to(Goal::Lost(spot.at))],
+                    }
+                    has = Has::It;
+                }
+                // `None`, `Err(e)` and the like have no router.
+                _ => return Vec::new(),
+            }
+        }
+    }
+
+    /// Every place that can get the router out of a variable.
+    fn enter_variable(
+        &mut self,
+        spot: Spot,
+        variable: VariableId,
+        from: Option<NodeId>,
+    ) -> Vec<Arrow> {
+        /// Hundreds of `if x { app = app.merge(y); }` in a row would need too many arrows.
+        const MANY: usize = 50;
+
+        let file = self.project.file(spot.at.file);
+        let created = spot.at_node(file.names.created_at(variable));
+        let uses = self.uses(spot, variable);
+        let reached = match from {
+            Some(from) if uses.changes => {
+                let is_wide = self
+                    .wide
+                    .get(&created.at)
+                    .is_some_and(|&count| count > MANY);
+                let reached = match is_wide {
+                    true => Vec::new(),
+                    false => self.uses_after(spot, variable, &uses.all, from),
+                };
+                if is_wide || reached.len() > MANY {
+                    *self.wide.entry(created.at).or_default() += 1;
+                    // Then we forget the order.
+                    return self.only(Spot {
+                        has: Has::Variable,
+                        ..created
+                    });
+                }
+                reached
+            }
+            _ => uses.all.clone(),
+        };
+        let nodes = reached.into_iter();
+        let mut arrows: Vec<Arrow> = nodes.map(|node| self.arrow(spot.at_node(node))).collect();
+        if arrows.is_empty() && from.is_some() {
+            arrows.push(Arrow::to(Goal::Lost(created.at)));
+        }
+        arrows
+    }
+
+    fn uses(&mut self, spot: Spot, variable: VariableId) -> Rc<Uses> {
+        let file = self.project.file(spot.at.file);
+        let tree = &file.tree;
+        let created = Place {
+            node: file.names.created_at(variable),
+            ..spot.at
+        };
+        let read = || {
+            let mut uses = Uses {
+                all: Vec::new(),
+                changes: false,
+            };
+            for &node in file.names.uses_of(variable) {
+                if !matches!(tree.kind(node), Kind::Path { .. }) {
+                    continue;
+                }
+                match tree.node(node).parent.map(|parent| tree.kind(parent)) {
+                    Some(Kind::Assign {
+                        target, op: None, ..
+                    }) if *target == node => uses.changes = true,
+                    _ if is_only_a_change(tree, node) => {}
+                    _ => uses.all.push(node),
+                }
+            }
+            Rc::new(uses)
+        };
+        Rc::clone(self.variables.entry(created).or_insert_with(read))
+    }
+
+    /// The uses that can come after a line, before the variable gets another value.
+    fn uses_after(
+        &mut self,
+        spot: Spot,
+        variable: VariableId,
+        uses: &[NodeId],
+        from: NodeId,
+    ) -> Vec<NodeId> {
+        let file = self.project.file(spot.at.file);
+        let tree = &file.tree;
+        let Some(root) = Order::root_of(tree, from) else {
+            return uses.to_vec();
+        };
+        let place = Place {
+            node: root,
+            ..spot.at
+        };
+        let read = || Rc::new(Order::of(self.project, place));
+        let order = Rc::clone(self.orders.entry(place).or_insert_with(read));
+        let is_new_value = |node: NodeId| match *tree.kind(node) {
+            Kind::Assign {
+                target, op: None, ..
+            } => {
+                // After `#[cfg(a)] let app = ..`, it is also the `app` from before.
+                let target = file.names.variable(target);
+                let mut all = std::iter::successors(target, |&one| file.names.otherwise(one));
+                all.any(|one| one == variable)
+            }
+            _ => false,
+        };
+        let Some(after) = order.after(tree, from, &is_new_value) else {
+            return uses.to_vec();
+        };
+        let is_after = |node: &NodeId| match order.piece_of(tree, *node) {
+            Some(piece) => piece == root || after.nodes.binary_search(&piece).is_ok(),
+            // It is in another function, and that can run at any time.
+            None => true,
+        };
+        uses.iter().copied().filter(is_after).collect()
+    }
+
+    /// The router is in the input of a macro.
+    fn enter_macro(&mut self, spot: Spot, call: NodeId) -> Vec<Arrow> {
+        let file = self.project.file(spot.at.file);
+        let up = spot.at_node(call);
+        let path = file.tree.name_node(call);
+        let name = file.tree.kind(path).name();
+        let name = name.map_or("", |name| file.tree.text(name));
+        match macro_name(self.project, file, path) {
+            Some("vec" | "smallvec" | "join" | "try_join" | "select") => self.only(up),
+            _ if library::lists_routes(name) => self.only(up),
+            Some("assert" | "assert_eq" | "debug" | "format" | "info" | "println" | "trace") => {
+                Vec::new()
+            }
+            _ => vec![Arrow::to(Goal::Lost(up.at))],
+        }
+    }
+
+    /// The router is an input of one of the project's own functions.
+    fn enter_own(&mut self, spot: Spot, call: Place, input: usize) -> Option<Vec<Arrow>> {
+        let calls = self.project.calls();
+        let mut functions = calls.sure_targets(self.project, call);
+        if functions.is_empty() {
+            // `impl Protect for Router` adds a method to the type of a library.
+            let tree = &self.project.file(call.file).tree;
+            let name = tree
+                .kind(call.node)
+                .name()
+                .map_or("", |name| tree.text(name));
+            match calls.with_last_name(name) {
+                [only] if calls.is_added(name) && library::router_method(name).is_none() => {
+                    functions.push(*only);
+                }
+                _ => return None,
+            }
+        }
+        let calls = self.enter(spot, call);
+        let mut arrows = Vec::new();
+        for at in functions {
+            let tree = &self.project.file(at.file).tree;
+            let Kind::Function { params, body, .. } = tree.kind(at.node) else {
+                continue;
+            };
+            let pattern = params
+                .get(input)
+                .and_then(|&param| match *tree.kind(param) {
+                    Kind::Param { pattern, .. } => Some(pattern),
+                    _ => None,
+                });
+            match pattern.filter(|_| body.is_some()) {
+                Some(pattern) => {
+                    let inside = Spot { at, calls, ..spot };
+                    arrows.extend(self.enter_pattern(inside, pattern, None));
+                }
+                None => arrows.push(Arrow::to(Goal::Lost(call))),
+            }
+        }
+        Some(arrows)
+    }
+
+    /// The router is an input of a function, or the function itself.
+    fn enter_call(&mut self, spot: Spot, call: NodeId, args: &[NodeId]) -> Vec<Arrow> {
+        let file = self.project.file(spot.at.file);
+        let tree = &file.tree;
+        let up = spot.at_node(call);
+        let given = Spot {
+            has: match spot.has {
+                Has::Part(_) => spot.has,
+                _ => Has::It,
+            },
+            ..up
+        };
+        let Some(input) = args.iter().position(|&arg| arg == spot.at.node) else {
+            // `make()`, where `make` is a closure.
+            return match (spot.has, args) {
+                (Has::Adds, &[arg]) => self.changed(up, arg),
+                _ => self.only(given),
+            };
+        };
+        if let Some(arrows) = self.enter_own(spot, up.at, input) {
+            return arrows;
+        }
+        let path = tree.name_node(call);
+        let name = tree.kind(path).name().map_or("", |name| tree.text(name));
+        if name == "drop" {
+            return Vec::new();
+        }
+        let names = file.names.globals(path);
+        let is_server = library::starts_a_server(name)
+            || names.iter().any(|name| name.ends_with("HttpServer::new"));
+        if is_server {
+            return vec![Arrow::to(Goal::Server(up.at))];
+        }
+        // After `use axum::routing::*`, a name can be from there too.
+        let is_kept = matches!(name, "Ok" | "Some")
+            || library::router_method(name) == Some(RouterMethod::Keeps)
+            || matches!(name, "from" | "new" | "pin" | "ready" | "take")
+                && (names.is_empty() || names.iter().any(|name| !Self::is_around(name)));
+        let is_part = names
+            .iter()
+            .any(|name| library::router_part(name) != RouterPart::Other);
+        if is_kept || is_part || matches!(spot.has, Has::Makes | Has::Adds) {
+            return self.only(given);
+        }
+        if spot.field.is_some() {
+            return vec![Arrow::to(Goal::Lost(up.at))];
+        }
+        self.maybe_around(given, up.at)
+    }
+
+    /// Whether a function such as `NormalizePath::new` can put something around a router.
+    /// `Arc::new` and others from the standard library do not.
+    fn is_around(function: &str) -> bool {
+        let package = function.split("::").next().unwrap_or_default();
+        let owner = function.rsplit("::").nth(1).unwrap_or_default();
+        !matches!(
+            package,
+            "alloc" | "core" | "once_cell" | "parking_lot" | "std" | "tokio"
+        ) && !matches!(owner, "" | "Router" | "Service")
+    }
+
+    /// We do not know what a function of a library does with a router, so it can put something
+    /// around it.
+    fn maybe_around(&mut self, spot: Spot, code: Place) -> Vec<Arrow> {
+        let layer = Layer {
+            at: code,
+            is_sure: false,
+        };
+        let layers = self.lists.add(layer, 0);
+        vec![Arrow {
+            layers,
+            ..self.arrow(spot)
+        }]
+    }
+
+    /// A method is called on the router, such as `router.layer(auth)`.
+    fn on_router(&mut self, spot: Spot, call: NodeId, args: &[NodeId]) -> Vec<Arrow> {
+        let tree = self.tree(spot);
+        let up = spot.at_node(call);
+        let name = tree.kind(call).name().map_or("", |name| tree.text(name));
+        if let Some(arrows) = self.enter_own(spot, up.at, 0) {
+            return arrows;
+        }
+        if library::starts_a_server(name) {
+            return vec![Arrow::to(Goal::Server(up.at))];
+        }
+        if name == "split_for_parts" {
+            return self.only(Spot {
+                has: Has::Part(0),
+                ..up
+            });
+        }
+        let closure = args.iter().find_map(|&arg| match tree.kind(arg) {
+            Kind::Closure { params, .. } => Some(params),
+            _ => None,
+        });
+        let method = library::router_method(name);
+        if spot.field.is_some() && method != Some(RouterMethod::Keeps) && closure.is_none() {
+            // It is about the struct, and not about the router in it.
+            return vec![Arrow::to(Goal::Lost(up.at))];
+        }
+        match (method, closure) {
+            (Some(RouterMethod::Layer(around)), _) => {
+                let is_outside = spot.is_rest && around == Around::Routes;
+                let mut layers = 0;
+                for &node in args.iter().rev().filter(|_| !is_outside) {
+                    let layer = Layer {
+                        at: Place { node, ..up.at },
+                        is_sure: around != Around::Sometimes,
+                    };
+                    layers = self.lists.add(layer, layers);
+                }
+                vec![Arrow {
+                    layers,
+                    ..self.arrow(up)
+                }]
+            }
+            // `routes.fold(Router::new(), |all, one| all.merge(one))`
+            (None, Some(params)) if library::gives_to_a_closure(name) => {
+                let input = usize::from(name == "fold");
+                let param = params.get(input).map(|&param| tree.kind(param));
+                match param {
+                    Some(&Kind::Param { pattern, .. }) => self.enter_pattern(spot, pattern, None),
+                    _ => self.only(up),
+                }
+            }
+            (Some(_), _) => self.only(up),
+            (None, _) => self.maybe_around(up, up.at),
+        }
+    }
+
+    /// The router is an input of a method, such as `app.nest("/api", router)`.
+    fn enter_method(
+        &mut self,
+        spot: Spot,
+        call: NodeId,
+        receiver: NodeId,
+        args: &[NodeId],
+    ) -> Vec<Arrow> {
+        let tree = self.tree(spot);
+        let up = spot.at_node(call);
+        let name = tree.kind(call).name().map_or("", |name| tree.text(name));
+        let input = args
+            .iter()
+            .position(|&arg| arg == spot.at.node)
+            .unwrap_or(0);
+        if let Some(arrows) = self.enter_own(spot, up.at, input + 1) {
+            return arrows;
+        }
+        if library::starts_a_server(name) {
+            return vec![Arrow::to(Goal::Server(up.at))];
+        }
+        let place = |node: NodeId| Place { node, ..up.at };
+        let method = library::router_method(name);
+        let is_rest = spot.is_rest || method == Some(RouterMethod::Rest);
+        let given = Spot {
+            has: Has::It,
+            is_rest,
+            ..up
+        };
+        // `auth_layer.layer(router)`
+        if let Some(RouterMethod::Layer(Around::Before)) = method
+            && name != "and"
+        {
+            let layer = Layer {
+                at: place(receiver),
+                is_sure: true,
+            };
+            let layers = self.lists.add(layer, 0);
+            return vec![Arrow {
+                layers,
+                ..self.arrow(given)
+            }];
+        }
+        if method == Some(RouterMethod::Beside) {
+            return self.only(given);
+        }
+        let chain = self
+            .chains
+            .read(self.project, &mut self.lists, place(receiver));
+        let inner = match method {
+            Some(RouterMethod::Route | RouterMethod::Nest) if input > 0 => {
+                let last = (spot.calls as usize).checked_sub(1);
+                let call = last.map(|last| self.calls[last].0);
+                addresses::read_in(self.project, place(args[0]), call)
+            }
+            Some(RouterMethod::Rest) if chain.part != RouterPart::Methods => {
+                vec!["/*".to_owned()]
+            }
+            _ => Vec::new(),
+        };
+        let drops_slash = method == Some(RouterMethod::Nest);
+        let mut all = chain.addresses.clone();
+        addresses::add_addresses(&mut all, &inner);
+        let arrow = Arrow {
+            layers: chain.layers,
+            drops_slash,
+            ..self.arrow(given)
+        };
+        if all.is_empty() {
+            return vec![arrow];
+        }
+        let with = |address: String| Arrow {
+            address: Some(address),
+            ..arrow.clone()
+        };
+        all.into_iter().map(with).collect()
+    }
+}
+
+impl Spot {
+    /// The same for other code in the file.
+    fn at_node(self, node: NodeId) -> Self {
+        Spot {
+            at: Place { node, ..self.at },
+            ..self
+        }
+    }
+}
+
+impl Arrow {
+    fn to(to: Goal) -> Self {
+        Arrow {
+            to,
+            address: None,
+            drops_slash: false,
+            layers: 0,
+        }
+    }
+}
+
+/// Whether a line such as `config.service(load);` only adds to a variable.
+fn is_only_a_change(tree: &Tree, usage: NodeId) -> bool {
+    let mut node = usage;
+    while let Some(parent) = tree.node(node).parent {
+        match *tree.kind(parent) {
+            Kind::MethodCall { receiver, .. } if receiver == node => {
+                let name = tree.kind(parent).name().map_or("", |name| tree.text(name));
+                if library::starts_a_server(name) {
+                    return false;
+                }
+            }
+            Kind::Block { value, .. } => return value != Some(node) && node != usage,
+            _ => return false,
+        }
+        node = parent;
+    }
+    false
+}

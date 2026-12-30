@@ -13,6 +13,8 @@ mod around;
 mod inputs;
 mod leads;
 mod macros;
+mod operators;
+mod same_name;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -21,11 +23,12 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::circles::groups;
-use crate::project::{File, FileId, Place, Project};
+use crate::project::{File, Place, Project};
 use crate::ty::{LIST, TUPLE};
 use crate::{Kind, NodeId, Tree, std_methods};
 
 use macros::Macros;
+use same_name::{Homes, Methods, Others, Question, SameName, count};
 
 pub use leads::{Leads, Walk};
 
@@ -285,65 +288,6 @@ fn trait_of(file: &File, method: NodeId) -> Option<&str> {
     name.map(|name| tree.text(name))
 }
 
-/// The traits that the code in a file can use. A method of any other trait cannot be called
-/// there if the type is known.
-#[derive(Default)]
-struct Visible<'a> {
-    /// The last names of all imports and of the traits in the file.
-    names: HashSet<&'a str>,
-    /// Whether it has a `use a::*` for a module of the project in another file.
-    is_open: bool,
-}
-
-impl<'a> Visible<'a> {
-    fn of(project: &'a Project, file: &'a File) -> Self {
-        let tree = &file.tree;
-        let mut visible = Visible::default();
-        for id in tree.nodes() {
-            match tree.kind(id) {
-                Kind::Interface { name, .. } => {
-                    visible.names.insert(tree.text(*name));
-                }
-                Kind::Import { star: true, .. } => {
-                    let modules = file.names.globals(id);
-                    let is_here = |name: &String| {
-                        let mut inner = file.names.module_names();
-                        file.modules.contains(name) || inner.any(|inner| inner == name)
-                    };
-                    let mut others = modules.iter().filter(|name| !is_here(name));
-                    let is_own = |module: &String| project.is_own(&format!("{module}::*"));
-                    visible.is_open |= modules.is_empty() || others.any(is_own);
-                }
-                Kind::Import { path, .. } => {
-                    visible
-                        .names
-                        .extend(path.last().map(|&name| tree.text(name)));
-                }
-                _ => {}
-            }
-        }
-        visible
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.is_open || self.names.contains(name)
-    }
-}
-
-/// The packages of one or more files. Code that can use one of them can also use what
-/// is in them.
-type Homes<'a> = Vec<&'a [Option<usize>]>;
-
-/// How many inputs a method has without `self`, or a call. `None` if a `#[cfg]` can
-/// change that.
-type Count = Option<usize>;
-
-/// Counts the inputs of a method or the arguments of a call.
-fn count(file: &File, items: &[NodeId]) -> Count {
-    let is_plain = items.iter().all(|&item| file.tree.extra(item).is_empty());
-    is_plain.then_some(items.len())
-}
-
 /// Which methods of the project a call can go to if nobody says its type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Guess {
@@ -357,25 +301,6 @@ pub enum Guess {
     /// Those in an `impl UserBuilder`, for the last name of the type that it builds.
     Builder(String),
     /// All with its name.
-    Any,
-}
-
-/// The project's own methods, by number.
-#[derive(Default)]
-struct Methods<'a> {
-    /// By their name, and by where they are and how many inputs they have.
-    by_name: HashMap<&'a str, HashMap<(Homes<'a>, Count), Vec<usize>>>,
-}
-
-/// Where a call can go if no method of the project has the type in its name.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum Others {
-    /// Nowhere. It is a method of a library.
-    Nothing,
-    /// To those that the project adds to these types or to all types, if a trait that the file
-    /// knows has them.
-    Added(Vec<String>, FileId),
-    /// To all with its name.
     Any,
 }
 
@@ -403,6 +328,8 @@ pub struct Calls {
     /// The same by the full name of the method in the trait, for types without a name such
     /// as `[u8]`.
     of_unnamed: HashMap<String, Vec<usize>>,
+    /// The methods for operators that the project has, such as `add` for an `impl Add`.
+    operators: HashSet<String>,
     /// The methods with the same name that a package can use, for all names that
     /// are not too common there.
     same_name: Vec<Vec<usize>>,
@@ -488,43 +415,22 @@ impl Calls {
         let found: Vec<_> = functions
             .map(|function| calls.calls_of(project, &methods, function.place))
             .collect();
-        // By their name, the packages of the file that calls them, the number of arguments and
-        // the types that they can be for.
-        type Key<'a> = (&'a str, &'a [Option<usize>], Count, Others);
-        let mut lists: HashMap<Key, Option<usize>> = HashMap::new();
-        let mut visible: HashMap<FileId, Visible> = HashMap::new();
+        let mut same_name = SameName::new(project, &methods);
         for (number, found) in found.into_iter().enumerate() {
-            let file = project.file(calls.functions[number].place.file);
+            let at = calls.functions[number].place.file;
+            let file = project.file(at);
             let mut all = Vec::new();
             for (mut call, others) in found {
                 if let Kind::MethodCall { method, args, .. } = file.tree.kind(call.node)
                     && others != Others::Nothing
                 {
-                    let key = (
-                        file.tree.text(*method),
-                        &file.packages[..],
-                        count(file, args),
+                    let question = Question {
+                        name: file.tree.text(*method),
+                        packages: &file.packages,
+                        args: count(file, args),
                         others,
-                    );
-                    call.same_name = match lists.get(&key) {
-                        Some(&list) => list,
-                        None => {
-                            let can_use = |name: &str| match key.3 {
-                                Others::Added(_, id) => visible
-                                    .entry(id)
-                                    .or_insert_with(|| Visible::of(project, file))
-                                    .has(name),
-                                _ => true,
-                            };
-                            let same = calls.with_same_name(project, &methods, &key, can_use);
-                            let list = same.map(|same| {
-                                calls.same_name.push(same);
-                                calls.same_name.len() - 1
-                            });
-                            lists.insert(key, list);
-                            list
-                        }
                     };
+                    call.same_name = same_name.list(&mut calls, question, at);
                     call.is_too_common = call.same_name.is_none();
                 }
                 let is_common = call.is_too_common && call.found.is_empty();
@@ -541,47 +447,6 @@ impl Calls {
             calls.functions[number].calls = all;
         }
         calls
-    }
-
-    /// The methods with a name that a call can go to, or `None` if there are too many.
-    /// `can_use` says if the caller can use a trait with some last name.
-    fn with_same_name(
-        &self,
-        project: &Project,
-        methods: &Methods,
-        (name, packages, args, others): &(&str, &[Option<usize>], Count, Others),
-        mut can_use: impl FnMut(&str) -> bool,
-    ) -> Option<Vec<usize>> {
-        let is_open = |homes: &Homes| homes.iter().any(|to| project.reach.is_open(packages, to));
-        let has_count = |other: Count| args.is_none() || other.is_none() || other == *args;
-        let same = methods.by_name.get(name).into_iter().flatten();
-        let same = same.filter(|((homes, count), _)| is_open(homes) && has_count(*count));
-        let same = same.flat_map(|(_, same)| same).copied();
-        let same = same.filter(|&method| match others {
-            Others::Nothing => false,
-            Others::Any => true,
-            Others::Added(types, _) => self
-                .trait_for(project, method, types)
-                .is_some_and(&mut can_use),
-        });
-        let mut same: Vec<usize> = same.take(MAX_TARGETS + 1).collect();
-        same.sort_unstable();
-        (same.len() <= MAX_TARGETS).then_some(same)
-    }
-
-    /// The last name of the trait that a method is from, if one of these types can have it.
-    fn trait_for<'p>(
-        &self,
-        project: &'p Project,
-        method: usize,
-        types: &[String],
-    ) -> Option<&'p str> {
-        let place = self.functions[method].place;
-        let name = trait_of(project.file(place.file), place.node)?;
-        let is_for = |added: &HashSet<String>| types.iter().any(|ty| Self::is_one_of(added, ty));
-        // A macro can write an `impl` that nobody sees.
-        let is_it = self.added_to.get(&method).is_some_and(is_for) || project.is_in_a_macro(name);
-        is_it.then_some(name)
     }
 
     /// Finds all functions, and the types that have each trait.
@@ -639,6 +504,7 @@ impl Calls {
                         let name = file.tree.text(*name);
                         for interface in file.names.globals(*interface) {
                             let key = (last_of(interface), name.to_owned());
+                            calls.note_operator(&key.0, name);
                             let same = calls.implemented.entry(key).or_default();
                             same.push(number);
                             if !has_name {
@@ -743,12 +609,19 @@ impl Calls {
             (call, others)
         };
         let nodes = calls_in(file, function.node).into_iter();
-        nodes.map(call).collect()
+        let mut all: Vec<(Call, Others)> = nodes.map(call).collect();
+        let operators = self.operators_in(project, function).into_iter();
+        all.extend(operators.map(|call| (call, Others::Nothing)));
+        all.sort_by_key(|(call, _)| file.tree.node(call.node).span);
+        all
     }
 
     /// The functions a call can go to. What another program knows never replaces what is
     /// written, because it only sees the code for one computer.
     fn targets(&self, project: &Project, call: Place, names: &[String]) -> Found {
+        if let Some(found) = self.of_operator(project, call) {
+            return found;
+        }
         let mut found = self.by_name(project, call, names);
         if found.sure().is_empty() {
             for &known in project.known_method(call).unwrap_or_default() {
@@ -883,7 +756,7 @@ impl Calls {
 
     /// Where the functions are that a call goes to for sure. Only the project's
     /// own, and no constants.
-    pub fn definitions(&self, project: &Project, call: Place) -> Vec<Place> {
+    pub fn sure_targets(&self, project: &Project, call: Place) -> Vec<Place> {
         let found = self.targets(project, call, &project.full_names(call));
         let functions = found.sure().iter().map(|&number| &self.functions[number]);
         let functions = functions.filter(|function| !function.is_constant);
@@ -956,7 +829,11 @@ impl Calls {
     /// with one name, such as `from` for `From<A>` and `From<B>`. Then we cannot
     /// tell which one it is. With `#[cfg]` there can also be a few versions.
     fn with_name(&self, project: &Project, name: &str, whose: Whose) -> Found {
-        let places = pick(project, project.defined(name), whose);
+        self.of_places(project, &pick(project, project.defined(name), whose))
+    }
+
+    /// The same for the places of these functions.
+    fn of_places(&self, project: &Project, places: &[Place]) -> Found {
         let owner = |place: &Place| {
             let tree = &project.file(place.file).tree;
             let parent = tree.node(place.node).parent?;
@@ -1128,7 +1005,8 @@ impl Calls {
     }
 
     /// Every function that one call can go to, the other way around from [`Calls::callers`].
-    /// Outside of functions, as in a `static`, that is only what is clear from the types.
+    /// Outside of functions, as in a `static`, that is only what is clear from the types. No
+    /// constants, so for `HOOK()` this does not know which function is in there.
     pub fn targets_of_call(&self, project: &Project, call: Place) -> Targets {
         let tree = &project.file(call.file).tree;
         let is_function = |id: &NodeId| matches!(tree.kind(*id), Kind::Function { .. });
@@ -1143,7 +1021,7 @@ impl Calls {
                 .take_while(|other| tree.node(other.node).span == span);
             same.find(|other| other.node == call.node)
         });
-        match known {
+        let mut targets = match known {
             Some(known) => self.all_targets(known, || Guess::Any),
             None => {
                 let found = self.targets(project, call, &project.full_names(call));
@@ -1157,7 +1035,14 @@ impl Calls {
                     || Guess::Nothing,
                 )
             }
+        };
+        targets
+            .functions
+            .retain(|&place| !project.is_constant(place));
+        if targets.functions.is_empty() {
+            targets.certainty = Certainty::SameName;
         }
+        targets
     }
 
     /// Every call that can go to one of these functions, and whether it is sure that it
@@ -1288,7 +1173,7 @@ fn others(project: &Project, call: Place, names: &[String]) -> Others {
         }
     }
     let types = split.iter().map(|&(ty, _)| ty.to_owned());
-    Others::Added(types.collect(), call.file)
+    Others::Added(types.collect())
 }
 
 /// The functions among those with the same full name that a call means.

@@ -127,3 +127,20 @@ fn a_constant_can_be_the_data() {
         assert_eq!(outcome.routes.len(), expected, "{code}");
     }
 }
+
+/// Most calls are about what goes in. One that gets nothing can only be about what it gives.
+#[test]
+fn a_call_that_gets_nothing_is_a_value() {
+    for (code, expected) in [
+        ("let key = read(); key.unwrap() == b", true),
+        ("let key = Some(1); read(); key.unwrap() == b", false),
+        ("store.set(read()) == b", true),
+        ("let store = read(); 1 == store.set(1)", false),
+    ] {
+        let code = format!("fn f(b: &str, store: Store) {{ {code}; }}");
+        let is_wanted = |_: &Tree, code: &Kind| matches!(code, Kind::MethodCall { .. });
+        let rule = |calls| Taint::new().source(call("read")).sink(any_of(calls));
+        let outcome = look(&code, is_wanted, rule);
+        assert_eq!(!outcome.routes.is_empty(), expected, "{code}");
+    }
+}

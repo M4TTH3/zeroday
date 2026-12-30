@@ -35,18 +35,18 @@ impl<'a> Code<'a> {
     /// give, and all branches of an `if` or `match`.
     ///
     /// ```
-    /// use zeroday_sdk::{Finding, ProjectCx};
+    /// use zeroday_sdk::{Code, FileCx};
     ///
     /// /// Finds a `DELETE` that is for all customers at once. This also works for
     /// /// `format!("DELETE FROM {TABLE}")`.
-    /// fn deletes_too_much(cx: &ProjectCx) -> Vec<Finding> {
-    ///     let queries = cx.find(|code| code.is_call_to("sqlx::query"));
-    ///     let bad = queries.into_iter().filter(|query| {
+    /// fn deletes_too_much<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut queries = cx.calls("sqlx::query");
+    ///     queries.retain(|query| {
     ///         let texts = query.args()[0].possible_texts();
     ///         let mut texts = texts.iter().map(|text| text.to_uppercase());
     ///         texts.any(|sql| sql.starts_with("DELETE") && !sql.contains("TENANT_ID"))
     ///     });
-    ///     bad.map(|query| Finding::new(query, "deletes for every customer")).collect()
+    ///     queries
     /// }
     /// ```
     ///

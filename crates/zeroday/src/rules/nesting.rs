@@ -753,7 +753,7 @@ fn takes_some(function: Code, reader: &str, circle: &HashSet<&str>, names: &Name
         all.any(|code| takes(code, reader, circle))
     };
     let helpers = function.inside().filter(|call| is_on(*call, reader));
-    let mut helpers = helpers.flat_map(Code::targets);
+    let mut helpers = helpers.flat_map(Code::sure_targets);
     takes_in(function, reader)
         || helpers.any(|helper| match input(helper, names) {
             Some(Input::Reader(reader)) => {
@@ -921,7 +921,7 @@ fn is_limited<'a>(circle: &[Code<'a>], names: &Names, called: &mut Called<'a>) -
     // We can look into a function of the project, so its name does not count.
     let says_so = |code: Code| {
         grows_stack(code)
-            || is_named_limit(code) && code.targets().is_empty() && !is_about_others(code)
+            || is_named_limit(code) && code.sure_targets().is_empty() && !is_about_others(code)
     };
     let (mut stops_at_zero, mut counts_down) = (false, false);
     let mut seen: HashSet<Code> = functions.iter().copied().collect();
@@ -942,7 +942,7 @@ fn is_limited<'a>(circle: &[Code<'a>], names: &Names, called: &mut Called<'a>) -
             if !is_call || is_about_others(call) {
                 continue;
             }
-            for target in call.targets() {
+            for target in call.sure_targets() {
                 if seen.insert(target) && !others.contains(&target) {
                     todo.push((target, calls + 1));
                 }
@@ -961,7 +961,7 @@ fn others_in_parser<'a>(functions: &[Code<'a>], called: &mut Called<'a>) -> Hash
     let mut seen: HashSet<Code> = functions.iter().copied().collect();
     let mut todo = functions.to_vec();
     while let Some(function) = todo.pop() {
-        let targets = || function.inside().flat_map(Code::targets).collect();
+        let targets = || function.inside().flat_map(Code::sure_targets).collect();
         for &target in called.entry(function).or_insert_with(targets).iter() {
             callers.entry(target).or_default().push(function);
             if seen.insert(target) {
@@ -984,7 +984,7 @@ fn grows_stack(code: Code) -> bool {
     match code.kind() {
         Kind::NamedType { .. } => is_one_of(&["reblessive::Stk", "reblessive::tree::Stk"]),
         Kind::Attribute { .. } => is_one_of(&["recursive::recursive"]),
-        Kind::Call { .. } => code.targets().is_empty() && is_one_of(GROWS_STACK),
+        Kind::Call { .. } => code.sure_targets().is_empty() && is_one_of(GROWS_STACK),
         _ => false,
     }
 }
@@ -1074,7 +1074,7 @@ fn is_from_depth(value: Code) -> bool {
             Kind::Binary { left, right, .. } => parts.extend([part.at(*left), part.at(*right)]),
             Kind::Cast { value: from, .. } => parts.push(part.at(*from)),
             // `usize::from(depth)`
-            Kind::Call { args, .. } if part.targets().is_empty() => {
+            Kind::Call { args, .. } if part.sure_targets().is_empty() => {
                 parts.extend(args.iter().map(|&arg| part.at(arg)));
             }
             Kind::Call { .. } => {}

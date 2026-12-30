@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 
-use super::limit::{Limit, Part, limits, place};
 use zeroday_sdk::{
-    Code, Example, Findings, Kind, Limits, Plugin, ProjectCx, Route, Taint, any_of, call, method,
-    value_of,
+    Code, Example, Findings, Kind, Limits, Maximum, Plugin, ProjectCx, Route, Taint, any_of, call,
+    method, value_of,
 };
 
 /// Reports memory for as many items as a file or a message says it has, before they are
@@ -122,27 +121,25 @@ impl Plugin for HugeAllocation {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let reserves = cx.find(|code| size(code).is_some());
         let numbers = numbers(cx, &reserves);
-        let (sure, others): (Vec<Limit>, Vec<Limit>) =
-            limits(cx).into_iter().partition(Limit::is_sure);
+        let limits = cx.maximums().into_iter().filter(is_trusted);
+        // It is also fine if the program stops because there is less data.
+        let is_sure = |limit: &Maximum| limit.is_constant() || limit.by().is_empty();
+        let (sure, others): (Vec<Maximum>, Vec<Maximum>) = limits.partition(is_sure);
 
         // A limit that comes from the data itself is none, as in `if count > total`.
-        let by: Vec<Code> = others.iter().flat_map(|limit| &limit.by).copied().collect();
-        let by_places: HashSet<Part> = by.iter().copied().map(place).collect();
-        let safe: Vec<Code> = sure.into_iter().flat_map(|limit| limit.safe).collect();
+        let by: HashSet<Code> = others.iter().flat_map(Maximum::by).copied().collect();
+        let safe: Vec<Code> = sure.iter().flat_map(Maximum::uses).copied().collect();
         let routes = cx.taint(with_sinks(numbers.clone(), &reserves, &by, &safe));
         let (from_data, mut routes): (Vec<Route>, Vec<Route>) = routes
             .into_iter()
-            .partition(|route| by_places.contains(&place(route.sink())));
-        let from_data: HashSet<Part> = from_data.iter().map(|route| place(route.sink())).collect();
-        let is_limit = |limit: &Limit| {
-            let mut by = limit.by.iter();
-            by.any(|&by| !from_data.contains(&place(by)))
-        };
-        let more = others.into_iter().filter(is_limit);
-        let more: Vec<Code> = more.flat_map(|limit| limit.safe).collect();
+            .partition(|route| by.contains(&route.sink()));
+        let from_data: HashSet<Code> = from_data.iter().map(Route::sink).collect();
+        let is_limit = |limit: &&Maximum| limit.by().iter().any(|by| !from_data.contains(by));
+        let more = others.iter().filter(is_limit);
+        let more: Vec<Code> = more.flat_map(Maximum::uses).copied().collect();
         if !routes.is_empty() && !more.is_empty() {
             let safe = [safe, more].concat();
-            routes = cx.taint(with_sinks(numbers, &reserves, &[], &safe));
+            routes = cx.taint(with_sinks(numbers, &reserves, &HashSet::new(), &safe));
         }
         for route in routes {
             out.report_route(
@@ -332,20 +329,34 @@ fn numbers(cx: &ProjectCx, reserves: &[Code]) -> Taint {
     numbers.names_so_far_are_from_libraries()
 }
 
+/// Whether the model does not have to look at a limit.
+fn is_trusted(limit: &Maximum) -> bool {
+    let check = limit.check();
+    let is_cut = limit.uses() == [check];
+    // `-1 as usize` is huge.
+    let is_enough = is_cut || !limit.can_be_negative();
+    // What another function does is for the question.
+    let is_call = matches!(check.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
+    is_enough && !(is_call && !check.sure_targets().is_empty())
+}
+
 /// Follows the numbers to where they decide how much memory is reserved, and to `others`.
-fn with_sinks(mut numbers: Taint, reserves: &[Code], others: &[Code], safe: &[Code]) -> Taint {
+fn with_sinks<'a>(
+    mut numbers: Taint,
+    reserves: &[Code<'a>],
+    others: &HashSet<Code<'a>>,
+    safe: &[Code<'a>],
+) -> Taint {
     let (macros, calls): (Vec<Code>, Vec<Code>) = reserves
         .iter()
         .partition(|code| matches!(code.kind(), Kind::Macro { .. }));
     // In `vec![0; count]`, the count is both what is safe and what we look for.
-    let places: HashSet<Part> = safe.iter().copied().map(place).collect();
+    let known: HashSet<Code> = safe.iter().copied().collect();
     let values = macros
         .into_iter()
         .filter_map(size)
         .chain(others.iter().copied());
-    let values: Vec<Code> = values
-        .filter(|&value| !places.contains(&place(value)))
-        .collect();
+    let values: Vec<Code> = values.filter(|value| !known.contains(value)).collect();
     // Also if the project adds one of its own to `Vec`, in a trait.
     numbers = numbers.sink(call("Vec::with_capacity").arg(0));
     if !calls.is_empty() {
@@ -426,7 +437,7 @@ fn is_put_in_a_list(code: Code) -> bool {
     let is_put = match parent.kind() {
         Kind::MethodCall { args, .. } => {
             let puts = ["extend", "insert", "push", "push_back", "push_front"];
-            let is_it = puts.contains(&parent.name()) && parent.targets().is_empty();
+            let is_it = puts.contains(&parent.name()) && parent.sure_targets().is_empty();
             is_it && args.iter().any(|&arg| parent.at(arg) == code)
         }
         Kind::Assign { target, value, .. } => {
@@ -450,7 +461,7 @@ fn size(code: Code) -> Option<Code> {
     // One of your own is a function like any other. But with `impl Pool for String`, its
     // `with_capacity` is not what `String::with_capacity` calls.
     let is_known = |ty: &&str| code.is_named(&format!("{ty}::with_capacity"));
-    let is_own = || !code.targets().is_empty() && !LISTS.iter().any(is_known);
+    let is_own = || !code.sure_targets().is_empty() && !LISTS.iter().any(is_known);
     match code.kind() {
         Kind::Macro { .. } if code.is_named("vec") => match args[..] {
             // `vec![0; count]`

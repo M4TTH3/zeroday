@@ -208,7 +208,7 @@ fn uninit_after<'a>(start: Code<'a>, cx: &ProjectCx<'a>) -> Option<Vec<Code<'a>>
     // From the end, since a `self` is not always one of the `args`.
     let mut params = params.iter().rev();
     let number = params.position(|&param| function.at(param) == input)?;
-    let calls = cx.callers(function).into_iter();
+    let calls = cx.sure_callers(function).into_iter();
     let after = calls.filter_map(|call| {
         let given = call.args().into_iter().rev().nth(number)?;
         let list = match given.kind() {

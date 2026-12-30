@@ -4,6 +4,7 @@
 //! value is in [`types`](crate::types).
 
 use crate::ty::{FUTURE, LIST, TUPLE, Type, UNKNOWN_ERROR};
+use crate::{Kind, NodeId, Tree};
 
 /// Anything that a `for` can go through, as `list.iter()` gives. It holds the type of one item.
 pub const ITERATOR: &str = "Iterator";
@@ -164,7 +165,8 @@ fn entry_of(map: &Type) -> Option<Type> {
     let [key, value] = map.args.get(..2)? else {
         return None;
     };
-    Some(Type::new(TUPLE, vec![key.clone(), value.clone()]))
+    let part = |ty: &Type| ty.clone().out_of(map.is_borrowed());
+    Some(Type::new(TUPLE, vec![part(key), part(value)]))
 }
 
 /// The `T` of an `Option<T>` or `Result<T, E>`.
@@ -374,9 +376,9 @@ pub fn is_for_a_maybe(method: &str) -> bool {
 pub fn of_any(method: &str) -> Option<Type> {
     let bytes = || vec![Type::plain("u8")];
     match method {
-        "as_str" => Some(Type::plain("str")),
+        "as_str" => Some(Type::plain("str").lent()),
         "to_string" | "to_lowercase" | "to_uppercase" => Some(Type::plain("String")),
-        "as_bytes" => Some(Type::new(LIST, bytes())),
+        "as_bytes" => Some(Type::new(LIST, bytes()).lent()),
         "into_bytes" => Some(Type::new("Vec", bytes())),
         _ => None,
     }
@@ -384,11 +386,16 @@ pub fn of_any(method: &str) -> Option<Type> {
 
 /// The type of what a `for` gets out of a value.
 pub fn item_of(ty: &Type) -> Option<Type> {
-    if ty.is_one_of(MAPS) {
-        return entry_of(ty);
+    let first = || ty.args.first().cloned();
+    match ty {
+        _ if ty.is_one_of(MAPS) => entry_of(ty),
+        // A `&mut Iterator` still gives its items away.
+        _ if ty.is_one_of(&[ITERATOR]) => first(),
+        _ if ty.is_one_of(LISTS) || ty.is_one_of(&["Option"]) => {
+            first().map(|item| item.out_of(ty.is_borrowed()))
+        }
+        _ => None,
     }
-    let has_items = ty.is_one_of(LISTS) || ty.is_one_of(&["Option", ITERATOR]);
-    has_items.then(|| ty.args.first().cloned()).flatten()
 }
 
 /// The method that says what an operator gives, as with `impl Add for Money`. `None` if it always
@@ -415,6 +422,19 @@ pub fn unary_operator(op: &str) -> Option<&'static str> {
         "!" => Some("not"),
         "*" => Some("deref"),
         "-" => Some("neg"),
+        _ => None,
+    }
+}
+
+/// The method that an operator stands for, what it is used on, and what is on its right. That is
+/// `("add", a, Some(b))` for `a + b`.
+pub fn operator(tree: &Tree, node: NodeId) -> Option<(&'static str, NodeId, Option<NodeId>)> {
+    match *tree.kind(node) {
+        Kind::Binary { op, left, right } => {
+            Some((binary_operator(tree.text(op))?, left, Some(right)))
+        }
+        Kind::Unary { op, value } => Some((unary_operator(tree.text(op))?, value, None)),
+        Kind::Index { of, index } => Some(("index", of, Some(index))),
         _ => None,
     }
 }
@@ -458,11 +478,17 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         .iter()
         .any(|(name, methods)| owner.is_one_of(&[name]) && methods.contains(&method));
     if is_same {
-        return Some(owner.clone());
+        return Some(owner.clone().lent());
     }
     let first = || owner.args.first().cloned();
-    if matches!(method, "clone" | "cloned" | "copied") && !is_guard(owner) {
-        return Some(owner.clone());
+    let first_lent = || first().map(Type::lent);
+    if matches!(method, "cloned" | "copied")
+        && let [item] = &owner.args[..]
+    {
+        return Some(Type::new(&owner.name, vec![item.clone().owned()]));
+    }
+    if method == "clone" && !is_guard(owner) {
+        return Some(owner.clone().owned());
     }
     if owner.is_one_of(MAYBE) {
         return of_maybe(owner, method);
@@ -470,7 +496,7 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     if owner.is_one_of(&["Pin"]) {
         return match method {
             "as_mut" | "as_ref" => Some(owner.clone()),
-            "get_mut" | "get_ref" | "get_unchecked_mut" => first(),
+            "get_mut" | "get_ref" | "get_unchecked_mut" => first_lent(),
             _ => None,
         };
     }
@@ -482,8 +508,9 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     }
     if owner.is_one_of(&["OnceCell", "OnceLock"]) {
         return match method {
-            "get_or_init" => first(),
-            "get" | "get_or_try_init" => first().map(option),
+            "get_or_init" => first_lent(),
+            "get" => first_lent().map(option),
+            "get_or_try_init" => first_lent().map(can_fail),
             _ => None,
         };
     }
@@ -507,48 +534,12 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         }
     }
     if has_items {
-        match method {
-            "drain" | "into_iter" | "iter" | "iter_mut" => return item_of(owner).map(iterator),
-            "to_vec" => return Some(Type::new("Vec", owner.args.clone())),
-            "to_owned" if owner.name != LIST => return Some(owner.clone()),
-            "to_owned" => return Some(Type::new("Vec", owner.args.clone())),
-            _ => {}
-        }
-    }
-    if owner.is_one_of(MAPS) {
-        let value = || owner.args.get(1).cloned();
-        return match method {
-            "get" | "get_mut" | "insert" | "remove" => value().map(option),
-            "into_keys" | "keys" => first().map(iterator),
-            "into_values" | "values" | "values_mut" => value().map(iterator),
-            "entry" => Some(Type::new("Entry", owner.args.clone())),
-            _ => None,
-        };
+        return of_collection(owner, method, is_range);
     }
     if owner.is_one_of(&["Entry"]) {
         let is_value = matches!(method, "or_default" | "or_insert" | "or_insert_with");
-        return is_value.then(|| owner.args.get(1).cloned()).flatten();
-    }
-    if owner.is_one_of(LISTS) {
-        let part = || range_of(owner);
-        return match method {
-            "as_mut_slice" | "as_slice" if owner.is_one_of(&["Vec"]) => Some(part()),
-            "chunks" | "chunks_exact" | "chunks_mut" | "rchunks" | "windows" => {
-                Some(iterator(part()))
-            }
-            "split_at" | "split_at_mut" => Some(Type::new(TUPLE, vec![part(), part()])),
-            "split_first" | "split_last" => Some(option(Type::new(TUPLE, vec![first()?, part()]))),
-            "get" | "get_mut" if is_range => Some(option(part())),
-            "back" | "back_mut" | "first" | "first_mut" | "front" | "front_mut" | "get"
-            | "get_mut" | "last" | "last_mut" | "peek" | "pop" | "pop_back" | "pop_first"
-            | "pop_front" | "pop_last" => first().map(option),
-            "remove" | "swap_remove" if owner.is_one_of(&["Vec"]) => first(),
-            "remove" if owner.is_one_of(&["VecDeque"]) => first().map(option),
-            "insert" | "remove" if owner.is_one_of(&["BTreeSet", "HashSet"]) => {
-                Some(Type::plain("bool"))
-            }
-            _ => None,
-        };
+        let value = owner.args.get(1).filter(|_| is_value);
+        return value.map(|ty| ty.clone().lent());
     }
     if owner.is_one_of(TEXTS) {
         return of_text(method);
@@ -561,12 +552,58 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         ) || method.starts_with("saturating_")
             || method.starts_with("wrapping_");
         return match (is_checked, is_same) {
-            (true, _) => Some(option(owner.clone())),
-            (_, true) => Some(owner.clone()),
+            (true, _) => Some(option(owner.clone().owned())),
+            (_, true) => Some(owner.clone().owned()),
             _ => None,
         };
     }
     None
+}
+
+/// The same for a list or a map.
+fn of_collection(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
+    let first = || owner.args.first().cloned();
+    let first_lent = || first().map(Type::lent);
+    match method {
+        "drain" => return item_of(&owner.clone().owned()).map(iterator),
+        "into_iter" => return item_of(owner).map(iterator),
+        "iter" | "iter_mut" => return item_of(&owner.clone().lent()).map(iterator),
+        "to_vec" => return Some(Type::new("Vec", owner.args.clone())),
+        "to_owned" if owner.name != LIST => return Some(owner.clone()),
+        "to_owned" => return Some(Type::new("Vec", owner.args.clone())),
+        _ => {}
+    }
+    if owner.is_one_of(MAPS) {
+        let value = || owner.args.get(1).cloned();
+        let value_lent = || value().map(Type::lent);
+        return match method {
+            "get" | "get_mut" => value_lent().map(option),
+            "insert" | "remove" => value().map(option),
+            "into_keys" => first().map(iterator),
+            "keys" => first_lent().map(iterator),
+            "into_values" => value().map(iterator),
+            "values" | "values_mut" => value_lent().map(iterator),
+            "entry" => Some(Type::new("Entry", owner.args.clone())),
+            _ => None,
+        };
+    }
+    let part = || range_of(owner).lent();
+    match method {
+        "as_mut_slice" | "as_slice" if owner.is_one_of(&["Vec"]) => Some(part()),
+        "chunks" | "chunks_exact" | "chunks_mut" | "rchunks" | "windows" => Some(iterator(part())),
+        "split_at" | "split_at_mut" => Some(Type::new(TUPLE, vec![part(), part()])),
+        "split_first" | "split_last" => Some(option(Type::new(TUPLE, vec![first_lent()?, part()]))),
+        "get" | "get_mut" if is_range => Some(option(part())),
+        "back" | "back_mut" | "first" | "first_mut" | "front" | "front_mut" | "get" | "get_mut"
+        | "last" | "last_mut" | "peek" => first_lent().map(option),
+        "pop" | "pop_back" | "pop_first" | "pop_front" | "pop_last" => first().map(option),
+        "remove" | "swap_remove" if owner.is_one_of(&["Vec"]) => first(),
+        "remove" if owner.is_one_of(&["VecDeque"]) => first().map(option),
+        "insert" | "remove" if owner.is_one_of(&["BTreeSet", "HashSet"]) => {
+            Some(Type::plain("bool"))
+        }
+        _ => None,
+    }
 }
 
 /// What a method of a lock such as `Mutex` gives.
@@ -590,6 +627,7 @@ fn of_lock(owner: &Type, method: &str) -> Option<Type> {
         _ => return None,
     };
     let made = match guard {
+        "" if method == "get_mut" => owner.args.first()?.clone().lent(),
         "" => owner.args.first()?.clone(),
         _ if module.is_empty() => Type::new(guard, owner.args.clone()),
         _ => Type::new(format!("{module}::{guard}"), owner.args.clone()),
@@ -614,7 +652,7 @@ fn of_lock(owner: &Type, method: &str) -> Option<Type> {
 }
 
 fn of_text(method: &str) -> Option<Type> {
-    let text = || Type::plain("str");
+    let text = || Type::plain("str").lent();
     match method {
         "eq_ignore_ascii_case" | "is_ascii" | "is_char_boundary" => Some(Type::plain("bool")),
         "trim" | "trim_end" | "trim_end_matches" | "trim_matches" | "trim_start"
@@ -649,14 +687,17 @@ fn of_maybe(owner: &Type, method: &str) -> Option<Type> {
         _ if opens(method) => opened(owner),
         _ if changes_the_error(method) => Some(can_fail(owner.args.first()?.clone())),
         "ok" => owner.args.first().cloned().map(option),
-        "as_deref" | "as_deref_mut" | "as_mut" | "as_ref" | "inspect" | "inspect_err" => {
-            Some(owner.clone())
+        "inspect" | "inspect_err" => Some(owner.clone()),
+        "as_deref" | "as_deref_mut" | "as_mut" | "as_ref" => {
+            let args = owner.args.iter().map(|ty| ty.clone().lent());
+            Some(Type::new(&owner.name, args.collect()))
         }
         "is_err" | "is_err_and" | "is_none" | "is_none_or" | "is_ok" | "is_ok_and" | "is_some"
         | "is_some_and" => Some(Type::plain("bool")),
         "filter" | "or" | "or_else" | "take" if is_option => Some(owner.clone()),
         "flatten" if is_option => owner.args.first().cloned(),
-        "into_iter" | "iter" | "iter_mut" => owner.args.first().cloned().map(iterator),
+        "into_iter" => owner.args.first().cloned().map(iterator),
+        "iter" | "iter_mut" => Some(iterator(owner.args.first()?.clone().lent())),
         _ => None,
     }
 }
@@ -667,9 +708,8 @@ fn of_iterator(item: Type, method: &str) -> Option<Type> {
         | "rev" | "skip" | "skip_while" | "step_by" | "take" | "take_while" => Some(iterator(item)),
         "enumerate" => Some(iterator(Type::new(TUPLE, vec![Type::plain("usize"), item]))),
         "find" | "last" | "max" | "max_by" | "max_by_key" | "min" | "min_by" | "min_by_key"
-        | "next" | "next_back" | "next_if" | "nth" | "peek" | "reduce" | "rfind" => {
-            Some(option(item))
-        }
+        | "next" | "next_back" | "next_if" | "nth" | "reduce" | "rfind" => Some(option(item)),
+        "peek" | "peek_mut" => Some(option(item.lent())),
         "count" => Some(Type::plain("usize")),
         "position" | "rposition" => Some(option(Type::plain("usize"))),
         "all" | "any" => Some(Type::plain("bool")),
@@ -709,7 +749,26 @@ pub fn of_closure(owner: &Type, method: &str, made: Type) -> Option<Type> {
 /// The type of an input of a closure, as in `list.iter().map(|item| ..)`. `arg` is which
 /// argument of the method the closure is, and `input` which input of the closure we want.
 pub fn closure_input(owner: &Type, method: &str, arg: usize, input: usize) -> Option<Type> {
-    let first = || owner.args.first().cloned();
+    /// Methods with a closure that only gets to look at an item.
+    const LENDS: &[&str] = &[
+        "filter",
+        "find",
+        "inspect",
+        "inspect_err",
+        "max_by",
+        "max_by_key",
+        "min_by",
+        "min_by_key",
+        "partition",
+        "skip_while",
+        "take_while",
+    ];
+
+    let first = || {
+        let item = owner.args.first().cloned();
+        let is_lent = LENDS.contains(&method) || owner.is_one_of(LISTS);
+        item.map(|item| if is_lent { item.lent() } else { item })
+    };
     if owner.is_one_of(&[ITERATOR]) {
         let is_item = match method {
             "all" | "any" | "filter" | "filter_map" | "find" | "find_map" | "flat_map"
@@ -747,7 +806,7 @@ pub fn closure_input(owner: &Type, method: &str, arg: usize, input: usize) -> Op
     }
     if owner.is_one_of(MAPS) {
         return (method == "retain" && arg == 0)
-            .then(|| owner.args.get(input).cloned())
+            .then(|| Some(owner.args.get(input)?.clone().lent()))
             .flatten();
     }
     let is_item = match method {

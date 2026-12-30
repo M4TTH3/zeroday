@@ -524,7 +524,7 @@ impl<'a> Types<'a> {
                         let given = arguments(ty).into_iter().enumerate();
                         let held = given.filter(|(at, _)| self.holders.contains(&(of, *at)));
                         open.extend(held.map(|(_, given)| given));
-                    } else if !ty.is_written_in("crate") {
+                    } else if !ty.is_from("crate") {
                         // One of this project can come from a macro, and we do not know it.
                         open.extend(arguments(ty));
                     }

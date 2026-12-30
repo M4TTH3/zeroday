@@ -27,6 +27,7 @@ impl<'a> ProjectCx<'a> {
     ///
     /// The same as [`ProjectCx::taint`].
     pub fn compared_with(self, data: impl Into<Source>) -> Vec<Code<'a>> {
+        self.assert_whole("compared_with");
         let all = self.find(|code| sides(code).is_some()).into_iter();
         let all: Vec<_> = all.filter_map(|code| Some((code, sides(code)?))).collect();
         if all.is_empty() {

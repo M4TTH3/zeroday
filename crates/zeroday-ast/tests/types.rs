@@ -606,6 +606,122 @@ fn an_operator_gives_what_its_method_gives() {
     );
 }
 
+#[test]
+fn a_type_says_whether_it_is_borrowed() {
+    let start = "use std::{collections::HashMap, sync::Arc};
+        struct User { id: i64, name: String } struct S<'a> { user: User, seen: &'a User, all: Vec<User> }
+        type Shown<'a> = &'a User; type Own = User;
+        impl User { fn new() -> User { todo!() } fn me(&self) -> &Self { self } fn copy(&self) -> Self { todo!() } }
+        fn find<'a>(all: &'a [User]) -> Option<&'a mut User> { todo!() }
+        fn f<T>(
+            own: User, user: &User, long: &'static mut User, s: S, r: &S<'_>, shown: Shown, alias: Own, of: &Own,
+            all: Vec<User>, seen: &Vec<User>, refs: Vec<&User>, some: Option<User>, map: HashMap<u8, User>,
+            arc: Arc<User>, t: T, t2: &T, any: impl Load, one: &dyn Load, open: Box<dyn Load>, slice: &[User],
+        ) {";
+    let yes = [
+        "user",
+        "long",
+        "&own",
+        "&mut own",
+        "shown",
+        "of",
+        "t2",
+        "one",
+        "slice",
+        "\"a\"",
+        "own.me()",
+        "s.seen",
+        "User::me(&own)",
+        "find(slice).unwrap()",
+        "all.first().unwrap()",
+        "all.iter().next().unwrap()",
+        "for user in &all { see(user) }",
+        "for user in seen { see(user) }",
+        "for user in refs { see(user) }",
+        "for (id, user) in &map { see(user) }",
+        "all.iter().map(|user| see(user))",
+        "all.into_iter().filter(|user| see(user))",
+        "all.sort_by_key(|user| see(user))",
+        "map.get(&1).unwrap()",
+        "map.values().next().unwrap()",
+        "some.as_ref().unwrap()",
+        "if let Some(user) = &some { see(user) }",
+        "if let Some(ref user) = some { see(user) }",
+        "let S { user, .. } = r; user",
+        "let S { ref user, .. } = s; user",
+        "let user = &own; user",
+        "own.name.trim()",
+        "own.name.as_str()",
+    ];
+    let no = [
+        "own",
+        "alias",
+        "all",
+        "arc",
+        "open",
+        "*user",
+        "User::new()",
+        "User { id: 1, name: make() }",
+        "own.copy()",
+        "user.clone()",
+        "Arc::clone(&arc)",
+        "r.user",
+        "s.all[0]",
+        "for user in all { see(user) }",
+        "for (id, user) in map { see(user) }",
+        "all.into_iter().map(|user| see(user))",
+        "all.pop().unwrap()",
+        "all.first().cloned().unwrap()",
+        "all.iter().map(|&user| see(user))",
+        "map.remove(&1).unwrap()",
+        "some.unwrap()",
+        "if let Some(user) = some { see(user) }",
+        "let S { user, .. } = s; user",
+        "own.name.len()",
+        "own.id + 1",
+        "format!(\"{}\", 1)",
+    ];
+    // These can be a reference or not.
+    let unknown = ["t", "any"];
+    let expected = yes.map(|code| (code, Some(true))).into_iter();
+    let expected = expected.chain(no.map(|code| (code, Some(false))));
+    let expected = expected.chain(unknown.map(|code| (code, None)));
+    let mut wrong = Vec::new();
+    for (code, expected) in expected {
+        let project = project(&format!("{start} {code} }}"));
+        let ty = project.outer_type_of(wanted(&project));
+        let found = ty.as_ref().map(Type::is_borrowed);
+        if found != Some(expected) {
+            wrong.push(format!("{code}: {found:?} and not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_type_knows_what_somebody_calls_it() {
+    let start = "type Amount = i64; type Total = Amount; type Page<T> = Vec<T>;
+        struct All; impl Iterator for All { type Item = Amount; fn next(&mut self) -> Option<Self::Item> { None } }
+        fn f(id: i64, a: Amount, b: Total, c: Option<Amount>, d: Page<Amount>) {";
+    for (code, expected) in [
+        ("id", "i64"),
+        ("a", "i64 = crate::Amount"),
+        ("b", "i64 = crate::Amount = crate::Total"),
+        ("c.unwrap()", "i64 = crate::Amount"),
+        ("d", "Vec = crate::Page"),
+        ("d[0]", "i64 = crate::Amount"),
+        // Nobody calls it `All::Item`.
+        ("All.next().unwrap()", "i64 = crate::Amount"),
+    ] {
+        let project = project(&format!("{start} {code} }}"));
+        let ty = project.outer_type_of(wanted(&project));
+        let names = ty.map_or("-".to_owned(), |ty| {
+            ty.names().collect::<Vec<_>>().join(" = ")
+        });
+        assert_eq!(names, expected, "{code}");
+    }
+}
+
 /// Everything can come out of a `*`, but nobody has a `Some` of their own.
 #[test]
 fn a_star_does_not_hide_the_usual_names() {

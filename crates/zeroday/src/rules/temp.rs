@@ -611,7 +611,11 @@ impl<'a> Paths<'a> {
                     all.extend(comes_from(part).into_iter().map(|from| (from, is_here)));
                     // Those further away have less to do with the name.
                     if is_here {
-                        all.extend(part.targets().into_iter().map(|target| (target, false)));
+                        all.extend(
+                            part.sure_targets()
+                                .into_iter()
+                                .map(|target| (target, false)),
+                        );
                     }
                 }
             }
@@ -644,7 +648,7 @@ impl<'a> Paths<'a> {
     fn written_to(&self, code: Code<'a>) -> Option<usize> {
         let is_any = |list: &[&str]| list.iter().any(|name| code.is_named(name));
         match code.kind() {
-            Kind::Call { .. } if code.is_written_in("crate") => None,
+            Kind::Call { .. } if code.is_from("crate") => None,
             Kind::Call { .. } if is_any(MAKES) => Some(0),
             Kind::Call { .. } if is_any(COPIES) => Some(1),
             // daemonize

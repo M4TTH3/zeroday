@@ -553,7 +553,7 @@ fn starts_with_slash(mut code: Code) -> bool {
         code = match code.kind() {
             Kind::Borrow { value, .. } => code.at(*value),
             Kind::MethodCall { receiver, .. } => match code.name() {
-                "path" | "path_and_query" | "uri" => return code.targets().is_empty(),
+                "path" | "path_and_query" | "uri" => return code.sure_targets().is_empty(),
                 "map" | "map_or" | "unwrap" | "unwrap_or" | "unwrap_or_default"
                 | "unwrap_or_else"
                     if code.args().into_iter().all(is_same_text) =>

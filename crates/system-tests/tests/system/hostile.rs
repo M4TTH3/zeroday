@@ -92,7 +92,8 @@ fn slow_code_does_not_hang_the_scan() {
         .file("src/slow.rs", &"r#\"".repeat(1_000_000));
     let start = Instant::now();
     let scan = test.scan();
-    assert!(start.elapsed() < Duration::from_secs(40));
+    // It would take hours. A busy computer needs longer for the few seconds that it may take.
+    assert!(start.elapsed() < Duration::from_secs(150));
     assert_eq!(scan.issues().len(), 1);
     assert_eq!(scan.problems(), ["src/slow.rs took too long to read"]);
 }

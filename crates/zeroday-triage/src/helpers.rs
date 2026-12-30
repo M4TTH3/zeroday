@@ -486,7 +486,7 @@ impl<'a> Uses<'a> {
             // The value of a constant is no call, and it is shown in another way.
             None => {
                 let calls = self.project.calls();
-                (calls.definitions(self.project, self.at(call)), false)
+                (calls.sure_targets(self.project, self.at(call)), false)
             }
         };
         let missing = is_cut.then_some(Missing::TooMany);
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn a_function_without_a_body_is_not_all() {
         let code = "trait Check { fn ok(); } fn f<T: Check>() { T::ok(); Check::ok(); }";
-        assert_eq!(names(code), ["1 :Check", "0+ T::ok", "1+ Check::ok"]);
+        assert_eq!(names(code), ["1 :Check", "1+ T::ok", "1+ Check::ok"]);
     }
 
     #[test]

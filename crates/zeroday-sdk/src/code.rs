@@ -2,25 +2,35 @@ use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use zeroday_ast::{Certainty, File, FormatPart, Kind, Literal, NodeId, Place, Span, Targets, Type};
+use zeroday_ast::{
+    Certainty, File, FormatPart, Kind, Literal, NodeId, Place, Project, Span, Targets, Type,
+};
 
-use crate::{Sources, secrets};
+use crate::{RuleRun, Sources, secrets};
 
 /// A piece of code, such as a call or a function. Two are equal if they are the
 /// same place in the same file.
 #[derive(Clone, Copy)]
 pub struct Code<'a> {
-    pub(crate) sources: &'a Sources<'a>,
+    pub(crate) run: &'a RuleRun<'a>,
     pub(crate) place: Place,
 }
 
 impl<'a> Code<'a> {
-    pub(crate) fn new(sources: &'a Sources<'a>, place: Place) -> Self {
-        Code { sources, place }
+    pub(crate) fn new(run: &'a RuleRun<'a>, place: Place) -> Self {
+        Code { run, place }
+    }
+
+    pub(crate) fn sources(self) -> &'a Sources<'a> {
+        self.run.sources
+    }
+
+    pub(crate) fn project(self) -> &'a Project {
+        self.run.sources.project()
     }
 
     pub(crate) fn source(self) -> &'a File {
-        self.sources.project().file(self.place.file)
+        self.project().file(self.place.file)
     }
 
     /// The bytes in the file it takes up.
@@ -31,7 +41,7 @@ impl<'a> Code<'a> {
 
     /// Where the secrets in its file are.
     pub(crate) fn secrets(self) -> &'a [Range<usize>] {
-        self.sources.secrets(self.place.file)
+        self.sources().secrets(self.place.file)
     }
 
     /// Its text without any secrets, cut off if it is long.
@@ -129,7 +139,7 @@ impl<'a> Code<'a> {
         let Kind::Macro { path, .. } = *self.kind() else {
             return None;
         };
-        zeroday_ast::macro_name(self.sources.project(), self.source(), path)
+        zeroday_ast::macro_name(self.project(), self.source(), path)
     }
 
     /// The full names this may have, such as `sqlx::query` for a call, or
@@ -141,28 +151,56 @@ impl<'a> Code<'a> {
     /// Your own names start with the package, or with `my_app` in a test. Do not compare
     /// them with a text such as `crate::db::save`. [`Code::is_named`] knows both.
     pub fn full_names(self) -> Vec<String> {
-        self.sources.project().full_names(self.place)
+        self.project().full_names(self.place)
     }
 
     /// The functions of this project that a call goes to. Empty if we do not
     /// know, or if it is in a library. A function that is only named, as in
-    /// `list.map(f)`, counts as called.
+    /// `list.map(f)`, counts as called. An operator such as `a + b` goes to the `add` of your own
+    /// `impl Add`.
     ///
-    /// [`ProjectCx::callers`](crate::ProjectCx::callers) is the other way around, and
-    /// [`ProjectCx::possible_targets`](crate::ProjectCx::possible_targets) also has those that
-    /// are not sure.
-    pub fn targets(self) -> Vec<Code<'a>> {
+    /// [`ProjectCx::sure_callers`](crate::ProjectCx::sure_callers) is the other way around, and
+    /// [`Code::possible_targets`] also has those that are not sure.
+    pub fn sure_targets(self) -> Vec<Code<'a>> {
         // It has the name of a function, but it calls nothing by itself.
         if let Kind::Function { .. } = self.kind() {
             return Vec::new();
         }
-        let project = self.sources.project();
-        let places = project.calls().definitions(project, self.place).into_iter();
+        let project = self.project();
+        let places = project
+            .calls()
+            .sure_targets(project, self.place)
+            .into_iter();
+        places.map(|place| Code { place, ..self }).collect()
+    }
+
+    /// Every function of the project that a call can go to. Use it if a rule must not miss
+    /// one. For a call that surely goes somewhere, this is the same as [`Code::sure_targets`].
+    ///
+    /// For `store.save()` with a `store: &dyn Store`, `impl Store` or `S: Store`, that is the
+    /// `save` of each type with this trait. If nobody wrote down what `store` is, it is every
+    /// `save` that can be used there. [`Code::goes_to`] says which of these it is.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Whether a call can go to an `async fn` of the project.
+    /// fn can_wait(call: Code) -> bool {
+    ///     call.possible_targets().iter().any(|function| function.is_async())
+    /// }
+    /// ```
+    ///
+    /// If more than 16 methods have the same name, it is empty for a call where the type is not
+    /// clear, and `problems` in the manifest says so.
+    pub fn possible_targets(self) -> Vec<Code<'a>> {
+        let targets = self.all_targets().map_or(Vec::new(), |all| all.functions);
+        let places = targets.into_iter();
         places.map(|place| Code { place, ..self }).collect()
     }
 
     /// Whether a call can go to this function of the project, and how sure that is. `None` if
-    /// it goes somewhere else.
+    /// it goes somewhere else. Also `None` for an `x.save()` where nobody wrote down what `x` is
+    /// if more than 16 types have a `save`, and then `problems` in the manifest says so.
     ///
     /// ```
     /// use zeroday_sdk::{Certainty, Code};
@@ -182,13 +220,21 @@ impl<'a> Code<'a> {
     }
 
     /// Every function of the project with a body that a call can go to. The one in a trait has
-    /// none, if each type has its own. `None` if there are too many to know them all.
+    /// none, if each type has its own. `None` if we do not know them all, or can only go by the
+    /// name of a method.
     pub(crate) fn possible_bodies(self) -> Option<Vec<Code<'a>>> {
         let targets = self.all_targets()?;
+        let is_guess = targets.certainty == Certainty::SameName && !targets.functions.is_empty();
+        if targets.is_cut || is_guess {
+            return None;
+        }
         let functions = targets.functions.into_iter();
         let functions = functions.map(|place| Code { place, ..self });
-        let functions = functions.filter(|function| function.body().is_some());
-        (!targets.is_cut).then(|| functions.collect())
+        Some(
+            functions
+                .filter(|function| function.body().is_some())
+                .collect(),
+        )
     }
 
     /// Each input of a function or closure, with what this call gives for it. It counts `self`,
@@ -207,7 +253,7 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn args_for(self, function: Code<'a>) -> Vec<(Code<'a>, Code<'a>)> {
-        let project = self.sources.project();
+        let project = self.project();
         let pairs = project.inputs_of_call(self.place, function.place);
         let pairs = pairs.into_iter();
         pairs
@@ -216,9 +262,15 @@ impl<'a> Code<'a> {
     }
 
     pub(crate) fn all_targets(self) -> Option<Targets> {
-        let project = self.sources.project();
-        let is_call = !matches!(self.kind(), Kind::Function { .. });
-        is_call.then(|| project.calls().targets_of_call(project, self.place))
+        let project = self.project();
+        if let Kind::Function { .. } = self.kind() {
+            return None;
+        }
+        let targets = project.calls().targets_of_call(project, self.place);
+        if targets.is_cut {
+            self.run.note_missed(&[self.name().to_owned()]);
+        }
+        Some(targets)
     }
 
     /// What it is. A match on this gives numbers for the parts, which
@@ -247,7 +299,8 @@ impl<'a> Code<'a> {
 
     /// Whether it is in this module, such as `crate::db`, or in one inside it.
     pub fn is_in(self, module: &str) -> bool {
-        self.sources.project().is_in(self.place, module)
+        self.run.check_own_name("is_in", module);
+        self.project().is_in(self.place, module)
     }
 
     /// The code directly around it.
@@ -316,7 +369,9 @@ impl<'a> Code<'a> {
         tree.inside(self.place.node).map(move |id| self.at(id))
     }
 
-    /// The arguments of a call, macro or attribute. Empty for anything else.
+    /// The arguments of a call, macro or attribute. Empty for anything else, such as the name in
+    /// `list.map(save)`, which [`ProjectCx::calls`](crate::ProjectCx::calls) finds too. So use
+    /// [`Code::arg`] for one of them.
     pub fn args(self) -> Vec<Code<'a>> {
         match self.kind() {
             Kind::Call { args, .. }
@@ -325,6 +380,11 @@ impl<'a> Code<'a> {
             | Kind::Attribute { args, .. } => args.iter().map(|&arg| self.at(arg)).collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// One of [`Code::args`], counted from 0. `None` if it has not that many.
+    pub fn arg(self, number: usize) -> Option<Code<'a>> {
+        self.args().get(number).copied()
     }
 
     /// Whether the name in the code is for something in this module or library, such as
@@ -342,11 +402,14 @@ impl<'a> Code<'a> {
     /// /// Every call into `std::fs`, with or without an import.
     /// fn file_calls<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
     ///     let is_call = |code: Code| matches!(code.kind(), Kind::Call { .. });
-    ///     cx.find(|code| is_call(code) && code.is_written_in("std::fs"))
+    ///     cx.find(|code| is_call(code) && code.is_from("std::fs"))
     /// }
     /// ```
-    pub fn is_written_in(self, module: &str) -> bool {
-        self.sources.project().is_written_in(self.place, module)
+    ///
+    /// For the module that the code itself is in, use [`Code::is_in`].
+    pub fn is_from(self, module: &str) -> bool {
+        self.run.check_own_name("is_from", module);
+        self.project().is_written_in(self.place, module)
     }
 
     /// Whether other packages can use this definition, or this method, field or variant of one.
@@ -367,7 +430,7 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn is_exported(self) -> bool {
-        self.sources.project().is_exported(self.place)
+        self.project().is_exported(self.place)
     }
 
     /// The attributes above a definition, such as `#[derive(Debug)]`.
@@ -437,7 +500,7 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn type_of(self) -> Option<Type> {
-        self.sources.project().type_of(self.place)
+        self.project().type_of(self.place)
     }
 
     /// Like [`Code::type_of`], but it also gives the type of something that stands for a value
@@ -454,7 +517,7 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn outer_type_of(self) -> Option<Type> {
-        self.sources.project().outer_type_of(self.place)
+        self.project().outer_type_of(self.place)
     }
 
     /// Whether a value has a type, or points to one, as an `Arc<Db>` does to a `Db`. Names
@@ -463,12 +526,45 @@ impl<'a> Code<'a> {
     /// An `Option<Db>` is no `Db`, so that is `false` too. See [`Code::has_type_inside`]. A
     /// call of `async fn open() -> Db` has the type `Db`, with and without an `.await`.
     pub fn has_type(self, wanted: &str) -> bool {
-        let project = self.sources.project();
+        self.run.check_own_name("has_type", wanted);
+        let project = self.project();
         self.outer_type_of().is_some_and(|ty| {
             let given = ty.awaited().into_iter().flat_map(Type::with_target);
             let mut all = ty.with_target().chain(given);
-            all.any(|ty| project.name_ends_with(&ty.name, wanted))
+            all.any(|ty| ty.names().any(|name| project.name_ends_with(name, wanted)))
         })
+    }
+
+    /// Whether a value is only a reference, such as `&Db` or `&mut Db`. What only has a
+    /// reference to a value does not end it. `None` if we cannot tell.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind};
+    ///
+    /// /// Whether a function gets a transaction and ends it, as `fn commit(tx: Transaction)`.
+    /// fn ends_a_transaction(function: Code) -> bool {
+    ///     let Kind::Function { params, .. } = function.kind() else {
+    ///         return false;
+    ///     };
+    ///     let mut inputs = params.iter().map(|&input| function.at(input));
+    ///     inputs.any(|input| input.has_type("Transaction") && input.is_borrowed() == Some(false))
+    /// }
+    /// ```
+    pub fn is_borrowed(self) -> Option<bool> {
+        if let Some(ty) = self.outer_type_of() {
+            return ty.is_borrowed();
+        }
+        // After `use a::*` we may not know which type it is, but we still see the `&`.
+        let ty = match self.kind() {
+            Kind::Param { ty: Some(ty), .. }
+            | Kind::Let { ty: Some(ty), .. }
+            | Kind::Global { ty: Some(ty), .. }
+            | Kind::FieldDef { ty, .. } => *ty,
+            Kind::NamedType { .. } => self.place.node,
+            Kind::Borrow { .. } => return Some(true),
+            _ => return None,
+        };
+        self.source().tree.is_behind_reference(ty).then_some(true)
     }
 
     /// Like [`Code::has_type`], but the type can also be a part of the written one, as in
@@ -478,6 +574,7 @@ impl<'a> Code<'a> {
     /// It does not look at the fields of a struct. Something like `impl Fn(Db)` only counts
     /// for the input, field or `let` where it is written, and not where somebody uses that.
     pub fn has_type_inside(self, wanted: &str) -> bool {
+        self.run.check_own_name("has_type_inside", wanted);
         let written = match self.kind() {
             Kind::Param { ty, .. } | Kind::Let { ty, .. } | Kind::Global { ty, .. } => *ty,
             Kind::FieldDef { ty, .. } => Some(*ty),
@@ -487,10 +584,10 @@ impl<'a> Code<'a> {
         if parts.any(|part| part.is_named(wanted)) {
             return true;
         }
-        let project = self.sources.project();
+        let project = self.project();
         self.outer_type_of().is_some_and(|ty| {
             let mut all = ty.with_parts();
-            all.any(|ty| project.name_ends_with(&ty.name, wanted))
+            all.any(|ty| ty.names().any(|name| project.name_ends_with(name, wanted)))
         })
     }
 
@@ -508,7 +605,7 @@ impl<'a> Code<'a> {
 
     /// Whether this name is used as a value, and not to call or build something.
     pub(crate) fn is_passed_on(self) -> bool {
-        if self.sources.project().is_word_in_attribute(self.place) {
+        if self.project().is_word_in_attribute(self.place) {
             return false;
         }
         let is_this = |node: NodeId| node == self.place.node;
@@ -524,15 +621,34 @@ impl<'a> Code<'a> {
     }
 
     /// Whether one of its [full names](Code::full_names) ends with `wanted`, so
-    /// `query` and `sqlx::query` both fit `sqlx::query(...)`.
+    /// `query` and `sqlx::query` both fit `sqlx::query(...)`. A name with a `!` only fits a macro.
+    ///
+    /// For the method in `x.save()`, that needs the type of `x`. If nobody wrote it down, this
+    /// says no to every name. [`Code::name`] and [`Code::is_call_to`] also work then.
     pub fn is_named(self, wanted: &str) -> bool {
-        self.sources.project().is_named(self.place, wanted)
+        self.run.check_own_name("is_named", wanted);
+        let Some(name) = self.name_to_find(wanted) else {
+            return false;
+        };
+        self.project().is_named(self.place, name)
+    }
+
+    /// The name without its `!`. `None` if it has one, and this is no macro.
+    fn name_to_find(self, wanted: &str) -> Option<&str> {
+        match wanted.strip_suffix('!') {
+            Some(name) => matches!(self.kind(), Kind::Macro { .. }).then_some(name),
+            None => Some(wanted),
+        }
     }
 
     /// Like [`Code::is_named`], for a name that makes code safe. After `pub use a::check`,
     /// `crate::check` is only surely that one if nothing else can have the name.
     pub fn is_surely_named(self, wanted: &str) -> bool {
-        self.sources.project().is_surely_named(self.place, wanted)
+        self.run.check_own_name("is_surely_named", wanted);
+        let Some(name) = self.name_to_find(wanted) else {
+            return false;
+        };
+        self.project().is_surely_named(self.place, name)
     }
 
     /// Where a variable was created, which is a `Let`, `Param`, `For`, `Arm` or

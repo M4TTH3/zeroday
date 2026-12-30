@@ -2,16 +2,24 @@
 
 use std::collections::BTreeMap;
 
+use zeroday_ast::Place;
+
 use crate::fields::{Fields, Meeting, Path};
 
 /// Where marked data comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Label {
-    /// Something that a rule calls untrusted.
-    #[default]
-    Source,
+    /// Something that a rule calls untrusted. It only says where that is if the rule wants to
+    /// know every source, because it takes longer to tell them apart.
+    Source(Option<Place>),
     /// An input of the function, by number.
     Input(u32),
+}
+
+impl Default for Label {
+    fn default() -> Self {
+        Label::Source(None)
+    }
 }
 
 /// Says that a part of a value is untrusted, with everything in there.
@@ -84,7 +92,7 @@ impl Mark {
     /// The same for a part of what it comes from.
     fn beyond(self, part: Path) -> Mark {
         match self.label {
-            Label::Source => self,
+            Label::Source(_) => self,
             Label::Input(_) => Mark {
                 from: self.from.then(part),
                 ..self
@@ -340,7 +348,7 @@ mod tests {
     #[test]
     fn a_mark_without_the_functions_is_new() {
         let fields = fields(1);
-        let all = Mark::new(Label::Source);
+        let all = Mark::new(Label::default());
         let uncalled = all.inside(Path::UNCALLED);
         assert!(all.covers(uncalled, &fields));
         assert!(!uncalled.covers(all, &fields));

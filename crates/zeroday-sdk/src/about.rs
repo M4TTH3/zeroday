@@ -75,7 +75,7 @@ impl<'a> Code<'a> {
             let found = code.comments_before(code.start(), false);
             (!found.is_empty()).then_some(found)
         });
-        text::hits(self.sources, self.place.file, &found.unwrap_or_default())
+        text::hits(self.run, self.place.file, &found.unwrap_or_default())
     }
 
     /// Whether this is compiled, if `ask` says which options are on. `None` if that depends on
@@ -83,7 +83,8 @@ impl<'a> Code<'a> {
     ///
     /// It knows `#[cfg(..)]` and `cfg_if!`, also around the module and on the line `mod name;`
     /// in another file. A plain `if cfg!(unix)` does not count, because its code always has to
-    /// compile.
+    /// compile. In another macro, such as your own `on_unix! { .. }`, the answer is `None`,
+    /// because it can add a condition.
     ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx};
@@ -102,12 +103,13 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn is_built(self, ask: impl Fn(&str, Option<&str>) -> Option<bool>) -> Option<bool> {
-        self.sources.project().is_built(self.place, &ask)
+        self.project().is_built(self.place, &ask)
     }
 
     /// Whether `#[derive(..)]` above a type has this name, such as `Debug` or
     /// `serde::Serialize`. It also looks into `#[cfg_attr(..)]`.
     pub fn derives(self, wanted: &str) -> bool {
+        self.run.check_own_name("derives", wanted);
         let derived = self.source().tree.derived(self.place.node).into_iter();
         let mut derived = derived.map(|name| self.at(name));
         // The `Debug` in `#[educe(Debug = ..)]` has no full name.

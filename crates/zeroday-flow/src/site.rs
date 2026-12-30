@@ -538,7 +538,7 @@ fn picked_values(project: &Project, taint: &Taint) -> HashMap<Place, bool> {
             // `list.map(run)` calls it, and a constant is a value.
             Kind::Path { .. } => {
                 file.names.variable(place.node).is_some()
-                    || project.calls().definitions(project, **place).is_empty()
+                    || project.calls().sure_targets(project, **place).is_empty()
             }
             Kind::Param { .. } => false,
             code => !graph::runs(code),
@@ -607,6 +607,9 @@ pub struct PassedFunction {
     pub number: usize,
     pub is_sink: bool,
     pub outputs: Vec<Output>,
+    /// The only inputs that get the other arguments, by number, as `State(app)` in
+    /// `from_fn_with_state(app, guard)`. `None` if any of them can.
+    pub gets: Option<HashSet<usize>>,
 }
 
 /// An argument that is safe if the answer of a call is a yes.
@@ -662,8 +665,12 @@ impl Site {
     /// Whether nobody gets what the functions in `passed` give back, as in
     /// `Router::new().fallback(load)`.
     pub fn drops_answers(&self) -> bool {
-        let is_dropped =
-            |output: &Output| matches!(output, Output::Library(Effect::Clean | Effect::First));
+        let is_dropped = |output: &Output| {
+            matches!(
+                output,
+                Output::Library(Effect::Clean | Effect::First | Effect::FirstAndLast)
+            )
+        };
         !self.outputs.is_empty() && self.outputs.iter().all(is_dropped)
     }
 }
@@ -1042,6 +1049,7 @@ impl<'a> Sites<'a> {
             number,
             is_sink: !self.dangers(function, None).is_empty(),
             outputs: self.outputs(function, &[]),
+            gets: self.inputs_with_state(node, function),
         });
         let mut passed: Vec<_> = passed.collect();
         let sinks = self.sinks(node, call);
@@ -1448,7 +1456,13 @@ impl<'a> Sites<'a> {
         }
         match self.own_functions(node) {
             [] if self.encodes(node) => vec![Output::Library(Effect::Clean)],
-            [] if self.sets_up_a_server(node, args) => vec![Output::Library(Effect::First)],
+            [] if self.sets_up_a_server(node, args) => {
+                let effect = match self.puts_in_a_router(node, args) {
+                    true => Effect::FirstAndLast,
+                    false => Effect::First,
+                };
+                vec![Output::Library(effect)]
+            }
             [] => vec![self.library(node)],
             own if self.is_own(node) || self.has_a_rare_name(node) => {
                 vec![Output::Own(own.to_vec())]
@@ -1534,18 +1548,51 @@ impl<'a> Sites<'a> {
     fn sets_up_a_server(&self, node: NodeId, args: &[Value]) -> bool {
         // Without another argument, nothing goes in.
         matches!(self.file().tree.kind(node), Kind::MethodCall { args, .. } if !args.is_empty())
-            && args.first().is_some_and(|&first| {
-                let mut types = library::PARTS_OF_A_SERVER.iter();
-                types.any(|ty| {
-                    let from = MadeBy {
-                        call: None,
-                        ty,
-                        any_method: true,
-                        is_safe: true,
-                    };
-                    self.comes_from(first, from)
-                })
-            })
+            && args
+                .first()
+                .is_some_and(|&first| self.is_of_a_server(first))
+    }
+
+    /// Whether a value is a router or another part of a server.
+    fn is_of_a_server(&self, value: Value) -> bool {
+        let mut types = library::PARTS_OF_A_SERVER.iter();
+        types.any(|ty| {
+            let from = MadeBy {
+                call: None,
+                ty,
+                any_method: true,
+                is_safe: true,
+            };
+            self.comes_from(value, from)
+        })
+    }
+
+    /// Whether a method puts its last argument into a router, as in
+    /// `app.merge(other)`. Then what is in the other one is in this one too.
+    fn puts_in_a_router(&self, node: NodeId, args: &[Value]) -> bool {
+        let name = self.name(node);
+        let last = args.last();
+        library::takes_a_router(name)
+            || name == "service" && last.is_some_and(|&last| self.is_of_a_server(last))
+    }
+
+    /// See [`PassedFunction::gets`].
+    fn inputs_with_state(&self, call: NodeId, function: NodeId) -> Option<HashSet<usize>> {
+        let tree = &self.file().tree;
+        if !library::gives_state(self.file().names.globals(tree.name_node(call))) {
+            return None;
+        }
+        let calls = self.project.calls();
+        let functions = calls.sure_targets(self.project, self.place(function));
+        let mut found = HashSet::new();
+        for function in &functions {
+            let tree = &self.project.file(function.file).tree;
+            if let Kind::Function { params, .. } = tree.kind(function.node) {
+                let numbers = 0..params.len();
+                found.extend(numbers.filter(|&number| library::is_state(tree, params[number])));
+            }
+        }
+        (!functions.is_empty()).then_some(found)
     }
 
     /// Whether this is `RunQueryDsl::execute(query, connection)` of diesel.

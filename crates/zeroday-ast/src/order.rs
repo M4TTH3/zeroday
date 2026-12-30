@@ -1,6 +1,11 @@
 //! In which order the code of a function can run.
 
-use crate::{ExitKind, Kind, NodeId, Place, Project, Span, Tree, ends, macro_name};
+use std::sync::OnceLock;
+
+use crate::dominators::Dominators;
+use crate::{
+    ExitKind, Kind, Literal, NodeId, Place, Project, Span, Tree, ends, macro_name, together,
+};
 
 /// The ways through a function, a closure or an `async` block.
 ///
@@ -8,21 +13,48 @@ use crate::{ExitKind, Kind, NodeId, Place, Project, Span, Tree, ends, macro_name
 /// `x`, then `check(x)` and then `save(..)`. The names `check` and `save` have none, because
 /// nothing runs there. A closure, an `async` block or a function in there is one piece, because
 /// it can run at any time or never.
+///
+/// A condition such as `a && b` has two points, one for each answer, because what runs after it
+/// is not the same.
 #[derive(Debug)]
 pub struct Order {
     /// What is done at each point. `None` for the start, for the end, and for places where ways
     /// meet.
     nodes: Vec<Option<NodeId>>,
-    /// The point of each piece of code, sorted by code.
+    /// The points of each piece of code, sorted by code.
     points: Vec<(NodeId, u32)>,
     next: Arrows,
     before: Arrows,
     exits: Vec<(u32, NodeId, ExitKind)>,
+    /// Sorted by point.
+    answers: Vec<Answered>,
+    dominators: OnceLock<Dominators>,
+}
+
+/// What a question has to say so that a way goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Answer {
+    /// A part of a condition, the pattern of an arm, a `let` with an `else`, an `assert_eq!` or
+    /// an `x?`. In `if x? { .. }`, there are two questions about the `x?`: if it goes well, and
+    /// then if the value is true.
+    pub question: NodeId,
+    /// Whether it has to be true, to fit or to go well.
+    pub is: bool,
+}
+
+/// A point that a way only gets to with this answer.
+#[derive(Debug)]
+struct Answered {
+    point: u32,
+    answer: Answer,
+    /// Whether the parts of the question do not say it already. For `a && b` they do if it is
+    /// true, but nobody knows which one was false.
+    is_new: bool,
 }
 
 /// Where the ways go from each point.
 #[derive(Debug)]
-struct Arrows {
+pub(crate) struct Arrows {
     /// Where the ones of each point start in `to`, and at the end where they stop.
     starts: Vec<u32>,
     to: Vec<u32>,
@@ -49,7 +81,7 @@ pub struct Before {
 }
 
 /// The point where the function starts.
-const START: u32 = 0;
+pub(crate) const START: u32 = 0;
 
 impl Order {
     /// Whether code runs on its own, and has an order of its own.
@@ -60,10 +92,15 @@ impl Order {
         )
     }
 
-    /// The function, closure or `async` block that some code belongs to.
+    /// The function, closure or `async` block that some code belongs to. `None` for code that
+    /// does not run with it, such as the value of a `const` in a function.
     pub fn root_of(tree: &Tree, node: NodeId) -> Option<NodeId> {
         let mut around = tree.around(node);
-        around.find(|&id| Self::is_root(tree.kind(id)))
+        let first = around.find(|&id| {
+            let kind = tree.kind(id);
+            Builder::is_one_piece(kind) && !matches!(kind, Kind::NamedType { .. })
+        })?;
+        Self::is_root(tree.kind(first)).then_some(first)
     }
 
     /// Reads a function, closure or `async` block.
@@ -76,19 +113,21 @@ impl Order {
             points: vec![(root.node, START)],
             arrows: Vec::new(),
             exits: Vec::new(),
+            answers: Vec::new(),
             last: Vec::new(),
             current: vec![START],
             saved: Vec::new(),
             frames: Vec::new(),
+            groups: Vec::new(),
             todo: Vec::new(),
         };
         builder.run();
         builder.finish()
     }
 
-    /// How many points it has, as a measure for how much memory it takes.
+    /// How many points and arrows it has, as a measure for how much memory it takes.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.len() + self.next.to.len()
     }
 
     /// Whether there is nothing in it, as for a function without a body.
@@ -100,39 +139,75 @@ impl Order {
     /// function itself. A way ends where `stop` says so. That code is not a part of it. `None`
     /// if the code is not in this function.
     pub fn after(&self, tree: &Tree, from: NodeId, stop: &dyn Fn(NodeId) -> bool) -> Option<After> {
-        let (seen, stops) = self.walk(self.point(tree, from)?, stop, &self.next);
-        let exits = self
-            .exits
-            .iter()
-            .filter(|(point, ..)| seen[*point as usize]);
+        let (_, from) = self.piece(tree, from)?;
+        let way = self.walk(from, stop, &self.next);
+        let exits = self.exits.iter();
+        let exits = exits.filter(|(point, ..)| way.seen[*point as usize]);
         Some(After {
             exits: exits.map(|&(_, node, kind)| (node, kind)).collect(),
-            nodes: self.found(&seen),
-            stops,
+            nodes: way.nodes,
+            stops: way.stops,
         })
     }
 
     /// All ways that lead to some code. They go back until `stop` says so. `None` if nothing
     /// leads there, because it is the function itself or not in it.
     pub fn before(&self, tree: &Tree, to: NodeId, stop: &dyn Fn(NodeId) -> bool) -> Option<Before> {
-        let to = self.point(tree, to).filter(|&to| to != START)?;
-        let (seen, _) = self.walk(to, stop, &self.before);
+        let (_, to) = self.piece(tree, to)?;
+        if to[0].1 == START {
+            return None;
+        }
+        let way = self.walk(to, stop, &self.before);
         Some(Before {
-            from_start: seen[START as usize],
-            nodes: self.found(&seen),
+            from_start: way.seen[START as usize],
+            nodes: way.nodes,
         })
+    }
+
+    /// The answers that are needed to get to some code, in the order of the questions. It only
+    /// has those that every way needs. For the `x` in `if a || b { x }`, that is `a || b`, but
+    /// not `a`. Empty for code that never runs, or that is not in this function.
+    pub fn answers_for(&self, tree: &Tree, to: NodeId) -> Vec<Answer> {
+        let points = self.piece(tree, to).map_or(&[][..], |(_, points)| points);
+        self.answers_before(points.iter().map(|&(_, point)| point))
+    }
+
+    /// The same for the ways where this code is true, or where it is false. For a true `a && b`,
+    /// that is what is needed to get there, and then `a` and `b`.
+    pub fn answers_if(&self, tree: &Tree, node: NodeId, is: bool) -> Vec<Answer> {
+        let answer = Answer { question: node, is };
+        let mut all = self.answers.iter();
+        match all.find(|answered| answered.answer == answer) {
+            Some(answered) => self.answers_before(std::iter::once(answered.point)),
+            // It is only a value, so nobody asked.
+            None => {
+                let mut all = self.answers_for(tree, node);
+                all.push(answer);
+                all
+            }
+        }
+    }
+
+    fn answers_before(&self, points: impl Iterator<Item = u32>) -> Vec<Answer> {
+        let find = || Dominators::of(&self.next, &self.before);
+        let on_the_way = self.dominators.get_or_init(find).before_all(points);
+        let answers = on_the_way.filter_map(|point| {
+            let index = self.answers.binary_search_by_key(&point, |one| one.point);
+            let answered = &self.answers[index.ok()?];
+            answered.is_new.then_some(answered.answer)
+        });
+        let mut answers: Vec<Answer> = answers.collect();
+        answers.reverse();
+        answers
     }
 
     /// Whether the function can get past some code. Not if the code always ends with something
     /// like `return` or `break`, or if it never runs.
     pub fn is_passed(&self, tree: &Tree, node: NodeId) -> bool {
-        let point = self.point(tree, node);
-        point.is_some_and(|point| point == START || !self.before.from(point).is_empty())
-    }
-
-    /// Where some code is done.
-    fn point(&self, tree: &Tree, node: NodeId) -> Option<u32> {
-        self.piece(tree, node).map(|(_, point)| point)
+        let is_reached =
+            |&(_, point): &(_, u32)| point == START || !self.before.from(point).is_empty();
+        let piece = self.piece(tree, node);
+        piece.is_some_and(|(_, points)| points.iter().any(is_reached))
     }
 
     /// The piece that some code belongs to. That is mostly the code itself. A type or a name does
@@ -141,52 +216,57 @@ impl Order {
         self.piece(tree, node).map(|(piece, _)| piece)
     }
 
-    fn piece(&self, tree: &Tree, node: NodeId) -> Option<(NodeId, u32)> {
+    /// The same, with its points.
+    fn piece(&self, tree: &Tree, node: NodeId) -> Option<(NodeId, &[(NodeId, u32)])> {
         let mut around = std::iter::once(node).chain(tree.around(node));
         around.find_map(|node| {
-            let place = self.points.binary_search_by_key(&node, |&(node, _)| node);
-            place.ok().map(|place| self.points[place])
+            let first = self.points.partition_point(|&(other, _)| other < node);
+            let own = self.points[first..].iter();
+            let count = own.take_while(|&&(other, _)| other == node).count();
+            (count > 0).then(|| (node, &self.points[first..first + count]))
         })
     }
 
-    /// The points that arrows lead to, and the code where that stopped.
-    fn walk(
-        &self,
-        from: u32,
-        stop: &dyn Fn(NodeId) -> bool,
-        arrows: &Arrows,
-    ) -> (Vec<bool>, Vec<NodeId>) {
-        let mut seen = vec![false; self.nodes.len()];
-        let mut stops = Vec::new();
-        let mut todo = vec![from];
+    /// Follows arrows until `stop` says yes.
+    fn walk(&self, from: &[(NodeId, u32)], stop: &dyn Fn(NodeId) -> bool, arrows: &Arrows) -> Way {
+        let mut way = Way {
+            seen: vec![false; self.nodes.len()],
+            nodes: Vec::new(),
+            stops: Vec::new(),
+        };
+        let mut todo: Vec<u32> = from.iter().map(|&(_, point)| point).collect();
         while let Some(at) = todo.pop() {
             for &to in arrows.from(at) {
                 let place = to as usize;
-                if seen[place] {
+                if way.seen[place] {
                     continue;
                 }
-                match self.nodes[place].filter(|&node| stop(node)) {
-                    Some(node) => stops.push(node),
-                    None => {
-                        seen[place] = true;
-                        todo.push(to);
-                    }
+                let node = self.nodes[place];
+                if let Some(node) = node.filter(|&node| stop(node)) {
+                    way.stops.push(node);
+                    continue;
                 }
+                way.nodes.extend(node);
+                way.seen[place] = true;
+                todo.push(to);
             }
         }
-        stops.sort_unstable();
-        stops.dedup();
-        (seen, stops)
+        for nodes in [&mut way.nodes, &mut way.stops] {
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
+        way
     }
+}
 
-    fn found(&self, seen: &[bool]) -> Vec<NodeId> {
-        let nodes = self.nodes.iter().zip(seen);
-        let mut nodes: Vec<NodeId> = nodes
-            .filter_map(|(node, &seen)| node.filter(|_| seen))
-            .collect();
-        nodes.sort_unstable();
-        nodes
-    }
+/// Where arrows lead.
+struct Way {
+    /// For each point, whether it is on the way.
+    seen: Vec<bool>,
+    /// The code there, sorted by number.
+    nodes: Vec<NodeId>,
+    /// Where it stopped, sorted too.
+    stops: Vec<NodeId>,
 }
 
 impl Arrows {
@@ -209,7 +289,12 @@ impl Arrows {
         Arrows { starts, to }
     }
 
-    fn from(&self, point: u32) -> &[u32] {
+    /// How many points there are.
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    pub(crate) fn from(&self, point: u32) -> &[u32] {
         let point = point as usize;
         &self.to[self.starts[point] as usize..self.starts[point + 1] as usize]
     }
@@ -218,8 +303,22 @@ impl Arrows {
 /// What to do next. Code can be nested very deeply, so this does not call itself.
 enum Todo {
     Visit(NodeId),
+    /// The same for code that is there for sure, also with a `#[cfg]`.
+    Always(NodeId),
     /// The code in it is read, so it is done now.
     Done(NodeId),
+    /// Reads a condition. After that, the current ways are those where it is true, and the last
+    /// saved place has those where it is false.
+    Test(NodeId),
+    /// The parts of a condition such as `a && b` are read, and it is done with both answers. The
+    /// ways are the same as after `Test`.
+    Tested(NodeId),
+    /// The same if it is only a value here. It is done later, where these ways meet.
+    Valued(NodeId),
+    /// The same for a question without parts.
+    Asked(NodeId),
+    /// Something else that is not true, as in `assert!(x)`, ends the function.
+    Fail(NodeId, ExitKind),
     /// Remembers where we are, to go on from there on another way.
     Save,
     /// Goes back to the last saved place, and saves this one instead.
@@ -228,8 +327,10 @@ enum Todo {
     Meet,
     /// Goes on from the last saved place only.
     Back,
-    /// The next way from the last saved place can also start here.
-    Offer,
+    /// The two last saved places are one from now on.
+    Join,
+    /// Saves a place that nothing leads to.
+    Never,
     /// The start of a loop, of a block with a label, or of a `select!`.
     Open(NodeId),
     /// One branch of a `select!` waited for its value. The others can still do that.
@@ -238,6 +339,14 @@ enum Todo {
     Leave,
     /// The end of it. Goes on after it.
     Close,
+    /// The start of several pieces with a `#[cfg]`, see [`together`].
+    Group,
+    /// The next one of them, and after which ones it can come.
+    Part(NodeId, Vec<usize>),
+    /// This one is done.
+    PartDone,
+    /// The end of all, and which ones can be the last.
+    Ungroup(Vec<usize>),
 }
 
 /// Something that has more than one round, or that `break` can leave.
@@ -257,12 +366,15 @@ struct Builder<'a> {
     points: Vec<(NodeId, u32)>,
     arrows: Vec<(u32, u32)>,
     exits: Vec<(u32, NodeId, ExitKind)>,
+    answers: Vec<Answered>,
     /// The code that gives the result, sorted.
     last: Vec<NodeId>,
     /// The points that lead to the next one. Empty after a `return`.
     current: Vec<u32>,
     saved: Vec<Vec<u32>>,
     frames: Vec<Frame>,
+    /// Where each part of a group ends. The first one is where the group starts.
+    groups: Vec<Vec<Vec<u32>>>,
     todo: Vec<Todo>,
 }
 
@@ -293,6 +405,8 @@ impl Builder<'_> {
             nodes: self.nodes,
             points: self.points,
             exits: self.exits,
+            answers: self.answers,
+            dominators: OnceLock::new(),
         }
     }
 
@@ -304,7 +418,17 @@ impl Builder<'_> {
     fn act(&mut self, todo: Todo) {
         match todo {
             Todo::Visit(node) => self.visit(node),
+            Todo::Always(node) => self.visit_always(node),
             Todo::Done(node) => self.done(node),
+            Todo::Test(node) => self.test(node),
+            Todo::Tested(node) => self.answer_both(node, Some(node), true),
+            Todo::Valued(node) => self.answer_both(node, None, true),
+            Todo::Asked(node) => self.answer_both(node, None, false),
+            Todo::Fail(node, kind) => {
+                let point = self.add_point(Some(node));
+                self.points.push((node, point));
+                self.leave(point, node, kind, true);
+            }
             Todo::Save => self.saved.push(self.current.clone()),
             Todo::Swap => self.swap(),
             Todo::Meet => {
@@ -312,12 +436,13 @@ impl Builder<'_> {
                 self.add(saved);
             }
             Todo::Back => self.current = self.saved.pop().unwrap_or_default(),
-            Todo::Offer => {
-                let here = self.current.clone();
+            Todo::Join => {
+                let last = self.saved.pop().unwrap_or_default();
                 self.swap();
-                self.add(here);
+                self.add(last);
                 self.swap();
             }
+            Todo::Never => self.saved.push(Vec::new()),
             Todo::Again => {
                 if let Some(again) = self.frames.last().and_then(|frame| frame.again) {
                     self.lead_to(again);
@@ -347,7 +472,62 @@ impl Builder<'_> {
                     self.add(frame.leaves);
                 }
             }
+            Todo::Group => {
+                let start = std::mem::take(&mut self.current);
+                self.groups.push(vec![start]);
+            }
+            Todo::Part(node, after) => {
+                self.go_on_after(&after);
+                self.plan(vec![Todo::Always(node), Todo::PartDone]);
+            }
+            Todo::PartDone => {
+                let end = std::mem::take(&mut self.current);
+                if let Some(group) = self.groups.last_mut() {
+                    group.push(end);
+                }
+            }
+            Todo::Ungroup(after) => {
+                self.go_on_after(&after);
+                self.groups.pop();
+            }
         }
+    }
+
+    /// A question is true on the current ways, and false on those from the last saved place.
+    fn answer_both(&mut self, question: NodeId, node: Option<NodeId>, has_parts: bool) {
+        for is in [true, false] {
+            // If there is only one way here, and it comes from the answer of a part, that says it.
+            let is_known = has_parts && self.is_after_answer();
+            let point = self.add_point(node);
+            self.points.extend(node.map(|node| (node, point)));
+            self.answer(point, Answer { question, is }, !is_known);
+            self.swap();
+        }
+    }
+
+    fn answer(&mut self, point: u32, answer: Answer, is_new: bool) {
+        self.answers.push(Answered {
+            point,
+            answer,
+            is_new,
+        });
+    }
+
+    fn is_after_answer(&self) -> bool {
+        let [point] = self.current[..] else {
+            return false;
+        };
+        let found = self.answers.binary_search_by_key(&point, |one| one.point);
+        found.is_ok()
+    }
+
+    /// Goes on where some parts of a group end.
+    fn go_on_after(&mut self, parts: &[usize]) {
+        let group = self.groups.last();
+        let ends = parts.iter().filter_map(|&part| group?.get(part));
+        let ends = ends.flatten().copied().collect();
+        self.current.clear();
+        self.add(ends);
     }
 
     /// Goes on with the ways that were put aside, and puts the current ones aside.
@@ -387,27 +567,28 @@ impl Builder<'_> {
 
     /// Plans the parts of some code in the order they run.
     fn visit(&mut self, node: NodeId) {
-        use Todo::{Back, Close, Done, Meet, Open, Save, Swap, Visit};
+        // With `#[cfg(unix)]`, it can be missing. An arm is not, see `choice`.
+        let is_arm = matches!(self.tree.kind(node), Kind::Arm { .. });
+        match self.tree.is_conditional(node) && !is_arm {
+            true => self.plan(vec![Todo::Save, Todo::Always(node), Todo::Meet]),
+            false => self.visit_always(node),
+        }
+    }
+
+    fn visit_always(&mut self, node: NodeId) {
+        use Todo::{Asked, Back, Close, Done, Meet, Open, Save, Swap, Test, Visit};
 
         let tree = self.tree;
         let mut plan = Vec::new();
-        // With `#[cfg(unix)]`, it can be missing.
-        let is_conditional = tree.is_conditional(node);
-        if is_conditional {
-            plan.push(Save);
-        }
         match tree.kind(node) {
             Kind::If {
                 condition,
                 then,
                 otherwise,
             } => {
-                plan.extend([Visit(*condition), Save, Visit(*then), Swap]);
+                plan.extend([Test(*condition), Visit(*then), Swap]);
                 plan.extend(otherwise.map(Visit));
                 plan.push(Meet);
-            }
-            Kind::Binary { left, right, op } if matches!(tree.text(*op), "&&" | "||") => {
-                plan.extend([Visit(*left), Save, Visit(*right), Meet]);
             }
             Kind::Let {
                 pattern,
@@ -417,23 +598,15 @@ impl Builder<'_> {
             } => {
                 plan.extend(value.map(Visit));
                 if let Some(otherwise) = otherwise {
-                    plan.extend([Save, Visit(*otherwise), Back]);
+                    plan.extend([Save, Asked(node), Swap, Visit(*otherwise), Back]);
                 }
                 plan.push(Visit(*pattern));
             }
-            Kind::LetCondition { pattern, value } => plan.extend([Visit(*value), Visit(*pattern)]),
             Kind::Assign { target, value, .. } => plan.extend([Visit(*value), Visit(*target)]),
             Kind::Loop { body, .. } => plan.extend([Open(node), Visit(*body), Close]),
             Kind::While {
                 condition, body, ..
-            } => plan.extend([
-                Open(node),
-                Visit(*condition),
-                Save,
-                Visit(*body),
-                Close,
-                Meet,
-            ]),
+            } => plan.extend([Open(node), Test(*condition), Visit(*body), Close, Meet]),
             Kind::For {
                 pattern,
                 over,
@@ -448,70 +621,151 @@ impl Builder<'_> {
                 Close,
                 Meet,
             ]),
-            Kind::Match { on, arms } => {
+            Kind::Match { on, arms } if !is_a_test(tree, node) => {
                 plan.push(Visit(*on));
                 plan.extend(self.choice(arms));
             }
-            Kind::Macro { path, args } => match self.macro_name(*path) {
-                Some("select" | "select_biased") => plan.extend(self.select(node, args)),
-                _ => plan.extend(args.iter().copied().map(Visit)),
-            },
+            Kind::Macro { path, args } => plan.extend(self.macro_call(node, *path, args)),
             // Nothing runs at the name of a function. `x.f` in `(x.f)(y)` is not only a name.
             Kind::Call { callee, args } if matches!(tree.kind(*callee), Kind::Path { .. }) => {
                 plan.extend(args.iter().copied().map(Visit));
             }
-            Kind::Block {
-                label: Some(_),
-                body,
-                value,
-            } => {
-                plan.push(Open(node));
-                plan.extend(body.iter().copied().chain(*value).map(Visit));
-                plan.push(Close);
+            Kind::Block { label, body, value } => {
+                let all: Vec<NodeId> = body.iter().copied().chain(*value).collect();
+                plan.extend(label.map(|_| Open(node)));
+                plan.extend(self.one_after_another(&all));
+                plan.extend(label.map(|_| Close));
             }
             kind if Self::is_one_piece(kind) => {}
-            kind => kind.each_child(&mut |child| plan.push(Visit(child))),
+            kind => match self.value(node) {
+                Some(both) => plan.extend(both),
+                None => kind.each_child(&mut |child| plan.push(Visit(child))),
+            },
         }
         plan.push(Done(node));
-        if is_conditional {
-            plan.push(Meet);
-        }
         self.plan(plan);
     }
 
-    /// Only one of these runs.
-    fn choice(&self, arms: &[NodeId]) -> Vec<Todo> {
-        let mut plan = Vec::new();
-        let Some((&last, others)) = arms.split_last() else {
-            return plan;
-        };
-        for &arm in others {
-            // Where the next one starts.
-            plan.push(Todo::Save);
-            match self.tree.kind(arm) {
-                Kind::Arm {
-                    pattern,
-                    guard: Some(guard),
-                    body,
-                } => plan.extend([
-                    Todo::Visit(*pattern),
-                    Todo::Visit(*guard),
-                    // If the guard says no, the next one is tried.
-                    Todo::Offer,
-                    Todo::Visit(*body),
-                    Todo::Done(arm),
-                ]),
-                _ => plan.push(Todo::Visit(arm)),
+    /// Plans a condition, see [`Todo::Test`].
+    fn test(&mut self, node: NodeId) {
+        use Todo::{Asked, Never, Save, Swap, Tested, Visit};
+
+        let tree = self.tree;
+        let mut plan = match tree.kind(node) {
+            Kind::Literal(Literal::Bool) => {
+                let is_false = tree.text(tree.node(node).span) == "false";
+                let mut plan = vec![Visit(node), Never];
+                plan.extend(is_false.then_some(Swap));
+                return self.plan(plan);
             }
-            // From now on, that place holds where this one ends.
-            plan.push(Todo::Swap);
+            _ => match self.answers(node) {
+                Some(both) => both,
+                // It can be both.
+                None => return self.plan(vec![Visit(node), Save, Asked(node)]),
+            },
+        };
+        plan.push(Tested(node));
+        self.plan(plan);
+    }
+
+    /// Plans a condition that is only a value here, as in `let ok = a && b`.
+    fn value(&self, node: NodeId) -> Option<Vec<Todo>> {
+        let mut plan = self.answers(node)?;
+        plan.extend([Todo::Valued(node), Todo::Meet]);
+        Some(plan)
+    }
+
+    /// The same as `test` for code where the parts say more than all of it, such as `a && b`. If
+    /// `b` was true, `a` was too.
+    fn answers(&self, node: NodeId) -> Option<Vec<Todo>> {
+        use Todo::{Asked, Join, Save, Swap, Test, Visit};
+
+        let tree = self.tree;
+        Some(match tree.kind(node) {
+            Kind::Binary { left, right, op } => match tree.text(*op) {
+                "&&" => vec![Test(*left), Test(*right), Join],
+                "||" => vec![Test(*left), Swap, Test(*right), Swap, Join, Swap],
+                _ => return None,
+            },
+            Kind::Unary { op, value } if tree.text(*op) == "!" => vec![Test(*value), Swap],
+            Kind::LetCondition { pattern, value } => {
+                vec![Visit(*value), Save, Visit(*pattern), Asked(node)]
+            }
+            Kind::Macro { args, .. } => match args[..] {
+                [one] if is_a_test(tree, one) => vec![Test(one)],
+                _ => return None,
+            },
+            // `matches!(on, pattern if guard)`
+            Kind::Match { on, arms } if is_a_test(tree, node) => {
+                let mut plan = vec![Visit(*on)];
+                plan.extend(self.fit(arms[0], false));
+                plan
+            }
+            _ => return None,
+        })
+    }
+
+    /// Some lines of code. For `#[cfg(unix)] a(); #[cfg(not(unix))] b();`, one of them runs.
+    fn one_after_another(&self, all: &[NodeId]) -> Vec<Todo> {
+        let is_conditional = |&node: &NodeId| self.tree.is_conditional(node);
+        let runs = all.chunk_by(|one, next| is_conditional(one) && is_conditional(next));
+        let mut plan = Vec::new();
+        for run in runs {
+            match together(self.tree, run) {
+                Some(mut after) => {
+                    let last = after.pop().unwrap_or_default();
+                    plan.push(Todo::Group);
+                    let parts = run.iter().zip(after);
+                    plan.extend(parts.map(|(&node, after)| Todo::Part(node, after)));
+                    plan.push(Todo::Ungroup(last));
+                }
+                None => plan.extend(run.iter().copied().map(Todo::Visit)),
+            }
         }
-        plan.push(Todo::Visit(last));
-        plan.extend(others.iter().map(|_| Todo::Meet));
         plan
     }
 
-    /// Code that does not run here, or where it does not matter in which order.
+    /// Only one of these runs. With a `#[cfg]`, an arm can be missing, but then it is another
+    /// one.
+    fn choice(&self, arms: &[NodeId]) -> Vec<Todo> {
+        use Todo::{Done, Meet, Swap, Visit};
+
+        let mut plan = Vec::new();
+        for (number, &arm) in arms.iter().enumerate() {
+            plan.extend(self.fit(arm, number + 1 == arms.len()));
+            if let Kind::Arm { body, .. } = *self.tree.kind(arm) {
+                plan.extend([Visit(body), Done(arm)]);
+            }
+            // The last saved place is where the next one starts. From now on, it holds where this
+            // one ends.
+            plan.push(Swap);
+        }
+        plan.extend(arms.iter().map(|_| Meet));
+        plan
+    }
+
+    /// Plans the pattern and the guard of an arm. After that, the current ways are those where
+    /// both fit, and the last saved place has those that go to the next arm.
+    fn fit(&self, arm: NodeId, is_last: bool) -> Vec<Todo> {
+        use Todo::{Asked, Join, Never, Save, Test, Visit};
+
+        let Kind::Arm { pattern, guard, .. } = *self.tree.kind(arm) else {
+            return vec![if is_last { Never } else { Save }, Visit(arm)];
+        };
+        let is_open = !fits_always(self.tree, pattern);
+        // After `x if guard`, the next one is only tried if the guard says no.
+        let is_sure = is_last || !is_open && guard.is_some();
+        let mut plan = vec![if is_sure { Never } else { Save }, Visit(pattern)];
+        // Without this arm, nobody knows if its pattern would fit.
+        if is_open && !self.tree.is_conditional(arm) {
+            plan.push(Asked(pattern));
+        }
+        plan.extend(guard.iter().flat_map(|&guard| [Test(guard), Join]));
+        plan
+    }
+
+    /// Code that does not run here, or where it does not matter in which order. What is in a
+    /// `macro_rules` runs where somebody uses it.
     fn is_one_piece(kind: &Kind) -> bool {
         Order::is_root(kind)
             || matches!(
@@ -525,12 +779,51 @@ impl Builder<'_> {
                     | Kind::Global { .. }
                     | Kind::Attribute { .. }
                     | Kind::NamedType { .. }
+                    | Kind::Other {
+                        name: "macro_rules",
+                        ..
+                    }
             )
+    }
+
+    /// Plans the inputs of a macro. `assert!(a && b)` only goes on if both are true.
+    fn macro_call(&self, node: NodeId, path: NodeId, args: &[NodeId]) -> Vec<Todo> {
+        use Todo::{Asked, Back, Fail, Meet, Save, Swap, Test, Visit};
+
+        let name = self.macro_name(path).unwrap_or_default();
+        if matches!(name, "select" | "select_biased") {
+            return self.select(node, args);
+        }
+        let place = Place { node, ..self.root };
+        if let Some((kind, false)) = ends(self.project, place) {
+            // The first ones are always read, and the others are for the message.
+            let is_equal = name.ends_with("_eq") || name.ends_with("_ne");
+            let (first, others) = args.split_at(args.len().min(1 + usize::from(is_equal)));
+            let mut plan = Vec::new();
+            match first {
+                [one] if !is_equal => plan.push(Test(*one)),
+                all => {
+                    plan.extend(all.iter().copied().map(Visit));
+                    plan.extend([Save, Asked(node)]);
+                }
+            }
+            plan.push(Swap);
+            plan.extend(others.iter().copied().map(Visit));
+            plan.extend([Fail(node, kind), Back]);
+            // Only a debug build has it.
+            if name.starts_with("debug_") {
+                plan.insert(0, Save);
+                plan.push(Meet);
+            }
+            return plan;
+        }
+        let as_inputs = || args.iter().copied().map(Visit).collect();
+        self.value(node).unwrap_or_else(as_inputs)
     }
 
     /// It waits for all of them, again and again, until one is there. Only that one runs.
     fn select(&self, node: NodeId, branches: &[NodeId]) -> Vec<Todo> {
-        use Todo::{Again, Back, Close, Done, Leave, Open, Save, Visit};
+        use Todo::{Again, Back, Close, Done, Leave, Open, Save, Test, Visit};
 
         let mut plan = vec![Open(node)];
         for &branch in branches {
@@ -538,15 +831,24 @@ impl Builder<'_> {
             match self.tree.kind(branch) {
                 Kind::If {
                     condition, then, ..
-                } => plan.extend([Visit(*condition), Again, Visit(*then), Done(branch)]),
+                } => plan.extend([
+                    Test(*condition),
+                    Again,
+                    Visit(*then),
+                    Done(branch),
+                    Leave,
+                    // It has something else than it wants.
+                    Back,
+                    Again,
+                ]),
                 Kind::Match { on, arms } => {
                     plan.extend([Visit(*on), Again]);
                     plan.extend(self.choice(arms));
-                    plan.push(Done(branch));
+                    plan.extend([Done(branch), Leave]);
                 }
-                _ => plan.push(Visit(branch)),
+                _ => plan.extend([Visit(branch), Leave]),
             }
-            plan.extend([Leave, Back]);
+            plan.push(Back);
         }
         plan.push(Close);
         plan
@@ -571,6 +873,12 @@ impl Builder<'_> {
             Kind::OrReturn { value } => {
                 let is_sure = self.is_error(value);
                 self.leave(point, node, ExitKind::Error, is_sure);
+                let after = self.add_point(None);
+                let answer = Answer {
+                    question: node,
+                    is: true,
+                };
+                self.answer(after, answer, true);
             }
             Kind::Break { label, .. } => {
                 if let Some(frame) = self.frame(label) {
@@ -586,8 +894,9 @@ impl Builder<'_> {
             }
             _ => {
                 let place = Place { node, ..self.root };
-                if let Some((kind, is_sure)) = ends(self.project, place) {
-                    self.leave(point, node, kind, is_sure);
+                // For the others, `macro_call` planned what happens.
+                if let Some((kind, true)) = ends(self.project, place) {
+                    self.leave(point, node, kind, true);
                 }
             }
         }
@@ -641,4 +950,29 @@ impl Builder<'_> {
             }
         })
     }
+}
+
+/// Whether a pattern is only `x` or `_`.
+fn fits_always(tree: &Tree, pattern: NodeId) -> bool {
+    match tree.kind(pattern) {
+        Kind::Binding { inner, .. } => inner.is_none(),
+        // `[]` looks the same, but only fits an empty list.
+        Kind::Pattern { path: None, parts } => {
+            parts.is_empty() && !tree.text(tree.node(pattern).span).starts_with('[')
+        }
+        _ => false,
+    }
+}
+
+/// Whether this is the `match` that stands for `matches!(x, Some(y) if y > 1)`.
+fn is_a_test(tree: &Tree, node: NodeId) -> bool {
+    let Kind::Match { arms, .. } = tree.kind(node) else {
+        return false;
+    };
+    let around = tree.node(node).parent.map(|parent| tree.kind(parent));
+    let Some(Kind::Macro { path, .. }) = around else {
+        return false;
+    };
+    let name = tree.kind(*path).name();
+    arms.len() == 1 && name.is_some_and(|name| tree.text(name).ends_with("matches"))
 }

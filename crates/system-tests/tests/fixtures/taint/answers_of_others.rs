@@ -9,7 +9,7 @@ pub struct Download {
 
 impl IntoResponse for Download {
     fn into_response(self) -> Response {
-        std::fs::read(&self.path).into_response() // expect: path-traversal
+        std::fs::read(&self.path).into_response() // expect: path-traversal, path-traversal
     }
 }
 

@@ -7,7 +7,7 @@ use regex::Regex;
 use zeroday_ast::{FileId, Place, Span};
 
 use crate::code::shorten;
-use crate::{Code, Sources, secrets};
+use crate::{Code, RuleRun, secrets};
 
 /// Files as plain text.
 #[doc(hidden)]
@@ -78,7 +78,7 @@ struct File<'a> {
     code: Option<Code<'a>>,
 }
 
-pub fn find<'a>(sources: &'a Sources, files: &str, pattern: &str) -> Vec<TextHit<'a>> {
+pub fn find<'a>(run: &'a RuleRun<'a>, files: &str, pattern: &str) -> Vec<TextHit<'a>> {
     let glob = GlobBuilder::new(files)
         // `a/*.sql` does not go into folders of `a`. `a/**/*.sql` does.
         .literal_separator(true)
@@ -88,11 +88,17 @@ pub fn find<'a>(sources: &'a Sources, files: &str, pattern: &str) -> Vec<TextHit
     let pattern = Regex::new(pattern).unwrap_or_else(|error| panic!("bad text pattern: {error}"));
 
     let mut hits = Vec::new();
-    for path in sources.texts().paths().iter().filter(|p| glob.is_match(p)) {
-        let rust = sources.project().find(path);
+    for path in run
+        .sources
+        .texts()
+        .paths()
+        .iter()
+        .filter(|p| glob.is_match(p))
+    {
+        let rust = run.sources.project().find(path);
         let text = match rust {
-            Some(id) => Cow::Borrowed(sources.project().file(id).tree.source()),
-            None => match sources.texts().read(path) {
+            Some(id) => Cow::Borrowed(run.sources.project().file(id).tree.source()),
+            None => match run.sources.texts().read(path) {
                 Some(text) => Cow::Owned(text),
                 None => continue,
             },
@@ -101,7 +107,7 @@ pub fn find<'a>(sources: &'a Sources, files: &str, pattern: &str) -> Vec<TextHit
             continue;
         }
         let file = match rust {
-            Some(id) => rust_file(sources, id),
+            Some(id) => rust_file(run, id),
             None => File {
                 path,
                 secrets: Cow::Owned(secrets::find(&text)),
@@ -116,28 +122,28 @@ pub fn find<'a>(sources: &'a Sources, files: &str, pattern: &str) -> Vec<TextHit
     hits
 }
 
-pub fn comments<'a>(sources: &'a Sources, id: FileId) -> Vec<TextHit<'a>> {
-    hits(sources, id, sources.project().file(id).tree.comments())
+pub fn comments<'a>(run: &'a RuleRun<'a>, id: FileId) -> Vec<TextHit<'a>> {
+    hits(run, id, run.sources.project().file(id).tree.comments())
 }
 
 /// These places in a Rust file. They have to be in order.
-pub fn hits<'a>(sources: &'a Sources, id: FileId, places: &[Span]) -> Vec<TextHit<'a>> {
+pub fn hits<'a>(run: &'a RuleRun<'a>, id: FileId, places: &[Span]) -> Vec<TextHit<'a>> {
     if places.is_empty() {
         return Vec::new();
     }
-    let file = Arc::new(rust_file(sources, id));
+    let file = Arc::new(rust_file(run, id));
     let places = places.iter();
     all(&file, places.map(|c| c.start as usize..c.end as usize)).collect()
 }
 
-fn rust_file<'a>(sources: &'a Sources, id: FileId) -> File<'a> {
-    let file = sources.project().file(id);
+fn rust_file<'a>(run: &'a RuleRun<'a>, id: FileId) -> File<'a> {
+    let file = run.sources.project().file(id);
     let node = file.tree.root();
     File {
         path: &file.path,
         text: Cow::Borrowed(file.tree.source()),
-        secrets: Cow::Borrowed(sources.secrets(id)),
-        code: Some(Code::new(sources, Place { file: id, node })),
+        secrets: Cow::Borrowed(run.sources.secrets(id)),
+        code: Some(Code::new(run, Place { file: id, node })),
     }
 }
 

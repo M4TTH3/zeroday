@@ -601,3 +601,31 @@ fn a_function_can_be_in_a_variable() {
         &code("let v = (|a, b| a)(x(), p.name);"),
     ]);
 }
+
+/// A rule that asks which data gets somewhere needs all of it.
+#[test]
+fn each_source_can_have_its_own_route() {
+    let count = |taint: Taint, code: &str| {
+        let code = format!("fn one() -> S {{ go() }} fn two() -> S {{ go() }} {code}");
+        look(
+            &taint.source(call("crate::one")).source(call("crate::two")),
+            &code,
+        )
+        .routes
+        .len()
+    };
+    let taint = || Taint::new().sink(call("sink").arg(0));
+    for code in [
+        r#"fn f() { let a = one(); let b = two(); sink(format!("{a}{b}")); }"#,
+        "fn f() { let a = match x { 1 => one(), _ => two() }; sink(a); }",
+        "fn pick() -> S { if x { return one(); } two() } fn f() { sink(pick()); }",
+        "fn end(a: S) { sink(a); } fn f() { end(one()); end(two()); }",
+        "fn add(a: S, b: S) -> S { a + b } fn f() { sink(add(one(), two())); }",
+        "fn fill(a: &mut S) { a.push(one()); a.push(two()); } fn f() { let mut a = S::new(); fill(&mut a); sink(a); }",
+        "fn each(run: impl Fn(S)) { run(one()); run(two()); } fn f() { each(|a| sink(a)); }",
+    ] {
+        assert_eq!(count(taint().every_source(), code), 2, "{code}");
+    }
+    let once = "fn f() { let a = one(); let b = a + a; sink(b); }";
+    assert_eq!(count(taint().every_source(), once), 1);
+}

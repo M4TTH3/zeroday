@@ -365,3 +365,25 @@ fn a_call_outside_of_a_function_has_targets_too() {
         (1, Certainty::Sure)
     );
 }
+
+/// Each file has a method with the same name, and calls one that nobody knows.
+#[test]
+fn thousands_of_files_with_one_method_name_are_no_problem() {
+    let count = 2_000;
+    let one = |n| {
+        let code = format!(
+            "use other::Db; use crate::Save; struct S{n}; impl Save for S{n} {{ fn save(&self) {{}} }}
+            fn f(db: &Db) {{ db.save(); }}"
+        );
+        (format!("src/m{n}.rs"), zeroday_rust::read(code))
+    };
+    let modules: String = (0..count).map(|n| format!("mod m{n}; ")).collect();
+    let root = format!("{modules} trait Save {{ fn save(&self); }}");
+    let mut files: Vec<_> = (0..count).map(one).collect();
+    files.push(("src/lib.rs".to_owned(), zeroday_rust::read(root)));
+    let project = Project::new(files, Vec::new());
+    // The trait is not for `Db`.
+    let call = last_call(&project, "save");
+    let targets = project.calls().targets_of_call(&project, call);
+    assert_eq!(targets.functions, []);
+}

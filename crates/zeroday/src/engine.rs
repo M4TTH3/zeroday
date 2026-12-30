@@ -81,12 +81,13 @@ impl Outcome {
         } else {
             0
         };
-        let run = RuleRun::new(Options {
+        let options = Options {
             with_tests,
             max_steps: rule.limits.max_steps.max(least),
             ..options
-        });
-        let cx = ProjectCx::new(sources, &run, rule.plugin);
+        };
+        let run = RuleRun::new(sources, options);
+        let cx = ProjectCx::new(&run, rule.plugin);
         let all = cx.files();
         let (files, left_out): (Vec<FileCx>, Vec<FileCx>) =
             all.partition(|file| rule.covers(file.path()));

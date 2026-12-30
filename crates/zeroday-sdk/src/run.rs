@@ -1,13 +1,18 @@
-use std::collections::BTreeSet;
-use std::sync::{Mutex, PoisonError};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use zeroday_flow::Options;
 
-/// How one rule is run, and what there is to say about it.
-#[derive(Debug, Default)]
-pub struct RuleRun {
+use crate::Sources;
+
+/// What one rule reads, how it is run, and what there is to say about it.
+pub struct RuleRun<'a> {
+    pub(crate) sources: &'a Sources<'a>,
     options: Options,
     notes: Mutex<Notes>,
+    /// The names of the project that a question asked for, and which of them do not exist.
+    names: RwLock<HashSet<String>>,
+    unknown: Mutex<BTreeMap<String, &'static str>>,
 }
 
 /// What a scan has to say about one rule.
@@ -42,12 +47,15 @@ pub struct Notes {
     pub covers_nothing: bool,
 }
 
-impl RuleRun {
+impl<'a> RuleRun<'a> {
     /// Starts a run.
-    pub fn new(options: Options) -> Self {
+    pub fn new(sources: &'a Sources<'a>, options: Options) -> Self {
         RuleRun {
+            sources,
             options,
-            ..RuleRun::default()
+            notes: Mutex::default(),
+            names: RwLock::default(),
+            unknown: Mutex::default(),
         }
     }
 
@@ -56,15 +64,48 @@ impl RuleRun {
         self.options
     }
 
+    /// Whether somebody asked for this name before. Rules ask for the same one very often.
+    pub(crate) fn knows(&self, name: &str) -> bool {
+        let names = self.names.read().unwrap_or_else(PoisonError::into_inner);
+        if names.contains(name) {
+            return true;
+        }
+        drop(names);
+        let mut names = self.names.write().unwrap_or_else(PoisonError::into_inner);
+        !names.insert(name.to_owned())
+    }
+
+    /// Notes that a question asked for a name that does not exist.
+    pub(crate) fn note_unknown(&self, question: &'static str, name: &str) {
+        let mut unknown = self.unknown.lock().unwrap_or_else(PoisonError::into_inner);
+        unknown.insert(name.to_owned(), question);
+    }
+
     /// Adds to the notes.
     pub fn note(&self, add: impl FnOnce(&mut Notes)) {
         // They are still fine after a crash.
         add(&mut self.notes.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// Notes that calls of functions with these names are missing.
+    pub(crate) fn note_missed(&self, names: &[String]) {
+        if !names.is_empty() {
+            self.note(|notes| notes.missed_calls.extend(names.iter().cloned()));
+        }
+    }
+
     /// Takes the notes out.
     pub fn take(&self) -> Notes {
         let notes = self.notes.lock();
-        std::mem::take(&mut notes.unwrap_or_else(PoisonError::into_inner))
+        let mut notes = std::mem::take(&mut *notes.unwrap_or_else(PoisonError::into_inner));
+        let unknown = self.unknown.lock();
+        let unknown = std::mem::take(&mut *unknown.unwrap_or_else(PoisonError::into_inner));
+        for (name, question) in unknown {
+            // A rule can have a better name for it, such as one of its own settings.
+            if !notes.unused.iter().any(|(_, value)| *value == name) {
+                notes.unused.insert((question.to_owned(), name));
+            }
+        }
+        notes
     }
 }

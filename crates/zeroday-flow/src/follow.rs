@@ -107,7 +107,8 @@ impl Summary {
 }
 
 /// Untrusted data that reaches a sink, by the call that does it.
-pub type Hits = BTreeMap<(StepId, Place), Trail>;
+/// The label says from which source.
+pub type Hits = BTreeMap<(StepId, Place, Label), Trail>;
 
 /// How many hits there can be in one function. A rule cannot report more in one
 /// file either.
@@ -172,12 +173,12 @@ pub struct Follower<'a> {
     /// so the loop is on the route only once.
     first: HashMap<(StepId, Var, Mark), TraceId>,
     /// The same for what a function gives to one of its arguments, by the number
-    /// of the argument and of its input.
-    handed: HashMap<(StepId, usize, Option<usize>), TraceId>,
+    /// of the argument and of its input, and where the data is from.
+    handed: HashMap<(StepId, usize, Option<usize>, Label), TraceId>,
     /// See [`Graph::needed`].
     needed: &'a Needed,
     harmless: HashMap<NodeId, Harmless>,
-    hits: BTreeMap<(StepId, Place), Reached>,
+    hits: BTreeMap<(StepId, Place, Label), Reached>,
     /// The same by the code, with the hash of the way there. A closure that is
     /// called twice has each of its steps twice.
     seen: HashMap<(NodeId, Place, u64), StepId>,
@@ -289,10 +290,13 @@ pub fn follow<'a>(
     }
     follower.what_inputs_get(&mut summary);
     summary.limit(fields);
-    let hits = follower.hits.iter().map(|(&(step, sink), reached)| {
-        let trail = follower.trail(reached.0, Some((step, &reached.1)));
-        ((step, sink), trail)
-    });
+    let hits = follower
+        .hits
+        .iter()
+        .map(|(&(step, sink, source), reached)| {
+            let trail = follower.trail(reached.0, Some((step, &reached.1)));
+            ((step, sink, source), trail)
+        });
     let hits = hits.collect();
     Some((summary, hits))
 }
@@ -622,6 +626,11 @@ impl<'a> Follower<'a> {
         }
     }
 
+    /// The label for data that is untrusted from this place on.
+    fn source(&self, place: Place) -> Label {
+        Label::Source(self.sites.matcher.taint.every_source.then_some(place))
+    }
+
     /// Marks what is untrusted in an input. `is_all_of_it` is not set for a variable that has
     /// some part of the input.
     fn mark_untrusted(
@@ -633,7 +642,7 @@ impl<'a> Follower<'a> {
         is_all_of_it: bool,
     ) {
         let stop = Stop::at(self.place(self.graph.step(step).node));
-        let source = Mark::new(Label::Source);
+        let source = Mark::new(self.source(stop.place));
         match untrusted {
             None => {}
             Some(Untrusted::All) if is_all_of_it => {
@@ -828,8 +837,8 @@ impl<'a> Follower<'a> {
             let to = (call.to, Path::WHOLE);
             self.mark(fact, id, to, marks, *stop, inside.as_ref());
         }
-        for (at, stop, inside) in &came.sources {
-            let mark = Mark::new(Label::Source).inside(*at);
+        for (source, at, stop, inside) in &came.sources {
+            let mark = Mark::new(*source).inside(*at);
             self.mark_new(fact, id, call.to, mark, *stop, inside.as_ref());
         }
         self.change_inputs(fact, id, call, &came, given.stop, site);
@@ -868,9 +877,9 @@ impl<'a> Follower<'a> {
                     self.mark(fact, id, (var, part), marks, Some(*from), inside.as_ref());
                 }
             }
-            for (at, inside) in came.source_changes.get(&number).into_iter().flatten() {
+            for (source, at, inside) in came.source_changes.get(&number).into_iter().flatten() {
                 no_longer_safe(fact, var);
-                let mark = Mark::new(Label::Source).inside(*at).inside(part);
+                let mark = Mark::new(*source).inside(*at).inside(part);
                 self.mark_new(fact, id, var, mark, stop, Some(inside));
             }
         }
@@ -887,7 +896,10 @@ impl<'a> Follower<'a> {
         let shown = site.is_shown.then_some(given.stop);
         for output in &site.outputs {
             match output {
-                Output::Source => came.sources.push((Path::WHOLE, given.stop, None)),
+                Output::Source => {
+                    let source = self.source(given.stop.place);
+                    came.sources.push((source, Path::WHOLE, given.stop, None));
+                }
                 Output::Only(from) => came.add(given, from, Some(given.stop)),
                 Output::Own(functions) | Output::Maybe(functions) => {
                     let has_result = matches!(output, Output::Own(_));
@@ -913,6 +925,9 @@ impl<'a> Follower<'a> {
                 Output::Library(Effect::First) => came.add(given, &[0], shown),
                 Output::Library(Effect::FirstTwo) => {
                     came.add(given, &all[..all.len().min(2)], shown);
+                }
+                Output::Library(Effect::FirstAndLast) => {
+                    came.add(given, &[0, all.len().max(1) - 1], shown);
                 }
                 Output::Library(Effect::Old) => {
                     let (old, all) = (came.holders(given, &[0]), came.holders(given, &all));
@@ -999,7 +1014,7 @@ impl<'a> Follower<'a> {
                 let is_one = self.can_be_called.get(&number).copied();
                 (!mark.from.is_answer() || is_one != Some(true)).then_some(number)
             }
-            Label::Source => None,
+            Label::Source(_) => None,
         }
     }
 
@@ -1040,7 +1055,7 @@ impl<'a> Follower<'a> {
             for &number in inputs.get(key.0).into_iter().flatten() {
                 let key = (number, key.1);
                 match mark.label {
-                    Label::Source => found.push((key, mark, None, Some(trail))),
+                    Label::Source(_) => found.push((key, mark, None, Some(trail))),
                     Label::Input(from) => {
                         let marks = given.args.get(from as usize).into_iter().flatten();
                         found.extend(marks.filter_map(|(own, &trace)| {
@@ -1083,7 +1098,7 @@ impl<'a> Follower<'a> {
                     let stop = Stop::at(self.place(node));
                     self.new_trace(None, stop, None)
                 });
-                others.push((Mark::new(Label::Source), trace));
+                others.push((Mark::new(self.source(self.place(node))), trace));
             }
             for number in callable {
                 let others = others.iter();
@@ -1199,43 +1214,58 @@ impl<'a> Follower<'a> {
     }
 
     /// Untrusted data that a function gives to one of its arguments by itself.
-    fn handed(&mut self, id: StepId, handed: Handed) -> Option<TraceId> {
-        let mut trails = self.summaries_of(handed.call).filter_map(|summary| {
+    fn handed(&mut self, id: StepId, handed: Handed) -> Vec<(Label, TraceId)> {
+        // The first trail of each source, and whether another function has one too.
+        let mut trails: BTreeMap<Label, (Option<Trail>, bool)> = BTreeMap::new();
+        for summary in self.summaries_of(handed.call) {
             let given = |input| {
-                let mut marks = summary.given.of((handed.argument, input));
-                marks.find_map(|(mark, trail)| (mark.label == Label::Source).then_some(trail))
+                let mut first: BTreeMap<Label, &Trail> = BTreeMap::new();
+                for (mark, trail) in summary.given.of((handed.argument, input)) {
+                    if let Label::Source(_) = mark.label {
+                        first.entry(mark.label).or_insert(trail);
+                    }
+                }
+                Some(first).filter(|first| !first.is_empty())
             };
-            given(handed.input).or_else(|| given(None))
-        });
-        let trail = trails.next().cloned();
-        let has_others = trails.next().is_some();
+            let found = given(handed.input).or_else(|| given(None));
+            for (source, trail) in found.into_iter().flatten() {
+                let known = trails.entry(source);
+                known
+                    .and_modify(|(_, has_others)| *has_others = true)
+                    .or_insert_with(|| (Some(trail.clone()), false));
+            }
+        }
+        let place = self.place(handed.call);
         // `decompress_with(archive, |entry| ..)` gives an entry of a library.
-        if trail.is_none() && !self.sites.is_source(handed.call) {
-            return None;
+        if trails.is_empty() && self.sites.is_source(handed.call) {
+            trails.insert(self.source(place), (None, false));
         }
-        if let Some(&known) = self.handed.get(&(id, handed.argument, handed.input)) {
-            return Some(known);
+        let mut found = Vec::new();
+        for (source, (trail, has_others)) in trails {
+            let key = (id, handed.argument, handed.input, source);
+            let known = self.handed.get(&key).copied();
+            let trace = known.unwrap_or_else(|| {
+                let mut stop = Stop::at(place);
+                stop.has_others = has_others;
+                self.new_trace(None, stop, trail.as_ref())
+            });
+            self.handed.insert(key, trace);
+            found.push((source, trace));
         }
-        let mut stop = Stop::at(self.place(handed.call));
-        stop.has_others = has_others;
-        let trace = self.new_trace(None, stop, trail.as_ref());
-        self.handed
-            .insert((id, handed.argument, handed.input), trace);
-        Some(trace)
+        found
     }
 
-    /// A function that is an argument can get any of the others as its input. It
-    /// also gets what the function that runs it gives to it.
-    fn run_passed(
+    /// What each input of the function in the argument `argument` of a call gets. The second is
+    /// for the inputs that nobody knows more about, and the last is all of it.
+    fn given_to_passed(
         &mut self,
-        came: &mut CallOutput,
         fact: &Fact,
         id: StepId,
         call: NodeId,
-        passed: &PassedFunction,
+        argument: usize,
         given: &CallInput,
-    ) {
-        let argument = passed.number;
+        keeps_fields: bool,
+    ) -> (BTreeMap<usize, Marks>, Marks, Marks) {
         let handed_to = |input| Handed {
             call,
             argument,
@@ -1249,7 +1279,7 @@ impl<'a> Follower<'a> {
                 let mut others = Marks::new();
                 for marks in &given.args {
                     // It can get any part of them, but `pairs.map(run)` gives it a whole pair.
-                    match came.keeps_fields {
+                    match keeps_fields {
                         true => self.merge(&mut others, marks),
                         false => self.merge(&mut others, &vague(marks)),
                     }
@@ -1282,10 +1312,9 @@ impl<'a> Follower<'a> {
                 Some(_) => self.given_by(fact, id, handed_to(input)),
                 None => None,
             };
-            if let Some(trace) = self.handed(id, handed_to(input)) {
-                let source = Mark::new(Label::Source);
+            for (source, trace) in self.handed(id, handed_to(input)) {
                 let marks = marks.get_or_insert_with(|| others.clone());
-                marks.entry(source).or_insert(trace);
+                marks.entry(Mark::new(source)).or_insert(trace);
             }
             let Some(marks) = marks else {
                 continue;
@@ -1296,6 +1325,22 @@ impl<'a> Follower<'a> {
                 None => others = marks,
             }
         }
+        (handed, others, all)
+    }
+
+    /// A function that is an argument can get any of the others as its input. It
+    /// also gets what the function that runs it gives to it.
+    fn run_passed(
+        &mut self,
+        came: &mut CallOutput,
+        fact: &Fact,
+        id: StepId,
+        call: NodeId,
+        passed: &PassedFunction,
+        given: &CallInput,
+    ) {
+        let (handed, others, all) =
+            self.given_to_passed(fact, id, call, passed.number, given, came.keeps_fields);
         let here = Stop::at(self.place(passed.node));
         if passed.is_sink {
             let inside = Trail::new(vec![(here, None)]);
@@ -1303,12 +1348,19 @@ impl<'a> Follower<'a> {
         }
         for output in &passed.outputs {
             match output {
-                Output::Source => came.sources.push((Path::WHOLE, here, None)),
+                Output::Source => {
+                    let source = self.source(here.place);
+                    came.sources.push((source, Path::WHOLE, here, None));
+                }
                 Output::Own(functions) | Output::Maybe(functions) => {
                     let has_result = matches!(output, Output::Own(_));
                     for &function in functions {
                         if let Some(summary) = (self.lookup)(function, &FixedInputs::new()) {
-                            let marks = |number| Some(handed.get(&number).unwrap_or(&others));
+                            let gets = passed.gets.as_ref();
+                            let marks = |number| match handed.get(&number) {
+                                None if gets.is_some_and(|gets| !gets.contains(&number)) => None,
+                                marks => marks.or(Some(&others)),
+                            };
                             came.add_summary(summary, marks, given.stop, has_result);
                         }
                     }
@@ -1340,25 +1392,25 @@ impl<'a> Follower<'a> {
         for (&Mark { label, from, .. }, &trace) in marks {
             let way = (trace, inside.cloned());
             match label {
-                Label::Source => {
+                Label::Source(_) => {
                     let hash = self.traces[trace as usize].hash;
                     let key = (self.graph.step(id).node, sink, hash);
-                    let known = |id: StepId| Some((id, self.hits.get(&(id, sink))?.clone()));
+                    let known = |id: StepId| Some((id, self.hits.get(&(id, sink, label))?.clone()));
                     let known = known(id).or_else(|| known(*self.seen.get(&key)?));
                     if let Some((at, known)) = known {
                         self.seen.entry(key).or_insert(at);
                         if self.is_better_way(&way, &known) {
-                            self.hits.insert((at, sink), way);
+                            self.hits.insert((at, sink, label), way);
                         }
                     } else if self.hits.len() == MAX_HITS {
                         self.is_cut = true;
                     } else {
-                        self.hits.insert((id, sink), way);
+                        self.hits.insert((id, sink, label), way);
                         self.seen.insert(key, id);
                     }
                 }
                 Label::Input(number) => {
-                    let mark = Mark::new(Label::Source).inside(from);
+                    let mark = Mark::new(Label::default()).inside(from);
                     let way = Rc::new((id, way));
                     let to = (number, sink);
                     let known = self.sinks.put(to, mark, way.clone(), self.fields());
@@ -1531,10 +1583,10 @@ struct CallOutput<'a> {
     /// Marks of the result, with the step to show and what happens in it.
     result: Vec<(Marks, Option<Stop>, Option<Trail>)>,
     /// The parts of the result that are untrusted, whatever goes in.
-    sources: Vec<(Path, Stop, Option<Trail>)>,
+    sources: Vec<(Label, Path, Stop, Option<Trail>)>,
     /// Marks of the arguments that are changed, by number.
     changes: HashMap<usize, Vec<(Marks, Stop, Option<Trail>)>>,
-    source_changes: HashMap<usize, Vec<(Path, Trail)>>,
+    source_changes: HashMap<usize, Vec<(Label, Path, Trail)>>,
     /// Sinks in the function that is called.
     sinks: Vec<(Marks, Place, Trail)>,
     /// Pairs of traces that lead to the same place. See [`Follower::meet`].
@@ -1644,7 +1696,7 @@ impl<'a> CallOutput<'a> {
         for (_, Mark { label, from, at }, trail) in summary.result.iter() {
             let trail = trail.clone();
             match label {
-                Label::Source => self.sources.push((at, stop, Some(trail))),
+                Label::Source(_) => self.sources.push((label, at, stop, Some(trail))),
                 Label::Input(_) if !has_result => {}
                 Label::Input(number) => {
                     let marks = marks(number as usize, from, at);
@@ -1654,9 +1706,9 @@ impl<'a> CallOutput<'a> {
         }
         for (to, Mark { label, from, at }, trail) in summary.changes.iter() {
             match label {
-                Label::Source => {
+                Label::Source(_) => {
                     let known = self.source_changes.entry(to).or_default();
-                    known.push((at, trail.clone()));
+                    known.push((label, at, trail.clone()));
                 }
                 Label::Input(number) => {
                     let marks = marks(number as usize, from, at);
@@ -1765,8 +1817,11 @@ impl Analysis for Follower<'_> {
             }
             Action::Call(call) => self.call(fact, id, step.node, call),
             &Action::Given(var, handed) => {
-                if let Some(trace) = self.handed(id, handed) {
-                    let marks = Marks::from([(Mark::new(Label::Source), trace)]);
+                let handed = self.handed(id, handed).into_iter();
+                let marks: Marks = handed
+                    .map(|(source, trace)| (Mark::new(source), trace))
+                    .collect();
+                if !marks.is_empty() {
                     self.mark(fact, id, (var, Path::WHOLE), &marks, None, None);
                 }
             }

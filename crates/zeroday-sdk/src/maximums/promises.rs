@@ -1,0 +1,193 @@
+//! Finds out what a function makes sure of, such as `fn check(count: u64) -> Result<(), Error>`.
+
+use std::collections::HashMap;
+
+use zeroday_ast::{ExitKind, Kind, Literal};
+
+use super::checked::Checked;
+use super::checks::{Check, limited_if};
+use super::helpers::{Answer, By, Helpers, Limited, Promise, plain};
+use super::names::{Name, changes_in};
+use crate::{Code, Exit, ProjectCx};
+
+/// How many functions can be between a number and its check.
+const MAX_DEPTH: usize = 3;
+
+/// So that strange code does not take forever. What is over this makes sure of nothing.
+const MAX_CHECKS: usize = 100;
+
+/// What each function says about its numbers, also with the help of other functions.
+pub(super) fn checked<'a>(cx: &ProjectCx<'a>) -> Vec<Checked<'a>> {
+    let mut checked: HashMap<Code, Checked> = HashMap::new();
+    let mut helpers = Helpers::default();
+    let mut todo = cx.functions();
+    for depth in 0.. {
+        let new = todo.iter();
+        checked.extend(new.map(|&function| (function, Checked::of(function, &helpers))));
+        if depth == MAX_DEPTH || todo.is_empty() {
+            break;
+        }
+        let mut callers = Vec::new();
+        for function in todo {
+            let promises = promises(&checked[&function], &helpers, depth > 0);
+            if promises.is_empty() || helpers.has(function) {
+                continue;
+            }
+            let mut calls = cx.sure_callers(function);
+            calls.retain(|call| {
+                matches!(call.kind(), Kind::Call { .. } | Kind::MethodCall { .. })
+                    && call.sure_targets() == [function]
+            });
+            callers.extend(calls.iter().filter_map(|call| call.function()));
+            helpers.add(function, promises, &calls);
+        }
+        callers.sort_unstable_by_key(|code| code.place);
+        callers.dedup();
+        todo = callers;
+    }
+    let mut checked: Vec<Checked> = checked.into_values().collect();
+    checked.sort_unstable_by_key(|function| function.function.place);
+    checked
+}
+
+fn promises<'a>(checked: &Checked<'a>, helpers: &Helpers<'a>, calls_one: bool) -> Vec<Promise<'a>> {
+    let function = checked.function;
+    let params = function.params();
+    // `count <= MAX` and `check(count)` can be the last value, without an `if`.
+    let is_answer = calls_one || checked.is_question();
+    let can_check = !checked.checks.is_empty() || is_answer;
+    if params.is_empty() || !can_check {
+        return Vec::new();
+    }
+    let changes = changes_in(function);
+    let inputs = Inputs { params, changes };
+    let known = checked.checks.iter();
+    let known = known.map(|check| {
+        let is_negative = checked.can_be_negative(&check.limited, check.part.end());
+        (check, inputs.promises(&check.limited, is_negative))
+    });
+    let known: Vec<(&Check, Vec<Promise>)> = known
+        .filter(|(_, all)| !all.is_empty())
+        .take(MAX_CHECKS)
+        .collect();
+    if known.is_empty() && !is_answer {
+        return Vec::new();
+    }
+    let exits = function.exits_without(|_| false);
+    let answers = [Answer::Any, Answer::Good, Answer::True, Answer::False];
+    let mut found = Vec::new();
+    for answer in answers {
+        let mut left: Option<Vec<Promise>> = None;
+        for exit in exits.iter().filter(|exit| can_be(**exit, answer)) {
+            let value = value(*exit);
+            let before = known.iter().filter(|(check, _)| {
+                let (exit, all) = (exit.code.range(), check.part.code.range());
+                all.start <= exit.start && check.part.start <= exit.end && exit.end <= all.end
+            });
+            let mut here: Vec<Promise> = before.flat_map(|(_, all)| all).cloned().collect();
+            let by_value = match answer {
+                Answer::Any => Vec::new(),
+                Answer::Good => helpers.limited_after(value, answer),
+                Answer::True => limited_if(value, true, helpers),
+                Answer::False => limited_if(value, false, helpers),
+            };
+            let not_negative = by_value.iter().filter_map(Limited::not_negative);
+            let not_negative: Vec<Name> = not_negative.collect();
+            for limited in &by_value {
+                let is_negative = checked.can_be_negative(limited, value.range().start)
+                    && !not_negative.contains(&limited.name());
+                here.extend(inputs.promises(limited, is_negative));
+            }
+            left = Some(match left {
+                None => here,
+                Some(mut left) => {
+                    left.retain(|promise| here.iter().any(|one| one.is_same(promise)));
+                    left
+                }
+            });
+        }
+        let left = left.unwrap_or_default().into_iter();
+        found.extend(left.map(|promise| Promise { answer, ..promise }));
+    }
+    found
+}
+
+/// What an exit gives back.
+fn value(exit: Exit<'_>) -> Code<'_> {
+    match *exit.code.kind() {
+        Kind::Return { value: Some(value) } => exit.code.at(value),
+        _ => exit.code,
+    }
+}
+
+/// Whether a function can give this answer where it ends.
+fn can_be(exit: Exit, answer: Answer) -> bool {
+    let value = value(exit);
+    let is_bool =
+        |text| matches!(value.kind(), Kind::Literal(Literal::Bool)) && value.text() == text;
+    match (exit.kind, answer) {
+        (ExitKind::Panic, _) => false,
+        (_, Answer::Any) => true,
+        (ExitKind::Error, _) => false,
+        (_, Answer::Good) => value.name() != "None",
+        (_, Answer::True) => !is_bool("false"),
+        (_, Answer::False) => !is_bool("true"),
+    }
+}
+
+/// The inputs of a function, and what it changes.
+struct Inputs<'a> {
+    params: Vec<Code<'a>>,
+    changes: HashMap<Name<'a>, Vec<Code<'a>>>,
+}
+
+impl<'a> Inputs<'a> {
+    /// The inputs that a check limits, or a part of one such as `self.count`.
+    fn promises(&self, limited: &Limited<'a>, is_signed: bool) -> Vec<Promise<'a>> {
+        let by = match limited.by {
+            None => By::Data,
+            Some(by) => {
+                let input = self.input(&Name::of(plain(by)));
+                let input = input.filter(|(_, field)| field.is_empty());
+                input.map_or(By::Code(by), |(input, _)| By::Input(input))
+            }
+        };
+        let names = limited.names().into_iter();
+        let all = names.filter_map(|(name, is_sure)| {
+            let (input, field) = self.input(&name)?;
+            Some(Promise {
+                answer: Answer::Any,
+                input,
+                field,
+                by: by.clone(),
+                check: limited.check,
+                is_sure,
+                is_signed,
+            })
+        });
+        all.collect()
+    }
+
+    /// The number of the input that a name starts with, and the rest of the name. `None` if it
+    /// can be another value than the one that the caller has.
+    fn input(&self, name: &Name<'a>) -> Option<(usize, String)> {
+        let (created_by, field) = name.parts();
+        let created_by = created_by?;
+        let number = self.params.iter().position(|&param| param == created_by)?;
+        let Kind::Param {
+            pattern, mutable, ..
+        } = *created_by.kind()
+        else {
+            return None;
+        };
+        let is_plain = matches!(
+            created_by.at(pattern).kind(),
+            Kind::Binding { inner: None, .. }
+        );
+        let is_changed = name
+            .with_owners()
+            .any(|owner| self.changes.contains_key(&owner));
+        let is_same = is_plain && !is_changed && (field.is_empty() || !mutable);
+        is_same.then(|| (number, field.to_owned()))
+    }
+}

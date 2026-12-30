@@ -5,7 +5,6 @@ use zeroday_sdk::{
 };
 
 use super::allocation::{ARITHMETIC, puts_bytes_together, reads_a_number, reads_one_of};
-use super::limit::{place, written_number};
 use super::{LOGS, LONG};
 
 /// Reports code that panics if a file, a message or a text is not as expected. Somebody can
@@ -218,7 +217,7 @@ impl PanicOnInput {
             let Some(((data, end), function)) = taken(cut).zip(function_of(cut)) else {
                 continue;
             };
-            let checks = checks.entry(place(function));
+            let checks = checks.entry(function);
             let checks: &Vec<Code> = checks.or_insert_with(|| checks_in(function));
             if !is_safe(end) && !is_enough(cut, data, end, checks) {
                 sinks.push(end);
@@ -259,7 +258,7 @@ fn only_first<'a>(codes: Vec<Code<'a>>, data: fn(Code<'a>) -> Option<Code<'a>>) 
     let mut seen = HashSet::new();
     let mut is_new = |code: &Code<'a>| {
         let name = data(*code).map(|data| plain(data).text());
-        seen.insert((code.function().map(place), name))
+        seen.insert((code.function(), name))
     };
     codes.into_iter().filter(|code| is_new(code)).collect()
 }
@@ -380,6 +379,12 @@ fn measured(code: Code) -> Option<Code> {
 fn min_of(code: Code) -> Vec<Code> {
     let sides = code.receiver().into_iter().chain(code.args());
     sides.filter(|_| code.name() == "min").collect()
+}
+
+/// The number in `200`, but not the one in `2 * 100`.
+fn written_number(code: Code) -> Option<u128> {
+    let is_plain = matches!(code.kind(), Kind::Literal(_));
+    code.number().filter(|_| is_plain)
 }
 
 /// Whether it is a number larger than zero, or a constant.
@@ -575,7 +580,7 @@ fn needed(code: Code) -> Option<Code> {
             let ty = code.name().strip_prefix("get_").unwrap_or_default();
             let ty = ty.trim_end_matches("_le").trim_end_matches("_ne");
             let is_it = match args[..] {
-                [] => BUF_TYPES.contains(&ty) && code.targets().is_empty(),
+                [] => BUF_TYPES.contains(&ty) && code.sure_targets().is_empty(),
                 [end] => TAKES.contains(&code.name()) && is_fixed(code.at(end)),
                 _ => false,
             };
@@ -632,7 +637,9 @@ fn is_looked_at(data: Code, before: Code) -> bool {
     let all = origins(data);
     let is_it = |code: Code| all.iter().any(|&one| is_same(one, plain(code)));
     let is_inside = |code: Code| before.inside().any(|part| part == code);
-    let starts_before = |code: Code| place(code).start < place(before).start;
+    // `before` can be in one of its branches.
+    let starts_before =
+        |code: Code| code.contains(before) || code.is_written_before(before) && !is_inside(code);
     let has_it = |code: Code| code.args().into_iter().any(is_it);
     let is_logged = |code: Code| {
         let is_log =
@@ -689,7 +696,7 @@ fn is_known_to_callers(cx: &ProjectCx, function: Code, input: Code) -> bool {
     if function.is_public() || is_of_trait {
         return false;
     }
-    let calls = cx.callers(function);
+    let calls = cx.sure_callers(function);
     !calls.is_empty()
         && calls.into_iter().all(|call| {
             let arg = call.args().get(number).copied().map(plain);
@@ -709,7 +716,7 @@ fn taken(code: Code) -> Option<(Code, Code)> {
             Some((code.at(of), end.or(start)?))
         }
         Kind::MethodCall { receiver, .. }
-            if TAKES.contains(&code.name()) && code.targets().is_empty() =>
+            if TAKES.contains(&code.name()) && code.sure_targets().is_empty() =>
         {
             let &[end] = &code.args()[..] else {
                 return None;

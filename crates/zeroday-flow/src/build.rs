@@ -555,7 +555,7 @@ impl<'a> Builder<'a> {
                 }
                 Kind::Call { .. } | Kind::MethodCall { .. } => {
                     let calls = self.project.calls();
-                    return is_own_error || !calls.definitions(self.project, place).is_empty();
+                    return is_own_error || !calls.sure_targets(self.project, place).is_empty();
                 }
                 Kind::Path { .. } => match self.only_value_of(node) {
                     Some(value) => value,
@@ -1838,7 +1838,11 @@ impl<'a> Builder<'a> {
         // After `handlers.add(|request| ..)`, nobody gives the other handlers to this one. But
         // the `retain` of a library gives it the names of the handlers.
         let calls = self.project.calls();
-        let is_own = || !calls.definitions(self.project, self.place(node)).is_empty();
+        let is_own = || {
+            !calls
+                .sure_targets(self.project, self.place(node))
+                .is_empty()
+        };
         if has_receiver && !passed.is_empty() && is_own() {
             let ty = self.project.type_of(self.place(args[0].0));
             if ty.is_some_and(|ty| self.about.fields.only_holds_functions(&ty.name)) {
@@ -1890,7 +1894,10 @@ impl<'a> Builder<'a> {
                 let list = list.collect();
                 self.point_to(any, list);
             }
+            let names = self.file.names.globals(self.tree.name_node(node));
+            let is_state = library::gives_state(names);
             let input = |param, _| match given.len() {
+                _ if is_state && !library::is_state(self.tree, param) => None,
                 0 | 1 => Some(any),
                 _ => Some(any.read_at(param)),
             };

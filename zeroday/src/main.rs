@@ -69,7 +69,7 @@ fn main() -> std::process::ExitCode {
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, picked, follow, constants, site, foreign, outgoing, visitors, build, shared, fixed, shown, walk, letters, ways, route, taint, marks, graph, fields, functions, library",
+            "a module may only use those after it: run, picked, follow, constants, site, foreign, outgoing, endpoints, outside, routers, chains, visitors, handlers, warp, addresses, values, build, shared, fixed, shown, walk, letters, ways, route, taint, marks, graph, fields, functions, library",
         )
         .layers([
             "zeroday_flow::run",
@@ -79,7 +79,15 @@ fn main() -> std::process::ExitCode {
             "zeroday_flow::site",
             "zeroday_flow::foreign",
             "zeroday_flow::outgoing",
+            "zeroday_flow::endpoints",
+            "zeroday_flow::outside",
+            "zeroday_flow::routers",
+            "zeroday_flow::chains",
             "zeroday_flow::visitors",
+            "zeroday_flow::handlers",
+            "zeroday_flow::warp",
+            "zeroday_flow::addresses",
+            "zeroday_flow::values",
             "zeroday_flow::build",
             "zeroday_flow::shared",
             "zeroday_flow::fixed",
@@ -183,7 +191,7 @@ fn main() -> std::process::ExitCode {
         .no_recursion()
         .in_files(OURS)
         .except_in("crates/zeroday-ast/src/{exports,names,tree,types}.rs")
-        .except_in("crates/zeroday-flow/src/{build,foreign,letters,library,visitors}.rs")
+        .except_in("crates/zeroday-flow/src/{build,foreign,letters,library,warp}.rs")
         .except_in("crates/zeroday-rust/src/{macros,select,translate}.rs"),
         Decision::new("short-functions", "a function can have 100 lines, so split it")
             .max_function_lines(100)

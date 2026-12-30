@@ -55,7 +55,7 @@ impl Leads {
     }
 
     /// The shortest way from a function, or from other code in one.
-    pub fn first_from(&self, project: &Project, code: Place) -> Option<Vec<Place>> {
+    pub fn shortest_from(&self, project: &Project, code: Place) -> Option<Vec<Place>> {
         match self.next.get(&code) {
             Some(&first) => Some(self.route(Vec::new(), first)),
             None => {

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use regex::Regex;
-use zeroday_sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, Scope, check_name};
+use zeroday_sdk::{Code, ExitKind, FileCx, Findings, Kind, Plugin, ProjectCx, Scope, check_name};
 
 /// Something your team decided about its code, such as "no recursion".
 ///
@@ -234,23 +234,25 @@ impl Decision {
         })
     }
 
-    /// Every function has to call this one, directly or through others. That
-    /// includes helpers, so use [`Decision::in_files`] to say where.
+    /// Every function has to call this one on every way through it, directly or through others.
+    /// A way that ends with an error does not count. That includes helpers, so use
+    /// [`Decision::in_files`] to say where.
     ///
-    /// It cannot be a macro. Calls are found like in [`ProjectCx::surely_reaches`], which
-    /// can miss some, and then a good function is reported.
+    /// Calls are found like in [`Code::always_calls`], which can miss some, and then a good
+    /// function is reported. It does not say when the call comes. For something that has to be
+    /// first, use [`Decision::no_call_without`].
     ///
     /// # Panics
     ///
     /// If no function can have this name.
     #[track_caller]
     pub fn must_call(self, name: &'static str) -> Self {
-        check_name(name);
+        check_name(name.strip_suffix('!').unwrap_or(name));
         self.check(Check::MustCall(name))
     }
 
-    /// Bans a function or macro, unless the function around the call also calls
-    /// `other`, directly or through others.
+    /// Bans a function or macro, unless `other` always runs before it or always after it in the
+    /// same function, directly or through others.
     ///
     /// ```
     /// use zeroday::check;
@@ -269,8 +271,8 @@ impl Decision {
     ///     .finds(1);
     /// ```
     ///
-    /// It does not look at what `other` says, or if it comes first. Names work like in
-    /// [`Decision::no_call`] and [`Decision::must_call`].
+    /// It does not look at what `other` says. Names work like in [`Decision::no_call`] and
+    /// [`Decision::must_call`].
     ///
     /// # Panics
     ///
@@ -278,7 +280,7 @@ impl Decision {
     #[track_caller]
     pub fn no_call_without(self, name: &'static str, other: &'static str) -> Self {
         check_name(name.strip_suffix('!').unwrap_or(name));
-        check_name(other);
+        check_name(other.strip_suffix('!').unwrap_or(other));
         self.check(Check::CallWithout([name, other]))
     }
 
@@ -328,7 +330,7 @@ impl Decision {
             let own = names
                 .iter()
                 .filter(|n| is_layer || n.starts_with("crate::"));
-            for name in own.filter(|name| !exists(cx, name)) {
+            for name in own.filter(|name| !cx.has_name(name)) {
                 cx.note_unused(setting, name);
             }
         }
@@ -424,13 +426,10 @@ impl Check {
             Check::Use(name) => cx.uses_of(name),
             Check::Syntax(syntax) => cx.find(|code| syntax.fits(code)),
             Check::Layers { modules, is_strict } => wrong_uses(cx, modules, *is_strict),
-            Check::MustCall(name) => {
-                functions(&|f| has_body(f) && !cx.project().surely_reaches(f, name))
-            }
+            Check::MustCall(name) => functions(&|f| has_body(f) && !f.always_calls(name)),
             Check::CallWithout([name, other]) => {
-                let is_safe = |function| cx.project().surely_reaches(function, other);
                 let mut found = calls(cx, name);
-                found.retain(|call| !call.function().is_some_and(is_safe));
+                found.retain(|&call| !is_with(call, other));
                 found
             }
             Check::FunctionLines(most) => functions(&|f| f.line_count() > *most),
@@ -482,8 +481,10 @@ fn calls<'a>(cx: &FileCx<'a>, name: &str) -> Vec<Code<'a>> {
         return macros(name);
     }
     let mut found = cx.calls(name);
-    let methods = cx.method_calls(name).into_iter();
-    found.extend(methods.filter(|call| !call.is_named(name)));
+    if !name.contains("::") {
+        let methods = cx.method_calls(name).into_iter();
+        found.extend(methods.filter(|call| !call.is_named(name)));
+    }
     // Somebody could have forgotten the `!`.
     found.extend(macros(name));
     found
@@ -496,7 +497,7 @@ fn wrong_uses<'a>(cx: &FileCx<'a>, layers: &[&str], is_strict: bool) -> Vec<Code
     let mut found = Vec::new();
     for (number, layer) in layers.iter().enumerate() {
         let is_wrong = |usage: &Code| {
-            let mut named = layers.iter().filter(|layer| usage.is_written_in(layer));
+            let mut named = layers.iter().filter(|layer| usage.is_from(layer));
             if named.next().is_some_and(|named| named != layer) {
                 return false;
             }
@@ -509,35 +510,6 @@ fn wrong_uses<'a>(cx: &FileCx<'a>, layers: &[&str], is_strict: bool) -> Vec<Code
         found.extend(cx.uses_of(layer).into_iter().filter(is_wrong));
     }
     found
-}
-
-/// Whether the project has or uses something with this name.
-fn exists(cx: &ProjectCx, name: &str) -> bool {
-    let name = name.strip_suffix('!').unwrap_or(name);
-    let (parent, last) = name.rsplit_once("::").unwrap_or(("", name));
-    let is_it = |code: Code| match code.kind() {
-        // A name that a `pub use` gives, which nobody has to use.
-        Kind::Import { path, alias, .. } => {
-            let own = alias.or(path.last().copied());
-            own.is_some_and(|own| code.text_of(own) == last) && code.is_in(parent)
-        }
-        Kind::Variant { .. } => {
-            let owner = code.around().next();
-            code.name() == last && owner.is_some_and(|owner| owner.is_named(parent))
-        }
-        Kind::Other {
-            name: "macro_rules",
-            ..
-        } => {
-            let words = code.text().trim_start_matches("macro_rules!");
-            let own = words.split_whitespace().next();
-            own.is_some_and(|own| own.trim_end_matches(['{', '(']) == last)
-        }
-        _ => code.is_named(name),
-    };
-    cx.files().any(|file| {
-        file.code().is_in(name) || !file.find(is_it).is_empty() || !file.uses_of(name).is_empty()
-    })
 }
 
 #[track_caller]
@@ -566,6 +538,41 @@ fn is_name_given(function: Code) -> bool {
         Some(Kind::File { .. }) => function.name() == "main",
         _ => false,
     }
+}
+
+/// Whether something with the name `other` always runs before a call, or always after it. For a
+/// call in a closure, it can also run around that.
+fn is_with(call: Code, other: &str) -> bool {
+    let is_other = |code: Code| does(code, other);
+    let is_block = |code: &Code| matches!(code.kind(), Kind::Closure { .. } | Kind::Async { .. });
+    let mut all = std::iter::once(call).chain(call.around().filter(is_block));
+    all.any(|code| {
+        let is_after = || {
+            // For a closure, both questions would be about what is in it.
+            let is_bad = |kind| matches!(kind, ExitKind::Error | ExitKind::Panic);
+            !is_block(&code)
+                && code.code_after(|_| false).into_iter().any(is_other)
+                && code
+                    .exits_without(is_other)
+                    .iter()
+                    .all(|exit| is_bad(exit.kind))
+        };
+        code.is_always_after(is_other) || is_after()
+    })
+}
+
+/// Whether some code always does something with this name. That can also be in a closure that a
+/// call gets, as in `names.map(|name| check(name))`, or by its name, as in `names.map(check)`.
+fn does(code: Code, name: &str) -> bool {
+    code.always_calls(name)
+        || code.args().into_iter().any(|arg| match arg.kind() {
+            Kind::Closure { .. } => {
+                let exits = arg.exits_without(|code| code.always_calls(name));
+                exits.is_empty()
+            }
+            Kind::Path { .. } => arg.is_surely_named(name),
+            _ => false,
+        })
 }
 
 fn has_body(function: Code) -> bool {

@@ -41,7 +41,7 @@ fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
     let node = tree.nodes().find(is_it).unwrap();
     let place = Place { file, node };
     let line = |place: &Place| tree.line(tree.node(place.node).span.start);
-    let sure = project.calls().definitions(&project, place);
+    let sure = project.calls().sure_targets(&project, place);
     let mut around = tree.around(node);
     let is_function = |id: &_| matches!(tree.kind(*id), Kind::Function { .. });
     let function = Place {
@@ -111,7 +111,7 @@ fn is_sure(code: &str, last: &str) -> bool {
     let node = calls.next().unwrap();
     !project
         .calls()
-        .definitions(&project, Place { file, node })
+        .sure_targets(&project, Place { file, node })
         .is_empty()
 }
 

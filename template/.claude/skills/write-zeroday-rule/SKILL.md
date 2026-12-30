@@ -31,11 +31,17 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Calls to a method, whatever the type | `cx.method_calls("unwrap")` |
 | Every use of a library or module | `cx.uses_of("stripe")` |
 | Data that gets from one place to another | `cx.taint(...)`, see below |
+| Every address of a web server, with its method, the function that answers, and the layers around it | `cx.endpoints()`, see "Look at every address" in `SRC/docs/rules.md` |
 | Recursion | `cx.call_loops()` |
 | Modules that need each other | `cx.module_loops("crate")` |
 | What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")`, or `surely_reaches` if the call is what makes the code fine |
 | Who calls a function, for example because all of them have to check something | `cx.project().possible_callers(function)`, or `callers` for only the sure ones |
-| What comes first in a function | `a.is_written_before(b)`. It is about the text, so read its docs on branches, closures and loops |
+| The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..)` or `cx.walk().up_from(..)` in `check_project`. `stop_at` says where not to look |
+| What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
+| What always runs before some code | `code.is_always_after(is_check)`. With `other.always_calls("crate::check")` in `is_check`, it also finds the call in a helper. For many calls, `Code::without_before(calls, is_check)` is faster |
+| What somebody forgot on one of the ways out of a function | `code.exits_without(..)` |
+| What can run after some code, or while a lock is held | `code.code_after(..)`, `lock.code_while_alive()` |
+| What is written first in a function | `a.is_written_before(b)`. It is only about the text, so mostly you want one of the four above |
 | To report the calls that lead to a problem | `out.report_route(&Route::new([call, problem]), "message")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
@@ -44,8 +50,17 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
 | Whether a value has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
 | The type of a value, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())` |
+| Whether a value is only a reference, as in `tx: &mut Tx` | `code.is_borrowed() == Some(true)` |
 | Where a variable comes from | `code.created_by()` |
 | The start and the end of a range such as `..200` | `code.range_ends()` |
+| The number that `4 * 1024` or a constant stands for | `code.number()` |
+| Where a number has a maximum, as after `if count > MAX { return; }` | `cx.maximums()` in `check_project` |
+| Every text that some code can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{}` for what nobody can know |
+| What a function gives back and takes, or whether other crates can use it | `function.signature()`, `function.is_exported()` |
+| What a type derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.attribute_args("serde")`, `code.docs()` |
+| Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
+| Where a value is compared with data of the visitor, such as the owner of an invoice | `cx.compared_with(..)` in `check_project`, for `trusted_check_of_part` |
+| The function or type behind a name in the code | `cx.definitions_of("crate::db::save")`, `code.targets()` |
 | Anything else | `cx.find(...)` with `code.kind()` |
 
 To see how code looks as a tree, run `Z outline 'text[..200]'`, or `Z outline src/main.rs:12` for a line of a file.
@@ -54,7 +69,7 @@ Names of your own code start with `crate::` in a rule. `code.full_names()` gives
 
 For more, read `SRC/crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `SRC/crates/zeroday-ast/src/kind.rs` for every `Kind`.
 
-`taint`, `call_loops`, `module_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
+`taint`, `endpoints`, `call_loops`, `module_loops` and `find_text` look at the whole project, so use them in `check_project`. Use `check_file` for the rest.
 
 Run the tests:
 
@@ -106,12 +121,14 @@ These can only be a source:
 
 - The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
 - Report every route that you get. To leave some out, change the source or the sink.
+- There is one route for each sink. For one from every source, such as a list of all fields that end up in a log, add `.every_source()`, and see `route.source()`.
 - Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.
 - Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`.
 - Read the code of a function before you describe it. A wrong description hides bugs. For a function or method of your project, write `crate::` and its full path, as in `call("crate::db::escape")` or `call("crate::Text::clean")`. A short name, and `method("clean")`, do not make data safe if they are your own. For a method, the type of `x` in `x.clean()` has to be written down in the code.
 - A typo finds nothing, and that looks like good news. So look at `problems` in the manifest, or `check(Rule).file(path, code).problems()` in a test. They list names of this project that do not exist, but not a typo in the name of a library or in `method`. So also test the rule on code that it has to find. One test with code for every name is enough. If it has no code for what makes data safe, use `source_and_sink_problems()`.
 - If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
 - It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. That can also be in a function of the project, as in `if !is_known(&x) { return; }` or `check(&x)?`. Leave other checks, such as a list from a database, to a question for the AI model.
+- If a number only does harm when it is large, add `.cleaned_by(value_of(cx.limited_numbers()))`. It is then safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. This does not count if the maximum is a variable or more than 1 GB.
 - If a text is harmless when it only has letters, digits and a few characters, name those with `.safe_letters("_")`. Then `x.chars().all(|c| c.is_alphanumeric() || c == '_')` counts as a check, and so does a `filter` like it.
 - `Z scan . --out zeroday-out/strict --strict` ignores your descriptions. Compare it with the normal results to see what they hide.
 

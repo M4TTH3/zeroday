@@ -33,6 +33,8 @@ pub struct Package {
     pub starts: Vec<(String, String)>,
     /// Whether it is only there to test others, or to show how to use them.
     pub is_test: bool,
+    /// The edition of Rust that it is written in, such as 2021. `None` if we do not know.
+    pub edition: Option<u16>,
 }
 
 /// The name of code that is in no package, such as a single file.

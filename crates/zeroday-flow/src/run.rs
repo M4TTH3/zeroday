@@ -172,7 +172,7 @@ fn made_from_requests(
         let marks = summary
             .result
             .iter()
-            .filter(|(_, mark, _)| matches!(mark.label, Label::Source | Label::Input(0)));
+            .filter(|(_, mark, _)| matches!(mark.label, Label::Source(_) | Label::Input(0)));
         let parts = marks.map(|(_, mark, trail)| (mark.at, trail.clone()));
         (!summary.is_cut).then(|| (function.place, parts.collect()))
     });

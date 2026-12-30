@@ -291,7 +291,7 @@ fn methods_are_found_after_a_call() {
     let shell = Taint::new()
         .source(web_request_params())
         .sink(method("arg").after("Command::new"))
-        .without_library_data();
+        .only_named_sinks();
     for (body, expected) in [
         ("Command::new(\"ls\").arg(&p.name);", 1),
         ("Command::new(\"ls\").env(1, 2).arg(\"a\").arg(&p.name);", 1),
@@ -346,7 +346,7 @@ fn library_functions_of_the_same_kind_are_added() {
         assert_eq!(look(&sql(), code).1.routes.len(), expected, "{code}");
     }
     let code = "fn f(Query(p): Query<P>) { sqlx::raw_sql(&p.name); }";
-    assert_eq!(look(&sql().without_library_data(), code).1.routes.len(), 0);
+    assert_eq!(look(&sql().only_named_sinks(), code).1.routes.len(), 0);
 }
 
 const LOAD: &str = "
@@ -829,8 +829,10 @@ fn a_method_of_an_unknown_type_is_a_guess() {
         let guesses = routes.map(|way| way.stops.iter().any(|stop| stop.guess.is_some()));
         guesses.collect::<Vec<bool>>()
     };
-    let known = "map: HashMap<String, String>) { sqlx::query(map.get(&p.name));";
-    assert_eq!(guesses(known), []);
+    for method in ["get", "get_key_value", "remove", "remove_entry"] {
+        let known = "map: HashMap<String, String>) { sqlx::query(map";
+        assert_eq!(guesses(&format!("{known}.{method}(&p.name));")), []);
+    }
     let other = |method: &str| format!("repo: Arc<Repo>) {{ sqlx::query(repo.{method}(&p.name));");
     assert_eq!(guesses(&other("title_of")), [true]);
     assert_eq!(guesses(&other("get")), []);

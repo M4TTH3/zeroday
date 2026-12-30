@@ -276,6 +276,27 @@ impl Tree {
         }
     }
 
+    /// Whether there is a `&` or `&mut` right in front of a type or a pattern. They are not in
+    /// the tree.
+    pub fn is_behind_reference(&self, node: NodeId) -> bool {
+        // `&'a User`
+        let before = self.before(node);
+        let is_in_name = |letter: char| letter.is_alphanumeric() || letter == '_';
+        let lifetime = before.trim_end_matches(is_in_name).strip_suffix('\'');
+        lifetime.unwrap_or(before).trim_end().ends_with('&')
+    }
+
+    /// Whether a variable in a pattern is only a reference, as in `Some(ref name)`.
+    pub(crate) fn is_behind_ref(&self, binding: NodeId) -> bool {
+        self.before(binding).ends_with("ref")
+    }
+
+    /// The text up to a node, without a `mut` right in front of it.
+    fn before(&self, node: NodeId) -> &str {
+        let before = self.text[..self.node(node).span.start as usize].trim_end();
+        before.strip_suffix("mut").unwrap_or(before).trim_end()
+    }
+
     /// Whether the name of a node is `self`.
     pub(crate) fn is_self_name(&self, id: NodeId) -> bool {
         let name = self.kind(id).name();

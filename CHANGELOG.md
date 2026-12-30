@@ -8,7 +8,10 @@
 - Each field of a struct, tuple or closure counts by itself.
 - More checks count: in a variable, in a function of yours, or with a `?`. So do numbers, hashes, encoded text and the rows of a database.
 - What one web handler answers does not go into the next one.
+- What only is near the data does not count, such as the other parts of a tuple, or a field that your own `Debug` leaves out.
+- Data in a constant or a `static` is followed.
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.
+- A scan gives the same result on a busy computer. Before, it could skip a large file there.
 - Places that get the same data one after another are one issue.
 
 **Ten more rules**: `open-redirect`, `huge-allocation`, `panic-on-input`, `fixed-temp-file`, `secret-in-log`, `incomplete-address-check`, `no-certificate-check`, `endless-nesting`, `send-without-bound` and `uninitialized-memory`. [What they report](docs/rules.md#the-built-in-rules)
@@ -16,8 +19,23 @@
 **For your own rules**
 
 - A rule can ask who calls a function, and make its own routes.
+- `possible_texts` gives each text that some code can be, such as a query out of `format!`, constants and variables.
+- `is_built` says whether some code is there on Windows or with a feature. `derives`, `attribute_args`, `docs`, `signature`, `is_exported` and `definitions` say more about what a function or type is.
+- `compared_with` finds where data is compared with other data, and `trusted_check_of_part` counts such a check for the whole struct.
+- `every_source` gives a route from each source, and `Route::source` says where it starts.
+- `endpoints` lists every address of a web server, with the function that answers and the layers around it.
 - `safe_letters` says that a text of letters and digits is safe.
+- `limited_numbers` finds numbers with a maximum, as after `if count > MAX { return; }`, and `maximums` says more about each.
+- `cx.walk()` follows calls from a function to some code, or from some code up to who gets there. `stop_at` says where not to look.
+- `conditions` gives all that has to be so for some code to run, as after `if !user.is_admin() { return; }`.
+- New questions about the order in which code runs: `is_always_after` for a check that has to come first, `exits_without` for what somebody forgot on a way out, and `code_while_alive` for what runs while a lock is held. With `always_calls`, a check in a helper counts too.
+- `is_written_before` says what comes first in the text of a function. On `main`, it was called `is_before` for a while.
+- `targets` also knows your own operators, such as `a + b` with an `impl Add`.
 - `outline` shows how a rule sees some code.
+- `type_of` knows many more types: lists such as `[u8]`, constructors such as `PathBuf::from(..)`, guards such as `std::sync::MutexGuard`, errors, `Self::Item` and own operators. A call of an `async fn` gives a `std::future::Future` now. `has_type` still finds what it gives.
+- `is_borrowed` tells `&Db` from `Db`, and `outer_type_of` gives the `Arc` of `Arc::new(unknown())`.
+- `has_type("crate::Amount")` also finds `type Amount = i64;`.
+- `without_library_data` is now called `only_named_sinks`.
 - A sink that names only `std::fs::File::open` now finds only files that are read. Add `std::fs::File::create` for those that are changed.
 
 **For your AI agent**

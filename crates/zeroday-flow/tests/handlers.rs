@@ -480,3 +480,38 @@ fn a_router_with_many_routes() {
     );
     none_are_found(&[&code]);
 }
+
+/// Not only `get(load)` takes the code that answers.
+#[test]
+fn handlers_for_all_other_addresses() {
+    let all = [
+        "Router::new().fallback(load)",
+        "Router::new().route(\"/a\", get(other)).fallback(load)",
+        "Router::new().method_not_allowed_fallback(load)",
+        "get(other).fallback(load)",
+        "ApiRouter::new().api_route(\"/a\", post_with(load, |docs| docs))",
+        "Router::new().fallback(load.layer(limit))",
+        "Router::new().fallback({ let load = load; load })",
+    ];
+    let code = |router: &str| {
+        format!(
+            "use axum::{{Router, routing::get}}; async fn load(name: String) {{ sqlx::query(&name); }} fn app() {{ {router}; }}"
+        )
+    };
+    let all: Vec<String> = all.into_iter().map(code).collect();
+    all_are_found(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    none_are_found(&[
+        &code("list.any(load)"),
+        &code("dog.goal(load)"),
+        &code("Router::new().layer(load)"),
+    ]);
+}
+
+/// We only see such a function where the macro is written.
+#[test]
+fn handlers_from_a_macro() {
+    all_are_found(&[
+        "macro_rules! saves { ($t:ty) => { pub async fn save(name: String) { sqlx::query(&name); } } }
+        mod made { saves!(User); } fn app() { axum::Router::new().route(\"/a\", axum::routing::post(made::save)); }",
+    ]);
+}

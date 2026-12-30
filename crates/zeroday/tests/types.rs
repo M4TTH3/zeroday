@@ -1,7 +1,7 @@
 //! Checks which types a rule sees.
 
 use zeroday::check;
-use zeroday::sdk::{Findings, Plugin, ProjectCx, Type};
+use zeroday::sdk::{Code, Findings, Kind, Plugin, ProjectCx, Type};
 
 /// Reports the type of what `see` is called on, as in `user.see()`. If it can stand for another
 /// one, that is `- or Arc<unknown>`.
@@ -174,4 +174,62 @@ fn a_rule_can_tell_the_guards_apart() {
         "String",
     ];
     assert_eq!(types, expected);
+}
+
+/// Two things that a rule asks about a type and that its name does not say.
+#[test]
+fn a_rule_can_ask_for_references_and_other_names() {
+    struct Ends;
+
+    impl Plugin for Ends {
+        fn id(&self) -> &'static str {
+            "ends"
+        }
+
+        fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+            let inputs = cx.find(|code| matches!(code.kind(), Kind::Param { .. }));
+            for input in inputs {
+                let is_it = input.has_type("Transaction") || input.has_type("crate::Tx");
+                if is_it && input.is_borrowed() == Some(false) {
+                    out.report(input, "this ends the transaction");
+                }
+            }
+        }
+    }
+
+    for (inputs, found) in [
+        ("tx: Transaction", 1),
+        ("tx: Tx", 1),
+        ("tx: &mut Transaction", 0),
+        ("tx: &mut Tx", 0),
+        ("tx: &'a Transaction", 0),
+        ("tx: Other", 0),
+    ] {
+        let code = format!("use sqlx::Transaction; type Tx = Transaction; fn f<'a>({inputs}) {{}}");
+        check(Ends).file("src/lib.rs", &code).finds(found);
+    }
+    // We do not know which `Transaction` this is, but we see the `&`.
+    let code = "use a::*; use b::*; fn f(tx: &Transaction) {}";
+    check(Borrowed).file("src/lib.rs", code).finds(1);
+    // The `&&` is no reference, but `&make()` is one.
+    let code = "fn f() { see(on() && make()); see(&make()); }";
+    check(Borrowed).file("src/lib.rs", code).finds(1);
+}
+
+struct Borrowed;
+
+impl Plugin for Borrowed {
+    fn id(&self) -> &'static str {
+        "borrowed"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        // Both the input and its type are behind the `&`, so only count one of them.
+        let is_value = |code: Code| !matches!(code.kind(), Kind::NamedType { .. });
+        for code in cx.find(is_value) {
+            if code.is_borrowed() == Some(true) {
+                out.report(code, "a reference");
+            }
+        }
+    }
 }

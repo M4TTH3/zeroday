@@ -18,6 +18,7 @@ fn shows(cases: &[(&str, &[&str])]) {
             fn change(text: &mut String) {{ text.clear(); }}
             trait Named {{ const NAME: &'static str; fn name() -> &'static str; }}
             struct User; impl Named for User {{ const NAME: &'static str = "User"; fn name() -> &'static str {{ "user" }} }}
+            struct Page; impl Page {{ fn title(&self) -> &'static str {{ "title" }} }}
             struct Post; impl Named for Post {{ const NAME: &'static str = "Post"; fn name() -> &'static str {{ "post" }} }}
             fn f<T: Named>(id: &str, x: bool, list: Vec<u8>) -> Result<(), E> {{ {body} Ok(()) }}"#
         );
@@ -159,6 +160,8 @@ fn a_text_with_several_ways() {
         ("show(User::NAME);", &["User"]),
         ("show(T::name());", &["post", "user"]),
         ("show(&forever(id));", &["a{}"]),
+        ("show(Page.title());", &["title"]),
+        ("show(lib::load().title());", &["{}"]),
     ]);
 }
 

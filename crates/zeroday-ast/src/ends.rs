@@ -19,13 +19,18 @@ pub enum ExitKind {
 }
 
 /// How a call or macro ends the function that it is in, and whether it always does that.
-/// `assert!(x)` only does it sometimes. `None` if the function goes on, as far as we know.
+/// `assert!(x)` only does it if `x` is false. `None` if the function goes on, as far as we know.
 pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
     let file = project.file(at.file);
     match *file.tree.kind(at.node) {
         Kind::Macro { path, .. } => match macro_name(project, file, path)? {
             "panic" | "todo" | "unimplemented" | "unreachable" => Some((ExitKind::Panic, true)),
-            "assert" | "assert_eq" | "assert_ne" => Some((ExitKind::Panic, false)),
+            "assert" | "assert_eq" | "assert_ne" | "assert_matches" => {
+                Some((ExitKind::Panic, false))
+            }
+            "debug_assert" | "debug_assert_eq" | "debug_assert_ne" | "debug_assert_matches" => {
+                Some((ExitKind::Panic, false))
+            }
             // From `anyhow`, `eyre` and others.
             "bail" => Some((ExitKind::Error, true)),
             "ensure" => Some((ExitKind::Error, false)),
@@ -33,8 +38,19 @@ pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
         },
         Kind::Call { callee, .. } => {
             let names = file.names.globals(callee);
-            let is_end =
-                |name: &String| matches!(&**name, "std::process::abort" | "std::process::exit");
+            let is_end = |name: &String| {
+                matches!(
+                    &**name,
+                    "libc::_exit"
+                        | "libc::abort"
+                        | "libc::exit"
+                        | "std::hint::unreachable_unchecked"
+                        | "std::panic::panic_any"
+                        | "std::panic::resume_unwind"
+                        | "std::process::abort"
+                        | "std::process::exit"
+                )
+            };
             let is_sure = !names.is_empty() && names.iter().all(is_end);
             (is_sure || never_comes_back(project, at)).then_some((ExitKind::Panic, true))
         }
@@ -45,7 +61,7 @@ pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
 
 /// Whether a call goes to a function of your own with `-> !`.
 fn never_comes_back(project: &Project, call: Place) -> bool {
-    let functions = project.calls().definitions(project, call);
+    let functions = project.calls().sure_targets(project, call);
     let is_it = |function: &Place| {
         let tree = &project.file(function.file).tree;
         let Kind::Function { result, .. } = *tree.kind(function.node) else {
@@ -68,6 +84,7 @@ pub fn macro_name<'a>(project: &'a Project, file: &'a File, path: NodeId) -> Opt
     let is_from_std = matches!(
         name,
         "assert"
+            | "debug_assert"
             | "format"
             | "matches"
             | "panic"

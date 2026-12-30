@@ -4,6 +4,7 @@
 mod support;
 
 use support::{full, look, sql};
+use zeroday_flow::call;
 
 #[track_caller]
 fn each_has(count: usize, codes: &[&str]) {
@@ -359,4 +360,42 @@ fn your_own_functions_about_letters() {
     }
     // This is about the opposite of each byte.
     own("f { if p.name.bytes().all(|b| (!b).is_ascii_digit()) { sqlx::query(&p.name); } }");
+}
+
+/// For a check that we cannot read, the rule says that it is one.
+#[test]
+fn the_answer_of_a_trusted_check_can_be_in_a_variable() {
+    let taint = support::sql().trusted_check(call("policy::allows"));
+    for (body, expected) in [
+        ("if policy::allows(&p.name) { sqlx::query(&p.name); }", 0),
+        (
+            "let ok = policy::allows(&p.name); if ok { sqlx::query(&p.name); }",
+            0,
+        ),
+        (
+            "let ok = policy::allows(&p.name); if !ok { return; } sqlx::query(&p.name);",
+            0,
+        ),
+        (
+            "let ok = policy::allows(&p.name)?; sqlx::query(&p.name);",
+            0,
+        ),
+        ("let ok = policy::allows(&p.name); sqlx::query(&p.name);", 1),
+        (
+            "let ok = policy::allows(&p.name); if !ok { sqlx::query(&p.name); }",
+            1,
+        ),
+        // The docs say so.
+        (
+            "p.names.iter().filter(policy::allows).for_each(|n| { sqlx::query(n); });",
+            1,
+        ),
+    ] {
+        let code = support::full(&format!("f {{ {body} }}"));
+        assert_eq!(
+            support::look(&taint, &code).routes.len(),
+            expected,
+            "{body}"
+        );
+    }
 }

@@ -25,6 +25,16 @@ fn only_payments_may_use_stripe() {
     test.scan().assert_expected();
 }
 
+/// Each rule here asks something that goes further than the name of a function.
+#[test]
+fn rules_of_a_shop() {
+    let test = SystemTest::fixture("shop").rules(
+        "delete-needs-check,change-needs-login,delete-needs-where,transaction-needs-an-end,\
+         no-await-with-lock,builds-on-windows",
+    );
+    test.scan().assert_expected();
+}
+
 #[test]
 fn layer_rule() {
     let test = SystemTest::fixture("layers").rules("layers");

@@ -81,7 +81,7 @@ impl<'a, 's> Walk<'a, 's> {
         let project = self.cx.project();
         let calls = project.calls();
         let leads = self.with(|walk| calls.leading_to(project, codes, walk));
-        self.cx.note_missed(&leads.missed);
+        self.cx.run.note_missed(&leads.missed);
         Ways { cx: self.cx, leads }
     }
 
@@ -105,7 +105,7 @@ impl<'a, 's> Walk<'a, 's> {
         let is_start = |place| is_start(self.cx.code(place));
         let (ways, missed) =
             self.with(|walk| calls.leading_up(project, code.place, &is_start, walk));
-        self.cx.note_missed(&missed);
+        self.cx.run.note_missed(&missed);
         ways.into_iter().map(|way| self.cx.route(way)).collect()
     }
 
@@ -152,8 +152,8 @@ impl<'a> Ways<'a> {
     }
 
     /// The shortest of these ways, or `None` if nothing wanted is in this code or below it.
-    pub fn first_from(&self, code: Code<'a>) -> Option<Route<'a>> {
-        let way = self.leads.first_from(self.cx.project(), code.place)?;
+    pub fn shortest_from(&self, code: Code<'a>) -> Option<Route<'a>> {
+        let way = self.leads.shortest_from(self.cx.project(), code.place)?;
         Some(self.cx.route(way))
     }
 }

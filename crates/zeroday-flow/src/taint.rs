@@ -184,8 +184,9 @@ pub struct ValueOf(Function);
 
 /// Any code that a rule found by itself.
 ///
-/// A call counts as it is, and a function as every call to it. An input of a function
-/// can only be a source. For anything else it is about the value, or about what is
+/// A function stands for every call to it. As a sink, a call is about what goes into it, so
+/// use [`value_of`] for what comes out, such as the `load(id)` in `load(id).len()`. An input of
+/// a function can only be a source. For anything else it is about the value, or about what is
 /// written for an `Assign`.
 #[track_caller]
 pub fn any_of(places: impl IntoIterator<Item = Place>) -> Function {
@@ -369,11 +370,9 @@ pub fn input_of_type(name: &'static str) -> Source {
     Source(Origin::InputOfType(name))
 }
 
-/// Each input of everything `pub` in a library, for rules about what other programs
-/// may do with it. That includes methods, and those of a trait. `self` does not count.
-///
-/// A `pub` function in a private module counts too, because a `pub use` somewhere else
-/// can pass it on.
+/// Each input of the functions and methods that other packages can call, for rules about what
+/// others may do with a library. That goes by `is_exported`, so a `pub` function in a private
+/// module only counts if a `pub use` passes it on. `self` does not count.
 pub fn public_inputs() -> Source {
     Source(Origin::PublicInputs)
 }
@@ -446,7 +445,7 @@ pub(crate) enum Speed {
 ///
 /// These settings hide real bugs if they are wrong: `cleaned_by` with a function,
 /// `trusted_check`, `trusted_check_of_part`, `only_passes`, `safe_letters`, `fast`, `unknown_is_clean` and
-/// `without_library_data`. So does taking a source or a sink away from a rule. The
+/// `only_named_sinks`. So does taking a source or a sink away from a rule. The
 /// manifest lists all of this, and `scan --strict` ignores it. In these settings, a
 /// function of your own project needs its full name, such as `crate::db::escape`.
 /// `method("escape")` is never one of your own.
@@ -461,6 +460,7 @@ pub struct Taint {
     pub(crate) passes: Vec<Argument>,
     pub(crate) speed: Speed,
     pub(crate) unknown_is_clean: bool,
+    pub(crate) every_source: bool,
     pub(crate) no_library_sinks: bool,
     pub(crate) safe_letters: Option<String>,
     /// What a rule had, until somebody changed it.
@@ -489,7 +489,7 @@ impl Taint {
     /// With `sqlx::query`, those are the ones that run SQL in other libraries. With
     /// `std::fs::File::open`, they only read a file or folder, and with
     /// `std::fs::File::create`, they can change it.
-    /// [`Taint::without_library_data`] turns that off.
+    /// [`Taint::only_named_sinks`] turns that off.
     pub fn sink(mut self, sink: impl Into<Argument>) -> Self {
         self.sinks.push(sink.into());
         self
@@ -530,8 +530,8 @@ impl Taint {
     /// A function that gives `true`, `Ok` or `Some` if its arguments are safe, or
     /// only one of them. With `is_allowed`, `x` is safe inside
     /// `if is_allowed(&x)`, after `is_allowed(&x)?`, and in what
-    /// `is_allowed(&x).then_some(x)` gives. It does not count if the answer goes into a
-    /// variable first, or in `list.filter(is_allowed)`.
+    /// `is_allowed(&x).then_some(x)` gives. The answer can also be in a variable first. It does
+    /// not count in `list.filter(is_allowed)`.
     ///
     /// For `can_read(&user, &path)`, use `call("can_read").arg(1)`. Otherwise the
     /// `user` counts as safe too.
@@ -576,8 +576,16 @@ impl Taint {
         self
     }
 
-    /// Only uses the sinks you named.
-    pub fn without_library_data(mut self) -> Self {
+    /// Gives a route from each source to each sink. Without this, two sources that meet, as in
+    /// `format!("{a}{b}")`, can have one route together. That is enough to report the sink, but
+    /// not for a rule that asks which data gets there. It takes longer.
+    pub fn every_source(mut self) -> Self {
+        self.every_source = true;
+        self
+    }
+
+    /// Only uses the sinks that you named, and not those like them in other libraries.
+    pub fn only_named_sinks(mut self) -> Self {
         self.no_library_sinks = true;
         self
     }
@@ -631,10 +639,7 @@ impl Taint {
         let letters = self.safe_letters.iter();
         all.extend(letters.map(|others| format!("safe_letters {others:?}")));
         all.extend(self.unknown_is_clean.then(|| "unknown_is_clean".to_owned()));
-        all.extend(
-            self.no_library_sinks
-                .then(|| "without_library_data".to_owned()),
-        );
+        all.extend(self.no_library_sinks.then(|| "only_named_sinks".to_owned()));
         all
     }
 

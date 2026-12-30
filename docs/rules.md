@@ -79,10 +79,10 @@ The four after `fixed-temp-file` go by the names of variables, functions and lib
 
 ## Write a rule in Rust
 
-For anything else, a rule is a small Rust type. Here, only functions that delete something have to check the permission:
+For anything else, a rule is a small Rust type. This one finds every order that can be deleted before somebody checked the permission, also if the check is in a helper:
 
 ```rust
-use zeroday::sdk::{FileCx, Findings, Plugin};
+use zeroday::sdk::{Code, FileCx, Findings, Plugin};
 
 struct DeleteNeedsPermission;
 
@@ -92,10 +92,10 @@ impl Plugin for DeleteNeedsPermission {
     }
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        for function in cx.functions() {
-            let deletes = function.name().starts_with("delete_");
-            if deletes && !cx.project().surely_reaches(function, "check_permission") {
-                out.report(function, "check the permission before you delete something");
+        let is_check = |code: Code| code.always_calls("crate::auth::check_permission");
+        for delete in cx.calls("crate::db::delete_order") {
+            if !delete.is_always_after(is_check) {
+                out.report(delete, "check the permission before you delete something");
             }
         }
     }
@@ -114,6 +114,65 @@ cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
 $ cargo zeroday outline 'text[..200]'
 Index(Path text, range(200))
 ```
+
+### Ask what the code does
+
+A rule does not have to go by names alone:
+
+| You want to know | Use |
+|---|---|
+| What always runs before some code | `code.is_always_after(..)`, or `Code::without_before` for many calls |
+| Whether a function always does something, itself or through others | `function.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
+| Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
+| What runs while a lock or a file is still open | `lock.code_while_alive()` |
+| Which `if` or `match` decides whether some code runs | `code.conditions()` |
+| What a function ends up doing, or everybody who gets to some code | `cx.walk()` |
+| Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
+| Where a number has a maximum | `cx.maximums()` |
+| Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
+| What a type derives, and what its attributes and comments say | `ty.derives("Serialize")`, `ty.attribute_args("serde")`, `ty.docs()` |
+
+If zeroday cannot know something, it does not guess in silence. The docs of each say what you get then, such as `None`, or a `no` from `is_always_after`. The [rules of a small shop](../crates/system-tests/src/shop.rs) use most of these.
+
+## Look at every address of a web server
+
+`endpoints` lists every function that answers requests, with its method, its whole address and what is around it. This reports everything that anybody can change without a login:
+
+```rust
+use zeroday::sdk::{Findings, ProjectCx};
+
+fn check_project(cx: &ProjectCx, out: &mut Findings) {
+    for endpoint in cx.endpoints() {
+        let has_login = endpoint.has_input("crate::auth::User")
+            || endpoint.is_behind("crate::auth::require_login");
+        if !endpoint.method().only_reads() && !has_login {
+            out.report(endpoint.code(), format!("anybody can call {endpoint}"));
+        }
+    }
+}
+```
+
+It knows axum with `utoipa-axum` and `aide`, actix, rocket and warp, and the usual parts of poem and salvo. The router can go through variables, structs and other functions, also in other files.
+
+| You want to know | Use |
+|---|---|
+| Which function or closure answers | `handlers()`. Empty if it is from a library |
+| The method and the address | `method()` and `path()`, such as `/api/users/{id}`. `pattern()` is `/api/users/{}`, to find two that are the same |
+| Whether it has an input such as `user: User` | `has_input("crate::auth::User")`. An `Option<User>` or `Json<User>` does not count, because that can be anybody |
+| Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")` |
+| Everything around it, such as a layer, a guard or the state | `layers()`, from the inside to the outside |
+| Whether two are in the same server | `server()` |
+
+In axum, a layer is only around the routes that come before it, and zeroday goes by that. In the others the order does not matter.
+
+If it cannot know something, it says so, and a rule should not count that as good news:
+
+- `path()` has a `{?}` for each part that it does not know, and `/*` for everything below an address.
+- `method()` can be `Any`, or `Unknown`. `only_reads()` is `false` for both.
+- `possible_layers()` has what is only sometimes there, such as a layer in an `if`. `is_behind` does not count those.
+- `is_served()` is `false` if it does not see where the server starts. Then there can be more in front of the address, and more layers.
+
+It does not find a server that a macro of a library makes, or one with a router of your own.
 
 ## Follow data
 
@@ -136,6 +195,7 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
 - **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The answer can also be in a variable first, as in `let ok = is_known(&x)`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
+- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code.
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
@@ -144,7 +204,7 @@ The issue then lists each step on the way. zeroday reports too much on purpose, 
 
 It still misses
 
-- data that goes through a `static`, the text of an error, another server, or a function that is stored in a table
+- data that goes through the text of an error, another server, or a function that is stored in a table
 - a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
 - a variable that your own `macro_rules` makes, as in `keep!(name, input)`
 - sources and cleaners in your own `macro_rules`, and calls in there to your own functions that lead to a sink. Name such a macro in the rule, as in `.sink(call("crate::save!"))`. `problems` lists macros where the called function is an input
@@ -155,12 +215,12 @@ Name a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
 
 | What you mean | How to say it |
 |---|---|
-| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments. For a function that we know, a sink also has those like it in other libraries. `std::fs::File::open` stands for all that read a file, and `std::fs::File::create` for all that change one |
+| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments. For a function that we know, a sink also has those like it in other libraries. `only_named_sinks` turns that off. `std::fs::File::open` stands for all that read a file, and `std::fs::File::create` for all that change one |
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read, as in `log(&app)` |
 | What a function returns, or a call gives back | `value_of(code)`, with code that you find yourself. Errors do not count |
-| Anything else, or what goes into a call | `any_of(code)`, with code that you find yourself |
+| Anything else, or what goes into a call | `any_of(code)`, with code that you find yourself. For the value of a call, such as `load(id)` in `load(id).len()`, use `value_of` |
 | **Only as a source** | |
 | What a visitor of a website sends | `web_request_params()` |
 | An input with some type, also inside of another one such as `Option<&SignedJson>` | `input_of_type("crate::web::SignedJson")` |

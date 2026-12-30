@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::run;
+use support::{run, run_once};
 use zeroday::check;
 use zeroday::sdk::{
     Certainty, Code, Example, FileCx, Finding, Findings, Kind, Plugin, ProjectCx, Route, Taint,
@@ -247,7 +247,7 @@ fn calls_lead_to_functions() {
             }
         }
         for call in cx.find(|code| matches!(code.kind(), Kind::Call { .. })) {
-            for target in call.targets() {
+            for target in call.sure_targets() {
                 out.report(target, "a target");
             }
         }
@@ -268,7 +268,7 @@ fn only_calls_have_targets() {
     let code =
         "fn a(s: S) { b(); list.map(b); s.c(); } fn b() {} struct S; impl S { fn c(&self) {} }";
     let findings = run(&[("src/lib.rs", code)], |cx, out| {
-        for code in cx.find(|code| !code.targets().is_empty()) {
+        for code in cx.find(|code| !code.sure_targets().is_empty()) {
             out.report(code, "");
         }
     });
@@ -286,7 +286,7 @@ fn callers(code: &str, to: &'static str) -> [Vec<String>; 2] {
         })
     };
     [
-        calls(|cx, function| cx.callers(function)),
+        calls(|cx, function| cx.sure_callers(function)),
         calls(|cx, function| cx.possible_callers(function)),
     ]
 }
@@ -358,15 +358,17 @@ fn targets(code: &str) -> Vec<String> {
             cx.find(|code| matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. }));
         let is_in_f = |call: &Code| call.function().is_some_and(|f| f.name() == "f");
         let call = calls.into_iter().rfind(is_in_f).unwrap();
-        for function in cx.project().possible_targets(call) {
+        for function in call.possible_targets() {
             let how = call.goes_to(function).unwrap();
-            assert_eq!(how == Certainty::Sure, call.targets().contains(&function));
+            assert_eq!(
+                how == Certainty::Sure,
+                call.sure_targets().contains(&function)
+            );
             assert!(cx.project().possible_callers(function).contains(&call));
             out.report(function, format!("{how:?}"));
         }
         let others = cx.functions().into_iter();
-        let mut others =
-            others.filter(|other| !cx.project().possible_targets(call).contains(other));
+        let mut others = others.filter(|other| !call.possible_targets().contains(other));
         assert!(others.all(|other| call.goes_to(other).is_none()));
     });
     let shown = |f: &Finding| format!("{} line {}", f.message(), f.line());
@@ -403,6 +405,88 @@ fn a_call_knows_where_it_can_go() {
     }
 }
 
+/// The functions that some code in `f` goes to for sure, with what each one gets for its inputs.
+/// Checks that these functions know about it too.
+fn goes_to(code: &str, wanted: &'static str) -> Vec<String> {
+    let rule = move |cx: FileCx, out: &mut Findings| {
+        let first = cx.find(|code| code.text() == wanted)[0];
+        for function in first.sure_targets() {
+            assert!(
+                cx.project().sure_callers(function).contains(&first),
+                "{wanted}"
+            );
+            let line = function.line();
+            let given = first.args_for(function).into_iter();
+            let given: Vec<&str> = given.map(|(_, given)| given.text()).collect();
+            out.report(first, format!("line {line}: {}", given.join(", ")));
+        }
+    };
+    support::messages(&[("src/lib.rs", code)], rule)
+}
+
+#[test]
+fn an_operator_goes_to_its_method() {
+    let own = "use std::{ops::*, sync::Arc}; struct Money(u8); struct Grid; struct Id(u8);
+        impl Add for Money { type Output = Money; fn add(self, other: Money) -> Money { self } }
+        impl Add<u8> for Money { type Output = Money; fn add(self, other: u8) -> Money { self } }
+        impl Neg for Money { type Output = Money; fn neg(self) -> Money { self } }
+        impl Index<u8> for Grid { type Output = u8; fn index(&self, at: u8) -> &u8 { &0 } }
+        impl Deref for Id { type Target = u8; fn deref(&self) -> &u8 { &self.0 } }
+        struct Row; impl Index<u8> for Row { type Output = u8; fn index(&self, at: u8) -> &u8 { &0 } }
+        impl IndexMut<u8> for Row { fn index_mut(&mut self, at: u8) -> &mut u8 { todo!() } }";
+    for (inputs, code, expected) in [
+        ("a: Money, b: Money", "a + b", &["line 2: a, b"][..]),
+        ("a: Money, b: u8", "a + b", &["line 3: a, b"]),
+        ("a: Money", "a + 1", &["line 3: a, 1"]),
+        // It can be one of two.
+        ("a: Money", "a + make()", &[]),
+        ("a: Money", "-a", &["line 4: a"]),
+        ("a: Grid", "a[0]", &["line 5: a, 0"]),
+        ("a: Arc<Grid>", "a[0]", &["line 5: a, 0"]),
+        ("a: Id", "*a", &["line 6: a"]),
+        // It can also be `index_mut`.
+        ("a: Row", "a[0]", &[]),
+        // These are not from the project.
+        ("a: u8, b: u8", "a + b", &[]),
+        ("a: Vec<u8>", "a[0]", &[]),
+        ("a: Money, b: Money", "a - b", &[]),
+        ("a: Money, b: Money", "a == b", &[]),
+    ] {
+        let all = format!("{own}\nfn f({inputs}) {{ let x = {code}; }}");
+        assert_eq!(goes_to(&all, code), expected, "{code} with {inputs}");
+    }
+}
+
+/// Without a `*` or `&`, an operator does not go to the method of the other kind.
+#[test]
+fn an_operator_can_be_for_a_reference() {
+    let of_value = "impl Add<V> for V { type Output = V; fn add(self, o: V) -> V { self } }";
+    let of_reference = "impl Add<V> for &V { type Output = V; fn add(self, o: V) -> V { V(1) } }";
+    for (inputs, code, expected) in [
+        ("a: V, b: V", "a + b", &["line 2: a, b"][..]),
+        ("a: &V, b: V", "a + b", &["line 3: a, b"]),
+        ("a: V, b: V", "&a + b", &["line 3: &a, b"]),
+        ("a: &V, b: V", "*a + b", &["line 2: *a, b"]),
+        ("a: &V, b: V", "a.clone() + b", &["line 2: a.clone(), b"]),
+    ] {
+        let start = "use std::ops::Add; #[derive(Clone, Copy)] struct V(u8);";
+        let all = format!("{start}\n{of_value}\n{of_reference}\nfn f({inputs}) {{ {code}; }}");
+        assert_eq!(goes_to(&all, code), expected, "{code} with {inputs}");
+        // Something else can have made the other one, so this is not for sure.
+        let other = if expected[0].contains("line 2") {
+            of_reference
+        } else {
+            of_value
+        };
+        let one = format!("{start}\n{other}\nfn f({inputs}) {{ {code}; }}");
+        assert_eq!(
+            goes_to(&one, code),
+            [""; 0],
+            "only {other}: {code} with {inputs}"
+        );
+    }
+}
+
 /// Reports how many callers each function has, in the order of the code.
 struct CountCallers {
     with_tests: bool,
@@ -420,7 +504,7 @@ impl Plugin for CountCallers {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let functions = cx.functions().into_iter();
         let counts = functions.map(|function| {
-            let sure = cx.callers(function);
+            let sure = cx.sure_callers(function);
             assert_eq!(sure, cx.possible_callers(function));
             format!("{} {}", function.name(), sure.len())
         });
@@ -472,7 +556,7 @@ fn a_scan_says_if_callers_are_missing() {
 #[test]
 #[should_panic(expected = "this is not a function")]
 fn only_functions_have_callers() {
-    found("fn f() {}", |cx| cx.project().callers(cx.code()));
+    found("fn f() {}", |cx| cx.project().sure_callers(cx.code()));
 }
 
 /// The way in is often in another function than the problem.
@@ -481,7 +565,7 @@ fn a_rule_can_make_a_route() {
     let code = "fn page() { save(1); } fn save(x: u8) { x.unwrap(); }";
     let findings = run(&[("src/lib.rs", code)], |cx, out| {
         for call in cx.method_calls("unwrap") {
-            for caller in cx.project().callers(call.function().unwrap()) {
+            for caller in cx.project().sure_callers(call.function().unwrap()) {
                 let route = Route::new([caller, call]);
                 assert_eq!((route.first(), route.sink()), (caller, call));
                 out.report_route(&route, "");
@@ -508,7 +592,7 @@ impl Plugin for Leads {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         for call in cx.find(|code| matches!(code.kind(), Kind::MethodCall { .. })) {
-            let lines = call.targets().into_iter().map(|target| target.line());
+            let lines = call.sure_targets().into_iter().map(|target| target.line());
             out.report(call, format!("{:?}", lines.collect::<Vec<_>>()));
         }
     }
@@ -732,8 +816,8 @@ fn text_is_found_in_any_file() {
         ("three.toml", ""),
     ];
     let find = |files_wanted: &'static str, pattern: &'static str| {
-        let findings = run(&files, move |cx, out| {
-            for hit in cx.project().find_text(files_wanted, pattern) {
+        let findings = run_once(&files, move |cx, out| {
+            for hit in cx.find_text(files_wanted, pattern) {
                 out.report(hit, "");
             }
         });
@@ -775,8 +859,8 @@ fn comments_are_listed() {
 #[test]
 fn the_same_text_on_another_line_has_another_signature() {
     let signatures = |text: &str| -> Vec<String> {
-        let findings = run(&[("src/lib.rs", ""), ("a.sql", text)], |cx, out| {
-            let hits: Vec<TextHit> = cx.project().find_text("*.sql", "DROP");
+        let findings = run_once(&[("src/lib.rs", ""), ("a.sql", text)], |cx, out| {
+            let hits: Vec<TextHit> = cx.find_text("*.sql", "DROP");
             hits.into_iter().for_each(|hit| {
                 out.report(hit, "");
             });

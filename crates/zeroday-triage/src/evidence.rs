@@ -377,7 +377,7 @@ fn around_text(
 #[cfg(test)]
 pub(crate) mod tests {
     use zeroday_ast::Package;
-    use zeroday_sdk::{Finding, Findings, Plugin, ProjectCx, RuleRun, Texts};
+    use zeroday_sdk::{Finding, Findings, Options, Plugin, ProjectCx, RuleRun, Texts};
 
     use super::*;
 
@@ -422,8 +422,8 @@ pub(crate) mod tests {
         let project = Project::new(trees.collect(), vec![package]);
         let sources = Sources::new(&project, &texts);
 
-        let run = RuleRun::default();
-        let cx = ProjectCx::new(&sources, &run, &NoRule);
+        let run = RuleRun::new(&sources, Options::default());
+        let cx = ProjectCx::new(&run, &NoRule);
         let mut out = Findings::new(1, true, &|_| true);
         let file = cx.files().find(|file| file.path() == path);
         match file.and_then(|file| file.find(|code| code.text() == wanted).first().copied()) {

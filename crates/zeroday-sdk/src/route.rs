@@ -2,7 +2,7 @@ use zeroday_ast::{Place, Use};
 use zeroday_flow::Stop;
 
 use crate::findings::{place_name, shorten};
-use crate::{Code, Sources};
+use crate::{Code, RuleRun};
 
 /// The way to a problem. Either the calls or uses that lead there, or the places
 /// that untrusted data goes through.
@@ -43,11 +43,11 @@ impl<'a> Route<'a> {
     pub fn new(steps: impl IntoIterator<Item = Code<'a>>) -> Self {
         let steps: Vec<Code> = steps.into_iter().collect();
         let first = steps.first().expect("a route needs a step");
-        Route::of_calls(first.sources, steps.iter().map(|step| step.place).collect())
+        Route::of_calls(first.run, steps.iter().map(|step| step.place).collect())
     }
 
-    pub(crate) fn of_calls(sources: &'a Sources<'a>, calls: Vec<Place>) -> Self {
-        let calls = calls.into_iter().map(|place| Code::new(sources, place));
+    pub(crate) fn of_calls(run: &'a RuleRun<'a>, calls: Vec<Place>) -> Self {
+        let calls = calls.into_iter().map(|place| Code::new(run, place));
         let steps: Vec<_> = calls.collect();
         Route {
             source: steps[0],
@@ -65,8 +65,8 @@ impl<'a> Route<'a> {
     }
 
     /// Calls that end where they started.
-    pub(crate) fn of_circle(sources: &'a Sources<'a>, calls: Vec<Place>) -> Self {
-        let mut route = Route::of_calls(sources, calls);
+    pub(crate) fn of_circle(run: &'a RuleRun<'a>, calls: Vec<Place>) -> Self {
+        let mut route = Route::of_calls(run, calls);
         // One that calls itself has nothing else in the circle.
         if route.steps.len() > 1 {
             route.circle = route.steps.iter().map(|&step| place_name(step)).collect();
@@ -74,7 +74,7 @@ impl<'a> Route<'a> {
         route
     }
 
-    pub(crate) fn of_uses(sources: &'a Sources<'a>, uses: &[Use]) -> Self {
+    pub(crate) fn of_uses(run: &'a RuleRun<'a>, uses: &[Use]) -> Self {
         let places = uses.iter().map(|one| one.place).collect();
         let notes = uses
             .iter()
@@ -82,15 +82,15 @@ impl<'a> Route<'a> {
         Route {
             notes: notes.enumerate().collect(),
             circle: uses.iter().map(|one| one.from.clone()).collect(),
-            ..Route::of_calls(sources, places)
+            ..Route::of_calls(run, places)
         }
     }
 
-    pub(crate) fn of_data(sources: &'a Sources<'a>, route: &zeroday_flow::Route) -> Self {
+    pub(crate) fn of_data(run: &'a RuleRun<'a>, route: &zeroday_flow::Route) -> Self {
         let stops = &route.stops;
-        let steps = stops.iter().map(|stop| Code::new(sources, stop.place));
+        let steps = stops.iter().map(|stop| Code::new(run, stop.place));
         let steps: Vec<_> = steps.collect();
-        let notes = stops.iter().map(|stop| note(sources, stop)).enumerate();
+        let notes = stops.iter().map(|stop| note(run, stop)).enumerate();
         let mut notes: Vec<(usize, String)> = notes
             .filter_map(|(number, note)| Some((number, note?)))
             .collect();
@@ -102,11 +102,9 @@ impl<'a> Route<'a> {
             notes.push((stops.len() - 1, note));
         }
         Route {
-            source: route
-                .source
-                .map_or(steps[0], |place| Code::new(sources, place)),
+            source: route.source.map_or(steps[0], |place| Code::new(run, place)),
             steps,
-            entry: route.entry.map(|place| Code::new(sources, place)),
+            entry: route.entry.map(|place| Code::new(run, place)),
             notes,
             is_data: true,
             is_cut: stops.iter().any(|stop| stop.is_after_gap),
@@ -190,7 +188,7 @@ impl<'a> Route<'a> {
     }
 }
 
-fn note(sources: &Sources, stop: &Stop) -> Option<String> {
+fn note(run: &RuleRun, stop: &Stop) -> Option<String> {
     let mut notes = Vec::new();
     if stop.is_after_gap {
         notes.push("Some steps before this one are left out.".to_owned());
@@ -199,14 +197,14 @@ fn note(sources: &Sources, stop: &Stop) -> Option<String> {
         notes.push("Data can also get here through other functions.".to_owned());
     }
     if stop.is_unsure {
-        let call = Code::new(sources, stop.place);
+        let call = Code::new(run, stop.place);
         notes.push(format!(
             "We do not know the type here, so {} can also be another function.",
             shorten(call.name())
         ));
     }
     if let Some(node) = stop.guess {
-        let call = Code::new(sources, Place { node, ..stop.place });
+        let call = Code::new(run, Place { node, ..stop.place });
         notes.push(format!(
             "We cannot read {}, so we guess that the data comes out of it.",
             shorten(call.name())

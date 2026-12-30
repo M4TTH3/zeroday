@@ -2,7 +2,7 @@
 
 use crate::std_types;
 
-/// A type such as `Option<i64>`. References are left out.
+/// A type such as `Option<i64>`. References are left out, so ask [`Type::is_borrowed`] for those.
 ///
 /// If you want to know whether something is an `Arc`, ask `code.has_type("Arc")` in a rule, and do
 /// not compare the name. That is `std::sync::Arc` if the file imports it, and `Arc` if it does not.
@@ -20,7 +20,7 @@ use crate::std_types;
 /// | `Entry` | What `map.entry(key)` gives, with the types of the key and the value |
 /// | `(error)` | The error in a `Result`, if that can be anything |
 /// | `unknown` | A part that we cannot tell, as in `Vec<unknown>` |
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Type {
     /// The full name, such as `my_app::User`.
     pub name: String,
@@ -29,6 +29,18 @@ pub struct Type {
     /// Whether it can stand for another type that we do not know, as something with a `Deref`
     /// does.
     is_open: bool,
+    /// Whether it is behind a `&`, if we know that.
+    is_borrowed: Option<bool>,
+    /// The full names of `type Amount = i64;` and such that somebody used for it.
+    aliases: Vec<String>,
+}
+
+/// Whether two types are the same. It does not matter what somebody calls them, and not how we
+/// got there.
+impl PartialEq for Type {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.name, &self.args) == (&other.name, &other.args)
+    }
 }
 
 const UNKNOWN: &str = "unknown";
@@ -52,6 +64,8 @@ impl Type {
             name: name.into(),
             args,
             is_open: false,
+            is_borrowed: Some(false),
+            aliases: Vec::new(),
         }
     }
 
@@ -60,7 +74,7 @@ impl Type {
     }
 
     pub(crate) fn unknown() -> Self {
-        Type::plain(UNKNOWN)
+        Type::plain(UNKNOWN).maybe_borrowed()
     }
 
     /// The same type, but it can stand for another one that we do not know.
@@ -71,6 +85,53 @@ impl Type {
 
     pub(crate) fn is_open(&self) -> bool {
         self.is_open
+    }
+
+    /// The same type behind a `&`.
+    pub(crate) fn lent(mut self) -> Self {
+        self.is_borrowed = Some(true);
+        self
+    }
+
+    /// The same type without a `&`.
+    pub(crate) fn owned(mut self) -> Self {
+        self.is_borrowed = Some(false);
+        self
+    }
+
+    /// The same type, for something that can be a reference or not.
+    pub(crate) fn maybe_borrowed(mut self) -> Self {
+        self.is_borrowed = None;
+        self
+    }
+
+    /// The same type, as it comes out of something that is behind a `&` or not. The `u8` in a
+    /// `&Vec<u8>` is a `&u8`, and the one in a `Vec<&u8>` too.
+    pub(crate) fn out_of(mut self, outer: Option<bool>) -> Self {
+        if self.is_borrowed != Some(true) && outer != Some(false) {
+            self.is_borrowed = outer;
+        }
+        self
+    }
+
+    /// Whether this is a reference, such as `&Db` or `&mut Db`. What only has a reference does
+    /// not end it, so a `Transaction` that somebody gives to `fn save(tx: &mut Transaction)` is
+    /// still there after it. `None` if we cannot tell.
+    pub fn is_borrowed(&self) -> Option<bool> {
+        self.is_borrowed
+    }
+
+    /// The same type under one more name.
+    pub(crate) fn also_called(mut self, alias: String) -> Self {
+        self.aliases.push(alias);
+        self
+    }
+
+    /// The full names it has. After `type Amount = i64;`, that is `i64` and `my_app::Amount` for
+    /// `price: Amount`, and only `i64` for `price: i64`.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let aliases = self.aliases.iter().map(String::as_str);
+        std::iter::once(self.name.as_str()).chain(aliases)
     }
 
     /// Whether we know all of it.

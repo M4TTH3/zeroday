@@ -22,7 +22,6 @@ mod bound;
 mod certificate;
 mod command;
 mod decision;
-mod limit;
 mod nesting;
 mod panic;
 mod path;

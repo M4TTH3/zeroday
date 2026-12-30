@@ -4,7 +4,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use zeroday_ast::{FileId, Kind, Leads, NodeId, Order, Place, Project};
+use zeroday_flow::Endpoint;
 
+use crate::maximums::FoundMaximum;
 use crate::{Texts, secrets};
 
 /// Everything a scan reads.
@@ -15,13 +17,17 @@ pub struct Sources<'a> {
     secrets: Vec<OnceLock<Vec<Range<usize>>>>,
     /// What each Rust file defines, found the first time somebody asks.
     defined: Vec<OnceLock<Defined>>,
-    /// Which functions lead to a name, and whether that has to be sure. Rules ask this
+    /// Which functions lead to a name, and whether through test code too. Rules ask this
     /// for one function after another.
     leads: Mutex<HashMap<(String, bool), SharedLeads>>,
     /// The functions that always call something with a name.
     always: Mutex<HashMap<String, SharedPlaces>>,
     /// In which order the code of a function runs. Rules ask this for one call after another.
     orders: Mutex<Orders>,
+    /// The endpoints of web servers, found the first time somebody asks.
+    endpoints: OnceLock<Vec<Endpoint>>,
+    /// The numbers that have a maximum, found the first time somebody asks.
+    maximums: OnceLock<Vec<FoundMaximum>>,
 }
 
 /// The orders that somebody needed not long ago.
@@ -62,7 +68,20 @@ impl<'a> Sources<'a> {
             leads: Mutex::default(),
             always: Mutex::default(),
             orders: Mutex::default(),
+            endpoints: OnceLock::new(),
+            maximums: OnceLock::new(),
         }
+    }
+
+    /// Every endpoint of a web server.
+    pub(crate) fn endpoints(&self) -> &[Endpoint] {
+        let find = || zeroday_flow::find_endpoints(self.project);
+        self.endpoints.get_or_init(find)
+    }
+
+    /// Every number with a maximum. `find` looks for them the first time.
+    pub(crate) fn maximums(&self, find: impl FnOnce() -> Vec<FoundMaximum>) -> &[FoundMaximum] {
+        self.maximums.get_or_init(find)
     }
 
     /// Which functions lead to something with this name. `find` works it out the
@@ -70,11 +89,11 @@ impl<'a> Sources<'a> {
     pub(crate) fn leads_to(
         &self,
         name: &str,
-        is_sure: bool,
+        with_tests: bool,
         find: impl FnOnce() -> Leads,
     ) -> SharedLeads {
         let mut all = self.leads.lock().unwrap_or_else(PoisonError::into_inner);
-        let leads = Arc::clone(all.entry((name.to_owned(), is_sure)).or_default());
+        let leads = Arc::clone(all.entry((name.to_owned(), with_tests)).or_default());
         drop(all);
         leads.get_or_init(find);
         leads

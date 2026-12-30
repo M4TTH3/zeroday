@@ -18,33 +18,50 @@
 //! 6. `ways` picks the shortest ones, and `route` puts the steps together for the
 //!    report.
 //!
+//! For rules about a web server, `endpoints` finds each function that answers requests, with
+//! its address and what is around it. `handlers` knows which code is given to a server, and
+//! `visitors` uses that too. `routers` follows a router from there to the outside, and
+//! `outside` puts together what is on the way. `chains` reads what a router already has,
+//! `addresses` a text such as `"/users/{id}"`, `warp` its filters, and `values` what a variable
+//! stands for.
+//!
 //! What callers have to know about a function is kept in a summary, such as
 //! "input 0 reaches the result". So it is not read again for each caller.
 
+mod addresses;
 mod build;
+mod chains;
 mod constants;
+mod endpoints;
 mod fields;
 mod fixed;
 mod follow;
 mod foreign;
 mod functions;
 mod graph;
+mod handlers;
 mod letters;
 mod library;
 mod marks;
 mod outgoing;
+mod outside;
 mod picked;
 mod route;
+mod routers;
 mod run;
 mod shared;
 mod shown;
 mod site;
 mod taint;
+mod values;
 mod visitors;
 mod walk;
+mod warp;
 mod ways;
 
+pub use endpoints::{Endpoint, find_endpoints, is_behind};
 pub use foreign::guess;
+pub use handlers::HttpMethod;
 pub use route::{Route, Stop};
 pub use run::{Options, Outcome, find_routes};
 pub use taint::{

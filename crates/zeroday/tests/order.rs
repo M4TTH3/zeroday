@@ -9,17 +9,33 @@ fn calls(
     body: &str,
     find: impl for<'a> Fn(Code<'a>) -> Vec<Code<'a>> + Send + Sync + 'static,
 ) -> String {
+    calls_in("2024", body, find)
+}
+
+/// The same for an edition of Rust.
+fn calls_in(
+    edition: &str,
+    body: &str,
+    find: impl for<'a> Fn(Code<'a>) -> Vec<Code<'a>> + Send + Sync + 'static,
+) -> String {
     let rule = move |cx: FileCx, out: &mut Findings| {
-        let is_call =
-            |code: &Code| matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
+        let is_call = |code: &Code| {
+            matches!(
+                code.kind(),
+                Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Await { .. }
+            )
+        };
         let all = cx.find(|code| is_call(&code));
         let first = all.iter().find(|call| call.name() == "a").unwrap();
         for call in find(*first).into_iter().filter(is_call) {
-            out.report(call, call.name());
+            let is_await = matches!(call.kind(), Kind::Await { .. });
+            out.report(call, if is_await { ".await" } else { call.name() });
         }
     };
     let code = format!("async fn f(x: X, m: M) {{ {body} }}");
-    messages(&code, rule).join(" ")
+    let package = format!("[package]\nname = \"app\"\nedition = \"{edition}\"");
+    let files = [("src/lib.rs", &*code), ("Cargo.toml", &*package)];
+    support::messages(&files, rule).join(" ")
 }
 
 #[test]
@@ -35,56 +51,216 @@ fn code_before_and_after() {
     }
 }
 
+/// What runs while the value of `a()` is there. We ran most of these as real programs to see what
+/// Rust does.
+fn check_alive(cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        assert_eq!(calls(body, |a| a.code_while_alive()), *expected, "{body}");
+    }
+}
+
 #[test]
-fn a_value_is_alive() {
-    for (body, expected) in [
-        // It has a name.
+fn a_variable_keeps_a_value_until_the_end_of_its_block() {
+    check_alive(&[
         ("let g = m.a().unwrap(); b(); c();", "unwrap b c"),
         ("{ let g = m.a(); b(); } c();", "b"),
-        ("if x { let g = m.a().await?; b(); } c();", "b"),
-        ("let g = m.a(); b(); drop(g); c();", "b"),
-        ("let g = m.a(); b(); other(g).await; c();", "b"),
-        ("let g = m.a(); if x { drop(g); } c();", "c"),
-        ("let g = m.a(); if x { drop(g); return; } c();", "c"),
+        ("if x { let g = m.a().await?; b(); } c();", ".await b"),
         ("let g = m.a(); g.b(); c(&g); d();", "b c d"),
-        ("let g = Some(m.a()); b(); c();", "Some b c"),
-        ("let Ok(g) = m.a() else { return b(); }; c();", "b c"),
-        ("let g = match x { 1 => m.a(), _ => b() }; c();", "c"),
-        ("let (g, h) = (m.a(), b()); c();", "b c"),
         ("let g; g = m.a(); b();", "b"),
+        ("let g; { g = m.a(); b(); } c();", "b c"),
         ("loop { b(); let g = m.a(); if x { continue; } c(); }", "c"),
         (
             "loop { b(); let g = m.a(); while x { c(); continue; } }",
             "c",
         ),
-        // It has none, so it is gone at the end of the line.
+        (
+            "'o: loop { b(); let g = m.a(); loop { c(); continue 'o; } }",
+            "c",
+        ),
+        // Out of something else, and in something else.
+        ("let g = { b(); m.a() }; c();", "c"),
+        ("let g = unsafe { m.a() }; c();", "c"),
+        ("let g = match x { 1 => m.a(), _ => b() }; c();", "c"),
+        ("let g = loop { if x { break m.a(); } b(); }; c();", "c"),
+        ("let g = Some(m.a()); b(); c();", "Some b c"),
+        ("let g = Arc::new(m.a()); c();", "new c"),
+        ("let g = Box::pin(m.a()); c();", "pin c"),
+        (
+            "let g = MutexGuard::map(m.a().unwrap(), |g| g); c();",
+            "unwrap map c",
+        ),
+        ("let g = timeout(1, m.a()).await; c();", "timeout .await c"),
+        ("let g = S { m: m.a() }; c();", "c"),
+        ("let g = vec![m.a()]; c();", "c"),
+        // Nobody knows how long a field is there.
+        ("{ x.g = m.a(); b(); } c();", "b c"),
+    ]);
+    for method in ["unwrap", "expect", "ok", "map_err", "context"] {
+        let body = format!("let g = m.a().{method}(x); c();");
+        check_alive(&[(&body, &format!("{method} c"))]);
+    }
+}
+
+#[test]
+fn a_pattern_can_have_a_value() {
+    check_alive(&[
+        ("let (g, h) = (m.a(), b()); drop(h); c();", "b drop c"),
+        ("let (g, h) = (m.a(), b()); drop(g); c();", "b"),
+        ("let Pair { g, h } = m.a(); drop(g); c();", "drop c"),
+        ("let Ok(g) = m.a() else { return b(); }; c();", "c"),
+        ("let Ok(_) = m.a() else { return b(); }; c();", ""),
+        ("if let Ok(g) = m.a() { b(); drop(g); c(); } d();", "b"),
+        ("if let Ok(g) = m.a() && b() { c(); } d();", "b c"),
+        ("while let Ok(g) = m.a() { b(); drop(g); c(); } d();", "b"),
+        (
+            "match m.a() { Ok(g) => { drop(g); b(); }, Err(_) => c() } d();",
+            "c",
+        ),
+        // If the guard says no, the next arm gets it.
+        (
+            "match m.a() { Ok(g) if b() => { drop(g); c(); } _ => d() }",
+            "b d",
+        ),
+        // The usual way to go on after somebody else had a panic.
+        (
+            "let g = match m.a() { Ok(g) => g, Err(e) => e.into_inner() }; b();",
+            "into_inner b",
+        ),
+        (
+            "let g = if let Ok(g) = m.a() { g } else { return }; b();",
+            "b",
+        ),
+        // This one only borrows.
+        (
+            "let r = m.a(); match r { Ok(ref g) => b(), _ => return } c();",
+            "b c",
+        ),
+        (
+            "let r = m.a(); match r { Ok(g) => b(), _ => return } c();",
+            "b",
+        ),
+        (
+            "let r = m.a(); if let Ok(g) = r { drop(g); return; } c();",
+            "c",
+        ),
+    ]);
+}
+
+#[test]
+fn a_value_can_be_given_away() {
+    check_alive(&[
+        ("let g = m.a(); b(); drop(g); c();", "b"),
+        ("drop(m.a()); c();", ""),
+        ("let g = m.a(); if x { drop(g); } c();", "c"),
+        ("let g = m.a(); if x { drop(g); return; } c();", "c"),
+        ("let g = m.a(); x.push(g); c();", ""),
+        ("save(m.a(), b()); c();", "b"),
+        ("let g = m.a(); { g }; c();", ""),
+        ("let g = m.a(); { let h = g; b(); } c();", "b"),
+        ("let g = m.a(); { let h = &g; b(); } c();", "b c"),
+        ("let g = m.a(); let _ = g; c();", "c"),
+        // To another variable, which gives it away.
+        ("let g = m.a(); let h = g; drop(h); c();", ""),
+        (
+            "let g = m.a(); let h = Some(g); b(); drop(h); c();",
+            "Some b",
+        ),
+        ("let g = m.a(); let h = g.unwrap(); drop(h); c();", "unwrap"),
+        (
+            "let g = m.a(); let g = cv.wait(g).unwrap(); c();",
+            "wait unwrap c",
+        ),
+        // Another value takes its place.
+        ("let mut g = m.a(); g = b(); c();", "b"),
+        ("let mut g = m.a(); g += b(); c();", "b c"),
+        // A closure can take it, and somebody else can run that.
+        ("let g = m.a(); spawn(async move { g.b(); }); c();", ""),
+        ("let g = m.a(); spawn(|| drop(g)); c();", ""),
+        ("let g = m.a(); let h = move || g.b(); c();", "c"),
+        ("let g = m.a(); each(|x| g.b()); c();", "each c"),
+        // Whoever waits for it still has it.
+        ("save(m.a().unwrap()).await; c();", "unwrap save .await"),
+        ("let g = m.a(); b(); save(g).await; c();", "b save .await"),
+    ]);
+}
+
+#[test]
+fn a_value_without_a_variable_is_soon_gone() {
+    check_alive(&[
         ("m.a().unwrap().push(b()); c();", "unwrap b push"),
         ("let n = m.a().unwrap().len(); c();", "unwrap len"),
         ("let _ = m.a(); c();", ""),
+        ("_ = m.a(); c();", ""),
         ("save(m.a().unwrap().name, b()); c();", "unwrap b save"),
-        ("drop(m.a()); c();", ""),
-        ("if m.a().is_empty() { b(); } c();", "is_empty"),
-        ("while m.a().is_empty() { b(); } c();", "is_empty"),
+        ("save(&m.a().unwrap()).await; c();", "unwrap save .await"),
         ("return m.a().get(); c();", "get"),
+        // A condition is done before the rest runs.
+        ("if m.a().is_empty() { b(); } c();", "is_empty"),
+        ("if m.a().is_empty() && b() { c(); }", "is_empty"),
+        ("let y = m.a().is_empty() || b();", "is_empty"),
+        ("while m.a().is_empty() { b(); } c();", "is_empty"),
+        (
+            "match x { 1 if m.a().is_empty() => b(), _ => c() }",
+            "is_empty",
+        ),
+        // And so is a branch.
+        ("save(if x { m.a().len() } else { 0 }, b());", "len"),
+        ("save(match x { 1 => m.a().len(), _ => 0 }, b());", "len"),
         // Here it stays longer than most people think.
         ("match m.a().get() { 1 => b(), _ => c() } d();", "get b c"),
+        (
+            "save(match m.a().get() { _ => b() }, c()); d();",
+            "get b c save",
+        ),
         ("if let Some(y) = m.a().get() { b(); } c();", "get b"),
+        ("if x && let Some(y) = m.a().get() { b(); } c();", "get b"),
         ("while let Some(y) = m.a().pop() { b(); } c();", "pop b"),
         (
             "while let Some(y) = m.a().pop() { b(); if y { continue; } c(); }",
             "pop b c",
         ),
         (
-            "for y in m.a().iter() { b(); if y { continue; } c(); }",
+            "for y in m.a().iter() { b(); if y { continue; } c(); } d();",
             "iter b c",
         ),
-        ("for y in m.a().iter() { b(); } c();", "iter b"),
-        // A closure has its own.
+        // It gets the life of the variable.
+        ("let y = &m.a(); b();", "b"),
+        ("let y = &*m.a().unwrap(); b();", "unwrap b"),
+        ("let y = &mut m.a().unwrap().name; b();", "unwrap b"),
+        ("let y = &m.a()[0]; b();", "b"),
+        ("let y = Some(&m.a()); b();", "Some b"),
+        ("let y = if x { &m.a() } else { return }; b();", "b"),
+        ("let y = &m.a().len(); b();", "len"),
+    ]);
+}
+
+#[test]
+fn a_closure_has_values_of_its_own() {
+    check_alive(&[
         ("let f = |y| { let g = m.a(); b(); }; c();", "b"),
         ("let f = |y| m.a().get(); c();", "get"),
         ("let g = m.a(); let f = || b(); c();", "c"),
+        ("const X: u8 = a(); b();", ""),
+    ]);
+}
+
+#[test]
+fn the_edition_changes_how_long_a_value_is_there() {
+    for (body, old, new) in [
+        (
+            "if let Some(y) = m.a().get() { b(); } else { c(); } d();",
+            "get b c",
+            "get b",
+        ),
+        ("save({ m.a().len() }, b());", "len b save", "len"),
+        // The same in both.
+        ("if let Ok(g) = m.a() { drop(g); b(); } c();", "", ""),
+        ("let Ok(g) = m.a() else { return b(); }; c();", "c", "c"),
     ] {
-        assert_eq!(calls(body, |a| a.code_while_alive()), expected, "{body}");
+        for (edition, expected) in [("2021", old), ("2024", new)] {
+            let found = calls_in(edition, body, |a| a.code_while_alive());
+            assert_eq!(found, expected, "{edition} {body}");
+        }
     }
 }
 
@@ -123,42 +299,83 @@ fn a_forgotten_way_out_is_found() {
     }
 }
 
-/// Whether the `a()` in a function is always after a `z()`.
-fn is_always_after(body: &str) -> bool {
-    let found = calls(body, |a| {
-        let is_wanted = |code: Code| code.is_call_to("z");
-        let is_after = a.is_always_after(is_wanted);
-        // The faster way for many calls says the same.
-        assert_eq!(Code::without_before([a], is_wanted).is_empty(), is_after);
-        Vec::from_iter(is_after.then_some(a))
-    });
-    !found.is_empty()
-}
-
+/// Whether a user can delete something without a check.
 #[test]
 fn a_check_has_to_be_on_every_way() {
-    for body in [
-        "z(); a();",
-        "if !z() { return; } a();",
-        "if x { z(); } else { std::process::exit(1); } a();",
-        "match x { 1 => z(), _ => return } a();",
-        "loop { if z() { break; } } a();",
-        "a(z());",
+    for (body, is_checked) in [
+        ("if user.is_active && can_delete(user) { delete(); }", true),
+        ("if user.is_admin || can_delete(user) { delete(); }", false),
+        (
+            "if !user.is_active || !can_delete(user) { return; } delete();",
+            true,
+        ),
+        (
+            "if !user.is_active && !can_delete(user) { return; } delete();",
+            false,
+        ),
+        (
+            "if let Some(user) = user && can_delete(user) { delete(); }",
+            true,
+        ),
+        (
+            "assert!(user.is_active && can_delete(user)); delete();",
+            true,
+        ),
+        ("ensure!(can_delete(user), \"no\"); delete();", true),
+        ("debug_assert!(can_delete(user)); delete();", false),
+        ("if !can_delete(user) { exit(1) } delete();", true),
+        ("if !user.is_active { exit(1) } delete();", false),
+        (
+            "if user.is_admin { can_delete(user); } else { exit(1) } delete();",
+            true,
+        ),
+        (
+            "match user { Some(user) if can_delete(user) => delete(), _ => {} }",
+            true,
+        ),
+        (
+            "match user { Some(user) => can_delete(user), _ => return }; delete();",
+            true,
+        ),
+        ("while user.waits() && can_delete(user) { delete(); }", true),
+        ("loop { if can_delete(user) { break; } } delete();", true),
+        (
+            "select! { _ = a() => can_delete(user), _ = b() => can_delete(user) } delete();",
+            true,
+        ),
+        (
+            "select! { _ = a() => can_delete(user), _ = b() => {} } delete();",
+            false,
+        ),
+        (
+            "#[cfg(unix)] can_delete(user); #[cfg(not(unix))] can_delete(user); delete();",
+            true,
+        ),
+        ("#[cfg(unix)] can_delete(user); delete();", false),
+        ("macro_rules! stop { () => { return }; } delete();", false),
+        // It is not known what is in a variable, or when a closure runs.
+        (
+            "let ok = user.is_active && can_delete(user); if ok { delete(); }",
+            false,
+        ),
+        ("let check = || can_delete(user); delete();", false),
+        ("can_delete(user); let later = || delete();", false),
+        // The name comes first, but nothing runs there.
+        ("let check = can_delete; delete();", false),
+        ("can_delete(delete());", false),
+        ("can_delete(user); const N: u8 = delete();", false),
     ] {
-        assert!(is_always_after(body), "{body}");
-    }
-    for body in [
-        "a(); z();",
-        "if x { z(); } a();",
-        "let f = || z(); a();",
-        "while x { z(); } a();",
-        "loop { a(); z(); }",
-        "z(); let f = || a();",
-        // The names come first, but nothing runs there.
-        "z(a());",
-        "let f = z; a();",
-    ] {
-        assert!(!is_always_after(body), "{body}");
+        let code = format!("use std::process::exit; fn f(user: User) {{ {body} }}");
+        let found = messages(&code, |cx, out| {
+            let is_check = |code: Code| code.is_call_to("can_delete");
+            let delete = cx.find(|code| code.is_call_to("delete"))[0];
+            let is_after = delete.is_always_after(is_check);
+            // The faster way for many calls says the same.
+            let left = Code::without_before([delete], is_check);
+            assert_eq!(left.is_empty(), is_after);
+            out.report(delete, is_after.to_string());
+        });
+        assert_eq!(found, [is_checked.to_string()], "{body}");
     }
 }
 
@@ -170,22 +387,44 @@ fn messages(
     support::messages(&[("src/lib.rs", code)], rule)
 }
 
-/// Somebody who asks about a type or about the function itself has to hear "no", because "yes"
-/// would hide a missing check.
+/// Somebody who asks about a type, a closure or the function itself has to hear "no", because
+/// "yes" would hide a missing check.
 #[test]
 fn code_that_does_not_run_is_not_checked() {
-    let code = "fn f() -> R { let y: T = b(); z(); let y: U = c(); }";
+    let code = "const N: u8 = b(); fn f() -> R { let y: T = b(); z(); let y: U = c(); || c() }";
     let found = messages(code, |cx, out| {
         let is_wanted = |code: Code| code.is_call_to("z");
-        let has_order =
-            |code: &Code| matches!(code.kind(), Kind::NamedType { .. } | Kind::Function { .. });
-        for code in cx.find(|code| has_order(&code)) {
+        for code in cx.find(|code| {
+            matches!(
+                code.kind(),
+                Kind::Call { .. }
+                    | Kind::Closure { .. }
+                    | Kind::Function { .. }
+                    | Kind::NamedType { .. }
+            )
+        }) {
             let is_after = code.is_always_after(is_wanted);
             assert_eq!(Code::without_before([code], is_wanted).is_empty(), is_after);
-            out.report(code, format!("{} {is_after}", code.name()));
+            out.report(code, format!("{} {is_after}", code.text()));
         }
     });
-    assert_eq!(found, ["f false", "R false", "T false", "U true"]);
+    let found: Vec<&str> = found.iter().map(|line| line.as_str()).collect();
+    let short = found.iter().filter(|line| line.len() < 20);
+    assert_eq!(
+        Vec::from_iter(short),
+        [
+            &"u8 false",
+            &"b() false",
+            &"R false",
+            &"T false",
+            &"b() false",
+            &"z() false",
+            &"U true",
+            &"c() true",
+            &"|| c() false",
+            &"c() false"
+        ]
+    );
 }
 
 #[test]
@@ -273,4 +512,105 @@ fn a_check_in_a_helper_counts() {
     let with_b = |body: &str| format!("{has} impl Has for B {{ fn has(&self) {{ {body} }} }}");
     assert!(is_checked(&with_b("first(self);"), "h.has();"));
     assert!(!is_checked(&with_b("log();"), "h.has();"));
+    // Nobody knows what `made` is, so it can also be something else that has a `has`.
+    assert!(!is_checked(has, "let made = lib::make(); made.has();"));
+}
+
+/// What decides about the first `a()`, with what each question is about if that is not the same.
+fn conditions(body: &str) -> String {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let first = cx.calls("a")[0];
+        let shown = first.conditions().into_iter().map(|one| {
+            let no = if one.is { "" } else { "not " };
+            match one.about == one.code {
+                true => format!("{no}{}", one.code.text()),
+                false => format!("{no}{} of {}", one.code.text(), one.about.text()),
+            }
+        });
+        out.report(first, shown.collect::<Vec<_>>().join(", "));
+    };
+    let code = format!("async fn f(x: X, y: Y) {{ {body} }}");
+    support::messages(&[("src/lib.rs", &code)], rule).remove(0)
+}
+
+#[test]
+fn what_decides_about_some_code() {
+    for (body, expected) in [
+        ("a();", ""),
+        ("if x.ok() { a(); }", "x.ok()"),
+        ("if x.ok() { return; } a();", "not x.ok()"),
+        ("if x.ok() { log(); } a();", ""),
+        // A variable has the value that it got.
+        ("let ok = x.ok(); if ok { a(); }", "ok, x.ok()"),
+        ("let ok = !x.ok(); if ok { return; } a();", "not ok, x.ok()"),
+        ("let ok = x.ok() && y; if ok { a(); }", "ok, x.ok(), y"),
+        ("let ok = x.ok() || y; if ok { a(); }", "ok, x.ok() || y"),
+        (
+            "let ok = x.ok() || y; if !ok { a(); }",
+            "not ok, not x.ok(), not y",
+        ),
+        ("let mut ok = x.ok(); ok = y; if ok { a(); }", "ok"),
+        ("if y { a(); }", "y"),
+        ("let y = y; if y { a(); }", "y, y"),
+        // It says what a pattern is for.
+        (
+            "if let Some(z) = x.get() { a(); }",
+            "let Some(z) = x.get() of x.get()",
+        ),
+        (
+            "match x.get() { Some(z) => a(), None => {} }",
+            "Some(z) of x.get()",
+        ),
+        (
+            "match x.get() { None => {} z => a() }",
+            "not None of x.get()",
+        ),
+        ("x.check()?; a();", "x.check()? of x.check()"),
+        ("match x.ok() { true => a(), false => {} }", "x.ok()"),
+        (
+            "match x.ok() { true => return, false => {} } a();",
+            "not x.ok()",
+        ),
+        ("match x.ok() { false => {} _ => a() }", "x.ok()"),
+        (
+            "if matches!(x.get(), Some(z) if z) { a(); }",
+            "Some(z) of x.get(), z",
+        ),
+        (
+            "let ok = matches!(y, 1 | 2); if !ok { a(); }",
+            "not ok, not 1 | 2 of y",
+        ),
+        // Its value says more than that it went well.
+        ("if x.ok()? { a(); }", "x.ok()? of x.ok()"),
+        ("if x.ok()? { return; } a();", "not x.ok()? of x.ok()"),
+        (
+            "let ok = x.ok()?; if !ok { a(); }",
+            "not ok, not x.ok()? of x.ok()",
+        ),
+        // Closures and blocks are only made if the code around them runs.
+        ("if y { x.each(|z| if z { a() }); }", "y, z"),
+        (
+            "if y { return; } spawn(async move { x.go().await?; a() });",
+            "not y, x.go().await? of x.go().await",
+        ),
+        ("let go = || { if y { return; } a(); }; go();", "not y"),
+    ] {
+        assert_eq!(conditions(body), expected, "{body}");
+    }
+}
+
+/// Written by somebody who wants us to be slow.
+#[test]
+fn many_conditions_are_no_problem() {
+    let count = 3_000;
+    let twice = (1..count).map(|n| format!("let b{n} = b{0} && b{0}; ", n - 1));
+    let twice = format!("let b0 = x.ok(); {}", twice.collect::<String>());
+    for body in [
+        format!("{twice} if b{} {{ a(); }}", count - 1),
+        format!("{} a();", "if x.ok() { return; } ".repeat(count)),
+        format!("a(); {}", "if x.ok() { return; } b(); ".repeat(count)),
+        format!("match x {{ {} _ => a() }}", "1 => b(), ".repeat(count)),
+    ] {
+        assert!(conditions(&body).len() < 100 * count, "{}", &body[..50]);
+    }
 }

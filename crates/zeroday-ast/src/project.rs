@@ -64,6 +64,8 @@ pub struct File {
     pub(crate) above: Above,
     /// Whether other packages can use what is in it.
     pub(crate) is_library: bool,
+    /// The edition of Rust that it is written in. If we do not know, the newest one.
+    pub edition: u16,
 }
 
 impl File {
@@ -156,6 +158,13 @@ fn is_example(home: &Home, packages: &[Package]) -> bool {
     let package = home.package.map(|number| &packages[number]);
     package.is_some_and(|package| package.folder.split('/').any(|part| part == "examples"))
         || home.root.split("::").nth(1) == Some("examples")
+}
+
+/// The edition of the package that a file is in.
+fn edition(homes: &[Home], packages: &[Package]) -> u16 {
+    let packages = homes.iter().filter_map(|home| packages.get(home.package?));
+    let editions = packages.filter_map(|package| package.edition);
+    editions.min().unwrap_or(2024)
 }
 
 /// Every package that these use, by the name in the code and by its real name.
@@ -263,6 +272,7 @@ impl Project {
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
                 modules: homes.iter().map(|home| home.module.clone()).collect(),
                 packages: homes.iter().map(|home| home.package).collect(),
+                edition: edition(homes, &packages),
                 unread: tree.unread().to_vec(),
                 path,
                 tree,
@@ -549,46 +559,15 @@ impl Project {
         macros.map(|(name, places)| (name.as_str(), places.as_slice()))
     }
 
-    /// Every function and method that other packages can call. A method of a trait counts
-    /// if the trait or the type is `pub`. We do not look at the modules around it.
-    pub fn public_functions(&self) -> Vec<Place> {
-        let files = self.files().filter(|(_, file)| file.is_library);
-        let found = files.flat_map(|(id, file)| {
-            let functions = file.names.definitions().iter().copied();
-            let public = functions.filter(move |&node| self.is_public_function(id, node));
-            public.map(move |node| Place { file: id, node })
+    /// The functions and methods that other packages can call, see [`Project::is_exported`].
+    pub fn exported_functions(&self) -> Vec<Place> {
+        let all = self.files().flat_map(|(file, File { tree, names, .. })| {
+            let definitions = names.definitions().iter();
+            let functions =
+                definitions.filter(|&&node| matches!(tree.kind(node), Kind::Function { .. }));
+            functions.map(move |&node| Place { file, node })
         });
-        found.collect()
-    }
-
-    fn is_public_function(&self, file: FileId, node: NodeId) -> bool {
-        let File { tree, names, .. } = self.file(file);
-        if !matches!(tree.kind(node), Kind::Function { .. }) {
-            return false;
-        }
-        let is_public = |place: &Place| self.file(place.file).tree.marks(place.node).public;
-        // A type of a library is public, and so is one that we know nothing about.
-        let is_open = |ty: NodeId| {
-            let own = names.globals(ty).iter().flat_map(|name| self.defined(name));
-            let mut own = own.peekable();
-            own.peek().is_none() || own.any(is_public)
-        };
-        match tree
-            .node(node)
-            .parent
-            .map(|parent| (parent, tree.kind(parent)))
-        {
-            Some((parent, Kind::Interface { .. })) => tree.marks(parent).public,
-            Some((
-                _,
-                Kind::Impl {
-                    target,
-                    interface: Some(interface),
-                    ..
-                },
-            )) => is_open(*target) && is_open(*interface),
-            _ => tree.marks(node).public,
-        }
+        all.filter(|&place| self.is_exported(place)).collect()
     }
 
     /// Whether the code can use a package. Without any in a `Cargo.toml`, such as in an
@@ -646,11 +625,12 @@ impl Project {
     }
 
     /// The full names a call, macro, definition or name may have, such as
-    /// `sqlx::query`. Empty for `x.f()` if the type of `x` is not known.
+    /// `sqlx::query`. Empty for `x.f()` and `x.name` if the type of `x` is not known.
     pub fn full_names(&self, at: Place) -> Vec<String> {
         let file = self.file(at.file);
         match file.tree.kind(at.node) {
             Kind::MethodCall { .. } => self.method_names(at),
+            Kind::Field { .. } | Kind::FieldDef { .. } => self.field_name(at).into_iter().collect(),
             _ => {
                 let names = file.names.globals(file.tree.name_node(at.node));
                 match self.of_parameter(at, names) {
@@ -688,6 +668,11 @@ impl Project {
             Kind::MethodCall { method, .. } => {
                 wanted.ends_with(file.tree.text(*method))
                     && self.method_names(at).iter().any(|name| fits(name))
+            }
+            kind @ (Kind::Field { .. } | Kind::FieldDef { .. }) => {
+                let name = kind.name().map(|name| file.tree.text(name));
+                name.is_some_and(|name| wanted.ends_with(name))
+                    && self.field_name(at).is_some_and(|name| fits(&name))
             }
             _ => {
                 let node = file.tree.name_node(at.node);

@@ -269,7 +269,20 @@ impl<'a> Manifests<'a> {
             needs_unknown,
             starts: manifest.starts(),
             is_test: !self.real.contains(&manifest.folder),
+            edition: self.edition(manifest),
         })
+    }
+
+    /// The edition of Rust. Without a line for it, that is the first one.
+    fn edition(&self, manifest: &Manifest) -> Option<u16> {
+        let Some(line) = manifest.table.get("package")?.get("edition") else {
+            return Some(2015);
+        };
+        let shared = || {
+            let workspace = self.workspace_of(manifest)?.table.get("workspace")?;
+            workspace.get("package")?.get("edition")?.as_str()
+        };
+        line.as_str().or_else(shared)?.parse().ok()
     }
 
     /// Where a line such as `key = { path = "../a" }` leads.
@@ -290,18 +303,21 @@ impl<'a> Manifests<'a> {
         Source::Outside(in_code(text("package").unwrap_or(key)))
     }
 
-    /// The same line in the closest `[workspace.dependencies]` above.
-    fn workspace_value(&self, manifest: &Manifest, key: &str) -> Option<(&'a Manifest, &'a Value)> {
+    /// The closest `[workspace]` above.
+    fn workspace_of(&self, manifest: &Manifest) -> Option<&'a Manifest> {
         let is_above = |other: &&Manifest| {
             let rest = manifest.folder.strip_prefix(other.folder.as_str());
             rest.is_some_and(|rest| {
                 other.folder.is_empty() || matches!(rest.chars().next(), None | Some('/'))
             })
         };
-        let above = self.all.iter().rev().filter(is_above);
-        let workspace = above
-            .into_iter()
-            .find(|other| other.table.contains_key("workspace"))?;
+        let mut above = self.all.iter().rev().filter(is_above);
+        above.find(|other| other.table.contains_key("workspace"))
+    }
+
+    /// The same line in its `[workspace.dependencies]`.
+    fn workspace_value(&self, manifest: &Manifest, key: &str) -> Option<(&'a Manifest, &'a Value)> {
+        let workspace = self.workspace_of(manifest)?;
         let value = workspace
             .table
             .get("workspace")?
@@ -325,6 +341,23 @@ mod tests {
             let file = files.iter().find(|(own, _)| *own == path)?;
             Some(file.1.to_owned())
         })
+    }
+
+    #[test]
+    fn every_package_has_an_edition() {
+        let shared = "[workspace.package]\nedition = \"2021\"\n[workspace]\nmembers = [\"*\"]";
+        for (line, expected) in [
+            ("edition = \"2018\"", Some(2018)),
+            ("edition.workspace = true", Some(2021)),
+            ("edition = { workspace = true }", Some(2021)),
+            // This is what cargo does.
+            ("", Some(2015)),
+            ("edition = \"next\"", None),
+        ] {
+            let package = format!("[package]\nname = \"a\"\n{line}");
+            let found = found(&[("Cargo.toml", shared), ("a/Cargo.toml", &package)]);
+            assert_eq!(found.packages[0].edition, expected, "{line}");
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use zeroday_ast::{File, Kind, LIST, NodeId, Place, Project, TUPLE, Type, UNKNOWN_ERROR};
+use zeroday_ast::{File, Kind, LIST, NodeId, Place, Project, TUPLE, Tree, Type, UNKNOWN_ERROR};
 
 /// What comes out of a function.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,6 +20,8 @@ pub enum Effect {
     First,
     /// The first two, which are `x` and `a` in `x.name(a, b)`.
     FirstTwo,
+    /// The first and the last one, as in `app.nest("/a", other)`.
+    FirstAndLast,
     /// What was in the first one before. The others are in there now.
     Old,
     /// What its closure gives back.
@@ -118,8 +120,9 @@ pub fn function(name: &str) -> Option<Effect> {
         "bind" | "bind_name" | "bind_names" | "bind_nums" | "binds" | "context" | "downgrade"
         | "with_context" | "wrap_err" | "wrap_err_with" | "map_err" | "expect" | "ok_or"
         | "ok_or_else" | "inspect" | "inspect_err" | "filter" | "find" | "skip" | "take"
-        | "skip_while" | "take_while" | "step_by" | "nth" | "get" | "get_mut" | "split_at"
-        | "truncate" | "remove" | "swap_remove" | "split" | "rsplit" | "splitn" | "rsplitn"
+        | "skip_while" | "take_while" | "step_by" | "nth" | "get" | "get_full"
+        | "get_key_value" | "get_mut" | "split_at" | "truncate" | "remove" | "remove_entry"
+        | "shift_remove" | "swap_remove" | "split" | "rsplit" | "splitn" | "rsplitn"
         | "split_once" | "rsplit_once" | "strip_prefix" | "strip_suffix" | "trim_matches"
         | "trim_start_matches" | "trim_end_matches" | "sort_by" | "sort_by_key" | "retain"
         | "max_by_key" | "min_by_key" | "chunks" | "windows" | "with_capacity" => Effect::First,
@@ -473,7 +476,16 @@ pub fn has_many_meanings(method: &str) -> bool {
 
 /// Whether a method finds something by its key, and does not give back the key.
 pub fn looks_up(method: &str) -> bool {
-    matches!(method, "get" | "get_mut" | "remove")
+    matches!(
+        method,
+        "get"
+            | "get_full"
+            | "get_key_value"
+            | "get_mut"
+            | "remove"
+            | "remove_entry"
+            | "shift_remove"
+    )
 }
 
 /// Whether a method is not the one of the standard library, because of what it
@@ -3118,6 +3130,31 @@ pub const PARTS_OF_A_SERVER: &[&str] = &[
     "tower_http::trace::TraceLayer",
 ];
 
+/// Whether a method of axum puts another router into this one, as its last argument.
+pub fn takes_a_router(method: &str) -> bool {
+    matches!(
+        method,
+        "fallback_service" | "merge" | "nest" | "nest_service" | "route_service"
+    )
+}
+
+/// Whether a function gives the state of the server to a function that it gets, such as
+/// `from_fn_with_state`. `names` are its full names. See [`is_state`].
+pub fn gives_state(names: &[String]) -> bool {
+    let is_one = |name: &String| name.contains("middleware::") && name.ends_with("_with_state");
+    !names.is_empty() && names.iter().all(is_one)
+}
+
+/// Whether an input can have the state of the server, as in `State(app): State<App>`. The
+/// request has nothing of it. If there is no type, we do not know.
+pub fn is_state(tree: &Tree, param: NodeId) -> bool {
+    let Kind::Param { ty: Some(ty), .. } = *tree.kind(param) else {
+        return true;
+    };
+    let name = tree.kind(ty).name();
+    name.is_none_or(|name| tree.text(name) == "State")
+}
+
 /// Whether a function by its full name takes the code for one address, as in `get(load)`. What
 /// that answers goes to the visitor, and not to the `save` in `get(load).post(save)`.
 pub fn takes_a_handler(function: &str) -> bool {
@@ -3209,7 +3246,222 @@ pub fn is_for_graphql(attribute: &str) -> bool {
 /// Functions and methods that get another one to answer requests with, such as
 /// `axum::routing::get`.
 pub fn is_router(name: &str) -> bool {
-    is_route(name) || matches!(name, "any" | "on" | "to")
+    is_route(name)
+        || name.strip_suffix("_with").is_some_and(is_route)
+        || name.strip_prefix("typed_").is_some_and(is_route)
+        || matches!(
+            name,
+            "any" | "fallback" | "method_not_allowed_fallback" | "on" | "to" | "trace"
+        )
+}
+
+/// The same for methods that many other types have too. They only count for a function with
+/// an attribute such as `#[handler]`.
+pub fn can_get_a_handler(name: &str) -> bool {
+    matches!(name, "at" | "goal" | "handle")
+}
+
+/// What a method does with the router that it is called on, or with one that it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterMethod {
+    /// `route("/a", x)` puts something at an address.
+    Route,
+    /// `nest("/a", x)` puts something below an address. There, `/` is the address itself.
+    Nest,
+    /// `fallback_service(x)` puts something at all addresses that are left.
+    Rest,
+    /// `merge(x)` adds something, and changes no address.
+    Adds,
+    /// `one.or(other)` has both, and neither is in the other.
+    Beside,
+    /// `layer(x)` puts something around the router.
+    Layer(Around),
+    /// `clone()` gives the same router.
+    Keeps,
+}
+
+/// What is inside of a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Around {
+    /// What was added before it.
+    Before,
+    /// The same, but not what answers all addresses that are left.
+    Routes,
+    /// Everything in the router, also what comes after it.
+    All,
+    /// The same, but only sometimes.
+    Sometimes,
+}
+
+/// Knows the methods of all web frameworks together, by their name. `None` for others.
+pub fn router_method(name: &str) -> Option<RouterMethod> {
+    Some(match name {
+        "api_route" | "at" | "route" | "route_service" | "route_with_tsr" => RouterMethod::Route,
+        "mount" | "nest" | "nest_api_service" | "nest_no_strip" | "nest_service" => {
+            RouterMethod::Nest
+        }
+        "default_service" | "fallback" | "fallback_service" | "method_not_allowed_fallback" => {
+            RouterMethod::Rest
+        }
+        "add_service" | "append" | "chain" | "configure" | "extend" | "merge" | "push"
+        | "register" | "routes" | "service" | "services" | "unshift" => RouterMethod::Adds,
+        _ if is_router(name) || name.strip_suffix("_service").is_some_and(is_router) => {
+            RouterMethod::Adds
+        }
+        "or" => RouterMethod::Beside,
+        "add_extension" | "after" | "and" | "around" | "before" | "data" | "layer" | "with"
+        | "with_state" => RouterMethod::Layer(Around::Before),
+        "route_layer" => RouterMethod::Layer(Around::Routes),
+        "app_data" | "attach" | "guard" | "hoop" | "manage" | "wrap" | "wrap_fn" => {
+            RouterMethod::Layer(Around::All)
+        }
+        "hoop_when" => RouterMethod::Layer(Around::Sometimes),
+        "as_mut"
+        | "as_ref"
+        | "boxed"
+        | "boxed_clone"
+        | "by_ref"
+        | "clone"
+        | "cloned"
+        | "collect"
+        | "context"
+        | "drain"
+        | "expect"
+        | "finish"
+        | "finish_api"
+        | "finish_api_with"
+        | "flatten"
+        | "ignite"
+        | "insert"
+        | "inspect_err"
+        | "into"
+        | "into_boxed"
+        | "into_app"
+        | "into_endpoint"
+        | "into_inner"
+        | "into_iter"
+        | "into_make_service"
+        | "into_make_service_with_connect_info"
+        | "into_router"
+        | "into_service"
+        | "into_utoipa_app"
+        | "iter"
+        | "map_err"
+        | "name"
+        | "ok"
+        | "ok_or"
+        | "ok_or_else"
+        | "openapi"
+        | "path"
+        | "recover"
+        | "split_for_parts"
+        | "to_owned"
+        | "to_vec"
+        | "unify"
+        | "unwrap"
+        | "unwrap_or"
+        | "unwrap_or_default"
+        | "unwrap_or_else"
+        | "with_context" => RouterMethod::Keeps,
+        _ => return None,
+    })
+}
+
+/// What some code makes that a router is built from, by the full name of a function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouterPart {
+    /// Something else.
+    #[default]
+    Other,
+    /// A router, or a part of one.
+    Router,
+    /// What answers the methods of one address, as `get(load)` does in axum.
+    Methods,
+    /// Only layers, as `ServiceBuilder::new()`.
+    Layers,
+    /// A filter of `warp`.
+    Filter,
+}
+
+/// Knows the functions that make routers.
+pub fn router_part(function: &str) -> RouterPart {
+    let mut parts = function.rsplit("::");
+    let name = parts.next().unwrap_or_default();
+    let owner = parts.next().unwrap_or_default();
+    let is_routing =
+        matches!(owner, "method_routing" | "routing" | "web") || function.starts_with("aide::axum");
+    match (owner, name) {
+        _ if function.starts_with("warp::") => RouterPart::Filter,
+        ("ServiceBuilder", _) => RouterPart::Layers,
+        (
+            "ApiRouter" | "App" | "OpenApiRouter" | "Resource" | "Rocket" | "Route" | "Router"
+            | "Scope" | "ServiceConfig",
+            _,
+        )
+        | ("rocket", "build" | "custom" | "ignite")
+        | ("web" | "utoipa_actix_web", "resource" | "scope") => RouterPart::Router,
+        (_, name) if is_routing && router_method(name).is_some() => RouterPart::Methods,
+        _ => RouterPart::Other,
+    }
+}
+
+/// Whether the order does not matter in a router, so that a layer is also around what comes
+/// after it. By the full name of its type.
+pub fn has_no_order(router: &str) -> bool {
+    ["actix_web::", "rocket::", "salvo"]
+        .iter()
+        .any(|start| router.starts_with(start))
+}
+
+/// Whether a method gives what it is called on to a closure, and has the answer of that.
+pub fn gives_to_a_closure(method: &str) -> bool {
+    matches!(
+        method,
+        "and_then" | "flat_map" | "fold" | "map" | "map_or" | "map_or_else" | "pipe" | "then"
+    )
+}
+
+/// The address that a value of a library has by itself, if its first argument says so. By the
+/// full name of the function that makes it. It also answers everything below that with `true`.
+pub fn has_an_address(function: &str) -> Option<bool> {
+    let mut parts = function.rsplit("::");
+    let name = parts.next()?;
+    match (parts.next()?, name) {
+        ("Files" | "SwaggerUi", "new") => Some(true),
+        ("Redirect", "new") | ("web", "redirect") | ("RapiDoc" | "Redoc" | "Scalar", _) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a function or method starts a server with the router that it gets.
+pub fn starts_a_server(name: &str) -> bool {
+    matches!(
+        name,
+        "launch"
+            | "run"
+            | "run_with_graceful_shutdown"
+            | "serve"
+            | "serve_connection"
+            | "serve_with_incoming"
+            | "serve_with_incoming_shutdown"
+            | "serve_with_shutdown"
+            | "try_serve"
+    )
+}
+
+/// Whether an attribute makes a function that gives the router to a server.
+pub fn gives_to_a_server(attribute: &str) -> bool {
+    matches!(attribute, "launch" | "main")
+}
+
+/// Macros that list functions with an attribute such as `#[get("/a")]`.
+pub fn lists_routes(name: &str) -> bool {
+    matches!(
+        name,
+        "openapi_get_routes" | "openapi_get_routes_spec" | "openapi_routes" | "routes" | "services"
+    )
 }
 
 /// Types that hold what a visitor sent if they are an input of a function that

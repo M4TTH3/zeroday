@@ -1,0 +1,53 @@
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use axum::extract::Path;
+
+static STOCK: LazyLock<Mutex<HashMap<i64, u32>>> = LazyLock::new(Mutex::default);
+
+async fn ask_supplier(id: i64) -> u32 {
+    let answer = reqwest::get(format!("https://supplier.example/{id}")).await;
+    answer.map_or(0, |answer| u32::from(answer.status().is_success()))
+}
+
+pub async fn order_more(Path(id): Path<i64>) -> String {
+    let mut stock = STOCK.lock().unwrap(); // expect: no-await-with-lock
+    let count = stock.entry(id).or_default();
+    *count += ask_supplier(id).await;
+    format!("{count} left")
+}
+
+pub async fn order_first(id: i64) -> u32 {
+    let more = ask_supplier(id).await;
+    let mut stock = STOCK.lock().unwrap();
+    *stock.entry(id).or_default() += more;
+    stock[&id]
+}
+
+pub async fn order_again(id: i64) -> u32 {
+    let before = {
+        let stock = STOCK.lock().unwrap();
+        stock.get(&id).copied().unwrap_or_default()
+    };
+    before + ask_supplier(id).await
+}
+
+pub async fn order_once(id: i64) -> u32 {
+    let stock = STOCK.lock().unwrap();
+    if stock.contains_key(&id) {
+        return 0;
+    }
+    drop(stock);
+    ask_supplier(id).await
+}
+
+#[cfg(unix)]
+pub fn protect(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+pub fn owner(path: &std::path::Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt; // expect: builds-on-windows
+    Ok(std::fs::metadata(path)?.uid())
+}

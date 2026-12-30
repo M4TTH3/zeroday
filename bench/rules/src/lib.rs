@@ -127,7 +127,7 @@ impl Plugin for Without {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         for code in cx.find(self.does) {
-            let is_safe = |function| cx.surely_reaches(function, self.calls);
+            let is_safe = |function: Code| function.always_calls(self.calls);
             if !code.function().is_some_and(is_safe) {
                 out.report(code, self.message);
             }

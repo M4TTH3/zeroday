@@ -530,7 +530,7 @@ fn turned_off(libraries: &Libraries, code: Code) -> Option<Missing> {
                 return (value.text() == "true").then_some(Missing::Certificate);
             }
             // What a field of your own type does is written somewhere else.
-            switch(name, value).filter(|_| !ty.is_written_in("crate"))
+            switch(name, value).filter(|_| !ty.is_from("crate"))
         }
         Kind::Assign { target, value, .. } => switch(code.at(*target).name(), code.at(*value)),
         Kind::Call { .. } | Kind::MethodCall { .. } => {
@@ -555,7 +555,7 @@ fn turned_off(libraries: &Libraries, code: Code) -> Option<Missing> {
                 [.., last] if ASKS.contains(&name) => {
                     let asked = match last.kind() {
                         Kind::Closure { .. } => last,
-                        _ => *last.targets().first()?,
+                        _ => *last.sure_targets().first()?,
                     };
                     let is_it = says_yes(asked) && !is_server(code) && libraries.have(name);
                     is_it.then_some(Missing::Certificate)
@@ -572,7 +572,7 @@ fn turned_off(libraries: &Libraries, code: Code) -> Option<Missing> {
 fn wrong_way(libraries: &Libraries, code: Code) -> Option<Missing> {
     let (name, value) = match code.kind() {
         Kind::Named { name, value } => match code.parent()?.kind() {
-            Kind::New { ty, .. } if !code.at(*ty).is_written_in("crate") => {
+            Kind::New { ty, .. } if !code.at(*ty).is_from("crate") => {
                 (code.text_of(*name), code.at(*value))
             }
             _ => return None,
@@ -817,7 +817,7 @@ fn uses_of_function<'a>(cx: &ProjectCx<'a>, function: Code<'a>) -> Vec<Code<'a>>
                 _ => false,
             };
         is_use && !code.is_test() && {
-            let targets = code.targets();
+            let targets = code.sure_targets();
             targets.is_empty() || targets.contains(&function)
         }
     })

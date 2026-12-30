@@ -35,7 +35,7 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
     for source in &mut taint.sources {
         match &mut source.0 {
             Origin::PublicInputs => {
-                let functions = project.public_functions();
+                let functions = project.exported_functions();
                 source.0 = origin(inputs_of(project, functions, "public_inputs".to_owned()));
             }
             Origin::InputsOf(functions, line) => {
@@ -220,6 +220,12 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Pic
             Kind::Global { .. } => values.insert(place),
             // Nothing happens there, so without any other code the rule has a mistake.
             Kind::Param { .. } if role != Role::Source => false,
+            // Nothing goes in, so it can only be about what comes out.
+            Kind::Call { args, .. } | Kind::MethodCall { args, .. }
+                if role == Role::Sink && args.is_empty() =>
+            {
+                picked.results.insert(place)
+            }
             _ => picked.sure.insert(place),
         };
     }
@@ -754,5 +760,5 @@ fn leaves(project: &Project, call: Place) -> bool {
         |name: &String| !project.defined(name).is_empty() || !project.cases(name).is_empty();
     !library::keeps_fields(name)
         && !names.iter().any(has_code)
-        && project.calls().definitions(project, call).is_empty()
+        && project.calls().sure_targets(project, call).is_empty()
 }

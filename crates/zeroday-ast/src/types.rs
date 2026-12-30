@@ -25,12 +25,7 @@ impl Project {
     /// Like [`Project::type_of`], but it also gives a type if the value can stand for another
     /// one that we do not know.
     pub fn outer_type_of(&self, place: Place) -> Option<Type> {
-        let search = Search {
-            project: self,
-            left: Cell::new(MAX_STEPS),
-            seen: RefCell::default(),
-        };
-        search.value(place).filter(Type::is_known)
+        Search::new(self).value(place).filter(Type::is_known)
     }
 
     /// The full names a method can have, such as `app::Store::clean` for
@@ -80,6 +75,41 @@ impl Project {
         names
     }
 
+    /// The full name of a field, such as `app::User::email` for `user.email` and where `User`
+    /// has it. `None` if nobody wrote down what `user` is.
+    pub(crate) fn field_name(&self, field: Place) -> Option<String> {
+        let tree = &self.file(field.file).tree;
+        let name = tree.text(tree.kind(field.node).name()?);
+        let Kind::Field { of, .. } = *tree.kind(field.node) else {
+            let around = tree.node(field.node).parent?;
+            let owner = self.file(field.file).names.globals(around).first()?;
+            return Some(format!("{owner}::{name}"));
+        };
+        let has_it = |ty: &Type| {
+            self.defined(&ty.name).iter().any(|at| {
+                let tree = &self.file(at.file).tree;
+                let Kind::TypeDef { parts, .. } = tree.kind(at.node) else {
+                    return false;
+                };
+                let names = parts.iter().map(|&part| tree.kind(part).name());
+                let number: Option<usize> = name.parse().ok();
+                number.is_some_and(|number| number < parts.len())
+                    || names.flatten().any(|own| tree.text(own) == name)
+            })
+        };
+        let ty = self.type_of(Place { node: of, ..field })?;
+        let mut all = self.with_all_targets(ty).peekable();
+        while let Some(ty) = all.next() {
+            // What an own `Deref` leads to has the field, if the type does not have it.
+            let is_from_library = all.peek().is_none() && !self.is_own(&ty.name);
+            let has_name = !ty.name.starts_with(['(', '<']);
+            if has_it(&ty) || is_from_library && has_name {
+                return Some(format!("{}::{name}", ty.name));
+            }
+        }
+        None
+    }
+
     /// This type and what it points to, also through a `Deref` of the project.
     fn with_all_targets(&self, ty: Type) -> impl Iterator<Item = Type> {
         /// A type can lead back to itself.
@@ -101,11 +131,7 @@ impl Project {
         const MAX_ARGS: usize = 50;
 
         let target = self.derefs.of(&ty.name)?;
-        let search = Search {
-            project: self,
-            left: Cell::new(MAX_STEPS),
-            seen: RefCell::default(),
-        };
+        let search = Search::new(self);
         let written = search.written(target.ty)?;
         let tree = &self.file(target.ty.file).tree;
         let text = |span: Span| tree.text(span);
@@ -138,6 +164,45 @@ impl Project {
         names
             .filter(|name| !self.defined(name).is_empty())
             .collect()
+    }
+
+    /// The methods of the project that an operator such as `a + b`, `-a` or `a[b]` can go to.
+    pub(crate) fn operator_methods(&self, at: Place) -> Vec<Place> {
+        let of = |node| Place { node, ..at };
+        let find = || {
+            let (method, on, other) = std_types::operator(&self.file(at.file).tree, at.node)?;
+            let search = Search::new(self);
+            let ty = search.value(of(on))?;
+            // Only `a[b]` also looks at what `a` points to.
+            let count = if method == "index" { usize::MAX } else { 1 };
+            let mut types = ty.with_target().take(count);
+            types.find_map(|ty| {
+                let find = |method: &str| search.own_operators(ty, method, other.map(of));
+                let mut all = find(method)?;
+                match method {
+                    // `a[b] = c` goes to `index_mut`, and so do many others that do not look
+                    // like it.
+                    "deref" | "index" => {
+                        all.extend(find(&format!("{method}_mut")).unwrap_or_default());
+                    }
+                    // A `&Money + &Money` does not go to the `add` of `impl Add for Money`.
+                    _ => all.retain(|&way| {
+                        let is_borrowed = ty.is_borrowed();
+                        is_borrowed.is_none_or(|is| is == self.is_for_references(way))
+                    }),
+                }
+                Some(all)
+            })
+        };
+        find().unwrap_or_default()
+    }
+
+    /// Whether a method is in something like `impl Add for &Money`.
+    fn is_for_references(&self, method: Place) -> bool {
+        let tree = &self.file(method.file).tree;
+        let parent = tree.node(method.node).parent;
+        matches!(parent.map(|id| tree.kind(id)), Some(Kind::Impl { target, .. })
+            if tree.is_behind_reference(*target))
     }
 
     /// The only definition that a few names have.
@@ -173,9 +238,9 @@ const MAX_STEPS: usize = 300;
 fn literal_type(literal: &Literal, text: &str) -> Option<Type> {
     match literal {
         Literal::Text => Some(match text.as_bytes().first() {
-            Some(b'b') => Type::new(LIST, vec![Type::plain("u8")]),
-            Some(b'c') => Type::plain("std::ffi::CStr"),
-            _ => Type::plain("str"),
+            Some(b'b') => Type::new(LIST, vec![Type::plain("u8")]).lent(),
+            Some(b'c') => Type::plain("std::ffi::CStr").lent(),
+            _ => Type::plain("str").lent(),
         }),
         Literal::Bool => Some(Type::plain("bool")),
         Literal::Char if text.starts_with('b') => Some(Type::plain("u8")),
@@ -199,7 +264,15 @@ struct Search<'a> {
     seen: RefCell<HashMap<Place, Option<Type>>>,
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    fn new(project: &'a Project) -> Self {
+        Search {
+            project,
+            left: Cell::new(MAX_STEPS),
+            seen: RefCell::default(),
+        }
+    }
+
     fn step(&self) -> Option<()> {
         self.left.set(self.left.get().checked_sub(1)?);
         Some(())
@@ -226,9 +299,10 @@ impl Search<'_> {
             Kind::NamedType { .. } => self.written(place),
             Kind::Param { ty: Some(ty), .. }
             | Kind::Global { ty: Some(ty), .. }
-            | Kind::FieldDef { ty, .. } => self.written(at(*ty)),
+            | Kind::FieldDef { ty, .. }
+            | Kind::Cast { ty, .. } => self.written(at(*ty)),
             Kind::Param { pattern, .. } => match file.tree.is_self_name(*pattern) {
-                true => self.own_type(place),
+                true => self.self_type(place),
                 false => self.closure_input(place),
             },
             Kind::Let {
@@ -240,56 +314,6 @@ impl Search<'_> {
                 literal_type(literal, file.tree.text(file.tree.node(place.node).span))
             }
             Kind::Path { .. } | Kind::Binding { .. } => self.named(place),
-            Kind::Borrow { value, .. } => self.value(at(*value)),
-            Kind::Unary { op, value } => {
-                let ty = self.value(at(*value))?;
-                self.unary(file.tree.text(*op), ty)
-            }
-            Kind::Binary { op, left, right } => {
-                self.binary(file.tree.text(*op), at(*left), at(*right))
-            }
-            Kind::Index { of, index } => {
-                let owner = self.value(at(*of))?;
-                let index = at(*index);
-                let mut types = owner.with_target();
-                let own = types.find_map(|ty| self.own_operator(ty, "index", Some(index)));
-                if let Some(given) = own {
-                    return given;
-                }
-                let is_range = self.is_range(index);
-                let mut types = self.std_targets(&owner);
-                types.find_map(|ty| std_types::at_index(ty, is_range).filter(Type::is_known))
-            }
-            // For `0..list.len()`, what a `for` gets out of it.
-            Kind::Other {
-                name: "range",
-                children,
-            } => {
-                let item = children.iter().find_map(|&end| self.value(at(end)));
-                let item = item.unwrap_or_else(Type::unknown);
-                Some(Type::new(std_types::ITERATOR, vec![item]))
-            }
-            Kind::List { items } => self.list(place, items),
-            Kind::Await { value } => self.awaited(at(*value)),
-            Kind::Async { body } => {
-                let given = self.value(at(*body)).unwrap_or_else(Type::unknown);
-                Some(std_types::future(given))
-            }
-            Kind::Cast { ty, .. } => self.written(at(*ty)),
-            Kind::New { ty, .. } => {
-                let ty = self.written(at(*ty))?;
-                Some(self.enum_of(&ty.name).unwrap_or(ty))
-            }
-            Kind::OrReturn { value } => std_types::opened(&self.tried(at(*value))?),
-            Kind::Field { of, name } => {
-                let owner = self.value(at(*of))?;
-                let name = file.tree.text(*name);
-                owner.with_target().find_map(|ty| match name {
-                    "0" if self.is_wrapper(ty) => ty.args.first().cloned(),
-                    _ if ty.name == TUPLE => ty.clone().part(name.parse().ok()?),
-                    _ => self.field(ty, name),
-                })
-            }
             Kind::Call { callee, args } => self.call(place, at(*callee), args),
             Kind::Macro { path, args } => self.made_by_macro(at(*path), args),
             Kind::MethodCall { receiver, .. } => self.method(place, at(*receiver)),
@@ -307,6 +331,49 @@ impl Search<'_> {
             Kind::Block {
                 value: Some(value), ..
             } if !file.tree.is_conditional(*value) => self.value(at(*value)),
+            _ => self.made_of_others(place),
+        }
+    }
+
+    /// The type of something such as `&a`, `a.b` or `[a, b]`. It is a function of its own, as a
+    /// long chain of variables does not need it, and each step of that takes some of the stack.
+    fn made_of_others(&self, place: Place) -> Option<Type> {
+        let tree = &self.project.file(place.file).tree;
+        let at = |node| Place { node, ..place };
+        match tree.kind(place.node) {
+            Kind::Borrow { value, .. } => Some(self.value(at(*value))?.lent()),
+            Kind::Unary { op, value } => self.unary(tree.text(*op), at(*value)),
+            Kind::Binary { op, left, right } => self.binary(tree.text(*op), at(*left), at(*right)),
+            Kind::Index { of, index } => self.index(at(*of), at(*index)),
+            // For `0..list.len()`, what a `for` gets out of it.
+            Kind::Other {
+                name: "range",
+                children,
+            } => {
+                let item = children.iter().find_map(|&end| self.value(at(end)));
+                let item = item.unwrap_or_else(Type::unknown);
+                Some(Type::new(std_types::ITERATOR, vec![item]))
+            }
+            Kind::List { items } => self.list(place, items),
+            Kind::Await { value } => self.awaited(at(*value)),
+            Kind::Async { body } => {
+                let given = self.value(at(*body)).unwrap_or_else(Type::unknown);
+                Some(std_types::future(given))
+            }
+            Kind::New { ty, .. } => {
+                let ty = self.written(at(*ty))?;
+                Some(self.enum_of(&ty.name).unwrap_or(ty))
+            }
+            Kind::OrReturn { value } => std_types::opened(&self.tried(at(*value))?),
+            Kind::Field { of, name } => {
+                let owner = self.value(at(*of))?;
+                let name = tree.text(*name);
+                owner.with_target().find_map(|ty| match name {
+                    "0" if self.is_wrapper(ty) => ty.args.first().cloned(),
+                    _ if ty.name == TUPLE => ty.clone().part(name.parse().ok()?),
+                    _ => self.field(ty, name),
+                })
+            }
             _ => None,
         }
     }
@@ -399,18 +466,32 @@ impl Search<'_> {
         others.all(is_same).then_some(ty)
     }
 
-    fn unary(&self, op: &str, ty: Type) -> Option<Type> {
+    /// The type of `of[index]`.
+    fn index(&self, of: Place, index: Place) -> Option<Type> {
+        let owner = self.value(of)?;
+        let mut types = owner.with_target();
+        let own = types.find_map(|ty| self.own_operator(ty, "index", Some(index)));
+        if let Some(given) = own {
+            return Some(given?.owned());
+        }
+        let is_range = self.is_range(index);
+        let mut types = self.std_targets(&owner);
+        types.find_map(|ty| std_types::at_index(ty, is_range).filter(Type::is_known))
+    }
+
+    fn unary(&self, op: &str, value: Place) -> Option<Type> {
+        let ty = self.value(value)?;
         if std_types::is_pointer(&ty) && op == "*" {
             return ty.args.into_iter().next().filter(Type::is_known);
         }
         let method = std_types::unary_operator(op)?;
-        match self.own_operator(&ty, method, None) {
-            Some(given) => given,
-            // A reference is left out, so it is the same.
-            None if op == "*" => Some(ty),
+        let ty = match self.own_operator(&ty, method, None) {
+            Some(given) => given?,
+            None if op == "*" => ty,
             // For another type, this can give anything.
-            None => Some(ty).filter(|ty| ty.name == "bool" || std_types::is_number(ty)),
-        }
+            None => Some(ty).filter(|ty| ty.name == "bool" || std_types::is_number(ty))?,
+        };
+        Some(ty.owned())
     }
 
     fn binary(&self, op: &str, left: Place, right: Place) -> Option<Type> {
@@ -428,6 +509,7 @@ impl Search<'_> {
         if let Some(given) = self.own_operator(&ty, method, Some(right)) {
             return given;
         }
+        let ty = ty.owned();
         if ty.name == "String" {
             return Some(ty);
         }
@@ -447,6 +529,14 @@ impl Search<'_> {
     /// What an operator gives if the project says what it does, as with `impl Add for Money`.
     /// `None` if it does not, and `Some(None)` if we cannot tell what comes out.
     fn own_operator(&self, on: &Type, method: &str, other: Option<Place>) -> Option<Option<Type>> {
+        let mut ways = self.own_operators(on, method, other)?.into_iter();
+        let first = ways.next().and_then(|way| self.result_of(way, Some(on)));
+        let is_same = |way| self.result_of(way, Some(on)) == first;
+        Some(first.clone().filter(|_| ways.all(is_same)))
+    }
+
+    /// The methods of the project that an operator can go to. `None` if it has none for this type.
+    fn own_operators(&self, on: &Type, method: &str, other: Option<Place>) -> Option<Vec<Place>> {
         /// Nobody writes so many without a macro.
         const MAX_WAYS: usize = 16;
 
@@ -478,10 +568,8 @@ impl Search<'_> {
                 None => !is_number || std_types::is_number(&input),
             })
         };
-        let mut ways = ways.iter().take(MAX_WAYS).copied().filter(fits);
-        let first = ways.next().and_then(|way| self.result_of(way, Some(on)));
-        let is_same = |way| self.result_of(way, Some(on)) == first;
-        Some(first.clone().filter(|_| ways.all(is_same)))
+        let ways = ways.iter().take(MAX_WAYS).copied();
+        Some(ways.filter(fits).collect())
     }
 
     fn made_by_macro(&self, path: Place, args: &[NodeId]) -> Option<Type> {
@@ -577,7 +665,9 @@ impl Search<'_> {
         }
         let last = owner.rsplit("::").next()?;
         match (function, arg) {
-            ("clone", Some(arg)) if matches!(last, "Arc" | "Clone" | "Rc") => self.value(arg),
+            ("clone", Some(arg)) if matches!(last, "Arc" | "Clone" | "Rc") => {
+                Some(self.value(arg)?.owned())
+            }
             ("pin", Some(arg)) if matches!(last, "Arc" | "Box" | "Rc") => {
                 Some(Type::new("Pin", vec![value(arg)]))
             }
@@ -693,7 +783,7 @@ impl Search<'_> {
             }
         }
         if method == "clone" {
-            return owner;
+            return Some(owner?.owned());
         }
         let of_own_iterator = || {
             let iterator = self.as_iterator(owner.as_ref()?)?;
@@ -783,17 +873,28 @@ impl Search<'_> {
 
     /// A type as somebody wrote it.
     fn written(&self, place: Place) -> Option<Type> {
+        let ty = self.without_reference(place)?;
+        let tree = &self.project.file(place.file).tree;
+        Some(match tree.is_behind_reference(place.node) {
+            true => ty.lent(),
+            false => ty,
+        })
+    }
+
+    fn without_reference(&self, place: Place) -> Option<Type> {
         self.step()?;
         let file = self.project.file(place.file);
         let types = match file.tree.kind(place.node) {
             Kind::NamedType { types, .. } => types,
-            // For `impl Store + Send`, that is `Store`.
+            // For `impl Store + Send`, that is `Store`. A `&Store` can also be one.
             Kind::Other {
-                name: "bounded_type" | "dyn" | "impl",
+                name: name @ ("bounded_type" | "dyn" | "impl"),
                 children,
             } => {
                 let node = *children.first()?;
-                return self.written(Place { node, ..place });
+                let ty = self.written(Place { node, ..place })?;
+                let is_clear = *name != "impl" || ty.name == FUTURE;
+                return Some(if is_clear { ty } else { ty.maybe_borrowed() });
             }
             // The `Target = Store` in `impl Deref<Target = Store>`.
             Kind::Other {
@@ -843,11 +944,16 @@ impl Search<'_> {
             && let Kind::TypeAlias { ty, .. } = tree.kind(node)
         {
             let ty = self.written(Place { file, node: *ty })?;
-            return self.fill_in(ty, Place { file, node }, &args);
+            let ty = self.fill_in(ty, Place { file, node }, &args)?;
+            // Nobody calls something `Users::Item`.
+            let around = tree.node(node).parent.map(|parent| tree.kind(parent));
+            let is_in_impl = matches!(around, Some(Kind::Impl { .. } | Kind::Interface { .. }));
+            return Some(if is_in_impl { ty } else { ty.also_called(name) });
         }
         let ty = Type::new(name, args);
         Some(match self.is_up_to_a_trait(place) {
-            true => ty.open(),
+            true => ty.open().maybe_borrowed(),
+            false if ty.parameter().is_some() => ty.maybe_borrowed(),
             false => ty,
         })
     }
@@ -963,7 +1069,12 @@ impl Search<'_> {
             };
             // A copy of a copy can get very large.
             self.left.set(self.left.get().checked_sub(arg.size())?);
-            return Some(arg.clone());
+            let arg = arg.clone();
+            return Some(if ty.is_borrowed() == Some(true) {
+                arg.lent()
+            } else {
+                arg
+            });
         }
         let args = std::mem::take(&mut ty.args).into_iter();
         let filled = args.map(|arg| self.fill_in(arg, definition, given));
@@ -1104,7 +1215,7 @@ impl Search<'_> {
                 }
                 Kind::For { over, .. } => self.each(at(*over))?,
                 Kind::Param { ty: None, .. } if file.tree.is_self_name(binding) => {
-                    return self.own_type(at(around));
+                    return self.self_type(at(around));
                 }
                 Kind::Param { ty: None, .. } => self.closure_input(at(around))?,
                 Kind::Pattern { .. } | Kind::Named { .. } => {
@@ -1301,10 +1412,16 @@ impl Search<'_> {
 
     /// Follows a pattern from the outside in, down to one variable.
     fn take_apart(&self, file: &File, whole: Type, steps_out: &[NodeId]) -> Option<Type> {
-        let mut current = whole;
+        // `|&id|` takes the `&` away again.
+        let below = |node: NodeId, ty: Type| match file.tree.is_behind_reference(node) {
+            true => ty.owned(),
+            false => ty,
+        };
+        let mut current = below(*steps_out.last()?, whole);
         for pair in steps_out.windows(2).rev() {
             let (inner, outer) = (pair[0], pair[1]);
-            current = match file.tree.kind(outer) {
+            let is_borrowed = current.is_borrowed();
+            let part = match file.tree.kind(outer) {
                 Kind::Named { name, .. } => {
                     let case = self.case_around(file, outer, &current);
                     self.field_of(&current, case, file.tree.text(*name))?
@@ -1321,7 +1438,7 @@ impl Search<'_> {
                         return None;
                     }
                     let Some(path) = path else {
-                        current = current.part(index)?;
+                        current = below(inner, current.part(index)?.out_of(is_borrowed));
                         continue;
                     };
                     let name = &self.type_name(file, *path)?;
@@ -1344,8 +1461,13 @@ impl Search<'_> {
                 }
                 _ => return None,
             };
+            current = below(inner, part.out_of(is_borrowed));
         }
-        Some(current)
+        // `Some(ref name)`
+        Some(match file.tree.is_behind_ref(steps_out[0]) {
+            true => current.lent(),
+            false => current,
+        })
     }
 
     /// The `Circle` of `Shape::Circle`, if `ty` is `Shape`.
@@ -1365,7 +1487,15 @@ impl Search<'_> {
         self.case_of(self.project.only_name(file.names.globals(*path))?, ty)
     }
 
-    /// What `self` is in a method.
+    /// The type of the input `self`, `mut self` or `&self`.
+    fn self_type(&self, param: Place) -> Option<Type> {
+        let tree = &self.project.file(param.file).tree;
+        let is_borrowed = tree.text(tree.node(param.node).span).starts_with('&');
+        let ty = self.own_type(param)?;
+        Some(if is_borrowed { ty.lent() } else { ty.owned() })
+    }
+
+    /// What `Self` is in a method.
     fn own_type(&self, inside: Place) -> Option<Type> {
         let file = self.project.file(inside.file);
         let named = |node, args| {

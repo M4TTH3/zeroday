@@ -60,6 +60,39 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// The `b` in `let a = b` or `let Some(a) = b`, for a variable `a` that cannot change after
+    /// that.
+    pub(crate) fn made_from(self) -> Option<Code<'a>> {
+        let by = self.created_by()?;
+        let (Kind::Let { .. } | Kind::LetCondition { .. }) = by.kind() else {
+            return None;
+        };
+        let mut pattern = by.pattern();
+        if let Kind::Pattern { parts, .. } = pattern.kind()
+            && let (Some(true), &[part]) = (pattern.is_for_good(), &parts[..])
+        {
+            pattern = pattern.at(part);
+        }
+        let is_it = matches!(pattern.kind(), Kind::Binding { mutable: false, .. });
+        by.value()
+            .filter(|_| is_it && matches!(self.kind(), Kind::Path { .. }))
+    }
+
+    /// Whether a pattern is for a good answer such as `Ok(x)`, or for a bad one such as `Err(x)`.
+    pub(crate) fn is_for_good(self) -> Option<bool> {
+        let name = match *self.kind() {
+            Kind::Pattern {
+                path: Some(path), ..
+            } => self.at(path).name(),
+            _ => self.name(),
+        };
+        match name {
+            "Ok" | "Some" => Some(true),
+            "Err" | "None" => Some(false),
+            _ => None,
+        }
+    }
+
     /// What the name in this code stands for in this project, such as the struct for a type, the
     /// variant for `State::Open`, or the function for a call. For a macro such as `fail!(x)`, that is
     /// its `macro_rules`. There can be several, for example one for each system. Empty for a
@@ -78,7 +111,7 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn definitions(self) -> Vec<Code<'a>> {
-        let project = self.sources.project();
+        let project = self.project();
         let name = match self.kind() {
             Kind::Macro { path, .. } => {
                 let all = project.macro_definitions(self.at(*path).place).into_iter();
@@ -88,7 +121,7 @@ impl<'a> Code<'a> {
             Kind::Call { .. } | Kind::New { .. } => {
                 self.at(self.source().tree.name_node(self.place.node))
             }
-            Kind::MethodCall { .. } => return self.targets(),
+            Kind::MethodCall { .. } => return self.sure_targets(),
             _ => return Vec::new(),
         };
         let mut found: Vec<Place> = Vec::new();
@@ -111,7 +144,7 @@ impl<'a> Code<'a> {
     /// /// Functions that show others which database we use.
     /// fn shows_sqlx<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
     ///     let mut all = cx.functions();
-    ///     all.retain(|function| function.signature().iter().any(|ty| ty.is_written_in("sqlx")));
+    ///     all.retain(|function| function.signature().iter().any(|ty| ty.is_from("sqlx")));
     ///     all
     /// }
     /// ```
