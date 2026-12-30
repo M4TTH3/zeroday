@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::problem::{Problem, printable};
 use crate::source::{
-    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, Source, TOO_BIG, name_of, path_from,
+    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, Source, TOO_BIG, copied_libraries, is_in, left_out,
+    name_of, path_from,
 };
 
 /// Git normally needs less than a second. Some `.gitignore` files take forever.
@@ -141,6 +142,9 @@ impl Commit {
             }
         }
         files.sort();
+        let copied = copied_libraries(files.iter().map(|(path, _)| path.as_str()));
+        files.retain(|(path, _)| !is_in(path, &copied));
+        skipped.extend(left_out(copied));
         let (paths, contents) = files.into_iter().unzip();
         Ok(Commit {
             hash,

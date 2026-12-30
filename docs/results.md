@@ -183,6 +183,7 @@ In a git repo, every `.rs` file that git tracks, and new ones it does not ignore
 
 - **Issues in test code are left out**, unless a rule asks for them. This includes the folders `tests`, `benches`, `examples` and `fuzz`, but not a package in there that other code needs. Data that a test puts somewhere is not followed, but data from an example is.
 - **Macros are read** if what is inside looks like normal Rust, or like an object such as `json!({ "name": x.unwrap() })`.
+- **Copies of libraries from `cargo vendor` are skipped**, like any other library. `problems` lists the folder. Other code in that folder is still scanned. With a library of your own beside the copies, all of it is scanned.
 - **Some code is not fully read**: broken code, symbolic links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through. `problems` lists it.
 
 ## What is in the manifest

@@ -121,6 +121,31 @@ fn repo_in_a_repo_is_listed() {
 }
 
 #[test]
+fn copies_of_libraries_are_listed_and_not_scanned() {
+    let test = SystemTest::new()
+        .file("src/lib.rs", ONE_UNWRAP)
+        .file("vendor/tool/Cargo.toml", "[package]\nname = \"tool\"")
+        .file("vendor/tool/.cargo-checksum.json", "{}")
+        .file("vendor/tool/src/lib.rs", ONE_UNWRAP);
+    let problem = "vendor has copies of libraries from `cargo vendor`, which were skipped";
+    let scan = test.scan();
+    assert_eq!(scan.issues().len(), 1);
+    assert_eq!(scan.problems(), [problem]);
+
+    // What is not in one of the copies is yours.
+    let test = test.file("vendor/group/mine/src/lib.rs", ONE_UNWRAP);
+    let scan = test.scan();
+    assert_eq!(scan.issues().len(), 2);
+    assert_eq!(scan.problems(), [problem]);
+
+    // Your own library beside them makes all of it yours.
+    let test = test.file("vendor/mine/Cargo.toml", "");
+    let scan = test.scan();
+    assert_eq!(scan.issues().len(), 3);
+    assert_eq!(scan.problems(), [""; 0]);
+}
+
+#[test]
 fn sparse_checkout_is_listed() {
     let test = SystemTest::new()
         .file("src/lib.rs", "")

@@ -15,7 +15,8 @@ use anyhow::{Context, Result};
 use crate::git;
 use crate::problem::Problem;
 use crate::source::{
-    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, Source, TOO_BIG, is_rust, name_of, path_from,
+    LINK, MAX_FILE_SIZE, NESTED_REPO, ODD_NAME, Source, TOO_BIG, copied_libraries, is_in, is_rust,
+    left_out, name_of, path_from,
 };
 
 /// The files of a project.
@@ -57,6 +58,9 @@ pub fn find(root: &Path) -> Result<Found> {
             Entry::Nothing => {}
         }
     }
+    let copied = copied_libraries(found.files.iter().map(String::as_str));
+    found.files.retain(|path| !is_in(path, &copied));
+    found.problems.extend(left_out(copied));
     Ok(found)
 }
 
