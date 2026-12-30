@@ -3,8 +3,10 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{File, Kind, Literal, MAX_TARGETS, NodeId, Place, Project, Span, Targets, Tree};
-use zeroday_sdk::can_be_own;
+use zeroday_ast::{
+    File, Guess, Kind, Literal, MAX_TARGETS, NodeId, Place, Project, Span, Targets, Tree,
+};
+use zeroday_sdk::guess;
 
 use crate::evidence::Evidence;
 use crate::inputs::{Deciders, holds_function};
@@ -197,7 +199,7 @@ impl<'a> Uses<'a> {
         let targets = functions.flat_map(|node| {
             let function = Place { node, ..item };
             let calls = project.calls();
-            calls.targets_of(function, |call| can_be_own(project, call))
+            calls.targets_of(function, |call| guess(project, call))
         });
         Uses {
             project,
@@ -356,7 +358,8 @@ impl<'a> Uses<'a> {
                 calls.is_added_to(name, ty)
             }),
         };
-        if !is_added && !can_be_own(project, at) {
+        let guess = guess(project, at);
+        if !is_added && guess == Guess::Nothing {
             return None;
         }
         if names.iter().any(|name| project.is_own(name)) && !is_added {
@@ -364,7 +367,11 @@ impl<'a> Uses<'a> {
             return Some(Helper::without_code(name, Missing::NoCode));
         }
         // It can be any method with this name, also behind an `Arc` or a type parameter.
-        let any = any_function(project, name, |place| project.is_method(place));
+        let is_one = |place| match guess {
+            Guess::Added(_) => calls.is_among(&guess, place),
+            _ => project.is_method(place),
+        };
+        let any = any_function(project, name, is_one);
         let any = any.map(|helper| self.with_macros(helper, call));
         let is_declared = || calls.is_declared(name);
         any.or_else(|| is_declared().then(|| Helper::without_code(name, Missing::NoCode)))

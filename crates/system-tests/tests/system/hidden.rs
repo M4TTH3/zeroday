@@ -39,6 +39,15 @@ fn code_that_looks_like_a_test_is_checked() {
     ]);
     assert_found(&[
         (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\n[dependencies]\nevil = { path = \"tests/evil\" }",
+        ),
+        ("src/lib.rs", "pub use evil::f;"),
+        ("tests/evil/Cargo.toml", "[package]\nname = \"evil\""),
+        ("tests/evil/src/lib.rs", QUERY),
+    ]);
+    assert_found(&[
+        (
             "src/lib.rs",
             "#[cfg(test)] mod db; #[cfg(not(test))] mod db;",
         ),

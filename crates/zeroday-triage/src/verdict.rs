@@ -73,7 +73,7 @@ pub struct Verdict {
 }
 
 /// What the model gets to see of one finding, so that somebody else can judge it too. It is
-/// also there if nobody answered.
+/// also there if nobody answered. It can end with code that the model no longer needed.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EvidenceInfo {
     /// The questions of the rule, by name. Those about the route and about helpers are not

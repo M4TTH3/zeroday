@@ -103,12 +103,13 @@ fn a_chain_of_helpers_is_shown() {
 /// The code of a helper could try to fool the model.
 #[test]
 fn more_code_never_makes_a_finding_look_better() {
-    for (first, status_then) in [(0.02, "open"), (0.5, "needs_review")] {
+    // If the first answer already makes it open, there is nothing more to ask.
+    for (first, status_then, requests) in [(0.02, "open", 1), (0.5, "needs_review", 2)] {
         let test = handler(NOT_KNOWN)
             .jev_answers("guarded", first)
             .jev_answers_code("guarded", "1 == 1", 0.99);
         assert_eq!(status(&test), status_then);
-        assert_eq!(test.jev_requests().len(), 2);
+        assert_eq!(test.jev_requests().len(), requests);
     }
 }
 

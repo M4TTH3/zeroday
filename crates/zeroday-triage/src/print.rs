@@ -30,8 +30,20 @@ pub fn print_start(
     secrets: &[Range<usize>],
     limit: usize,
 ) -> (String, bool) {
+    // Nobody but us may write a mark.
+    let part = |range: Range<usize>| {
+        let text = secrets::hide(tree.source(), range, secrets);
+        text.replace(">>>", "> > >").replace("<<<", "< < <")
+    };
     let tokens = tree.tokens(span);
+    if tokens.is_empty() {
+        // The `name` in `"{name}"` is only a part of a token.
+        let text = part(span.start as usize..span.end as usize);
+        let is_all = text.len() <= limit;
+        return (text, is_all);
+    }
     let inside = marked.map(|marked| tree.tokens(marked)).unwrap_or_default();
+    let in_text = marked.filter(|_| inside.is_empty());
     let mut printer = Printer::default();
     let mut hidden_to = 0;
     let mut skipped_to = 0;
@@ -52,13 +64,18 @@ pub fn print_start(
         let next = tokens.get(index + 1).map(|next| tree.text(*next));
         let is_extra = tree.text(*token) == "," && matches!(next, Some(")" | "]" | "}" | ">"));
         if !is_extra {
-            let text = secrets::hide(tree.source(), range, secrets);
+            let text = match in_text.filter(|&marked| token.contains(marked)) {
+                Some(marked) => {
+                    let (start, end) = (marked.start as usize, marked.end as usize);
+                    let (before, after) = (part(range.start..start), part(end..range.end));
+                    format!("{before}>>>{}<<<{after}", part(start..end))
+                }
+                None => part(range),
+            };
             let secret = secrets.partition_point(|s| s.end <= token.start as usize);
             let secret = secrets.get(secret);
             let secret = secret.filter(|s| s.contains(&(token.start as usize)));
             hidden_to = secret.map_or(hidden_to, |secret| secret.end);
-            // Nobody but us may write a mark.
-            let text = text.replace(">>>", "> > >").replace("<<<", "< < <");
             let text = without_headers(text);
             printer.token(&text, next, inside.first() == Some(token));
         }
@@ -313,6 +330,23 @@ pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<
             marked("fn f() { a.unwrap(); a.unwrap(); }", "a.unwrap()"),
             "fn f() {\n    a.unwrap();\n    >>>a.unwrap()<<<;\n}"
         );
+    }
+
+    #[test]
+    fn a_name_in_a_text_is_marked() {
+        let code = "fn f() { info!(\"<<<{user} has {id:?}>>>\"); }";
+        assert_eq!(
+            marked(code, "id"),
+            "fn f() {\n    info!(\"< < <{user} has {>>>id<<<:?}> > >\");\n}"
+        );
+        let tree = zeroday_rust::read(code.to_owned());
+        let start = code.find("user").unwrap() as u32;
+        let span = Span {
+            start,
+            end: start + 4,
+        };
+        assert_eq!(print(&tree, span, None, &[], 10).unwrap(), "user");
+        assert_eq!(print(&tree, span, None, &[], 3), None);
     }
 
     #[test]

@@ -120,9 +120,10 @@ impl<'a> Reading<'a> {
         }
         self.code.extend(&self.evidence.shown[before..]);
         let is_all_there = self.found.iter().all(|one| one.missing.is_none());
-        // It also goes on if some code is missing, to find out what else matters. Then we know if
-        // a change makes the finding worse.
-        if self.evidence.shown.len() == before {
+        // More code can only make a finding look worse, so an open one stays open. Any other goes
+        // on even if some code is missing, to find out what else matters. Then we know if a
+        // change makes the finding worse.
+        if self.evidence.shown.len() == before || self.status() == Status::Open {
             return self.done(is_all_there);
         }
         self.evidence.nearby.clear();
@@ -137,17 +138,23 @@ impl<'a> Reading<'a> {
         self.wrong_route.is_some_and(|sure| sure >= limit)
     }
 
-    /// `is_all_there` is false if an answer or the code of a helper is missing.
-    fn done(self, is_all_there: bool) -> Next<'a> {
+    /// What the questions of the rule say so far.
+    fn status(&self) -> Status {
         let finding = self.case.finding;
         // It cannot dismiss what it did not see.
         let trust = match finding.has_others() {
             true => Trust::Trial,
             false => self.case.trust,
         };
+        status(finding.questions(), &self.answers, self.case.limits, trust)
+    }
+
+    /// `is_all_there` is false if an answer or the code of a helper is missing.
+    fn done(self, is_all_there: bool) -> Next<'a> {
+        let finding = self.case.finding;
         // The question about the route is ours and was tested, so it also counts for a rule on
         // trial.
-        let mut status = status(finding.questions(), &self.answers, self.case.limits, trust);
+        let mut status = self.status();
         if self.is_unlikely() {
             status = Status::Unlikely;
         } else if !is_all_there && status != Status::Open {
