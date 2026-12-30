@@ -193,6 +193,7 @@ const TEXT: &[&str] = &[
 
 /// Types that print what is in them.
 const PRINTS_INSIDE: &[&str] = &[
+    "(list)",
     "(tuple)",
     "Arc",
     "BTreeMap",
@@ -439,7 +440,8 @@ impl<'a> Types<'a> {
             }
             let mut prints_inside = PRINTS_INSIDE.contains(&last(&ty.name));
             if let Some(definitions) = self.named.get(&ty.name) {
-                let printed = definitions.iter().filter(|ty| derives_debug(**ty));
+                // One with an `impl Debug` by hand can leave some fields out.
+                let printed = definitions.iter().filter(|ty| ty.derives("Debug"));
                 let printed: Vec<_> = printed.flat_map(|ty| fields(*ty)).collect();
                 prints_inside = !printed.is_empty();
                 for field in printed {
@@ -493,10 +495,7 @@ fn type_of(value: Code) -> Option<Type> {
         let names = value.at(*from).full_names();
         let name = names.iter().find_map(|name| name.strip_suffix("::parse"))?;
         let is_all = matches!(value.at(*pattern).kind(), Kind::Binding { .. });
-        is_all.then(|| Type {
-            name: name.to_owned(),
-            args: Vec::new(),
-        })
+        is_all.then(|| Type::new(name, Vec::new()))
     })
 }
 
@@ -535,16 +534,6 @@ fn fields(owner: Code<'_>) -> Vec<Shown<'_>> {
     found
 }
 
-/// Whether a type prints all of its fields. That is not so for `impl Debug` by hand.
-fn derives_debug(definition: Code) -> bool {
-    definition.attributes().iter().any(|attribute| {
-        let is_derive = ["cfg_attr", "derive", "derivative", "derive_where", "educe"]
-            .contains(&attribute.name());
-        let mut args = attribute.args().into_iter();
-        is_derive && args.any(|arg| arg.inside().any(|code| code.name() == "Debug"))
-    })
-}
-
 /// Whether all of a type is text, such as `Option<String>`. Not a `Path`, which only says
 /// where a secret is.
 fn holds_text(ty: &Type) -> bool {
@@ -559,16 +548,8 @@ fn holds_text(ty: &Type) -> bool {
 /// Whether a field is text or bytes. If we cannot tell what is in it, it can be something
 /// that hides its text.
 fn is_text_field(field: Code) -> bool {
-    let Kind::FieldDef { ty, .. } = field.kind() else {
-        return false;
-    };
-    // `[u8; 32]` has no name.
-    let written = field.at(*ty).text();
-    match field.type_of() {
-        Some(ty) if ty.with_parts().all(Type::is_known) => holds_text(&ty),
-        Some(ty) => holds_text(&ty) && written.contains("[u8"),
-        None => written.starts_with("[u8"),
-    }
+    let ty = field.type_of();
+    ty.is_some_and(|ty| ty.with_parts().all(Type::is_known) && holds_text(&ty))
 }
 
 fn last(name: &str) -> &str {

@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
-use zeroday_ast::{FileId, Kind, Place, Project, Type};
+use zeroday_ast::{Certainty, FileId, Kind, NodeId, Place, Project, Type};
 use zeroday_flow::Taint;
 
 use crate::text::{self, TextHit};
-use crate::{Code, Plugin, Route, RuleRun, Sources};
+use crate::{Code, Plugin, Route, RuleRun, Sources, Walk};
 
 /// The whole project, for rules that need more than one file.
 #[derive(Clone, Copy)]
@@ -27,8 +27,28 @@ impl<'a> ProjectCx<'a> {
         }
     }
 
-    fn project(self) -> &'a Project {
+    pub(crate) fn project(self) -> &'a Project {
         self.sources.project()
+    }
+
+    pub(crate) fn code(self, place: Place) -> Code<'a> {
+        Code::new(self.sources, place)
+    }
+
+    pub(crate) fn route(self, calls: Vec<Place>) -> Route<'a> {
+        Route::of_calls(self.sources, calls)
+    }
+
+    pub(crate) fn includes_tests(self) -> bool {
+        self.rule.include_tests()
+    }
+
+    /// For something that reads the whole project, which is far too slow once for each file.
+    pub(crate) fn assert_whole(self, what: &str) {
+        assert!(
+            !self.is_of_file,
+            "call {what} in check_project, not for each file"
+        );
     }
 
     /// Every Rust file.
@@ -125,6 +145,11 @@ impl<'a> ProjectCx<'a> {
 
     /// All code in the project that `wanted` accepts.
     ///
+    /// This looks at all code of the project each time, and that takes a while in a large one. So
+    /// call it once, and not for each function. The same goes for [`ProjectCx::calls`],
+    /// [`ProjectCx::macros`] and [`ProjectCx::uses_of`]. Only [`ProjectCx::functions`] and
+    /// [`ProjectCx::types`] remember what they found.
+    ///
     /// ```
     /// use zeroday_sdk::{Code, Kind, ProjectCx};
     ///
@@ -188,13 +213,14 @@ impl<'a> ProjectCx<'a> {
     /// Every call that surely goes to this function, also if it is only named, as in
     /// `list.map(f)`. This is [`Code::targets`] the other way around, so it can miss some.
     ///
+    /// Calls in tests are left out, unless the function is test code too or the rule has
+    /// [`include_tests`](crate::Plugin::include_tests).
+    ///
     /// # Panics
     ///
     /// If `function` is not a function.
     pub fn callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        let mut calls = self.any_caller(function);
-        calls.retain(|call| call.targets().contains(&function));
-        calls
+        self.callers_with(function, Certainty::Sure)
     }
 
     /// Every call that can go to this function. Use it if a rule must not miss one, for
@@ -213,7 +239,9 @@ impl<'a> ProjectCx<'a> {
     /// ```
     ///
     /// This also has every `x.save()` where nobody wrote down what `x` is, or where it is a
-    /// trait that several types have. So some can go to another `save`.
+    /// trait that several types have. So some can go to another `save`, and
+    /// [`Code::goes_to`] says how sure each one is. Calls in tests are left out as in
+    /// [`ProjectCx::callers`].
     ///
     /// It has no calls outside of functions, such as in a `static`, and none that a macro
     /// or a library makes. If more than 16 methods have the same name, it only has the calls
@@ -224,27 +252,81 @@ impl<'a> ProjectCx<'a> {
     ///
     /// If `function` is not a function.
     pub fn possible_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        let callers = self.any_caller(function);
+        let callers = self.callers_with(function, Certainty::SameName);
         let name = function.name();
-        if self.project().calls().is_too_common(name) {
-            self.run
-                .note(|notes| notes.missed_calls.extend([name.to_owned()]));
+        if self
+            .project()
+            .calls()
+            .is_too_common(name, Certainty::SameName)
+        {
+            self.note_missed(&[name.to_owned()]);
         }
         callers
     }
 
-    fn any_caller(self, function: Code<'a>) -> Vec<Code<'a>> {
+    fn callers_with(self, function: Code<'a>, least: Certainty) -> Vec<Code<'a>> {
         assert_function(function);
-        let calls = self.project().calls().callers(function.place).iter();
-        calls.map(|&call| Code::new(self.sources, call)).collect()
+        let callers = self.project().calls().callers(function.place).iter();
+        let callers = callers.filter(|caller| caller.certainty >= least);
+        let calls = callers.map(|caller| Code::new(self.sources, caller.call));
+        let with_tests = self.includes_tests() || function.is_test();
+        calls.filter(|call| with_tests || !call.is_test()).collect()
     }
 
-    /// Whether a function ends up calling something with this name, directly or
-    /// through other functions of the project. It can miss calls, just like
-    /// [`ProjectCx::call_loops`]. Macros do not count.
+    /// Every function of the project that a call can go to. Use it if a rule must not miss
+    /// one. For a call that surely goes somewhere, this is the same as [`Code::targets`].
+    ///
+    /// For `store.save()` with a `store: &dyn Store`, `impl Store` or `S: Store`, that is the
+    /// `save` of each type with this trait. If nobody wrote down what `store` is, it is every
+    /// `save` that can be used there. [`Code::goes_to`] says which of these it is.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// Whether a call can go to an `async fn` of the project.
+    /// fn can_wait<'a>(cx: &ProjectCx<'a>, call: Code<'a>) -> bool {
+    ///     cx.possible_targets(call).iter().any(|function| function.is_async())
+    /// }
+    /// ```
+    ///
+    /// If more than 16 methods have the same name, it is empty for a call where the type is not
+    /// clear, and `problems` in the manifest says so.
+    pub fn possible_targets(self, call: Code<'a>) -> Vec<Code<'a>> {
+        let Some(targets) = call.all_targets() else {
+            return Vec::new();
+        };
+        if targets.is_cut {
+            self.note_missed(&[call.name().to_owned()]);
+        }
+        let places = targets.functions.into_iter();
+        places.map(|place| Code::new(self.sources, place)).collect()
+    }
+
+    /// Says in the manifest that calls of functions with these names are missing.
+    pub(crate) fn note_missed(self, names: &[String]) {
+        self.run
+            .note(|notes| notes.missed_calls.extend(names.iter().cloned()));
+    }
+
+    /// Starts a [`Walk`] over the calls, to find out what a function ends up doing or how
+    /// somebody gets to some code. For the name of one function, [`ProjectCx::reaches`] is
+    /// shorter.
+    pub fn walk<'s>(self) -> Walk<'a, 's> {
+        Walk::new(self)
+    }
+
+    /// Whether a function can end up calling something with this name, directly or
+    /// through other functions of the project. A `store.save()` with a `store: &dyn Store` leads
+    /// to the `save` of each type with this trait. It does not follow an `x.save()` if nobody
+    /// wrote down what `x` is. With [`ProjectCx::walk`] you can also do that, or stop at some
+    /// calls.
+    ///
+    /// Do not use this to say that code is fine because it calls something. That is what
+    /// [`ProjectCx::surely_reaches`] is for.
     ///
     /// Names work like in [`FileCx::calls`], but a single name such as `save`
-    /// also matches every method called that, whatever its type.
+    /// also matches every method called that, whatever its type. A macro counts too, so
+    /// `sqlx::query` also finds `sqlx::query!`. For only the macro, write `sqlx::query!`.
     ///
     /// # Panics
     ///
@@ -253,8 +335,9 @@ impl<'a> ProjectCx<'a> {
         self.route_to(function, name).is_some()
     }
 
-    /// Like [`ProjectCx::reaches`], for a rule that says code is fine if it calls this.
-    /// Names work like in [`Code::is_surely_named`].
+    /// Like [`ProjectCx::reaches`], for a rule that says code is fine if it calls this. It only
+    /// follows a call if it is sure where that goes, so not the method of a trait. Names work
+    /// like in [`Code::is_surely_named`], and a macro only counts if the name ends with a `!`.
     ///
     /// # Panics
     ///
@@ -276,20 +359,39 @@ impl<'a> ProjectCx<'a> {
 
     fn calls_to(self, function: Code<'a>, name: &str, is_sure: bool) -> Option<Vec<Place>> {
         assert_function(function);
-        let wanted = |place: Place| {
-            let call = Code {
-                sources: self.sources,
-                place,
-            };
-            let is_it = match is_sure {
-                true => call.is_surely_named(name),
-                false => call.is_named(name),
-            };
-            is_it || call.name() == name
+        let (short, only_macros) = match name.strip_suffix('!') {
+            Some(short) => (short, true),
+            None => (name, false),
         };
-        let find = || self.project().calls().leading_to(wanted);
+        let is_wanted = |&place: &Place| {
+            let call = Code::new(self.sources, place);
+            let can_be = match call.kind() {
+                Kind::Macro { .. } => only_macros || !is_sure,
+                _ => !only_macros,
+            };
+            let is_it = || match is_sure {
+                true => call.is_surely_named(short),
+                false => call.is_named(short),
+            };
+            can_be && (call.name() == short || is_it())
+        };
+        let find = || {
+            let project = self.project();
+            let calls = project.calls();
+            let walk = zeroday_ast::Walk {
+                stop: None,
+                least: match is_sure {
+                    true => Certainty::Sure,
+                    false => Certainty::OneOfFew,
+                },
+                with_tests: true,
+            };
+            calls.leading_to(project, calls.all_calls(project).filter(is_wanted), walk)
+        };
         let leads = self.sources.leads_to(name, is_sure, find);
-        leads.get()?.route(function.place)
+        let leads = leads.get()?;
+        self.note_missed(&leads.missed);
+        leads.first_from(self.project(), function.place)
     }
 
     /// Follows untrusted data to where it does harm, through all functions of
@@ -324,10 +426,7 @@ impl<'a> ProjectCx<'a> {
     /// that would look at the whole project again for each file. Use
     /// [`check_project`](crate::Plugin::check_project).
     pub fn taint(self, taint: Taint) -> Vec<Route<'a>> {
-        assert!(
-            !self.is_of_file,
-            "call taint in check_project, not for each file"
-        );
+        self.assert_whole("taint");
         self.run.note(|notes| notes.follows_data = true);
         let taint = self
             .rule
@@ -471,9 +570,18 @@ impl<'a> FileCx<'a> {
     }
 
     /// Every use of a macro, such as `println!`. Names work like in [`FileCx::calls`].
+    ///
+    /// If an own macro does nothing but pass everything on, as in
+    /// `macro_rules! fail { ($($all:tt)*) => { log::error!($($all)*) } }`, then each `fail!(..)`
+    /// is a use of `log::error` too. [`Code::is_named`] only knows the name in the code.
     pub fn macros(self, name: &str) -> Vec<Code<'a>> {
         let name = name.trim_end_matches('!');
-        self.find(|code| matches!(code.kind(), Kind::Macro { .. }) && code.is_named(name))
+        let project = self.all.project();
+        self.find(|code| {
+            let is_same = |place| project.is_named(place, name);
+            matches!(code.kind(), Kind::Macro { .. })
+                && (code.is_named(name) || project.same_macro(code.place).is_some_and(is_same))
+        })
     }
 
     /// Every place that uses a library or module, such as `stripe` or
@@ -489,12 +597,17 @@ impl<'a> FileCx<'a> {
 
     /// Every function and method, including those that are only declared.
     pub fn functions(self) -> Vec<Code<'a>> {
-        self.find(|code| matches!(code.kind(), Kind::Function { .. }))
+        self.all_at(&self.all.sources.defined_in(self.file).functions)
     }
 
     /// Every struct, enum, union and trait.
     pub fn types(self) -> Vec<Code<'a>> {
-        self.find(|code| matches!(code.kind(), Kind::TypeDef { .. } | Kind::Interface { .. }))
+        self.all_at(&self.all.sources.defined_in(self.file).types)
+    }
+
+    fn all_at(self, nodes: &[NodeId]) -> Vec<Code<'a>> {
+        let file = self.code();
+        nodes.iter().map(|&node| file.at(node)).collect()
     }
 
     /// All code in the file that `wanted` accepts, from top to bottom.

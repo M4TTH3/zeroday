@@ -160,7 +160,8 @@ fn is_passed_on(project: &Project, param: Place) -> bool {
         return false;
     };
     let mut callers = project.calls().callers(Place { node, ..param }).iter();
-    callers.any(|&at| {
+    callers.any(|caller| {
+        let at = caller.call;
         let tree = &project.file(at.file).tree;
         let to = tree.around(at.node).next().map(|id| tree.name_node(id));
         let to = to.and_then(|id| tree.kind(id).name());

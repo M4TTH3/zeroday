@@ -1135,6 +1135,8 @@ mod tests {
             "fn f(mut s: String) -> String { s.truncate(200); s }",
             // Nobody wrote down the type, but only a text can be shown like this.
             r#"fn f(m: M) -> String { let s = m.text(); if s.len() > 9 { format!("{}..", &s[..9]) } else { s } }"#,
+            r#"fn f(m: M) -> String { let s = Arc::new(m.text()); if s.len() > 9 { format!("{}..", &s[..9]) } else { x } }"#,
+            r#"fn f(m: M) -> String { let s = lib::Text::new(m.text()); if s.len() > 9 { format!("{}..", &s[..9]) } else { x } }"#,
             // Somebody sent it.
             "fn f(hash: &str) -> R { if hash.len() != 60 { return Err(E); } g(&hash[..22]) }",
             "fn f(id: &str) -> Result<A> { if id.len() < 8 { return Err(E); } g(&id[..8]) }",

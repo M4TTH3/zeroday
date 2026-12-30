@@ -61,8 +61,9 @@ impl<'a> Code<'a> {
     }
 
     /// What the name in this code stands for in this project, such as the struct for a type, the
-    /// variant for `State::Open`, or the function for a call. There can be several, for example
-    /// one for each system. Empty for a library, and for code without a name.
+    /// variant for `State::Open`, or the function for a call. For a macro such as `fail!(x)`, that is
+    /// its `macro_rules`. There can be several, for example one for each system. Empty for a
+    /// library, and for code without a name.
     ///
     /// [`ProjectCx::definitions_of`](crate::ProjectCx::definitions_of) does this for a name that
     /// you know, and [`ProjectCx::definitions_of_type`](crate::ProjectCx::definitions_of_type)
@@ -77,7 +78,12 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn definitions(self) -> Vec<Code<'a>> {
+        let project = self.sources.project();
         let name = match self.kind() {
+            Kind::Macro { path, .. } => {
+                let all = project.macro_definitions(self.at(*path).place).into_iter();
+                return all.map(|place| Code { place, ..self }).collect();
+            }
             Kind::Path { .. } | Kind::NamedType { .. } => self,
             Kind::Call { .. } | Kind::New { .. } => {
                 self.at(self.source().tree.name_node(self.place.node))
@@ -85,7 +91,6 @@ impl<'a> Code<'a> {
             Kind::MethodCall { .. } => return self.targets(),
             _ => return Vec::new(),
         };
-        let project = self.sources.project();
         let mut found: Vec<Place> = Vec::new();
         for name in name.full_names() {
             found.extend(project.defined(&name).iter().chain(project.cases(&name)));
@@ -94,6 +99,25 @@ impl<'a> Code<'a> {
         found.dedup();
         let found = found.into_iter();
         found.map(|place| Code { place, ..self }).collect()
+    }
+
+    /// All code that says how to use a definition, from top to bottom. For a function, that is
+    /// everything but its attributes and its body, so it has the inputs, the result, and what is
+    /// in `<..>` and `where`. For a type, private fields are left out too.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// Functions that show others which database we use.
+    /// fn shows_sqlx<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut all = cx.functions();
+    ///     all.retain(|function| function.signature().iter().any(|ty| ty.is_written_in("sqlx")));
+    ///     all
+    /// }
+    /// ```
+    pub fn signature(self) -> Vec<Code<'a>> {
+        let nodes = self.source().tree.declaration(self.place.node);
+        nodes.into_iter().map(|node| self.at(node)).collect()
     }
 
     /// Every place that uses the variables which this code creates, from top to bottom. It can

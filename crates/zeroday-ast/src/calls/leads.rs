@@ -1,80 +1,335 @@
-//! The way from a function to a wanted call.
+//! The ways over calls that lead to some wanted code, or from some code up to where it starts.
 //!
 //! Rules wait for this, so nothing here may run in parallel. A waiting thread
 //! could get a part of the work and wait for itself.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::Calls;
-use crate::Place;
+use super::around::Surroundings;
+use super::{Calls, Certainty};
+use crate::{Kind, NodeId, Place, Project};
 
-/// The ways to some wanted calls.
-#[derive(Debug)]
-pub struct Leads {
-    starts: HashMap<Place, usize>,
-    next: HashMap<usize, Lead>,
+/// Which calls to follow.
+#[derive(Clone, Copy)]
+pub struct Walk<'w> {
+    /// Says which code is not looked into. What it calls does not count either.
+    pub stop: Option<&'w dyn Fn(Place) -> bool>,
+    /// How sure a call has to be.
+    pub least: Certainty,
+    /// Whether to go through tests as well.
+    pub with_tests: bool,
 }
 
-/// The next step on the way to a wanted call.
-#[derive(Debug)]
-struct Lead {
-    call: Place,
-    /// The function it goes to. `None` if the call itself is wanted.
-    then: Option<usize>,
+impl Walk<'_> {
+    pub(super) fn is_stop(&self, code: Place) -> bool {
+        self.stop.is_some_and(|stop| stop(code))
+    }
+}
+
+/// The ways to some wanted code, from each function that leads there.
+#[derive(Debug, Default)]
+pub struct Leads {
+    /// What leads on in each function or macro, from top to bottom.
+    steps: HashMap<Place, Vec<Step>>,
+    /// The first step of the shortest way from each of them.
+    next: HashMap<Place, Step>,
+    /// The names of functions on the ways that could have more callers, because too many
+    /// functions share their name.
+    pub missed: Vec<String>,
+}
+
+/// Code that leads on.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    code: Place,
+    /// The function or macro that it leads to. `None` if the code itself is wanted.
+    then: Option<Place>,
+    /// The closest code around it that a rule does not want to look into.
+    stop: Option<NodeId>,
 }
 
 impl Leads {
-    /// The calls that lead from a function to the wanted one.
-    pub fn route(&self, function: Place) -> Option<Vec<Place>> {
-        let first = self.next.get(self.starts.get(&function)?);
-        let steps = std::iter::successors(first, |lead| self.next.get(&lead.then?));
-        Some(steps.map(|lead| lead.call).collect())
+    /// Every function and macro that leads there.
+    pub fn functions(&self) -> impl Iterator<Item = Place> {
+        self.next.keys().copied()
+    }
+
+    /// The shortest way from a function, or from other code in one.
+    pub fn first_from(&self, project: &Project, code: Place) -> Option<Vec<Place>> {
+        match self.next.get(&code) {
+            Some(&first) => Some(self.route(Vec::new(), first)),
+            None => {
+                let steps = self.steps_from(project, code).into_iter();
+                let mut ways = steps.map(|(start, step)| self.route(start, step));
+                let first = ways.next()?;
+                Some(ways.fold(first, |a, b| match b.len() < a.len() {
+                    true => b,
+                    false => a,
+                }))
+            }
+        }
+    }
+
+    /// For each place in some code that leads on, the shortest way from there.
+    pub fn from(&self, project: &Project, code: Place) -> Vec<Vec<Place>> {
+        let steps = self.steps_from(project, code).into_iter();
+        steps.map(|(start, step)| self.route(start, step)).collect()
+    }
+
+    fn route(&self, mut start: Vec<Place>, first: Step) -> Vec<Place> {
+        let steps = std::iter::successors(Some(first), |step| self.next.get(&step.then?).copied());
+        start.extend(steps.map(|step| step.code));
+        start
+    }
+
+    /// Each step in some code, after the names of the closures that lead there.
+    fn steps_from(&self, project: &Project, code: Place) -> Vec<(Vec<Place>, Step)> {
+        let mut found = Vec::new();
+        let mut seen = HashSet::from([code.node]);
+        let mut todo = VecDeque::from([(Vec::new(), code)]);
+        while let Some((start, code)) = todo.pop_front() {
+            let tree = &project.file(code.file).tree;
+            let is_owner = is_owner(tree.kind(code.node));
+            let owner = match is_owner {
+                true => Some(code.node),
+                false => tree
+                    .around(code.node)
+                    .find(|&id| self::is_owner(tree.kind(id))),
+            };
+            let owner = owner.map(|node| Place { node, ..code });
+            let Some(steps) = owner.and_then(|owner| self.steps.get(&owner)) else {
+                continue;
+            };
+            let span = tree.node(code.node).span;
+            let start_of = |step: &Step| tree.node(step.code.node).span.start;
+            let first = steps.partition_point(|step| start_of(step) < span.start);
+            let steps = steps[first..].iter();
+            let steps = steps.take_while(|step| start_of(step) < span.end);
+            let is_inside = |node: NodeId| span.contains(tree.node(node).span);
+            let is_open = |step: &&Step| {
+                let is_stopped = step
+                    .stop
+                    .is_some_and(|stop| stop != code.node && is_inside(stop));
+                is_inside(step.code.node) && !is_stopped
+            };
+            found.extend(steps.filter(is_open).map(|&step| (start.clone(), step)));
+            // A function has all of its closures in it.
+            if !is_owner {
+                for (name, closure) in closures_named_in(project, code) {
+                    if seen.insert(closure.node) && !is_inside(closure.node) {
+                        let start = start.iter().copied().chain([name]);
+                        todo.push_back((start.collect(), closure));
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The variables in some code that hold a closure or an `async` block, and that one.
+fn closures_named_in(project: &Project, code: Place) -> Vec<(Place, Place)> {
+    let file = project.file(code.file);
+    let tree = &file.tree;
+    let names = tree.inside(code.node).filter_map(|node| {
+        let variable = file.names.variable(node)?;
+        let created = file.names.created_at(variable);
+        if !matches!(tree.kind(node), Kind::Path { .. }) {
+            return None;
+        }
+        let Kind::Let { value, .. } = tree.kind(tree.node(created).parent?) else {
+            return None;
+        };
+        // Also in `Box::new(|| ..)`.
+        let mut value = (*value)?;
+        while let Kind::Call { args, .. } = tree.kind(value)
+            && let [only] = args[..]
+        {
+            value = only;
+        }
+        let is_closure = matches!(tree.kind(value), Kind::Closure { .. } | Kind::Async { .. });
+        is_closure.then_some((
+            Place { node, ..code },
+            Place {
+                node: value,
+                ..code
+            },
+        ))
+    });
+    names.collect()
+}
+
+/// Whether other code can call this, by its name.
+pub(super) fn is_owner(kind: &Kind) -> bool {
+    match kind {
+        Kind::Function { .. } => true,
+        Kind::Other { name, .. } => *name == "macro_rules",
+        _ => false,
     }
 }
 
 impl Calls {
-    /// Finds which functions lead to a wanted call, and how.
-    pub fn leading_to(&self, wanted: impl Fn(Place) -> bool) -> Leads {
+    /// Every call in a function or macro, and every use of a macro.
+    pub fn all_calls(&self, project: &Project) -> impl Iterator<Item = Place> {
         let functions = self.functions.iter();
-        let direct: Vec<Option<Place>> = functions
-            .map(|function| {
-                let mut places = function.places().map(|(place, _)| place);
-                places.find(|&place| wanted(place))
-            })
-            .collect();
-        let mut callers: Vec<Vec<(usize, Place)>> = vec![Vec::new(); self.functions.len()];
-        for (number, function) in self.functions.iter().enumerate() {
-            for (place, targets) in function.places() {
-                for &target in targets {
-                    callers[target].push((number, place));
+        let calls = functions.flat_map(|function| function.places().map(|(place, _)| place));
+        let macros = self.macros(project);
+        let in_macros = macros.places.iter().flat_map(|&at| {
+            let calls = super::calls_in(project.file(at.file), at.node).into_iter();
+            calls.map(move |node| Place { node, ..at })
+        });
+        calls.chain(in_macros).chain(macros.uses.iter().copied())
+    }
+
+    /// Finds which functions lead to some wanted code, and how.
+    pub fn leading_to(
+        &self,
+        project: &Project,
+        wanted: impl IntoIterator<Item = Place>,
+        walk: Walk,
+    ) -> Leads {
+        let mut around = Surroundings::new(self, project, walk, &|_| false);
+        let mut leads = Leads::default();
+        let mut todo = VecDeque::new();
+        let is_test = |at: Place| !walk.with_tests && project.file(at.file).is_test(at.node);
+        for code in wanted.into_iter().filter(|&at| !is_test(at)) {
+            let tree = &project.file(code.file).tree;
+            let (owner, stop) = match is_owner(tree.kind(code.node)) {
+                true => (Some(code), None),
+                false => match tree.node(code.node).parent {
+                    Some(node) => {
+                        let around = around.of(Place { node, ..code });
+                        (around.owner, around.stop)
+                    }
+                    None => continue,
+                },
+            };
+            if let Some(owner) = owner {
+                let step = Step {
+                    code,
+                    then: None,
+                    stop,
+                };
+                leads.add(owner, step, &mut todo);
+            }
+        }
+        // Go backwards from the wanted code, so the shortest way comes first.
+        while let Some(function) = todo.pop_front() {
+            if walk.is_stop(function) {
+                continue;
+            }
+            leads.note_missed(self, project, function, walk);
+            for call in self.leading_there(project, function, walk) {
+                let found = around.of(call);
+                if let Some(owner) = found.owner.filter(|_| !is_test(call)) {
+                    let step = Step {
+                        code: call,
+                        then: Some(function),
+                        stop: found.stop,
+                    };
+                    leads.add(owner, step, &mut todo);
                 }
             }
         }
-        // Go backwards from the wanted calls, so the shortest way comes first.
-        let mut next: HashMap<usize, Lead> = HashMap::new();
-        let mut todo = VecDeque::new();
-        for (number, place) in direct.into_iter().enumerate() {
-            if let Some(call) = place {
-                next.insert(number, Lead { call, then: None });
-                todo.push_back(number);
+        leads.sort(project);
+        leads
+    }
+
+    /// The calls and macros that lead to a function or macro.
+    fn leading_there<'c>(
+        &'c self,
+        project: &'c Project,
+        to: Place,
+        walk: Walk<'c>,
+    ) -> impl Iterator<Item = Place> + 'c {
+        let macros = self.macros(project);
+        let (number, callers) = match self.numbers.get(&to) {
+            Some(&number) => (Some(number), self.callers(to)),
+            None => (macros.number(to), &[][..]),
+        };
+        let through_macros = number.map_or(&[][..], |number| macros.callers(number));
+        let all = callers.iter().chain(through_macros);
+        all.filter(move |caller| caller.certainty >= walk.least)
+            .map(|caller| caller.call)
+    }
+
+    /// The shortest way to some code from each function, closure or `async` block that
+    /// `is_start` accepts. It goes no further up from there. Also gives the names of functions
+    /// that could have more callers.
+    pub fn leading_up(
+        &self,
+        project: &Project,
+        code: Place,
+        is_start: &dyn Fn(Place) -> bool,
+        walk: Walk,
+    ) -> (Vec<Vec<Place>>, Vec<String>) {
+        let mut around = Surroundings::new(self, project, walk, is_start);
+        let mut leads = Leads::default();
+        let mut ways = Vec::new();
+        // Each call, with the number of the one that it leads to.
+        let mut steps: Vec<(Place, Option<usize>)> = vec![(code, None)];
+        let mut seen = HashSet::new();
+        let mut number = 0;
+        while let Some(&(at, _)) = steps.get(number) {
+            let tree = &project.file(at.file).tree;
+            // Nothing says no to the code that the rule asks for.
+            let from = match number == 0 && !is_owner(tree.kind(at.node)) {
+                true => tree.node(at.node).parent,
+                false => Some(at.node),
+            };
+            let found = from.map(|node| around.of(Place { node, ..at }));
+            let found = found.unwrap_or_default();
+            let start = found.start.map(|node| Place { node, ..at });
+            if let Some(start) = start {
+                if found.stop.is_none() && seen.insert(start) {
+                    let way =
+                        std::iter::successors(steps.get(number), |(_, then)| steps.get((*then)?));
+                    ways.push(way.map(|(place, _)| *place).collect());
+                }
+            } else if let Some(owner) = found.owner.filter(|_| found.stop.is_none())
+                && seen.insert(owner)
+            {
+                leads.note_missed(self, project, owner, walk);
+                let is_test =
+                    |at: &Place| !walk.with_tests && project.file(at.file).is_test(at.node);
+                let callers = self.leading_there(project, owner, walk);
+                let callers = callers.filter(|call| !is_test(call));
+                steps.extend(callers.map(|call| (call, Some(number))));
             }
+            number += 1;
         }
-        while let Some(function) = todo.pop_front() {
-            for &(caller, call) in &callers[function] {
-                next.entry(caller).or_insert_with(|| {
-                    todo.push_back(caller);
-                    Lead {
-                        call,
-                        then: Some(function),
-                    }
-                });
-            }
+        (ways, leads.missed)
+    }
+}
+
+impl Leads {
+    fn add(&mut self, owner: Place, step: Step, todo: &mut VecDeque<Place>) {
+        self.steps.entry(owner).or_default().push(step);
+        if step.stop.is_none() && !self.next.contains_key(&owner) {
+            self.next.insert(owner, step);
+            todo.push_back(owner);
         }
-        let numbers = self.numbers.iter();
-        let starts = numbers.filter(|(_, number)| next.contains_key(number));
-        Leads {
-            starts: starts.map(|(&place, &number)| (place, number)).collect(),
-            next,
+    }
+
+    fn note_missed(&mut self, calls: &Calls, project: &Project, function: Place, walk: Walk) {
+        let name = project.name_of(function).unwrap_or_default();
+        if calls.is_too_common(name, walk.least) {
+            self.missed.push(name.to_owned());
         }
+    }
+
+    /// Puts the steps in the order of the code. If one call leads to several functions, the
+    /// shortest way is first, and the others go.
+    fn sort(&mut self, project: &Project) {
+        for steps in self.steps.values_mut() {
+            let span = |step: &Step| {
+                let node = project.file(step.code.file).tree.node(step.code.node);
+                (node.span, step.code.node)
+            };
+            steps.sort_by_key(span);
+            steps.dedup_by_key(|step| step.code);
+        }
+        self.missed.sort_unstable();
+        self.missed.dedup();
     }
 }

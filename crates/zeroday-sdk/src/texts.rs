@@ -302,7 +302,7 @@ fn read_change<'a>(used: Code<'a>, after: Code<'a>) -> Vec<Job<'a>> {
 
 /// The text that a function gives.
 fn read_call(code: Code<'_>) -> Vec<Job<'_>> {
-    let Some(targets) = code.possible_targets() else {
+    let Some(targets) = code.possible_bodies() else {
         return unknown();
     };
     // One that calls itself has no end.
@@ -313,9 +313,7 @@ fn read_call(code: Code<'_>) -> Vec<Job<'_>> {
         return unknown();
     }
     if !targets.is_empty() {
-        // The one in a trait has no body, if each type has its own.
-        let targets = targets.into_iter().filter(|target| target.body().is_some());
-        let ends = targets.map(ends_of);
+        let ends = targets.into_iter().map(ends_of);
         let ends: Option<Vec<Vec<Code>>> = ends.collect();
         return ends.map_or_else(unknown, |ends| read_any(ends.concat()));
     }

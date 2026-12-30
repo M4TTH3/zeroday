@@ -94,7 +94,7 @@ impl Plugin for DeleteNeedsPermission {
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
         for function in cx.functions() {
             let deletes = function.name().starts_with("delete_");
-            if deletes && !cx.project().reaches(function, "check_permission") {
+            if deletes && !cx.project().surely_reaches(function, "check_permission") {
                 out.report(function, "check the permission before you delete something");
             }
         }

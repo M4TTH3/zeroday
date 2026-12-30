@@ -53,6 +53,7 @@ pub mod secrets;
 mod sources;
 mod text;
 mod texts;
+mod walk;
 mod words;
 
 pub use any_of::{any_of, inputs_of, value_of};
@@ -71,8 +72,9 @@ pub use scope::Scope;
 #[doc(hidden)]
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
+pub use walk::{Walk, Ways};
 pub use words::words;
-pub use zeroday_ast::{ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type};
+pub use zeroday_ast::{Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type};
 pub use zeroday_flow::{
     Argument, Cleaner, Function, Source, Taint, ValueOf, call, field, input_of_type, method,
     parse_to_number, public_inputs, web_request_params,

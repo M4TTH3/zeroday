@@ -472,14 +472,20 @@ impl Syntax {
 }
 
 fn calls<'a>(cx: &FileCx<'a>, name: &str) -> Vec<Code<'a>> {
+    // An own macro that passes everything on can be the right way to use it.
+    let macros = |name: &str| {
+        let mut found = cx.macros(name);
+        found.retain(|code| code.is_named(name));
+        found
+    };
     if let Some(name) = name.strip_suffix('!') {
-        return cx.macros(name);
+        return macros(name);
     }
     let mut found = cx.calls(name);
     let methods = cx.method_calls(name).into_iter();
     found.extend(methods.filter(|call| !call.is_named(name)));
     // Somebody could have forgotten the `!`.
-    found.extend(cx.macros(name));
+    found.extend(macros(name));
     found
 }
 

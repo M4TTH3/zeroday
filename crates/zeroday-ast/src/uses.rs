@@ -75,9 +75,11 @@ impl Project {
         is_certain() || globals.any(|name| is_in(name) && !is_left_out(name))
     }
 
-    /// Whether a name is for something in a module, the way the file has it.
+    /// Whether a name is for something in a module, the way the file has it. For a call or a
+    /// macro, this is about the name of what it calls.
     pub fn is_written_in(&self, at: Place, module: &str) -> bool {
-        let mut written = self.file(at.file).names.written(at.node);
+        let File { tree, names, .. } = self.file(at.file);
+        let mut written = names.written(tree.name_node(at.node));
         written.any(|written| self.name_starts_with(written.name, module))
     }
 

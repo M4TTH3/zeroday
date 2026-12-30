@@ -1,0 +1,177 @@
+//! Checks which types a rule sees.
+
+use zeroday::check;
+use zeroday::sdk::{Findings, Plugin, ProjectCx, Type};
+
+/// Reports the type of what `see` is called on, as in `user.see()`. If it can stand for another
+/// one, that is `- or Arc<unknown>`.
+struct See;
+
+impl Plugin for See {
+    fn id(&self) -> &'static str {
+        "see"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        for call in cx.method_calls("see") {
+            let on = call.receiver().unwrap();
+            let shown = |ty: Option<Type>| ty.map_or("-".to_owned(), |ty| shown(&ty));
+            let (ty, outer) = (shown(on.type_of()), shown(on.outer_type_of()));
+            out.report(
+                call,
+                if ty == outer {
+                    ty
+                } else {
+                    format!("{ty} or {outer}")
+                },
+            );
+        }
+    }
+}
+
+/// A type as somebody would write it, such as `Vec<u8>`.
+fn shown(ty: &Type) -> String {
+    let args: Vec<String> = ty.args.iter().map(shown).collect();
+    match args.is_empty() {
+        true => ty.name.clone(),
+        false => format!("{}<{}>", ty.name, args.join(", ")),
+    }
+}
+
+/// The type of everything that `see` is called on, in the order of the code.
+fn seen(files: &[(&str, &str)]) -> Vec<String> {
+    let add = |check: zeroday::Check, (path, text): &(&str, &str)| check.file(path, text);
+    let findings = files.iter().fold(check(See), add).run();
+    findings.iter().map(|f| f.message().to_owned()).collect()
+}
+
+/// A rule has to know whether nobody knows what a value can do.
+#[test]
+fn some_types_stand_for_an_unknown_one() {
+    let types = seen(&[(
+        "src/lib.rs",
+        "struct Own; fn f(own: Own, text: String) {
+            std::sync::Arc::new(make()).see();
+            Box::new(own).see();
+            lib::Shared::new(make()).see();
+            lib::Client::new(\"a\").see();
+            Some(make()).see();
+            None.see();
+            std::path::PathBuf::from(make()).see();
+            make().see();
+        }",
+    )]);
+    assert_eq!(
+        types,
+        [
+            "- or std::sync::Arc<unknown>",
+            "Box<my_app::Own>",
+            "- or lib::Shared",
+            "lib::Client",
+            "Option<unknown>",
+            "- or Option<unknown>",
+            "std::path::PathBuf",
+            "-",
+        ]
+    );
+}
+
+/// The question that made somebody ask for this: which code goes through a list of users?
+#[test]
+fn lists_have_the_type_of_what_is_in_them() {
+    let model = "pub struct User { pub id: i64 } pub const ALL: [User; 1] = [User { id: 1 }];";
+    let user = "use crate::model::{ALL, User};
+        async fn f(users: &[User], ids: [u64; 2]) {
+            for user in users { user.see(); }
+            for (index, user) in users.iter().enumerate() { user.see(); index.see(); }
+            for user in &ALL { user.see(); }
+            users.chunks(10).for_each(|some| some.see());
+            ids.see();
+            b\"GET\".see();
+        }";
+    let types = seen(&[("src/lib.rs", user), ("src/model.rs", model)]);
+    assert_eq!(
+        types,
+        [
+            "my_app::model::User",
+            "my_app::model::User",
+            "usize",
+            "my_app::model::User",
+            "(list)<my_app::model::User>",
+            "(list)<u64>",
+            "(list)<u8>",
+        ]
+    );
+}
+
+/// A rule can ask for the type of a call without thinking of `async`, and can also tell a future
+/// that nobody waits for.
+#[test]
+fn a_rule_can_find_futures() {
+    struct NobodyWaits;
+
+    impl Plugin for NobodyWaits {
+        fn id(&self) -> &'static str {
+            "nobody-waits"
+        }
+
+        fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+            for call in cx.calls("crate::save") {
+                assert!(call.has_type("Result") && !call.has_type("Option"));
+                let is_dropped = call.parent().is_some_and(|it| it.type_of().is_none());
+                if is_dropped && call.type_of().is_some_and(|ty| ty.awaited().is_some()) {
+                    out.report(call, "nobody waits for this");
+                }
+            }
+        }
+    }
+
+    check(NobodyWaits)
+        .file(
+            "src/lib.rs",
+            "async fn save() -> Result<u8, Error> { Ok(1) }
+            async fn good() { save().await; }
+            async fn bad() { save(); }",
+        )
+        .finds(1);
+}
+
+/// Rust fills in each `_`, and an `impl` says what `Self::Row` is.
+#[test]
+fn types_that_nobody_writes_out() {
+    let types = seen(&[(
+        "src/lib.rs",
+        "struct User; struct Users;
+        impl Iterator for Users { type Item = User; fn next(&mut self) -> Option<Self::Item> { None } }
+        fn f(users: Users, names: Vec<String>) {
+            let all: Vec<_> = names.iter().map(|_| User).collect();
+            all[0].see();
+            for user in users { user.see(); }
+            let unclear: Vec<_> = make();
+            unclear.see();
+            unclear[0].see();
+        }",
+    )]);
+    assert_eq!(types, ["my_app::User", "my_app::User", "Vec<unknown>", "-"]);
+}
+
+/// Only a guard of the standard library must not be held while a task waits.
+#[test]
+fn a_rule_can_tell_the_guards_apart() {
+    let types = seen(&[(
+        "src/lib.rs",
+        "use std::sync::Mutex; use tokio::sync::RwLock;
+        struct State { count: Mutex<u8>, names: RwLock<Vec<String>> }
+        async fn f(state: std::sync::Arc<State>) {
+            state.count.lock().unwrap().see();
+            state.names.read().await.see();
+            for name in state.names.write().await.iter() { name.see(); }
+        }",
+    )]);
+    let expected = [
+        "std::sync::MutexGuard<u8>",
+        "tokio::sync::RwLockReadGuard<Vec<String>>",
+        "String",
+    ];
+    assert_eq!(types, expected);
+}

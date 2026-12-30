@@ -469,7 +469,8 @@ impl<'a> Work<'a> {
                         ..place
                     };
                     // Without the type of `x` in `x.save(y)`, that of `y` can still say more.
-                    let fits = |to: &&Place| call.is_sure || matcher.fields.fits(project, at, **to);
+                    let fits =
+                        |to: &&Place| call.is_sure() || matcher.fields.fits(project, at, **to);
                     let to = call.functions.iter().filter(fits);
                     let to = to.filter_map(|to| numbers.get(to).copied());
                     (call.node, to.collect::<Vec<usize>>())

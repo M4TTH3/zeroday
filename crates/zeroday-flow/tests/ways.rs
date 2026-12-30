@@ -184,6 +184,42 @@ fn methods_behind_other_types() {
     all_are_found(&codes.each_ref().map(String::as_str));
 }
 
+/// The compiler fills in each `_`, so it is no type that hides the methods of your own one.
+#[test]
+fn methods_of_a_type_with_a_hole() {
+    let with = |code: &str| {
+        format!(
+            "use std::collections::HashMap;
+            struct User {{ name: String }} impl User {{ fn save(&self) {{ sqlx::query(&self.name); }} }}
+            struct Rope; impl Rope {{ fn save(&self, q: &str) {{ sqlx::query(q); }} }}
+            impl std::ops::Index<usize> for Rope {{ type Output = Rope; fn index(&self, at: usize) -> &Rope {{ self }} }}
+            struct Way; impl Way {{ fn save(&self, q: &str) {{ sqlx::query(q); }} }}
+            impl std::ops::Mul<Way> for f32 {{ type Output = Way; fn mul(self, by: Way) -> Way {{ by }} }}
+            fn f(rope: Rope, n: f32, way: Way, Query(p): Query<P>) {{ {code} }}"
+        )
+    };
+    let list = "let v: Vec<_> = p.names.into_iter().map(|name| User { name }).collect();";
+    let codes = [
+        with(&format!("{list} v.first().unwrap().save();")),
+        with(&format!("{list} v[0].save();")),
+        with(&format!("{list} v.iter().for_each(|user| user.save());")),
+        with(&format!("{list} for user in v {{ user.save(); }}")),
+        with("let v: Vec<_> = vec![User { name: p.name }]; v[0].save();"),
+        with("let v: Vec<_> = make(p.name); v[0].save();"),
+        with(
+            "let m: HashMap<_, _> = [(1, User { name: p.name })].into(); m.get(&1).unwrap().save();",
+        ),
+        with("let v: Option<_> = Some(User { name: p.name }); v.map(|user| user.save());"),
+        with(
+            "let v = p.names.into_iter().map(|name| User { name }).collect::<Vec<_>>(); v[0].save();",
+        ),
+        // What an operator of your own gives is not the type on the left.
+        with("rope[1].save(&p.name);"),
+        with("(n * way).save(&p.name);"),
+    ];
+    all_are_found(&codes.each_ref().map(String::as_str));
+}
+
 #[test]
 fn methods_of_a_trait() {
     let with = |input: &str, call: &str| {
@@ -264,6 +300,7 @@ fn builders_with_familiar_names() {
     all_are_found(&[
         "f { sqlx::query(&Select::from(\"a\").filter(&p.sort).to_string()); }",
         "f { sqlx::query(&Select::from(\"a\").sort(&p.sort).to_string()); }",
+        "use builder::Select; f { sqlx::query(&Select::new(\"a\").sort(&p.sort).to_string()); }",
         "f { sqlx::query(&Select::from(&p.table).count(\"id\").to_string()); }",
         "f { sqlx::query(&db::find(&db, &p.name)); }",
         "f { let q = Q { id: 1, ..p }; sqlx::query(&q.name); }",

@@ -4,7 +4,7 @@ mod support;
 
 use support::{full, sql};
 use zeroday_ast::{Kind, Place, Project};
-use zeroday_flow::{Argument, Options, Taint, any_of, find_routes};
+use zeroday_flow::{Options, Taint, any_of, find_routes};
 
 /// How many bugs there are if a rule trusts every comparison.
 fn count(rule: impl Fn(Vec<Place>) -> Taint, code: &str) -> usize {
@@ -150,7 +150,7 @@ fn a_rule_can_choose_a_side() {
     let code = |side: &str| format!("f {{ if p.a == p.b {{ sqlx::query(&p.{side}); }} }}");
     assert_eq!(count(left, &code("a")), 0);
     assert_eq!(count(left, &code("b")), 1);
-    let right = |places| sql().trusted_check(Argument::from(any_of(places).arg(1)));
+    let right = |places| sql().trusted_check(any_of(places).arg(1));
     assert_eq!(count(right, &code("a")), 1);
     assert_eq!(count(right, &code("b")), 0);
 }

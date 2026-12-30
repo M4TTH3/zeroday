@@ -9,8 +9,11 @@
 mod calls;
 mod circles;
 mod condition;
+mod derefs;
+mod derived;
 mod ends;
 mod exports;
+mod for_others;
 mod format;
 mod hidden;
 mod kind;
@@ -18,19 +21,26 @@ mod known;
 mod life;
 mod modules;
 mod names;
+mod needs;
 mod order;
 mod passed_on;
+mod passing_macros;
 mod project;
 mod reach;
+mod std_methods;
 mod std_names;
 mod std_types;
 mod tree;
+mod ty;
 mod types;
 mod unseen;
 mod uses;
 
-pub use calls::{Calls, Guess, Leads, MAX_TARGETS, Targets, is_text_or_list};
+pub use calls::{
+    Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, is_text_or_list,
+};
 pub use circles::{Circles, Use};
+pub use condition::{Ask, Choice, Condition, ConditionId};
 pub use ends::{ExitKind, ends, macro_name};
 pub use format::{FormatPart, holes};
 pub use hidden::Hidden;
@@ -41,5 +51,6 @@ pub use modules::{Package, clean_path};
 pub use names::{Meaning, Names, VariableId};
 pub use order::{After, Before, Order};
 pub use project::{File, FileId, Place, Project};
-pub use tree::{Choice, Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
-pub use types::{TUPLE, Type, UNKNOWN_ERROR};
+pub use std_types::keeps_the_value;
+pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
+pub use ty::{FUTURE, LIST, TUPLE, Type, UNKNOWN_ERROR};

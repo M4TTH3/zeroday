@@ -570,6 +570,9 @@ mod tests {
             "struct S; impl S { fn push(&mut self, n: usize) { Vec::with_capacity(n); } }
                 fn f(r: R, s: &mut S) { s.push(r.read_u32()? as usize); }",
             "fn f(b: &[u8]) { let n = b.try_into().map(u32::from_be_bytes)?; Vec::with_capacity(n as usize); }",
+            // Nobody knows what these stand for, so they can be a list.
+            "fn f(r: R) { let n = r.read_u32()?; let mut v = Box::new(make()); v.resize(n as usize, 0); }",
+            "fn f(r: R) { let n = r.read_u32()?; let mut v = lib::Buffer::new(make()); v.resize(n as usize, 0); }",
         ] {
             finds(code, 1);
         }

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::Kind;
+use crate::condition::Conditions;
 
 /// The number of a node in its [`Tree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,6 +17,12 @@ pub struct Span {
 }
 
 impl Span {
+    /// More than any code in a file can take up.
+    pub const WHOLE_FILE: Span = Span {
+        start: 0,
+        end: u32::MAX,
+    };
+
     /// Whether another span lies fully inside this one.
     pub fn contains(self, other: Span) -> bool {
         self.start <= other.start && other.end <= self.end
@@ -98,20 +105,8 @@ pub struct Tree {
     comments: Vec<Span>,
     bodies: Vec<Span>,
     tests: Vec<Span>,
-    choices: Vec<Choice>,
+    pub(crate) conditions: Conditions,
     unread: Vec<Unread>,
-}
-
-/// A piece of code that is only compiled if a condition holds, which a macro such as `cfg_if!`
-/// has. An attribute such as `#[cfg(unix)]` is a child of its code.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Choice {
-    /// The code it is about.
-    pub code: Span,
-    /// The condition, such as `unix`.
-    pub condition: Span,
-    /// What the condition has to be. It is `false` for what comes after an `else`.
-    pub is: bool,
 }
 
 impl Tree {
@@ -138,30 +133,6 @@ impl Tree {
     /// Children that the kind has no place for, such as attributes.
     pub fn extra(&self, id: NodeId) -> &[NodeId] {
         &self.extras[self.node(id).extra as usize]
-    }
-
-    /// Whether it has an attribute such as `#[cfg(unix)]`, so that it is not
-    /// always compiled.
-    pub fn is_conditional(&self, id: NodeId) -> bool {
-        self.extra(id).iter().any(|&extra| self.is_condition(extra))
-    }
-
-    /// Whether this is an attribute such as `#[cfg(unix)]`.
-    pub(crate) fn is_condition(&self, id: NodeId) -> bool {
-        let text = |id: NodeId| self.text(self.node(id).span);
-        match self.kind(id) {
-            Kind::Attribute { path, .. } => match text(*path) {
-                "cfg" => true,
-                "cfg_attr" => text(id).contains("cfg("),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    /// The code that a macro such as `cfg_if!` chooses.
-    pub fn choices(&self) -> &[Choice] {
-        &self.choices
     }
 
     /// The words in front of a definition.
@@ -472,7 +443,7 @@ pub struct TreeBuilder {
     comments: Vec<Span>,
     bodies: Vec<Span>,
     tests: Vec<Span>,
-    choices: Vec<Choice>,
+    pub(crate) conditions: Conditions,
     unread: Vec<Unread>,
 }
 
@@ -553,11 +524,6 @@ impl TreeBuilder {
         self.tests.push(span);
     }
 
-    /// Notes code that a macro such as `cfg_if!` chooses.
-    pub fn choice(&mut self, choice: Choice) {
-        self.choices.push(choice);
-    }
-
     /// Notes a part that could not be fully read.
     pub fn mark_unread(&mut self, unread: Unread) {
         self.unread.push(unread);
@@ -586,6 +552,7 @@ impl TreeBuilder {
         self.tests
             .sort_by_key(|test| (test.start, std::cmp::Reverse(test.end)));
         self.tests.dedup_by(|test, before| before.contains(*test));
+        self.conditions.finish();
         let line_starts = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(at, _)| at as u32 + 1))
             .collect();
@@ -601,7 +568,7 @@ impl TreeBuilder {
             comments: self.comments,
             bodies: self.bodies,
             tests: self.tests,
-            choices: self.choices,
+            conditions: self.conditions,
             unread: self.unread,
         }
     }

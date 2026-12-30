@@ -67,7 +67,7 @@ impl Graph {
             },
             |_| Guess::Nothing,
         );
-        let calls = calls.filter(|call| call.is_sure && call.functions.iter().all(gives_new));
+        let calls = calls.filter(|call| call.is_sure() && call.functions.iter().all(gives_new));
         let mut builder = Builder {
             gives_new: calls.map(|call| call.node).collect(),
             about,

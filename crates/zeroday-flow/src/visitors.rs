@@ -89,10 +89,7 @@ impl Visitors {
         };
         // A database connection holds nothing from the visitor.
         let holds_text = |name: &&String| {
-            let ty = Type {
-                name: (*name).clone(),
-                args: Vec::new(),
-            };
+            let ty = Type::new(*name, Vec::new());
             !library::is_harmless(project, &ty, true)
         };
         for &node in file.names.impls() {
@@ -128,14 +125,7 @@ impl Visitors {
             }
         }
         for &node in file.names.definitions() {
-            let is_derived = |&&extra: &&NodeId| {
-                matches!(tree.kind(extra), Kind::Attribute { .. })
-                    && tree.text(tree.node(extra).span).contains("derive")
-                    && tree.inside(extra).any(reads)
-            };
-            if matches!(tree.kind(node), Kind::TypeDef { .. })
-                && tree.extra(node).iter().any(|extra| is_derived(&extra))
-            {
+            if tree.derives(node, library::reads_a_request) {
                 let names = file.names.globals(tree.name_node(node)).iter();
                 let names = names.filter(holds_text);
                 self.types.extend(names.map(|name| (name.clone(), None)));

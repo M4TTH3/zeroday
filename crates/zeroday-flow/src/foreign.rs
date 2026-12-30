@@ -1,7 +1,7 @@
 //! Tells which values are made by another package, so that their methods are not
 //! the project's own.
 
-use zeroday_ast::{Guess, Kind, NodeId, Place, Project, TUPLE, Type, is_text_or_list};
+use zeroday_ast::{Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, is_text_or_list};
 
 use crate::library;
 
@@ -121,7 +121,11 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 *receiver
             }
             // A tuple or an array only has the methods that a trait adds to it.
-            Kind::List { .. } if is_direct => return Some(Foreign::Type(TUPLE.to_owned())),
+            Kind::List { .. } if is_direct => {
+                let is_tuple = file.tree.text(file.tree.node(node).span).starts_with('(');
+                let name = if is_tuple { TUPLE } else { LIST };
+                return Some(Foreign::Type(name.to_owned()));
+            }
             Kind::Call { .. } => {
                 return made_by_a_call(project, Place { node, ..value }, is_direct, is_built);
             }

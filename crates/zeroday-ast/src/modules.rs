@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::names::MAX_LENGTH;
+use crate::project::{FileId, Place};
 use crate::{Kind, Literal, NodeId, Span, Tree};
 
 /// A Rust package in the project.
@@ -54,9 +55,28 @@ pub struct Home {
     pub is_conditional: bool,
     /// Whether the module is in several files, because of an `include!`.
     pub is_in_parts: bool,
-    /// The lines such as `mod name;` that lead to it, each with the number of its file. There
-    /// are several ways after `#[cfg(a)] mod name; #[cfg(b)] mod name;`.
-    pub ways: Vec<Vec<(usize, NodeId)>>,
+}
+
+/// How a file becomes a part of its project.
+#[derive(Clone, Debug, Default)]
+pub struct Above {
+    /// Whether it needs no other file, because a program or library starts there. We also say
+    /// so if no line leads to it.
+    pub is_start: bool,
+    /// The lines that lead to it. After `#[cfg(a)] mod name; #[cfg(b)] mod name;` there are
+    /// two.
+    pub lines: Vec<Line>,
+}
+
+/// A line such as `mod name;` that leads to another file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Line {
+    /// The line. With `#[cfg_attr(unix, path = "unix.rs")]`, the path in there leads to
+    /// `unix.rs`.
+    pub at: Place,
+    /// Other paths such as that `"unix.rs"`. Without a condition, this is the file only if
+    /// nobody needs those.
+    pub unless: Vec<NodeId>,
 }
 
 /// Where all files belong.
@@ -64,11 +84,23 @@ pub struct Homes {
     /// At least one for each file, in the same order. A library and a program
     /// can both use a file, for example.
     pub homes: Vec<Vec<Home>>,
+    /// What leads to each file, in the same order.
+    pub above: Vec<Above>,
     /// Every `mod name;` without a file, as the number of the file it is in and
     /// the place there.
     pub missing: Vec<(usize, Span)>,
     /// Files that are in so many modules that we did not look at all of them.
     pub in_too_many: Vec<usize>,
+}
+
+/// The packages in the folders above a file, from the inside out.
+fn packages_of(path: &str, folders: &HashMap<&str, usize>) -> Vec<usize> {
+    let above = std::iter::successors(Some(folder_of(path)), |folder| {
+        (!folder.is_empty()).then(|| folder_of(folder))
+    });
+    above
+        .filter_map(|folder| folders.get(folder).copied())
+        .collect()
 }
 
 /// Works out where all files belong.
@@ -78,6 +110,7 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
         files,
         numbers: paths.zip(0..).collect(),
         homes: vec![Vec::new(); files.len()],
+        above: vec![Above::default(); files.len()],
         missing: Vec::new(),
         in_too_many: Vec::new(),
     };
@@ -86,16 +119,7 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
         .map(|package| package.folder.as_str())
         .zip(0..)
         .collect();
-    // The packages in the folders above a file, from the inside out.
-    let packages_of = |path: &str| -> Vec<usize> {
-        let above = std::iter::successors(Some(folder_of(path)), |folder| {
-            (!folder.is_empty()).then(|| folder_of(folder))
-        });
-        above
-            .filter_map(|folder| folders.get(folder).copied())
-            .collect()
-    };
-    let own = files.iter().map(|(path, _)| packages_of(path));
+    let own = files.iter().map(|(path, _)| packages_of(path, &folders));
     let own: Vec<Vec<usize>> = own.collect();
     let describe = |number: Option<usize>| match number {
         Some(number) => (
@@ -145,9 +169,11 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
         let (name, _) = describe(package);
         let is_alone = start.name == MAIN && !with_library.contains(&package);
         let home = Home::of_start(&start, is_alone, name, package);
+        finder.above[file].is_start = true;
         finder.follow(file, home, folder_of(&files[file].0).to_owned());
     }
 
+    let above = finder.take_above();
     // No `mod` leads to the rest, so their path has to do.
     let homes = finder.homes.into_iter().zip(files).zip(own);
     let homes = homes.map(|((mut homes, (path, _)), package)| {
@@ -168,6 +194,7 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
     finder.in_too_many.dedup();
     Homes {
         homes: homes.collect(),
+        above,
         missing: finder.missing,
         in_too_many: finder.in_too_many,
     }
@@ -236,7 +263,6 @@ impl Home {
             package,
             is_conditional: false,
             is_in_parts: false,
-            ways: vec![Vec::new()],
         }
     }
 
@@ -266,7 +292,6 @@ impl Home {
             package,
             is_conditional: false,
             is_in_parts: false,
-            ways: vec![Vec::new()],
         }
     }
 }
@@ -275,6 +300,7 @@ struct Finder<'a> {
     files: &'a [(String, Tree)],
     numbers: HashMap<&'a str, usize>,
     homes: Vec<Vec<Home>>,
+    above: Vec<Above>,
     missing: Vec<(usize, Span)>,
     in_too_many: Vec<usize>,
 }
@@ -288,27 +314,36 @@ const MAX_AGAIN: usize = 2_000_000;
 const MAX_HOMES: usize = 200;
 
 impl Finder<'_> {
+    /// What leads to each file, after all of them were followed.
+    fn take_above(&mut self) -> Vec<Above> {
+        let mut all = std::mem::take(&mut self.above);
+        for (above, homes) in all.iter_mut().zip(&self.homes) {
+            above.is_start |= homes.is_empty();
+            // A file can be looked at again as another module.
+            above.lines.sort_unstable();
+            above.lines.dedup();
+        }
+        all
+    }
+
     /// Gives a file its home, and all files it leads to. `folder` is where the
     /// files of its modules are.
     fn follow(&mut self, file: usize, home: Home, folder: String) {
         let mut todo = vec![(file, home, folder)];
-        while let Some((file, home, folder)) = todo.pop() {
+        while let Some((file, mut home, folder)) = todo.pop() {
             let known = &mut self.homes[file];
-            let same = known.iter().position(|one| one.module == home.module);
-            match same {
-                // Code is real if anybody uses it outside of tests.
-                Some(same) if known[same].is_test && !home.is_test => {
-                    known.remove(same);
-                }
-                Some(same) => {
-                    known[same].is_conditional &= home.is_conditional;
-                    known[same].is_in_parts |= home.is_in_parts;
-                    if known[same].ways.len() < MAX_HOMES {
-                        known[same].ways.extend(home.ways);
-                    }
+            if let Some(same) = known.iter().position(|one| one.module == home.module) {
+                let old = &mut known[same];
+                // Code is real if anybody uses it outside of tests, and always there if one way
+                // to it is. Then that also counts for the files that it leads to.
+                let is_better =
+                    (home.is_test, home.is_conditional) < (old.is_test, old.is_conditional);
+                old.is_in_parts |= home.is_in_parts;
+                if !is_better {
                     continue;
                 }
-                None => {}
+                home.is_in_parts = old.is_in_parts;
+                known.remove(same);
             }
             let (path, tree) = &self.files[file];
             // Files that lead to each other would go on forever.
@@ -326,31 +361,37 @@ impl Finder<'_> {
                     continue;
                 };
                 let mut was_found = false;
-                for (path, folder) in &target.places {
-                    let Some(&next) = self.numbers.get(path.as_str()) else {
+                for goal in &target.goals {
+                    let Some(&next) = self.numbers.get(goal.path.as_str()) else {
                         continue;
                     };
                     was_found = true;
                     if target.is_part {
                         self.homes[file][number].is_in_parts = true;
                     }
-                    let mut ways = home.ways.clone();
-                    ways.iter_mut().for_each(|way| way.push((file, id)));
+                    let line = Line {
+                        at: Place {
+                            file: FileId::new(file),
+                            node: goal.line,
+                        },
+                        unless: goal.unless.clone(),
+                    };
+                    let is_sure = line.is_sure(tree);
+                    self.above[next].lines.push(line);
                     let home = Home {
-                        ways,
                         module: match target.name.is_empty() {
                             true => home.module.clone(),
                             false => format!("{}::{}", home.module, target.name),
                         },
                         is_test: home.is_test || tree.is_test(id),
-                        is_conditional: home.is_conditional || target.is_conditional,
+                        is_conditional: home.is_conditional || !is_sure,
                         is_in_parts: target.is_part,
                         ..home.clone()
                     };
-                    todo.push((next, home, folder.clone()));
+                    todo.push((next, home, goal.folder.clone()));
                 }
                 // Other files are listed already.
-                let is_rust = target.places.iter().any(|(path, _)| path.ends_with(".rs"));
+                let is_rust = target.goals.iter().any(|goal| goal.path.ends_with(".rs"));
                 if !was_found && is_rust {
                     self.missing.push((file, tree.node(id).span));
                 }
@@ -363,11 +404,20 @@ impl Finder<'_> {
 struct Target {
     /// With the modules around it in the same file.
     name: String,
-    /// Where the file can be, each with the folder for the modules in it.
-    places: Vec<(String, String)>,
+    /// Where the file can be.
+    goals: Vec<Goal>,
     /// Whether the file is a part of this module, and not one of its own.
     is_part: bool,
-    is_conditional: bool,
+}
+
+/// A place where the file of a `mod name;` can be.
+struct Goal {
+    path: String,
+    /// The folder for the modules in it.
+    folder: String,
+    /// See [`Line`].
+    line: NodeId,
+    unless: Vec<NodeId>,
 }
 
 impl Target {
@@ -392,12 +442,6 @@ impl Target {
             }
         }
         around.reverse();
-        let is_conditional = std::iter::once(id)
-            .chain(around.iter().map(|&(outer, _)| outer))
-            .any(|id| {
-                let mut extras = tree.extra(id).iter();
-                extras.any(|&extra| tree.text(tree.node(extra).span).contains("cfg"))
-            });
         let names: Vec<&str> = around.iter().map(|(_, name)| *name).chain(name).collect();
         let Some(name) = name else {
             let Kind::Macro { args, .. } = tree.kind(id) else {
@@ -407,9 +451,13 @@ impl Target {
             let path = clean_path(&format!("{beside}/{}", given_text(tree, arg)?))?;
             return Some(Target {
                 name: names.join("::"),
-                places: vec![(path, folder.to_owned())],
+                goals: vec![Goal {
+                    path,
+                    folder: folder.to_owned(),
+                    line: id,
+                    unless: Vec::new(),
+                }],
                 is_part: true,
-                is_conditional,
             });
         };
 
@@ -422,25 +470,39 @@ impl Target {
             };
             given_from.clone_from(&folder);
         }
-        let given = GivenPaths::of(tree, id);
-        let mut places = Vec::new();
-        for path in given.always.iter().chain(&given.sometimes) {
-            if let Some(path) = clean_path(&format!("{given_from}/{path}")) {
-                let folder = folder_of(&path).to_owned();
-                places.push((path, folder));
-            }
+        let GivenPaths { always, sometimes } = GivenPaths::of(tree, id);
+        let unless: Vec<NodeId> = sometimes.iter().map(|(_, line)| *line).collect();
+        let given = |path: &str, line, unless| {
+            let path = clean_path(&format!("{given_from}/{path}"))?;
+            let folder = folder_of(&path).to_owned();
+            Some(Goal {
+                path,
+                folder,
+                line,
+                unless,
+            })
+        };
+        let mut goals = Vec::new();
+        for (path, line) in &sometimes {
+            goals.extend(given(path, *line, Vec::new()));
         }
-        if given.always.is_none() {
+        if let Some(path) = always {
+            goals.extend(given(&path, id, unless));
+        } else {
             let own_folder = clean_path(&format!("{folder}/{name}"))?;
             for path in [format!("{own_folder}.rs"), format!("{own_folder}/mod.rs")] {
-                places.push((path, own_folder.clone()));
+                goals.push(Goal {
+                    path,
+                    folder: own_folder.clone(),
+                    line: id,
+                    unless: unless.clone(),
+                });
             }
         }
         Some(Target {
             name: names.join("::"),
-            places,
+            goals,
             is_part: false,
-            is_conditional,
         })
     }
 }
@@ -449,7 +511,8 @@ impl Target {
 #[derive(Default)]
 struct GivenPaths {
     always: Option<String>,
-    sometimes: Vec<String>,
+    /// Each with its place, which has a condition.
+    sometimes: Vec<(String, NodeId)>,
 }
 
 impl GivenPaths {
@@ -464,7 +527,9 @@ impl GivenPaths {
                 "path" => given.always = args.first().and_then(|&arg| text(arg)),
                 "cfg_attr" => {
                     let paths = args.iter().filter_map(|&arg| match tree.kind(arg) {
-                        Kind::Named { name, value } if tree.text(*name) == "path" => text(*value),
+                        Kind::Named { name, value } if tree.text(*name) == "path" => {
+                            Some((text(*value)?, *value))
+                        }
                         _ => None,
                     });
                     given.sometimes.extend(paths);
@@ -546,7 +611,6 @@ mod tests {
                 package: None,
                 is_conditional: false,
                 is_in_parts: false,
-                ways: vec![Vec::new()],
             };
             assert_eq!(Home::by_path(path, "app", None), expected, "{path}");
         }

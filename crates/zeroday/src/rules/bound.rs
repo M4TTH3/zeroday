@@ -25,6 +25,10 @@ use zeroday_sdk::{Code, Findings, Kind, Plugin, ProjectCx};
 /// - a field with a `T::Item`, and an `impl` in a `macro_rules`.
 pub struct SendWithoutBound;
 
+/// What a `#[derive(..)]` can have so that anybody can make a value. The last two are from
+/// libraries.
+const DEFAULTS: &[&str] = &["Default", "DefaultNoBound", "SmartDefault"];
+
 /// The traits of std that say nothing about threads, without operators such as `Add`.
 const SAYS_NOTHING: &[&str] = &[
     "Allocator",
@@ -344,8 +348,7 @@ impl<'a> Types<'a> {
         let makers = self.makers(of, number);
         let open = makers.iter().filter(|one| self.is_open(**one, promise));
         let mut open = open.peekable();
-        let mut derives = of.attributes().into_iter();
-        let is_default = derives.any(|one| one.text().contains("Default"));
+        let is_default = DEFAULTS.iter().any(|name| of.derives(name));
         if !makers.is_empty() && open.peek().is_none() && !is_default {
             return None;
         }

@@ -5,7 +5,8 @@ mod support;
 use support::run;
 use zeroday::check;
 use zeroday::sdk::{
-    Code, Example, FileCx, Finding, Findings, Kind, Plugin, ProjectCx, Route, Taint, TextHit,
+    Certainty, Code, Example, FileCx, Finding, Findings, Kind, Plugin, ProjectCx, Route, Taint,
+    TextHit,
 };
 
 /// Everything that `find` gives for `src/lib.rs`, as text.
@@ -304,6 +305,143 @@ fn a_function_knows_who_calls_it() {
     assert_eq!(sure, ["a.go()"]);
     assert_eq!(possible, ["a.go()", "t.go()", "x.go()"]);
     assert_eq!(callers("fn lonely() { x(); }", "lonely"), [[""; 0]; 2]);
+}
+
+/// A rule that reports each possible caller would be wrong about every map and channel.
+#[test]
+fn a_method_of_a_library_is_no_caller() {
+    let own = "use std::collections::HashMap; use std::ops::Deref; use std::path::Path;
+        use tokio::sync::oneshot::Sender;
+        trait Storage { fn get(&self, key: &str); }
+        impl<T: AsRef<Path>> Storage for T { fn get(&self, key: &str) {} }
+        struct Mail { tx: Option<Sender<u8>> } impl Mail { fn send(&self, x: u8) {} }
+        struct Bits(Vec<bool>); struct Page; impl Page { fn len(&self) {} }
+        impl Deref for Bits { type Target = [bool]; }";
+    for (code, to, expected) in [
+        (
+            "fn f(map: HashMap<String, u8>) { map.get(x); }",
+            "get",
+            &[][..],
+        ),
+        ("fn f(dir: &Path) { dir.get(x); }", "get", &["dir.get(x)"]),
+        (
+            "fn f(mail: Mail) { mail.tx.take().unwrap().send(1); }",
+            "send",
+            &[],
+        ),
+        (
+            "fn f(mail: Mail) { if let Some(tx) = mail.tx { tx.send(1); } }",
+            "send",
+            &[],
+        ),
+        (
+            "fn f(mail: Mail) { mail.send(1); }",
+            "send",
+            &["mail.send(1)"],
+        ),
+        ("fn f(bits: Bits) { bits.len(); }", "len", &[]),
+        (
+            "fn f() { let bits = make(); bits.len(); }",
+            "len",
+            &["bits.len()"],
+        ),
+    ] {
+        let [_, possible] = callers(&format!("{own} {code}"), to);
+        assert_eq!(possible, expected, "{code}");
+    }
+}
+
+/// Every function that the last call of `f` can go to, and how sure that is.
+fn targets(code: &str) -> Vec<String> {
+    let findings = run(&[("src/lib.rs", code)], |cx, out| {
+        let calls =
+            cx.find(|code| matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. }));
+        let is_in_f = |call: &Code| call.function().is_some_and(|f| f.name() == "f");
+        let call = calls.into_iter().rfind(is_in_f).unwrap();
+        for function in cx.project().possible_targets(call) {
+            let how = call.goes_to(function).unwrap();
+            assert_eq!(how == Certainty::Sure, call.targets().contains(&function));
+            assert!(cx.project().possible_callers(function).contains(&call));
+            out.report(function, format!("{how:?}"));
+        }
+        let others = cx.functions().into_iter();
+        let mut others =
+            others.filter(|other| !cx.project().possible_targets(call).contains(other));
+        assert!(others.all(|other| call.goes_to(other).is_none()));
+    });
+    let shown = |f: &Finding| format!("{} line {}", f.message(), f.line());
+    findings.iter().map(shown).collect()
+}
+
+#[test]
+fn a_call_knows_where_it_can_go() {
+    let own = "trait Store: Read { fn save(&self); } trait Read { fn load(&self); }
+        struct A; impl Store for A { fn save(&self) {} } impl Read for A { fn load(&self) {} }
+        struct B; impl Store for B { fn save(&self) {} } impl Read for B { fn load(&self) {} }
+        struct C; impl C { fn save(&self) {} fn load(&self) {} }";
+    for (code, expected) in [
+        ("fn f(x: A) { x.save(); }", &["Sure line 2"][..]),
+        (
+            "fn f(x: &dyn Store) { x.save(); }",
+            &["OneOfFew line 2", "OneOfFew line 3"],
+        ),
+        (
+            "fn f(x: impl Store) { x.save(); }",
+            &["OneOfFew line 2", "OneOfFew line 3"],
+        ),
+        (
+            "fn f<S: Store>(x: Arc<S>) { x.load(); }",
+            &["OneOfFew line 2", "OneOfFew line 3"],
+        ),
+        (
+            "fn f() { let x = make(); x.save(); }",
+            &["SameName line 2", "SameName line 3", "SameName line 4"],
+        ),
+        ("fn f(x: Vec<u8>) { x.len(); }", &[]),
+    ] {
+        assert_eq!(targets(&format!("{own}\n{code}")), expected, "{code}");
+    }
+}
+
+/// Reports how many callers each function has, in the order of the code.
+struct CountCallers {
+    with_tests: bool,
+}
+
+impl Plugin for CountCallers {
+    fn id(&self) -> &'static str {
+        "count-callers"
+    }
+
+    fn include_tests(&self) -> bool {
+        self.with_tests
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let functions = cx.functions().into_iter();
+        let counts = functions.map(|function| {
+            let sure = cx.callers(function);
+            assert_eq!(sure, cx.possible_callers(function));
+            format!("{} {}", function.name(), sure.len())
+        });
+        let counts: Vec<String> = counts.collect();
+        out.report(cx.definitions_of("crate::save")[0], counts.join(", "));
+    }
+}
+
+/// What a test does is no use of a function in the program.
+#[test]
+fn a_caller_in_a_test_only_counts_for_test_code() {
+    let code =
+        "fn save() {} fn page() { save(); } fn help() {} #[test] fn works() { save(); help(); }
+        #[cfg(test)] mod tests { fn go() { super::save(); more(); } fn more() {} }";
+    for (with_tests, expected) in [
+        (false, "save 1, page 0, help 0, works 0, go 0, more 1"),
+        (true, "save 3, page 0, help 1, works 0, go 0, more 1"),
+    ] {
+        let found = check(CountCallers { with_tests }).file("src/lib.rs", code);
+        assert_eq!(found.run()[0].message(), expected);
+    }
 }
 
 /// Without this, a rule that asks everybody who calls a function could miss one.
@@ -742,4 +880,32 @@ mod the_check_itself {
         assert_eq!(name("[package]\nname = \"a-b\""), "a_b::f");
         assert_eq!(name("[workspace]"), "my_app::f");
     }
+}
+
+/// Asks for all functions and types again for each function, as a rule easily does.
+struct AsksAgain;
+
+impl Plugin for AsksAgain {
+    fn id(&self) -> &'static str {
+        "asks-again"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let count = cx.functions().into_iter().map(|function| {
+            let is_same = |other: &Code| *other == function;
+            let functions = cx.functions().iter().filter(|one| is_same(one)).count();
+            functions + cx.types().len()
+        });
+        let total: usize = count.sum();
+        out.report(cx.functions()[0], total.to_string());
+    }
+}
+
+#[test]
+fn functions_and_types_can_be_asked_for_again() {
+    let count = 2_000;
+    let one = |n| format!("fn f{n}(x: u8) {{ let y = x + {n}; save(y, y, y); }}\n");
+    let code = format!("struct A; {}", (0..count).map(one).collect::<String>());
+    let findings = check(AsksAgain).file("src/lib.rs", &code).run();
+    assert_eq!(findings[0].message(), (2 * count).to_string());
 }

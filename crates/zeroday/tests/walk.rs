@@ -1,0 +1,572 @@
+//! Checks the walks over calls, which rules use to find out what a function ends up doing and
+//! how somebody gets to some code.
+
+use zeroday::check;
+use zeroday::sdk::{Certainty, Code, Findings, Kind, Plugin, ProjectCx, Route};
+
+/// A rule made from a function.
+struct Rule<F>(F, bool);
+
+impl<F: Fn(&ProjectCx) -> Vec<String> + Send + Sync> Plugin for Rule<F> {
+    fn id(&self) -> &'static str {
+        "rule"
+    }
+
+    fn include_tests(&self) -> bool {
+        self.1
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let file = cx.files().next().unwrap();
+        out.report(file.code(), (self.0)(cx).join("\n"));
+    }
+}
+
+/// What a function finds in some code, one line for each.
+fn lines(
+    code: &str,
+    find: impl Fn(&ProjectCx) -> Vec<String> + Send + Sync + 'static,
+) -> Vec<String> {
+    let findings = check(Rule(find, false)).file("src/lib.rs", code).run();
+    findings[0].message().lines().map(str::to_owned).collect()
+}
+
+fn shown(way: &Route) -> String {
+    let steps = way.steps().iter().map(|step| step.text());
+    steps.collect::<Vec<_>>().join(" > ")
+}
+
+fn function<'a>(cx: &ProjectCx<'a>, name: &str) -> Code<'a> {
+    let mut functions = cx.functions().into_iter();
+    functions
+        .find(|one| one.name() == name && one.body().is_some())
+        .unwrap()
+}
+
+/// Whether this is a call or macro called `end`.
+fn is_end(code: Code) -> bool {
+    let is_call = matches!(
+        code.kind(),
+        Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. } | Kind::Path { .. }
+    );
+    is_call && code.name() == "end"
+}
+
+/// The ways from `f` to every `end`, without looking into `away(..)`.
+fn ways_with(code: &str, least: Certainty) -> Vec<String> {
+    lines(code, move |cx| {
+        let walk = cx
+            .walk()
+            .stop_at(|code| code.name() == "away")
+            .at_least(least);
+        let ways = walk.down_to(is_end);
+        let from = ways.from(function(cx, "f"));
+        let first = ways.first_from(function(cx, "f"));
+        let shortest = from.iter().map(|way| way.steps().len()).min();
+        assert_eq!(first.map(|way| way.steps().len()), shortest);
+        from.iter().map(shown).collect()
+    })
+}
+
+fn ways(code: &str) -> Vec<String> {
+    ways_with(code, Certainty::OneOfFew)
+}
+
+#[test]
+fn a_walk_goes_through_all_kinds_of_calls() {
+    for (code, expected) in [
+        ("fn f() { end(1); }", &["end(1)"][..]),
+        (
+            "fn f() { a(1); } fn a() { b(); } fn b() { end(2); }",
+            &["a(1) > b() > end(2)"],
+        ),
+        (
+            "fn f() { a(); b(); } fn a() { end(1); } fn b() { a(); }",
+            &["a() > end(1)", "b() > a() > end(1)"],
+        ),
+        // One that is passed on, and closures.
+        ("fn f() { x.map(a); } fn a() { end(1); }", &["a > end(1)"]),
+        ("fn f() { x.map(end); }", &["end"]),
+        (
+            "fn f() { x.map(|y| a(y)); } fn a() { end(1); }",
+            &["a(y) > end(1)"],
+        ),
+        ("fn f() { let go = || end(1); go(); }", &["end(1)"]),
+        (
+            "async fn f() { a().await; } async fn a() { async { end(1) }.await }",
+            &["a() > end(1)"],
+        ),
+        (
+            "fn f(x: A) { x.go(); } struct A; impl A { fn go(&self) { self.end(1); } }",
+            &["x.go() > self.end(1)"],
+        ),
+        (
+            "fn f() { A::go(); } struct A; impl A { fn go() { end(1); } }",
+            &["A::go() > end(1)"],
+        ),
+        // Both can run, but one place has one way.
+        (
+            "fn f() { a(); } #[cfg(unix)] fn a() { b(); } #[cfg(windows)] fn a() { end(1); } fn b() { end(2); }",
+            &["a() > end(1)"],
+        ),
+        (
+            "mod a { pub fn go() { end(1); } } use a::go as run; fn f() { run(); }",
+            &["run() > end(1)"],
+        ),
+        // Functions that call each other.
+        (
+            "fn f() { a(); } fn a() { f(); b(); } fn b() { a(); end(1); }",
+            &["a() > b() > end(1)"],
+        ),
+        ("fn f() { f(); }", &[]),
+        // A function in it only runs if somebody calls it.
+        ("fn f() { fn a() { end(1); } }", &[]),
+        ("fn f() { fn a() { end(1); } a(); }", &["a() > end(1)"]),
+        // The name alone runs nothing.
+        ("fn f() { use x::end; let end = 1; }", &[]),
+        ("fn f() { a(); } fn a() {} fn b() { end(1); }", &[]),
+    ] {
+        assert_eq!(ways(code), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_walk_goes_through_traits() {
+    let types = "trait Read { fn read(&self); } trait Store: Read { fn save(&self); fn all(&self) { end(3); } }
+        struct A; impl Store for A { fn save(&self) {} } impl Read for A { fn read(&self) { end(1); } }
+        struct B; impl Store for B { fn save(&self) { end(2); } } impl Read for B { fn read(&self) {} }";
+    for (code, expected) in [
+        (
+            "fn f(x: &dyn Store) { x.save(); }",
+            &["x.save() > end(2)"][..],
+        ),
+        ("fn f(x: impl Store) { x.save(); }", &["x.save() > end(2)"]),
+        (
+            "fn f<S: Store>(x: Arc<S>) { x.read(); }",
+            &["x.read() > end(1)"],
+        ),
+        (
+            "fn f(x: Box<dyn Store>) { x.all(); }",
+            &["x.all() > end(3)"],
+        ),
+        ("fn f(x: A) { x.save(); }", &[]),
+        ("fn f(x: A) { x.read(); }", &["x.read() > end(1)"]),
+        ("fn f() { let x = make(); x.save(); }", &[]),
+    ] {
+        assert_eq!(ways(&format!("{types} {code}")), expected, "{code}");
+    }
+    let unknown = format!("{types} fn f() {{ let x = make(); x.save(); }}");
+    assert_eq!(
+        ways_with(&unknown, Certainty::SameName),
+        ["x.save() > end(2)"]
+    );
+    let unsure = format!("{types} fn f(x: &dyn Store) {{ x.save(); }}");
+    assert_eq!(ways_with(&unsure, Certainty::Sure), [""; 0]);
+}
+
+#[test]
+fn a_walk_goes_through_own_macros() {
+    let macros =
+        "macro_rules! fail { ($x:expr) => { log($x) }; ($x:expr, $y:expr) => { crate::a($x, $y) } }
+        macro_rules! both { ($x:expr) => { fail!($x, 1); } } fn a() { other::end!(); }";
+    let way = "crate::a($x, $y) > other::end!()";
+    for (code, expected) in [
+        ("fn f() { other::end!(1); }", "other::end!(1)".to_owned()),
+        ("fn f() { fail!(1); }", format!("fail!(1) > {way}")),
+        (
+            "fn f() { both!(1); }",
+            format!("both!(1) > fail!($x, 1) > {way}"),
+        ),
+        (
+            "fn f() { crate::both!(1); }",
+            format!("crate::both!(1) > fail!($x, 1) > {way}"),
+        ),
+        // What goes into a macro runs where it is written.
+        (
+            "fn f() { println!(\"{}\", a()); }",
+            "a() > other::end!()".to_owned(),
+        ),
+        ("fn f() { log::fail!(1); }", String::new()),
+    ] {
+        let found = ways(&format!("{macros} {code}")).join("\n");
+        assert_eq!(found, expected, "{code}");
+    }
+}
+
+#[test]
+fn a_walk_stops_where_the_rule_says() {
+    let own = "fn save() { end(1); } fn log(x: u8) {}
+        fn away(work: Work) { work(); }
+        fn run(name: &str, work: Work) { log(1); away(work); }
+        fn twice(work: Work) { run(\"a\", move || work()); }
+        fn here(work: Work) { log(2); work(); }
+        fn some(work: Work) { if x { away(work) } else { work() } }
+        fn circle(work: Work) { circle(work) }
+        struct Pool; impl Pool { fn go(&self, work: Work) { away(work); } }";
+    let save = &["save() > end(1)"][..];
+    for (code, expected) in [
+        ("fn f() { away(|| save()); }", &[][..]),
+        ("fn f() { away(save); }", &[]),
+        ("fn f() { away(end); }", &[]),
+        ("fn f() { x::away(move || { let y = 1; save() }); }", &[]),
+        ("fn f() { away(|| end(2)); save(); }", save),
+        ("fn f() { a(); } fn a() { away(|| save()); }", &[]),
+        // These only give it to `away`.
+        ("fn f() { run(\"a\", || save()); }", &[]),
+        ("fn f() { run(\"a\", save); }", &[]),
+        ("fn f() { twice(|| save()); }", &[]),
+        ("fn f(pool: Pool) { pool.go(|| save()); }", &[]),
+        ("fn f() { let work = move || save(); away(work); }", &[]),
+        (
+            "fn f() { let work = async { save() }; x::away(work); }",
+            &[],
+        ),
+        (
+            "fn f() { let work = Box::new(|| save()); run(\"a\", work); }",
+            &[],
+        ),
+        ("fn f() { let work = save; away(Box::new(work)); }", &[]),
+        // The value is made here, and only given to it.
+        ("fn f() { run(save(), 1); }", save),
+        // These run it here, at least sometimes.
+        ("fn f() { here(|| save()); }", save),
+        ("fn f() { some(|| save()); }", save),
+        ("fn f() { let work = || save(); work(); }", save),
+        ("fn f() { let work = || save(); away(work); work(); }", save),
+        ("fn f() { x.unknown(|| save()); }", save),
+    ] {
+        assert_eq!(ways(&format!("{own} {code}")), expected, "{code}");
+    }
+    // It is asked for the code itself, so what is around it does not matter.
+    let code = "fn f() { away(|| { a(); away(|| a()); }); } fn a() { end(1); }";
+    let found = lines(code, |cx| {
+        let ways = cx
+            .walk()
+            .stop_at(|code| code.name() == "away")
+            .down_to(is_end);
+        let closures = cx.find(|code| matches!(code.kind(), Kind::Closure { .. }));
+        ways.from(closures[0]).iter().map(shown).collect()
+    });
+    assert_eq!(found, ["a() > end(1)"]);
+}
+
+/// The ways from the first loop.
+#[test]
+fn a_walk_can_start_in_a_part_of_a_function() {
+    for (code, expected) in [
+        (
+            "fn f() { a(); loop { a(); } end(2); }",
+            &["a() > end(1)"][..],
+        ),
+        ("fn f() { a(); loop { b(); } }", &[]),
+        (
+            "fn f() { let go = || a(); loop { go(); } }",
+            &["go > a() > end(1)"],
+        ),
+        (
+            "fn f() { let go = async { a() }; loop { run(go); } }",
+            &["go > a() > end(1)"],
+        ),
+        ("fn f() { let go = || a(); let x = 1; loop { x; } }", &[]),
+        ("fn f() { let go = || go(); loop { go(); } }", &[]),
+    ] {
+        let code = format!("{code} fn a() {{ end(1); }} fn b() {{}}");
+        let found = lines(&code, |cx| {
+            let ways = cx.walk().down_to(is_end);
+            let one = cx.find(|code| matches!(code.kind(), Kind::Loop { .. }))[0];
+            assert_eq!(ways.first_from(one).is_some(), !ways.from(one).is_empty());
+            ways.from(one).iter().map(shown).collect()
+        });
+        assert_eq!(found, expected, "{code}");
+    }
+}
+
+/// The ways up from the first `end`, to every `pub` function and every `async` block.
+fn up(code: &str) -> Vec<String> {
+    let mut found = lines(code, |cx| {
+        let end = cx.find(is_end)[0];
+        let is_start = |code: Code| code.is_public() || matches!(code.kind(), Kind::Async { .. });
+        let walk = cx.walk().stop_at(|code| code.name() == "away");
+        walk.up_from(end, is_start).iter().map(shown).collect()
+    });
+    found.sort();
+    found
+}
+
+#[test]
+fn a_walk_can_go_up() {
+    for (code, expected) in [
+        ("pub fn f() { end(1); }", &["end(1)"][..]),
+        (
+            "pub fn f() { a(); } fn a() { b(); } fn b() { end(1); }",
+            &["a() > b() > end(1)"],
+        ),
+        // Each start has one way, and nothing above it has another one.
+        (
+            "pub fn f() { a(1); a(2); } pub fn g() { a(3); } pub fn h() { f(); } fn a() { end(1); }",
+            &["a(1) > end(1)", "a(3) > end(1)"],
+        ),
+        (
+            "fn f() { x(async { a() }); } fn a() { end(1); }",
+            &["a() > end(1)"],
+        ),
+        (
+            "pub fn f() { x(async { a() }); } fn a() { end(1); }",
+            &["a() > end(1)"],
+        ),
+        ("pub fn f() { away(|| a()); } fn a() { end(1); }", &[]),
+        ("pub fn f() { a(); } fn a() { away(|| end(1)); }", &[]),
+        ("fn f() { a(); } fn a() { f(); end(1); }", &[]),
+        (
+            "macro_rules! stop { () => { end(1) } } pub fn f() { stop!(); }",
+            &["stop!() > end(1)"],
+        ),
+        (
+            "trait T { fn go(&self); } struct A; impl T for A { fn go(&self) { end(1); } }
+            pub fn f(x: &dyn T) { x.go(); } pub fn g(x: A) { x.go(); }",
+            &["x.go() > end(1)", "x.go() > end(1)"],
+        ),
+        ("#[test] pub fn f() { a(); } fn a() { end(1); }", &[]),
+    ] {
+        assert_eq!(up(code), expected, "{code}");
+    }
+    // A function is its own last step.
+    let found = lines("pub fn f() { a(); } fn a() {}", |cx| {
+        let ways = cx.walk().up_from(function(cx, "a"), Code::is_public);
+        ways.iter().map(shown).collect()
+    });
+    assert_eq!(found, ["a() > fn a() {}"]);
+}
+
+#[test]
+fn tests_are_left_out_unless_the_rule_wants_them() {
+    let code = "fn a() { end(1); } #[test] fn f() { a(); }";
+    let find = |cx: &ProjectCx| {
+        let ways = cx.walk().down_to(is_end);
+        let down = ways.from(function(cx, "f")).len();
+        let up = cx
+            .walk()
+            .up_from(cx.find(is_end)[0], |code| code.name() == "f");
+        vec![format!("{down} {}", up.len())]
+    };
+    for (with_tests, expected) in [(false, "0 0"), (true, "1 1")] {
+        let found = check(Rule(find, with_tests)).file("src/lib.rs", code).run();
+        assert_eq!(found[0].message(), expected);
+    }
+}
+
+#[test]
+fn a_macro_is_reached_too() {
+    let code = "fn page() { load(); } fn load() { sqlx::query!(\"a\"); }
+        macro_rules! fail { ($x:expr) => { tracing::error!($x) }; () => {} }
+        macro_rules! ask { () => { check() } } fn stop() { fail!(1); ask!(); } fn check() {}";
+    for (from, name, reaches, surely) in [
+        ("page", "sqlx::query", true, false),
+        ("page", "sqlx::query!", true, true),
+        ("page", "query", true, false),
+        ("page", "sqlx::other", false, false),
+        ("page", "load!", false, false),
+        ("page", "crate::load", true, true),
+        // The other rule of `fail` does nothing.
+        ("stop", "tracing::error!", true, false),
+        ("stop", "crate::check", true, true),
+    ] {
+        let found = lines(code, move |cx| {
+            let from = function(cx, from);
+            let found = (cx.reaches(from, name), cx.surely_reaches(from, name));
+            vec![format!("{found:?}")]
+        });
+        assert_eq!(found, [format!("{:?}", (reaches, surely))], "{from} {name}");
+    }
+}
+
+/// Written by somebody who wants us to be slow. A rule asks for each function.
+#[test]
+fn a_long_chain_of_calls_is_no_problem() {
+    let count = 3_000;
+    let chain = (0..count).map(|n| format!("fn f{n}() {{ f{}(|| go()); }}\n", n + 1));
+    let nested = format!(
+        "fn deep() {{ {} end(1) {} }}",
+        "a(|| ".repeat(50),
+        ")".repeat(50)
+    );
+    let wide = format!("fn wide() {{ {} }}", "f0(1); ".repeat(count));
+    let code = format!(
+        "{}fn f{count}() {{ end(1); }}\n{nested}\n{wide}",
+        chain.collect::<String>()
+    );
+    let found = lines(&code, |cx| {
+        let walk = cx.walk().stop_at(|code| code.name() == "away");
+        let ways = walk.down_to(is_end);
+        let lengths = cx
+            .functions()
+            .into_iter()
+            .map(|one| ways.first_from(one).map_or(0, |way| way.steps().len()));
+        vec![lengths.max().unwrap().to_string()]
+    });
+    assert_eq!(found, [(count + 2).to_string()]);
+}
+
+#[test]
+fn the_whole_project_is_not_read_for_each_file() {
+    struct EachFile;
+    impl Plugin for EachFile {
+        fn id(&self) -> &'static str {
+            "each-file"
+        }
+        fn check_file(&self, cx: &zeroday::sdk::FileCx, _: &mut Findings) {
+            cx.project().walk().down_to(is_end);
+        }
+    }
+    let run = || check(EachFile).file("src/lib.rs", "fn f() {}").run();
+    let error = std::panic::catch_unwind(run).unwrap_err();
+    let text = error.downcast_ref::<String>().unwrap();
+    assert!(
+        text.contains("call Walk::down_to in check_project"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_call_gives_something_for_each_input() {
+    let own =
+        "struct A; impl A { fn go(&self, x: u8, (y, z): (u8, u8)) {} fn new(x: u8) -> A { A } }
+        fn a(x: u8, y: u8) {} fn some(#[cfg(unix)] x: u8, y: u8) {}";
+    for (code, expected) in [
+        ("a(1, 2)", "x: u8 = 1, y: u8 = 2"),
+        ("a(b(3), 2)", "x: u8 = b(3), y: u8 = 2"),
+        ("A::new(1)", "x: u8 = 1"),
+        (
+            "A::new(1).go(2, (3, 4))",
+            "&self = A::new(1), x: u8 = 2, (y, z): (u8, u8) = (3, 4)",
+        ),
+        (
+            "A::go(&A, 2, t)",
+            "&self = &A, x: u8 = 2, (y, z): (u8, u8) = t",
+        ),
+        ("some(1, 2)", "x: u8 = 1, y: u8 = 2"),
+        ("some(1)", "y: u8 = 1"),
+        // These do not fit.
+        ("a(1)", ""),
+        ("list.map(a)", ""),
+    ] {
+        let code = format!("{own} fn f() {{ {code}; }}");
+        let found = lines(&code, |cx| {
+            let calls = function(cx, "f").inside();
+            // The others are inside of it.
+            let is_own = |code: &Code| !code.targets().is_empty() && code.parent().is_some();
+            let call = calls.filter(is_own).max_by_key(|call| call.text().len());
+            let call = call.unwrap();
+            let pairs = call.args_for(call.targets()[0]).into_iter();
+            let pairs = pairs.map(|(input, given)| format!("{} = {}", input.text(), given.text()));
+            vec![pairs.collect::<Vec<_>>().join(", ")]
+        });
+        assert_eq!(found.join(""), expected, "{code}");
+    }
+}
+
+/// Reports the way from each caller of `end`.
+struct EachWay(bool);
+
+impl Plugin for EachWay {
+    fn id(&self) -> &'static str {
+        "each-way"
+    }
+
+    fn include_tests(&self) -> bool {
+        self.0
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        for call in cx.find(|code| matches!(code.kind(), Kind::Call { .. })) {
+            let ends = call
+                .targets()
+                .into_iter()
+                .filter(|target| target.name() == "end");
+            for end in ends {
+                out.report_route(&Route::new([call, end]), "a way");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_route_through_a_test_is_left_out() {
+    let code = "fn end() {} fn f() { end(); }
+        #[test] fn g() { end(); }
+        #[cfg(test)] mod tests { fn h() { crate::end(); } }";
+    for (with_tests, expected) in [(false, 1), (true, 3)] {
+        let found = check(EachWay(with_tests)).file("src/lib.rs", code).run();
+        assert_eq!(found.len(), expected, "{with_tests}");
+    }
+}
+
+#[test]
+fn a_trait_can_reach_what_its_types_do() {
+    let own = "trait Store: Read { fn save(&self); } trait Read { fn load(&self); }
+        struct A; impl Store for A { fn save(&self) { sqlx::query(1); } }
+        impl Read for A { fn load(&self) { std::fs::read(1); } }
+        struct B; impl Store for B { fn save(&self) {} } impl Read for B { fn load(&self) {} }";
+    for (code, reaches, surely) in [
+        ("fn f(x: A) { x.save(); }", true, true),
+        ("fn f(x: B) { x.save(); }", false, false),
+        ("fn f(x: &dyn Store) { x.save(); }", true, false),
+        ("fn f(x: Arc<dyn Store>) { x.save(); }", true, false),
+        ("fn f(x: impl Store) { x.save(); }", true, false),
+        (
+            "struct C<S> { x: S } impl<S: Store> C<S> { fn f(&self) { self.x.save(); } }",
+            true,
+            false,
+        ),
+        ("fn f(x: &dyn Store) { x.load(); }", false, false),
+        // It could be anything.
+        ("fn f() { make().save(); }", false, false),
+    ] {
+        let found = lines(&format!("{own} {code}"), |cx| {
+            let from = function(cx, "f");
+            let found = (
+                cx.reaches(from, "sqlx::query"),
+                cx.surely_reaches(from, "sqlx::query"),
+            );
+            vec![format!("{found:?}")]
+        });
+        assert_eq!(found, [format!("{:?}", (reaches, surely))], "{code}");
+    }
+}
+
+/// A walk leaves out calls that can go to very many functions, and has to say so. But only if it
+/// would have followed them.
+#[test]
+fn a_scan_says_if_a_walk_misses_calls() {
+    let problems = |code: &str, least: Certainty| {
+        let own =
+            |n| format!("struct S{n}; impl Load for S{n} {{ fn load(&self) {{ end(1); }} }}\n");
+        let own: String = (0..17).map(own).collect();
+        let code = format!("trait Load {{ fn load(&self); }} {own} {code}");
+        let walk = move |cx: &ProjectCx| {
+            cx.walk().at_least(least).down_to(is_end);
+            Vec::new()
+        };
+        let problems = check(Rule(walk, false))
+            .file("src/lib.rs", &code)
+            .problems();
+        assert!(
+            problems
+                .iter()
+                .all(|problem| problem.ends_with("share them: load"))
+        );
+        problems.len()
+    };
+    let unknown = "fn f() { make().load(); }";
+    let by_trait = "fn f(x: &dyn Load) { x.load(); }";
+    for (code, least, expected) in [
+        (unknown, Certainty::SameName, 1),
+        (unknown, Certainty::OneOfFew, 0),
+        (unknown, Certainty::Sure, 0),
+        (by_trait, Certainty::SameName, 1),
+        (by_trait, Certainty::OneOfFew, 1),
+        (by_trait, Certainty::Sure, 0),
+    ] {
+        assert_eq!(problems(code, least), expected, "{code} {least:?}");
+    }
+}

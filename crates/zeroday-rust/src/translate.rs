@@ -178,7 +178,7 @@ impl<'s> Translator<'s> {
     }
 
     /// The span of a name. `r#type` is called `type`.
-    fn name(&self, node: Node) -> Span {
+    pub fn name(&self, node: Node) -> Span {
         let mut span = self.span(node);
         if self.text(node).starts_with("r#") {
             span.start += 2;
@@ -283,29 +283,28 @@ impl<'s> Translator<'s> {
         translate: fn(&mut Self, Node) -> NodeId,
     ) -> Vec<NodeId> {
         let mut items = Vec::new();
+        let mut above = Vec::new();
         let mut attributes = Vec::new();
-        let mut is_test = false;
+        let mut around = None;
         for node in nodes {
             match node.kind() {
                 "attribute_item" => {
-                    is_test |= self.marks_test(node);
+                    above.push(node);
                     attributes.push(self.any(node));
                 }
                 "inner_attribute_item" => {
-                    if self.marks_test(node)
-                        && let Some(around) = node.parent()
-                    {
-                        self.out.mark_test(self.span(around));
-                    }
+                    let code = *around.get_or_insert_with(|| self.code_around(node));
+                    self.note_attributes(&[node], code);
                     items.push(self.any(node));
                 }
                 _ => {
                     let item = translate(self, node);
-                    if is_test {
-                        self.mark_test(item, &attributes);
+                    let mut code = self.out.span(item);
+                    if let Some(&first) = attributes.first() {
+                        code.start = code.start.min(self.out.span(first).start);
                     }
+                    self.note_attributes(&std::mem::take(&mut above), code);
                     self.out.attach(item, std::mem::take(&mut attributes));
-                    is_test = false;
                     items.push(item);
                 }
             }
@@ -314,27 +313,14 @@ impl<'s> Translator<'s> {
         items
     }
 
-    fn mark_test(&mut self, item: NodeId, attributes: &[NodeId]) {
-        let mut span = self.out.span(item);
-        if let Some(&first) = attributes.first() {
-            span.start = span.start.min(self.out.span(first).start);
-        }
-        self.out.mark_test(span);
-    }
-
     /// In some places, attributes are part of what they belong to.
     fn add_with_attributes(&mut self, node: Node, kind: Kind) -> NodeId {
         let id = self.add(node, kind);
         let all = children(node).into_iter();
         let nodes: Vec<Node> = all.filter(|n| n.kind() == "attribute_item").collect();
-        if !nodes.is_empty() {
-            let is_test = nodes.iter().any(|&node| self.marks_test(node));
-            let attributes = self.all(nodes);
-            if is_test {
-                self.mark_test(id, &[]);
-            }
-            self.out.attach(id, attributes);
-        }
+        self.note_attributes(&nodes, self.out.span(id));
+        let attributes = self.all(nodes);
+        self.out.attach(id, attributes);
         id
     }
 
@@ -358,27 +344,14 @@ impl<'s> Translator<'s> {
         self.out.attach(id, rest);
     }
 
-    /// Whether an attribute means the code is only compiled for tests. When in
-    /// doubt it says no, because findings in test code are not reported.
-    fn marks_test(&self, item: Node) -> bool {
-        // A macro can drop the attribute.
-        if self.macro_level > 0 {
-            return false;
-        }
-        let Some(attribute) = child(item, "attribute") else {
+    /// Whether this is an attribute such as `#[test]`.
+    pub fn is_test_attribute(&self, item: Node) -> bool {
+        let path = child(item, "attribute").and_then(|attribute| attribute.named_child(0));
+        let Some(name) = path.map(|path| self.text(path)) else {
             return false;
         };
-        let Some(path) = attribute.named_child(0) else {
-            return false;
-        };
-        let condition = attribute.child_by_field_name("arguments");
-        match self.text(path) {
-            "cfg" => condition.is_some_and(|condition| self.is_test_only(condition, 0)),
-            name => {
-                let start = name.split("::").next().unwrap_or(name);
-                TEST_ATTRIBUTES.contains(&name) && !self.other_names.contains(start)
-            }
-        }
+        let start = name.split("::").next().unwrap_or(name);
+        TEST_ATTRIBUTES.contains(&name) && !self.other_names.contains(start)
     }
 
     /// Names of test attributes that mean something else in this file, as after
@@ -430,40 +403,6 @@ impl<'s> Translator<'s> {
             Next::Skip
         });
         found
-    }
-
-    /// Whether the condition in brackets, such as `(all(test, unix))`, is only
-    /// true in tests.
-    fn is_test_only(&self, condition: Node, depth: usize) -> bool {
-        self.parts_that_need_test(condition, depth) == [true]
-    }
-
-    /// For each part of a list such as `(test, unix)`, whether it is only true
-    /// in tests.
-    fn parts_that_need_test(&self, list: Node, depth: usize) -> Vec<bool> {
-        let mut cursor = list.walk();
-        let tokens: Vec<Node> = list
-            .children(&mut cursor)
-            .filter(|&n| !is_comment(n))
-            .collect();
-        // Without the brackets around the list.
-        let inside = tokens.get(1..tokens.len().max(2) - 1).unwrap_or_default();
-        let parts = inside.split(|token| token.kind() == ",");
-        parts
-            .filter(|part| !part.is_empty())
-            .map(|part| match part {
-                [name] => self.text(*name) == "test",
-                [name, list] if depth < MAX_DEPTH => {
-                    let inner = self.parts_that_need_test(*list, depth + 1);
-                    match self.text(*name) {
-                        "all" => inner.contains(&true),
-                        "any" => !inner.is_empty() && !inner.contains(&false),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            })
-            .collect()
     }
 
     /// Translates any node except a pattern.

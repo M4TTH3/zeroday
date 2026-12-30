@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use crate::{Kind, Place, Project};
+use crate::{Kind, NodeId, Place, Project, Tree};
 
 /// What the modules of a project pass on. After `pub use db::User` in `lib.rs`, `User` is
 /// `my_app::db::User`. Without `pub`, only the project itself can use that name.
@@ -41,8 +41,10 @@ impl PassedOn {
                     Kind::Import { path, alias, star } => {
                         (node, alias.or(path.last().copied()), *star)
                     }
-                    // `type Db = db::Database;`
-                    Kind::TypeAlias { name, ty, .. } => (*ty, Some(*name), false),
+                    // `type Db = db::Database;`, but not the `type Item = User;` in an `impl`.
+                    Kind::TypeAlias { name, ty, .. } if !is_in_impl(&file.tree, node) => {
+                        (*ty, Some(*name), false)
+                    }
                     _ => continue,
                 };
                 let inner = file.names.module_at(&file.tree, node);
@@ -153,4 +155,9 @@ impl PassedOn {
         }
         found
     }
+}
+
+fn is_in_impl(tree: &Tree, node: NodeId) -> bool {
+    let parent = tree.node(node).parent.map(|parent| tree.kind(parent));
+    matches!(parent, Some(Kind::Impl { .. } | Kind::Interface { .. }))
 }

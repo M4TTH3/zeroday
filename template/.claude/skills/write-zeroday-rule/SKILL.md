@@ -42,7 +42,8 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | The function or `impl` around some code, or its arguments | `code.function()`, `code.self_type()`, `code.args()` |
 | A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
-| The type of a value, if somebody wrote it down | `code.type_of()`, `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
+| Whether a value has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
+| The type of a value, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())` |
 | Where a variable comes from | `code.created_by()` |
 | The start and the end of a range such as `..200` | `code.range_ends()` |
 | Anything else | `cx.find(...)` with `code.kind()` |

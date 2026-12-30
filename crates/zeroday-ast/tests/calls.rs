@@ -1,0 +1,367 @@
+//! Checks which functions of the project a call can go to.
+
+use zeroday_ast::{Certainty, Kind, NodeId, Place, Project};
+
+fn project(files: &[(&str, &str)]) -> Project {
+    let read =
+        |(path, code): &(&str, &str)| ((*path).to_owned(), zeroday_rust::read((*code).to_owned()));
+    Project::new(files.iter().map(read).collect(), Vec::new())
+}
+
+/// The last call in the function `f` that has this name.
+fn last_call(project: &Project, name: &str) -> Place {
+    let mut found = None;
+    for (id, file) in project.files() {
+        let tree = &file.tree;
+        let text = |node: NodeId| tree.kind(node).name().map(|name| tree.text(name));
+        let is_f = |&node: &NodeId| {
+            matches!(tree.kind(node), Kind::Function { .. }) && text(node) == Some("f")
+        };
+        for node in tree.nodes().filter(is_f).flat_map(|node| tree.inside(node)) {
+            let is_call = matches!(tree.kind(node), Kind::MethodCall { .. } | Kind::Call { .. });
+            if is_call && text(tree.name_node(node)) == Some(name) {
+                found = Some(Place { file: id, node });
+            }
+        }
+    }
+    found.unwrap_or_else(|| panic!("no call of {name}"))
+}
+
+/// Where a call goes, such as `sure A::go` or `maybe B::go`. Checks that the way back says the
+/// same.
+fn targets(files: &[(&str, &str)], name: &str) -> Vec<String> {
+    let project = project(files);
+    let call = last_call(&project, name);
+    let calls = project.calls();
+    let targets = calls.targets_of_call(&project, call);
+    let how = match targets.certainty {
+        Certainty::Sure => "sure",
+        Certainty::OneOfFew => "one of",
+        Certainty::SameName => "maybe",
+    };
+    let shown = |&function: &Place| {
+        let callers = calls.callers(function).iter();
+        let mut callers = callers.filter(|caller| caller.call == call);
+        assert_eq!(callers.next().unwrap().certainty, targets.certainty);
+        let line = {
+            let tree = &project.file(function.file).tree;
+            tree.line(tree.node(function.node).span.start)
+        };
+        let names = project.full_names(function).join(" or ");
+        format!("{how} {} {line}", names.replace("crate::", ""))
+    };
+    let mut all: Vec<String> = targets.functions.iter().map(shown).collect();
+    all.sort();
+    all
+}
+
+/// The same for one file, without the lines.
+fn goes_to(code: &str, name: &str) -> Vec<String> {
+    let all = targets(&[("src/lib.rs", code)], name).into_iter();
+    all.map(|one| one.rsplit_once(' ').unwrap().0.to_owned())
+        .collect()
+}
+
+fn check(code: &str, name: &str, expected: &[&str]) {
+    assert_eq!(goes_to(code, name), expected, "{code}");
+}
+
+/// The `get` of a map comes before the one of a trait, so no such call goes to the project.
+#[test]
+fn a_method_of_the_standard_library_comes_before_one_of_a_trait() {
+    let own = "use std::collections::HashMap; use std::path::{Path, PathBuf};
+        use tokio::sync::oneshot::Sender; use reqwest::Client;
+        trait Storage { fn get(&self, key: &str); fn save(&self, key: &str); }
+        impl<T: AsRef<Path>> Storage for T {
+            fn get(&self, key: &str) {} fn save(&self, key: &str) {} }
+        struct Mail; impl Mail { fn send(&self, x: u8) {} fn save(&self, key: &str) {} }";
+    let added = &["maybe <T>::get"][..];
+    let saved = &["maybe <T>::save"][..];
+    for (code, name, expected) in [
+        (
+            "fn f(map: HashMap<String, u8>) { map.get(x); }",
+            "get",
+            &[][..],
+        ),
+        ("fn f(map: &mut Vec<u8>) { map.get(0); }", "get", &[]),
+        (
+            "fn f(map: Arc<HashMap<String, u8>>) { map.get(x); }",
+            "get",
+            &[],
+        ),
+        ("fn f(tx: Sender<u8>) { tx.send(1); }", "send", &[]),
+        (
+            "fn f(tx: Option<Sender<u8>>) { if let Some(tx) = tx { tx.send(1); } }",
+            "send",
+            &[],
+        ),
+        // These have no such method, so it has to be the one of the trait.
+        ("fn f(path: PathBuf) { path.get(x); }", "get", added),
+        ("fn f(path: PathBuf) { path.save(x); }", "save", saved),
+        ("fn f(path: Client) { path.save(x); }", "save", saved),
+        // Nobody knows what it is.
+        ("fn f() { let map = make(); map.get(x); }", "get", added),
+        (
+            "fn f() { let mail = make(); mail.save(x); }",
+            "save",
+            &["maybe <T>::save", "maybe Mail::save"],
+        ),
+        (
+            "fn f(mail: Unknown) { mail.send(1); }",
+            "send",
+            &["maybe Mail::send"],
+        ),
+    ] {
+        check(&format!("{own} {code}"), name, expected);
+    }
+}
+
+/// Otherwise every `len` of a type with a `Deref` is a call of each `len` in the project.
+#[test]
+fn a_deref_says_whose_method_it_is() {
+    let own = "use std::ops::Deref;
+        struct Other; impl Other { fn len(&self) {} fn go(&self) {} }
+        struct Inner; impl Inner { fn go(&self) {} fn run(&self) {} }
+        struct Page; impl Page { fn go(&self) {} }
+        trait Tell { fn tell(&self); } impl<T> Tell for T { fn tell(&self) {} }";
+    let to = |target: &str| {
+        format!(
+            "{own} struct Bits(X); impl Deref for Bits {{ type Target = {target};
+            fn deref(&self) -> &{target} {{ &self.0 }} }}"
+        )
+    };
+    let both = &["maybe Inner::go", "maybe Other::go", "maybe Page::go"][..];
+    for (code, name, expected) in [
+        (format!("{} fn f(b: Bits) {{ b.len(); }}", to("[bool]")), "len", &[][..]),
+        (format!("{} fn f(b: Bits) {{ b.len(); }}", to("str")), "len", &[]),
+        (format!("{} fn f(b: &Arc<Bits>) {{ b.len(); }}", to("Vec<u8>")), "len", &[]),
+        (format!("{} fn f(b: Bits) {{ b.go(); }}", to("Inner")), "go", &["sure Inner::go"]),
+        (format!("{} fn f(b: Bits) {{ b.go(); }}", to("Arc<Inner>")), "go", &["sure Inner::go"]),
+        (format!("{} fn f(b: Bits) {{ b.tell(); }}", to("[bool]")), "tell", &["maybe <T>::tell"]),
+        // Nobody knows what `Unknown` is.
+        (format!("{} fn f(b: Bits) {{ b.go(); }}", to("Unknown")), "go", both),
+        // The type has no such method, and leads nowhere.
+        (format!("{own} fn f(b: Page) {{ b.len(); }}"), "len", &[]),
+        (format!("{own} fn f(b: Page) {{ b.tell(); }}"), "tell", &["maybe <T>::tell"]),
+        // An own one hides what it leads to.
+        (
+            format!("{} impl Bits {{ fn go(&self) {{}} }} fn f(b: Bits) {{ b.go(); }}", to("Inner")),
+            "go",
+            &["sure Bits::go"],
+        ),
+        // For a type with a parameter, it is what is in the brackets.
+        (
+            format!("{own} struct Held<A, B>(A, B); impl<X, Y> Deref for Held<Y, X> {{ type Target = X; }}
+                fn f(b: Held<Page, Inner>) {{ b.go(); }}"),
+            "go",
+            &["sure Inner::go"],
+        ),
+        (
+            format!("{own} #[derive(Deref)] struct Held(Inner); fn f(b: Held) {{ b.go(); }}"),
+            "go",
+            &["sure Inner::go"],
+        ),
+        // It leads back to itself.
+        (
+            format!("{own} struct A; struct B; impl Deref for A {{ type Target = B; }}
+                impl Deref for B {{ type Target = A; }} fn f(a: A) {{ a.go(); }}"),
+            "go",
+            both,
+        ),
+        // There is one for each system.
+        (
+            format!("{own} struct A; #[cfg(unix)] impl Deref for A {{ type Target = Inner; }}
+                #[cfg(windows)] impl Deref for A {{ type Target = Page; }} fn f(a: A) {{ a.go(); }}"),
+            "go",
+            both,
+        ),
+        // A macro can write one.
+        (
+            format!("{own} struct A; lead!(A, Inner); fn f(a: A) {{ a.go(); }}"),
+            "go",
+            both,
+        ),
+    ] {
+        check(&code, name, expected);
+    }
+}
+
+#[test]
+fn the_own_method_of_a_type_comes_before_one_of_a_trait() {
+    let own = "trait Go { fn go(&self); fn eat(self); } struct A; struct B;
+        impl Go for A { fn go(&self) {} fn eat(self) {} } impl Go for B { fn go(&self) {} }";
+    // The lines say which one it is.
+    let code = |of_type: &str, f: &str| format!("{own}\nimpl A {{ {of_type} }}\n{f}");
+    for (of_type, f, name, expected) in [
+        (
+            "fn go(&self) {}",
+            "fn f(a: A) { a.go(); }",
+            "go",
+            &["sure A::go 3"][..],
+        ),
+        (
+            "fn go(&self) {}",
+            "fn f(a: A) { A::go(&a); }",
+            "go",
+            &["sure A::go 3"],
+        ),
+        (
+            "fn go(&self) {}",
+            "fn f(a: A) { <A as Go>::go(&a); }",
+            "go",
+            &["sure A::go 2"],
+        ),
+        (
+            "fn go(&self) {}",
+            "fn f(a: &dyn Go) { a.go(); }",
+            "go",
+            &["one of A::go 2", "one of B::go 2"],
+        ),
+        // A `self` comes before a `&self`.
+        (
+            "fn eat(&self) {}",
+            "fn f(a: A) { a.eat(); }",
+            "eat",
+            &["one of A::eat 2", "one of A::eat 3"],
+        ),
+        // On other systems it is the one of the trait.
+        (
+            "#[cfg(unix)] fn go(&self) {}",
+            "fn f(a: A) { a.go(); }",
+            "go",
+            &["one of A::go 2", "one of A::go 3"],
+        ),
+    ] {
+        let code = code(of_type, f);
+        assert_eq!(targets(&[("src/lib.rs", &code)], name), expected, "{code}");
+    }
+}
+
+/// A `Store` can also read, so a call on one is not lost.
+#[test]
+fn a_trait_has_the_methods_of_the_traits_it_needs() {
+    let own = "use std::sync::Arc;
+        trait Base { fn close(&self) {} }
+        trait Read: Base + Send { fn find(&self); }
+        trait Store: Read { fn save(&self); }
+        trait Late where Self: Read {}
+        struct Db; impl Base for Db {} impl Read for Db { fn find(&self) {} }
+        impl Store for Db { fn save(&self) {} } impl Late for Db {}
+        struct Other; impl Other { fn find(&self) {} }";
+    let find = &["one of Db::find"][..];
+    for (code, name, expected) in [
+        ("fn f<S: Store>(s: S) { s.find(); }", "find", find),
+        ("fn f<S: Store>(s: &S) { s.find(); }", "find", find),
+        ("fn f<S: Store>(s: Arc<S>) { s.find(); }", "find", find),
+        (
+            "fn f<S>(s: Box<S>) where S: Store { s.find(); }",
+            "find",
+            find,
+        ),
+        ("fn f(s: Arc<dyn Store>) { s.find(); }", "find", find),
+        ("fn f(s: &dyn Store) { s.find(); }", "find", find),
+        ("fn f(s: impl Store) { s.find(); }", "find", find),
+        ("fn f(s: Arc<dyn Late>) { s.find(); }", "find", find),
+        ("fn f<S: Late>(s: Arc<S>) { s.find(); }", "find", find),
+        (
+            "fn f<S: Store>(s: Arc<S>) { s.close(); }",
+            "close",
+            &["one of Base::close"],
+        ),
+        (
+            "fn f<S: Store>(s: Arc<S>) { s.save(); }",
+            "save",
+            &["one of Db::save"],
+        ),
+        (
+            "struct App<S> { s: Arc<S> } impl<S: Store> App<S> { fn f(&self) { self.s.find(); } }",
+            "find",
+            find,
+        ),
+        // The code asks for nothing that has a `find`.
+        (
+            "fn f<S>(s: Arc<S>) { s.find(); }",
+            "find",
+            &["maybe Db::find", "maybe Other::find"],
+        ),
+    ] {
+        check(&format!("{own} {code}"), name, expected);
+    }
+    // Two that need each other are no Rust, but nothing gets stuck.
+    let odd =
+        "trait A: B {} trait B: A { fn go(&self); } struct X; impl B for X { fn go(&self) {} }
+        fn f(x: &dyn A) { x.go(); }";
+    check(odd, "go", &["one of X::go"]);
+}
+
+#[test]
+fn a_trait_for_other_types_needs_an_import() {
+    let own = "pub trait Users { fn find_user(&self); }
+        impl Users for sqlx::Pool<sqlx::Postgres> { fn find_user(&self) {} }
+        impl<T: AsRef<str>> crate::more::More for T { fn more(&self) {} }";
+    let more = "pub trait More { fn more(&self); }";
+    let start = "mod users; mod more; mod page;";
+    for (page, name, expected) in [
+        (
+            "use crate::users::Users; fn f(db: sqlx::PgPool) { db.find_user(); }",
+            "find_user",
+            &["maybe sqlx::Pool::find_user 2"][..],
+        ),
+        (
+            "fn f(db: sqlx::PgPool) { db.find_user(); }",
+            "find_user",
+            &[],
+        ),
+        (
+            "use crate::more::More as _; fn f(a: http::Uri) { a.more(); }",
+            "more",
+            &["maybe <T>::more 3"],
+        ),
+        (
+            "use crate::more::*; fn f(a: http::Uri) { a.more(); }",
+            "more",
+            &["maybe <T>::more 3"],
+        ),
+        (
+            "use super::*; fn f(a: http::Uri) { a.more(); }",
+            "more",
+            &["maybe <T>::more 3"],
+        ),
+        (
+            "mod a { use std::fmt::*; } fn f(a: http::Uri) { a.more(); }",
+            "more",
+            &[],
+        ),
+        ("fn f(a: http::Uri) { a.more(); }", "more", &[]),
+        // The parent of `tests` is this file.
+        (
+            "fn f(a: http::Uri) { a.more(); } mod tests { use super::*; }",
+            "more",
+            &[],
+        ),
+    ] {
+        let files = [
+            ("src/lib.rs", start),
+            ("src/users.rs", own),
+            ("src/more.rs", more),
+            ("src/page.rs", page),
+        ];
+        assert_eq!(targets(&files, name), expected, "{page}");
+    }
+}
+
+#[test]
+fn a_call_outside_of_a_function_has_targets_too() {
+    let code = "static A: u8 = load(); fn load() -> u8 { 1 }";
+    let project = project(&[("src/lib.rs", code)]);
+    let (file, found) = project.files().next().unwrap();
+    let is_call = |&id: &NodeId| matches!(found.tree.kind(id), Kind::Call { .. });
+    let node = found.tree.nodes().find(is_call).unwrap();
+    let targets = project
+        .calls()
+        .targets_of_call(&project, Place { file, node });
+    assert_eq!(
+        (targets.functions.len(), targets.certainty),
+        (1, Certainty::Sure)
+    );
+}

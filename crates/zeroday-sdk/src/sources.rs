@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use zeroday_ast::{FileId, Leads, Order, Place, Project};
+use zeroday_ast::{FileId, Kind, Leads, NodeId, Order, Place, Project};
 
 use crate::{Texts, secrets};
 
@@ -13,6 +13,8 @@ pub struct Sources<'a> {
     texts: &'a dyn Texts,
     /// The secrets in each Rust file, found the first time somebody asks.
     secrets: Vec<OnceLock<Vec<Range<usize>>>>,
+    /// What each Rust file defines, found the first time somebody asks.
+    defined: Vec<OnceLock<Defined>>,
     /// Which functions lead to a name, and whether that has to be sure. Rules ask this
     /// for one function after another.
     leads: Mutex<HashMap<(String, bool), SharedLeads>>,
@@ -28,6 +30,13 @@ struct Orders {
     all: HashMap<Place, Arc<OnceLock<Arc<Order>>>>,
     /// How many points all of them have.
     size: usize,
+}
+
+/// The functions and types in a file, from top to bottom.
+#[derive(Default)]
+pub(crate) struct Defined {
+    pub functions: Vec<NodeId>,
+    pub types: Vec<NodeId>,
 }
 
 /// Every thread that asks gets the same ones.
@@ -49,6 +58,7 @@ impl<'a> Sources<'a> {
             project,
             texts,
             secrets: project.files().map(|_| OnceLock::new()).collect(),
+            defined: project.files().map(|_| OnceLock::new()).collect(),
             leads: Mutex::default(),
             always: Mutex::default(),
             orders: Mutex::default(),
@@ -82,6 +92,22 @@ impl<'a> Sources<'a> {
         drop(all);
         places.get_or_init(find);
         places
+    }
+
+    /// The functions and types in a file. Rules can ask this for one function after another.
+    pub(crate) fn defined_in(&self, file: FileId) -> &Defined {
+        self.defined[file.index()].get_or_init(|| {
+            let tree = &self.project.file(file).tree;
+            let mut defined = Defined::default();
+            for node in tree.nodes() {
+                match tree.kind(node) {
+                    Kind::Function { .. } => defined.functions.push(node),
+                    Kind::TypeDef { .. } | Kind::Interface { .. } => defined.types.push(node),
+                    _ => {}
+                }
+            }
+            defined
+        })
     }
 
     /// In which order the code of a function, closure or `async` block runs.

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::known::{KnownMethods, NameAt};
 use crate::project::File;
-use crate::{FileId, Kind, NodeId, Place, Project, Span};
+use crate::{FileId, Kind, NodeId, Place, Project, Span, Tree};
 
 /// If more methods have the same name, such as `new`, it does not say what comes out.
 const MAX_SAME: usize = 4;
@@ -75,7 +75,7 @@ impl<'a> Types<'a, '_> {
                 continue;
             }
             // What is in a block inside of it does not leave that block.
-            let is_outer = tree.is_conditional(node) || is_chosen(file, node);
+            let is_outer = tree.is_conditional(node) || is_chosen(tree, node);
             let is_inside = is_inside || is_outer;
             tree.each_child(node, &mut |child| todo.push((child, is_inside)));
             if !is_inside {
@@ -288,20 +288,10 @@ fn gives_type(file: &File, value: NodeId) -> bool {
     )
 }
 
-/// Whether some code is right in `cfg_if!`, the macro that chooses code like a `#[cfg]`.
-fn is_chosen(file: &File, node: NodeId) -> bool {
-    let tree = &file.tree;
-    let mut outside = tree.around(node).map(|id| tree.kind(id));
-    if !matches!(outside.next(), Some(Kind::Block { .. })) {
-        return false;
-    }
-    match outside.find(|kind| !matches!(kind, Kind::If { .. })) {
-        Some(Kind::Macro { path, .. }) => {
-            let name = tree.kind(*path).name();
-            name.is_some_and(|name| tree.text(name) == "cfg_if")
-        }
-        _ => false,
-    }
+/// Whether some code is right in a block of `cfg_if!`, which is only there to hold the code.
+fn is_chosen(tree: &Tree, node: NodeId) -> bool {
+    let parent = tree.node(node).parent;
+    parent.is_some_and(|parent| tree.is_chosen_block(parent))
 }
 
 /// The names of the type and the trait that a method belongs to.

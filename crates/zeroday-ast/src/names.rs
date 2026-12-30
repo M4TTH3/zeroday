@@ -272,7 +272,7 @@ impl Names {
         let Kind::File { items } = tree.kind(tree.root()) else {
             return (resolver.names, resolver.modules);
         };
-        let is_sure = !around.home.is_conditional;
+        let is_sure = !around.home.is_conditional && !tree.is_conditional(tree.root());
         resolver.module(around.home.module.clone(), items, is_sure);
         resolver.names.too_many |= resolver.left.get() == 0;
         (resolver.names, resolver.modules)
@@ -506,8 +506,6 @@ impl<'t> Resolver<'t> {
             let name = self.around.home.module.clone();
             self.top().stars.push(Passed { name, access });
         }
-        // `#![cfg(unix)]` is in the module it is about.
-        let is_sure = is_sure && !items.iter().any(|&item| self.tree.is_condition(item));
         let module = self.describe_module(&path, items, is_sure);
         self.modules.entry(path).or_default().add(module);
 
@@ -581,8 +579,8 @@ impl<'t> Resolver<'t> {
     /// whole `use a::{b, c}`.
     fn access(&self, id: NodeId, outer: NodeId, in_macro: bool) -> Access {
         let tree = self.tree;
-        let mut extras = tree.extra(id).iter().chain(tree.extra(outer));
-        let inside = match in_macro || extras.any(|&extra| self.tree.is_condition(extra)) {
+        let is_conditional = tree.is_conditional(id) || tree.is_conditional(outer);
+        let inside = match in_macro || is_conditional {
             true => Has::Maybe,
             false => Has::Yes,
         };
@@ -1100,9 +1098,13 @@ impl<'t> Resolver<'t> {
                 self.record(id, &owners, *name);
                 self.children(id);
             }
-            Kind::TypeDef { name, .. }
-            | Kind::TypeAlias { name, .. }
-            | Kind::Interface { name, .. } => {
+            // The `type Item = User` in an `impl` belongs to the type, as `Self::Item`.
+            Kind::TypeAlias { name, .. } => {
+                let owners = self.owners(id);
+                self.record(id, &owners, *name);
+                self.generic_scope(id, |this| this.children(id));
+            }
+            Kind::TypeDef { name, .. } | Kind::Interface { name, .. } => {
                 // `type Item = u8;` can be in an `impl`.
                 let owners = self.owners(id);
                 let full = self.record(id, &owners, *name);

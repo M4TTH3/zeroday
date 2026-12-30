@@ -735,9 +735,8 @@ impl Found {
                     if before.is_some_and(|&word| tree.text(word) == "union") {
                         found.unions.extend(types.clone().cloned());
                     }
-                    if derives(tree, node, |name| {
-                        CHANGING.contains(&name) || DERIVED.contains(&name)
-                    }) {
+                    let changes = |name: &str| CHANGING.contains(&name) || DERIVED.contains(&name);
+                    if tree.derives(node, changes) {
                         found.changing.extend(types.clone().cloned());
                     }
                     found
@@ -890,18 +889,6 @@ fn names_of(tree: &Tree, fields: &[NodeId]) -> Vec<String> {
         _ => None,
     });
     names.collect()
-}
-
-/// Whether a `#[derive(..)]` of a type has one of these names.
-fn derives(tree: &Tree, ty: NodeId, is_wanted: impl Fn(&str) -> bool) -> bool {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    tree.extra(ty).iter().any(|&id| {
-        let is_attribute = matches!(tree.kind(id), Kind::Attribute { .. });
-        let text = tree.text(tree.node(id).span);
-        // It can also be in a `cfg_attr`.
-        let derived = text.split_once("derive").filter(|_| is_attribute);
-        derived.is_some_and(|(_, names)| names.split(|c| !is_word(c)).any(&is_wanted))
-    })
 }
 
 #[cfg(test)]

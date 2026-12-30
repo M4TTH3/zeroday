@@ -123,11 +123,13 @@ const HOLDERS: &[&str] = &[
     "Mutex",
     "MutexGuard",
     "Option",
+    "OwnedMutexGuard",
     "Pin",
     "Rc",
     "RefCell",
     "RefMut",
     "RwLock",
+    "RwLockWriteGuard",
     "Take",
 ];
 

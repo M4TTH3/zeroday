@@ -225,6 +225,7 @@ impl Input {
             around.any(|node| matches!(tree.kind(node), Kind::Function { .. }))
         };
         let callers = project.calls().callers(self.function).iter();
+        let callers = callers.map(|caller| &caller.call);
         let callers = callers.filter(counts).filter(is_in_function);
         is_cut
             .then_some(None)

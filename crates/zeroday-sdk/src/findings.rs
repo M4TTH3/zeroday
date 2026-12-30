@@ -91,10 +91,15 @@ impl<'a> Findings<'a> {
         self.ignored.insert(finding)
     }
 
-    /// Reports the end of a route from [`ProjectCx::taint`](crate::ProjectCx::taint),
-    /// with the way there.
+    /// Reports the end of a route, such as one from [`ProjectCx::taint`](crate::ProjectCx::taint)
+    /// or [`ProjectCx::walk`](crate::ProjectCx::walk), with the way there.
+    ///
+    /// A route that goes through a test is left out like a finding in a test, unless the rule has
+    /// [`include_tests`](crate::Plugin::include_tests).
     pub fn report_route(&mut self, route: &Route, message: impl Into<String>) -> &mut Finding {
-        self.report(route.sink(), message).route(route)
+        let mut spot = Spot::from(route.sink());
+        spot.is_test |= route.steps().iter().any(|step| step.is_test());
+        self.report(spot, message).route(route)
     }
 
     /// Whether findings in this file are kept, and not left out by a setting such as

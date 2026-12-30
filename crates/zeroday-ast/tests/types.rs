@@ -1,0 +1,717 @@
+//! Checks which type a value has. The code comes from the Rust reader.
+
+use zeroday_ast::{Kind, Place, Project, Type};
+
+/// A type as somebody would write it, such as `Vec<u8>`.
+fn shown(ty: &Type) -> String {
+    let args: Vec<String> = ty.args.iter().map(shown).collect();
+    match args.is_empty() {
+        true => ty.name.clone(),
+        false => format!("{}<{}>", ty.name, args.join(", ")),
+    }
+}
+
+/// What is in `see(..)`, or else the last thing in the function `f`.
+fn wanted(project: &Project) -> Place {
+    let (file, source) = project.files().next().unwrap();
+    let tree = &source.tree;
+    let seen = tree.nodes().find_map(|id| match tree.kind(id) {
+        Kind::Call { callee, args } if tree.text(tree.node(*callee).span) == "see" => Some(args[0]),
+        _ => None,
+    });
+    let body = tree.nodes().find_map(|id| match *tree.kind(id) {
+        Kind::Function { name, body, .. } if tree.text(name) == "f" => body,
+        _ => None,
+    });
+    let last = || match tree.kind(body.unwrap()) {
+        Kind::Block { value, body, .. } => value.or(body.last().copied()),
+        _ => None,
+    };
+    let node = seen.or_else(last).unwrap();
+    Place { file, node }
+}
+
+fn project(code: &str) -> Project {
+    let tree = zeroday_rust::read(code.to_owned());
+    assert_eq!(tree.unread(), [], "{code}");
+    Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new())
+}
+
+/// The type of the last thing in `f`, for a rule. `-` if it is not known.
+fn type_in(code: &str) -> String {
+    let project = project(code);
+    let ty = project.outer_type_of(wanted(&project));
+    ty.map_or("-".to_owned(), |ty| shown(&ty))
+}
+
+#[test]
+fn a_constructor_says_the_type() {
+    let start = "use std::{collections::{HashMap, HashSet}, ffi::CString, fs::File, path::PathBuf};
+        use regex::Regex;
+        struct Id(u8); struct Unit; enum Shape { Dot, Circle(u8) } struct Page<T>(T);
+        impl From<u8> for Id { fn from(id: u8) -> Self { Id(id) } }
+        fn load() -> other::Fallible<Id> { todo!() }
+        fn f(text: String, ids: Vec<u64>, on: bool) {";
+    check(
+        start,
+        &[
+            // The same type again.
+            ("PathBuf::from(\"a\")", "std::path::PathBuf"),
+            ("std::path::PathBuf::from(make())", "std::path::PathBuf"),
+            ("String::from(\"a\")", "String"),
+            ("String::new()", "String"),
+            ("u64::from(make())", "u64"),
+            ("u32::from_be_bytes(make())", "u32"),
+            ("char::from(1_u8)", "char"),
+            ("std::time::Instant::now()", "std::time::Instant"),
+            ("Regex::new(\"a\")", "Result<regex::Regex, (error)>"),
+            ("Id::from(1)", "crate::Id"),
+            // With what is in it.
+            ("Vec::<u8>::new()", "Vec<u8>"),
+            ("Vec::<u8>::with_capacity(1)", "Vec<u8>"),
+            ("Vec::with_capacity(1)", "Vec"),
+            (
+                "HashMap::<u8, Vec<u64>>::new()",
+                "std::collections::HashMap<u8, Vec<u64>>",
+            ),
+            ("Vec::from([1_u8, 2])", "Vec<u8>"),
+            ("HashSet::from([1_u8, 2])", "std::collections::HashSet<u8>"),
+            (
+                "HashMap::from([(1_u8, text)])",
+                "std::collections::HashMap<u8, String>",
+            ),
+            ("Vec::from_iter(ids.iter())", "Vec<u64>"),
+            ("Vec::from_iter::<Other>(make())", "Vec"),
+            ("Box::new(1_u8)", "Box<u8>"),
+            ("Box::new(make())", "Box<unknown>"),
+            ("std::sync::Mutex::new(ids)", "std::sync::Mutex<Vec<u64>>"),
+            // One that can go wrong.
+            ("CString::new(\"a\")", "Result<std::ffi::CString, (error)>"),
+            ("CString::new(\"a\").unwrap()", "std::ffi::CString"),
+            ("File::open(\"a\")?", "std::fs::File"),
+            ("String::from_utf8(make())?", "String"),
+            ("String::from_utf8_lossy(make())", "std::borrow::Cow<str>"),
+            ("u8::try_from(1).unwrap_or(2)", "u8"),
+            ("u8::from_str_radix(&text, 16)?", "u8"),
+            // For a library we only see that when somebody opens it.
+            ("Regex::new(\"a\")?", "regex::Regex"),
+            ("Regex::new(\"a\").unwrap()", "regex::Regex"),
+            ("Regex::new(\"a\").map_err(change)?", "regex::Regex"),
+            ("Regex::new(\"a\").is_ok()", "bool"),
+            ("load()?", "-"),
+            // Names that are values.
+            ("Unit", "crate::Unit"),
+            ("Shape::Dot", "crate::Shape"),
+            ("Shape::Circle(1)", "crate::Shape"),
+            ("None", "Option<unknown>"),
+            ("u32::MAX", "u32"),
+            ("Err(Id(1))", "Result<unknown, crate::Id>"),
+            // Each part says what the others leave out.
+            ("if on { None } else { Some(text) }", "Option<String>"),
+            (
+                "match ids.len() { 0 => Err(Id(1)), _ => Ok(text) }",
+                "Result<String, crate::Id>",
+            ),
+            // These are no constructors, or we do not know them.
+            ("regex::escape(\"a\")", "-"),
+            ("Regex::other(\"a\")", "-"),
+            ("module::new()", "-"),
+        ],
+    );
+}
+
+#[test]
+fn a_future_has_a_type_of_its_own() {
+    let start = "use std::future::Future; use futures::future::BoxFuture;
+        struct User { id: i64 } struct Store;
+        async fn load() -> Result<User, Bad> { todo!() }
+        async fn run() {}
+        async fn unclear() -> Made { todo!() }
+        fn later() -> impl Future<Output = User> + Send { async { todo!() } }
+        fn boxed() -> Box<dyn Future<Output = User> + Send> { todo!() }
+        fn short<'a>() -> BoxFuture<'a, User> { todo!() }
+        fn plain() -> User { todo!() }
+        impl Store { async fn first(&self) -> Option<User> { todo!() } }
+        trait Load { async fn load(&self) -> User; }
+        async fn f<A, B: Future<Output = User> + Send, C: Fn() -> D, D: Future<Output = u8>>(
+            store: Store, all: &dyn Load, a: A, b: B, c: C, d: D, text: String,
+        ) where A: Send + Future<Output = Option<u8>> {";
+    let of_user = "std::future::Future<crate::User>";
+    check(
+        start,
+        &[
+            // Before somebody waits for it.
+            ("load()", "std::future::Future<Result<crate::User, Bad>>"),
+            ("run()", "std::future::Future<(tuple)>"),
+            ("later()", of_user),
+            ("async { plain() }", of_user),
+            ("async move { let user = plain(); user }", of_user),
+            ("async { make() }", "std::future::Future<unknown>"),
+            ("store.first()", "std::future::Future<Option<crate::User>>"),
+            ("a", "std::future::Future<Option<u8>>"),
+            ("b", of_user),
+            ("c", "<C>"),
+            ("later().boxed()", of_user),
+            ("load().map(|it| it.is_ok())", "std::future::Future<bool>"),
+            (
+                "tokio::fs::File::open(text)",
+                "std::future::Future<Result<tokio::fs::File, (error)>>",
+            ),
+            // And after.
+            ("load().await", "Result<crate::User, Bad>"),
+            ("load().await?.id", "i64"),
+            ("later().await.id", "i64"),
+            ("boxed().await.id", "i64"),
+            ("short().await.id", "i64"),
+            ("store.first().await.unwrap().id", "i64"),
+            ("all.load().await.id", "i64"),
+            ("a.await", "Option<u8>"),
+            ("b.await.id", "i64"),
+            ("d.await", "u8"),
+            ("let task = load(); task.await?.id", "i64"),
+            ("let task = async { plain() }; task.await.id", "i64"),
+            ("(async { plain() }).await.id", "i64"),
+            ("tokio::fs::File::open(text).await?", "tokio::fs::File"),
+            ("other::Client::new(text).await?", "other::Client"),
+            // We cannot know these.
+            ("unclear().await", "Made"),
+            ("make().await", "-"),
+            ("plain().await", "-"),
+            ("c.await", "-"),
+        ],
+    );
+}
+
+#[test]
+fn a_guard_says_which_lock_it_is_from() {
+    let start = "use std::{cell::RefCell, sync::{Arc, Mutex, RwLock}};
+        struct User { id: i64 } struct State; impl State { fn unwrap(&self) -> User { todo!() } }
+        struct Own(u8); impl Own { fn lock(&self) -> User { todo!() } }
+        struct S {
+            user: Mutex<User>, all: Arc<RwLock<Vec<User>>>, cell: RefCell<User>, own: Mutex<Own>,
+            waits: tokio::sync::Mutex<User>, reads: Arc<tokio::sync::RwLock<User>>,
+            quick: parking_lot::Mutex<User>, state: Mutex<State>, maybe: parking_lot::Mutex<Option<User>>,
+            nobody: other::Mutex<User>, map: dashmap::DashMap<u8, User>,
+        }
+        async fn f(s: S, short: Lock<User>, m: &mut Mutex<User>) {";
+    check(
+        start,
+        &[
+            // One of the standard library can fail.
+            (
+                "s.user.lock()",
+                "Result<std::sync::MutexGuard<crate::User>, (error)>",
+            ),
+            (
+                "s.user.lock().unwrap()",
+                "std::sync::MutexGuard<crate::User>",
+            ),
+            ("s.user.lock().unwrap().id", "i64"),
+            ("s.user.lock()?.id", "i64"),
+            ("s.user.lock().unwrap_or_else(|e| e.into_inner()).id", "i64"),
+            (
+                "s.user.lock().unwrap_or_else(std::sync::PoisonError::into_inner).id",
+                "i64",
+            ),
+            (
+                "if let Ok(user) = s.user.try_lock() { see(user) }",
+                "std::sync::MutexGuard<crate::User>",
+            ),
+            (
+                "match s.user.lock() { Ok(user) => user, Err(e) => e.into_inner() }.id",
+                "i64",
+            ),
+            (
+                "s.all.read().unwrap()",
+                "std::sync::RwLockReadGuard<Vec<crate::User>>",
+            ),
+            ("s.all.write().unwrap()[0].id", "i64"),
+            ("s.all.read().unwrap().clone()", "Vec<crate::User>"),
+            ("s.user.into_inner().unwrap()", "crate::User"),
+            ("m.get_mut().unwrap().id", "i64"),
+            // `unwrap` and `lock` of what is in there are not meant.
+            (
+                "s.state.lock().unwrap()",
+                "std::sync::MutexGuard<crate::State>",
+            ),
+            ("s.state.lock().unwrap().unwrap().id", "i64"),
+            ("s.own.lock().unwrap()", "std::sync::MutexGuard<crate::Own>"),
+            // These cannot.
+            ("s.cell.borrow()", "std::cell::Ref<crate::User>"),
+            ("s.cell.borrow_mut().id", "i64"),
+            ("s.cell.try_borrow()?", "std::cell::Ref<crate::User>"),
+            ("s.quick.lock()", "parking_lot::MutexGuard<crate::User>"),
+            (
+                "s.quick.try_lock()",
+                "Option<parking_lot::MutexGuard<crate::User>>",
+            ),
+            ("s.quick.lock().id", "i64"),
+            ("s.maybe.lock().as_ref().unwrap().id", "i64"),
+            // For these somebody has to wait.
+            (
+                "s.waits.lock()",
+                "std::future::Future<tokio::sync::MutexGuard<crate::User>>",
+            ),
+            ("s.waits.lock().await.id", "i64"),
+            ("s.waits.blocking_lock().id", "i64"),
+            ("s.waits.try_lock()?.id", "i64"),
+            (
+                "s.reads.read_owned().await",
+                "tokio::sync::OwnedRwLockReadGuard<crate::User>",
+            ),
+            // Nobody says whether this can fail.
+            ("s.nobody.lock()", "MutexGuard<crate::User>"),
+            ("s.nobody.lock().id", "i64"),
+            ("s.nobody.lock().unwrap().id", "i64"),
+            ("short.lock()", "-"),
+        ],
+    );
+    for lock in ["std::sync", "other"] {
+        let code = format!(
+            "struct State; impl State {{ fn unwrap(&self) {{}} }}
+            fn f(s: &{lock}::Mutex<State>) {{ s.lock().unwrap() }}"
+        );
+        let project = project(&code);
+        let names = project.full_names(wanted(&project));
+        assert!(
+            !names.contains(&"crate::State::unwrap".to_owned()),
+            "{names:?}"
+        );
+    }
+}
+
+/// What goes through containers, closures and patterns.
+#[test]
+fn the_error_of_a_result_has_a_type() {
+    let start = "enum Bad { Read(String), Empty } struct User { id: i64 } struct Kind;
+        impl Bad { fn kind(&self) -> Kind { Kind } }
+        impl From<std::io::Error> for Bad { fn from(e: std::io::Error) -> Self { Bad::Empty } }
+        fn load() -> Result<User, Bad> { todo!() } fn change(e: Bad) -> Kind { Kind }
+        fn named(user: &User) -> String { todo!() }
+        fn f(user: Option<User>, found: Result<User, String>, ids: Vec<u8>, names: Vec<String>) {";
+    check(
+        start,
+        &[
+            (
+                "found.map_err(|e| Bad::Read(e))",
+                "Result<crate::User, crate::Bad>",
+            ),
+            (
+                "found.map_err(Bad::Read)",
+                "Result<crate::User, crate::Bad>",
+            ),
+            (
+                "found.map_err(Bad::from)",
+                "Result<crate::User, crate::Bad>",
+            ),
+            ("found.map_err(|_| Bad::Empty)?.id", "i64"),
+            ("load().map_err(change)", "Result<crate::User, crate::Kind>"),
+            (
+                "load().map_err(|e| e.kind())",
+                "Result<crate::User, crate::Kind>",
+            ),
+            ("user.ok_or(Bad::Empty)", "Result<crate::User, crate::Bad>"),
+            (
+                "user.ok_or_else(|| Bad::Empty)",
+                "Result<crate::User, crate::Bad>",
+            ),
+            // Something like `anyhow` or a `From` says what it is.
+            ("load().context(\"a\")", "Result<crate::User, (error)>"),
+            ("found.map_err(Into::into)", "Result<crate::User, (error)>"),
+            ("found.map_err(|e| make(e))", "Result<crate::User, (error)>"),
+            // Where the error comes out again.
+            ("if let Err(e) = load() { see(e) }", "crate::Bad"),
+            (
+                "match load() { Ok(user) => 1, Err(e) => { see(e); 2 } }",
+                "crate::Bad",
+            ),
+            (
+                "if let Err(Bad::Read(text)) = load() { see(text) }",
+                "String",
+            ),
+            ("load().unwrap_or_else(|e| see(e))", "crate::Bad"),
+            ("load().map_err(|e| see(e))", "crate::Bad"),
+            ("user.unwrap_or_else(|| see(user))", "Option<crate::User>"),
+            ("load().map_err(Into::into).map_err(|e| see(e))", "-"),
+            // A function in the place of a closure.
+            ("user.map(named)", "Option<String>"),
+            ("ids.iter().map(ToString::to_string)", "Iterator<String>"),
+            ("ids.iter().map(u64::from).max()", "Option<u64>"),
+            ("names.iter().map(String::len).max()", "Option<usize>"),
+            (
+                "names.iter().map(|name| name.trim()).map(str::to_owned).next()",
+                "Option<String>",
+            ),
+            ("names.iter().map(serde_json::to_string)", "-"),
+            ("ids.iter().map(unknown)", "-"),
+        ],
+    );
+}
+
+#[test]
+fn the_value_fills_in_what_a_type_leaves_out() {
+    let start = "use std::collections::HashMap;
+        struct User { id: i64 } struct Kind; enum Bad { Empty }
+        fn load() -> Result<User, Bad> { todo!() } fn users() -> Vec<User> { todo!() }
+        fn f(ids: Vec<u8>, pairs: Vec<(u8, User)>, found: Vec<Result<User, Bad>>) {";
+    check(
+        start,
+        &[
+            (
+                "let user: Result<_, Bad> = load(); user",
+                "Result<crate::User, crate::Bad>",
+            ),
+            ("let user: Result<_, Bad> = load(); user?.id", "i64"),
+            (
+                "let Ok(user): Result<_, Bad> = load() else { return }; user.id",
+                "i64",
+            ),
+            ("let user: _ = users().remove(0); user.id", "i64"),
+            ("let all: Vec<_> = users(); all[0].id", "i64"),
+            (
+                "let all: Vec<_> = ids.iter().map(|&id| User { id }).collect(); all",
+                "Vec<crate::User>",
+            ),
+            (
+                "let all: Vec<_> = ids.iter().map(|&id| User { id }).collect(); all.first().unwrap().id",
+                "i64",
+            ),
+            (
+                "ids.iter().map(|&id| User { id }).collect::<Vec<_>>()",
+                "Vec<crate::User>",
+            ),
+            (
+                "ids.iter().map(|&id| User { id }).collect::<Vec<User>>()[0].id",
+                "i64",
+            ),
+            (
+                "ids.iter().map(|id| id.to_string()).collect::<String>()",
+                "String",
+            ),
+            (
+                "pairs.into_iter().collect::<HashMap<_, _>>()",
+                "std::collections::HashMap<u8, crate::User>",
+            ),
+            (
+                "let all: HashMap<_, _> = pairs.into_iter().collect(); all.get(&1).unwrap().id",
+                "i64",
+            ),
+            (
+                "found.into_iter().collect::<Result<Vec<_>, _>>()",
+                "Result<Vec<crate::User>, crate::Bad>",
+            ),
+            (
+                "found.into_iter().collect::<Result<Vec<_>, Kind>>()",
+                "Result<Vec<crate::User>, crate::Kind>",
+            ),
+            (
+                "found.into_iter().collect::<Result<Vec<_>, _>>()?[0].id",
+                "i64",
+            ),
+            ("ids.iter().sum::<u8>()", "u8"),
+            // Nobody knows what comes out here, and `_` is no type.
+            ("let all: Vec<_> = make(); all", "Vec<unknown>"),
+            ("let all: Vec<_> = make(); all[0]", "-"),
+            (
+                "let all: Vec<_> = make().collect(); all.first().unwrap()",
+                "-",
+            ),
+            ("let one: _ = make(); one", "-"),
+            ("let one: Option<_> = make(); one", "Option<unknown>"),
+            // The type counts more than the value.
+            ("let all: Box<dyn Load> = Box::new(Kind); all", "Box<Load>"),
+        ],
+    );
+}
+
+#[test]
+fn a_trait_can_name_a_type() {
+    let start = "struct User { id: i64 } struct Row { id: u8 } struct Users; struct Page<T>(Vec<T>);
+        trait Table { type Row; fn first(&self) -> Self::Row; }
+        impl Table for Users { type Row = Row; fn first(&self) -> Self::Row { todo!() } }
+        impl Iterator for Users { type Item = User; fn next(&mut self) -> Option<Self::Item> { None } }
+        impl<T> IntoIterator for Page<T> { type Item = T; }
+        impl<T> Page<T> { fn first(&self) -> &T { todo!() } fn own(self) -> Self { self } }
+        impl std::ops::Add<u8> for Users { type Output = User; fn add(self, by: u8) -> Self::Output { todo!() } }
+        impl std::ops::Sub<u8> for Users { type Output = Row; fn sub(self, by: u8) -> Self::Output { todo!() } }
+        struct Item; trait Make { fn make(&self) -> User; }
+        fn f<T: Table, M: Make>(users: Users, page: Page<User>, t: T, m: M, all: &dyn Table, row: T::Row) {";
+    check(
+        start,
+        &[
+            ("users.first()", "crate::Row"),
+            ("<Users as Table>::first(&users)", "crate::Table::Row"),
+            ("users.next().unwrap().id", "i64"),
+            ("for user in users { see(user.id) }", "i64"),
+            ("for user in page { see(user.id) }", "i64"),
+            ("users.map(|user| user.id).next()", "Option<i64>"),
+            ("users.filter(|user| see(user.id)).count()", "i64"),
+            ("page.first().id", "i64"),
+            ("page.own().first().id", "i64"),
+            // Each `impl` has an `Output` of its own.
+            ("users.add(1).id", "i64"),
+            ("users.sub(1).id", "u8"),
+            // This one has nothing to do with the `Item` of an iterator.
+            ("Item", "crate::Item"),
+            // A trait does not say what these are, so they only have a name.
+            ("t.first()", "crate::Table::Row"),
+            ("all.first()", "crate::Table::Row"),
+            ("row", "<T>::Row"),
+            ("m.make().id", "i64"),
+        ],
+    );
+    let project = project("trait Table { type Row; } fn f<T: Table>(row: T::Row) { row }");
+    assert_eq!(project.type_of(wanted(&project)), None);
+}
+
+#[test]
+fn self_has_a_type() {
+    let cases = [
+        ("impl User { fn f(&self) { self } }", "crate::User"),
+        (
+            "impl User { fn f(self: Arc<Self>) { self } }",
+            "Arc<crate::User>",
+        ),
+        (
+            "impl Page<u8> { fn f(self: Arc<Self>) { self } }",
+            "Arc<crate::Page<u8>>",
+        ),
+        (
+            "impl Page<u8> { fn f() -> Self { todo!() } fn g() { see(Self::f()) } }",
+            "crate::Page<u8>",
+        ),
+        ("impl Load for User { fn f(&self) { self } }", "crate::User"),
+        ("impl Load for [u8] { fn f(&self) { self } }", "(list)<u8>"),
+        ("trait Load { fn f(&self) { self } }", "crate::Load"),
+    ];
+    for (code, wanted) in cases {
+        let code = format!("struct User; struct Page<T>(T); {code}");
+        let project = project(&code);
+        let ty = project.outer_type_of(self::wanted(&project));
+        assert_eq!(ty.as_ref().map_or("-".to_owned(), shown), wanted, "{code}");
+    }
+    // The input itself has one too, and so has the one of a closure.
+    let project =
+        project("struct User; impl User { fn f(&self, all: Vec<u8>) { all.iter().map(|id| 1) } }");
+    let (file, source) = project.files().next().unwrap();
+    let params = source
+        .tree
+        .nodes()
+        .filter(|&id| matches!(source.tree.kind(id), Kind::Param { .. }));
+    let types = params.map(|node| shown(&project.outer_type_of(Place { file, node }).unwrap()));
+    assert_eq!(types.collect::<Vec<_>>(), ["crate::User", "Vec<u8>", "u8"]);
+}
+
+/// It is better to know nothing than something wrong.
+#[test]
+fn numbers_and_parts_of_lists_are_exact() {
+    let start = "use std::{collections::{HashMap, HashSet, VecDeque}, num::NonZeroU32, ops::Range, time::Duration};
+        struct Rope; impl std::ops::Index<Range<usize>> for Rope { type Output = str; fn index(&self, at: Range<usize>) -> &str { todo!() } }
+        struct Meters(f32);
+        fn f(n: u32, x: f32, wait: Duration, far: Meters, v: Vec<u8>, rope: Rope, i: usize, part: Range<usize>,
+            queue: VecDeque<u8>, set: HashSet<u8>, map: HashMap<u8, String>, found: Result<u8, String>) {";
+    check(
+        start,
+        &[
+            ("n * 2", "u32"),
+            ("2 * n", "u32"),
+            ("n + n", "u32"),
+            ("n * make()", "u32"),
+            ("n * wait", "-"),
+            ("x * far", "-"),
+            ("2.0 * far", "-"),
+            ("far * x", "-"),
+            ("n.saturating_add(1)", "u32"),
+            ("n.checked_mul(2)", "Option<u32>"),
+            ("n.checked_mul(2)?", "u32"),
+            ("b'a'", "u8"),
+            ("'a'", "char"),
+            ("NonZeroU32::new(1)", "Option<std::num::NonZeroU32>"),
+            ("tokio::runtime::Runtime::new()?", "tokio::runtime::Runtime"),
+            // One item or a part.
+            ("v[i]", "u8"),
+            ("v[1..2]", "(list)<u8>"),
+            ("let part = 1..2; v[part]", "(list)<u8>"),
+            ("let part = ..n; v.get(part)", "Option<(list)<u8>>"),
+            ("v[part]", "(list)<u8>"),
+            ("v.get(i)", "Option<u8>"),
+            ("rope[1..2]", "str"),
+            ("queue.remove(1)", "Option<u8>"),
+            ("set.remove(&1)", "bool"),
+            ("map.remove(&1)", "Option<String>"),
+            ("map.retain(|key, value| see(key))", "u8"),
+            ("map.retain(|key, value| see(value))", "String"),
+            ("found.map(|id| id.to_string())", "Result<String, String>"),
+            (
+                "v.iter().find_map(|id| Some(id.to_string()))",
+                "Option<String>",
+            ),
+            (
+                "v.iter().flat_map(|id| vec![id.to_string()]).next()",
+                "Option<String>",
+            ),
+            (
+                "v.iter().filter_map(|id| Some(id.to_string())).next()",
+                "Option<String>",
+            ),
+            // This one may not be there.
+            ("let a = { #[cfg(unix)] n }; a", "-"),
+        ],
+    );
+    // For data, `n * make()` is not sure to be a number.
+    let project = project("fn f(n: u32) { n * make() }");
+    assert_eq!(project.type_of(wanted(&project)), None);
+}
+
+#[test]
+fn an_operator_gives_what_its_method_gives() {
+    let start = "use std::ops::*; struct Money(i64); struct Total; struct Rate; struct Bag<T>(T); struct Made;
+        impl Add for Money { type Output = Total; fn add(self, other: Money) -> Self::Output { todo!() } }
+        impl Add<u8> for Money { type Output = Money; fn add(self, other: u8) -> Money { todo!() } }
+        impl Sub for Money { type Output = Option<Money>; fn sub(self, other: Self) -> Option<Money> { todo!() } }
+        impl Sub<&Money> for &Money { type Output = Option<Money>; fn sub(self, other: &Money) -> Option<Money> { todo!() } }
+        impl Mul<Rate> for f32 { type Output = Rate; fn mul(self, other: Rate) -> Rate { todo!() } }
+        impl Neg for Money { type Output = Self; fn neg(self) -> Self { todo!() } }
+        impl Not for Money { type Output = bool; fn not(self) -> bool { true } }
+        impl<T> Index<usize> for Bag<T> { type Output = T; fn index(&self, at: usize) -> &T { &self.0 } }
+        impl<T> Deref for Bag<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+        make_operators!(Made);
+        fn f(a: Money, b: Money, id: u8, x: f32, rate: Rate, bag: Bag<Money>, made: Made) {";
+    check(
+        start,
+        &[
+            ("a + b", "crate::Total"),
+            ("a + id", "crate::Money"),
+            ("(a + id).0", "i64"),
+            ("(a + id) + b", "crate::Total"),
+            // It is one of the two.
+            ("a + make()", "-"),
+            ("a - make()", "Option<crate::Money>"),
+            ("a + 1", "crate::Money"),
+            ("&a - &b", "Option<crate::Money>"),
+            ("(a - b).unwrap().0", "i64"),
+            ("x * rate", "crate::Rate"),
+            ("x * 2.0", "f32"),
+            ("x * make()", "f32"),
+            ("-a", "crate::Money"),
+            ("!a", "bool"),
+            ("bag[1]", "crate::Money"),
+            ("*bag", "crate::Money"),
+            // This also compares, but `PartialEq` always gives a `bool`.
+            ("a == b", "bool"),
+            // Nobody sees what a macro makes.
+            ("made + a", "-"),
+            ("-made", "-"),
+        ],
+    );
+}
+
+/// Everything can come out of a `*`, but nobody has a `Some` of their own.
+#[test]
+fn a_star_does_not_hide_the_usual_names() {
+    let start = "use other::prelude::*; use more::*;
+        fn f(id: u8, found: Option<u8>, all: Result<Vec<u8>, String>) {";
+    check(
+        start,
+        &[
+            ("Some(id)", "Option<u8>"),
+            ("Err(id)", "Result<unknown, u8>"),
+            ("None", "Option<unknown>"),
+            ("if let Some(id) = found { see(id) }", "u8"),
+            ("match all { Ok(all) => see(all), Err(e) => 1 }", "Vec<u8>"),
+            ("match all { Ok(all) => 1, Err(e) => see(e) }", "String"),
+            ("String::new()", "String"),
+            ("Vec::<u8>::new()", "Vec<u8>"),
+            ("Made(id)", "-"),
+        ],
+    );
+}
+
+/// Your own `Vec` can give anything, whatever the usual one does.
+#[test]
+fn an_own_type_hides_the_usual_one() {
+    check(
+        "struct Vec<T>(T); struct Data<T>(T); struct Text; fn text(v: &Vec<u8>) -> &str { todo!() }
+        impl<T> std::ops::Index<usize> for Vec<T> { fn index(&self, at: usize) -> &str { todo!() } }
+        impl<T> Vec<T> { fn first(&self) -> &str { todo!() } }
+        impl Text { fn len(&self) -> i64 { 1 } }
+        fn f(v: Vec<u8>, data: Data<String>, text: Text) {",
+        &[
+            ("v", "crate::Vec<u8>"),
+            ("v[0]", "str"),
+            ("v[1..]", "-"),
+            ("v.first()", "str"),
+            ("v.len()", "-"),
+            ("for x in v { see(x) }", "-"),
+            ("data.len()", "-"),
+            ("data.0", "String"),
+            ("text.len()", "i64"),
+            ("text.clone()", "crate::Text"),
+            ("text.to_string()", "String"),
+        ],
+    );
+}
+
+/// Checks the type of each value in a function that starts with `start`.
+fn check(start: &str, table: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for &(code, expected) in table {
+        let ty = type_in(&format!("{start} {code} }}"));
+        if ty != expected {
+            wrong.push(format!("{code}: {ty} and not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_list_has_a_type() {
+    let start = "struct User { id: i64 } type Key = [u8; 32];
+        fn f(users: &[User], names: [String; 4], all: Vec<User>, key: &Key, text: String) {";
+    check(
+        start,
+        &[
+            // As somebody wrote it.
+            ("users", "(list)<crate::User>"),
+            ("names", "(list)<String>"),
+            ("key", "(list)<u8>"),
+            ("let all: Option<&mut [u8]>; all", "Option<(list)<u8>>"),
+            ("let all: [[u8; 2]; 3]; all", "(list)<(list)<u8>>"),
+            ("let all: [_; 3]; all", "(list)<unknown>"),
+            // As a value.
+            ("[1_u8, 2]", "(list)<u8>"),
+            ("[1, 2, 3_i64]", "(list)<i64>"),
+            ("[1, 2]", "(list)<unknown>"),
+            ("[]", "(list)<unknown>"),
+            ("&[text]", "(list)<String>"),
+            ("[None; users.len()]", "(list)<Option<unknown>>"),
+            ("vec![None; users.len()]", "Vec<Option<unknown>>"),
+            ("[0_u8; 4]", "(list)<u8>"),
+            ("(1_u8, 2_i64)", "(tuple)<u8, i64>"),
+            // Bytes.
+            ("b\"abc\"", "(list)<u8>"),
+            ("br#\"abc\"#", "(list)<u8>"),
+            ("b'a'", "u8"),
+            ("'a'", "char"),
+            ("c\"abc\"", "std::ffi::CStr"),
+            ("\"abc\"", "str"),
+            ("text.as_bytes()", "(list)<u8>"),
+            ("text.into_bytes()", "Vec<u8>"),
+            // What comes out of it.
+            ("users[0]", "crate::User"),
+            ("users[1..]", "(list)<crate::User>"),
+            ("all[..2]", "(list)<crate::User>"),
+            ("text[..2]", "str"),
+            ("all.as_slice()", "(list)<crate::User>"),
+            ("users.to_vec()", "Vec<crate::User>"),
+            ("users.to_owned()", "Vec<crate::User>"),
+            ("users.len()", "usize"),
+            ("users.first().unwrap().id", "i64"),
+            ("users.iter().map(|user| user.id).max()", "Option<i64>"),
+            ("users.split_at(1).0", "(list)<crate::User>"),
+            ("users.split_first().unwrap().1[0].id", "i64"),
+            ("for user in users { see(user) }", "crate::User"),
+            ("users.iter().map(|user| see(user))", "crate::User"),
+        ],
+    );
+}

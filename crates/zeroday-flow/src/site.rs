@@ -1633,7 +1633,10 @@ impl<'a> Sites<'a> {
                     }
                     // `cache.get(name)` of any library gives what is in the cache.
                     Some(ty) if library::looks_up(name) && !self.project.is_own(&ty.name) => false,
-                    Some(ty) => has_many && !self.is_well_known(&ty),
+                    Some(ty) => {
+                        let is_another = library::is_another(name, self.file(), args);
+                        (has_many || is_another) && !self.is_well_known(&ty)
+                    }
                     None => {
                         self.can_be_a_lookalike(node)
                             || library::is_another(name, self.file(), args)

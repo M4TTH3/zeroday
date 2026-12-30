@@ -2,7 +2,8 @@
 
 mod support;
 
-use zeroday::sdk::{Code, FileCx, Findings, Kind};
+use zeroday::check;
+use zeroday::sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx};
 
 /// What `tell` says about everything with the name `it` in `src/lib.rs`.
 fn about_it(
@@ -43,6 +44,7 @@ fn docs() {
             "Loads.\nAll of it.",
         ),
         ("#[doc = \"Loads.\"]\nfn it() {}", "Loads."),
+        ("#[doc = \"A.\\nB.\"]\nfn it() {}", "A.\nB."),
         ("/// A.\n#[doc = \"B.\"]\n/// C.\nfn it() {}", "A.\nB.\nC."),
         ("struct A {\n    /// The id.\n    it: u8,\n}", "The id."),
         (
@@ -147,6 +149,16 @@ fn conditions() {
         ("#[cfg(true)] fn it() {}", "yes"),
         ("#[cfg(all( any(unix , ), /* a */ ))] fn it() {}", "no"),
         ("#[cfg(version(\"1.90\"))] fn it() {}", "maybe"),
+        // A comment is no option.
+        ("#[cfg(all(windows /* unix */))] fn it() {}", "yes"),
+        ("#[cfg(all(windows, // unix\n))] fn it() {}", "yes"),
+        ("#[cfg(any(/* windows, */ unix))] fn it() {}", "no"),
+        ("#[cfg(/* unix */ windows)] fn it() {}", "yes"),
+        ("#[cfg(not(unix /* windows */))] fn it() {}", "yes"),
+        (
+            "cfg_if! { /* a */ if #[cfg(unix)] {} /* b */ else { fn it() {} } }",
+            "yes",
+        ),
         ("#[cfg(windows)] #[cfg(unix)] fn it() {}", "no"),
         ("#[cfg(unix)] mod a { fn it() {} }", "no"),
         ("mod a { #![cfg(unix)] fn it() {} }", "no"),
@@ -176,8 +188,53 @@ fn conditions() {
             "cfg_if! { if #[cfg(a)] { mod b { cfg_if! { if #[cfg(unix)] { fn it() {} } } } } }",
             "no",
         ),
+        ("fn f() { #![cfg(unix)] it(); }", "no"),
+        ("#[cfg_attr(windows, cfg(unix))] fn it() {}", "no"),
+        ("#[cfg_attr(unix, cfg(unix))] fn it() {}", "yes"),
+        (
+            "#[cfg_attr(feature = \"a\", cfg(unix))] fn it() {}",
+            "maybe",
+        ),
+        (
+            "#[cfg_attr(windows, inline, cfg_attr(all(), cold, cfg(unix)))] fn it() {}",
+            "no",
+        ),
+        ("#[cfg_attr(windows, doc(cfg(unix)))] fn it() {}", "yes"),
+        ("#[cfg_attr(unix, it(a))] fn f() {}", "no"),
+        (
+            "mod a { #![cfg_attr(windows, cfg(unix))] fn it() {} }",
+            "no",
+        ),
+        // Nobody can say what these are.
+        ("#[cfg(windows, unix)] fn it() {}", "maybe"),
+        ("#[cfg(not(windows, unix))] fn it() {}", "maybe"),
+        ("#[cfg(windows::unix)] fn it() {}", "maybe"),
+        ("#[cfg(any(\"windows\"))] fn it() {}", "maybe"),
+        ("#[cfg] fn it() {}", "maybe"),
+        (
+            "macro_rules! m { ($unix:ident) => { #[cfg($unix)] fn it() {} } }",
+            "maybe",
+        ),
+        ("cfg_net! { fn it() {} }", "maybe"),
+        ("cfg_net! { #[cfg(unix)] fn it() {} }", "no"),
+        (
+            "fn f() { cfg_select! { unix => { it() } _ => {} } }",
+            "maybe",
+        ),
+        ("fn f() { println!(\"{}\", it()); }", "yes"),
+        ("fn f() { assert!(cfg!(unix), it()); }", "yes"),
     ] {
         assert_eq!(on_windows(&[("src/lib.rs", code)]), [expected], "{code}");
+    }
+    let os = |name: &str| on_windows(&[("src/lib.rs", &format!("#[cfg({name})] fn it() {{}}"))]);
+    for windows in [
+        "target_os = \"windows\"",
+        "target_os = r\"windows\"",
+        "target_os = r#\"windows\"#",
+        "r#target_os = \"windows\"",
+        "/* a */ target_os /* = */ = /* \"linux\" */ \"windows\",",
+    ] {
+        assert_eq!(os(windows), ["yes"], "{windows}");
     }
     // Somebody can write more than we want to look at.
     let deep = format!(
@@ -186,47 +243,148 @@ fn conditions() {
         ")".repeat(100)
     );
     assert_eq!(on_windows(&[("src/lib.rs", &deep)]), ["no"]);
+    let parts = |count: usize, last: &str| {
+        let parts = "if #[cfg(unix)] { } else ".repeat(count);
+        let code = format!("cfg_if! {{ {parts} {last} }}");
+        on_windows(&[("src/lib.rs", &code)])
+    };
+    assert_eq!(parts(40, "{ fn it() {} }"), ["yes"]);
+    assert_eq!(parts(100, "{ fn it() {} }"), ["maybe"]);
+    assert_eq!(parts(100, "if #[cfg(unix)] { fn it() {} }"), ["no"]);
+}
+
+/// What `get` finds for each piece of code, if we put it in a function.
+fn inside_of(
+    code: &str,
+    get: impl for<'a> Fn(Code<'a>) -> Vec<Code<'a>> + Send + Sync + 'static,
+) -> String {
+    about(&format!("fn it() {{ {code} }}"), move |function| {
+        let inside = function.inside().filter(|code| code.name() != "it");
+        let found = inside.flat_map(&get);
+        let found: Vec<&str> = found.map(Code::text).collect();
+        found.join(" | ")
+    })
 }
 
 #[test]
-fn definitions_and_parts() {
-    let code = "
-        use crate::shop::{User, State};
-        type Users = Vec<User>;
-        struct A { it: Option<Box<User>> }
-        fn it(a: u8, (b, c): (u8, u8)) -> Users { State::Open; loop { } }";
-    let shop = "pub struct User { id: u8, name: String }
-        pub enum State { Open, Closed(u8) }";
-    let files = [("src/lib.rs", code), ("src/shop.rs", shop)];
-    let tell = |cx: FileCx, code: Code| {
-        let names = |all: Vec<Code>| {
-            all.iter()
-                .map(|one| one.name().to_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let used = code.inside().flat_map(Code::definitions).collect();
-        let parts = cx
-            .project()
-            .definitions_of("crate::shop::State")
-            .into_iter()
-            .flat_map(Code::parts);
-        let result = code.result().map_or("", Code::text);
-        format!(
-            "{} | {} | {} {result}",
-            names(used),
-            names(parts.collect()),
-            code.params().len()
-        )
+fn parts() {
+    for (code, expected) in [
+        ("struct A { a: u8, pub b: B }", "a: u8 | pub b: B"),
+        ("struct A(u8, B);", "u8 | B"),
+        ("enum A { B, C(u8) }", "B | C(u8) | u8"),
+        ("struct A;", ""),
+        ("fn f(a: u8) {}", ""),
+    ] {
+        assert_eq!(inside_of(code, |code| code.parts()), expected, "{code}");
+    }
+}
+
+#[test]
+fn params() {
+    for (code, expected) in [
+        ("fn f(a: u8, (b, c): B) {}", "a: u8 | (b, c): B"),
+        ("impl A { fn f(&self, a: u8) {} }", "&self | a: u8"),
+        ("|a, b: u8| c;", "a | b: u8"),
+        ("|| a;", ""),
+        ("f(a);", ""),
+    ] {
+        assert_eq!(inside_of(code, |code| code.params()), expected, "{code}");
+    }
+}
+
+#[test]
+fn result() {
+    for (code, expected) in [
+        ("fn f() -> Vec<A> {}", "Vec<A>"),
+        ("|| -> A { a };", "A"),
+        ("fn f() {}", ""),
+        ("|| a;", ""),
+    ] {
+        assert_eq!(
+            inside_of(code, |code| Vec::from_iter(code.result())),
+            expected,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn body() {
+    for (code, expected) in [
+        ("fn f() { a }", "{ a }"),
+        ("trait A { fn f(); }", ""),
+        ("|a| b;", "b"),
+        ("async { a };", "{ a }"),
+        ("loop { a }", "{ a }"),
+        ("while a { b }", "{ b }"),
+        ("for a in b { c }", "{ c }"),
+        ("match a { b if c => d, _ => e }", "d | e"),
+        ("if a { b }", ""),
+    ] {
+        assert_eq!(
+            inside_of(code, |code| Vec::from_iter(code.body())),
+            expected,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn value() {
+    for (code, expected) in [
+        ("let a = b;", "b"),
+        ("let a;", ""),
+        ("const A: u8 = 1;", "1"),
+        ("a = b;", "b"),
+        ("if let Some(a) = b {}", "b"),
+        ("while let Some(a) = b {}", "b"),
+        ("A { a: b, c };", "b | c"),
+        ("f(a);", ""),
+    ] {
+        assert_eq!(
+            inside_of(code, |code| Vec::from_iter(code.value())),
+            expected,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn definitions() {
+    for (code, expected) in [
+        ("struct A; struct B { b: Option<Box<A>> }", "struct A;"),
+        ("enum A { B, C(u8) } A::C;", "C(u8)"),
+        ("type A = u8; fn f() -> A {}", "type A = u8;"),
+        ("struct A { a: Vec<u8> }", ""),
+    ] {
+        assert_eq!(
+            inside_of(code, |code| code.definitions()),
+            expected,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn contains() {
+    let lib = "fn it() { a(b(c())); d(); }";
+    let calls = |code: &Code| matches!(code.kind(), Kind::Call { .. });
+    let tell = move |cx: FileCx, function: Code| {
+        let all: Vec<Code> = function.inside().filter(calls).collect();
+        let pairs = all
+            .iter()
+            .flat_map(|one| all.iter().map(move |other| (one, other)));
+        let pairs = pairs.filter(|(one, other)| one.contains(**other));
+        let pairs: Vec<String> = pairs
+            .map(|(one, other)| format!("{}{}", one.name(), other.name()))
+            .collect();
+        let functions = cx.project().functions().into_iter();
+        let same = functions.filter(|other| function.contains(*other)).count();
+        format!("{} {same}", pairs.join(" "))
     };
-    let found = about_it(&files, tell);
-    assert_eq!(
-        found,
-        [
-            "User | Open Closed | 0 ",
-            "Users Open | Open Closed | 2 Users"
-        ]
-    );
+    // The other file has the same code in it, at the same place.
+    let files = [("src/lib.rs", lib), ("src/a.rs", lib)];
+    assert_eq!(about_it(&files, tell), ["aa ab ac bb bc cc dd 1"]);
 }
 
 /// Looks up names in a rule, as `kind name` for each definition.
@@ -307,8 +465,37 @@ fn attributes() {
             "struct A { #[serde(rename = \"b\", skip)] it: u8 }",
             "rename skip b ---",
         ),
+        // The first one in a `cfg_attr` is the condition.
+        (
+            "#[cfg_attr(serde(no), serde(skip))] #[cfg_attr(derive(Debug), derive(Clone))] struct it;",
+            "skip none --+",
+        ),
     ] {
         assert_eq!(about(code, names), expected, "{code}");
+    }
+}
+
+#[test]
+fn the_value_of_an_attribute() {
+    let value = |code: Code| {
+        let value = code.attribute_value("serde", "skip");
+        value.map_or("none", Code::text).to_owned()
+    };
+    for (settings, expected) in [
+        ("skip = \"a\"", "\"a\""),
+        ("skip = false", "false"),
+        ("default, skip = 1", "1"),
+        // A word without a value stands for itself.
+        ("skip", "skip"),
+        ("skip(a)", "skip(a)"),
+        ("default", "none"),
+        ("default = \"skip\"", "none"),
+        ("", "none"),
+    ] {
+        let code = format!("#[serde({settings})] struct it;");
+        assert_eq!(about(&code, value), expected, "{code}");
+        let code = format!("#[cfg_attr(a, serde({settings}))] struct it;");
+        assert_eq!(about(&code, value), expected, "{code}");
     }
 }
 
@@ -345,40 +532,372 @@ fn uses_of_a_variable() {
     }
 }
 
+/// Whether the functions in the other files are compiled for Windows.
+fn others_on_windows(lib: &str, others: &[(&str, &str)]) -> Vec<String> {
+    let is_built = |cx: FileCx, out: &mut Findings| {
+        for function in cx.project().functions() {
+            let ask = |name: &str, _: Option<&str>| match name {
+                "windows" => Some(true),
+                "unix" => Some(false),
+                _ => None,
+            };
+            let built = function.is_built(ask);
+            let built = built.map_or("maybe", |yes| if yes { "yes" } else { "no" });
+            out.report(function, format!("{} {built}", function.name()));
+        }
+    };
+    let mut files = vec![("src/lib.rs", lib)];
+    files.extend(others);
+    let mut found = support::messages(&files, is_built);
+    found.sort();
+    found
+}
+
 #[test]
 fn a_condition_can_be_in_another_file() {
-    let project = |lines: &str, path: &str| {
-        on_windows(&[
-            ("src/main.rs", lines),
-            (path, "mod b;"),
-            ("src/lib.rs", "fn it() {}"),
-        ])
-    };
-    assert_eq!(project("", "src/a.rs"), ["yes"]);
+    let others = [
+        ("src/a.rs", "mod b; fn a() {}"),
+        ("src/a/b.rs", "mod c;"),
+        ("src/a/b/c.rs", "fn c() {}"),
+    ];
+    for (lib, expected) in [
+        ("mod a;", "yes"),
+        ("#[cfg(unix)] mod a;", "no"),
+        ("#[cfg(x)] mod a;", "maybe"),
+        ("#![cfg(unix)] mod a;", "no"),
+        ("cfg_if! { if #[cfg(unix)] { mod a; } }", "no"),
+        ("cfg_if! { if #[cfg(unix)] { } else { mod a; } }", "yes"),
+        // One way is enough, no matter which one comes first.
+        ("#[cfg(unix)] mod a; #[cfg(windows)] mod a;", "yes"),
+        ("#[cfg(windows)] mod a; #[cfg(unix)] mod a;", "yes"),
+        ("#[cfg(unix)] mod a; #[cfg(x)] mod a;", "maybe"),
+        ("#[cfg(x)] mod a; #[cfg(unix)] mod a;", "maybe"),
+        ("#[cfg(x)] mod a; #[cfg(windows)] mod a;", "yes"),
+        ("#[cfg(unix)] mod a; #[cfg(any())] mod a;", "no"),
+        ("#[path = \"a.rs\"] mod x; #[cfg(unix)] mod a;", "yes"),
+    ] {
+        let expected = [format!("a {expected}"), format!("c {expected}")];
+        assert_eq!(others_on_windows(lib, &others), expected, "{lib}");
+    }
+    // The way in between can have a condition too.
+    let others = [
+        ("src/a.rs", "#[cfg(unix)] mod b;"),
+        ("src/a/b.rs", "fn b() {}"),
+        ("src/c.rs", "#[cfg(x)] #[path = \"a/b.rs\"] mod b;"),
+    ];
+    assert_eq!(others_on_windows("mod a;", &others), ["b no"]);
+    assert_eq!(others_on_windows("mod a; mod c;", &others), ["b maybe"]);
+}
 
-    let rule = |main: &str| {
-        let is_built = |cx: FileCx, out: &mut Findings| {
-            for function in cx.project().functions() {
-                let unix = |name: &str, _: Option<&str>| Some(name != "unix");
-                out.report(function, format!("{:?}", function.is_built(unix)));
-            }
-        };
-        let files = [
-            ("src/lib.rs", main),
-            ("src/a.rs", "mod b;"),
-            ("src/a/b.rs", "fn f() {}"),
-        ];
-        support::messages(&files, is_built).remove(0)
+#[test]
+fn a_condition_can_choose_the_file() {
+    let others = [
+        ("src/a.rs", "fn usual() {}"),
+        ("src/unix.rs", "fn unix() {}"),
+        ("src/windows.rs", "fn windows() {}"),
+    ];
+    for (lib, expected) in [
+        (
+            "#[cfg_attr(unix, path = \"unix.rs\")] mod a; mod windows;",
+            "unix no, usual yes, windows yes",
+        ),
+        (
+            "#[cfg_attr(unix, path = \"unix.rs\")]
+             #[cfg_attr(windows, path = \"windows.rs\")] mod a;",
+            "unix no, usual no, windows yes",
+        ),
+        (
+            "#[cfg_attr(x, path = \"unix.rs\")] mod a; #[cfg(unix)] mod windows;",
+            "unix maybe, usual maybe, windows no",
+        ),
+        (
+            "#[cfg(unix)] #[cfg_attr(x, path = \"unix.rs\")] mod a; mod windows;",
+            "unix no, usual no, windows yes",
+        ),
+    ] {
+        assert_eq!(
+            others_on_windows(lib, &others).join(", "),
+            expected,
+            "{lib}"
+        );
+    }
+}
+
+/// The files with an `it` that others can use, or `none`.
+fn exported(files: &[(&str, &str)]) -> String {
+    struct Exported;
+    impl Plugin for Exported {
+        fn id(&self) -> &'static str {
+            "exported"
+        }
+        fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+            let is_it = |code: Code| {
+                let is_name = matches!(code.kind(), Kind::Path { .. } | Kind::Import { .. });
+                !is_name && code.name() == "it"
+            };
+            let mut all = cx.find(is_it);
+            assert!(!all.is_empty());
+            all.retain(|it| it.is_exported());
+            all.into_iter().for_each(|it| {
+                out.report(it, it.file());
+            });
+        }
+    }
+    let add = |check: zeroday::Check, (path, text): &(&str, &str)| check.file(path, text);
+    let findings = files.iter().fold(check(Exported), add).run();
+    let mut found: Vec<&str> = findings.iter().map(|f| f.message()).collect();
+    if found.is_empty() {
+        found.push("none");
+    }
+    found.join(" ")
+}
+
+#[test]
+fn what_others_can_use() {
+    for (code, expected) in [
+        ("pub fn it() {}", "src/lib.rs"),
+        ("fn it() {}", "none"),
+        ("pub(crate) fn it() {}", "none"),
+        ("pub mod a { pub fn it() {} }", "src/lib.rs"),
+        ("mod a { pub fn it() {} }", "none"),
+        ("pub mod a { mod b { pub fn it() {} } }", "none"),
+        ("pub fn f() { pub fn it() {} }", "none"),
+        // It is passed on.
+        ("mod a { pub fn it() {} pub fn b() {} } pub use a::it;", "src/lib.rs"),
+        ("mod a { pub fn it() {} pub fn b() {} } pub use a::b;", "none"),
+        ("mod a { pub fn it() {} } use a::it;", "none"),
+        ("mod a { pub fn it() {} } pub(crate) use a::it;", "none"),
+        ("mod a { pub fn it() {} fn b() {} } pub use a::*;", "src/lib.rs"),
+        ("mod a { fn it() {} } pub use a::*;", "none"),
+        ("mod a { pub mod b { pub fn it() {} } } pub use a::b;", "src/lib.rs"),
+        ("mod a { pub mod b { pub fn it() {} } } pub use a::b as c;", "src/lib.rs"),
+        ("mod a { pub fn it() {} } mod b { pub use crate::a::it; } pub use b::it as c;", "src/lib.rs"),
+        ("mod a { pub fn it() {} } mod b { pub use crate::a::it; }", "none"),
+        ("mod a { pub fn it() {} } mod b { pub use super::a::*; } pub use b::*;", "src/lib.rs"),
+        // What belongs to a type.
+        ("pub struct A; impl A { pub fn it(&self) {} }", "src/lib.rs"),
+        ("pub struct A; impl A { fn it(&self) {} }", "none"),
+        ("struct A; impl A { pub fn it(&self) {} }", "none"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } }", "none"),
+        ("mod a { pub struct A; } pub use a::A; mod b { impl crate::A { pub fn it(&self) {} } }", "src/lib.rs"),
+        ("pub struct A { pub it: u8 }", "src/lib.rs"),
+        ("pub struct A { it: u8 }", "none"),
+        ("mod a { pub struct A { pub it: u8 } }", "none"),
+        ("pub enum A { it }", "src/lib.rs"),
+        ("pub enum A { B { it: u8 } }", "src/lib.rs"),
+        ("enum A { it }", "none"),
+        // Traits.
+        ("pub trait A { fn it(&self); }", "src/lib.rs"),
+        ("trait A { fn it(&self); }", "none"),
+        ("pub struct A; impl Clone for A { fn it(&self) {} }", "src/lib.rs"),
+        ("struct A; impl Clone for A { fn it(&self) {} }", "none"),
+        ("pub struct A; trait B {} impl B for A { fn it(&self) {} }", "none"),
+        ("pub trait B {} impl B for Vec<u8> { fn it(&self) {} }", "src/lib.rs"),
+        ("pub trait B {} impl<T> B for T { fn it(&self) {} }", "src/lib.rs"),
+        // Others get a value of it.
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub fn b() -> Option<a::A> {}", "src/lib.rs"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } fn b() -> a::A {}", "none"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub fn b() { a::A; }", "none"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub type B = a::A;", "src/lib.rs"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B { pub a: a::A }", "src/lib.rs"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B { a: a::A }", "none"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub enum B { C(a::A) }", "src/lib.rs"),
+        (
+            "mod a { pub struct A; impl A { pub fn it(&self) {} } pub struct B; impl B { pub fn a(&self) -> A { A } } }
+            pub fn b() -> a::B {}",
+            "src/lib.rs",
+        ),
+        (
+            "mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B;
+            impl Iterator for B { type Item = a::A; }",
+            "src/lib.rs",
+        ),
+        // These need no module.
+        ("mod a { #[no_mangle] extern \"C\" fn it() {} }", "src/lib.rs"),
+        ("mod a { #[unsafe(no_mangle)] pub extern \"C\" fn it() {} }", "src/lib.rs"),
+        ("mod a { #[inline] pub fn it() {} }", "none"),
+        // One for each system.
+        ("#[cfg(unix)] mod a { pub fn it() {} } #[cfg(unix)] pub use a::it; #[cfg(windows)] pub fn it() {}", "src/lib.rs src/lib.rs"),
+    ] {
+        assert_eq!(exported(&[("src/lib.rs", code)]), expected, "{code}");
+    }
+}
+
+#[test]
+fn others_only_use_libraries() {
+    let it = "pub fn it() {}";
+    for (files, expected) in [
+        (&[("src/lib.rs", it)][..], "src/lib.rs"),
+        (&[("src/main.rs", it)], "none"),
+        (&[("src/main.rs", it), ("src/lib.rs", it)], "src/lib.rs"),
+        (&[("src/main.rs", it), ("src/lib.rs", "")], "none"),
+        (
+            &[("src/lib.rs", "pub mod a;"), ("src/a.rs", it)],
+            "src/a.rs",
+        ),
+        (&[("src/lib.rs", "mod a;"), ("src/a.rs", it)], "none"),
+        (
+            &[("src/lib.rs", "mod a; pub use a::*;"), ("src/a.rs", it)],
+            "src/a.rs",
+        ),
+        // Another package of the project has it in its own library.
+        (
+            &[
+                ("src/lib.rs", "pub use other::it;"),
+                ("other/Cargo.toml", "[package]\nname = \"other\""),
+                (
+                    "other/src/lib.rs",
+                    "pub mod a { pub fn it() {} } pub use a::it;",
+                ),
+            ],
+            "other/src/lib.rs",
+        ),
+        (&[("src/lib.rs", ""), ("tests/a.rs", it)], "none"),
+    ] {
+        let manifest = ("Cargo.toml", "[package]\nname = \"app\"");
+        let files: Vec<_> = std::iter::once(manifest)
+            .chain(files.iter().copied())
+            .collect();
+        assert_eq!(exported(&files), expected, "{files:?}");
+    }
+}
+
+#[test]
+fn everything_in_a_signature() {
+    let types = |code: Code<'_>| {
+        let types = code.signature().into_iter();
+        let types = types.filter(|part| matches!(part.kind(), Kind::NamedType { .. }));
+        types.map(Code::text).collect::<Vec<_>>().join(" ")
     };
-    assert_eq!(rule("mod a;"), "Some(true)");
-    assert_eq!(rule("#[cfg(unix)] mod a;"), "Some(false)");
-    assert_eq!(
-        rule("cfg_if! { if #[cfg(unix)] { mod a; } }"),
-        "Some(false)"
-    );
-    // One way is enough.
-    assert_eq!(
-        rule("#[cfg(unix)] mod a; #[cfg(windows)] mod a;"),
-        "Some(true)"
-    );
+    for (code, expected) in [
+        ("fn it() {}", ""),
+        (
+            "fn it(a: A, b: &[B]) -> Result<C, D> { let e: E; }",
+            "A B Result<C, D> C D",
+        ),
+        ("fn it<T: From<a::Error>>() {}", "T From<a::Error> a::Error"),
+        (
+            "fn it<T>() where T: From<a::Error> {}",
+            "T T From<a::Error> a::Error",
+        ),
+        (
+            "fn it(a: impl Fn(A) -> B, c: Box<dyn C>) {}",
+            "Fn A B Box<dyn C> C",
+        ),
+        ("#[a(B)] fn it() { fn c(d: D) {} }", ""),
+        (
+            "pub trait A { fn it(&self, b: B) -> Self::C; }",
+            "B Self::C",
+        ),
+        ("struct it { pub a: A, b: B }", "A"),
+        ("enum it { A(A), B { b: B } }", "A B"),
+        ("trait it: A { fn b(c: C) { let d: D; } }", "A C"),
+        ("const it: A = B { c: 1 };", "A"),
+    ] {
+        assert_eq!(about(code, types), expected, "{code}");
+    }
+}
+
+/// What `find` gives for `src/lib.rs`, as text.
+fn found(
+    code: &str,
+    find: impl for<'a> Fn(FileCx<'a>) -> Vec<Code<'a>> + Send + Sync + 'static,
+) -> Vec<String> {
+    let rule = move |cx: FileCx, out: &mut Findings| {
+        for code in find(cx) {
+            out.report(code, code.text());
+        }
+    };
+    support::messages(&[("src/lib.rs", code)], rule)
+}
+
+#[test]
+fn a_macro_that_passes_everything_on() {
+    let uses = |rules: &str| {
+        let code = format!("macro_rules! it {{ {rules} }} fn f() {{ it!(1); }}");
+        let macros = found(&code, |cx| cx.macros("log::error!"));
+        macros.contains(&"it!(1)".to_owned())
+    };
+    for (rules, expected) in [
+        ("($($all:tt)*) => { log::error!($($all)*) }", true),
+        ("($($all:tt)*) => { log::error!($($all)*); };", true),
+        ("($($all:tt)*) => {{ ::log::error!($($all)*); }};", true),
+        ("($x:expr) => { log::error!($x) }", true),
+        (
+            "($x:expr $(, $y:expr)* $(,)?) => { log::error!($x $(, $y)*) }",
+            true,
+        ),
+        // These do more, or something else.
+        ("($($all:tt)*) => { log::warn!($($all)*) }", false),
+        (
+            "($($all:tt)*) => { log::error!(target: \"a\", $($all)*) }",
+            false,
+        ),
+        ("($($all:tt)*) => { save(); log::error!($($all)*) }", false),
+        ("($($all:tt)*) => { return log::error!($($all)*) }", false),
+        ("($($all:tt)*) => { log::error!($($all)*).save() }", false),
+        (
+            "($x:expr) => { log::error!($x) }; ($x:expr, $y:expr) => { save($x) }",
+            false,
+        ),
+        ("($x:expr) => { log::error!(\"{}\", $x) }", false),
+        ("($x:expr) => { !($x) }", false),
+        ("() => {}", false),
+        ("", false),
+    ] {
+        assert_eq!(uses(rules), expected, "{rules}");
+    }
+    // Through several, and in a circle.
+    let several = "macro_rules! a { ($($all:tt)*) => { crate::b!($($all)*) } }
+        macro_rules! b { ($($all:tt)*) => { log::error!($($all)*) } }
+        macro_rules! c { ($($all:tt)*) => { d!($($all)*) } }
+        macro_rules! d { ($($all:tt)*) => { c!($($all)*) } }
+        fn f() { a!(1); b!(2); c!(3); log::error!(4); other::a!(5); }";
+    let macros = found(several, |cx| cx.macros("log::error"));
+    let calls: Vec<&str> = macros
+        .iter()
+        .map(String::as_str)
+        .filter(|text| !text.contains('$'))
+        .collect();
+    assert_eq!(calls, ["a!(1)", "b!(2)", "log::error!(4)"]);
+}
+
+#[test]
+fn a_macro_has_a_definition() {
+    let code = "macro_rules! fail { () => {} } mod a { macro_rules! stop { () => {} } }
+        fn f() { fail!(); crate::fail!(); stop!(); println!(); log::fail!(); }";
+    let names = found(code, |cx| {
+        let macros = cx.find(|code| matches!(code.kind(), Kind::Macro { .. }));
+        macros.into_iter().flat_map(Code::definitions).collect()
+    });
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names[0].starts_with("macro_rules! fail"));
+}
+
+#[test]
+fn a_call_is_written_in_a_library() {
+    for (code, expected) in [
+        ("use std::fs; fn f(p: P) { fs::read(p); }", "fs::read(p)"),
+        ("use std::fs::read; fn f(p: P) { read(p); }", "read(p)"),
+        ("use std::fs::read as get; fn f(p: P) { get(p); }", "get(p)"),
+        (
+            "fn f(p: P) { std::fs::File::open(p); }",
+            "std::fs::File::open(p)",
+        ),
+        // This could be from somewhere else.
+        ("use std::fs::*; fn f(p: P) { read(p); }", ""),
+        ("fn f(p: P) { std::fs::log!(p); }", "std::fs::log!(p)"),
+        ("mod fs { pub fn read() {} } fn f() { fs::read(); }", ""),
+        ("fn f(p: P) { p.read(); std::fsx::read(p); }", ""),
+        // Only the name counts, and not what goes into it.
+        ("fn f() { save(std::fs::A); }", ""),
+    ] {
+        let calls = found(code, |cx| {
+            cx.find(|code| {
+                let is_call = !matches!(code.kind(), Kind::Path { .. } | Kind::Import { .. });
+                is_call && code.is_written_in("std::fs")
+            })
+        });
+        assert_eq!(calls.join(", "), expected, "{code}");
+    }
 }

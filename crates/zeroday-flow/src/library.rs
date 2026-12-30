@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use zeroday_ast::{File, Kind, NodeId, Place, Project, TUPLE, Type, UNKNOWN_ERROR};
+use zeroday_ast::{File, Kind, LIST, NodeId, Place, Project, TUPLE, Type, UNKNOWN_ERROR};
 
 /// What comes out of a function.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -569,9 +569,16 @@ const CONTAINERS: &[&str] = &[
     "OnceLock",
     "OsStr",
     "OsString",
+    "OwnedMutexGuard",
+    "OwnedRwLockReadGuard",
+    "OwnedRwLockWriteGuard",
     "PathBuf",
+    "Ref",
     "RefCell",
+    "RefMut",
     "RwLock",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
     "SmallVec",
     "String",
     "Url",
@@ -599,6 +606,7 @@ pub fn is_a_plain_container(ty: &str) -> bool {
             | "String"
             | "Vec"
             | "VecDeque"
+            | LIST
     )
 }
 
@@ -3303,6 +3311,7 @@ const HOLDERS: &[&str] = &[
     "Result",
     "TypedBody",
     "Vec",
+    LIST,
 ];
 
 /// Whether a type is the address of a computer. It has no text, but it can be one that
@@ -3345,7 +3354,8 @@ impl Look<'_> {
         };
         self.left.set(fewer);
         let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-        let is_harmless = |ty: &Type| self.holds_no_text(ty, is_in_list || last == "Vec");
+        let is_harmless =
+            |ty: &Type| self.holds_no_text(ty, is_in_list || matches!(last, "Vec" | LIST));
         if ty.name == TUPLE {
             return ty.args.iter().all(is_harmless);
         }

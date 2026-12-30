@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{ExitKind, Guess, Place};
+use zeroday_ast::{Certainty, ExitKind, Guess, Place, Walk};
 
 use crate::{Code, Kind};
 
@@ -35,14 +35,13 @@ impl<'a> Code<'a> {
         }
         let find = || self.functions_that_call(name);
         let always = self.sources.always_calling(name, find);
-        always.get().is_some_and(|always| self.goes_to(always))
+        always.get().is_some_and(|always| self.only_goes_to(always))
     }
 
     /// Whether this only goes to these functions.
-    fn goes_to(self, functions: &HashSet<Place>) -> bool {
-        let targets = self.possible_targets().unwrap_or_default();
-        // The one in a trait has no body, if each type has its own.
-        let mut targets = targets.iter().filter(|target| target.body().is_some());
+    fn only_goes_to(self, functions: &HashSet<Place>) -> bool {
+        let targets = self.possible_bodies().unwrap_or_default();
+        let mut targets = targets.iter();
         let is_one = |target: &Code| functions.contains(&target.place);
         targets.next().is_some_and(is_one) && targets.all(is_one)
     }
@@ -50,17 +49,28 @@ impl<'a> Code<'a> {
     /// Every function of the project that always calls something with this name.
     fn functions_that_call(self, name: &str) -> HashSet<Place> {
         let at = |place: Place| Code { place, ..self };
-        let calls = self.sources.project().calls();
-        let leads = calls.leading_to(|place| at(place).is_call_to(name));
+        let project = self.sources.project();
+        let calls = project.calls();
+        let walk = Walk {
+            stop: None,
+            least: Certainty::SameName,
+            with_tests: true,
+        };
+        let wanted = calls
+            .all_calls(project)
+            .filter(|&place| at(place).is_call_to(name));
+        let leads = calls.leading_to(project, wanted, walk);
+        let leads: HashSet<Place> = leads.functions().collect();
         let mut always = HashSet::new();
         // A function comes after those that it calls, so we already know about them.
-        let functions = calls.in_order(|_| Guess::Nothing).into_iter().flatten();
-        for function in functions.filter(|&place| leads.route(place).is_some()) {
+        let functions = calls.in_order(|_| Guess::Any).into_iter().flatten();
+        for function in functions.filter(|place| leads.contains(place)) {
             if !matches!(at(function).kind(), Kind::Function { .. }) {
                 continue;
             }
-            let is_it =
-                |code: Code| code.is_call_to(name) || code.is_any_call() && code.goes_to(&always);
+            let is_it = |code: Code| {
+                code.is_call_to(name) || code.is_any_call() && code.only_goes_to(&always)
+            };
             let exits = at(function).exits_without(is_it);
             let is_bad = |kind| matches!(kind, ExitKind::Error | ExitKind::Panic);
             if exits.iter().all(|exit| is_bad(exit.kind)) {

@@ -108,8 +108,11 @@ impl<'a> Code<'a> {
     /// Whether `#[derive(..)]` above a type has this name, such as `Debug` or
     /// `serde::Serialize`. It also looks into `#[cfg_attr(..)]`.
     pub fn derives(self, wanted: &str) -> bool {
-        let derives = self.attribute_args("derive");
-        derives.into_iter().any(|one| one.is_named(wanted))
+        let derived = self.source().tree.derived(self.place.node).into_iter();
+        let mut derived = derived.map(|name| self.at(name));
+        // The `Debug` in `#[educe(Debug = ..)]` has no full name.
+        let is_label = |code: Code| matches!(code.kind(), Kind::Named { .. });
+        derived.any(|one| one.is_named(wanted) || is_label(one) && one.name() == wanted)
     }
 
     /// What is in the brackets of an attribute such as `#[serde(..)]`. If it has several of

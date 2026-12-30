@@ -147,14 +147,12 @@ fn outside(file: &File) -> Vec<(&str, NodeId)> {
     let tree = &file.tree;
     let mut nodes = file.names.macros().to_vec();
     nodes.extend(file.unread.iter().map(|unread| tree.node_at(unread.span)));
+    let mut derived = Vec::new();
     let mut open = vec![tree.root()];
     while let Some(id) = open.pop() {
         match tree.kind(id) {
             Kind::Global { .. } | Kind::Macro { .. } => nodes.push(id),
-            Kind::TypeDef { .. } => nodes.extend(tree.extra(id).iter().filter(|&&id| {
-                matches!(tree.kind(id), Kind::Attribute { path, .. }
-                    if tree.text(tree.node(*path).span) == "derive")
-            })),
+            Kind::TypeDef { .. } => derived.extend(tree.derived(id)),
             Kind::File { .. }
             | Kind::Module { .. }
             | Kind::Impl { .. }
@@ -164,10 +162,14 @@ fn outside(file: &File) -> Vec<(&str, NodeId)> {
     }
     // Some unread parts are the whole file.
     nodes.retain(|&id| id != tree.root());
+    let is_attribute = |&id: &NodeId| matches!(tree.kind(id), Kind::Attribute { .. });
+    let derived = derived.into_iter();
+    let derived = derived.filter_map(|name| Some((name, tree.around(name).find(is_attribute)?)));
+    let nodes = nodes.into_iter().map(|id| (id, id)).chain(derived);
     let is_word = |word: &str| word.starts_with(|c: char| c == '_' || c.is_alphabetic());
     let mut words: Vec<(&str, NodeId)> = Vec::new();
-    for id in nodes {
-        let tokens = tree.tokens(tree.node(id).span).iter();
+    for (part, id) in nodes {
+        let tokens = tree.tokens(tree.node(part).span).iter();
         let found = tokens.map(|&token| tree.text(token));
         words.extend(found.filter(|word| is_word(word)).map(|word| (word, id)));
     }

@@ -1,6 +1,7 @@
 //! Reads Rust source code into the shared tree of `zeroday-ast`.
 
 mod clock;
+mod condition;
 mod macros;
 mod parser;
 mod select;

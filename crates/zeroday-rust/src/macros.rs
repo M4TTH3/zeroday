@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree as Parsed};
-use zeroday_ast::{Choice, Kind, Literal, NodeId, Span, Unread, Why, holes};
+use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, holes};
 
 use crate::parser::{child, children, is_comment};
 use crate::translate::Translator;
@@ -28,6 +28,7 @@ impl Translator<'_> {
         };
         let mut args = Vec::new();
         if let Some(body) = child(node, "token_tree") {
+            self.note_choices(self.text(name), body);
             let was_read;
             (args, was_read) = self.macro_body(self.span(name), body);
             self.add_names_in_text(self.text(name), &mut args);
@@ -152,12 +153,13 @@ impl Translator<'_> {
         {
             return (branches, true);
         }
-        let changed = match self.source(name).ends_with("cfg_if") {
-            true => {
-                self.note_choices(group);
-                self.without_conditions(group, body)
-            }
-            false => self.without_marks(group, body),
+        let changed = match self.source(name) {
+            name if name.ends_with("cfg_if") => self.without_conditions(group, body),
+            // In `derive_where(Debug; T)`, the types at the end are no Rust.
+            name if name.ends_with("derive_where") => body
+                .split_once(';')
+                .map(|(names, types)| format!("{names}{}", " ".repeat(types.len() + 1))),
+            _ => self.without_marks(group, body),
         };
         let body = changed.as_deref().unwrap_or(body);
         let with_names = names_for_inputs(body);
@@ -325,35 +327,6 @@ impl Translator<'_> {
             }
         }
         String::from_utf8(plain).ok()
-    }
-
-    /// Notes for each part of a `cfg_if!` when it is compiled. A part after an `else` also needs
-    /// the conditions before it to be wrong.
-    fn note_choices(&mut self, group: Node) {
-        /// With thousands of parts, each would need all conditions before it.
-        const MAX: usize = 50;
-
-        let mut cursor = group.walk();
-        let all: Vec<Node> = group.children(&mut cursor).collect();
-        let parts = all.get(1..all.len().saturating_sub(1)).unwrap_or_default();
-        let mut conditions: Vec<(Span, bool)> = Vec::new();
-        for part in parts.iter().filter(|part| !is_comment(**part)) {
-            let span = self.span(*part);
-            let text = self.text(*part);
-            if text.starts_with('[') {
-                conditions.push((span, true));
-            } else if text.starts_with('{') && conditions.len() <= MAX {
-                for &(condition, is) in &conditions {
-                    let code = span;
-                    self.out.choice(Choice {
-                        code,
-                        condition,
-                        is,
-                    });
-                }
-                conditions.iter_mut().for_each(|(_, is)| *is = false);
-            }
-        }
     }
 
     /// In `warn!(?error, id = %user.id, "text")`, the `?` and `%` only say how to
@@ -677,7 +650,7 @@ fn names_in_text(text: &str) -> Vec<(usize, &str)> {
     names
 }
 
-fn is_name(text: &str) -> bool {
+pub fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_alphabetic() || c == '_')
         && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }

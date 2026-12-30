@@ -33,21 +33,20 @@ const ALL: &[Known] = &[
     Known {
         why: "a map counts as a whole, because its items are pairs and `get` gives one half",
         seeds: FIELDS_AND_TYPES,
-        rewrites: &[
-            "map",
-            "map entry",
-            "map entry that is set",
-            "map get",
-            "map get_mut",
-            "map index",
-            "map keys",
-            "map values",
-        ],
+        rewrites: &["map", "map entry", "map entry that is set", "map get"],
     },
     Known {
         why: "the same, but we still know the type of an item",
         seeds: FIELDS,
-        rewrites: &["map entry with a list", "map in a loop", "map with collect"],
+        rewrites: &[
+            "map entry with a list",
+            "map get_mut",
+            "map in a loop",
+            "map index",
+            "map keys",
+            "map values",
+            "map with collect",
+        ],
     },
     Known {
         why: "a map has an `insert` with two inputs too, and nobody knows the type of the list",
@@ -98,11 +97,12 @@ const ALL: &[Known] = &[
     Known {
         why: "the method puts it into a new tuple or a case",
         seeds: FIELDS_AND_TYPES,
-        rewrites: &[
-            "iterator partition",
-            "list with split_first",
-            "option map with a case",
-        ],
+        rewrites: &["iterator partition"],
+    },
+    Known {
+        why: "the same, but we still know the type",
+        seeds: FIELDS,
+        rewrites: &["list with split_first", "option map with a case"],
     },
     Known {
         why: "what comes out of a closure that is an input or a field is a guess",
@@ -137,15 +137,11 @@ const ALL: &[Known] = &[
         why: "Rust calls the method of a trait here, and the code does not name it",
         seeds: FIELDS,
         rewrites: &[
+            "Deref",
             "Deref by itself",
             "own FromIterator",
             "own iterator in a loop",
         ],
-    },
-    Known {
-        why: "the same, and the type after `*` is not known",
-        seeds: FIELDS_AND_TYPES,
-        rewrites: &["Deref"],
     },
     Known {
         why: "a value is written through a method, which does not say where it goes",

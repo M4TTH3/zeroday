@@ -152,6 +152,20 @@ fn all_versions_of_an_import_count() {
         fn f() { imp::run(1); }";
     // Without a `Cargo.toml`, `imp` can also be another package.
     assert_eq!(called_in(modules), ["a::run or b::run or imp::run"]);
+    // One line without a condition is enough, also for the files below it.
+    for lib in [
+        "mod a;",
+        "#[cfg(unix)] mod a; mod a;",
+        "mod a; #[cfg(unix)] mod a;",
+    ] {
+        let lib = format!("{lib} use crate::a::b::*; use x::*; fn f() {{ run(1); }}");
+        let files = [
+            ("src/lib.rs", &*lib),
+            ("src/a.rs", "pub mod b;"),
+            ("src/a/b.rs", "pub fn run() {}"),
+        ];
+        assert_eq!(called(&files), ["crate::a::b::run"], "{lib}");
+    }
 }
 
 /// Code that is never compiled must not hide the real function.
@@ -570,7 +584,7 @@ fn circles_of_calls_are_found() {
     assert_eq!(loops(&[("a.rs", through_type)]), [["a"]]);
     let default = "trait T { fn a(&self) { S.b(); } } struct S; impl T for S {}
         impl S { fn b(&self) { self.a(); } }";
-    assert_eq!(loops(&[("a.rs", default)]).len(), 0);
+    assert_eq!(loops(&[("a.rs", default)]), [["a", "b"]]);
     let default = "trait T { fn a(&self) { b(x); } } struct S; impl T for S {}
         fn b(s: S) { s.a(); }";
     assert_eq!(loops(&[("a.rs", default)]), [["a", "b"]]);
@@ -962,7 +976,7 @@ fn written_types_are_found() {
         ("fn f(t: X) { t.as_str(); }", "str"),
         ("fn f(t: X) { t.to_string(); }", "String"),
         ("fn f(t: X) { t.to_lowercase(); }", "String"),
-        ("fn f(t: X) { t.as_bytes(); }", "Vec"),
+        ("fn f(t: X) { t.as_bytes(); }", "(list)"),
         ("fn f(t: X) { t.into_bytes(); }", "Vec"),
         // All ways through some code have the same type.
         (
@@ -985,9 +999,10 @@ fn written_types_are_found() {
         ("fn f(p: Page) { p.first; }", "unknown"),
         ("fn f() { let u = any::<User>(); u; }", "unknown"),
         ("use a::T; fn f<T>(x: T) { x; }", "<T>"),
-        ("fn f<T: Key>(x: T::Id) { x; }", "<T>::Id"),
+        // This one can be any type.
+        ("fn f<T: Key>(x: T::Id) { x; }", "unknown"),
         ("fn f() { let t = \"a\"; t; }", "str"),
-        ("fn f() { let t = b\"a\"; t; }", "unknown"),
+        ("fn f() { let t = b\"a\"; t; }", "(list)"),
         (
             "fn f() { let s = Shape::Rect { w: 1 }; s; }",
             "crate::Shape",
@@ -1263,11 +1278,8 @@ fn what_a_loop_goes_through_has_a_type() {
         ("fn f(l: Arc<Vec<u8>>) { for x in l.iter() { x; } }", "u8"),
         ("fn f(l: VecDeque<u8>) { for x in l { x; } }", "u8"),
         ("fn f(l: HashSet<u8>) { for x in l { x; } }", "u8"),
+        ("fn f(l: Vec<u8>) { for x in l.chunks(2) { x; } }", "(list)"),
         // These give something else.
-        (
-            "fn f(l: Vec<u8>) { for x in l.chunks(2) { x; } }",
-            "unknown",
-        ),
         (
             "fn f(l: Vec<u8>) { for x in l.iter().enumerate() { x; } }",
             "(tuple)",
@@ -1315,7 +1327,7 @@ fn what_the_standard_library_gives_has_a_type() {
         ("fn f() { let c = Client::builder(); c; }", "unknown"),
         (
             "fn f() { let c = regex::Regex::new(a).unwrap(); c; }",
-            "unknown",
+            "regex::Regex",
         ),
         (
             "fn f() { let m = Arc::new(Mutex::new(x)); m.lock().unwrap(); }",
@@ -1325,7 +1337,7 @@ fn what_the_standard_library_gives_has_a_type() {
         ("fn f(u: User) { vec![u]; }", "Vec"),
         ("fn f(u: User) { let v = vec![u]; v[0].id; }", "i64"),
         ("fn f(u: User) { (u, 1).0.id; }", "i64"),
-        ("fn f(u: User) { [u]; }", "unknown"),
+        ("fn f(u: User) { [u]; }", "(list)"),
         // Signs.
         ("fn f(u: &User) { *u; }", "crate::User"),
         ("fn f(u: Box<User>) { *u; }", "crate::User"),
@@ -1346,7 +1358,7 @@ fn what_the_standard_library_gives_has_a_type() {
         ("fn f(s: Store) { s.list[1..].len(); }", "usize"),
         ("fn f(s: Store) { s.list.first().unwrap().id; }", "i64"),
         ("fn f(s: Store) { s.list.get(1).unwrap().id; }", "i64"),
-        ("fn f(s: Store) { s.list.get(1..2).unwrap(); }", "Vec"),
+        ("fn f(s: Store) { s.list.get(1..2).unwrap(); }", "(list)"),
         ("fn f(s: Store) { s.first().unwrap().id; }", "i64"),
         (
             "fn f(s: Store) { s.users.lock().unwrap().get(&1).unwrap().id; }",
@@ -1487,7 +1499,7 @@ fn a_type_can_stand_for_an_unknown_one() {
             "std::process::Command",
         ),
         ("*Own::new()", "crate::Own", "crate::Own"),
-        ("*Points::new()", "unknown", "unknown"),
+        ("*Points::new()", "crate::Own", "crate::Own"),
     ] {
         let own = "struct Own; impl Own { fn new() -> Own { Own } } struct Points;
             impl Points { fn new() -> Points { Points } }
@@ -1634,7 +1646,7 @@ fn a_star_does_not_hide_what_everyone_uses() {
 fn an_item_of_a_list_has_a_type() {
     for (code, expected) in [
         ("fn f(l: Vec<u8>) { l[0]; }", "u8"),
-        ("fn f(l: Vec<u8>) { l[1..]; }", "Vec"),
+        ("fn f(l: Vec<u8>) { l[1..]; }", "(list)"),
         ("fn f(l: Vec<u8>) { l[1..][0]; }", "u8"),
         ("fn f(l: HashMap<u8, i64>) { l[0]; }", "i64"),
         ("fn f(x: u8) { let l = vec![x]; l; }", "Vec"),
@@ -1737,7 +1749,7 @@ fn inputs_of_closures_have_the_type_that_the_function_says() {
         (
             "struct S; impl S { fn each(&self, f: impl Fn(u8)) {} }",
             "S.each(|x| { x; })",
-            "unknown",
+            "u8",
         ),
         (
             "struct S; impl S { fn each(&self, f: impl Fn(u8)) {} }",

@@ -9,12 +9,16 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::calls::Calls;
+use crate::condition::NOTHING_KNOWN;
+use crate::derefs::Derefs;
 use crate::exports::{self, Part};
+use crate::for_others::Exported;
 use crate::hidden::Hidden;
 use crate::known::{KnownMethods, NameAt};
-use crate::modules::{self, Home, NO_PACKAGE, Package};
+use crate::modules::{self, Above, Home, NO_PACKAGE, Package};
 use crate::names::{MAX_LENGTH, Names, Surroundings};
 use crate::passed_on::PassedOn;
+use crate::passing_macros::PassingMacros;
 use crate::reach::Reach;
 use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names, unseen};
 
@@ -56,10 +60,10 @@ pub struct File {
     is_example: bool,
     /// Whether a `#[cfg]` decides if it is compiled.
     pub(crate) is_conditional: bool,
-    /// The lines such as `mod name;` that lead to it, one list for each way.
-    pub(crate) ways: Vec<Vec<Place>>,
+    /// The lines such as `mod name;` that lead to it.
+    pub(crate) above: Above,
     /// Whether other packages can use what is in it.
-    is_library: bool,
+    pub(crate) is_library: bool,
 }
 
 impl File {
@@ -112,9 +116,12 @@ pub struct Project {
     known: HashMap<Place, Vec<Place>>,
     calls: Calls,
     hidden: OnceLock<Hidden>,
+    pub(crate) exported: OnceLock<Exported>,
+    pub(crate) passing_macros: OnceLock<PassingMacros>,
     /// See [`Project::is_in_a_macro`]. Not in a `OnceLock`, because whoever fills one with
     /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
     in_macros: HashSet<String>,
+    pub(crate) derefs: Derefs,
 }
 
 /// What the names in each file mean. A file can be several modules.
@@ -223,17 +230,6 @@ impl Named {
     }
 }
 
-/// The lines that lead to a file, one list for each way.
-fn ways_to(home: &Home) -> impl Iterator<Item = Vec<Place>> {
-    let place = |&(file, node): &(usize, NodeId)| Place {
-        file: FileId::new(file),
-        node,
-    };
-    home.ways
-        .iter()
-        .map(move |way| way.iter().map(place).collect())
-}
-
 impl Project {
     /// Connects the files of a project.
     pub fn new(sources: Vec<(String, Tree)>, packages: Vec<Package>) -> Self {
@@ -254,15 +250,16 @@ impl Project {
             .flat_map(|(file, homes)| homes.iter().map(move |home| (file, home)))
             .collect();
         let names = look_up(&sources, &packages, &homes);
-        let files = sources.into_iter().zip(names).zip(&found.homes);
+        let homes = found.homes.iter().zip(found.above);
+        let files = sources.into_iter().zip(names).zip(homes);
         let mut files: Vec<File> = files
-            .map(|(((path, tree), names), homes)| File {
+            .map(|(((path, tree), names), (homes, above))| File {
                 names: names.unwrap_or_default(),
                 is_test: homes.iter().all(|home| home.is_test),
                 is_example: homes.iter().any(|home| is_example(home, &packages)),
                 is_library: homes.iter().any(|home| home.is_library),
                 is_conditional: homes.iter().any(|home| home.is_conditional),
-                ways: homes.iter().flat_map(ways_to).collect(),
+                above,
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
                 modules: homes.iter().map(|home| home.module.clone()).collect(),
                 packages: homes.iter().map(|home| home.package).collect(),
@@ -284,8 +281,10 @@ impl Project {
         }
 
         let mut named = Named::default();
+        let mut derefs = Derefs::default();
         for (index, file) in files.iter_mut().enumerate() {
             named.add(FileId::new(index), file);
+            derefs.add(FileId::new(index), file);
         }
         let paths = files.iter().map(|file| file.path.clone());
         let mut project = Project {
@@ -293,12 +292,15 @@ impl Project {
             paths: paths.zip((0..).map(FileId::new)).collect(),
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
             in_macros: files.par_iter().flat_map_iter(names_in_macros).collect(),
+            derefs,
             files,
             definitions: named.definitions,
             cases: named.cases,
             macros: named.macros,
             passed_on: OnceLock::new(),
             hidden: OnceLock::new(),
+            exported: OnceLock::new(),
+            passing_macros: OnceLock::new(),
             reach: Reach::of(&packages),
             known: HashMap::new(),
             calls: Calls::default(),
@@ -522,6 +524,25 @@ impl Project {
         self.macros.get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// The `macro_rules` that a name stands for, such as the `fail` in `fail!(x)`. Empty for a
+    /// macro of a library.
+    pub fn macro_definitions(&self, name: Place) -> Vec<Place> {
+        let file = self.file(name.file);
+        let full = file.names.globals(name.node).iter();
+        // Without an import, it can be from anywhere in the project.
+        let own = full.filter(|name| !name.contains("::") || self.is_own(name));
+        // It can have another name here.
+        let mut last: Vec<&str> = own.filter_map(|name| name.rsplit("::").next()).collect();
+        if file.names.globals(name.node).is_empty() {
+            let tree = &file.tree;
+            last.extend(tree.kind(name.node).name().map(|name| tree.text(name)));
+        }
+        last.sort_unstable();
+        last.dedup();
+        let places = last.into_iter().flat_map(|name| self.macros(name));
+        places.copied().collect()
+    }
+
     /// Every name of a `macro_rules` in the project, with where it is defined.
     pub fn all_macros(&self) -> impl Iterator<Item = (&str, &[Place])> {
         let macros = self.macros.iter();
@@ -581,7 +602,12 @@ impl Project {
         let ends = full_name.match_indices("::").map(|(end, _)| end);
         // `my_app::bin::tool` is the longest one there is.
         let mut packages = ends.take(3).map(|end| &full_name[..end]);
-        packages.any(|name| name == NO_PACKAGE || self.roots.contains(name))
+        packages.any(|name| self.is_root(name))
+    }
+
+    /// Whether this is what `crate` means somewhere, and not something in it.
+    pub(crate) fn is_root(&self, full_name: &str) -> bool {
+        full_name == NO_PACKAGE || self.roots.contains(full_name)
     }
 
     /// The same for the name of a value or a macro, such as `is_safe` or `ensure!`. Also
@@ -603,21 +629,20 @@ impl Project {
         all.any(|own| self.name_starts_with(own, module))
     }
 
-    /// Whether some code is part of every program, so there is no `#[cfg(windows)]` around it,
+    /// Whether some code is part of every build, so there is no `#[cfg(windows)]` around it,
     /// and it is not in a test or in a macro.
     pub fn is_always_there(&self, at: Place) -> bool {
         let file = self.file(at.file);
         let tree = &file.tree;
-        let is_optional = |id: NodeId| {
-            let is_macro = match tree.kind(id) {
-                Kind::Macro { .. } => true,
-                Kind::Other { name, .. } => *name == "macro_rules",
-                _ => false,
-            };
-            is_macro || tree.is_conditional(id)
+        let is_macro = |id: NodeId| match tree.kind(id) {
+            Kind::Macro { .. } => true,
+            Kind::Other { name, .. } => *name == "macro_rules",
+            _ => false,
         };
         let mut around = std::iter::once(at.node).chain(tree.around(at.node));
-        !file.is_conditional && !file.is_test(at.node) && !around.any(is_optional)
+        !file.is_test(at.node)
+            && !around.any(is_macro)
+            && self.is_built(at, NOTHING_KNOWN) == Some(true)
     }
 
     /// The full names a call, macro, definition or name may have, such as

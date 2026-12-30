@@ -19,7 +19,8 @@ fn own_methods_with_familiar_names() {
         "struct Quiet; impl Quiet { fn get(&self, k: &str) {} } struct Data<T> { one: T, all: Vec<Disk> }
             fn f(Query(p): Query<P>, d: Data<Vec<Quiet>>) { for x in d.iter() { x.get(&p.name); } }",
         // `App` leads to a `Disk` with `Deref`.
-        "struct App(Arc<Disk>); fn f(app: App, Query(p): Query<P>) { app.get(&p.name); }",
+        "struct App(Arc<Disk>); impl Deref for App { type Target = Arc<Disk>; }
+            fn f(app: App, Query(p): Query<P>) { app.get(&p.name); }",
         // Nobody says where these types come from.
         "fn f<T: Store>(s: T, Query(p): Query<P>) { s.get(&p.name); }",
         "fn f(s: Generated, Query(p): Query<P>) { s.get(&p.name); }",
