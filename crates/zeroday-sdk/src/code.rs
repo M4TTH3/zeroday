@@ -122,6 +122,16 @@ impl<'a> Code<'a> {
         kind.name().map_or("", |name| self.text_of(name))
     }
 
+    /// What a macro such as `info!` is called in its library, also after
+    /// `use log::info as say`. `None` for a macro of the project itself, because that can do
+    /// anything, and for code that is no macro.
+    pub fn library_macro(self) -> Option<&'a str> {
+        let Kind::Macro { path, .. } = *self.kind() else {
+            return None;
+        };
+        zeroday_ast::macro_name(self.sources.project(), self.source(), path)
+    }
+
     /// The full names this may have, such as `sqlx::query` for a call, or
     /// `my_app::db::save` for a function of your own.
     ///
@@ -147,6 +157,28 @@ impl<'a> Code<'a> {
         let project = self.sources.project();
         let places = project.calls().definitions(project, self.place).into_iter();
         places.map(|place| Code { place, ..self }).collect()
+    }
+
+    /// The functions of this project that a call can go to, also if there are several, such as
+    /// the `save` of each type for a `T: Store`. One without a body is that of the trait
+    /// itself. `None` if there are far too many, and empty if we know nothing about it.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Whether a call can end up in a function that is not `async`.
+    /// fn can_block(call: Code) -> bool {
+    ///     let targets = call.possible_targets().unwrap_or_default();
+    ///     targets.iter().any(|function| !function.is_async())
+    /// }
+    /// ```
+    pub fn possible_targets(self) -> Option<Vec<Code<'a>>> {
+        if let Kind::Function { .. } = self.kind() {
+            return Some(Vec::new());
+        }
+        let project = self.sources.project();
+        let places = project.calls().possible(project, self.place)?.into_iter();
+        Some(places.map(|place| Code { place, ..self }).collect())
     }
 
     /// What it is. A match on this gives numbers for the parts, which
@@ -195,13 +227,13 @@ impl<'a> Code<'a> {
     /// fn unchecked<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
     ///     let checks = cx.calls("crate::check");
     ///     let mut saves = cx.calls("crate::save");
-    ///     saves.retain(|&save| !checks.iter().any(|check| check.is_before(save)));
+    ///     saves.retain(|&save| !checks.iter().any(|check| check.is_written_before(save)));
     ///     saves
     /// }
     /// ```
     ///
-    /// For what is between `a` and `b`, look for code with `a.is_before(code)` and
-    /// `code.is_before(b)`.
+    /// For what is between `a` and `b`, look for code with `a.is_written_before(code)` and
+    /// `code.is_written_before(b)`.
     ///
     /// **This is about the text, and not about what runs.** To be sure, also look at
     /// [`Code::around`]:
@@ -212,7 +244,7 @@ impl<'a> Code<'a> {
     ///   `let f = || check(x); save(x)`.
     /// - In `loop { save(x); check(x) }`, the check also runs before the next `save`. This
     ///   still says `false`.
-    pub fn is_before(self, other: Code<'a>) -> bool {
+    pub fn is_written_before(self, other: Code<'a>) -> bool {
         let function = self.function();
         let end = |code: Code| (code.span().end, Reverse(code.span().start));
         function.is_some() && function == other.function() && end(self) < end(other)
@@ -315,7 +347,7 @@ impl<'a> Code<'a> {
     /// The type of a value, variable or field. `None` if nobody wrote it down,
     /// because only the compiler knows the type of something like `db.first()`.
     pub fn type_of(self) -> Option<Type> {
-        self.sources.project().type_of(self.place)
+        self.sources.project().outer_type_of(self.place)
     }
 
     /// Whether a value has a type, or points to one, as an `Arc<Db>` does to a `Db`. Names

@@ -215,6 +215,10 @@ fn methods_of_a_trait() {
             "fn f(db: &dyn Repo, Query(p): Query<P>)",
             "Repo::find(db, &p.name)",
         ),
+        with(
+            "fn f<R: Repo>(db: R, Query(p): Query<P>)",
+            "R::find(&db, &p.name)",
+        ),
     ];
     all_are_found(&codes.each_ref().map(String::as_str));
 }
@@ -514,5 +518,49 @@ fn what_was_there_before_comes_out() {
             let S::One(old) = std::mem::replace(s, S::One(M { a: p.name })) else { return };
             sqlx::query(&old.a);
         }",
+    ]);
+}
+
+/// Only one of the patterns fits, so the second does not replace what the first one gives.
+#[test]
+fn a_name_can_be_in_two_patterns() {
+    let code = |pattern: &str, read: &str| {
+        format!(
+            "enum E {{ Full(String), Named {{ inner: String, id: String }}, None }}
+            f {{ let e = {pattern}; let v = match e {{ {read}, _ => x() }}; sqlx::query(&v); }}"
+        )
+    };
+    let both = "E::Full(v) | E::Named { inner: v, .. } => v";
+    all_are_found(&[
+        &code("E::Full(p.name)", both),
+        &code("E::Named { inner: p.name, id: x() }", both),
+        "f { if let Ok(v) | Err(v) = list.binary_search(&p.name) { sqlx::query(&v); } }",
+    ]);
+    none_are_found(&[
+        &code("E::Named { inner: x(), id: p.name }", both),
+        &code("E::Full(p.name)", "E::None | E::Named { .. } => x()"),
+    ]);
+}
+
+#[test]
+fn all_of_a_text_is_as_safe_as_the_text() {
+    none_are_found(&["f { if [\"a\", \"b\"].contains(&&p.name[..]) { sqlx::query(&p.name); } }"]);
+    all_are_found(&["f { if [\"a\", \"b\"].contains(&&p.name[1..]) { sqlx::query(&p.name); } }"]);
+}
+
+#[test]
+fn a_function_can_be_in_a_variable() {
+    let both = "fn first(a: String, b: String) -> String { a } fn other(a: String, b: String) -> String { b }";
+    let code = |code: &str| format!("{both} f {{ {code} sqlx::query(&v); }}");
+    all_are_found(&[
+        &code("let run = first; let v = run(p.name, x());"),
+        &code("let run: fn(String, String) -> String = first; let v = run(p.name, x());"),
+        &code("let run = if x() { first } else { other }; let v = run(x(), p.name);"),
+        &code("let run = load(); let v = run(x(), p.name);"),
+        &code("let v = (|a, b| a)(p.name, x());"),
+    ]);
+    none_are_found(&[
+        &code("let run = first; let v = run(x(), p.name);"),
+        &code("let v = (|a, b| a)(x(), p.name);"),
     ]);
 }

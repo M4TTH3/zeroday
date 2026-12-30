@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree as Parsed};
-use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, holes};
+use zeroday_ast::{Choice, Kind, Literal, NodeId, Span, Unread, Why, holes};
 
 use crate::parser::{child, children, is_comment};
 use crate::translate::Translator;
@@ -153,7 +153,10 @@ impl Translator<'_> {
             return (branches, true);
         }
         let changed = match self.source(name).ends_with("cfg_if") {
-            true => self.without_conditions(group, body),
+            true => {
+                self.note_choices(group);
+                self.without_conditions(group, body)
+            }
             false => self.without_marks(group, body),
         };
         let body = changed.as_deref().unwrap_or(body);
@@ -322,6 +325,35 @@ impl Translator<'_> {
             }
         }
         String::from_utf8(plain).ok()
+    }
+
+    /// Notes for each part of a `cfg_if!` when it is compiled. A part after an `else` also needs
+    /// the conditions before it to be wrong.
+    fn note_choices(&mut self, group: Node) {
+        /// With thousands of parts, each would need all conditions before it.
+        const MAX: usize = 50;
+
+        let mut cursor = group.walk();
+        let all: Vec<Node> = group.children(&mut cursor).collect();
+        let parts = all.get(1..all.len().saturating_sub(1)).unwrap_or_default();
+        let mut conditions: Vec<(Span, bool)> = Vec::new();
+        for part in parts.iter().filter(|part| !is_comment(**part)) {
+            let span = self.span(*part);
+            let text = self.text(*part);
+            if text.starts_with('[') {
+                conditions.push((span, true));
+            } else if text.starts_with('{') && conditions.len() <= MAX {
+                for &(condition, is) in &conditions {
+                    let code = span;
+                    self.out.choice(Choice {
+                        code,
+                        condition,
+                        is,
+                    });
+                }
+                conditions.iter_mut().for_each(|(_, is)| *is = false);
+            }
+        }
     }
 
     /// In `warn!(?error, id = %user.id, "text")`, the `?` and `%` only say how to

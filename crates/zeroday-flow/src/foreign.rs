@@ -1,7 +1,7 @@
 //! Tells which values are made by another package, so that their methods are not
 //! the project's own.
 
-use zeroday_ast::{Guess, Kind, NodeId, Place, Project, Type, is_text_or_list};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project, TUPLE, Type, is_text_or_list};
 
 use crate::library;
 
@@ -53,12 +53,15 @@ pub fn guess(project: &Project, call: Place) -> Guess {
         false if library::is_likely_own(name, file, args) => Guess::Any,
         _ => return Guess::Nothing,
     };
+    if library::makes_an_answer(name) && is_a_wrapper(project, value) {
+        return Guess::Nothing;
+    }
     // Your trait can add a method to a type of others.
     match made_by_others(project, value) {
         None => can_be,
         Some(Foreign::Type(ty)) if calls.is_added_to(name, &ty) => Guess::Added(Some(ty)),
         Some(Foreign::Unknown) if calls.is_added(name) => Guess::Added(None),
-        Some(Foreign::Builder) if adds_to_a_builder(project, name) => Guess::Any,
+        Some(Foreign::Builder(ty)) => Guess::Builder(ty),
         Some(_) => Guess::Nothing,
     }
 }
@@ -67,8 +70,8 @@ pub fn guess(project: &Project, call: Place) -> Guess {
 enum Foreign {
     /// Its last name.
     Type(String),
-    /// The one that a macro made for your own type.
-    Builder,
+    /// The one that a macro made for your own type, which has this last name.
+    Builder(String),
     Unknown,
 }
 
@@ -117,33 +120,10 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 is_built |= name == "build";
                 *receiver
             }
-            Kind::Call { callee, args } => {
-                let at = |node: NodeId| Place { node, ..value };
-                // What comes out of a list can be yours, but a list itself is not.
-                let is_list = is_direct && is_a_container(project, at(*callee));
-                // `Data::new(Store::new())` has the methods of your `Store`.
-                // What it builds is yours again.
-                if !is_built && is_a_made_up_builder(project, at(node), at(*callee)) {
-                    return Some(Foreign::Builder);
-                }
-                let is_foreign = is_list
-                    || is_made_elsewhere(project, at(*callee))
-                        && !args.iter().any(|&arg| is_ours(project, at(arg)));
-                let name = file.names.globals(*callee).iter().next();
-                let name = name.and_then(|name| name.rsplit_once("::"));
-                // `File::options()` gives no `File`.
-                let is_plain = |function| {
-                    matches!(
-                        function,
-                        "connect" | "connect_lazy" | "default" | "new" | "with_capacity"
-                    )
-                };
-                let ty = name.filter(|(_, function)| is_list || is_plain(function));
-                let ty = ty.map(|(ty, _)| ty.rsplit("::").next().unwrap_or(ty));
-                return is_foreign.then(|| match ty.filter(|_| is_direct) {
-                    Some(ty) => Foreign::Type(ty.to_owned()),
-                    None => Foreign::Unknown,
-                });
+            // A tuple or an array only has the methods that a trait adds to it.
+            Kind::List { .. } if is_direct => return Some(Foreign::Type(TUPLE.to_owned())),
+            Kind::Call { .. } => {
+                return made_by_a_call(project, Place { node, ..value }, is_direct, is_built);
             }
             Kind::Path { .. } => {
                 let created = file.names.created_at(file.names.variable(node)?);
@@ -171,6 +151,49 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
         };
     }
     None
+}
+
+/// The same for what a function gives. `is_direct` is false after more calls, as in
+/// `Client::builder().timeout(1)`, and `is_built` is true after a `build()`.
+fn made_by_a_call(
+    project: &Project,
+    call: Place,
+    is_direct: bool,
+    is_built: bool,
+) -> Option<Foreign> {
+    let file = project.file(call.file);
+    let Kind::Call { callee, args } = file.tree.kind(call.node) else {
+        return None;
+    };
+    let at = |node: NodeId| Place { node, ..call };
+    let is_ours = |&arg: &NodeId| is_ours(project, at(arg));
+    if is_direct && let Some(ty) = wrapped_in(project, at(*callee)) {
+        // The methods of what is in it can be yours.
+        return (!args.iter().any(is_ours)).then_some(Foreign::Type(ty));
+    }
+    // What comes out of a list can be yours, but a list itself is not.
+    let is_list = is_direct && is_a_container(project, at(*callee));
+    // `Data::new(Store::new())` has the methods of your `Store`. What it builds is yours again.
+    if !is_built && let Some(ty) = with_a_made_up_builder(project, call, at(*callee)) {
+        return Some(Foreign::Builder(ty));
+    }
+    let is_foreign =
+        is_list || is_made_elsewhere(project, at(*callee)) && !args.iter().any(is_ours);
+    let name = file.names.globals(*callee).iter().next();
+    let name = name.and_then(|name| name.rsplit_once("::"));
+    // `File::options()` gives no `File`.
+    let is_plain = |function| {
+        matches!(
+            function,
+            "connect" | "connect_lazy" | "default" | "new" | "with_capacity"
+        )
+    };
+    let ty = name.filter(|(_, function)| is_list || is_plain(function));
+    let ty = ty.map(|(ty, _)| ty.rsplit("::").next().unwrap_or(ty));
+    is_foreign.then(|| match ty.filter(|_| is_direct) {
+        Some(ty) => Foreign::Type(ty.to_owned()),
+        None => Foreign::Unknown,
+    })
 }
 
 fn is_channel(project: &Project, value: Place) -> bool {
@@ -244,35 +267,19 @@ fn is_connection(project: &Project, value: Place) -> bool {
     })
 }
 
-/// Whether this calls `User::builder` or `User::admin_builder` of your own `User`, and a macro
-/// for builders made it. Then it also made the methods of the builder.
-fn is_a_made_up_builder(project: &Project, call: Place, callee: Place) -> bool {
+/// The `User` if this calls `User::builder` or `User::admin_builder` of your own `User`, and a
+/// macro for builders made it. Then it also made the methods of the builder.
+fn with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<String> {
     let mut names = project.file(callee.file).names.globals(callee.node).iter();
-    names.any(|name| {
-        name.rsplit_once("::").is_some_and(|(ty, function)| {
-            (function == "builder" || function.ends_with("_builder"))
-                && project.defined(ty).iter().any(|&ty| gets_a_builder(project, ty))
-                && project.defined(name).is_empty()
-                // It can also be in a trait.
-                && project.calls().definitions(project, call).is_empty()
-        })
+    names.find_map(|name| {
+        let (ty, function) = name.rsplit_once("::")?;
+        let is_it = (function == "builder" || function.ends_with("_builder"))
+            && project.defined(ty).iter().any(|&ty| gets_a_builder(project, ty))
+            && project.defined(name).is_empty()
+            // It can also be in a trait.
+            && project.calls().definitions(project, call).is_empty();
+        is_it.then(|| ty.rsplit("::").next().unwrap_or(ty).to_owned())
     })
-}
-
-/// Whether the project has a method with this name in something like `impl UserBuilder`.
-fn adds_to_a_builder(project: &Project, method: &str) -> bool {
-    /// Far more than a name of a builder has. Then we do not look at all of them.
-    const MAX: usize = 100;
-
-    let all = project.calls().with_last_name(method);
-    all.len() > MAX
-        || all.iter().any(|at| {
-            let tree = &project.file(at.file).tree;
-            tree.around(at.node).any(|id| match tree.kind(id) {
-                Kind::Impl { target, .. } => tree.text(tree.node(*target).span).contains("Builder"),
-                _ => false,
-            })
-        })
 }
 
 /// Whether a type has something like `#[derive(Builder)]`, or one of its functions has
@@ -387,6 +394,35 @@ fn is_made_elsewhere(project: &Project, callee: Place) -> bool {
             };
             ty.starts_with(char::is_uppercase) && !is_ours && is_plain && !library::holds_others(ty)
         })
+}
+
+/// Whether this is something like `Json(user)`, which has the methods of your `User`, but its own
+/// way to turn into an answer.
+fn is_a_wrapper(project: &Project, value: Place) -> bool {
+    let file = project.file(value.file);
+    let Kind::Call { callee, .. } = file.tree.kind(value.node) else {
+        return false;
+    };
+    let mut names = file.names.globals(*callee).iter();
+    names.any(|name| {
+        let last = name.rsplit("::").next().unwrap_or(name);
+        !project.is_own(name) && library::holds_others(last)
+    })
+}
+
+/// The type of another package that this makes, as in `Html(text)`. Gives nothing if it also has
+/// the methods of what is in it.
+fn wrapped_in(project: &Project, callee: Place) -> Option<String> {
+    let names = project.file(callee.file).names.globals(callee.node);
+    let [name] = names else {
+        return None;
+    };
+    let mut parts = name.rsplit("::");
+    let (ty, module) = (parts.next()?, parts.next()?);
+    let is_type = ty.starts_with(char::is_uppercase) && module.starts_with(char::is_lowercase);
+    // A macro may have made a type that nobody imports.
+    let is_known = parts.next().is_some() && !project.is_own(name);
+    (is_type && is_known && !library::holds_others(ty)).then(|| ty.to_owned())
 }
 
 /// Whether a value is of one of the project's own types.

@@ -244,7 +244,10 @@ fn method_on<'a>(code: Code<'a>) -> Option<&'a str> {
 /// Whether the room in a list was just made at some call, and nothing had a chance to write
 /// to it.
 fn is_new(list: Code, at: Code) -> bool {
-    for name in names_of(list).rev().filter(|name| name.is_before(at)) {
+    for name in names_of(list)
+        .rev()
+        .filter(|name| name.is_written_before(at))
+    {
         // The `list` in `list.set_len(..)` itself.
         if name == list {
             continue;
@@ -278,7 +281,7 @@ fn next_use<'a>(named: Code<'a>, after: Code<'a>) -> Option<Code<'a>> {
     if types.any(|ty| ty.name() == "MaybeUninit") {
         return None;
     }
-    let mut names = names_of(named).filter(|name| after.is_before(*name));
+    let mut names = names_of(named).filter(|name| after.is_written_before(*name));
     names.find(|name| !matches!(method_on(*name), Some("capacity" | "is_empty" | "len")))
 }
 

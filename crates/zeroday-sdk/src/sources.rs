@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use zeroday_ast::{FileId, Leads, Project};
+use zeroday_ast::{FileId, Leads, Order, Place, Project};
 
 use crate::{Texts, secrets};
 
@@ -16,10 +16,23 @@ pub struct Sources<'a> {
     /// Which functions lead to a name, and whether that has to be sure. Rules ask this
     /// for one function after another.
     leads: Mutex<HashMap<(String, bool), SharedLeads>>,
+    /// The functions that always call something with a name.
+    always: Mutex<HashMap<String, SharedPlaces>>,
+    /// In which order the code of a function runs. Rules ask this for one call after another.
+    orders: Mutex<Orders>,
+}
+
+/// The orders that somebody needed not long ago.
+#[derive(Default)]
+struct Orders {
+    all: HashMap<Place, Arc<OnceLock<Arc<Order>>>>,
+    /// How many points all of them have.
+    size: usize,
 }
 
 /// Every thread that asks gets the same ones.
 type SharedLeads = Arc<OnceLock<Leads>>;
+type SharedPlaces = Arc<OnceLock<HashSet<Place>>>;
 
 /// A file and the secrets in it.
 pub struct Opened<'a> {
@@ -37,6 +50,8 @@ impl<'a> Sources<'a> {
             texts,
             secrets: project.files().map(|_| OnceLock::new()).collect(),
             leads: Mutex::default(),
+            always: Mutex::default(),
+            orders: Mutex::default(),
         }
     }
 
@@ -53,6 +68,43 @@ impl<'a> Sources<'a> {
         drop(all);
         leads.get_or_init(find);
         leads
+    }
+
+    /// The functions that always call something with this name. `find` works it out the first
+    /// time.
+    pub(crate) fn always_calling(
+        &self,
+        name: &str,
+        find: impl FnOnce() -> HashSet<Place>,
+    ) -> SharedPlaces {
+        let mut all = self.always.lock().unwrap_or_else(PoisonError::into_inner);
+        let places = Arc::clone(all.entry(name.to_owned()).or_default());
+        drop(all);
+        places.get_or_init(find);
+        places
+    }
+
+    /// In which order the code of a function, closure or `async` block runs.
+    pub(crate) fn order_of(&self, root: Place) -> Arc<Order> {
+        /// About 40 MB. A rule asks for one function after another, so old ones are not needed.
+        const MAX_POINTS: usize = 1_000_000;
+
+        let lock = || self.orders.lock().unwrap_or_else(PoisonError::into_inner);
+        let place = Arc::clone(lock().all.entry(root).or_default());
+        let mut size = 0;
+        let order = place.get_or_init(|| {
+            let order = Order::of(self.project, root);
+            size = order.len();
+            Arc::new(order)
+        });
+        if size > 0 {
+            let mut orders = lock();
+            orders.size += size;
+            if orders.size > MAX_POINTS {
+                *orders = Orders::default();
+            }
+        }
+        Arc::clone(order)
     }
 
     /// The Rust files.

@@ -54,6 +54,9 @@ pub struct Home {
     pub is_conditional: bool,
     /// Whether the module is in several files, because of an `include!`.
     pub is_in_parts: bool,
+    /// The lines such as `mod name;` that lead to it, each with the number of its file. There
+    /// are several ways after `#[cfg(a)] mod name; #[cfg(b)] mod name;`.
+    pub ways: Vec<Vec<(usize, NodeId)>>,
 }
 
 /// Where all files belong.
@@ -233,6 +236,7 @@ impl Home {
             package,
             is_conditional: false,
             is_in_parts: false,
+            ways: vec![Vec::new()],
         }
     }
 
@@ -262,6 +266,7 @@ impl Home {
             package,
             is_conditional: false,
             is_in_parts: false,
+            ways: vec![Vec::new()],
         }
     }
 }
@@ -298,6 +303,9 @@ impl Finder<'_> {
                 Some(same) => {
                     known[same].is_conditional &= home.is_conditional;
                     known[same].is_in_parts |= home.is_in_parts;
+                    if known[same].ways.len() < MAX_HOMES {
+                        known[same].ways.extend(home.ways);
+                    }
                     continue;
                 }
                 None => {}
@@ -326,7 +334,10 @@ impl Finder<'_> {
                     if target.is_part {
                         self.homes[file][number].is_in_parts = true;
                     }
+                    let mut ways = home.ways.clone();
+                    ways.iter_mut().for_each(|way| way.push((file, id)));
                     let home = Home {
+                        ways,
                         module: match target.name.is_empty() {
                             true => home.module.clone(),
                             false => format!("{}::{}", home.module, target.name),
@@ -535,6 +546,7 @@ mod tests {
                 package: None,
                 is_conditional: false,
                 is_in_parts: false,
+                ways: vec![Vec::new()],
             };
             assert_eq!(Home::by_path(path, "app", None), expected, "{path}");
         }

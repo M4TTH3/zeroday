@@ -294,6 +294,14 @@ pub fn gives_a_number(method: &str) -> bool {
     ty.is_some_and(|ty| cannot_hold_text(ty) && ty.starts_with(|c: char| c.is_ascii_lowercase()))
 }
 
+/// Whether a method turns a value into the answer of a web server.
+pub fn makes_an_answer(method: &str) -> bool {
+    matches!(
+        method,
+        "into_response" | "into_response_parts" | "respond_to"
+    )
+}
+
 /// Whether we only know a name from servers and a few libraries. Your own method can well have
 /// the same one.
 pub fn is_a_name_of_servers(method: &str) -> bool {
@@ -430,8 +438,14 @@ pub fn moves_a_value(function: &str) -> bool {
         .rsplit_once("::")
         .unwrap_or_default();
     match owner {
+        "borrow::Cow" => matches!(name, "Borrowed" | "Owned"),
+        "cell::Cell" | "cell::LazyCell" | "cell::OnceCell" | "sync::LazyLock"
+        | "sync::OnceLock" => matches!(name, "from" | "new"),
+        "iter" => name == "once",
         "mem" => matches!(name, "replace" | "swap" | "take"),
-        "rc::Rc" | "sync::Arc" => is_same_place(name),
+        "rc::Rc" | "sync::Arc" => {
+            is_same_place(name) || matches!(name, "try_unwrap" | "unwrap_or_clone")
+        }
         _ => false,
     }
 }
@@ -663,32 +677,6 @@ pub fn macro_(name: &str) -> Option<Effect> {
     })
 }
 
-/// What a macro is called in its library, also after `use log::info as say`.
-/// `None` for one of the project's own, because that can do anything.
-pub fn macro_name<'a>(project: &'a Project, file: &'a File, path: NodeId) -> Option<&'a str> {
-    let written = file.tree.text(file.tree.kind(path).name()?);
-    let names = file.names.globals(path);
-    let full = names.first().map_or(written, |name| name);
-    let (owner, name) = full.rsplit_once("::").unwrap_or(("", full));
-    let is_same = |other: &String| other.rsplit("::").next() == Some(name);
-    // Another library can have one with that name, and it can do something else.
-    let is_from_std = matches!(
-        name,
-        "assert"
-            | "format"
-            | "matches"
-            | "panic"
-            | "todo"
-            | "unimplemented"
-            | "unreachable"
-            | "vec"
-    );
-    (project.macros(name).is_empty()
-        && names.iter().all(is_same)
-        && (!is_from_std || matches!(owner, "" | "alloc" | "core" | "std")))
-    .then_some(name)
-}
-
 /// Types and functions for something that changes without `mut`.
 pub fn is_shared(name: &str) -> bool {
     matches!(
@@ -753,6 +741,7 @@ pub fn runs(name: &str) -> bool {
             | "catch_unwind"
             | "in_current_span"
             | "instrument"
+            | "scope"
             | "spawn"
             | "spawn_blocking"
             | "spawn_local"
@@ -810,6 +799,11 @@ pub fn gives_a_part(method: &str) -> bool {
         )
         || method.starts_with("or_insert")
         || method.starts_with("get_or_insert")
+}
+
+/// Those of them that give all of it, such as `text.as_mut()`.
+pub fn gives_all(method: &str) -> bool {
+    opens(method) || matches!(method, "as_mut" | "by_ref" | "deref_mut")
 }
 
 /// Methods that give the same parts, or some of them.
@@ -920,6 +914,91 @@ pub fn keeps_fields(method: &str) -> bool {
             | "write"
             | "write_owned"
     )
+}
+
+/// Methods that give an item of a list as it is. That of a map is only a part of what it holds.
+pub fn gives_an_item(method: &str) -> bool {
+    matches!(
+        method,
+        "get"
+            | "get_mut"
+            | "get_ref"
+            | "get_unchecked_mut"
+            | "remove"
+            | "swap_remove"
+            | "swap_remove_back"
+    )
+}
+
+/// Methods with a closure that gets the error of a `Result` first.
+pub fn gives_the_error(method: &str) -> bool {
+    matches!(
+        method,
+        "inspect_err" | "map_err" | "map_or_else" | "or_else" | "unwrap_or_else"
+    )
+}
+
+/// The arguments of a method that end up in the value or list, if one of them only says how
+/// long it is. The first one is the list itself.
+pub fn without_its_length(method: &str) -> Option<&'static [usize]> {
+    match method {
+        "reserve" | "reserve_exact" | "with_capacity" => Some(&[0]),
+        "resize" => Some(&[0, 2]),
+        _ => None,
+    }
+}
+
+/// Methods that take out everything that was in a text or list.
+pub fn empties(method: &str) -> bool {
+    method == "clear"
+}
+
+/// The same for methods that put something into a list, a cell or a channel, or take it out
+/// again. `map.insert(key, value)` is none of them, because each has a place of its own.
+/// `args` is how many arguments there are.
+pub fn hands_over(method: &str, args: usize) -> bool {
+    match args {
+        0 => matches!(
+            method,
+            "blocking_recv"
+                | "get"
+                | "into_inner"
+                | "into_owned"
+                | "join"
+                | "peek"
+                | "peek_mut"
+                | "recv"
+                | "recv_async"
+                | "transpose"
+                | "try_recv"
+                | "unzip"
+        ),
+        1 => {
+            matches!(
+                method,
+                "append"
+                    | "extend"
+                    | "find_map"
+                    | "get_or_init"
+                    | "get_or_insert"
+                    | "get_or_insert_with"
+                    | "insert"
+                    | "max_by"
+                    | "max_by_key"
+                    | "min_by"
+                    | "min_by_key"
+                    | "push"
+                    | "push_back"
+                    | "push_front"
+                    | "recv_timeout"
+                    | "replace"
+                    | "set"
+                    | "xor"
+            ) || fills(method, args) && !writes_to_it(method)
+        }
+        2 => matches!(method, "map_or" | "map_or_else"),
+        _ => false,
+    }
 }
 
 /// Methods that write into a text or list.

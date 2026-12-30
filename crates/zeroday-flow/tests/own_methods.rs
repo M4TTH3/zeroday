@@ -208,6 +208,11 @@ fn builders_that_a_macro_makes() {
     none_are_found(&[
         &format!("{build} {run}"),
         &format!("{build} f {{ User::admin_builder().q(p.name).build(); }}"),
+        // This one is about another type.
+        &format!(
+            "struct JobBuilder {{ q: S }} impl JobBuilder {{ fn build(self) {{ sqlx::query(&self.q); }} }}
+            #[derive(Builder)] struct User {{ q: S }} {run}"
+        ),
     ]);
     all_are_found(&[
         &format!("{build} impl User {{ fn builder() -> Job {{ Job::new() }} }} {run}"),
@@ -384,6 +389,7 @@ fn methods_of_a_trait_are_read() {
         "fn go<T: W>(w: T, a: String) { sqlx::query(&w.run(a)); }",
         "fn go<T: Clone + W>(w: Arc<T>, a: String) { sqlx::query(&w.run(a)); }",
         "fn go<T>(w: &T, a: String) where T: W + Send { sqlx::query(&w.run(a)); }",
+        "fn go<T: W>(w: T, a: String) { sqlx::query(&T::run(&w, a)); }",
         "struct S<T> { w: T } impl<T: W> S<T> { fn go(&self, a: String) { sqlx::query(&self.w.run(a)); } }
          fn go(w: S<A>, a: String) { w.go(a); }",
     ];
@@ -540,6 +546,45 @@ fn what_begins_a_transaction() {
         &format!(
             "struct Db; {} impl Db {{ fn begin(&self) -> Files {{ x() }} }}",
             code("Db")
+        ),
+    ]);
+}
+
+/// `Json(user)` has the methods of your `User`, but its own way to turn into an answer. A tuple
+/// only has the methods of your own traits.
+#[test]
+fn tuples_and_wrappers_have_few_methods() {
+    let code = |value: &str| {
+        format!(
+            "use axum::{{Json, response::Html}}; struct User {{ name: String }}
+            impl IntoResponse for User {{ fn into_response(self) -> Response {{ sqlx::query(self.name) }} }}
+            impl User {{ fn save(self) {{ sqlx::query(self.name) }} }}
+            fn f(Query(p): Query<P>) {{ {value} }}"
+        )
+    };
+    none_are_found(&[
+        &code("(StatusCode::NOT_FOUND, p.id).into_response()"),
+        &code("let answer = [p.id]; answer.into_response()"),
+        &code("Html(p.id).into_response()"),
+        &code("Json(p.id).into_response()"),
+        &code("(1, p.id).save()"),
+        &code("(User { name: p.id }, 1).into_response()"),
+        &code("[User { name: p.id }].into_response()"),
+    ]);
+    all_are_found(&[
+        &code("User { name: p.id }.into_response()"),
+        &code("Json(User { name: p.id }).save()"),
+        &code("let user = User { name: p.id }; Json(user).save()"),
+        &code("[User { name: p.id }].first().unwrap().save()"),
+        // A tuple turns into an answer with the method of its last part.
+        &code("(StatusCode::OK, User { name: p.id }).into_response()"),
+        &code("(StatusCode::OK, [(1, 2)], User { name: p.id }).into_response()"),
+        &code("let user = User { name: p.id }; (StatusCode::OK, user).into_response()"),
+        &code("let answer = (StatusCode::OK, User { name: p.id }); answer.into_response()"),
+        &format!(
+            "trait Save {{ fn save_all(self); }}
+            impl Save for (u32, String) {{ fn save_all(self) {{ sqlx::query(self.1) }} }} {}",
+            code("(1, p.id).save_all()")
         ),
     ]);
 }

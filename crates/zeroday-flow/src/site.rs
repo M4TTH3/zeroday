@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type};
+use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type, macro_name};
 
 use crate::fields::{Fields, Path};
 use crate::fixed;
@@ -29,6 +29,8 @@ pub struct Matcher<'a> {
     /// The code whose value a rule asks for. Its value needs a step of its own, and two if
     /// it is a source and also a sink.
     pub picked: HashMap<Place, bool>,
+    /// Every `a == b` and `a != b` that a rule trusts.
+    pub compared: HashSet<Place>,
     /// Whether a sink is about where a request goes.
     is_about_urls: bool,
     /// Whether every sink is a path.
@@ -147,6 +149,7 @@ impl<'a> Matcher<'a> {
             sinks,
             picked_sinks,
             picked: picked_values(project, taint),
+            compared: compared(project, taint),
             is_about_urls: kinds.contains("url"),
             is_about_paths,
             has_uploads: gets_uploads(project),
@@ -512,6 +515,21 @@ fn fits_end(full: &str, end: &str) -> bool {
     before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
 }
 
+/// See [`Matcher::compared`].
+fn compared(project: &Project, taint: &Taint) -> HashSet<Place> {
+    let is_comparison = |place: &Place| {
+        let tree = &project.file(place.file).tree;
+        match tree.kind(place.node) {
+            Kind::Binary { op, .. } => matches!(tree.text(*op), "==" | "!="),
+            _ => false,
+        }
+    };
+    let checks = taint.checks.iter().chain(&taint.part_checks);
+    let picked = checks.filter_map(|check| check.function.picked());
+    let picked = picked.flat_map(|picked| picked.sure.iter().chain(&picked.maybe));
+    picked.copied().filter(is_comparison).collect()
+}
+
 /// See [`Matcher::picked`].
 fn picked_values(project: &Project, taint: &Taint) -> HashMap<Place, bool> {
     let is_value = |place: &&Place| {
@@ -591,14 +609,29 @@ pub struct PassedFunction {
     pub outputs: Vec<Output>,
 }
 
+/// An argument that is safe if the answer of a call is a yes.
+#[derive(Clone, Copy, Debug)]
+pub struct Checked {
+    pub number: usize,
+    /// Whether it is about all of the `file` in `file.owner`.
+    pub is_part: bool,
+}
+
+impl Checked {
+    fn all(number: usize) -> Self {
+        let is_part = false;
+        Checked { number, is_part }
+    }
+}
+
 /// One call in a function.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Site {
     pub outputs: Vec<Output>,
     /// The dangerous arguments, by number.
     pub sinks: Vec<usize>,
-    /// The arguments that it says are safe, by number.
-    pub checked: Vec<usize>,
+    /// The arguments that it says are safe.
+    pub checked: Vec<Checked>,
     /// The answer that says that all characters of its first argument are harmless.
     pub lets_through: Option<bool>,
     pub passed: Vec<PassedFunction>,
@@ -618,6 +651,11 @@ pub struct Site {
     /// The arguments that stay as they are, by number, such as the `db` in
     /// `db.execute(text)`.
     pub kept: Vec<usize>,
+    /// Whether we only know the name of the function, and not whose it is.
+    pub is_unsure: bool,
+    /// The arguments that lose what was in them, by number, such as the `text` in
+    /// `text.clear()`.
+    pub emptied: Vec<usize>,
 }
 
 impl Site {
@@ -626,7 +664,7 @@ impl Site {
     pub fn drops_answers(&self) -> bool {
         let is_dropped =
             |output: &Output| matches!(output, Output::Library(Effect::Clean | Effect::First));
-        self.outputs.iter().all(is_dropped)
+        !self.outputs.is_empty() && self.outputs.iter().all(is_dropped)
     }
 }
 
@@ -713,6 +751,50 @@ impl<'a> Sites<'a> {
             ty.map(Rc::new)
         });
         ty.clone()
+    }
+
+    /// The parts of an untrusted input that can hold text. In `Json<User>`, that can be the
+    /// `name` of the user, but not the `age`. If we cannot tell, it is all of it.
+    ///
+    /// Without this, `page.age` is only a number while we know the type of `page`.
+    pub fn untrusted_parts(&self, param: NodeId) -> Vec<Path> {
+        let found = self.parts_with_text(param);
+        found.unwrap_or_else(|| vec![Path::WHOLE])
+    }
+
+    fn parts_with_text(&self, param: NodeId) -> Option<Vec<Path>> {
+        let project = self.project;
+        let ty = self
+            .type_of(param)
+            .filter(|_| self.matcher.numbers_are_clean)?;
+        // `Json<User>` and `Option<User>` have the same fields as a `User` for us.
+        let mut ty = &*ty;
+        while !project.is_own(&ty.name) {
+            let [inner] = &ty.args[..] else {
+                return None;
+            };
+            ty = inner;
+        }
+        let [place] = project.defined(&ty.name)[..] else {
+            return None;
+        };
+        let tree = &project.file(place.file).tree;
+        let Kind::TypeDef { parts, .. } = tree.kind(place.node) else {
+            return None;
+        };
+        let mut all = Vec::new();
+        for &node in parts {
+            let Kind::FieldDef { name, .. } = *tree.kind(node) else {
+                return None;
+            };
+            let at = self.matcher.fields.fixed_part(&ty.name, tree.text(name?))?;
+            let ty = project.type_of(Place { node, ..place });
+            let is_harmless = |ty: &Type| self.matcher.is_harmless(project, ty);
+            if !ty.is_some_and(|ty| is_harmless(&ty)) {
+                all.push(at);
+            }
+        }
+        (all.len() < parts.len()).then_some(all)
     }
 
     /// Whether a value has one of the project's own types. Those can change what `*x` or
@@ -915,23 +997,29 @@ impl<'a> Sites<'a> {
     }
 
     /// The arguments that a call looks at to say whether they are safe, by number.
-    fn checked(&self, node: NodeId, call: &Call) -> Vec<usize> {
+    fn checked(&self, node: NodeId, call: &Call) -> Vec<Checked> {
         let first = call.args.first().copied();
-        let checks = self.matcher.taint.checks.iter();
-        let checks = checks.filter(|check| self.fits_for_sure(node, first, &check.function));
-        let mut checked: Vec<usize> = checks
-            .flat_map(|check| self.numbers(node, &call.args, check.which))
-            .collect();
+        let taint = self.matcher.taint;
+        let checked = |checks: &'a [Argument], is_part: bool| {
+            let fits = |check: &&Argument| self.fits_for_sure(node, first, &check.function);
+            let checks = checks.iter().filter(fits);
+            let numbers = checks.flat_map(|check| self.numbers(node, &call.args, check.which));
+            numbers.map(move |number| Checked { number, is_part })
+        };
+        let whole = checked(&taint.checks, false);
+        let mut all: Vec<Checked> = whole.chain(checked(&taint.part_checks, true)).collect();
         if fixed::is_in_a_list(self.project, &self.matcher.fields, self.place(node)) {
-            checked.push(1);
+            all.push(Checked::all(1));
         }
-        checked
+        all
     }
 
     fn site(&self, node: NodeId, call: &Call) -> Site {
         let tree = &self.file().tree;
-        if call.about != About::Run {
-            return self.picked(node, call.about);
+        match call.about {
+            About::Run => {}
+            About::Compared => return self.compared(node, call),
+            About::Value | About::Source => return self.picked(node, call.about),
         }
         let args: &[NodeId] = match tree.kind(node) {
             Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
@@ -969,6 +1057,17 @@ impl<'a> Sites<'a> {
         let keeps_commands = (library::takes_a_command(name) || name == "read_dir")
             && self.targets.get(&node).is_none_or(Vec::is_empty);
         let mut outputs = self.outputs(node, &call.args);
+        // After `let run = load`, all that `run(name)` gives is what `load` gives.
+        let mut callees = passed
+            .iter()
+            .filter(|passed| self.is_callee(node, passed.number));
+        let is_known = |callee: &PassedFunction| {
+            let mut outputs = callee.outputs.iter();
+            outputs.all(|output| matches!(output, Output::Own(_)))
+        };
+        if callees.clone().next().is_some() && callees.all(is_known) && !call.is_unclear {
+            outputs.clear();
+        }
         // A guess must not make anything safe, and your trait can add an `is_numeric` to `str`.
         let can_be_own = self.is_own(node)
             || !self.own_functions(node).is_empty()
@@ -1002,6 +1101,10 @@ impl<'a> Sites<'a> {
             passed,
             is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
             kept: self.kept(node, call, &borrowed),
+            emptied: self.emptied(node, call),
+            is_unsure: !self.own_functions(node).is_empty()
+                && !self.is_own(node)
+                && !self.has_a_rare_name(node),
             borrowed,
         }
     }
@@ -1026,19 +1129,45 @@ impl<'a> Sites<'a> {
             is_value && is_source && *output == Output::Source
         };
         let outcome = outcome.filter(|output| !is_known(output));
+        let checked = is_checked.then_some(Checked::all(0));
         Site {
             outputs: vec![outcome.unwrap_or(Output::Library(Effect::Passes))],
             sinks: is_sink.then_some(0).into_iter().collect(),
-            checked: is_checked.then_some(0).into_iter().collect(),
-            lets_through: None,
-            passed: Vec::new(),
+            checked: checked.into_iter().collect(),
             keeps_fields: true,
-            places: Vec::new(),
-            is_shown: false,
-            borrowed: HashSet::new(),
-            keeps_commands: false,
-            kept: Vec::new(),
+            ..Site::default()
         }
+    }
+
+    /// See [`About::Compared`].
+    fn compared(&self, node: NodeId, call: &Call) -> Site {
+        let taint = self.matcher.taint;
+        let place = self.place(node);
+        let checked = |checks: &[Argument], is_part: bool| {
+            let has_it = |check: &&Argument| {
+                let picked = check.function.picked();
+                picked.is_some_and(|picked| picked.has(place))
+            };
+            let checks = checks.iter().filter(has_it);
+            let numbers = checks.flat_map(|check| self.numbers(node, &call.args, check.which));
+            let checked = numbers.map(|number| Checked { number, is_part });
+            checked.collect::<Vec<_>>()
+        };
+        Site {
+            outputs: vec![Output::Library(Effect::Clean)],
+            checked: [
+                checked(&taint.checks, false),
+                checked(&taint.part_checks, true),
+            ]
+            .concat(),
+            ..Site::default()
+        }
+    }
+
+    /// Whether this number stands for `run` in `run(name)`, and not for an argument.
+    pub fn is_callee(&self, call: NodeId, number: usize) -> bool {
+        let kind = self.file().tree.kind(call);
+        matches!(kind, Kind::Call { args, .. } if args.len() == number)
     }
 
     /// See [`Site::places`].
@@ -1150,7 +1279,7 @@ impl<'a> Sites<'a> {
         let mut all = HashSet::new();
         for (_, step) in self.graph.steps() {
             match &step.action {
-                Action::Add(var, ..) => {
+                Action::Add(var, ..) | Action::Replace(var, ..) => {
                     all.insert(*var);
                 }
                 Action::Call(call) if !library::only_shows(self.name(step.node)) => {
@@ -1182,6 +1311,27 @@ impl<'a> Sites<'a> {
         });
         kept.extend(only_itself);
         kept
+    }
+
+    /// See [`Site::emptied`].
+    fn emptied(&self, node: NodeId, call: &Call) -> Vec<usize> {
+        let mut emptied = Vec::new();
+        if library::empties(self.name(node))
+            && self.is_method(node) == (true, false)
+            && !self.is_own(node)
+            && self.own_functions(node).is_empty()
+        {
+            emptied.push(0);
+        }
+        let first = call.args.first().copied();
+        for cleaner in &self.matcher.taint.cleaners {
+            if let Clean::Argument(argument) = &cleaner.0
+                && self.fits_for_sure(node, first, &argument.function)
+            {
+                emptied.extend(self.numbers(node, &call.args, argument.which));
+            }
+        }
+        emptied
     }
 
     /// The arguments that a method leaves as they are, if it is one that fills a list, or
@@ -1269,7 +1419,7 @@ impl<'a> Sites<'a> {
         let first = args.first().copied();
         let is_cleaner = |clean: &Clean| match clean {
             Clean::Function(function) => self.fits_for_sure(node, first, function),
-            Clean::Numbers => false,
+            Clean::Argument(_) | Clean::Numbers => false,
         };
         if taint.cleaners.iter().any(|c| is_cleaner(&c.0)) {
             return Some(Output::Library(Effect::Clean));
@@ -1458,7 +1608,7 @@ impl<'a> Sites<'a> {
         let name = self.name(node);
         let known = match *self.file().tree.kind(node) {
             Kind::Macro { path, .. } => {
-                let name = library::macro_name(self.project, self.file(), path);
+                let name = macro_name(self.project, self.file(), path);
                 name.and_then(library::macro_)
             }
             Kind::MethodCall {
@@ -1495,6 +1645,11 @@ impl<'a> Sites<'a> {
                 if self.gets_params(args) && !self.gives_back(node) {
                     return Output::Library(Effect::First);
                 }
+                if let Some(numbers) = library::without_its_length(name)
+                    && !self.is_own(node)
+                {
+                    return Output::Only(numbers.to_vec());
+                }
                 match name {
                     // Its path is safe, but not what the visitor put in it.
                     "into_temp_path" if self.gives_an_upload() => None,
@@ -1522,6 +1677,8 @@ impl<'a> Sites<'a> {
             {
                 None
             }
+            // The number says how much room there is, and not what is in it.
+            _ if name == "with_capacity" => Some(Effect::Clean),
             _ => self.library_function(node, name),
         };
         match known {
@@ -1539,7 +1696,7 @@ impl<'a> Sites<'a> {
         let Some(&Kind::Macro { path, .. }) = last else {
             return false;
         };
-        let name = library::macro_name(self.project, self.file(), path);
+        let name = macro_name(self.project, self.file(), path);
         matches!(name, Some("named_params" | "params"))
     }
 

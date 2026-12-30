@@ -642,12 +642,12 @@ fn is_looked_at(data: Code, before: Code) -> bool {
     let looks = |code: Code| match *code.kind() {
         Kind::MethodCall { receiver, .. } => {
             let looks = LOOKS.contains(&code.name()) && is_it(code.at(receiver));
-            (looks || has_it(code)) && code.is_before(before) && !is_inside(code)
+            (looks || has_it(code)) && code.is_written_before(before) && !is_inside(code)
         }
-        Kind::Call { .. } => has_it(code) && code.is_before(before) && !is_inside(code),
+        Kind::Call { .. } => has_it(code) && code.is_written_before(before) && !is_inside(code),
         Kind::Macro { .. } => {
             let mut parts = code.args().into_iter().flat_map(Code::inside);
-            code.is_before(before) && parts.any(is_it)
+            code.is_written_before(before) && parts.any(is_it)
         }
         // `match data { [first, rest @ ..] => .. }`
         Kind::Match { on, .. } => is_it(code.at(on)) && starts_before(code),
@@ -769,7 +769,7 @@ fn is_enough(cut: Code, data: Code, end: Code, checks: &[Code]) -> bool {
     made_from(plain(data)).is_some_and(has_number)
         || checks
             .iter()
-            .any(|&code| code.is_before(cut) && is_check(code))
+            .any(|&code| code.is_written_before(cut) && is_check(code))
 }
 
 /// Whether some code reads a number of one or two bytes, such as `r.read_u16()`. See

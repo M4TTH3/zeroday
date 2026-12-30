@@ -37,6 +37,7 @@ mod picked;
 mod route;
 mod run;
 mod shared;
+mod shown;
 mod site;
 mod taint;
 mod visitors;

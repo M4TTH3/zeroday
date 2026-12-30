@@ -51,7 +51,7 @@ impl Constants {
                 }
             }
             Action::Set(var, from) => self.set(sites, *var, from),
-            Action::Add(var, ..) | Action::Make(var, _) => {
+            Action::Add(var, ..) | Action::Replace(var, ..) | Action::Make(var, _) => {
                 self.0.remove(var);
             }
             Action::Call(call) => {

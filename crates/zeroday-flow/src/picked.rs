@@ -54,10 +54,20 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
     };
     each(&mut taint.sinks, Role::Sink);
     each(&mut taint.checks, Role::Check);
+    each(&mut taint.part_checks, Role::Check);
+    for check in &mut taint.part_checks {
+        // A project that compares nothing is no mistake in the rule.
+        if let Called::Picked(picked) = &mut check.function.called {
+            Arc::make_mut(picked).is_own = false;
+        }
+    }
     each(&mut taint.passes, Role::Check);
     for cleaner in &mut taint.cleaners {
-        if let Clean::Function(function) = &mut cleaner.0 {
-            look(function, Role::Cleaner);
+        match &mut cleaner.0 {
+            Clean::Function(function) | Clean::Argument(Argument { function, .. }) => {
+                look(function, Role::Cleaner);
+            }
+            Clean::Numbers => {}
         }
     }
     taint
@@ -195,9 +205,19 @@ fn with_names(project: &Project, mut picked: Picked, places: &[Place]) -> Picked
 fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Picked {
     let mut picked = Picked::new(label, true);
     let mut functions = HashSet::new();
+    let mut values = HashSet::new();
     for &place in places {
         match project.file(place.file).tree.kind(place.node) {
             Kind::Function { .. } => functions.insert(place),
+            Kind::FieldDef { .. } => {
+                for name in field_names(project, place) {
+                    picked.add_all(field(project, &name, role));
+                }
+                false
+            }
+            // Nobody gives data to a constant.
+            Kind::Global { .. } if role == Role::Sink => false,
+            Kind::Global { .. } => values.insert(place),
             // Nothing happens there, so without any other code the rule has a mistake.
             Kind::Param { .. } if role != Role::Source => false,
             _ => picked.sure.insert(place),
@@ -206,7 +226,56 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Pic
     if !functions.is_empty() {
         add_callers(project, &functions, role, &mut picked);
     }
+    if !values.is_empty() {
+        add_uses(project, &values, &mut picked);
+    }
     with_names(project, picked, places)
+}
+
+/// The full names of a field, such as `crate::User::email` or `crate::Event::Login::email`.
+fn field_names(project: &Project, field: Place) -> Vec<String> {
+    let tree = &project.file(field.file).tree;
+    let text_of = |node: NodeId| tree.kind(node).name().map(|name| tree.text(name));
+    let mut names = Vec::new();
+    let mut part = field.node;
+    for around in tree.around(field.node) {
+        let (Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. }) = tree.kind(around) else {
+            continue;
+        };
+        let number = parts.iter().position(|&other| other == part);
+        let number = number.unwrap_or_default().to_string();
+        names.push(text_of(part).map_or(number, str::to_owned));
+        if matches!(tree.kind(around), Kind::TypeDef { .. }) {
+            names.reverse();
+            let owner = Place {
+                node: around,
+                ..field
+            };
+            let owners = project.full_names(owner).into_iter();
+            let name = names.join("::");
+            return owners.map(|owner| format!("{owner}::{name}")).collect();
+        }
+        part = around;
+    }
+    Vec::new()
+}
+
+/// Adds every place with the name of one of these constants.
+fn add_uses(project: &Project, constants: &HashSet<Place>, picked: &mut Picked) {
+    let names = constants.iter().flat_map(|&at| project.full_names(at));
+    let names: HashSet<String> = names.collect();
+    for (file, code) in project.files() {
+        let uses = code.tree.nodes().filter(|&node| {
+            let is_path = matches!(code.tree.kind(node), Kind::Path { .. });
+            is_path
+                && code
+                    .names
+                    .globals(node)
+                    .iter()
+                    .any(|name| names.contains(name))
+        });
+        picked.sure.extend(uses.map(|node| Place { file, node }));
+    }
 }
 
 fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
@@ -228,23 +297,13 @@ fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
 
 /// Everything that can come out of the body of a function.
 fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
-    let mut found = Vec::new();
-    // The last line, and the last one of each branch in it.
-    let mut last = vec![body];
-    while let Some(node) = last.pop() {
-        match tree.kind(node) {
-            // `break 'a x` can leave it with another value.
-            Kind::Block { label: Some(_), .. } => found.push(node),
-            Kind::Block { value, .. } => last.extend(*value),
-            Kind::If {
-                then, otherwise, ..
-            } => last.extend(otherwise.iter().chain([then])),
-            Kind::Match { arms, .. } => last.extend(arms),
-            Kind::Arm { body, .. } => last.push(*body),
-            Kind::Return { .. } => {}
-            _ => found.push(node),
-        }
-    }
+    let mut found = tree.last_values(body);
+    found.retain(|&node| {
+        !matches!(
+            tree.kind(node),
+            Kind::Return { .. } | Kind::Block { label: None, .. }
+        )
+    });
     let mut todo = vec![body];
     while let Some(node) = todo.pop() {
         match tree.kind(node) {
@@ -366,7 +425,7 @@ impl Role {
 }
 
 /// The places with a field such as `crate::User::email`.
-fn field(project: &Project, full_name: &'static str, role: Role) -> Picked {
+fn field(project: &Project, full_name: &str, role: Role) -> Picked {
     let (owner, name) = full_name.rsplit_once("::").unwrap_or(("", full_name));
     // Not everybody uses every type of a library, and `http::Parts::uri` is of one.
     let is_own = owner.starts_with("crate::")

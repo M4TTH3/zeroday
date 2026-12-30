@@ -506,7 +506,7 @@ impl<'a> Paths<'a> {
                 }
                 Kind::Path { .. } => {
                     let added = variable(code).and_then(|it| self.added.get(&it));
-                    if let Some(call) = added.filter(|call| call.is_before(code)) {
+                    if let Some(call) = added.filter(|call| call.is_written_before(code)) {
                         rest.extend(joined(*call)?);
                         step = *call;
                     }

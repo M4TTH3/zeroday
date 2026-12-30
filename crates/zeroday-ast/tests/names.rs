@@ -1270,9 +1270,9 @@ fn what_a_loop_goes_through_has_a_type() {
         ),
         (
             "fn f(l: Vec<u8>) { for x in l.iter().enumerate() { x; } }",
-            "unknown",
+            "(tuple)",
         ),
-        ("fn f(l: HashMap<u8, i64>) { for x in l { x; } }", "unknown"),
+        ("fn f(l: HashMap<u8, i64>) { for x in l { x; } }", "(tuple)"),
         ("fn f(l: Other<u8>) { for x in l { x; } }", "unknown"),
         (
             "struct Vec<K, V>(K, V); fn f(l: Vec<u8, i64>) { for x in l { x; } }",
@@ -1291,6 +1291,160 @@ fn what_a_loop_goes_through_has_a_type() {
     }
 }
 
+/// The compiler knows far more than this. These are the ones that rules need most.
+#[test]
+fn what_the_standard_library_gives_has_a_type() {
+    let types = "
+        struct User { id: i64, name: String }
+        struct Store { users: Mutex<HashMap<u8, User>>, list: Vec<User> }
+        impl Store { fn first(&self) -> Option<&User> { todo!() } }
+        struct Own; impl Own { fn len(&self) -> Own { Own } fn iter(&self) -> Own { Own } }
+        trait Many { fn many(self) -> User; } impl<T> Many for Vec<T> {}
+    ";
+    for (code, expected) in [
+        // Something new.
+        (
+            "fn f() { std::process::Command::new(\"git\").arg(\"log\").env(a, b); }",
+            "std::process::Command",
+        ),
+        ("fn f() { let c = Client::new(); c; }", "Client"),
+        (
+            "fn f() { let c = reqwest::Client::default(); c; }",
+            "reqwest::Client",
+        ),
+        ("fn f() { let c = Client::builder(); c; }", "unknown"),
+        (
+            "fn f() { let c = regex::Regex::new(a).unwrap(); c; }",
+            "unknown",
+        ),
+        (
+            "fn f() { let m = Arc::new(Mutex::new(x)); m.lock().unwrap(); }",
+            "MutexGuard",
+        ),
+        ("fn f() { format!(\"a\"); }", "String"),
+        ("fn f(u: User) { vec![u]; }", "Vec"),
+        ("fn f(u: User) { let v = vec![u]; v[0].id; }", "i64"),
+        ("fn f(u: User) { (u, 1).0.id; }", "i64"),
+        ("fn f(u: User) { [u]; }", "unknown"),
+        // Signs.
+        ("fn f(u: &User) { *u; }", "crate::User"),
+        ("fn f(u: Box<User>) { *u; }", "crate::User"),
+        ("fn f(s: &Store) { *s.users.lock().unwrap(); }", "HashMap"),
+        ("fn f(u: User) { &mut *u.name; }", "String"),
+        ("fn f(u: User) { !u.name.is_empty(); }", "bool"),
+        ("fn f(u: User) { -u.id; }", "i64"),
+        ("fn f(u: User) { u.id == 1 && x; }", "bool"),
+        ("fn f(u: User) { u.id * 2 + 1; }", "i64"),
+        ("fn f(u: User) { 2 * u.id; }", "i64"),
+        ("fn f(u: User) { x * u.id; }", "unknown"),
+        ("fn f() { 1_u8; }", "u8"),
+        ("fn f() { 0xf32; }", "unknown"),
+        ("fn f(u: User) { u.name + \"a\"; }", "String"),
+        // Lists and maps.
+        ("fn f(s: Store) { s.list.len(); }", "usize"),
+        ("fn f(s: Store) { s.list[0].id; }", "i64"),
+        ("fn f(s: Store) { s.list[1..].len(); }", "usize"),
+        ("fn f(s: Store) { s.list.first().unwrap().id; }", "i64"),
+        ("fn f(s: Store) { s.list.get(1).unwrap().id; }", "i64"),
+        ("fn f(s: Store) { s.list.get(1..2).unwrap(); }", "Vec"),
+        ("fn f(s: Store) { s.first().unwrap().id; }", "i64"),
+        (
+            "fn f(s: Store) { s.users.lock().unwrap().get(&1).unwrap().id; }",
+            "i64",
+        ),
+        (
+            "fn f(s: Store) { s.users.lock().unwrap().entry(1).or_insert(x).id; }",
+            "i64",
+        ),
+        (
+            "fn f(s: Store) { for (key, user) in &s.users.lock().unwrap() { user.id; } }",
+            "i64",
+        ),
+        (
+            "fn f(m: &HashMap<u8, User>) { for user in m.values() { user.id; } }",
+            "i64",
+        ),
+        (
+            "fn f(m: Arc<RwLock<Vec<User>>>) { m.read().unwrap().last().unwrap().id; }",
+            "i64",
+        ),
+        // What a closure gets, and what it gives.
+        (
+            "fn f(s: Store) { s.list.iter().filter(|u| u.ok).map(|u| { u.id; }); }",
+            "i64",
+        ),
+        (
+            "fn f(s: Store) { s.list.iter().enumerate().map(|(i, u)| { u.id; }); }",
+            "i64",
+        ),
+        (
+            "fn f(s: Store) { s.list.iter().map(|u| u.name.clone()).next().unwrap(); }",
+            "String",
+        ),
+        (
+            "fn f(s: Store) { s.list.into_iter().rev().find(|u| u.ok).unwrap().id; }",
+            "i64",
+        ),
+        (
+            "fn f(u: Option<User>) { u.map(|u| u.name).unwrap(); }",
+            "String",
+        ),
+        (
+            "fn f(u: Option<User>) { u.is_some_and(|u| { u.id; }); }",
+            "i64",
+        ),
+        (
+            "fn f(u: Result<User, E>) { u.map_or(1, |u| { u.id; }); }",
+            "i64",
+        ),
+        ("fn f(s: Store) { s.list.retain(|u| { u.id; }); }", "i64"),
+        (
+            "fn f(s: Store) { s.list.sort_by(|a, b| { b.id; }); }",
+            "i64",
+        ),
+        (
+            "fn f(s: Store) { s.list.iter().fold(0, |sum, u| { u.id; }); }",
+            "i64",
+        ),
+        (
+            "fn f(s: Store) { for i in 0..s.list.len() { i; } }",
+            "usize",
+        ),
+        (
+            "fn f(s: Store) { s.list.iter().map(|u| x(u)).next().unwrap(); }",
+            "unknown",
+        ),
+        // Texts.
+        ("fn f(t: &str) { t.split_once('=').unwrap().1; }", "str"),
+        (
+            "fn f(t: String) { for line in t.lines() { line.trim(); } }",
+            "str",
+        ),
+        ("fn f(t: String) { t.find(x).unwrap(); }", "usize"),
+        ("fn f(t: String) { t.chars().next().unwrap(); }", "char"),
+        // Somebody wrote these.
+        ("fn f(o: Own) { o.len(); }", "crate::Own"),
+        ("fn f(o: Own) { o.iter(); }", "crate::Own"),
+        ("fn f(o: X) { o.len(); }", "unknown"),
+        (
+            "struct Vec<T>(T); fn f(v: Vec<User>) { v.len(); }",
+            "unknown",
+        ),
+        ("fn f() { let o = Own::new(); o; }", "unknown"),
+    ] {
+        let project = project(&[("src/lib.rs", &format!("{types}{code}"))]);
+        let ty = project.outer_type_of(last_place(&project, first(&project)));
+        assert_eq!(
+            ty.map_or("unknown".to_owned(), |ty| ty.name),
+            expected,
+            "{code}"
+        );
+    }
+    // Each call in a chain asks for the one before it.
+    let chain = "fn f(t: &str) { t".to_owned() + &".trim()".repeat(100) + "; }";
+    assert_eq!(last_value(&project(&[("src/lib.rs", &chain)])), "str");
+}
+
 /// The type of the last statement in the first file.
 fn last_value(project: &Project) -> String {
     value_type(project, first(project))
@@ -1298,6 +1452,12 @@ fn last_value(project: &Project) -> String {
 
 /// The type of the last statement in a file.
 fn value_type(project: &Project, id: FileId) -> String {
+    let ty = project.type_of(last_place(project, id));
+    ty.map_or("unknown".to_owned(), |ty| ty.name)
+}
+
+/// The last statement in a file.
+fn last_place(project: &Project, id: FileId) -> Place {
     let file = project.file(id);
     let mut last = None;
     for node in file.tree.nodes() {
@@ -1305,12 +1465,39 @@ fn value_type(project: &Project, id: FileId) -> String {
             last = body.last().copied().or(last);
         }
     }
-    let place = Place {
+    Place {
         file: id,
         node: last.unwrap(),
-    };
-    let name = |ty: Type| ty.name;
-    project.type_of(place).map_or("unknown".to_owned(), name)
+    }
+}
+
+/// `Arc::new(make())` is an `Arc`, but its methods can be those of anything.
+#[test]
+fn a_type_can_stand_for_an_unknown_one() {
+    for (code, outer, known) in [
+        ("Arc::new(make())", "Arc", "unknown"),
+        ("Arc::new(1_u8)", "Arc", "Arc"),
+        ("web::Data::new(make())", "web::Data", "unknown"),
+        ("other::Shared::new(make())", "other::Shared", "unknown"),
+        ("other::Shared::new(Own)", "other::Shared", "unknown"),
+        ("other::Client::new()", "other::Client", "other::Client"),
+        (
+            "std::process::Command::new(make())",
+            "std::process::Command",
+            "std::process::Command",
+        ),
+        ("*Own::new()", "crate::Own", "crate::Own"),
+        ("*Points::new()", "unknown", "unknown"),
+    ] {
+        let own = "struct Own; impl Own { fn new() -> Own { Own } } struct Points;
+            impl Points { fn new() -> Points { Points } }
+            impl Deref for Points { fn deref(&self) -> &Own { &OWN } }";
+        let project = project(&[("src/lib.rs", &format!("{own} fn f() {{ {code}; }}"))]);
+        let place = last_place(&project, first(&project));
+        let name = |ty: Option<Type>| ty.map_or("unknown".to_owned(), |ty| ty.name);
+        assert_eq!(name(project.outer_type_of(place)), outer, "{code}");
+        assert_eq!(name(project.type_of(place)), known, "{code}");
+    }
 }
 
 /// The type of the last statement, for a package that uses `uuid` and `web`.
@@ -1369,11 +1556,11 @@ fn a_derived_default_has_a_type() {
         ("use Page as P; fn f() { P::default(); }", "app::Page"),
         ("impl Page { fn f() { Self::default(); } }", "app::Page"),
         ("fn f() { Page::other(); }", "unknown"),
-        ("fn f() { Other::default(); }", "unknown"),
+        ("fn f() { Other::default(); }", "Other"),
         ("mod page { pub fn new() {} } fn f() { page::default(); }", "unknown"),
         (
             "type Other = other::Page; fn f() { Other::default(); }",
-            "unknown",
+            "other::Page",
         ),
         // Your own can give anything.
         (
@@ -1441,6 +1628,52 @@ fn a_star_does_not_hide_what_everyone_uses() {
     ] {
         assert_eq!(type_in_package(code), expected, "{code}");
     }
+}
+
+#[test]
+fn an_item_of_a_list_has_a_type() {
+    for (code, expected) in [
+        ("fn f(l: Vec<u8>) { l[0]; }", "u8"),
+        ("fn f(l: Vec<u8>) { l[1..]; }", "Vec"),
+        ("fn f(l: Vec<u8>) { l[1..][0]; }", "u8"),
+        ("fn f(l: HashMap<u8, i64>) { l[0]; }", "i64"),
+        ("fn f(x: u8) { let l = vec![x]; l; }", "Vec"),
+        ("fn f(x: u8) { let l = vec![x]; l[0]; }", "u8"),
+        ("fn f() { let l = vec![other()]; l[0]; }", "unknown"),
+        // Your own can give anything.
+        (
+            "macro_rules! vec { ($x:expr) => { 1 } } fn f(x: u8) { vec![x]; }",
+            "unknown",
+        ),
+    ] {
+        assert_eq!(type_in_package(code), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_type_in_an_impl_belongs_to_it() {
+    let code = "trait Get { type Out; fn get(self) -> Self::Out; }
+        struct A; impl Get for A { type Out = u8; fn get(self) -> Self::Out { 1 } }
+        struct B; impl Get for B { type Out = u16; fn get(self) -> Self::Out { 1 } }";
+    for (ty, expected) in [("A", "u8"), ("B", "u16")] {
+        let code = format!("{code} fn f(x: {ty}) {{ x.get(); }}");
+        assert_eq!(type_in_package(&code), expected, "{ty}");
+    }
+}
+
+/// Each step needs the type of what comes before it, more than once.
+#[test]
+fn a_long_chain_still_has_a_type() {
+    let code = "struct A(Option<String>);
+        impl A { fn get(&self) -> Option<&String> { self.0.as_ref() } }
+        fn f(a: A) {
+            let b = a.get().cloned().unwrap_or_default();
+            let c = &b;
+            let d = c.clone();
+            let e = d.parse::<u32>().unwrap().to_string();
+            e;
+        }";
+    assert_eq!(type_in_package(code), "String");
 }
 
 #[test]

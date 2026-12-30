@@ -218,7 +218,14 @@ impl Input {
         // If the name is too common, those that we would have to guess are left out.
         let is_cut = project.calls().with_last_name(name).len() > MAX_TARGETS
             || outside.any(|&at| is_used(project, at, name, is_method));
-        let callers = project.calls().callers(self.function).iter().filter(counts);
+        // Those in a constant are outside too.
+        let is_in_function = |call: &&Place| {
+            let tree = &project.file(call.file).tree;
+            let mut around = tree.around(call.node);
+            around.any(|node| matches!(tree.kind(node), Kind::Function { .. }))
+        };
+        let callers = project.calls().callers(self.function).iter();
+        let callers = callers.filter(counts).filter(is_in_function);
         is_cut
             .then_some(None)
             .into_iter()

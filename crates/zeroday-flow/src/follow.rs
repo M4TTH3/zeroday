@@ -367,6 +367,14 @@ impl<'a> Follower<'a> {
             let stop = Stop::at(self.place(self.graph.step(step).node));
             (stop, inside.clone())
         }));
+        let is_unsure = |call: NodeId| {
+            let step = self.steps_of_calls.get(&call).copied().flatten();
+            let site = step.and_then(|step| self.calls.get(&step));
+            site.is_some_and(|site| site.is_unsure)
+        };
+        for (stop, inside) in &mut steps {
+            stop.is_unsure = inside.is_some() && is_unsure(stop.place.node);
+        }
         Trail::new(steps)
     }
 
@@ -505,11 +513,17 @@ impl<'a> Follower<'a> {
             while let Kind::Borrow { value, .. }
             | Kind::Await { value }
             | Kind::Cast { value, .. }
-            | Kind::Unary { value, .. } = tree.kind(node)
+            | Kind::Unary { value, .. }
+            | Kind::Index { of: value, .. } = tree.kind(node)
             {
-                let is_other = matches!(tree.kind(node), Kind::Unary { .. });
-                if is_other && self.sites.is_of_own_type(*value) {
-                    return None;
+                let is_other = match tree.kind(node) {
+                    Kind::Unary { .. } => self.sites.is_of_own_type(*value),
+                    // `name[..]` is all of it.
+                    Kind::Index { index, .. } => tree.text(tree.node(*index).span) != "..",
+                    _ => false,
+                };
+                if is_other {
+                    break;
                 }
                 node = *value;
             }
@@ -534,6 +548,22 @@ impl<'a> Follower<'a> {
             value = *call.args.first()?;
         }
         None
+    }
+
+    /// The same for what the value is a part of, such as `file` for `file.owner`,
+    /// `file.owner.0` or `file.owner()`. For a variable, that is the variable.
+    fn path_of_owner(&self, value: Value) -> Option<(Var, String)> {
+        if let Some((var, path)) = self.path_of(value) {
+            return Some((var, owner_of(&path).to_owned()));
+        }
+        let Value::In(var, ..) = value else {
+            return None;
+        };
+        // What a method without other inputs gives is also a part.
+        match &self.graph.step(self.graph.var(var).call?).action {
+            Action::Call(call) if call.args.len() == 1 => self.path_of(call.args[0]),
+            _ => None,
+        }
     }
 
     /// Whether there is something like `rows[i]` in a path. The `i` can change, and then
@@ -606,6 +636,11 @@ impl<'a> Follower<'a> {
         let source = Mark::new(Label::Source);
         match untrusted {
             None => {}
+            Some(Untrusted::All) if is_all_of_it => {
+                for part in self.sites.untrusted_parts(self.graph.step(step).node) {
+                    self.mark_new(fact, step, var, source.inside(part), stop, None);
+                }
+            }
             Some(Untrusted::All) => self.mark_new(fact, step, var, source, stop, None),
             Some(Untrusted::Parts(parts)) => {
                 for &(part, ref trail) in parts {
@@ -739,9 +774,15 @@ impl<'a> Follower<'a> {
         let changes = call.changes.iter().map(|change| change.argument);
         let changes = changes.filter(|number| !site.kept.contains(number));
         let args: Vec<Marks> = args.collect();
+        let mut itself: BTreeMap<usize, Marks> = BTreeMap::new();
+        for &(number, closure) in &call.itself {
+            let marks = self.read(fact, closure, false);
+            self.merge(itself.entry(number).or_insert(args[number].clone()), &marks);
+        }
         let given = CallInput {
-            lengths: self.lengths(&args),
+            lengths: self.lengths(args.iter().chain(itself.values())),
             args,
+            itself,
             inputs: fact.known.inputs(self.sites, call),
             closures: &call.closures,
             is_unclear: call.is_unclear,
@@ -750,7 +791,7 @@ impl<'a> Follower<'a> {
             stop: Stop::at(self.place(node)),
         };
         for &number in &site.sinks {
-            if let Some(marks) = given.args.get(number) {
+            if let Some(marks) = given.all_of(number) {
                 self.reach(id, marks, given.stop.place, None);
             }
         }
@@ -804,6 +845,15 @@ impl<'a> Follower<'a> {
         stop: Stop,
         site: &Site,
     ) {
+        for number in &site.emptied {
+            let mut targets = call.changes.iter().filter(|to| to.argument == *number);
+            // If it can be one of several variables, the others keep what they have.
+            if let (Some(change), None) = (targets.next(), targets.next())
+                && change.is_everything
+            {
+                self.clear(fact, change.var);
+            }
+        }
         let shared = call.shared.iter().map(|change| (change, false));
         let changes = call.changes.iter().map(|change| (change, came.is_open));
         for (change, is_open) in changes.chain(shared) {
@@ -844,7 +894,7 @@ impl<'a> Follower<'a> {
                     for &function in functions {
                         match (self.lookup)(function, &given.inputs) {
                             Some(summary) => {
-                                let marks = |number: usize| given.args.get(number);
+                                let marks = |number: usize| given.all_of(number);
                                 came.add_summary(summary, marks, given.stop, has_result);
                             }
                             // It is too long to read.
@@ -1191,13 +1241,18 @@ impl<'a> Follower<'a> {
             argument,
             input,
         };
+        let is_callee = self.sites.is_callee(call, argument);
         let mut others = match self.given_by(fact, id, handed_to(None)) {
+            _ if is_callee => Marks::new(),
             Some(known) => known,
             None => {
                 let mut others = Marks::new();
                 for marks in &given.args {
-                    // It can get any part of them.
-                    self.merge(&mut others, &vague(marks));
+                    // It can get any part of them, but `pairs.map(run)` gives it a whole pair.
+                    match came.keeps_fields {
+                        true => self.merge(&mut others, marks),
+                        false => self.merge(&mut others, &vague(marks)),
+                    }
                 }
                 others
             }
@@ -1213,6 +1268,15 @@ impl<'a> Follower<'a> {
         }
         let mut handed: BTreeMap<usize, Marks> = BTreeMap::new();
         let mut all = others.clone();
+        // After `let run = load`, each argument of `run(name)` has its own place.
+        for (number, marks) in given.args[..argument]
+            .iter()
+            .enumerate()
+            .filter(|_| is_callee)
+        {
+            self.merge(&mut all, marks);
+            handed.insert(number, marks.clone());
+        }
         for input in inputs {
             let mut marks = match input {
                 Some(_) => self.given_by(fact, id, handed_to(input)),
@@ -1250,18 +1314,21 @@ impl<'a> Follower<'a> {
                     }
                 }
                 Output::Library(Effect::Clean) => {}
-                Output::Library(_) | Output::Only(_) => came.result.push((all.clone(), None, None)),
+                // `pairs.map(Row)` has each pair in a row, and not its parts.
+                Output::Library(_) | Output::Only(_) => {
+                    came.result.push((vague(&all), None, None));
+                }
                 Output::Guess => {
                     let guess = Some(passed.node);
                     let stop = Stop { guess, ..here };
-                    came.result.push((all.clone(), Some(stop), None));
+                    came.result.push((vague(&all), Some(stop), None));
                 }
             }
         }
     }
 
-    fn lengths(&self, args: &[Marks]) -> HashMap<TraceId, usize> {
-        let traces = args.iter().flat_map(Marks::values);
+    fn lengths<'b>(&self, args: impl Iterator<Item = &'b Marks>) -> HashMap<TraceId, usize> {
+        let traces = args.flat_map(Marks::values);
         traces
             .map(|&id| (id, self.traces[id as usize].length))
             .collect()
@@ -1335,7 +1402,11 @@ impl<'a> Follower<'a> {
         let Value::In(_, node, _) = tested else {
             return !has_bool;
         };
-        !has_bool || self.sites.type_of(node).is_some_and(|ty| is_bool(&ty))
+        // `is_allowed(x).is_ok()` is another question.
+        let tree = &self.sites.file().tree;
+        let is_other = matches!(tree.kind(node), Kind::MethodCall { method, .. }
+            if tree.text(*method).starts_with("is_"));
+        !has_bool || !is_other && self.sites.type_of(node).is_some_and(|ty| is_bool(&ty))
     }
 
     /// Whether a value that fits this can only be harmless. After `c == '/'`, that depends on
@@ -1406,9 +1477,25 @@ impl<'a> Follower<'a> {
     }
 }
 
+/// Leaves out the last part of a path. The number in `file.owner.0` is none by itself, because
+/// a type such as `struct Id(u64)` only gives a number another name.
+fn owner_of(path: &str) -> &str {
+    let mut rest = path;
+    while let Some((owner, part)) = rest.rsplit_once(" . ") {
+        rest = owner;
+        if !part.starts_with(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+    }
+    rest
+}
+
 /// What goes into one call.
 struct CallInput<'a> {
     args: Vec<Marks>,
+    /// The same for closures that a rule asks for, with what it says about the closure and not
+    /// only about what it gives back.
+    itself: BTreeMap<usize, Marks>,
     /// How long each trace in there is.
     lengths: HashMap<TraceId, usize>,
     inputs: FixedInputs,
@@ -1418,6 +1505,13 @@ struct CallInput<'a> {
     changes: BTreeSet<usize>,
     /// The call itself.
     stop: Stop,
+}
+
+impl CallInput<'_> {
+    /// Everything that is known about an argument.
+    fn all_of(&self, number: usize) -> Option<&Marks> {
+        self.itself.get(&number).or_else(|| self.args.get(number))
+    }
 }
 
 /// The same marks for something that can look different.
@@ -1654,10 +1748,17 @@ impl Analysis for Follower<'_> {
                     self.mark(fact, id, (*var, at), &marks, None, None);
                 }
             }
-            Action::Add(var, part, from) => {
+            Action::Add(var, part, from) | Action::Replace(var, _, part, from) => {
                 let marks = self.read(fact, *from, false);
                 if !marks.is_empty() {
                     no_longer_safe(fact, *var);
+                }
+                if let &Action::Replace(_, target, ..) = &step.action {
+                    fact.marks.clear_part(*var, *part, self.fields());
+                    // There can still be a mark for the whole variable.
+                    let is_safe = marks.is_empty();
+                    let path = self.path_of(Value::In(*var, target, *part));
+                    fact.safe.extend(path.filter(|_| is_safe));
                 }
                 let shown = graph.var(*var).is_named.then_some(stop);
                 self.mark(fact, id, (*var, *part), &marks, shown, None);
@@ -1712,12 +1813,19 @@ impl Analysis for Follower<'_> {
             && let Action::Call(call) = &self.graph.step(step).action
         {
             let site = &self.calls[&step];
-            let args = site.checked.iter().filter(|_| answer);
-            let args = args.filter_map(|&number| call.args.get(number).copied());
+            let checked = site.checked.iter().filter(|_| answer);
+            let checked = checked.filter_map(|checked| {
+                let arg = *call.args.get(checked.number)?;
+                match checked.is_part {
+                    true => self.path_of_owner(arg),
+                    false => self.path_of(arg),
+                }
+            });
+            fact.safe.extend(checked);
             let text = call.args.first();
             let text = text.filter(|_| site.lets_through == Some(answer));
-            let args = args.chain(text.map(|&text| self.whole_text(text)));
-            fact.safe.extend(args.filter_map(|arg| self.path_of(arg)));
+            let text = text.map(|&text| self.whole_text(text));
+            fact.safe.extend(text.and_then(|text| self.path_of(text)));
             let inside = self.checked_inside(step).into_iter();
             for (_, number, field) in inside.filter(|(after, ..)| *after == answer) {
                 let path = call.args.get(number).and_then(|&arg| self.path_of(arg));

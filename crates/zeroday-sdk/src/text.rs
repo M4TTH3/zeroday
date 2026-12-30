@@ -117,9 +117,17 @@ pub fn find<'a>(sources: &'a Sources, files: &str, pattern: &str) -> Vec<TextHit
 }
 
 pub fn comments<'a>(sources: &'a Sources, id: FileId) -> Vec<TextHit<'a>> {
+    hits(sources, id, sources.project().file(id).tree.comments())
+}
+
+/// These places in a Rust file. They have to be in order.
+pub fn hits<'a>(sources: &'a Sources, id: FileId, places: &[Span]) -> Vec<TextHit<'a>> {
+    if places.is_empty() {
+        return Vec::new();
+    }
     let file = Arc::new(rust_file(sources, id));
-    let comments = sources.project().file(id).tree.comments().iter();
-    all(&file, comments.map(|c| c.start as usize..c.end as usize)).collect()
+    let places = places.iter();
+    all(&file, places.map(|c| c.start as usize..c.end as usize)).collect()
 }
 
 fn rust_file<'a>(sources: &'a Sources, id: FileId) -> File<'a> {

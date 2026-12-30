@@ -25,14 +25,21 @@ use crate::Code;
 ///   `x.run_raw(..)`. The calls that [`ProjectCx::calls`](crate::ProjectCx::calls) finds
 ///   are only those where the name is clear, so it is better to look for the function.
 /// - An input of a function can only be a source.
+/// - The field of a type stands for every use of it, as with [`field`](crate::field). A
+///   constant or `static` also does, but not as a sink.
 /// - With an `Assign`, it is about what is written there.
+/// - As a `trusted_check`, an `a == b` or `a != b` is about both sides, where they are the
+///   same. See [`ProjectCx::compared_with`](crate::ProjectCx::compared_with).
 /// - Anything else is about its value, such as `user.name` or `a + b`.
 /// - What has no value, such as a `use` or a `let`, is left out.
 ///
-/// The manifest says so if nothing is left.
+/// The manifest says so if nothing is left for a source or a sink.
 #[track_caller]
 pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
-    let codes = codes.into_iter().filter(|code| has_value(code.kind()));
+    let codes = codes.into_iter().filter(|code| {
+        let is_named = matches!(code.kind(), Kind::FieldDef { .. } | Kind::Global { .. });
+        is_named || has_value(code.kind())
+    });
     zeroday_flow::any_of(codes.map(|code| code.place))
 }
 

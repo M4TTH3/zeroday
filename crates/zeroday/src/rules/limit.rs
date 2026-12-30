@@ -440,11 +440,11 @@ fn checks<'a>(code: Code<'a>) -> Vec<Check<'a>> {
             add(smaller_if(condition, true), place(then));
             let mut others = smaller_if(condition, false);
             add(others.clone(), otherwise.map_or(0..0, place));
-            if !leaves(then) {
+            if !then.always_leaves() {
                 others.retain(|&(number, by)| by.is_some_and(|by| sets(then, number, by)));
             }
             add(others, rest(code));
-            if otherwise.is_some_and(leaves) {
+            if otherwise.is_some_and(Code::always_leaves) {
                 add(smaller_if(condition, true), rest(code));
             }
         }
@@ -453,7 +453,9 @@ fn checks<'a>(code: Code<'a>) -> Vec<Check<'a>> {
             body,
             ..
         } => add(smaller_if(code.at(guard), true), place(code.at(body))),
-        Kind::Macro { ref args, .. } if code.name() == "assert" || is_of_errors(code, "ensure") => {
+        Kind::Macro { ref args, .. }
+            if matches!(code.library_macro(), Some("assert" | "ensure")) =>
+        {
             if let Some(&first) = args.first() {
                 add(smaller_if(code.at(first), true), rest(code));
             }
@@ -561,31 +563,6 @@ fn last(mut code: Code) -> Option<Code> {
         code = code.at(value.or(body.last().copied())?);
     }
     Some(code)
-}
-
-/// Whether the code after this one does not run.
-fn leaves(code: Code) -> bool {
-    let Some(last) = last(code) else {
-        return false;
-    };
-    match last.kind() {
-        Kind::Return { .. } | Kind::Break { .. } | Kind::Continue { .. } => true,
-        Kind::OrReturn { value } => last.at(*value).name() == "Err",
-        Kind::Call { .. } => matches!(last.name(), "abort" | "exit") && last.targets().is_empty(),
-        Kind::Macro { .. } => {
-            let stops = ["panic", "todo", "unimplemented", "unreachable"];
-            stops.contains(&last.name()) || is_of_errors(last, "bail")
-        }
-        _ => false,
-    }
-}
-
-/// Whether this is a macro of a well known library, and not one of the project that maybe
-/// only writes a warning.
-fn is_of_errors(code: Code, name: &str) -> bool {
-    let libraries = ["anyhow", "color_eyre", "eyre", "miette", "snafu"];
-    let mut names = libraries.iter().map(|library| format!("{library}::{name}"));
-    code.name() == name && names.any(|name| code.is_surely_named(&name))
 }
 
 /// Whether some code ends with `count = MAX`.

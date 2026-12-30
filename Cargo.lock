@@ -1081,6 +1081,7 @@ dependencies = [
 name = "zeroday-rust"
 version = "0.0.1"
 dependencies = [
+ "rustix",
  "tree-sitter",
  "tree-sitter-rust",
  "zeroday-ast",

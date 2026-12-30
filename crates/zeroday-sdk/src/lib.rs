@@ -32,13 +32,18 @@
 //! The `zeroday` crate has all of this as `zeroday::sdk`, so a rule only needs
 //! that one. Test it with `zeroday::check`.
 
+mod about;
+mod always;
 mod any_of;
 mod code;
+mod compared;
 mod context;
 mod example;
 mod findings;
 mod limits;
 mod named;
+mod order;
+mod parts;
 mod plugin;
 mod route;
 mod run;
@@ -47,6 +52,7 @@ mod scope;
 pub mod secrets;
 mod sources;
 mod text;
+mod texts;
 mod words;
 
 pub use any_of::{any_of, inputs_of, value_of};
@@ -55,6 +61,7 @@ pub use context::{FileCx, ProjectCx};
 pub use example::Example;
 pub use findings::{Finding, Findings, Found, Question, Spot, Step};
 pub use limits::Limits;
+pub use order::Exit;
 pub use plugin::{Plugin, Trust};
 pub use route::Route;
 #[doc(hidden)]
@@ -65,7 +72,7 @@ pub use scope::Scope;
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
 pub use words::words;
-pub use zeroday_ast::{FormatPart, Kind, Literal, NodeId, Span, Type};
+pub use zeroday_ast::{ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type};
 pub use zeroday_flow::{
     Argument, Cleaner, Function, Source, Taint, ValueOf, call, field, input_of_type, method,
     parse_to_number, public_inputs, web_request_params,

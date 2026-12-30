@@ -3,10 +3,9 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Kind, NodeId, Place, Project};
+use zeroday_ast::{Kind, NodeId, Place, Project, macro_name};
 
 use crate::fields::Fields;
-use crate::library;
 
 /// How much code to look at. Real lists are far shorter.
 const MAX_NODES: usize = 2_000;
@@ -101,7 +100,7 @@ fn items(project: &Project, list: Place) -> Option<Vec<Place>> {
             }
             Kind::List { items } => return Some(items.iter().map(place).collect()),
             Kind::Macro { path, args } => {
-                let name = library::macro_name(project, file, *path);
+                let name = macro_name(project, file, *path);
                 let is_list = matches!(name, Some("vec" | "phf_set" | "hashset"));
                 return is_list.then(|| args.iter().map(place).collect());
             }

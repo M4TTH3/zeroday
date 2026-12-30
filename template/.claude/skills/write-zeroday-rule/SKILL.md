@@ -35,7 +35,7 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Modules that need each other | `cx.module_loops("crate")` |
 | What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")`, or `surely_reaches` if the call is what makes the code fine |
 | Who calls a function, for example because all of them have to check something | `cx.project().possible_callers(function)`, or `callers` for only the sure ones |
-| What comes first in a function | `a.is_before(b)`. It is about the text, so read its docs on branches, closures and loops |
+| What comes first in a function | `a.is_written_before(b)`. It is about the text, so read its docs on branches, closures and loops |
 | To report the calls that lead to a problem | `out.report_route(&Route::new([call, problem]), "message")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |

@@ -56,6 +56,8 @@ pub struct File {
     is_example: bool,
     /// Whether a `#[cfg]` decides if it is compiled.
     pub(crate) is_conditional: bool,
+    /// The lines such as `mod name;` that lead to it, one list for each way.
+    pub(crate) ways: Vec<Vec<Place>>,
     /// Whether other packages can use what is in it.
     is_library: bool,
 }
@@ -221,6 +223,17 @@ impl Named {
     }
 }
 
+/// The lines that lead to a file, one list for each way.
+fn ways_to(home: &Home) -> impl Iterator<Item = Vec<Place>> {
+    let place = |&(file, node): &(usize, NodeId)| Place {
+        file: FileId::new(file),
+        node,
+    };
+    home.ways
+        .iter()
+        .map(move |way| way.iter().map(place).collect())
+}
+
 impl Project {
     /// Connects the files of a project.
     pub fn new(sources: Vec<(String, Tree)>, packages: Vec<Package>) -> Self {
@@ -249,6 +262,7 @@ impl Project {
                 is_example: homes.iter().any(|home| is_example(home, &packages)),
                 is_library: homes.iter().any(|home| home.is_library),
                 is_conditional: homes.iter().any(|home| home.is_conditional),
+                ways: homes.iter().flat_map(ways_to).collect(),
                 roots: homes.iter().map(|home| home.root.clone()).collect(),
                 modules: homes.iter().map(|home| home.module.clone()).collect(),
                 packages: homes.iter().map(|home| home.package).collect(),
@@ -417,6 +431,13 @@ impl Project {
         self.all_defined(|name| self.is_surely(name, wanted))
     }
 
+    /// Like [`Project::named`], for the cases of enums.
+    pub fn named_cases(&self, wanted: &str) -> Vec<Place> {
+        let cases = self.cases.iter();
+        let found = cases.filter(|(name, _)| self.name_ends_with(name, wanted));
+        found.flat_map(|(_, places)| places).copied().collect()
+    }
+
     fn all_defined(&self, fits: impl Fn(&str) -> bool) -> Vec<Place> {
         let found = self.definitions.iter().filter(|(name, _)| fits(name));
         found.flat_map(|(_, places)| places).copied().collect()
@@ -444,6 +465,12 @@ impl Project {
         tree.kind(definition.node)
             .name()
             .map(|name| tree.text(name))
+    }
+
+    /// Whether this is the definition of a constant or a `static`.
+    pub fn is_constant(&self, place: Place) -> bool {
+        let tree = &self.file(place.file).tree;
+        matches!(tree.kind(place.node), Kind::Global { .. })
     }
 
     /// Whether this is a function with `self`.
@@ -601,9 +628,21 @@ impl Project {
             Kind::MethodCall { .. } => self.method_names(at),
             _ => {
                 let names = file.names.globals(file.tree.name_node(at.node));
-                names.to_vec()
+                match self.of_parameter(at, names) {
+                    needed if needed.is_empty() => names.to_vec(),
+                    needed => needed,
+                }
             }
         }
+    }
+
+    /// For `T::save(x)` in `fn f<T: Store>()`, the name `crate::Store::save`.
+    fn of_parameter(&self, at: Place, names: &[String]) -> Vec<String> {
+        let parts = names.iter().filter_map(|name| {
+            let (parameter, method) = name.strip_prefix('<')?.split_once(">::")?;
+            Some(self.needed_methods(at, parameter, method))
+        });
+        parts.flatten().collect()
     }
 
     /// Whether one of the full names ends with `wanted`. The name in the code

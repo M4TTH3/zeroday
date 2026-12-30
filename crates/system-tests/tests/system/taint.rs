@@ -490,6 +490,11 @@ fn arguments_have_to_fit() {
 }
 
 #[test]
+fn answers_of_others() {
+    check("answers_of_others");
+}
+
+#[test]
 fn handlers_for_one_address() {
     check("handlers_for_one_address");
 }

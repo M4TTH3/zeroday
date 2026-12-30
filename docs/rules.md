@@ -139,13 +139,14 @@ The issue then lists each step on the way. zeroday reports too much on purpose, 
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
-- **Each field of a struct or tuple counts by itself.** A list or map counts as a whole.
+- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. A map counts as a whole.
 - **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 
 It still misses
 
 - data that goes through a `static`, the text of an error, another server, or a function that is stored in a table
 - a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
+- a variable that your own `macro_rules` makes, as in `keep!(name, input)`
 - sources and cleaners in your own `macro_rules`, and calls in there to your own functions that lead to a sink. Name such a macro in the rule, as in `.sink(call("crate::save!"))`. `problems` lists macros where the called function is an input
 
 ### Say what is dangerous in your project

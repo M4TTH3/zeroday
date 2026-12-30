@@ -1,0 +1,152 @@
+//! What belongs to some code: its fields, inputs, value and body, and what its names stand for.
+
+use zeroday_ast::{Kind, NodeId, Place};
+
+use crate::Code;
+
+impl<'a> Code<'a> {
+    /// The fields of a struct or variant, or the variants of an enum. Empty for other code.
+    pub fn parts(self) -> Vec<Code<'a>> {
+        match self.kind() {
+            Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => self.all(parts),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The inputs of a function or closure, also `self`. Each is a [`Kind::Param`].
+    pub fn params(self) -> Vec<Code<'a>> {
+        match self.kind() {
+            Kind::Function { params, .. } | Kind::Closure { params, .. } => self.all(params),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The type after the `->` of a function or closure.
+    pub fn result(self) -> Option<Code<'a>> {
+        match self.kind() {
+            Kind::Function { result, .. } | Kind::Closure { result, .. } => {
+                result.map(|result| self.at(result))
+            }
+            _ => None,
+        }
+    }
+
+    /// The code in a function, closure or loop. `None` if there is none, as for a method of a
+    /// trait that has to be written for each type.
+    pub fn body(self) -> Option<Code<'a>> {
+        match self.kind() {
+            Kind::Function { body, .. } => body.map(|body| self.at(body)),
+            Kind::Closure { body, .. }
+            | Kind::Async { body }
+            | Kind::Loop { body, .. }
+            | Kind::While { body, .. }
+            | Kind::For { body, .. }
+            | Kind::Arm { body, .. } => Some(self.at(*body)),
+            _ => None,
+        }
+    }
+
+    /// What is on the right side of a `let`, a constant or an assignment, or after the name in
+    /// `Point { x: 1 }` and `#[path = "a.rs"]`.
+    pub fn value(self) -> Option<Code<'a>> {
+        match self.kind() {
+            Kind::Let { value, .. } | Kind::Global { value, .. } => {
+                value.map(|value| self.at(value))
+            }
+            Kind::LetCondition { value, .. }
+            | Kind::Assign { value, .. }
+            | Kind::Named { value, .. } => Some(self.at(*value)),
+            _ => None,
+        }
+    }
+
+    /// What the name in this code stands for in this project, such as the struct for a type, the
+    /// variant for `State::Open`, or the function for a call. There can be several, for example
+    /// one for each system. Empty for a library, and for code without a name.
+    ///
+    /// [`ProjectCx::definitions_of`](crate::ProjectCx::definitions_of) does this for a name that
+    /// you know, and [`ProjectCx::definitions_of_type`](crate::ProjectCx::definitions_of_type)
+    /// for a type.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// The structs and enums of ours that a field has in it, also in `Option<Vec<User>>`.
+    /// fn types_in(field: Code) -> Vec<Code> {
+    ///     field.inside().flat_map(Code::definitions).collect()
+    /// }
+    /// ```
+    pub fn definitions(self) -> Vec<Code<'a>> {
+        let name = match self.kind() {
+            Kind::Path { .. } | Kind::NamedType { .. } => self,
+            Kind::Call { .. } | Kind::New { .. } => {
+                self.at(self.source().tree.name_node(self.place.node))
+            }
+            Kind::MethodCall { .. } => return self.targets(),
+            _ => return Vec::new(),
+        };
+        let project = self.sources.project();
+        let mut found: Vec<Place> = Vec::new();
+        for name in name.full_names() {
+            found.extend(project.defined(&name).iter().chain(project.cases(&name)));
+        }
+        found.sort_unstable();
+        found.dedup();
+        let found = found.into_iter();
+        found.map(|place| Code { place, ..self }).collect()
+    }
+
+    /// Every place that uses the variables which this code creates, from top to bottom. It can
+    /// be a `let`, an input, a pattern, or one of the uses. Empty for other code. This is the
+    /// other way around from [`Code::created_by`].
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx, Kind};
+    ///
+    /// /// Inputs that a function never looks at.
+    /// fn unused<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let inputs = cx.functions().into_iter().flat_map(Code::params);
+    ///     inputs.filter(|input| input.variable_uses().is_empty()).collect()
+    /// }
+    /// ```
+    pub fn variable_uses(self) -> Vec<Code<'a>> {
+        let file = self.source();
+        let is_new = |code: &Code| matches!(code.kind(), Kind::Binding { .. });
+        let created: Vec<Code> = match self.kind() {
+            Kind::Path { .. } => vec![self],
+            _ => self.pattern().inside().filter(is_new).collect(),
+        };
+        let variables = created.iter();
+        let variables = variables.filter_map(|code| file.names.variable(code.place.node));
+        let uses = variables.flat_map(|variable| file.names.uses_of(variable));
+        let mut uses: Vec<Code> = uses.map(|&node| self.at(node)).collect();
+        uses.retain(|code| matches!(code.kind(), Kind::Path { .. }));
+        uses.sort_by_key(|code| (code.span().start, code.place.node));
+        uses.dedup();
+        uses
+    }
+
+    /// Whether some other code is in this one, or is the same.
+    pub fn contains(self, other: Code) -> bool {
+        self.place.file == other.place.file
+            && std::iter::once(other.place.node)
+                .chain(other.source().tree.around(other.place.node))
+                .any(|node| node == self.place.node)
+    }
+
+    /// The part of a `let`, input, loop or arm that creates variables.
+    fn pattern(self) -> Code<'a> {
+        match self.kind() {
+            Kind::Let { pattern, .. }
+            | Kind::Param { pattern, .. }
+            | Kind::For { pattern, .. }
+            | Kind::Arm { pattern, .. }
+            | Kind::LetCondition { pattern, .. } => self.at(*pattern),
+            _ => self,
+        }
+    }
+
+    fn all(self, nodes: &[NodeId]) -> Vec<Code<'a>> {
+        nodes.iter().map(|&node| self.at(node)).collect()
+    }
+}

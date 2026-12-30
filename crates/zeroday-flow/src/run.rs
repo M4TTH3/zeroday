@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Calls, Guess, Kind, NodeId, Place, Project, Tree};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project, Tree};
 
+use crate::build::Setting;
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
 use crate::follow::{Hits, Summary, follow};
@@ -210,9 +211,10 @@ fn functions_with_a_sink(project: &Project, matcher: &Matcher) -> HashSet<Place>
     found.collect()
 }
 
+/// The function that some code is in, or the constant.
 fn function_around(tree: &Tree, node: NodeId) -> Option<NodeId> {
     let mut around = tree.around(node);
-    around.find(|&id| matches!(tree.kind(id), Kind::Function { .. }))
+    around.find(|&id| matches!(tree.kind(id), Kind::Function { .. } | Kind::Global { .. }))
 }
 
 /// See [`Outcome::short_names`].
@@ -383,14 +385,16 @@ impl Known {
 /// those it calls.
 ///
 /// A function matters if a source and a sink are in it, or in something it calls. So does
-/// everything that those functions call. The ones that are not wanted are left out.
+/// everything that those functions call. The ones that are not wanted are left out. Constants
+/// are functions without inputs here.
 fn functions_that_matter(
-    calls: &Calls,
+    project: &Project,
     can_guess: &(impl Fn(Place) -> Guess + Copy),
     sources: &HashSet<Place>,
     sinks: Option<&HashSet<Place>>,
     is_wanted: impl Fn(&Place) -> bool,
 ) -> Vec<Vec<Place>> {
+    let calls = project.calls();
     let mut order = calls.in_order(can_guess);
     order.iter_mut().for_each(|group| group.retain(&is_wanted));
     order.retain(|group| !group.is_empty());
@@ -411,7 +415,8 @@ fn functions_that_matter(
         }
         found
     };
-    let mut needed = leads_to(sources, false);
+    let with_source = leads_to(sources, false);
+    let mut needed = with_source.clone();
     // Without a sink in it or below it, a function only matters to those that call it. If too
     // many functions share a name, nobody knows what is below it.
     if let Some(sinks) = sinks {
@@ -423,7 +428,10 @@ fn functions_that_matter(
             needed.extend(group);
             let targets = group.iter();
             let targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
-            needed.extend(targets.flat_map(|call| call.functions));
+            let targets = targets.flat_map(|call| call.functions);
+            // Nothing can come out of the other constants.
+            let matters = |to: &Place| with_source.contains(to) || !project.is_constant(*to);
+            needed.extend(targets.filter(matters));
         }
     }
     let groups = order.into_iter().filter(|group| needed.contains(&group[0]));
@@ -440,7 +448,7 @@ impl<'a> Work<'a> {
     ) -> Self {
         let calls = project.calls();
         let can_guess = |call: Place| foreign::guess(project, call);
-        let groups = functions_that_matter(calls, &can_guess, sources, sinks, is_wanted);
+        let groups = functions_that_matter(project, &can_guess, sources, sinks, is_wanted);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();
         let mut functions: Vec<Job> = Vec::new();
@@ -500,13 +508,22 @@ impl<'a> Work<'a> {
     }
 
     fn graph(&self, number: usize) -> Option<Graph> {
-        Graph::of(
-            self.project,
-            &self.matcher.fields,
-            &self.matcher.shared_types,
-            &self.matcher.picked,
-            self.functions[number].place,
-        )
+        let Job { place, targets, .. } = &self.functions[number];
+        let tree = &self.project.file(place.file).tree;
+        let is_constant = |to: &usize| self.project.is_constant(self.functions[*to].place);
+        let constants = targets.iter().filter(|(node, to)| {
+            matches!(tree.kind(**node), Kind::Path { .. }) && to.iter().any(is_constant)
+        });
+        let constants = constants.map(|(&node, _)| node).collect();
+        let setting = Setting {
+            project: self.project,
+            fields: &self.matcher.fields,
+            shared_types: &self.matcher.shared_types,
+            picked: &self.matcher.picked,
+            compared: &self.matcher.compared,
+            may_be_source: &|call| self.matcher.may_be_source(self.project, call),
+        };
+        Graph::of(setting, &constants, *place)
     }
 
     /// The calls in a function.

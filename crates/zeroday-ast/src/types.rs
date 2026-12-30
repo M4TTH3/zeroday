@@ -3,11 +3,13 @@
 //! The compiler can work out every type. We only use the ones in the code, such
 //! as `id: i64` or `parse::<i64>()`. For the rest the answer is `None`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
+use crate::ends::macro_name;
 use crate::names::VariableId;
 use crate::project::{File, Place, Project};
-use crate::{Kind, Literal, NodeId, Span, Tree};
+use crate::{Kind, Literal, NodeId, Span, Tree, std_types};
 
 /// A type such as `Option<i64>`. References are left out.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,11 +49,8 @@ const USUAL: &[&str] = &[
 /// Types that stand for the value they hold, as in `store.save()` for an
 /// `Arc<Store>`.
 const POINTERS: &[&str] = &[
-    "Arc", "Box", "Deref", "DerefMut", "Lazy", "LazyCell", "LazyLock", "Rc", GUARD,
+    "Arc", "Box", "Deref", "DerefMut", "Lazy", "LazyCell", "LazyLock", "Pin", "Rc", GUARD,
 ];
-
-/// Types that hold many values of one type.
-const LISTS: &[&str] = &["BTreeSet", "BinaryHeap", "HashSet", "Vec", "VecDeque"];
 
 /// Types that hold one value and lend it out, as in `list.lock()`.
 const LOCKS: &[&str] = &["Mutex", "RefCell", "RwLock"];
@@ -72,7 +71,7 @@ impl Type {
         self.name != UNKNOWN
     }
 
-    fn is_one_of(&self, names: &[&str]) -> bool {
+    pub(crate) fn is_one_of(&self, names: &[&str]) -> bool {
         let last = self.name.rsplit("::").next();
         last.is_some_and(|last| names.contains(&last))
     }
@@ -127,12 +126,29 @@ impl Type {
 
 impl Project {
     /// The type of a value, or `None` if it is not written anywhere.
+    ///
+    /// It is also `None` for something like `Arc::new(make())`. That is an `Arc`, but its
+    /// methods can be those of anything. [`Project::outer_type_of`] gives the `Arc`.
     pub fn type_of(&self, place: Place) -> Option<Type> {
+        let ty = self.search(place, true)?;
+        let is_clear = ty.with_target().all(Type::is_known);
+        is_clear.then_some(ty)
+    }
+
+    /// Like [`Project::type_of`], but it also gives a type if the value can stand for another
+    /// one that we do not know.
+    pub fn outer_type_of(&self, place: Place) -> Option<Type> {
+        self.search(place, false).filter(Type::is_known)
+    }
+
+    fn search(&self, place: Place, is_strict: bool) -> Option<Type> {
         let search = Search {
             project: self,
+            is_strict,
             left: Cell::new(MAX_STEPS),
+            seen: RefCell::default(),
         };
-        search.value(place).filter(Type::is_known)
+        search.value(place)
     }
 
     /// The full names a method can have, such as `app::Store::clean` for
@@ -153,10 +169,14 @@ impl Project {
             node: *receiver,
             ..call
         };
-        let Some(ty) = self.type_of(place) else {
+        let method = file.tree.text(*method);
+        // An `Arc` has its own `clone`, whatever is in it.
+        let is_of_pointer = |ty: &Type| method == "clone" && ty.is_one_of(&["Rc", "Arc"]);
+        let ty = self.type_of(place);
+        let ty = ty.or_else(|| self.outer_type_of(place).filter(is_of_pointer));
+        let Some(ty) = ty else {
             return Vec::new();
         };
-        let method = file.tree.text(*method);
         let mut names = Vec::new();
         for ty in ty.with_target().filter(|ty| ty.is_known()) {
             // The `T` of `fn save<T: Store>(store: T)` can be any type that is a `Store`.
@@ -167,8 +187,7 @@ impl Project {
             let name = format!("{}::{method}", ty.name);
             // A type hides what it points to, so the first one that has the
             // method is it. Cloning an `Rc` never clones what is in it.
-            let is_it = !self.defined(&name).is_empty()
-                || method == "clone" && ty.is_one_of(&["Rc", "Arc"]);
+            let is_it = !self.defined(&name).is_empty() || is_of_pointer(ty);
             names.push(name);
             if is_it {
                 break;
@@ -179,7 +198,7 @@ impl Project {
 
     /// The full names that a method of a type parameter has in the traits of the project that
     /// the code asks for. A macro can write code that we cannot see, so then there are none.
-    fn needed_methods(&self, call: Place, parameter: &str, method: &str) -> Vec<String> {
+    pub(crate) fn needed_methods(&self, call: Place, parameter: &str, method: &str) -> Vec<String> {
         let file = self.file(call.file);
         let mut traits = Vec::new();
         for bound in file.tree.bounds(call.node, parameter).unwrap_or_default() {
@@ -218,11 +237,32 @@ impl Project {
 /// themselves, so there has to be a limit.
 const MAX_STEPS: usize = 300;
 
+/// The type of a value that is written in the code.
+fn literal_type(literal: &Literal, text: &str) -> Option<Type> {
+    match literal {
+        // `b"a"` and `c"a"` are something else.
+        Literal::Text => (!text.starts_with(['b', 'c'])).then(|| Type::plain("str")),
+        Literal::Bool => Some(Type::plain("bool")),
+        Literal::Char => Some(Type::plain("char")),
+        Literal::Number => {
+            // Only `1_u8` says what it is.
+            let is_plain = !text.starts_with("0x");
+            let start = text.rfind(['f', 'i', 'u']).filter(|_| is_plain)?;
+            Some(Type::plain(&text[start..])).filter(std_types::is_number)
+        }
+    }
+}
+
 /// The search for one type.
 struct Search<'a> {
     project: &'a Project,
+    /// Whether a type of a library only counts if it surely does not stand for another one.
+    is_strict: bool,
     /// How many more steps we can take.
     left: Cell<usize>,
+    /// The types of calls we already know. In a long chain, each call asks for the one before
+    /// it a few times.
+    seen: RefCell<HashMap<Place, Option<Type>>>,
 }
 
 impl Search<'_> {
@@ -232,6 +272,19 @@ impl Search<'_> {
     }
 
     fn value(&self, place: Place) -> Option<Type> {
+        let kind = self.project.file(place.file).tree.kind(place.node);
+        if !matches!(kind, Kind::MethodCall { .. }) {
+            return self.new_value(place);
+        }
+        if let Some(known) = self.seen.borrow().get(&place) {
+            return known.clone();
+        }
+        let ty = self.new_value(place);
+        self.seen.borrow_mut().insert(place, ty.clone());
+        ty
+    }
+
+    fn new_value(&self, place: Place) -> Option<Type> {
         self.step()?;
         let file = self.project.file(place.file);
         let at = |node| Place { node, ..place };
@@ -241,25 +294,36 @@ impl Search<'_> {
             | Kind::Let { ty: Some(ty), .. }
             | Kind::Global { ty: Some(ty), .. }
             | Kind::FieldDef { ty, .. } => self.written(at(*ty)),
-            // `b"a"` and `c"a"` are something else.
-            Kind::Literal(Literal::Text) => {
-                let text = file.tree.text(file.tree.node(place.node).span);
-                (!text.starts_with(['b', 'c'])).then(|| Type::plain("str"))
+            Kind::Literal(literal) => {
+                literal_type(literal, file.tree.text(file.tree.node(place.node).span))
             }
-            Kind::Literal(Literal::Bool) => Some(Type::plain("bool")),
-            Kind::Literal(Literal::Char) => Some(Type::plain("char")),
-            Kind::Path { .. } | Kind::Binding { .. } => {
-                let Some(variable) = file.names.variable(place.node) else {
-                    return self.global(file.names.globals(place.node));
-                };
-                let ty = self.variable(place, variable)?;
-                let mut others = std::iter::successors(Some(variable), |&variable| {
-                    file.names.otherwise(variable)
-                });
-                let is_same = |other| self.variable(place, other).as_ref() == Some(&ty);
-                others.all(is_same).then_some(ty)
-            }
+            Kind::Path { .. } | Kind::Binding { .. } => self.named(place),
             Kind::Borrow { value, .. } => self.value(at(*value)),
+            Kind::Unary { op, value } => {
+                let ty = self.value(at(*value))?;
+                self.unary(file.tree.text(*op), ty)
+            }
+            Kind::Binary { op, left, right } => {
+                self.binary(file.tree.text(*op), at(*left), at(*right))
+            }
+            Kind::Index { of, index } => {
+                let is_range = is_range(&file.tree, *index);
+                let owner = self.value(at(*of))?;
+                let mut types = owner.with_target();
+                types.find_map(|ty| std_types::at_index(ty, is_range).filter(Type::is_known))
+            }
+            // For `0..list.len()`, what a `for` gets out of it.
+            Kind::Other {
+                name: "range",
+                children,
+            } => {
+                let item = children.iter().find_map(|&end| self.value(at(end)))?;
+                Some(Type {
+                    name: std_types::ITERATOR.to_owned(),
+                    args: vec![item],
+                })
+            }
+            Kind::List { items } => self.list(place, items),
             // `load().await` has the type that `async fn load` names. We do not look
             // further for a variable that holds the call.
             Kind::Await { value } => match file.tree.kind(*value) {
@@ -283,11 +347,14 @@ impl Search<'_> {
             }
             Kind::Call { callee, args } => {
                 let names = file.names.globals(*callee);
-                self.result(names).or_else(|| match args[..] {
-                    [arg] => self.wrapped(names, at(arg)),
-                    _ => None,
-                })
+                self.result(names)
+                    .or_else(|| match args[..] {
+                        [arg] => self.wrapped(names, at(arg)),
+                        _ => None,
+                    })
+                    .or_else(|| self.made(names, args, place))
             }
+            Kind::Macro { path, args } => self.made_by_macro(at(*path), args),
             Kind::MethodCall { receiver, .. } => self.method(place, at(*receiver)),
             // All ways have the same type, so one with a known type is enough. Others may
             // only leave the function. One with a `#[cfg]` may not be there at all.
@@ -309,6 +376,64 @@ impl Search<'_> {
         }
     }
 
+    /// The type of a variable or a constant.
+    fn named(&self, place: Place) -> Option<Type> {
+        let names = &self.project.file(place.file).names;
+        let Some(variable) = names.variable(place.node) else {
+            return self.global(names.globals(place.node));
+        };
+        let ty = self.variable(place, variable)?;
+        let mut others =
+            std::iter::successors(Some(variable), |&variable| names.otherwise(variable));
+        let is_same = |other| self.variable(place, other).as_ref() == Some(&ty);
+        others.all(is_same).then_some(ty)
+    }
+
+    fn unary(&self, op: &str, ty: Type) -> Option<Type> {
+        match op {
+            // A reference is left out, so it is the same.
+            "*" if ty.is_one_of(POINTERS) => ty.args.into_iter().next().filter(Type::is_known),
+            // Your own type can say that `*x` is something else.
+            "*" => {
+                let own = format!("{}::deref", ty.name);
+                self.project.defined(&own).is_empty().then_some(ty)
+            }
+            // For another type, this can give anything.
+            _ => Some(ty).filter(|ty| ty.name == "bool" || std_types::is_number(ty)),
+        }
+    }
+
+    fn binary(&self, op: &str, left: Place, right: Place) -> Option<Type> {
+        match op {
+            "!=" | "&&" | "<" | "<=" | "==" | ">" | ">=" | "||" => Some(Type::plain("bool")),
+            "<<" | ">>" => self.value(left).filter(std_types::is_number),
+            _ => {
+                // In `2 * size`, only the right side says what it is.
+                let tree = &self.project.file(left.file).tree;
+                let is_number = matches!(tree.kind(left.node), Kind::Literal(Literal::Number));
+                let other = || self.value(right).filter(|_| is_number);
+                let ty = self.value(left).or_else(other)?;
+                let is_plain = std_types::is_number(&ty) || ty.name == "String";
+                is_plain.then_some(ty)
+            }
+        }
+    }
+
+    fn made_by_macro(&self, path: Place, args: &[NodeId]) -> Option<Type> {
+        match macro_name(self.project, self.project.file(path.file), path.node)? {
+            "format" => Some(Type::plain("String")),
+            "vec" => {
+                let item = args.first();
+                let item = item.and_then(|&node| self.value(Place { node, ..path }));
+                Some(Type {
+                    name: "Vec".to_owned(),
+                    args: vec![item.unwrap_or_else(|| Type::plain(UNKNOWN))],
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The type of a constant or `static`.
     fn global(&self, names: &[String]) -> Option<Type> {
         let [place] = self.project.defined(self.project.only_name(names)?)[..] else {
@@ -323,8 +448,63 @@ impl Search<'_> {
         }
     }
 
+    /// The type of `(a, b)`. For `[a, b]` there is no name, so it is not known.
+    fn list(&self, place: Place, items: &[NodeId]) -> Option<Type> {
+        let tree = &self.project.file(place.file).tree;
+        let is_tuple = tree.text(tree.node(place.node).span).starts_with('(');
+        if !is_tuple || items.len() > self.left.get() {
+            return None;
+        }
+        let items = items.iter().map(|&node| {
+            let ty = self.value(Place { node, ..place });
+            ty.unwrap_or_else(|| Type::plain(UNKNOWN))
+        });
+        Some(Type {
+            name: TUPLE.to_owned(),
+            args: items.collect(),
+        })
+    }
+
     /// The type that a method gives.
     fn method(&self, call: Place, receiver: Place) -> Option<Type> {
+        let known = self.known_method(call, receiver);
+        known.or_else(|| self.std_method(call, receiver))
+    }
+
+    /// The same for a method of the standard library, if nobody wrote one with that name for
+    /// the type.
+    fn std_method(&self, call: Place, receiver: Place) -> Option<Type> {
+        let tree = &self.project.file(call.file).tree;
+        let Kind::MethodCall { method, args, .. } = tree.kind(call.node) else {
+            return None;
+        };
+        let owner = self.value(receiver)?;
+        let method = tree.text(*method);
+        let is_range = matches!(args[..], [arg] if is_range(tree, arg));
+        let is_known = |ty: &&Type| self.project.defined(&ty.name).is_empty();
+        for ty in owner.with_target().take_while(is_known) {
+            if let Some(ty) = std_types::of_method(ty, method, is_range) {
+                return Some(ty).filter(Type::is_known);
+            }
+            if let [arg] = args[..]
+                && let Kind::Closure { body, .. } = tree.kind(arg)
+                && matches!(
+                    method,
+                    "and_then" | "filter_map" | "find_map" | "flat_map" | "map"
+                )
+            {
+                let made = self.value(Place {
+                    node: *body,
+                    ..call
+                })?;
+                return std_types::of_closure(ty, method, made);
+            }
+        }
+        None
+    }
+
+    /// The type that a method gives, without what we know about the standard library.
+    fn known_method(&self, call: Place, receiver: Place) -> Option<Type> {
         let file = self.project.file(call.file);
         let Kind::MethodCall {
             method,
@@ -362,7 +542,9 @@ impl Search<'_> {
             | "write_owned" => guard_of(&self.value(receiver)?).or_else(result),
             "as_deref" | "as_deref_mut" | "as_mut" | "as_ref" | "inspect" | "inspect_err" => {
                 let owner = self.value(receiver)?;
-                owner.is_one_of(&["Option", "Result"]).then_some(owner)
+                owner
+                    .is_one_of(&["Option", "Pin", "Result"])
+                    .then_some(owner)
             }
             // These only change the error.
             "context" | "map_err" | "ok" | "ok_or" | "ok_or_else" | "with_context" | "wrap_err"
@@ -595,20 +777,70 @@ impl Search<'_> {
     /// What `Arc::new(store)` or `Arc::clone(&store)` gives.
     fn wrapped(&self, names: &[String], arg: Place) -> Option<Type> {
         let name = self.project.only_name(names)?;
+        let unknown = || Type::plain(UNKNOWN);
+        match name.as_str() {
+            "Some" => {
+                return Some(Type {
+                    name: "Option".to_owned(),
+                    args: vec![self.value(arg).unwrap_or_else(unknown)],
+                });
+            }
+            "Ok" => {
+                return Some(Type {
+                    name: "Result".to_owned(),
+                    args: vec![self.value(arg).unwrap_or_else(unknown), unknown()],
+                });
+            }
+            _ => {}
+        }
         let (owner, function) = name.rsplit_once("::")?;
         if self.project.is_own(name) {
             return None;
         }
         match (owner.rsplit("::").next()?, function) {
             ("Arc" | "Clone" | "Rc", "clone") => self.value(arg),
-            (ty, "new") if matches!(ty, "Arc" | "Box" | "Rc") || LOCKS.contains(&ty) => {
+            ("Arc" | "Box" | "Rc", "pin") => Some(Type {
+                name: "Pin".to_owned(),
+                args: vec![self.value(arg).unwrap_or_else(unknown)],
+            }),
+            (ty, "new")
+                if matches!(ty, "Arc" | "Box" | "Pin" | "Rc")
+                    || LOCKS.contains(&ty)
+                    || WRAPPERS.contains(&ty) =>
+            {
+                let value = self.value(arg);
                 Some(Type {
                     name: owner.to_owned(),
-                    args: vec![self.value(arg)?],
+                    args: vec![value.unwrap_or_else(unknown)],
                 })
             }
             _ => None,
         }
+    }
+
+    /// What `Client::new()` gives, for a type of a library. Some give a `Result`, and that has
+    /// to be opened before anybody can use a method of the type.
+    fn made(&self, names: &[String], args: &[NodeId], call: Place) -> Option<Type> {
+        let name = self.project.only_name(names)?;
+        let (owner, function) = name.rsplit_once("::")?;
+        let last = owner.rsplit("::").next()?;
+        let is_made = matches!(function, "default" | "new" | "with_capacity")
+            && last.starts_with(char::is_uppercase)
+            && !self.project.is_own(name);
+        // What `Shared::new(store)` gives can have the methods of your `Store`.
+        let is_harmless = |&node: &NodeId| {
+            let ty = self.value(Place { node, ..call });
+            ty.is_some_and(|ty| {
+                let mut parts = ty.with_parts();
+                parts.all(|ty| ty.is_known() && !self.project.is_own(&ty.name))
+            })
+        };
+        let is_clear = !self.is_strict
+            || std_types::stands_for_itself(last)
+            || !POINTERS.contains(&last)
+                && args.len() <= self.left.get()
+                && args.iter().all(is_harmless);
+        (is_made && is_clear).then(|| Type::plain(owner))
     }
 
     fn result_of(&self, function: Place) -> Option<Type> {
@@ -689,10 +921,25 @@ impl Search<'_> {
             return None;
         }
         let number = args.iter().position(|&id| id == arg)?;
-        let place = self.called(Place {
+        let called = self.called(Place {
             node: call,
             ..param
-        })?;
+        });
+        let Some(place) = called else {
+            let Kind::MethodCall {
+                receiver, method, ..
+            } = tree.kind(call)
+            else {
+                return None;
+            };
+            let node = *receiver;
+            let owner = self.value(Place { node, ..param })?;
+            let method = tree.text(*method);
+            let is_known = |ty: &&Type| self.project.defined(&ty.name).is_empty();
+            let mut types = owner.with_target().take_while(is_known);
+            let ty = types.find_map(|ty| std_types::closure_input(ty, method, number, input));
+            return ty.filter(Type::is_known);
+        };
         let tree = &self.project.file(place.file).tree;
         let Kind::Function { params, .. } = tree.kind(place.node) else {
             return None;
@@ -808,19 +1055,11 @@ impl Search<'_> {
 
     /// The type of the values that a `for` goes through.
     fn each(&self, over: Place) -> Option<Type> {
-        let tree = &self.project.file(over.file).tree;
-        let list = match tree.kind(over.node) {
-            Kind::MethodCall {
-                receiver, method, ..
-            } if matches!(tree.text(*method), "iter" | "iter_mut" | "into_iter") => *receiver,
-            _ => over.node,
-        };
-        let ty = self.value(Place { node: list, ..over })?;
+        let ty = self.value(over)?;
         // Your own `Vec` or `Data` can hold anything.
         let is_known = |ty: &&Type| self.project.defined(&ty.name).is_empty();
         let mut types = ty.with_target().take_while(is_known);
-        let list = types.find(|ty| ty.is_one_of(LISTS))?;
-        list.args.first().filter(|item| item.is_known()).cloned()
+        types.find_map(std_types::item_of).filter(Type::is_known)
     }
 
     /// Follows a pattern from the outside in, down to one variable.
@@ -906,6 +1145,11 @@ impl Search<'_> {
             })
         })
     }
+}
+
+/// Whether an index is something like `1..2`.
+fn is_range(tree: &Tree, index: NodeId) -> bool {
+    matches!(tree.kind(index), Kind::Other { name: "range", .. })
 }
 
 /// What `lock()` gives, for a `Mutex` and such.

@@ -4,7 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use zeroday_ast::{
-    File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId,
+    ExitKind, File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, TUPLE, Tree,
+    VariableId, ends, macro_name,
 };
 
 use crate::fields::{Fields, Meeting, Path};
@@ -16,6 +17,7 @@ use crate::graph::{
 use crate::letters;
 use crate::library;
 use crate::shared::SharedTypes;
+use crate::shown;
 
 /// How many steps, and how many blocks, a function can have. The longest ones in
 /// real code have about 20,000 steps, and are written by programs.
@@ -31,16 +33,29 @@ const MAX_VALUES_WITH_COPIES: usize = 200_000;
 /// How many variables one can point to.
 const MAX_TARGETS: usize = 20;
 
+/// What a graph depends on, which is the same for all functions.
+#[derive(Clone, Copy)]
+pub struct Setting<'a> {
+    pub project: &'a Project,
+    pub fields: &'a Fields,
+    pub shared_types: &'a SharedTypes,
+    /// See [`Matcher::picked`](crate::site::Matcher::picked).
+    pub picked: &'a HashMap<Place, bool>,
+    /// See [`Matcher::compared`](crate::site::Matcher::compared).
+    pub compared: &'a HashSet<Place>,
+    /// Whether data can start at a call.
+    pub may_be_source: &'a dyn Fn(Place) -> bool,
+}
+
 impl Graph {
-    /// Makes the graph of a function. Gives `None` if it is far too long. For `picked`, see
-    /// [`Matcher::picked`](crate::site::Matcher::picked).
-    pub fn of(
-        project: &Project,
-        fields: &Fields,
-        shared_types: &SharedTypes,
-        picked: &HashMap<Place, bool>,
-        function: Place,
-    ) -> Option<Graph> {
+    /// Makes the graph of a function or constant. Gives `None` if it is far too long. The uses
+    /// of constants in `constants` are like calls, and the others are only fixed values.
+    pub fn of(about: Setting, constants: &HashSet<NodeId>, function: Place) -> Option<Graph> {
+        let Setting {
+            project,
+            shared_types,
+            ..
+        } = about;
         let file_id = function.file;
         let file = project.file(file_id);
         let function = function.node;
@@ -55,10 +70,9 @@ impl Graph {
         let calls = calls.filter(|call| call.is_sure && call.functions.iter().all(gives_new));
         let mut builder = Builder {
             gives_new: calls.map(|call| call.node).collect(),
+            about,
             project,
-            fields,
-            shared_types,
-            picked,
+            constants,
             file_id,
             file,
             tree: &file.tree,
@@ -111,6 +125,14 @@ impl Graph {
             builder.run_late(0);
             builder.go(END, None);
         }
+        if let Kind::Global {
+            value: Some(value), ..
+        } = file.tree.kind(function)
+        {
+            let value = builder.value(*value);
+            builder.set(function, result, vec![value]);
+            builder.go(END, None);
+        }
         (!builder.is_full()).then(|| builder.finish(result))
     }
 }
@@ -144,6 +166,9 @@ struct Link {
     /// The other variable, and the part of that.
     to: Var,
     part: Path,
+    /// Whether it is only one of several there, such as `names[0]`. The others stay as they
+    /// are if somebody writes to it.
+    is_an_item: bool,
 }
 
 impl Link {
@@ -153,6 +178,7 @@ impl Link {
             at: Path::WHOLE,
             to,
             part: Path::WHOLE,
+            is_an_item: false,
         }
     }
 
@@ -162,8 +188,8 @@ impl Link {
             Meeting::Apart => None,
             Meeting::Together(rest, beyond) => Some(Link {
                 at: rest.all_of_it(),
-                to: self.to,
                 part: self.part.then(beyond),
+                ..self
             }),
         }
     }
@@ -172,8 +198,8 @@ impl Link {
     fn vague(self) -> Self {
         Link {
             at: Path::WHOLE,
-            to: self.to,
             part: self.part.then(Path::VAGUE),
+            ..self
         }
     }
 }
@@ -191,10 +217,10 @@ struct Exit<'a> {
 }
 
 struct Builder<'a> {
+    about: Setting<'a>,
     project: &'a Project,
-    fields: &'a Fields,
-    shared_types: &'a SharedTypes,
-    picked: &'a HashMap<Place, bool>,
+    /// The uses of constants that a source is in.
+    constants: &'a HashSet<NodeId>,
     file_id: FileId,
     file: &'a File,
     tree: &'a Tree,
@@ -405,13 +431,16 @@ impl<'a> Builder<'a> {
     /// Whether a value turns into something else by itself, as a type with a `Deref` or
     /// `Future` of your own does.
     fn is_changing(&self, node: NodeId) -> bool {
-        self.fields.has_changing_types() && {
+        self.about.fields.has_changing_types() && {
             let place = Place {
                 file: self.file_id,
                 node,
             };
             let ty = self.project.type_of(place);
-            ty.is_some_and(|ty| ty.with_target().any(|ty| self.fields.is_changing(&ty.name)))
+            ty.is_some_and(|ty| {
+                ty.with_target()
+                    .any(|ty| self.about.fields.is_changing(&ty.name))
+            })
         }
     }
 
@@ -426,13 +455,31 @@ impl<'a> Builder<'a> {
     fn keeps_fields(&self, call: NodeId) -> bool {
         match *self.tree.kind(call) {
             Kind::MethodCall {
-                receiver, method, ..
+                receiver,
+                method,
+                ref args,
+                ..
             } => {
                 let name = self.text(method);
                 let runs = || library::runs(name) && !self.is_own_type(receiver);
-                (library::keeps_fields(name) || runs())
+                let gives_an_item = || {
+                    library::gives_an_item(name)
+                        && match args[..] {
+                            [index] => self.is_in_a_list(receiver, index),
+                            _ => self.has_items(receiver),
+                        }
+                };
+                // `pin_project` makes these for a type.
+                let is_pinned = || {
+                    matches!(name, "project" | "project_ref") && !self.project.calls().has_own(name)
+                };
+                (library::keeps_fields(name)
+                    || library::hands_over(name, args.len())
+                    || runs()
+                    || gives_an_item()
+                    || is_pinned())
                     && !self.project.calls().is_added(name)
-                    && !(name == "collect" && self.project.calls().is_added("from_iter"))
+                    && !(name == "collect" && self.can_be_collected(call))
                     && !self.is_changing(receiver)
             }
             Kind::Call { callee, ref args } => {
@@ -443,10 +490,125 @@ impl<'a> Builder<'a> {
                     || !names.is_empty() && names.iter().all(moves)
             }
             Kind::Macro { path, .. } => {
-                let name = library::macro_name(self.project, self.file, path);
+                let name = macro_name(self.project, self.file, path);
                 matches!(name, Some("dbg" | "pin" | "vec"))
             }
             _ => false,
+        }
+    }
+
+    /// Whether this is a list, where all items have the same fields. A `Pin` has only one.
+    fn has_items(&self, node: NodeId) -> bool {
+        let ty = self.project.type_of(self.place(node));
+        ty.is_some_and(|ty| {
+            let mut all = ty.with_target();
+            all.any(|ty| {
+                matches!(
+                    ty.name.rsplit("::").next(),
+                    Some("Pin" | "Vec" | "VecDeque")
+                )
+            })
+        })
+    }
+
+    /// For `[a; n]` and `vec![a; n]`, only the `a`, because the `n` says how long it is.
+    fn without_its_length(&self, items: &'a [NodeId]) -> &'a [NodeId] {
+        let [item, length] = items else {
+            return items;
+        };
+        let span = |id: NodeId| self.tree.node(id).span;
+        let between = span(*item).end as usize..span(*length).start as usize;
+        let is_length = self.tree.source().get(between);
+        match is_length.is_some_and(|text| text.contains(';')) {
+            true => &items[..1],
+            false => items,
+        }
+    }
+
+    /// Whether the error of a `Result` surely has none of the data that we follow. That is so
+    /// for one of your own types, and for what your own function gives. An error is a message
+    /// to us, so nothing in there counts as data. If a rule asks for the result itself, the
+    /// error is a part of that.
+    fn has_harmless_error(&self, result: NodeId) -> bool {
+        /// Real code needs a few.
+        const MAX_STEPS: usize = 20;
+
+        let ty = self.project.type_of(self.place(result));
+        let error = ty.as_ref().filter(|ty| ty.name.ends_with("Result"));
+        let error = error.and_then(|ty| ty.args.get(1));
+        let is_own_error = error.is_some_and(|error| self.project.is_own(&error.name));
+        let mut node = result;
+        for _ in 0..MAX_STEPS {
+            let place = self.place(node);
+            if self.about.picked.contains_key(&place) || (self.about.may_be_source)(place) {
+                return false;
+            }
+            node = match self.tree.kind(node) {
+                Kind::Borrow { value, .. } | Kind::Await { value } => *value,
+                Kind::MethodCall { receiver, .. }
+                    if matches!(
+                        self.name_of(node),
+                        Some("as_mut" | "as_ref" | "inspect" | "inspect_err")
+                    ) =>
+                {
+                    *receiver
+                }
+                Kind::Call { .. } | Kind::MethodCall { .. } => {
+                    let calls = self.project.calls();
+                    return is_own_error || !calls.definitions(self.project, place).is_empty();
+                }
+                Kind::Path { .. } => match self.only_value_of(node) {
+                    Some(value) => value,
+                    None => return is_own_error,
+                },
+                _ => return is_own_error,
+            };
+        }
+        false
+    }
+
+    /// The value of a variable that never gets another one.
+    fn only_value_of(&self, name: NodeId) -> Option<NodeId> {
+        let binding = self.file.names.created_at(self.file.names.variable(name)?);
+        let is_fixed = matches!(
+            self.tree.kind(binding),
+            Kind::Binding { mutable: false, .. }
+        );
+        match *self.tree.kind(self.tree.node(binding).parent?) {
+            Kind::Let { pattern, value, .. } if is_fixed && pattern == binding => value,
+            _ => None,
+        }
+    }
+
+    /// Whether `items[index]` is about a list, and not about a map. A map is asked with a
+    /// `&key`, and only gives the second part of a pair.
+    fn is_in_a_list(&self, items: NodeId, index: NodeId) -> bool {
+        let is_number = |id: &NodeId| match self.tree.kind(*id) {
+            Kind::Literal(Literal::Number) => true,
+            // `items[1..count]`
+            Kind::Other { name, .. } => *name == "range",
+            _ => false,
+        };
+        let is_map = || {
+            let ty = self.project.type_of(self.place(items));
+            ty.is_some_and(|ty| ty.with_target().any(|ty| ty.name.ends_with("Map")))
+        };
+        match is_number(&index) {
+            true => !is_map(),
+            false => self.has_items(items),
+        }
+    }
+
+    /// Whether `collect` can make a type of yours, which has the items somewhere in it.
+    fn can_be_collected(&self, call: NodeId) -> bool {
+        let is_one = |ty: &str| {
+            let defined = self.project.defined(&format!("{ty}::from_iter"));
+            !defined.is_empty()
+        };
+        let all = self.project.calls().with_last_name("from_iter");
+        !all.is_empty() && {
+            let ty = self.project.type_of(self.place(call));
+            ty.is_none_or(|ty| ty.with_parts().any(|ty| is_one(&ty.name)))
         }
     }
 
@@ -469,7 +631,9 @@ impl<'a> Builder<'a> {
                 _ => break,
             };
         }
-        let is_unsure = fields.iter().any(|(_, name)| self.fields.is_unsure(name));
+        let is_unsure = fields
+            .iter()
+            .any(|(_, name)| self.about.fields.is_unsure(name));
         if part.is_vague() || fields.len() > part.parts().len() || !is_unsure {
             return part;
         }
@@ -480,7 +644,7 @@ impl<'a> Builder<'a> {
             };
             let ty = self.project.type_of(place);
             let types = ty.iter().flat_map(|ty| ty.with_target()).map(|ty| &ty.name);
-            self.fields.part_of(types, name).parts().to_vec()
+            self.about.fields.part_of(types, name).parts().to_vec()
         });
         let parts: Vec<_> = parts.collect();
         part.ending_with(&parts)
@@ -502,6 +666,7 @@ impl<'a> Builder<'a> {
         };
         let own = || Link {
             part: self.typed(node, part),
+            is_an_item: self.is_an_item(node),
             ..Link::whole(var)
         };
         if self.is_borrowed(node) {
@@ -509,7 +674,7 @@ impl<'a> Builder<'a> {
         }
         let note = &self.notes[var.0 as usize];
         let targets = note.targets.iter();
-        let targets = targets.filter_map(|link| link.read(part, self.fields));
+        let targets = targets.filter_map(|link| link.read(part, self.about.fields));
         targets.chain(note.is_shared.then(own)).collect()
     }
 
@@ -519,9 +684,12 @@ impl<'a> Builder<'a> {
             return None;
         };
         let note = &self.notes[var.0 as usize];
-        let owner = note.owner.and_then(|link| link.read(part, self.fields));
+        let owner = note
+            .owner
+            .and_then(|link| link.read(part, self.about.fields));
         let own = || Link {
             part: self.typed(node, part),
+            is_an_item: self.is_an_item(node),
             ..Link::whole(var)
         };
         owner.or_else(|| note.belongs_to_caller.then(own))
@@ -570,6 +738,7 @@ impl<'a> Builder<'a> {
                         at: target.part.all_of_it(),
                         to: var,
                         part: at.then(target.at),
+                        is_an_item: false,
                     };
                     self.point_to(target.to, vec![back]);
                 }
@@ -602,7 +771,7 @@ impl<'a> Builder<'a> {
                     receiver, method, ..
                 } => {
                     let name = self.text(*method);
-                    if library::gives_a_part(name) || self.shared_types.lends(name) {
+                    if library::gives_a_part(name) || self.about.shared_types.lends(name) {
                         return true;
                     }
                     if !library::keeps_the_parts(name) {
@@ -634,9 +803,35 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Notes that the variables in the pattern of a `for` only are an item of the list.
+    fn is_one_of_several(&mut self, pattern: NodeId) {
+        let inside = self.tree.inside(pattern);
+        let vars: Vec<Var> = inside.filter_map(|id| self.variable(id)).collect();
+        for var in vars {
+            let note = self.note(var);
+            for link in note.targets.iter_mut().chain(&mut note.owner) {
+                link.is_an_item = true;
+            }
+        }
+    }
+
+    /// Whether some code is an item of a list, or a part of one.
+    fn is_an_item(&self, mut node: NodeId) -> bool {
+        loop {
+            node = match self.tree.kind(node) {
+                Kind::Index { .. } => return true,
+                Kind::Borrow { value, .. }
+                | Kind::Cast { value, .. }
+                | Kind::Unary { value, .. }
+                | Kind::Field { of: value, .. } => *value,
+                _ => return false,
+            };
+        }
+    }
+
     /// The variables that change if somebody writes to a value, each with the part that
     /// does.
-    fn behind(&mut self, value: Value, is_borrowed: bool) -> Vec<(Var, Path)> {
+    fn behind(&mut self, value: Value, is_borrowed: bool) -> Vec<Link> {
         let Value::In(var, node, part) = value else {
             return Vec::new();
         };
@@ -644,19 +839,28 @@ impl<'a> Builder<'a> {
         let is_input = self.notes[var.0 as usize].belongs_to_caller;
         let note = self.note(var);
         let is_direct = is_borrowed || is_input || note.is_mutable || note.is_shared;
-        let mut found: Vec<(Var, Path)> = is_direct.then_some((var, part)).into_iter().collect();
+        let first = Link {
+            part,
+            is_an_item: self.is_an_item(node),
+            ..Link::whole(var)
+        };
+        let mut found: Vec<Link> = is_direct.then_some(first).into_iter().collect();
         let mut seen = BTreeSet::from([(var, part)]);
-        let mut todo = vec![(var, part)];
-        while let Some((var, part)) = todo.pop() {
-            let note = &self.notes[var.0 as usize];
+        let mut todo = vec![first];
+        while let Some(before) = todo.pop() {
+            let note = &self.notes[before.to.0 as usize];
             let links = note.targets.iter().chain(&note.owner);
-            for link in links.filter_map(|link| link.read(part, self.fields)) {
+            for link in links.filter_map(|link| link.read(before.part, self.about.fields)) {
                 if found.len() == MAX_TARGETS {
                     self.is_cut = true;
                     return found;
                 }
-                let next = (link.to, link.part);
-                if seen.insert(next) {
+                if seen.insert((link.to, link.part)) {
+                    let next = Link {
+                        at: Path::WHOLE,
+                        is_an_item: before.is_an_item || link.is_an_item,
+                        ..link
+                    };
                     found.push(next);
                     todo.push(next);
                 }
@@ -665,13 +869,15 @@ impl<'a> Builder<'a> {
         found
     }
 
-    /// What a call can change through one of its arguments.
+    /// What a call can change through one of its arguments. A part can be vague, as for
+    /// `user.name_mut()`. Then the whole user gets what is written there.
     fn changes(&mut self, argument: usize, value: Value, is_borrowed: bool) -> Vec<Change> {
         let behind = self.behind(value, is_borrowed);
-        let changes = behind.into_iter().map(|(var, part)| Change {
+        let changes = behind.into_iter().map(|link| Change {
             argument,
-            var,
-            part: part.all_of_it(),
+            var: link.to,
+            part: link.part,
+            is_everything: link.part == Path::WHOLE && !link.is_an_item,
         });
         changes.collect()
     }
@@ -713,7 +919,7 @@ impl<'a> Builder<'a> {
             file: self.file_id,
             node: value,
         };
-        self.shared_types.has(self.project, place)
+        self.about.shared_types.has(self.project, place)
     }
 
     /// Whether the caller can see what a function does to this input. That is so
@@ -764,14 +970,35 @@ impl<'a> Builder<'a> {
                 }
             }
             Kind::AnyOf { options } => {
-                for &option in options {
+                let has_names = |&&option: &&NodeId| {
+                    let mut inside = self.tree.inside(option);
+                    inside.any(|id| matches!(self.tree.kind(id), Kind::Binding { .. }))
+                };
+                let options: Vec<NodeId> = options.iter().filter(has_names).copied().collect();
+                // Only one of them fits. So `Named(x) | Known(x)` gives `x` one of the two, and
+                // the second one does not replace the first.
+                let (start, after) = (self.current, self.new_block());
+                for option in options {
+                    self.current = start;
+                    self.split(None);
                     self.bind(step, option, value);
+                    self.go(after, None);
                 }
+                self.current = start;
+                self.go(after, None);
+                self.current = after;
             }
             Kind::Pattern { path, parts } => {
+                // For `Err(error)`, the data is in the `Ok`.
+                let is_error = path.is_some_and(|path| self.name_of(path) == Some("Err"))
+                    && self.is_yes(pattern) == Some(false);
+                let value = match value {
+                    Value::In(_, node, _) if is_error && self.has_harmless_error(node) => FIXED,
+                    value => value,
+                };
                 let is_apart = self.takes_apart(pattern, *path, parts);
                 let types = path.map_or(&[][..], |path| self.file.names.globals(path));
-                let at = |name: &str| value.part(self.fields.part_of(types.iter(), name));
+                let at = |name: &str| value.part(self.about.fields.part_of(types.iter(), name));
                 let mut is_after_rest = false;
                 for (number, &part) in parts.iter().enumerate() {
                     is_after_rest |= self.text(self.tree.node(part).span) == "..";
@@ -1115,10 +1342,10 @@ impl<'a> Builder<'a> {
 
     /// Gives a value a step of its own if a rule asks for this code.
     fn if_picked(&mut self, node: NodeId, value: Value) -> Value {
-        if self.picked.is_empty() {
+        if self.about.picked.is_empty() {
             return value;
         }
-        match self.picked.get(&self.place(node)) {
+        match self.about.picked.get(&self.place(node)) {
             Some(false) => self.picked(node, value, About::Value),
             Some(true) => {
                 let value = self.picked(node, value, About::Source);
@@ -1128,16 +1355,44 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn picked(&mut self, node: NodeId, value: Value, about: About) -> Value {
+    /// The value of a constant that a source is in, as if a function without inputs gave it.
+    fn constant(&mut self, node: NodeId) -> Value {
         let to = self.new_value();
-        let targets = self.targets(value);
-        self.point_to(to, targets);
-        self.note(to).owner = self.owner_of(value);
+        let call = Action::Call(Call {
+            about: About::Run,
+            to,
+            args: Vec::new(),
+            closures: Vec::new(),
+            itself: Vec::new(),
+            is_unclear: false,
+            changes: Vec::new(),
+            shared: Vec::new(),
+            functions: Vec::new(),
+        });
+        let step = self.step(node, call);
+        self.vars[to.0 as usize].call = Some(step);
+        Value::In(to, node, Path::WHOLE)
+    }
+
+    fn picked(&mut self, node: NodeId, value: Value, about: About) -> Value {
+        let picked = self.ask_about(node, vec![value], about);
+        if let Value::In(to, ..) = picked {
+            let targets = self.targets(value);
+            self.point_to(to, targets);
+            self.note(to).owner = self.owner_of(value);
+        }
+        picked
+    }
+
+    /// Adds a step that is there because a rule asks for some code.
+    fn ask_about(&mut self, node: NodeId, args: Vec<Value>, about: About) -> Value {
+        let to = self.new_value();
         let call = Action::Call(Call {
             about,
             to,
-            args: vec![value],
+            args,
             closures: Vec::new(),
+            itself: Vec::new(),
             is_unclear: false,
             changes: Vec::new(),
             shared: Vec::new(),
@@ -1171,6 +1426,7 @@ impl<'a> Builder<'a> {
         match self.tree.kind(node) {
             Kind::Path { .. } => match self.variable(node) {
                 Some(var) => Value::In(var, node, Path::WHOLE),
+                None if self.constants.contains(&node) => self.constant(node),
                 None => FIXED,
             },
             Kind::Literal(Literal::Bool) => {
@@ -1180,7 +1436,7 @@ impl<'a> Builder<'a> {
 
             // The same value in another form.
             Kind::Field { of, name } => {
-                let part = self.fields.part(self.text(*name));
+                let part = self.about.fields.part(self.text(*name));
                 self.same(node, *of).part(part)
             }
             Kind::Await { value } => {
@@ -1190,8 +1446,13 @@ impl<'a> Builder<'a> {
             Kind::Borrow { value, .. } | Kind::Cast { value, .. } => self.same(node, *value),
             Kind::Named { value, .. } => self.value(*value),
             Kind::Index { of, index } => {
-                // For a map, that is only the second part of each pair.
-                let value = self.same(node, *of).part(Path::VAGUE);
+                let value = match self.is_in_a_list(*of, *index) {
+                    true => {
+                        let list = self.same(node, *of);
+                        self.unless_changing(*of, list)
+                    }
+                    false => self.same(node, *of).part(Path::VAGUE),
+                };
                 self.value(*index);
                 value
             }
@@ -1206,13 +1467,14 @@ impl<'a> Builder<'a> {
             Kind::Binary { op, left, right } => self.binary(node, self.text(*op), *left, *right),
             Kind::List { items } => {
                 let parts = self.values(items);
+                let parts = parts[..self.without_its_length(items).len()].to_vec();
                 if !self.is_tuple(node) {
                     return self.made_of(node, parts);
                 }
                 let count = parts.len();
                 let parts = parts.into_iter().enumerate();
                 let parts = parts.map(|(number, part)| {
-                    let at = self.fields.in_tuple(number, count);
+                    let at = self.about.fields.in_tuple(number, count);
                     // Only the first few have a place of their own.
                     match at.is_vague() {
                         true => (Path::WHOLE, part.part(Path::VAGUE)),
@@ -1230,20 +1492,39 @@ impl<'a> Builder<'a> {
                         Kind::Named { name, .. } => self.text(*name),
                         _ => "",
                     };
-                    let at = self.fields.part_of(types.iter(), name);
+                    let at = self.about.fields.part_of(types.iter(), name);
                     parts.push((at.all_of_it(), self.value(field)));
                 }
                 parts.extend(base.map(|base| (Path::WHOLE, self.value(base))));
                 self.make(node, parts)
             }
-            Kind::Call { callee, args } => self.call(node, *callee, args),
+            Kind::Call { callee, args } => {
+                let value = self.call(node, *callee, args);
+                self.end(node);
+                value
+            }
             Kind::MethodCall { receiver, args, .. } => match args[..] {
                 [value] if self.is_like_if(node, *receiver, value) => {
                     self.if_then(node, *receiver, value)
                 }
-                _ => self.method_call(node, *receiver, args),
+                _ => {
+                    let value = self.method_call(node, *receiver, args);
+                    self.end(node);
+                    let is_error = matches!(
+                        self.name_of(node),
+                        Some("err" | "expect_err" | "unwrap_err")
+                    );
+                    match is_error && self.has_harmless_error(*receiver) {
+                        true => FIXED,
+                        false => value,
+                    }
+                }
             },
-            Kind::Macro { path, args } => self.macro_call(node, *path, args),
+            Kind::Macro { path, args } => {
+                let value = self.macro_call(node, *path, args);
+                self.end(node);
+                value
+            }
             Kind::Closure { body, .. } => {
                 // Nobody calls it here, so nothing is known about its inputs.
                 let result = self.closure(node, None, |_, _| None);
@@ -1394,6 +1675,11 @@ impl<'a> Builder<'a> {
     // Calls
 
     fn call(&mut self, node: NodeId, callee: NodeId, args: &[NodeId]) -> Value {
+        // `(|| load(name))()` runs right here.
+        if let Kind::Closure { .. } = self.tree.kind(callee) {
+            let values: Vec<Value> = args.iter().map(|&arg| self.value(arg)).collect();
+            return self.closure(callee, None, |_, number| values.get(number).copied());
+        }
         let function = self.value(callee);
         let Value::In(var, ..) = function else {
             let values = args.iter().map(|&arg| (arg, None)).collect();
@@ -1432,6 +1718,17 @@ impl<'a> Builder<'a> {
             true => value,
             false => self.unless_changing(receiver, value),
         };
+        // For `(StatusCode::OK, page)`, that is the one of `page`.
+        let value = match name.is_some_and(library::makes_an_answer) {
+            true => self.last_of_tuple(receiver, value),
+            false => value,
+        };
+        let value = match (name, args) {
+            (Some("to_string"), []) => self
+                .as_text(receiver, Some(value), "Display")
+                .unwrap_or(value),
+            _ => value,
+        };
         // `list.lock()` can change `list` even if that is not `mut`.
         let opened = match value {
             Value::In(var, code, part) if name.is_some_and(library::opens) => vec![Link {
@@ -1449,9 +1746,30 @@ impl<'a> Builder<'a> {
         result
     }
 
+    /// What a value has in it as a text, if your own `impl Debug` or `impl Display` only shows
+    /// some of its fields. `known` is the value, if it was already worked out.
+    fn as_text(&mut self, code: NodeId, known: Option<Value>, interface: &str) -> Option<Value> {
+        let (ty, names) = shown::fields_in_text(self.project, self.place(code), interface)?;
+        let value = known.unwrap_or_else(|| self.value(code));
+        let fields = self.about.fields;
+        let part = |name: &String| value.part(fields.part_of(std::iter::once(&ty), name));
+        let parts = names.iter().map(part).collect();
+        Some(self.made_of(code, parts))
+    }
+
+    /// The value of the last part, if some code is a tuple.
+    fn last_of_tuple(&self, code: NodeId, value: Value) -> Value {
+        let ty = self.project.type_of(self.place(code));
+        let count = ty.map_or(0, |ty| if ty.name == TUPLE { ty.args.len() } else { 0 });
+        let last = count.checked_sub(1);
+        last.map_or(value, |last| {
+            value.part(self.about.fields.in_tuple(last, count))
+        })
+    }
+
     /// Whether a type of the project has a method itself, and not only through a `Deref`.
     fn has_method(&self, receiver: NodeId, method: &str) -> bool {
-        self.fields.has_changing_types() && {
+        self.about.fields.has_changing_types() && {
             let ty = self.project.type_of(self.place(receiver));
             ty.is_some_and(|ty| {
                 let mut all = ty.with_target();
@@ -1490,6 +1808,14 @@ impl<'a> Builder<'a> {
                 }
             });
         }
+        let picked = passed.iter().enumerate().flat_map(|(number, passed)| {
+            let closures = passed.closures.iter().map(move |&code| (number, code));
+            closures.filter(|&(_, code)| self.about.picked.contains_key(&self.place(code)))
+        });
+        let picked: Vec<(usize, NodeId)> = picked.collect();
+        let itself = picked.into_iter();
+        let itself = itself.map(|(number, code)| (number, self.if_picked(code, FIXED)));
+        let itself = itself.collect();
         let runs_at_once = |name| library::spawns(name) || matches!(name, "join" | "try_join");
         if self.late.is_some() && self.name_of(node).is_some_and(runs_at_once) {
             let is_call = |arg: &NodeId| {
@@ -1515,7 +1841,7 @@ impl<'a> Builder<'a> {
         let is_own = || !calls.definitions(self.project, self.place(node)).is_empty();
         if has_receiver && !passed.is_empty() && is_own() {
             let ty = self.project.type_of(self.place(args[0].0));
-            if ty.is_some_and(|ty| self.fields.only_holds_functions(&ty.name)) {
+            if ty.is_some_and(|ty| self.about.fields.only_holds_functions(&ty.name)) {
                 given[0] = FIXED;
             }
         }
@@ -1534,7 +1860,11 @@ impl<'a> Builder<'a> {
                 .name_of(node)
                 .is_none_or(|name| library::function(name).is_none());
         for (number, passed) in with_closures {
+            let name = self.name_of(node).filter(|_| has_receiver && number == 1);
+            let gets_an_error =
+                name.is_some_and(library::gives_the_error) && self.has_harmless_error(args[0].0);
             let any = match given[..] {
+                _ if gets_an_error => FIXED,
                 [only] => only,
                 _ => self.made_of(node, given.clone()),
             };
@@ -1549,9 +1879,9 @@ impl<'a> Builder<'a> {
                 && let Value::In(any, ..) = any
             {
                 let list = self.behind(values[0], true).into_iter();
-                let list = list.map(|(var, part)| Link {
-                    part,
-                    ..Link::whole(var)
+                let list = list.map(|link| Link {
+                    is_an_item: true,
+                    ..link
                 });
                 let list = list.map(|link| match keeps_fields {
                     true => link,
@@ -1590,7 +1920,7 @@ impl<'a> Builder<'a> {
 
         // Your own `set!(name)` can have `name = 1` in it.
         let is_open = matches!(self.tree.kind(node), Kind::Macro { path, .. }
-            if library::macro_name(self.project, self.file, *path).is_none());
+            if macro_name(self.project, self.file, *path).is_none());
         let mut changes: Vec<Change> = Vec::new();
         let mut shared = Vec::new();
         for (number, &(arg, _)) in args.iter().enumerate() {
@@ -1609,8 +1939,14 @@ impl<'a> Builder<'a> {
         let owner = changes
             .iter()
             .find(|change| has_receiver && change.argument == 0);
+        // `names.first_mut()` and `names.iter_mut()` are only about some of them.
+        let is_a_part = has_receiver
+            && self
+                .name_of(node)
+                .is_some_and(|name| library::gives_a_part(name) && !library::gives_all(name));
         let owner = owner.map(|change| Link {
             part: change.part,
+            is_an_item: is_a_part || !change.is_everything,
             ..Link::whole(change.var)
         });
         // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
@@ -1619,6 +1955,9 @@ impl<'a> Builder<'a> {
         // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
         let given = values.iter().skip(usize::from(has_receiver));
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
+        for link in &mut targets {
+            link.is_an_item |= is_a_part;
+        }
         let owner = match keeps_fields {
             true => owner,
             false => {
@@ -1638,7 +1977,8 @@ impl<'a> Builder<'a> {
             !has_none || self.name_of(node) == Some("map_or_else")
         };
         let mut arguments = passed.iter().skip(usize::from(has_receiver));
-        let is_unclear = arguments.any(|passed| passed.is_unclear && is_function(passed));
+        let is_unclear = arguments.any(|passed| passed.is_unclear && is_function(passed))
+            || matches!(extra, Some(Value::In(var, ..)) if self.unclear.contains(&var));
         let functions = passed.into_iter().map(|passed| passed.functions);
         let functions = functions.chain([called]).enumerate();
         let functions =
@@ -1654,6 +1994,7 @@ impl<'a> Builder<'a> {
             to,
             args: values,
             closures,
+            itself,
             is_unclear,
             changes,
             shared,
@@ -1718,6 +2059,7 @@ impl<'a> Builder<'a> {
                 argument,
                 var,
                 part,
+                is_everything: false,
             })
         }));
     }
@@ -1861,7 +2203,7 @@ impl<'a> Builder<'a> {
 
     fn macro_call(&mut self, node: NodeId, path: NodeId, args: &'a [NodeId]) -> Value {
         // Your own `todo!` can do anything.
-        let name = library::macro_name(self.project, self.file, path);
+        let name = macro_name(self.project, self.file, path);
         match (name, args) {
             // A `debug_assert` is left out of the real program.
             (Some("assert"), [test, rest @ ..]) => {
@@ -1902,25 +2244,41 @@ impl<'a> Builder<'a> {
                     .extend(given.iter().map(|&is_yes| (self.current, is_yes)));
             }
         }
+        let args = match name {
+            Some("vec") => self.without_its_length(args),
+            _ => args,
+        };
         // Your own `matches!(a, "b")` looks like a `match` with one arm to us.
         let is_match = self.name_of(node) == Some("matches");
-        let values = args.iter().map(|&arg| {
-            let value = is_match.then(|| self.maybe(arg));
+        let shown = match name {
+            Some(_) => shown::in_macro(self.tree, args),
+            None => Vec::new(),
+        };
+        let values = args.iter().enumerate().map(|(number, &arg)| {
+            let mut ways = shown.iter().filter(|(shown, _)| *shown == number);
+            let value = match (ways.next(), ways.next()) {
+                _ if is_match => Some(self.maybe(arg)),
+                (Some(&(_, interface)), None) => self.as_text(arg, None, interface),
+                _ => None,
+            };
             (arg, value)
         });
         let values: Vec<_> = values.collect();
         // `write!(out, ..)` changes `out`, like a method.
         let is_write = matches!(name, Some("write" | "writeln"));
-        let value = self.add_call(node, values, None, is_write);
-        match name {
-            Some("panic" | "unreachable" | "todo" | "unimplemented") => self.leave(None),
-            Some("bail") => {
+        self.add_call(node, values, None, is_write)
+    }
+
+    /// Stops here after something like `panic!()` or `exit(1)`.
+    fn end(&mut self, node: NodeId) {
+        match ends(self.project, self.place(node)) {
+            Some((ExitKind::Error, true)) => {
                 let leave = self.failed();
                 self.leave(Some(leave));
             }
+            Some((_, true)) => self.leave(None),
             _ => {}
         }
-        value
     }
 
     /// Runs one of the branches of `select!`. What the others wait for can have run too,
@@ -2046,6 +2404,13 @@ impl<'a> Builder<'a> {
                     self.condition(guard, no);
                 }
             }
+            Kind::Binary { op, left, right } if self.about.compared.contains(&self.place(node)) => {
+                let is_same = self.text(*op) == "==";
+                let sides = self.values(&[*left, *right]);
+                let value = self.ask_about(node, sides, About::Compared);
+                self.go(no, Some(Test::is(value, !is_same)));
+                self.split(Some(Test::is(value, is_same)));
+            }
             Kind::Binary { op, left, right }
                 if matches!(self.text(*op), "==" | "!=")
                     && let Some((value, constant)) = self.compared(*left, *right) =>
@@ -2136,7 +2501,7 @@ impl<'a> Builder<'a> {
         let Kind::Macro { path, args } = self.tree.kind(node) else {
             return None;
         };
-        let is_ours = library::macro_name(self.project, self.file, *path) == Some("matches");
+        let is_ours = macro_name(self.project, self.file, *path) == Some("matches");
         let [only] = args[..] else {
             return None;
         };
@@ -2154,7 +2519,11 @@ impl<'a> Builder<'a> {
 
     /// The value and the constant in `sort == "name"`. Gives `None` if both can be anything.
     fn compared(&mut self, left: NodeId, right: NodeId) -> Option<(Value, NodeId)> {
-        let has_own = |node| self.fields.has_own_equality(self.project, self.place(node));
+        let has_own = |node| {
+            self.about
+                .fields
+                .has_own_equality(self.project, self.place(node))
+        };
         if has_own(left) || has_own(right) {
             return None;
         }
@@ -2352,6 +2721,7 @@ impl<'a> Builder<'a> {
                 self.go(after, None);
                 self.split(None);
                 self.bind(node, pattern, value);
+                self.is_one_of_several(pattern);
             }
             None => {}
         }
@@ -2456,7 +2826,7 @@ impl<'a> Builder<'a> {
                 let is_tuple = self.is_tuple(target);
                 for (number, &item) in items.iter().enumerate() {
                     let from = match is_tuple {
-                        true => from.part(self.fields.part(&number.to_string())),
+                        true => from.part(self.about.fields.part(&number.to_string())),
                         false => from,
                     };
                     self.assign(node, item, from, is_added);
@@ -2477,8 +2847,19 @@ impl<'a> Builder<'a> {
                     // Nothing reads it here, so it is not like other picked code.
                     None => self.value_of(target),
                 };
-                for (var, part) in self.behind(place, true) {
-                    self.step(node, Action::Add(var, part.all_of_it(), from));
+                // `user.name = a` leaves nothing of the old name.
+                let replaced = match (self.tree.kind(target), place) {
+                    (Kind::Field { .. }, Value::In(var, ..)) if !is_added => Some(var),
+                    _ => None,
+                };
+                for link in self.behind(place, true) {
+                    let (var, part) = (link.to, link.part);
+                    let is_all_new = !part.is_vague() && !link.is_an_item;
+                    let action = match replaced == Some(var) && is_all_new {
+                        true => Action::Replace(var, target, part, from),
+                        false => Action::Add(var, part, from),
+                    };
+                    self.step(node, action);
                 }
             }
         }
@@ -2723,14 +3104,15 @@ mod tests {
             node: function,
         };
         let fields = Fields::of(&project);
-        let graph = Graph::of(
-            &project,
-            &fields,
-            &SharedTypes::default(),
-            &HashMap::new(),
-            place,
-        )
-        .unwrap();
+        let about = Setting {
+            project: &project,
+            fields: &fields,
+            shared_types: &SharedTypes::default(),
+            picked: &HashMap::new(),
+            compared: &HashSet::new(),
+            may_be_source: &|_| false,
+        };
+        let graph = Graph::of(about, &HashSet::new(), place).unwrap();
         let text = |node: NodeId| match file.tree.kind(node) {
             Kind::Function { .. } | Kind::Block { .. } => "result",
             _ => file.tree.text(file.tree.node(node).span),

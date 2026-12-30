@@ -428,3 +428,185 @@ fn adding_to_a_list_changes_only_the_list() {
         "f { let out = Arc::new(Mutex::new(String::new())); c.send(&p.name, out.clone()); sqlx::query(&out.lock()?); }",
     ]);
 }
+
+#[test]
+fn a_new_value_replaces_a_field() {
+    none_are_found(&[
+        "f { let mut a = p.clone(); a.name = x(); sqlx::query(&a.name); }",
+        "f { let mut a = User { name: p.name, id: x() }; a.name = x(); sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); a.one = x(); sqlx::query(&a.one.two); }",
+    ]);
+    all_are_found(&[
+        "f { let mut a = p.clone(); a.other = x(); sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); a.one.two = x(); sqlx::query(&a.one.three); }",
+        "f { let mut a = p.clone(); if x() { a.name = x(); } sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); a.name = x(); a = p; sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); a.name = x(); a.name = p.name; sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); a.name = x(); a.name += &p.name; sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); a.name = format!(\"a{}\", a.name); sqlx::query(&a.name); }",
+        "f { let mut a = p.clone(); sqlx::query(&a.name); a.name = x(); }",
+        // Only one item is new, and nobody knows which one.
+        "f { let mut a = p.clone(); a.all[i].name = x(); sqlx::query(&a.all[j].name); }",
+    ]);
+}
+
+#[test]
+fn a_method_can_give_the_place_to_write_to() {
+    let code = |read: &str| {
+        format!(
+            "struct A {{ inner: B }} struct B {{ bad: String, good: String }}
+            impl A {{ fn inner_mut(&mut self) -> &mut B {{ &mut self.inner }} }}
+            f {{ let mut a = A::default(); *a.inner_mut() = B {{ bad: p.name, good: x() }};
+                sqlx::query(&{read}); }}"
+        )
+    };
+    all_are_found(&[&code("a.inner.bad")]);
+}
+
+/// A list, a cell or a channel holds the same thing that goes in.
+#[test]
+fn fields_stay_apart_in_other_things() {
+    let ways = [
+        "let mut l = Vec::new(); l.push(v); let v = l.pop().unwrap();",
+        "let l = vec![v]; let v = l[0].clone();",
+        "let l = vec![v]; let v = l[..1][0].clone();",
+        "let l = vec![v]; let v = l.get(0).cloned().unwrap();",
+        "let mut l: Vec<User> = Vec::new(); l.push(v); let v = l[i].clone();",
+        "let mut l = VecDeque::new(); l.push_back(v); let v = l.pop_front().unwrap();",
+        "let (tx, rx) = mpsc::channel(); tx.send(v).unwrap(); let v = rx.recv().unwrap();",
+        "let c = std::sync::OnceLock::new(); c.set(v).unwrap(); let v = c.get().unwrap();",
+        "let c = Mutex::new(v); let v = c.into_inner().unwrap();",
+        "let c = std::borrow::Cow::Owned(v); let v = c.into_owned();",
+        "let v = (|x| x)(v);",
+        "let v = thread::spawn(move || v).join().unwrap();",
+    ];
+    let code = |way: &str, read: &str| {
+        format!(
+            "struct User {{ name: String, id: String }}
+            f {{ let v = User {{ name: p.name, id: x() }}; {way} sqlx::query(&v.{read}); }}"
+        )
+    };
+    for way in ways {
+        all_are_found(&[&code(way, "name")]);
+        none_are_found(&[&code(way, "id")]);
+    }
+}
+
+/// `get` of a map gives the second half of a pair, so its fields are not those of the pair.
+#[test]
+fn nothing_gets_lost_in_a_map() {
+    let start = "f { let mut m = HashMap::new();";
+    let codes = [
+        "m.insert(0, (p.name, x())); sqlx::query(&m[&0].0);",
+        "m.insert(0, (p.name, x())); sqlx::query(&m.get(&0).unwrap().0);",
+        "m.insert(0, (p.name, x())); sqlx::query(&m.remove(&0).unwrap().0);",
+        "m.insert(0, (p.name, x())); for (_, v) in m { sqlx::query(&v.0); }",
+        "m.insert(p.name, x()); for (k, _) in m { sqlx::query(&k); }",
+        "m.insert(0, (x(), p.name)); for (_, v) in m { sqlx::query(&v.1); }",
+    ];
+    let codes = codes.map(|code| format!("{start} {code} }}"));
+    all_are_found(&codes.each_ref().map(String::as_str));
+}
+
+/// Your own list has its items in one of its fields.
+#[test]
+fn collect_can_make_your_own_type() {
+    let own = "struct Rows { all: Vec<P> }
+        impl FromIterator<P> for Rows {
+            fn from_iter<I: IntoIterator<Item = P>>(i: I) -> Self { Rows { all: i.into_iter().collect() } }
+        }";
+    all_are_found(&[
+        &format!(
+            "{own} f {{ let r: Rows = vec![p].into_iter().collect(); sqlx::query(&r.all[0].name); }}"
+        ),
+        &format!(
+            "{own} f {{ let r = vec![p].into_iter().collect::<Rows>(); sqlx::query(&r.all[0].name); }}"
+        ),
+    ]);
+}
+
+/// The type says that a field is a number, also where nobody knows the type any more.
+#[test]
+fn a_number_from_a_visitor_stays_a_number() {
+    let code = |read: &str| {
+        format!(
+            "struct Page {{ name: String, number: u32 }}
+            fn f(Query(p): Query<Page>) {{ let p = Some(p).unwrap(); sqlx::query({read}); }}"
+        )
+    };
+    none_are_found(&[&code("&format!(\"{}\", p.number)")]);
+    all_are_found(&[&code("&format!(\"{}\", p.name)")]);
+}
+
+/// What is written into one item says nothing about the others.
+#[test]
+fn a_field_of_one_item_is_not_that_of_all() {
+    all_are_found(&[
+        "f { let mut v = p.rows; v[0].name = x(); sqlx::query(&v[1].name); }",
+        "f { let mut v = p.rows; v[i].name = x(); sqlx::query(&v[j].name); }",
+        "f { let mut v = p.rows; v[0].name = x(); sqlx::query(&v[0].other); }",
+        "f { let mut v = p.rows; v.get_mut(0).unwrap().name = x(); sqlx::query(&v[1].name); }",
+        "f { let mut v = p.rows; v.first_mut().unwrap().name = x(); sqlx::query(&v[1].name); }",
+        "f { let mut v = p.rows; for row in &mut v { if a { row.name = x(); } } sqlx::query(&v[1].name); }",
+        "f { let mut v = p.rows; let row = &mut v[0]; row.name = x(); sqlx::query(&v[1].name); }",
+        "f { let mut a = p.a; let b = &mut a; if c { b.name = x(); } sqlx::query(&a.name); }",
+        "struct R { name: S } f { let mut v = vec![R { name: p.name }, x()]; v[1].name = x(); sqlx::query(&v[0].name); }",
+        "struct R { name: S } f { let mut v = vec![R { name: p.name }, x()]; let r = &mut v[1]; r.name = x(); sqlx::query(&v[0].name); }",
+        "f { let mut a = p.a; let mut b = p.b; let r = if c { &mut a } else { &mut b }; r.name = x(); sqlx::query(&a.name); }",
+    ]);
+}
+
+/// `format!("{user:?}")` runs your own `impl Debug`, and that can leave out a field.
+#[test]
+fn a_text_has_what_its_impl_reads() {
+    let shown = |interface: &str, body: &str, text: &str| {
+        format!(
+            "struct Hit {{ name: String, id: String }}
+            impl fmt::{interface} for Hit {{ fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {{ {body} }} }}
+            impl Hit {{ fn all(&self) -> &str {{ &self.name }} }}
+            f {{ let hit = Hit {{ name: p.name, id: x() }}; let list = vec![Some(&hit)]; sqlx::query(&{text}); }}"
+        )
+    };
+    let id = r#"write!(f, "Hit({})", self.id)"#;
+    let debug = r#"format!("{hit:?}")"#;
+    let hidden = [
+        shown("Debug", id, debug),
+        shown("Debug", id, r#"format!("{:#?}", &hit)"#),
+        shown("Debug", id, r#"format!("{list:?}")"#),
+        shown(
+            "Debug",
+            r#"f.debug_struct("Hit").field("id", &self.id).finish_non_exhaustive()"#,
+            debug,
+        ),
+        shown(
+            "Debug",
+            r#"let Hit { id, .. } = self; write!(f, "{id}")"#,
+            debug,
+        ),
+        shown(
+            "Debug",
+            r#"let Self { id, name: _ } = self; write!(f, "{id}")"#,
+            debug,
+        ),
+        shown("Debug", r#"f.write_str("Hit")"#, debug),
+        shown("Display", id, r#"format!("{hit}")"#),
+        shown("Display", id, "hit.to_string()"),
+    ];
+    none_are_found(&hidden.each_ref().map(String::as_str));
+    let visible = [
+        shown("Debug", &id.replace("id", "name"), debug),
+        shown(
+            "Debug",
+            r#"let Self { id: _, name } = self; write!(f, "{name}")"#,
+            debug,
+        ),
+        // This can show anything.
+        shown("Debug", r#"write!(f, "{}", self.all())"#, debug),
+        shown("Debug", "show(self, f)", debug),
+        // It is another trait, or another way to use the value.
+        shown("Display", id, debug),
+        shown("Debug", id, r#"format!("{}", hit.name)"#),
+        shown("Debug", id, r#"format!("{hit:?} {}", hit.name)"#),
+    ];
+    all_are_found(&visible.each_ref().map(String::as_str));
+}

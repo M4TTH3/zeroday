@@ -10,7 +10,7 @@ use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::modules::{Home, Package};
 use crate::{Kind, NodeId, Span, Tree};
@@ -245,6 +245,8 @@ pub struct Names {
     variables: Vec<NodeId>,
     /// For a variable that is not always created, what its name means without it.
     otherwise: HashMap<VariableId, VariableId>,
+    /// The nodes of each variable, found the first time somebody asks.
+    uses: OnceLock<HashMap<VariableId, Vec<NodeId>>>,
     /// Every `macro_rules`.
     macros: Vec<NodeId>,
     /// The full names of the modules written inside this file.
@@ -372,6 +374,23 @@ impl Names {
     /// The node that creates a variable.
     pub fn created_at(&self, variable: VariableId) -> NodeId {
         self.variables[variable.0 as usize]
+    }
+
+    /// Every node that creates or uses a variable, sorted by number.
+    pub fn uses_of(&self, variable: VariableId) -> &[NodeId] {
+        let uses = self.uses.get_or_init(|| {
+            let mut uses: HashMap<VariableId, Vec<NodeId>> = HashMap::new();
+            for (&node, meaning) in &self.meanings {
+                let Meaning::Variable(first) = meaning else {
+                    continue;
+                };
+                let all = std::iter::successors(Some(*first), |&one| self.otherwise(one));
+                all.for_each(|one| uses.entry(one).or_default().push(node));
+            }
+            uses.values_mut().for_each(|nodes| nodes.sort_unstable());
+            uses
+        });
+        uses.get(&variable).map_or(&[], Vec::as_slice)
     }
 
     /// For the second `a` in `let a = 1; #[cfg(unix)] let a = 2;`, gives the
@@ -1084,7 +1103,9 @@ impl<'t> Resolver<'t> {
             Kind::TypeDef { name, .. }
             | Kind::TypeAlias { name, .. }
             | Kind::Interface { name, .. } => {
-                let full = self.record(id, &[self.prefix().to_owned()], *name);
+                // `type Item = u8;` can be in an `impl`.
+                let owners = self.owners(id);
+                let full = self.record(id, &owners, *name);
                 self.own_types.push(full);
                 self.generic_scope(id, |this| {
                     this.children(id);

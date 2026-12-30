@@ -78,6 +78,13 @@ impl Picked {
         };
     }
 
+    /// Adds everything of another one.
+    pub fn add_all(&mut self, other: Picked) {
+        self.sure.extend(other.sure);
+        self.maybe.extend(other.maybe);
+        self.results.extend(other.results);
+    }
+
     /// Whether it is about the value of this code.
     pub fn has_value(&self, project: &Project, place: Place) -> bool {
         match graph::runs(project.file(place.file).tree.kind(place.node)) {
@@ -371,8 +378,9 @@ pub fn public_inputs() -> Source {
     Source(Origin::PublicInputs)
 }
 
-/// What makes data safe. Either [`parse_to_number`], a [`field`] that is always safe, or
-/// a [`Function`] with a safe result.
+/// What makes data safe. Either [`parse_to_number`], a [`field`] that is always safe, a
+/// [`Function`] with a safe result, or an [`Argument`] that it fills with something safe, as
+/// in `method("fill_bytes").arg(0)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cleaner(pub(crate) Clean);
 
@@ -380,6 +388,8 @@ pub struct Cleaner(pub(crate) Clean);
 pub(crate) enum Clean {
     Numbers,
     Function(Function),
+    /// The function puts something new into this argument.
+    Argument(Argument),
 }
 
 impl From<ValueOf> for Cleaner {
@@ -391,6 +401,12 @@ impl From<ValueOf> for Cleaner {
 impl From<Function> for Cleaner {
     fn from(function: Function) -> Self {
         Cleaner(Clean::Function(function))
+    }
+}
+
+impl From<Argument> for Cleaner {
+    fn from(argument: Argument) -> Self {
+        Cleaner(Clean::Argument(argument))
     }
 }
 
@@ -429,7 +445,7 @@ pub(crate) enum Speed {
 /// 4. A guess that the data comes out unchanged. The route shows each guess.
 ///
 /// These settings hide real bugs if they are wrong: `cleaned_by` with a function,
-/// `trusted_check`, `only_passes`, `safe_letters`, `fast`, `unknown_is_clean` and
+/// `trusted_check`, `trusted_check_of_part`, `only_passes`, `safe_letters`, `fast`, `unknown_is_clean` and
 /// `without_library_data`. So does taking a source or a sink away from a rule. The
 /// manifest lists all of this, and `scan --strict` ignores it. In these settings, a
 /// function of your own project needs its full name, such as `crate::db::escape`.
@@ -440,6 +456,8 @@ pub struct Taint {
     pub(crate) sinks: Vec<Argument>,
     pub(crate) cleaners: Vec<Cleaner>,
     pub(crate) checks: Vec<Argument>,
+    /// See [`Taint::trusted_check_of_part`].
+    pub(crate) part_checks: Vec<Argument>,
     pub(crate) passes: Vec<Argument>,
     pub(crate) speed: Speed,
     pub(crate) unknown_is_clean: bool,
@@ -479,6 +497,10 @@ impl Taint {
 
     /// What makes it safe for these sinks. Write the full name of a function,
     /// because `call("escape")` finds the `escape` of any library.
+    ///
+    /// `method("fill_bytes").arg(0)` is for a function that replaces what was in this argument.
+    /// That only works for a whole variable, as in `random.fill_bytes(&mut key)`, and not for
+    /// `&mut key[..4]`.
     pub fn cleaned_by(mut self, cleaner: impl Into<Cleaner>) -> Self {
         self.cleaners.push(cleaner.into());
         self
@@ -513,8 +535,21 @@ impl Taint {
     ///
     /// For `can_read(&user, &path)`, use `call("can_read").arg(1)`. Otherwise the
     /// `user` counts as safe too.
+    ///
+    /// With `any_of`, it can also be an `a == b` or `a != b` that you found. Then both sides
+    /// are safe where they are the same.
     pub fn trusted_check(mut self, check: impl Into<Argument>) -> Self {
         self.checks.push(check.into());
+        self
+    }
+
+    /// Like [`Taint::trusted_check`], for a check that only looks at a part. After
+    /// `if file.owner != user.id { return; }`, all of `file` is safe, and not only
+    /// `file.owner`. The same goes for `file.owner()` and `file.owner.0`.
+    ///
+    /// For a comparison with the visitor, `ProjectCx::compared_with` finds these.
+    pub fn trusted_check_of_part(mut self, check: impl Into<Argument>) -> Self {
+        self.part_checks.push(check.into());
         self
     }
 
@@ -610,12 +645,15 @@ impl Taint {
             _ => None,
         });
         let cleaners = self.cleaners.iter().filter_map(|cleaner| match &cleaner.0 {
-            Clean::Function(function) => Some(("cleaned_by", function)),
+            Clean::Function(function) | Clean::Argument(Argument { function, .. }) => {
+                Some(("cleaned_by", function))
+            }
             Clean::Numbers => None,
         });
         let arguments = [
             ("sink", &self.sinks),
             ("trusted_check", &self.checks),
+            ("trusted_check_of_part", &self.part_checks),
             ("only_passes", &self.passes),
         ];
         let arguments = arguments.into_iter().flat_map(|(setting, all)| {
@@ -629,6 +667,7 @@ impl Taint {
     pub(crate) fn strict(mut self) -> Self {
         self.cleaners.retain(|cleaner| cleaner.0 == Clean::Numbers);
         self.checks.clear();
+        self.part_checks.clear();
         self.passes.clear();
         // `precise` cannot be wrong, but it also reports less.
         self.speed = Speed::Normal;

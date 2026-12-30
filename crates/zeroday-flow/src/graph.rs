@@ -62,8 +62,11 @@ pub enum Action {
     Set(Var, Vec<Value>),
     /// The same for a struct or tuple, where we know which part is which.
     Make(Var, Vec<(Path, Value)>),
-    /// `a += b` or `a.name = b`. The old value is still a part of it.
+    /// `a += b` or `a[0] = b`. The old value is still a part of it.
     Add(Var, Path, Value),
+    /// `a.name = b`. The old name is gone, and the rest of `a` is still there. The code is
+    /// `a.name`.
+    Replace(Var, NodeId, Path, Value),
     /// Runs a function, method or macro.
     Call(Call),
     /// Gets what a function gives to a closure by itself. In
@@ -89,8 +92,11 @@ impl Action {
             Action::Input(..) | Action::Given(..) => Vec::new(),
             Action::Set(_, from) => from.clone(),
             Action::Make(_, parts) => parts.iter().map(|&(_, value)| value).collect(),
-            Action::Add(_, _, from) => vec![*from],
-            Action::Call(call) => call.args.clone(),
+            Action::Add(_, _, from) | Action::Replace(_, _, _, from) => vec![*from],
+            Action::Call(call) => {
+                let itself = call.itself.iter().map(|&(_, closure)| closure);
+                call.args.iter().copied().chain(itself).collect()
+            }
         }
     }
 }
@@ -104,6 +110,8 @@ pub struct Change {
     pub var: Var,
     /// The part of it.
     pub part: Path,
+    /// Whether that is surely everything in it, and not only one item of a list.
+    pub is_everything: bool,
 }
 
 /// A call. The receiver of a method counts as its first argument.
@@ -117,6 +125,8 @@ pub struct Call {
     pub args: Vec<Value>,
     /// Which arguments are closures, by number.
     pub closures: Vec<usize>,
+    /// Those of them that a rule asks for. `args` only has what they give back.
+    pub itself: Vec<(usize, Value)>,
     /// Whether one of them can also be something that we cannot read.
     pub is_unclear: bool,
     /// The variables it can change.
@@ -138,6 +148,9 @@ pub enum About {
     Value,
     /// The same, for code that is a source and a sink. This is the source, and comes first.
     Source,
+    /// A rule says that both arguments are fine if they are the same, as for the
+    /// `file.owner == user.id` that it found. The answer is a yes if they are.
+    Compared,
 }
 
 /// What has to be true to follow an arrow.

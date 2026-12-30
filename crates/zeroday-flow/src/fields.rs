@@ -578,6 +578,13 @@ impl Fields {
         part.map_or_else(|| self.part(name), |&part| Path::of(part))
     }
 
+    /// The part with a name in one of your own structs. `None` for one that can turn into
+    /// something else.
+    pub fn fixed_part(&self, ty: &str, name: &str) -> Option<Path> {
+        let part = self.types.get(ty)?.get(self.names.get(name)?)?;
+        self.fixed.contains(part).then(|| Path::of(*part))
+    }
+
     /// One part of a tuple with this many. That can also be a `struct Pair(A, B)`.
     pub fn in_tuple(&self, number: usize, length: usize) -> Path {
         // There is no difference between `(a,)` and the first one of more.

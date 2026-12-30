@@ -1,0 +1,83 @@
+//! What ends a function early.
+
+use crate::{File, Kind, NodeId, Place, Project};
+
+/// How a function ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum ExitKind {
+    /// With the last value in it, or after the last line.
+    End,
+    /// With `return`.
+    Return,
+    /// With an error, as in `x?`, `bail!(..)` and `return Err(x)`, or with `Err(x)` as the last
+    /// value.
+    Error,
+    /// With `panic!` and the like, or because the program ends. Not for code that can also
+    /// panic, such as `x.unwrap()`.
+    Panic,
+}
+
+/// How a call or macro ends the function that it is in, and whether it always does that.
+/// `assert!(x)` only does it sometimes. `None` if the function goes on, as far as we know.
+pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
+    let file = project.file(at.file);
+    match *file.tree.kind(at.node) {
+        Kind::Macro { path, .. } => match macro_name(project, file, path)? {
+            "panic" | "todo" | "unimplemented" | "unreachable" => Some((ExitKind::Panic, true)),
+            "assert" | "assert_eq" | "assert_ne" => Some((ExitKind::Panic, false)),
+            // From `anyhow`, `eyre` and others.
+            "bail" => Some((ExitKind::Error, true)),
+            "ensure" => Some((ExitKind::Error, false)),
+            _ => None,
+        },
+        Kind::Call { callee, .. } => {
+            let names = file.names.globals(callee);
+            let is_end =
+                |name: &String| matches!(&**name, "std::process::abort" | "std::process::exit");
+            let is_sure = !names.is_empty() && names.iter().all(is_end);
+            (is_sure || never_comes_back(project, at)).then_some((ExitKind::Panic, true))
+        }
+        Kind::MethodCall { .. } => never_comes_back(project, at).then_some((ExitKind::Panic, true)),
+        _ => None,
+    }
+}
+
+/// Whether a call goes to a function of your own with `-> !`.
+fn never_comes_back(project: &Project, call: Place) -> bool {
+    let functions = project.calls().definitions(project, call);
+    let is_it = |function: &Place| {
+        let tree = &project.file(function.file).tree;
+        let Kind::Function { result, .. } = *tree.kind(function.node) else {
+            return false;
+        };
+        result.is_some_and(|result| tree.text(tree.node(result).span) == "!")
+    };
+    !functions.is_empty() && functions.iter().all(is_it)
+}
+
+/// What a macro is called in its library, also after `use log::info as say`.
+/// `None` for one of the project's own, because that can do anything.
+pub fn macro_name<'a>(project: &'a Project, file: &'a File, path: NodeId) -> Option<&'a str> {
+    let written = file.tree.text(file.tree.kind(path).name()?);
+    let names = file.names.globals(path);
+    let full = names.first().map_or(written, |name| name);
+    let (owner, name) = full.rsplit_once("::").unwrap_or(("", full));
+    let is_same = |other: &String| other.rsplit("::").next() == Some(name);
+    // Another library can have one with that name, and it can do something else.
+    let is_from_std = matches!(
+        name,
+        "assert"
+            | "format"
+            | "matches"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "vec"
+    );
+    (project.macros(name).is_empty()
+        && names.iter().all(is_same)
+        && (!is_from_std || matches!(owner, "" | "alloc" | "core" | "std")))
+    .then_some(name)
+}

@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rayon::prelude::*;
-use zeroday_ast::{Package, Project, Tree};
+use zeroday_ast::{Package, Project, Tree, Why};
 use zeroday_scip::Index;
 use zeroday_sdk::Texts;
 
@@ -95,10 +95,11 @@ fn read_rust(source: &dyn Source, paths: Vec<&String>) -> (Vec<Parsed>, usize) {
     let clock = Clock::default();
     let parse = |(path, text): (String, Result<String, String>)| {
         let tree = text.and_then(|text| {
-            let limit = clock.limit();
-            let start = Instant::now();
+            let limit = clock.limit(text.len());
             let tree = catch(|| zeroday_rust::read_with_limit(text, limit));
-            clock.add(start.elapsed());
+            if let Ok(tree) = &tree {
+                clock.add(tree, limit);
+            }
             tree.map_err(|what| format!("could not be read, which is a bug in zeroday: {what}"))
         });
         (path, tree)
@@ -112,28 +113,28 @@ fn read_rust(source: &dyn Source, paths: Vec<&String>) -> (Vec<Parsed>, usize) {
     (trees, left_out)
 }
 
-/// Keeps many slow files from taking forever.
+/// Keeps many files that take too long from taking forever.
 #[derive(Default)]
 struct Clock {
-    /// How long slow files took together, in milliseconds.
-    slow: AtomicU64,
+    /// How long those took together, in seconds.
+    wasted: AtomicU64,
 }
 
 impl Clock {
-    /// How long the next file may take. Real files need less than a second.
-    fn limit(&self) -> Duration {
-        const MAX_SLOW: u64 = 60_000;
+    /// How long the next file may take.
+    fn limit(&self, length: usize) -> Duration {
+        const MAX_WASTED: u64 = 60;
 
-        match self.slow.load(Ordering::Relaxed) < MAX_SLOW {
-            true => Duration::from_secs(10),
-            false => Duration::from_secs(1),
+        let usual = zeroday_rust::usual_limit(length);
+        match self.wasted.load(Ordering::Relaxed) < MAX_WASTED {
+            true => usual,
+            false => usual / 10,
         }
     }
 
-    fn add(&self, time: Duration) {
-        if time > Duration::from_secs(1) {
-            self.slow
-                .fetch_add(time.as_millis() as u64, Ordering::Relaxed);
+    fn add(&self, tree: &Tree, limit: Duration) {
+        if tree.unread().iter().any(|part| part.why == Why::TooSlow) {
+            self.wasted.fetch_add(limit.as_secs(), Ordering::Relaxed);
         }
     }
 }

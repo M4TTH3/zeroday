@@ -1,32 +1,12 @@
 //! Checks every method a rule can use.
 
+mod support;
+
+use support::run;
 use zeroday::check;
 use zeroday::sdk::{
     Code, Example, FileCx, Finding, Findings, Kind, Plugin, ProjectCx, Route, Taint, TextHit,
 };
-
-/// A rule made from a function, which runs on `src/lib.rs`.
-struct Rule<F>(F);
-
-impl<F: Fn(FileCx, &mut Findings) + Send + Sync> Plugin for Rule<F> {
-    fn id(&self) -> &'static str {
-        "rule"
-    }
-
-    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
-        if cx.path() == "src/lib.rs" {
-            (self.0)(*cx, out);
-        }
-    }
-}
-
-fn run(
-    files: &[(&str, &str)],
-    rule: impl Fn(FileCx, &mut Findings) + Send + Sync + 'static,
-) -> Vec<Finding> {
-    let add = |check: zeroday::Check, (path, text): &(&str, &str)| check.file(path, text);
-    files.iter().fold(check(Rule(rule)), add).run()
-}
 
 /// Everything that `find` gives for `src/lib.rs`, as text.
 fn found(
@@ -48,8 +28,8 @@ fn before(body: &str) -> Vec<String> {
     let rule = |cx: FileCx, out: &mut Findings| {
         let calls = cx.find(|code| matches!(code.kind(), Kind::Call { .. }));
         for &a in &calls {
-            for &b in calls.iter().filter(|&&b| a.is_before(b)) {
-                assert!(a != b && !b.is_before(a));
+            for &b in calls.iter().filter(|&&b| a.is_written_before(b)) {
+                assert!(a != b && !b.is_written_before(a));
                 out.report(a, format!("{} {}", a.name(), b.name()));
             }
         }
@@ -84,8 +64,8 @@ fn what_is_inside_comes_first() {
         let function = cx.functions()[0];
         for call in cx.find(|code| matches!(code.kind(), Kind::Call { .. })) {
             let around = call.parent().unwrap();
-            assert!(call.is_before(around) && !around.is_before(call));
-            assert!(!function.is_before(call) && !call.is_before(function));
+            assert!(call.is_written_before(around) && !around.is_written_before(call));
+            assert!(!function.is_written_before(call) && !call.is_written_before(function));
             out.report(call, "");
         }
     });

@@ -14,6 +14,7 @@ use crate::{Code, Sources};
 #[derive(Clone, Debug)]
 pub struct Route<'a> {
     steps: Vec<Code<'a>>,
+    source: Code<'a>,
     /// The call that leads to the last step, if that is in another function.
     entry: Option<Code<'a>>,
     /// What there is to say about some of the steps, by number.
@@ -24,6 +25,7 @@ pub struct Route<'a> {
     is_long: bool,
     has_others: bool,
     is_extra: bool,
+    guesses: usize,
     /// The names of everything in a circle, since the first step says little about
     /// the rest.
     circle: Vec<String>,
@@ -48,6 +50,7 @@ impl<'a> Route<'a> {
         let calls = calls.into_iter().map(|place| Code::new(sources, place));
         let steps: Vec<_> = calls.collect();
         Route {
+            source: steps[0],
             entry: steps.first().filter(|_| steps.len() > 1).copied(),
             circle: Vec::new(),
             steps,
@@ -57,6 +60,7 @@ impl<'a> Route<'a> {
             is_long: false,
             has_others: false,
             is_extra: false,
+            guesses: 0,
         }
     }
 
@@ -85,6 +89,7 @@ impl<'a> Route<'a> {
     pub(crate) fn of_data(sources: &'a Sources<'a>, route: &zeroday_flow::Route) -> Self {
         let stops = &route.stops;
         let steps = stops.iter().map(|stop| Code::new(sources, stop.place));
+        let steps: Vec<_> = steps.collect();
         let notes = stops.iter().map(|stop| note(sources, stop)).enumerate();
         let mut notes: Vec<(usize, String)> = notes
             .filter_map(|(number, note)| Some((number, note?)))
@@ -97,7 +102,10 @@ impl<'a> Route<'a> {
             notes.push((stops.len() - 1, note));
         }
         Route {
-            steps: steps.collect(),
+            source: route
+                .source
+                .map_or(steps[0], |place| Code::new(sources, place)),
+            steps,
             entry: route.entry.map(|place| Code::new(sources, place)),
             notes,
             is_data: true,
@@ -105,13 +113,29 @@ impl<'a> Route<'a> {
             is_long: route.is_long,
             has_others: stops.iter().any(|stop| stop.has_others) || route.more_ways > 0,
             is_extra: route.is_extra,
+            guesses: route.guesses,
             circle: Vec::new(),
         }
     }
 
-    /// The first call, or where the data comes from.
+    /// The first call. For data, the line that it comes from, such as all of
+    /// `let name = read();`. See also [`Route::source`].
     pub fn first(&self) -> Code<'a> {
         self.steps[0]
+    }
+
+    /// Exactly where the data comes from, such as only the `read()` in `run(read())`. For
+    /// calls, the first one.
+    pub fn source(&self) -> Code<'a> {
+        self.source
+    }
+
+    /// How many steps are only a guess. Either we cannot read a function and assume that data
+    /// comes out of it, or we only know the name of a method, and not whose it is.
+    ///
+    /// A rule with many false alarms can leave out routes with more than one.
+    pub fn guesses(&self) -> usize {
+        self.guesses
     }
 
     /// The last call, or where the data does harm.
@@ -173,6 +197,13 @@ fn note(sources: &Sources, stop: &Stop) -> Option<String> {
     }
     if stop.has_others {
         notes.push("Data can also get here through other functions.".to_owned());
+    }
+    if stop.is_unsure {
+        let call = Code::new(sources, stop.place);
+        notes.push(format!(
+            "We do not know the type here, so {} can also be another function.",
+            shorten(call.name())
+        ));
     }
     if let Some(node) = stop.guess {
         let call = Code::new(sources, Place { node, ..stop.place });

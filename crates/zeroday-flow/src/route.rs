@@ -12,6 +12,9 @@ pub struct Stop {
     /// A call there to a function that we could not read. We guess that data
     /// comes out of it unchanged.
     pub guess: Option<NodeId>,
+    /// Whether this is a call of something with an unknown type, so that it can also go to
+    /// another function with the same name than the one that comes next.
+    pub is_unsure: bool,
     /// Whether some stops before this one were left out.
     pub is_after_gap: bool,
     /// Whether data can also get here through other functions, which are not on
@@ -25,6 +28,7 @@ impl Stop {
         Stop {
             place,
             guess: None,
+            is_unsure: false,
             is_after_gap: false,
             has_others: false,
         }
@@ -33,6 +37,7 @@ impl Stop {
     /// Adds what there is to say about another stop on the same line.
     fn add(&mut self, other: Stop) {
         self.guess = self.guess.or(other.guess);
+        self.is_unsure |= other.is_unsure;
         self.is_after_gap |= other.is_after_gap;
         self.has_others |= other.has_others;
     }
@@ -41,6 +46,8 @@ impl Stop {
 /// A way from a source to a sink.
 #[derive(Clone, Debug, Default)]
 pub struct Route {
+    /// Exactly where the data comes from, such as `read()` in `run(read())`.
+    pub source: Option<Place>,
     /// The places it goes through, in order.
     pub stops: Vec<Stop>,
     /// If the sink is in a function that was called, the call that leads there.
@@ -54,6 +61,8 @@ pub struct Route {
     pub more_ways: usize,
     /// Whether there are thousands of ways, and this is not one of the shortest.
     pub is_extra: bool,
+    /// How many of its steps are a guess, with those that are not shown.
+    pub guesses: usize,
 }
 
 /// A route while we are still looking. What happens in a function is kept once,
@@ -70,6 +79,8 @@ struct Steps {
     ends: Option<(Place, Place)>,
     /// How many stops it has, with everything that is inside.
     count: usize,
+    /// How many of those are a guess.
+    guesses: usize,
 }
 
 impl Drop for Steps {
@@ -88,6 +99,11 @@ impl Drop for Steps {
 impl Trail {
     pub fn new(steps: Vec<(Stop, Option<Trail>)>) -> Self {
         let inside = steps.iter().filter_map(|(_, inside)| inside.as_ref());
+        let is_guess = |(stop, _): &&(Stop, _)| stop.guess.is_some() || stop.is_unsure;
+        let guesses = steps.iter().filter(is_guess).count();
+        let guesses = inside
+            .clone()
+            .fold(guesses, |sum, trail| sum.saturating_add(trail.0.guesses));
         let inside = inside.map(|trail| trail.0.count);
         let first = steps.first().map(|(stop, inside)| {
             let inside = inside.as_ref().and_then(|trail| trail.0.ends);
@@ -100,6 +116,7 @@ impl Trail {
         Trail(Arc::new(Steps {
             ends: first.zip(last),
             count: inside.fold(steps.len(), usize::saturating_add),
+            guesses,
             all: steps,
         }))
     }
@@ -125,11 +142,13 @@ impl Trail {
         let call = last.filter(|(_, inside)| inside.is_some());
         let (stops, is_long) = self.stops(project, max_steps);
         Route {
+            source: self.0.ends.map(|(source, _)| source),
             stops,
             entry: call.map(|(stop, _)| stop.place),
             is_long,
             more_ways: 0,
             is_extra: false,
+            guesses: self.0.guesses,
         }
     }
 

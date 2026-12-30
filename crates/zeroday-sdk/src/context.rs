@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use zeroday_ast::{FileId, Kind, Place, Project};
+use zeroday_ast::{FileId, Kind, Place, Project, Type};
 use zeroday_flow::Taint;
 
 use crate::text::{self, TextHit};
@@ -80,6 +80,47 @@ impl<'a> ProjectCx<'a> {
     /// Like [`FileCx::types`], in every file.
     pub fn types(self) -> Vec<Code<'a>> {
         self.files().flat_map(FileCx::types).collect()
+    }
+
+    /// The definitions with this name in the project, such as `crate::db::save`, `User` or
+    /// `State::Open`. Empty for a library.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// The states that an order can have.
+    /// fn states<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     cx.definitions_of("shop::OrderState").into_iter().flat_map(Code::parts).collect()
+    /// }
+    /// ```
+    pub fn definitions_of(self, name: &str) -> Vec<Code<'a>> {
+        let project = self.project();
+        let mut places = project.named(name);
+        places.extend(project.named_cases(name));
+        self.sorted(places)
+    }
+
+    /// The definitions of a type. Empty for one of a library, also if the project has another
+    /// type with the same name.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// Whether the type of a value is one of ours that has `#[derive(Debug)]`.
+    /// fn can_be_shown(cx: &ProjectCx, value: Code) -> bool {
+    ///     let types = value.type_of().map(|ty| cx.definitions_of_type(&ty));
+    ///     types.unwrap_or_default().iter().any(|ty| ty.derives("Debug"))
+    /// }
+    /// ```
+    pub fn definitions_of_type(self, ty: &Type) -> Vec<Code<'a>> {
+        self.sorted(self.project().defined(&ty.name).to_vec())
+    }
+
+    fn sorted(self, mut places: Vec<Place>) -> Vec<Code<'a>> {
+        places.sort_unstable();
+        places.dedup();
+        let places = places.into_iter();
+        places.map(|place| Code::new(self.sources, place)).collect()
     }
 
     /// All code in the project that `wanted` accepts.

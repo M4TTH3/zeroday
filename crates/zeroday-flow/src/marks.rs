@@ -156,6 +156,19 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
         }
     }
 
+    /// Leaves out what is said about a part.
+    pub fn clear_part(&mut self, of: K, part: Path, fields: &Fields) {
+        let marks = self.of(of).map(|(mark, _)| mark);
+        let is_in_it = |mark: &Mark| {
+            let meeting = fields.meet(mark.at, part);
+            matches!(meeting, Meeting::Together(_, Path::WHOLE))
+        };
+        let marks: Vec<Mark> = marks.filter(is_in_it).collect();
+        for mark in marks {
+            self.0.remove(&(of, mark));
+        }
+    }
+
     /// Whether both have the same marks.
     pub fn is_like(&self, other: &Self) -> bool {
         self.0.keys().eq(other.0.keys())

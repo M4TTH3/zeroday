@@ -98,7 +98,20 @@ pub struct Tree {
     comments: Vec<Span>,
     bodies: Vec<Span>,
     tests: Vec<Span>,
+    choices: Vec<Choice>,
     unread: Vec<Unread>,
+}
+
+/// A piece of code that is only compiled if a condition holds, which a macro such as `cfg_if!`
+/// has. An attribute such as `#[cfg(unix)]` is a child of its code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Choice {
+    /// The code it is about.
+    pub code: Span,
+    /// The condition, such as `unix`.
+    pub condition: Span,
+    /// What the condition has to be. It is `false` for what comes after an `else`.
+    pub is: bool,
 }
 
 impl Tree {
@@ -144,6 +157,11 @@ impl Tree {
             },
             _ => false,
         }
+    }
+
+    /// The code that a macro such as `cfg_if!` chooses.
+    pub fn choices(&self) -> &[Choice] {
+        &self.choices
     }
 
     /// The words in front of a definition.
@@ -239,6 +257,32 @@ impl Tree {
                 None => return found,
             }
         }
+    }
+
+    /// Everything that can be the value of some code, as the last line of each branch of a
+    /// `match`. If a branch has no value, that is the whole branch. For code with a label or a
+    /// loop, which can give a value with `break`, it is all of that code.
+    pub fn last_values(&self, code: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut todo = vec![code];
+        while let Some(id) = todo.pop() {
+            match self.kind(id) {
+                Kind::Block {
+                    label: None,
+                    value: Some(value),
+                    ..
+                } if !self.is_conditional(*value) => todo.push(*value),
+                Kind::If {
+                    then,
+                    otherwise: Some(otherwise),
+                    ..
+                } => todo.extend([*otherwise, *then]),
+                Kind::Match { arms, .. } => todo.extend(arms.iter().rev()),
+                Kind::Arm { body, .. } => todo.push(*body),
+                _ => found.push(id),
+            }
+        }
+        found
     }
 
     /// The part that holds the name of something, such as `a::b` in `a::b(1)`.
@@ -428,6 +472,7 @@ pub struct TreeBuilder {
     comments: Vec<Span>,
     bodies: Vec<Span>,
     tests: Vec<Span>,
+    choices: Vec<Choice>,
     unread: Vec<Unread>,
 }
 
@@ -508,6 +553,11 @@ impl TreeBuilder {
         self.tests.push(span);
     }
 
+    /// Notes code that a macro such as `cfg_if!` chooses.
+    pub fn choice(&mut self, choice: Choice) {
+        self.choices.push(choice);
+    }
+
     /// Notes a part that could not be fully read.
     pub fn mark_unread(&mut self, unread: Unread) {
         self.unread.push(unread);
@@ -551,6 +601,7 @@ impl TreeBuilder {
             comments: self.comments,
             bodies: self.bodies,
             tests: self.tests,
+            choices: self.choices,
             unread: self.unread,
         }
     }

@@ -209,7 +209,10 @@ impl<'a> Uses<'a> {
             item,
             is_example,
             tree,
-            targets: targets.map(|targets| (targets.node, targets)).collect(),
+            targets: targets
+                .filter(|targets| !targets.functions.iter().any(|&to| project.is_constant(to)))
+                .map(|targets| (targets.node, targets))
+                .collect(),
         }
     }
 
@@ -368,7 +371,7 @@ impl<'a> Uses<'a> {
         }
         // It can be any method with this name, also behind an `Arc` or a type parameter.
         let is_one = |place| match guess {
-            Guess::Added(_) => calls.is_among(&guess, place),
+            Guess::Added(_) | Guess::Builder(_) => calls.is_among(&guess, place),
             _ => project.is_method(place),
         };
         let any = any_function(project, name, is_one);
@@ -480,7 +483,7 @@ impl<'a> Uses<'a> {
     fn function(&self, call: NodeId, name: &str) -> Option<Helper> {
         let (code, is_cut) = match self.targets.get(&call) {
             Some(targets) => (targets.functions.clone(), targets.is_cut),
-            // Constants are not in the call graph.
+            // The value of a constant is no call, and it is shown in another way.
             None => {
                 let calls = self.project.calls();
                 (calls.definitions(self.project, self.at(call)), false)

@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ops::Not;
 
-use zeroday_ast::{File, Kind, Literal, NodeId, Place, Project, Tree, VariableId};
+use zeroday_ast::{File, Kind, Literal, NodeId, Place, Project, Tree, VariableId, macro_name};
 
 use crate::library;
 
@@ -273,7 +273,7 @@ impl Letters<'_> {
             },
             // `matches!(c, 'a'..='z')`
             Kind::Macro { path, args } => {
-                let name = library::macro_name(self.project, file, *path);
+                let name = macro_name(self.project, file, *path);
                 match args[..] {
                     [only] if name == Some("matches") => match tree.kind(only) {
                         Kind::Match { on, arms } => {

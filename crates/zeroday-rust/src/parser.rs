@@ -2,10 +2,11 @@
 
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tree_sitter::{Language, Node, ParseOptions, ParseState, Tree};
 
+use crate::clock::thread_time;
 use crate::translate::skip_space_and_comments;
 
 /// The Rust grammar.
@@ -14,7 +15,8 @@ pub static RUST: LazyLock<Language> = LazyLock::new(|| tree_sitter_rust::LANGUAG
 /// Parses one file, and the macros in it.
 pub struct Parser {
     parser: tree_sitter::Parser,
-    stop_at: Instant,
+    /// In the time of this thread.
+    stop_at: Duration,
 }
 
 impl Parser {
@@ -24,7 +26,7 @@ impl Parser {
         parser
             .set_language(&RUST)
             .expect("the grammar and tree-sitter versions match");
-        let stop_at = Instant::now() + limit;
+        let stop_at = thread_time() + limit;
         Parser { parser, stop_at }
     }
 
@@ -45,7 +47,7 @@ impl Parser {
 
     /// Parses code, with the mistakes that the grammar makes.
     pub fn parse_as_written(&mut self, text: &str) -> Option<Tree> {
-        let mut check_time = |_: &ParseState| match Instant::now() < self.stop_at {
+        let mut check_time = |_: &ParseState| match thread_time() < self.stop_at {
             true => ControlFlow::Continue(()),
             false => ControlFlow::Break(()),
         };
@@ -183,6 +185,8 @@ pub fn is_only_brackets(node: Node) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]

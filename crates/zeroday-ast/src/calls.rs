@@ -6,7 +6,8 @@
 //! unsure ones too, and [`Calls::targets_of`] can give every method with the name
 //! that is in a package that the caller can use.
 //!
-//! A function that is passed on, as in `list.map(f)`, counts as called.
+//! A function that is passed on, as in `list.map(f)`, counts as called. A constant or `static`
+//! counts as a function without inputs, and each use of it as a call.
 
 mod leads;
 
@@ -18,6 +19,7 @@ use rayon::prelude::*;
 
 use crate::circles::groups;
 use crate::project::{File, Place, Project};
+use crate::types::TUPLE;
 use crate::{Kind, NodeId, Tree};
 
 pub use leads::Leads;
@@ -86,11 +88,12 @@ pub struct Targets {
     pub is_sure: bool,
 }
 
-/// One function of the project.
+/// One function of the project, or a constant.
 #[derive(Debug)]
 struct Function {
     place: Place,
     calls: Vec<Call>,
+    is_constant: bool,
 }
 
 impl Function {
@@ -268,6 +271,8 @@ pub enum Guess {
     Added(Option<String>),
     /// Those that are not from a trait of others, as `call` in `impl Service<R> for App` is.
     Own,
+    /// Those in an `impl UserBuilder`, for the last name of the type that it builds.
+    Builder(String),
     /// All with its name.
     Any,
 }
@@ -304,6 +309,8 @@ pub struct Calls {
     added: HashMap<String, HashSet<String>>,
     /// The same for each of these methods, by its number.
     added_to: HashMap<usize, HashSet<String>>,
+    /// For each method in an `impl UserBuilder`, the name of the builder.
+    builders: HashMap<usize, String>,
     /// The methods that are not from a trait of others, by number.
     own: HashSet<usize>,
     own_names: HashSet<String>,
@@ -457,6 +464,9 @@ impl Calls {
                 {
                     calls.declared.insert(file.tree.text(*name).to_owned());
                 }
+                if let Kind::Global { value: Some(_), .. } = file.tree.kind(node) {
+                    calls.add_function(place, true);
+                }
                 if let Kind::Function {
                     body: Some(_),
                     params,
@@ -464,12 +474,7 @@ impl Calls {
                     ..
                 } = file.tree.kind(node)
                 {
-                    let number = calls.functions.len();
-                    calls.numbers.insert(place, number);
-                    calls.functions.push(Function {
-                        place,
-                        calls: Vec::new(),
-                    });
+                    let number = calls.add_function(place, false);
                     let parent = file.tree.node(node).parent;
                     if let Some(Kind::Impl {
                         target,
@@ -493,6 +498,12 @@ impl Calls {
                     let same = calls.by_name.entry(name.to_owned()).or_default();
                     same.push(place);
                     if file.tree.is_method(node) {
+                        if let Some(Kind::Impl { target, .. }) = parent.map(|id| file.tree.kind(id))
+                            && let builder = file.tree.text(file.tree.node(*target).span)
+                            && builder.contains("Builder")
+                        {
+                            calls.builders.insert(number, last_of(builder));
+                        }
                         let same = methods.by_name.entry(name).or_default();
                         let key = (homes(project, file, node), count(file, &params[1..]));
                         same.entry(key).or_default().push(number);
@@ -512,6 +523,17 @@ impl Calls {
         }
         calls.read_added(added);
         methods
+    }
+
+    fn add_function(&mut self, place: Place, is_constant: bool) -> usize {
+        let number = self.functions.len();
+        self.numbers.insert(place, number);
+        self.functions.push(Function {
+            place,
+            calls: Vec::new(),
+            is_constant,
+        });
+        number
     }
 
     /// Remembers which types get which methods, see [`Calls::added`].
@@ -553,10 +575,11 @@ impl Calls {
             // A type of yours can also lead to another one with `Deref`.
             let is_unknown = || {
                 let names = project.method_names(place);
-                // `impl Run for str` also adds a method to each `String`.
+                // `impl Run for str` also adds a method to each `String`, and one for `(A, B)`
+                // to pairs.
                 let is_added = |name: &String| {
                     let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
-                    is_text_or_list(owner) && self.is_added_to(method, owner)
+                    (is_text_or_list(owner) || owner == TUPLE) && self.is_added_to(method, owner)
                 };
                 names
                     .last()
@@ -639,7 +662,8 @@ impl Calls {
         let mut targets = names.iter().map(|name| self.named(project, name));
         match *kind {
             Kind::MethodCall { receiver, .. } => {
-                let found = targets.find(|found| !found.is_empty()).unwrap_or_default();
+                let found = targets.find(|found| !found.is_empty());
+                let found = found.unwrap_or_else(|| self.of_last_part(project, call, receiver));
                 // With so many types that are a `W`, any could be the `T` of `T: W`. A guess
                 // about what the method does hides nothing.
                 let is_open = || {
@@ -659,6 +683,26 @@ impl Calls {
                 targets.for_each(|found| all.add(found));
                 all
             }
+        }
+    }
+
+    /// The `into_response` of a library for `(StatusCode::OK, page)` runs that of `page`. Other
+    /// traits of others do the same for tuples.
+    fn of_last_part(&self, project: &Project, call: Place, receiver: NodeId) -> Found {
+        let tree = &project.file(call.file).tree;
+        let node = receiver;
+        let ty = project.type_of(Place { node, ..call });
+        let (Kind::MethodCall { method, .. }, Some(ty)) = (tree.kind(call.node), ty) else {
+            return Found::default();
+        };
+        let Some(last) = ty.args.last().filter(|_| ty.name == TUPLE) else {
+            return Found::default();
+        };
+        let found = self.named(project, &format!("{}::{}", last.name, tree.text(*method)));
+        let is_of_others = |number: &usize| !self.own.contains(number);
+        match found.functions.iter().all(is_of_others) {
+            true => found,
+            false => Found::default(),
         }
     }
 
@@ -683,13 +727,25 @@ impl Calls {
     }
 
     /// Where the functions are that a call goes to for sure. Only the project's
-    /// own.
+    /// own, and no constants.
     pub fn definitions(&self, project: &Project, call: Place) -> Vec<Place> {
         let found = self.targets(project, call);
-        let numbers = found.sure().iter();
-        numbers
-            .map(|&number| self.functions[number].place)
-            .collect()
+        let functions = found.sure().iter().map(|&number| &self.functions[number]);
+        let functions = functions.filter(|function| !function.is_constant);
+        functions.map(|function| function.place).collect()
+    }
+
+    /// The same for all functions that a call can go to, such as each `save` for a `T: Store`.
+    /// `None` if there are too many.
+    pub fn possible(&self, project: &Project, call: Place) -> Option<Vec<Place>> {
+        let found = self.targets(project, call);
+        let functions = found
+            .functions
+            .iter()
+            .map(|&number| &self.functions[number]);
+        let functions = functions.filter(|function| !function.is_constant);
+        let places = functions.map(|function| function.place).collect();
+        (!found.is_cut).then_some(places)
     }
 
     /// Whether one of the project's own types always has a method, itself or from a trait.
@@ -773,7 +829,12 @@ impl Calls {
     /// It starts in the function with the lowest `rank`. A group without any
     /// rank is left out.
     pub fn loops<R: Ord>(&self, rank: impl Fn(Place) -> Option<R>) -> Vec<Vec<Place>> {
-        let mut groups = self.groups(|_, call| Cow::Borrowed(call.found.sure()));
+        // `static ALL: &[Rule] = &[check]` does not run `check`.
+        let is_run = |&to: &usize| !self.functions[to].is_constant;
+        let mut groups = self.groups(|_, call| match call.found.sure() {
+            sure if sure.iter().all(is_run) => Cow::Borrowed(sure),
+            sure => Cow::Owned(sure.iter().copied().filter(is_run).collect()),
+        });
         groups.iter_mut().for_each(|group| group.sort_unstable());
         groups.sort();
         let circle = |group: &Vec<usize>| {
@@ -828,6 +889,10 @@ impl Calls {
             Guess::Any => true,
             Guess::Added(None) => types().is_some(),
             Guess::Own => self.own.contains(&method),
+            Guess::Builder(ty) => {
+                let builder = self.builders.get(&method);
+                builder.is_some_and(|builder| builder.starts_with(ty.as_str()))
+            }
             Guess::Added(Some(ty)) => types().is_some_and(|types| Self::is_one_of(types, ty)),
         }
     }
@@ -839,7 +904,7 @@ impl Calls {
     }
 
     /// The calls in a function, each with the functions it can go to. A function
-    /// that is passed on counts as called.
+    /// that is passed on counts as called, and so does a constant that is used.
     ///
     /// `can_guess` says which methods with its name to give for one of an unknown type.
     /// That is none for a name like `clone`, which most types have. If there are too many,
@@ -997,7 +1062,7 @@ impl Calls {
     }
 }
 
-/// The calls in a function, without those in functions defined inside it.
+/// The calls in a function, without those in functions and constants defined inside it.
 fn calls_in(file: &File, function: NodeId) -> Vec<NodeId> {
     let tree = &file.tree;
     let mut found = Vec::new();
@@ -1006,7 +1071,7 @@ fn calls_in(file: &File, function: NodeId) -> Vec<NodeId> {
         // The name in a call, a macro or a pattern is not a function that is
         // passed on.
         let name = match tree.kind(id) {
-            Kind::Function { .. } if id != function => continue,
+            Kind::Function { .. } | Kind::Global { .. } if id != function => continue,
             Kind::Call { callee, .. } => {
                 found.push(id);
                 Some(*callee)
@@ -1015,7 +1080,7 @@ fn calls_in(file: &File, function: NodeId) -> Vec<NodeId> {
                 found.push(id);
                 None
             }
-            Kind::Path { .. } if is_function_name(file, id) => {
+            Kind::Path { .. } if is_function_name(file, id) || is_constant(file, id) => {
                 found.push(id);
                 None
             }
@@ -1032,6 +1097,13 @@ fn calls_in(file: &File, function: NodeId) -> Vec<NodeId> {
     }
     found.sort_by_key(|&id| tree.node(id).span);
     found
+}
+
+/// Whether a name looks like a constant or a `static`, such as `MAX_SIZE`.
+fn is_constant(file: &File, id: NodeId) -> bool {
+    let name = file.tree.kind(id).name().map(|name| file.tree.text(name));
+    let is_large = |name: &str| !name.contains(char::is_lowercase);
+    name.is_some_and(is_large) && !file.names.globals(id).is_empty()
 }
 
 /// Whether a name looks like a function. Types and constants start with a
