@@ -59,6 +59,21 @@ fn summary_says_what_was_found() {
     assert_eq!(end, expected);
 }
 
+/// With hundreds of issues, you want to know which rule is loud, and whether it is always
+/// about the same line.
+#[test]
+fn summary_says_how_much_each_rule_found() {
+    let unwraps =
+        "fn a(x: Option<u8>) { x.unwrap(); x.unwrap(); }\nfn b(x: Option<u8>) { x.unwrap(); }\n";
+    let query = "async fn f(Query(p): Query<P>) { sqlx::query(&p.name); }\n";
+    let test = SystemTest::new()
+        .rules("unwrap,sql-injection")
+        .file("src/lib.rs", &format!("{unwraps}{query}"));
+    let stdout = test.scan_with(&["--no-triage"]).stdout;
+    let expected = "3 unwrap issues in 2 places\n1 sql-injection issue in 1 place\n";
+    assert!(stdout.contains(expected), "{stdout}");
+}
+
 /// The part of the SARIF file with the issues.
 fn sarif(test: &SystemTest) -> Value {
     let text = fs::read_to_string(test.out().join("zeroday.sarif")).unwrap();
@@ -231,7 +246,8 @@ fn linked_manifest_is_refused() {
 #[test]
 fn issues_with_one_cause_are_grouped() {
     let queries = |count: usize| {
-        let query = "sqlx::query(&name).execute(&db).await;\n";
+        // In a block of its own, each is an issue.
+        let query = "if p.all { sqlx::query(&name).execute(&db).await; }\n";
         let code = format!(
             "async fn f(Query(p): Query<P>, db: Db) {{
 let name = clean(&p.name);
@@ -261,6 +277,45 @@ fn clean(name: &str) -> String {{ name.trim().to_owned() }}
     let scan = test.scan();
     assert_eq!(scan.manifest()["groups"], json!([]));
     assert!(!scan.stdout.contains("go through"), "{}", scan.stdout);
+}
+
+#[test]
+fn later_places_with_the_same_data_are_in_the_first_issue() {
+    let lines = [
+        "async fn f(Query(p): Query<P>, db: Db) {",
+        "let name = p.name;",
+        "sqlx::query(&name).execute(&db).await;",
+        "sqlx::query(&name).fetch_all(&db).await;",
+        "save(&name, &db).await;",
+        "}",
+        "async fn save(name: &str, db: &Db) {",
+        "sqlx::query(name).execute(db).await;",
+        "}",
+    ];
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/lib.rs", &lines.join("\n"));
+    let scan = test.scan();
+    let [issue] = &scan.issues()[..] else {
+        panic!("{:?}", scan.issues());
+    };
+    assert_eq!(issue["line"], 3);
+    let message = issue["message"].as_str().unwrap();
+    let end = ". The same data also gets to src/lib.rs:4 and 1 more place";
+    assert!(message.ends_with(end), "{message}");
+    let uses = issue["more_uses"].as_array().unwrap().iter();
+    let uses: Vec<_> = uses.map(|step| step["line"].as_u64()).collect();
+    assert_eq!(uses, [Some(4), Some(8)]);
+
+    // A new one makes it a new issue, so that a pull request shows it.
+    let id = issue["id"].clone();
+    test.write(
+        "src/lib.rs",
+        &lines.join("\n").replace("save(&name, &db).await;", ""),
+    );
+    let fewer = test.scan().issues();
+    assert_eq!(fewer.len(), 1);
+    assert_ne!(fewer[0]["id"], id);
 }
 
 /// A comment only counts once it is approved, so a comparison can open issues again.

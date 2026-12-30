@@ -50,7 +50,7 @@ impl Check {
     /// read, for example because of a syntax error.
     #[track_caller]
     pub fn finds(&self, count: usize) {
-        let found = self.run();
+        let (found, problems) = self.look();
         let list: Vec<String> = found
             .iter()
             .map(|f| {
@@ -63,9 +63,13 @@ impl Check {
                 )
             })
             .collect();
+        let why = match problems.is_empty() {
+            true => String::new(),
+            false => format!("\nMaybe this is why:\n  {}", problems.join("\n  ")),
+        };
         assert!(
             found.len() == count,
-            "expected {count} findings, got {}:{}",
+            "expected {count} findings, got {}:{}{why}",
             found.len(),
             list.concat()
         );
@@ -78,28 +82,59 @@ impl Check {
     /// If the rule panics or has bad settings, or if a file cannot be read.
     #[track_caller]
     pub fn run(&self) -> Vec<Finding> {
-        let rule = self.settings();
-        let result =
-            engine::with_big_stacks(|| try_rule(rule, &self.files, |_, _, found, _| found));
-        result.unwrap_or_else(|problem| panic!("{problem}"))
+        self.look().0
     }
 
     /// What a scan would list as a problem of the rule, such as a name in its settings
-    /// that no code here has. Check that this is empty if the rule should find nothing,
-    /// because a typo finds nothing too.
+    /// that no code here has. If it finds nothing by mistake, this can say why.
+    ///
+    /// It also lists what is only missing in this test. So check that it is empty in one
+    /// test with code for everything that the rule names, and not in each. For a rule that
+    /// follows data, there is also [`Check::source_and_sink_problems`].
     ///
     /// # Panics
     ///
     /// Like [`Check::run`].
     #[track_caller]
     pub fn problems(&self) -> Vec<String> {
+        self.look().1
+    }
+
+    /// The names and code in a [`Taint`](zeroday_sdk::Taint) that are not here, but only for
+    /// `source` and `sink`. A mistake there hides bugs. One in `cleaned_by` only leads to
+    /// more findings, so a small test needs no code for it.
+    ///
+    /// ```
+    /// use zeroday::{check, rules::{Adjust, SqlInjection}, sdk::call};
+    ///
+    /// let rule = SqlInjection.with_taint(|_, taint| {
+    ///     let taint = taint.sink(call("crate::db::run").arg(0));
+    ///     taint.cleaned_by(call("crate::db::escape"))
+    /// });
+    /// let check = check(rule).file("src/db.rs", "pub fn run(sql: &str) {}");
+    /// assert!(check.source_and_sink_problems().is_empty());
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Like [`Check::run`].
+    #[track_caller]
+    pub fn source_and_sink_problems(&self) -> Vec<String> {
+        let mut problems = self.problems();
+        problems.retain(|what| what.starts_with("source(") || what.starts_with("sink("));
+        problems
+    }
+
+    /// What the rule finds, and what there is to say about how it is written.
+    #[track_caller]
+    fn look(&self) -> (Vec<Finding>, Vec<String>) {
         let rule = self.settings();
         let result = engine::with_big_stacks(|| {
-            try_rule(rule, &self.files, |rule, _, _, notes| {
+            try_rule(rule, &self.files, |rule, _, found, notes| {
                 let (rule, notes) = (std::slice::from_ref(rule), std::slice::from_ref(notes));
                 let problems = rule_problems(rule, notes).into_iter();
                 let problems = problems.chain(hints(rule, notes));
-                problems.map(|problem| problem.what).collect()
+                (found, problems.map(|problem| problem.what).collect())
             })
         });
         result.unwrap_or_else(|problem| panic!("{problem}"))

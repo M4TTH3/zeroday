@@ -66,7 +66,11 @@ pub fn compare(
     let is_less_checked = problems
         .any(|problem| !known.contains(&without_lines(problem)) && !after.hints.contains(problem));
     let rule_crashed = before.rule_crashed || after.rule_crashed;
-    let problems = before.problems.into_iter().chain(after.problems).collect();
+    // A fix moves lines around, so one that is still there would be listed twice.
+    let remaining: HashSet<_> = after.problems.iter().map(without_lines).collect();
+    let mut problems = before.problems;
+    problems.retain(|problem| !remaining.contains(&without_lines(problem)));
+    let problems = problems.into_iter().chain(after.problems).collect();
     let failure = before.questions.failure.or(after.questions.failure);
     // The bug is not gone if there are only more steps to it now.
     let unlikely = |issues: &[Issue]| -> HashSet<String> {

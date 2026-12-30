@@ -16,6 +16,7 @@ use crate::issue::{Issue, Opinion, give_ids, issues};
 use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
+use crate::same::put_together;
 use crate::seen::{Seen, add_helpers, seen};
 use crate::source::Source;
 
@@ -223,6 +224,9 @@ impl<'s> Version<'s> {
             ..Default::default()
         };
         let mut outcome = engine::run_rules(rules, &sources, flow);
+        // A comment is about one line, so there each place counts by itself.
+        let except = ignore::START;
+        outcome.findings = put_together(&self.loaded.project, outcome.findings, except);
         Found {
             texts: &self.texts,
             loaded: &self.loaded,
@@ -428,6 +432,14 @@ pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
             let id = rule.id;
             problems.push(Problem::anywhere(format!(
                 "rule {id} found too many routes, so some were dropped"
+            )));
+        }
+        if !notes.missed_calls.is_empty() {
+            let id = rule.id;
+            let names = list(notes.missed_calls.iter().cloned().collect());
+            problems.push(Problem::anywhere(format!(
+                "rule {id} could not find every call of functions with these names, because too \
+                 many share them: {names}"
             )));
         }
         if notes.ways_left_out > 0 {

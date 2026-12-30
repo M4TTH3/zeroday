@@ -120,6 +120,7 @@ mod tests {
             wrong_route: None,
             helpers: Vec::new(),
             route: route.collect(),
+            more_uses: Vec::new(),
             evidence: None,
         }
     }

@@ -57,6 +57,9 @@ pub struct Issue {
     pub helpers: Vec<HelperInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub route: Vec<RouteStep>,
+    /// Where the same data does the same harm later. One fix is for all of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_uses: Vec<RouteStep>,
     /// What the AI model gets to see. It is long, so it comes last.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<EvidenceInfo>,
@@ -87,7 +90,8 @@ impl From<&Step> for RouteStep {
 ///
 /// An ID is made from the rule, file, function and code. If a route goes into
 /// another function, the call that leads there and the function around it count
-/// too. If it is a circle, so do the names of all functions or modules in it. The line
+/// too. If it is a circle, so do the names of all functions or modules in it. A new place
+/// that uses the same data also makes it another issue. The line
 /// number is left out, so an issue keeps its ID when code above it changes. Copies of
 /// the same code in one function are numbered, so each gets its own ID.
 ///
@@ -112,6 +116,8 @@ pub fn give_ids(rules: &[Rule], findings: &mut [(usize, Finding)]) -> Vec<String
                 parts.extend([entry.path(), entry.function(), entry.signature()]);
             }
             parts.extend(finding.circle().iter().map(String::as_str));
+            let uses = finding.more_uses().iter();
+            parts.extend(uses.flat_map(|step| [step.path(), step.function(), step.signature()]));
             let copy = copies.entry(hash(&parts)).or_default();
             *copy += 1;
             let hash = hash(&[&parts[..], &[&copy.to_string()]].concat());
@@ -138,7 +144,7 @@ pub fn issues(
         Issue {
             id,
             rule: rule.id,
-            message: finding.message().to_owned(),
+            message: message(&finding),
             why: rule.plugin.why(),
             status: match comment {
                 Some(_) => Status::Ignored,
@@ -156,10 +162,26 @@ pub fn issues(
             function: finding.function().to_owned(),
             code: finding.code().to_owned(),
             route: finding.steps().iter().map(RouteStep::from).collect(),
+            more_uses: finding.more_uses().iter().map(RouteStep::from).collect(),
             evidence: verdict.evidence,
         }
     })
     .collect()
+}
+
+/// What is wrong, with the other places that the same fix is for.
+fn message(finding: &Finding) -> String {
+    let message = finding.message();
+    let Some((first, rest)) = finding.more_uses().split_first() else {
+        return message.to_owned();
+    };
+    let more = match rest.len() {
+        0 => String::new(),
+        1 => " and 1 more place".to_owned(),
+        count => format!(" and {count} more places"),
+    };
+    let (path, line) = (first.path(), first.line());
+    format!("{message}. The same data also gets to {path}:{line}{more}")
 }
 
 /// Whether text has the shape of an ID, such as `unwrap-` and 32 hex digits.

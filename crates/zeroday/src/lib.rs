@@ -26,7 +26,8 @@
 //! 9. `output` writes the results, with the help of `sarif`.
 //!
 //! `scan` does the steps in between for `compare`, once for each version of the code.
-//! `questions` and `fix` try out rules, and are not part of a scan.
+//! `questions` and `fix` try out rules, and `outline` helps to write one. They are not part
+//! of a scan.
 
 mod check;
 mod cli;
@@ -41,12 +42,14 @@ mod ignore;
 mod index;
 mod issue;
 mod load;
+mod outline;
 mod output;
 mod packages;
 mod problem;
 mod questions;
 mod rule;
 pub mod rules;
+mod same;
 mod sample;
 mod sarif;
 mod scan;

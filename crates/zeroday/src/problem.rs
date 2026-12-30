@@ -32,7 +32,8 @@ pub fn unread_parts(file: &File) -> Vec<Problem> {
         .collect()
 }
 
-fn describe(tree: &Tree, unread: &[Unread]) -> Vec<String> {
+/// Says what is unread, with the lines.
+pub fn describe(tree: &Tree, unread: &[Unread]) -> Vec<String> {
     let mut broken: Vec<(usize, usize)> = Vec::new();
     let mut deep = Vec::new();
     let mut other = Vec::new();

@@ -54,6 +54,53 @@ fn rule_needs_both_sides() {
     assert_says(&result, 1, "also reports the fix");
 }
 
+/// Many lines can come before it, so it is where one looks first.
+#[test]
+fn the_answer_comes_last() {
+    let odd = "fn odd() { choose! { a = b => c } }\n";
+    let test = versions(&format!("{BUG}{odd}"), &format!("// Moved.\n{FIX}{odd}"));
+    let result = check(&test, "unwrap", "before", "after");
+    let lines: Vec<&str> = result.stdout.lines().collect();
+    let [warning, fixed, answer] = lines[..] else {
+        panic!("{}", result.stdout);
+    };
+    // Only the line number is different before the fix, so that is no other problem.
+    let expected = "Warning: src/lib.rs could not fully read the macro choose on line 4";
+    assert_eq!(warning, expected);
+    assert!(fixed.starts_with("fixed: src/lib.rs:2 "), "{fixed}");
+    assert_eq!(answer, "The rule finds the bug, and is quiet about the fix");
+}
+
+/// Something that only the old version has is still said.
+#[test]
+fn problems_of_the_old_version_are_listed() {
+    let test = versions(&format!("{BUG}fn b( {{\n"), FIX);
+    let result = check(&test, "unwrap", "before", "after");
+    assert_says(&result, 0, "Warning: src/lib.rs could not read line");
+}
+
+/// These are about how a rule follows data.
+#[test]
+fn a_rule_that_follows_no_data_has_no_warnings_about_it() {
+    let same = (0..20).map(|n| format!("struct S{n}; impl S{n} {{ fn go(&self, a: u8) {{}} }}\n"));
+    let same: String = same.collect();
+    let calls = "async fn page(Query(p): Query<P>) { x.go(p.a); }\n";
+    let test = versions(
+        &format!("{BUG}{calls}{same}"),
+        &format!("{FIX}{calls}{same}"),
+    );
+    let result = check(&test, "unwrap", "before", "after");
+    assert!(!result.stdout.contains("Warning"), "{}", result.stdout);
+    let result = check(
+        &test.rules("sql-injection"),
+        "sql-injection",
+        "before",
+        "after",
+    )
+    .stdout;
+    assert!(result.contains("Warning"), "{result}");
+}
+
 /// A fix that adds a check leaves the reported line as it is. Only the question
 /// can tell the two apart.
 #[test]

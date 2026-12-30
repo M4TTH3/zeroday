@@ -1,5 +1,7 @@
 //! The command line.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,6 +18,7 @@ use crate::files::{self, Folder};
 use crate::git::{self, Commit};
 use crate::group::groups;
 use crate::issue::Issue;
+use crate::outline::outline;
 use crate::output::OutputFolder;
 use crate::problem::{one_line, printable};
 use crate::questions::{self, Tried};
@@ -121,6 +124,12 @@ enum Command {
         #[arg(default_value = ".")]
         folder: PathBuf,
     },
+    /// Show how zeroday reads some code, to see what a rule has to look for.
+    Outline {
+        /// Code such as 'text[..200]', a file, or a line of it such as src/main.rs:12.
+        #[arg(allow_hyphen_values = true)]
+        code: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -198,6 +207,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             after,
             folder,
         } => check_rule(find_rule(rules, &rule)?, &open(&folder)?, &before, &after),
+        Command::Outline { code } => print_outline(&code),
     });
     result.map_or_else(
         |error| {
@@ -255,20 +265,34 @@ fn check_questions(rules: &[Rule]) -> Result<u8> {
     Ok(if is_bad { FAILED } else { 0 })
 }
 
+fn print_outline(code: &str) -> Result<u8> {
+    let outline = engine::with_big_stacks(|| outline(code))?;
+    let warnings = outline
+        .problems
+        .iter()
+        .map(|what| format!("Warning: {what}"));
+    for line in warnings.chain(outline.parts) {
+        // It can be long, so nobody may be reading all of it.
+        let _ = writeln!(io::stdout(), "{}", one_line(&line));
+    }
+    Ok(0)
+}
+
 fn check_rule(rule: Rule, root: &Path, before: &str, after: &str) -> Result<u8> {
     let settings = Settings::read(None, Some(repo_of(root)))?;
     let (old, new) = (Commit::open(root, before)?, Commit::open(root, after)?);
     let result =
         engine::with_big_stacks(|| fix::compare(rule, &old, &new, Some(settings.triage())))?;
+    // The answer has to be at the end, where one looks first.
+    for problem in &result.problems {
+        let line = format!("Warning: {} {}", problem.path, problem.what);
+        println!("{}", one_line(&line));
+    }
     for (what, issues) in [("fixed", &result.gone), ("new", &result.new)] {
         for issue in issues {
             let line = format!("{what}: {}:{} {}", issue.path, issue.line, issue.message);
             println!("{}", one_line(&line));
         }
-    }
-    for problem in &result.problems {
-        let line = format!("Warning: {} {}", problem.path, problem.what);
-        println!("{}", one_line(&line));
     }
     if result.rule_crashed {
         bail!("the rule crashed");
@@ -368,6 +392,36 @@ fn an_index_can_help(issue: &Issue) -> bool {
 /// The groups to print. The manifest has more.
 const MAX_GROUPS: usize = 3;
 
+/// The rules to print, those with the most issues first.
+const MAX_RULES: usize = 10;
+
+/// Says how many issues each rule has, and on how many lines, for a list of rules with the
+/// place of each issue. A rule with many issues in few places is often wrong about one
+/// function.
+fn by_rule<'a>(issues: impl Iterator<Item = (&'a str, (&'a str, usize))>) -> Vec<String> {
+    let mut rules: BTreeMap<&str, Vec<(&str, usize)>> = BTreeMap::new();
+    for (rule, place) in issues {
+        rules.entry(rule).or_default().push(place);
+    }
+    let mut rules: Vec<_> = rules.into_iter().collect();
+    rules.sort_by_key(|(_, places)| Reverse(places.len()));
+    let more = rules.split_off(MAX_RULES.min(rules.len()));
+    let mut lines: Vec<String> = rules
+        .into_iter()
+        .map(|(rule, places)| {
+            let issues = count(places.len(), &format!("{rule} issue"));
+            let places = places.into_iter().collect::<BTreeSet<_>>();
+            format!("{issues} in {}", count(places.len(), "place"))
+        })
+        .collect();
+    if !more.is_empty() {
+        let issues = more.iter().map(|(_, places)| places.len()).sum();
+        let (issues, rules) = (count(issues, "issue"), count(more.len(), "other rule"));
+        lines.push(format!("{issues} from {rules}"));
+    }
+    lines
+}
+
 fn print_summary(
     to: &mut impl Write,
     report: &Report,
@@ -392,6 +446,13 @@ fn print_summary(
     if let (Some(new), Some(commit)) = (&report.new_since, new_since) {
         let issues = count(new.issues, "issue");
         writeln!(to, "  {issues} new since {}", one_line(commit))?;
+    }
+    // For one issue, it would only repeat what is above it.
+    if report.issues.len() > 1 {
+        let issues = report.issues.iter();
+        for line in by_rule(issues.map(|i| (i.rule, (&*i.path, i.line)))) {
+            writeln!(to, "{line}")?;
+        }
     }
     for group in report.groups.iter().take(MAX_GROUPS) {
         let place = format!("{}:{}", group.path, group.line);
@@ -487,6 +548,21 @@ mod tests {
         assert_eq!(price(None), "");
         assert_eq!(price(Some(0.000_006)), " for less than $0.0001");
         assert_eq!(price(Some(0.01234)), " for $0.0123");
+    }
+
+    #[test]
+    fn only_the_loudest_rules_are_listed() {
+        let names: Vec<String> = (0..12).map(|n| format!("r{n}")).collect();
+        // The first rule has 12 issues, and the last one has 1.
+        let issues = names.iter().enumerate();
+        let issues = issues.flat_map(|(n, rule)| vec![(&**rule, ("a.rs", n)); 12 - n]);
+        let lines = by_rule(issues);
+        assert_eq!(lines.len(), 11);
+        assert_eq!(lines[0], "12 r0 issues in 1 place");
+        assert_eq!(
+            lines[9..],
+            ["3 r9 issues in 1 place", "3 issues from 2 other rules"]
+        );
     }
 
     #[test]

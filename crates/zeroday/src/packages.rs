@@ -118,9 +118,16 @@ impl Manifest {
 
     /// Everything this package depends on. Later ones replace earlier ones.
     fn dependencies(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.dependencies_in(&["dev-dependencies", "build-dependencies", "dependencies"])
+    }
+
+    /// The same, but only for some tables.
+    fn dependencies_in(
+        &self,
+        kinds: &'static [&'static str],
+    ) -> impl Iterator<Item = (&String, &Value)> + use<'_> {
         let targets = self.table.get("target").and_then(Value::as_table);
-        let kinds = ["dev-dependencies", "build-dependencies", "dependencies"];
-        kinds.into_iter().flat_map(move |kind| {
+        kinds.iter().copied().flat_map(move |kind| {
             let targets = targets.into_iter().flat_map(Table::values);
             let special = targets.filter_map(move |target| target.get(kind));
             let all = special.chain(self.table.get(kind));
@@ -134,6 +141,9 @@ struct Manifests<'a> {
     all: &'a [Manifest],
     /// The full name of the package in each folder.
     names: HashMap<&'a str, String>,
+    /// The folders of packages with real code. That is also one in `tests`, if real code
+    /// needs it.
+    real: HashSet<String>,
 }
 
 /// Where a dependency leads.
@@ -151,6 +161,7 @@ impl<'a> Manifests<'a> {
         let mut manifests = Manifests {
             all,
             names: HashMap::new(),
+            real: HashSet::new(),
         };
         // A package here can have the same name as one from somewhere else. They
         // are not the same, so ours gets another name.
@@ -175,7 +186,33 @@ impl<'a> Manifests<'a> {
             };
             manifests.names.insert(&manifest.folder, name);
         }
+        manifests.real = manifests.real();
         manifests
+    }
+
+    fn real(&self) -> HashSet<String> {
+        /// With `fuzz`, which `cargo fuzz` makes.
+        const TEST_FOLDERS: [&str; 4] = ["tests", "benches", "examples", "fuzz"];
+
+        let is_test = |folder: &str| folder.split('/').any(|part| TEST_FOLDERS.contains(&part));
+        let by_folder: HashMap<&str, &Manifest> =
+            self.all.iter().map(|one| (&*one.folder, one)).collect();
+        let folders = self.all.iter().map(|one| one.folder.clone());
+        let mut todo: Vec<String> = folders.filter(|folder| !is_test(folder)).collect();
+        let mut real = HashSet::new();
+        while let Some(folder) = todo.pop() {
+            if let Some(manifest) = by_folder.get(&*folder) {
+                let needed = manifest.dependencies_in(&["build-dependencies", "dependencies"]);
+                todo.extend(needed.filter_map(
+                    |(key, value)| match self.source(manifest, key, value) {
+                        Source::Folder(folder) if !real.contains(&folder) => Some(folder),
+                        _ => None,
+                    },
+                ));
+            }
+            real.insert(folder);
+        }
+        real
     }
 
     fn package(&self, manifest: &Manifest) -> Option<Package> {
@@ -209,6 +246,7 @@ impl<'a> Manifests<'a> {
             published_as: manifest.published_as()?,
             needs_unknown,
             starts: manifest.starts(),
+            is_test: !self.real.contains(&manifest.folder),
         })
     }
 
@@ -283,6 +321,34 @@ mod tests {
             names.collect::<Vec<_>>(),
             [("a", "my_app"), ("b", "core_b")]
         );
+    }
+
+    #[test]
+    fn a_package_can_be_only_for_tests() {
+        let uses = |name: &str, kind: &str, path: &str| {
+            format!("[package]\nname = \"{name}\"\n[{kind}]\nx = {{ path = \"{path}\" }}")
+        };
+        let app = uses("app", "dependencies", "tests/needed");
+        let needed = uses("needed", "build-dependencies", "../needed_too");
+        let server = uses("server", "dependencies", "../helper");
+        let dev = uses("dev", "dev-dependencies", "tests/server");
+        let found = found(&[
+            ("Cargo.toml", &app),
+            ("dev/Cargo.toml", &dev),
+            ("tests/needed/Cargo.toml", &needed),
+            (
+                "tests/needed_too/Cargo.toml",
+                "[package]\nname = \"needed-too\"",
+            ),
+            ("tests/server/Cargo.toml", &server),
+            ("tests/helper/Cargo.toml", "[package]\nname = \"helper\""),
+            ("fuzz/Cargo.toml", "[package]\nname = \"app-fuzz\""),
+            ("latests/Cargo.toml", "[package]\nname = \"latests\""),
+        ]);
+        let tests = found.packages.iter().filter(|package| package.is_test);
+        let mut tests: Vec<&str> = tests.map(|package| &*package.name).collect();
+        tests.sort_unstable();
+        assert_eq!(tests, ["app_fuzz", "helper", "server"]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! System tests. Each one runs the whole program on a small repo.
 #![cfg(unix)]
 
+mod built_in;
 mod compare;
 mod exit_code;
 mod fake_jev;
@@ -12,6 +13,7 @@ mod hostile;
 mod ids;
 mod ignore;
 mod index;
+mod outline;
 mod output;
 mod questions;
 mod real_bugs;

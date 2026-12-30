@@ -13,7 +13,7 @@ use zeroday_sdk::{Finding, Sources};
 use crate::problem::{Problem, list};
 use crate::rule::Rule;
 
-const START: &str = "zeroday:";
+pub const START: &str = "zeroday:";
 
 /// A comment for one rule.
 struct Comment {
