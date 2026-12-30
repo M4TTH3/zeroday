@@ -368,6 +368,21 @@ fn a_type_can_have_thousands_of_fields() {
     support::none_are_found(&[&code]);
 }
 
+/// Every part once had the full name of its case, and this took 2 GB.
+#[test]
+fn a_case_can_have_a_long_name_and_many_parts() {
+    let code = |read| {
+        let name = "C".repeat(900);
+        let parts = "T, ".repeat(50_000);
+        format!(
+            "enum E {{ {name}({parts}), D(T, T) }}
+            f {{ let e = E::D(p.name, x()); if let E::D(a, b) = e {{ sqlx::query(&{read}); }} }}"
+        )
+    };
+    all_are_found(&[&code("a")]);
+    none_are_found(&[&code("b")]);
+}
+
 /// Each leaves out another field, so no two have the same ones in common.
 #[test]
 fn many_types_can_have_almost_the_same_fields() {

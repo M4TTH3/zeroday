@@ -279,6 +279,35 @@ impl Tree {
         })
     }
 
+    /// What the code around `inside` asks of a type parameter, such as `Into<String>`
+    /// for the `T` in `fn f<T: Into<String>>(name: T)`. That can also be the `impl`.
+    /// `None` if there is too much to look at.
+    pub fn bounds(&self, inside: NodeId, parameter: &str) -> Option<Vec<NodeId>> {
+        /// How much code there can be in all the `where` clauses. Real ones are far
+        /// shorter.
+        const MAX_NODES: usize = 2_000;
+
+        let text = |id: NodeId| self.text(self.node(id).span);
+        let has_it = |&id: &NodeId| {
+            let mut names = self.generics(id).iter();
+            names.any(|&name| self.text(name) == parameter)
+        };
+        let extra = self.around(inside).filter(has_it);
+        let extra = extra.flat_map(|id| self.extra(id)).copied();
+        // Both `<T: A>` and `where T: A` have a node with `T` and what it needs.
+        let is_about = |&id: &NodeId| {
+            let mut first = None;
+            self.each_child(id, &mut |child| {
+                first.get_or_insert(child);
+            });
+            matches!(self.kind(id), Kind::Other { .. })
+                && first.is_some_and(|id| text(id) == parameter)
+        };
+        let mut nodes = extra.flat_map(|id| self.inside(id));
+        let found = nodes.by_ref().take(MAX_NODES).filter(is_about).collect();
+        nodes.next().is_none().then_some(found)
+    }
+
     /// The first byte of each line.
     pub fn line_starts(&self) -> &[u32] {
         &self.line_starts

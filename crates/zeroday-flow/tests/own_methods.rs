@@ -140,6 +140,79 @@ fn builders_that_a_macro_makes() {
     ]);
 }
 
+/// `build` gives a `User` again, and its methods are not from the macro.
+#[test]
+fn what_a_made_up_builder_builds_is_yours() {
+    let user = "#[derive(Builder)] struct User { q: S } impl User { fn find(&self, q: &str) { sqlx::query(q); } }";
+    all_are_found(&[
+        &format!("{user} f {{ let u = User::builder().q(x()).build(); u.find(&p.name); }}"),
+        &format!("{user} f {{ let u = User::builder().q(x()).build()?; u.find(&p.name); }}"),
+        // This one is not a builder.
+        &format!("{user} f {{ let u = User::rebuilder(); u.find(&p.name); }}"),
+        // The project adds a method to the builder.
+        &format!(
+            "{user} impl UserBuilder {{ fn run(self, q: &str) {{ sqlx::query(q); }} }}
+            f {{ User::builder().run(&p.name); }}"
+        ),
+    ]);
+}
+
+/// `call` and `oneshot` are from tower, but only in an `impl Service`.
+#[test]
+fn own_methods_with_the_names_of_a_server() {
+    let names = [
+        "call",
+        "into_temp_path",
+        "oneshot",
+        "serve_connection",
+        "service_fn",
+    ];
+    for name in names {
+        let run = format!("fn {name}(&self, q: &str) {{ sqlx::query(q); }}");
+        all_are_found(&[
+            &format!("struct Job; impl Job {{ {run} }} f {{ let j = x(); j.{name}(&p.name); }}"),
+            &format!(
+                "trait Run {{ fn {name}(&self, q: &str); }} struct Job; impl Run for Job {{ {run} }}
+                fn go<T: Run>(t: &T, q: &str) {{ t.{name}(q); }} f {{ go(&Job, &p.name); }}"
+            ),
+        ]);
+        let service = format!(
+            "struct Job; impl tower::Service<S> for Job {{ {run} }} f {{ let j = x(); j.{name}(&p.name); }}"
+        );
+        // One of your own does not change that.
+        let other = format!("struct Other; impl Other {{ fn {name}(&self, q: &str) {{}} }}");
+        none_are_found(&[&service, &format!("{service} {other}")]);
+    }
+}
+
+/// A field can have any function in it.
+#[test]
+fn a_field_with_the_name_of_a_known_function() {
+    for name in ["call", "len"] {
+        all_are_found(&[&format!(
+            "struct S {{ {name}: fn(S) -> S }} f {{ let s = x(); let y = (s.{name})(p.name); sqlx::query(&y); }}"
+        )]);
+    }
+}
+
+/// `PgPool` is another name for `Pool<Postgres>`, and `Db` is one of the project.
+#[test]
+fn types_with_two_names_have_the_same_methods() {
+    let with = |start: &str, ty: &str| {
+        format!(
+            "{start} trait Run {{ fn run(&self, q: &str); }}
+            impl Run for {ty} {{ fn run(&self, q: &str) {{ sqlx::query(q); }} }}
+            f {{ let pool = sqlx::PgPool::connect(U).await?; pool.run(&p.name); }}"
+        )
+    };
+    all_are_found(&[
+        &with("", "sqlx::Pool<sqlx::Postgres>"),
+        &with("type Db = sqlx::PgPool;", "Db"),
+        &with("type Db = sqlx::Pool<sqlx::Postgres>;", "Db"),
+    ]);
+    none_are_found(&[&with("", "sqlx::PgConnection")]);
+}
+
 #[test]
 fn names_that_too_many_functions_have_are_listed() {
     let types = |count: usize| -> String {
@@ -174,5 +247,102 @@ fn a_guess_has_the_right_number_of_arguments() {
     all_are_found(&[
         &format!("{run} f {{ x.run(&p.name); }}"),
         &format!("{run} f {{ x.run(&p.name, #[cfg(a)] 1); }}"),
+    ]);
+}
+
+/// A number is safe, but only if it surely is one.
+#[test]
+fn a_type_has_to_be_sure() {
+    let form = |result: &str| {
+        format!(
+            "struct Form {{ t: S }} impl Form {{ fn get<T>(&self) -> Option<{result}> {{ self.t }} }}
+            f {{ let f = Form {{ t: p.name }}; let x = f.get::<i64>()?; sqlx::query(&x); }}"
+        )
+    };
+    let ways = |start: &str| {
+        format!(
+            "f {{ let x = match 0 {{ {start} 1 => 5 as i64, _ => p.name }}; sqlx::query(&x); }}"
+        )
+    };
+    all_are_found(&[&form("String"), &ways("#[cfg(windows)]")]);
+    none_are_found(&[&form("i64"), &ways("")]);
+}
+
+/// The search for a type stops after some steps, and once still went over all ways.
+#[test]
+fn a_match_can_have_thousands_of_ways() {
+    let ways: String = (0..20_000).map(|n| format!("{n} => go(), ")).collect();
+    let uses = "m.a(); ".repeat(20_000);
+    let start = std::time::Instant::now();
+    none_are_found(&[&format!("f {{ let m = match 0 {{ {ways} }}; {uses} }}")]);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// All code for a trait of the project is there, so nobody has to guess what it does.
+#[test]
+fn methods_of_a_trait_are_read() {
+    let own = "trait W { fn run(&self, a: String) -> String; } struct A; struct B;
+        impl W for A { fn run(&self, a: String) -> String { x() } }";
+    let ways = [
+        "fn go(w: &dyn W, a: String) { sqlx::query(&w.run(a)); }",
+        "fn go(w: impl W, a: String) { sqlx::query(&w.run(a)); }",
+        "fn go<T: W>(w: T, a: String) { sqlx::query(&w.run(a)); }",
+        "fn go<T: Clone + W>(w: Arc<T>, a: String) { sqlx::query(&w.run(a)); }",
+        "fn go<T>(w: &T, a: String) where T: W + Send { sqlx::query(&w.run(a)); }",
+        "struct S<T> { w: T } impl<T: W> S<T> { fn go(&self, a: String) { sqlx::query(&self.w.run(a)); } }
+         fn go(w: S<A>, a: String) { w.go(a); }",
+    ];
+    let with = |more: &str, way: &str| format!("{own} {more} {way} f {{ go(w(), p.name); }}");
+    let bad = "fn run(&self, a: String) -> String { a }";
+    let read = ways.map(|way| {
+        with(
+            &format!("impl W for B {{ {} }}", bad.replace("{ a }", "{ x() }")),
+            way,
+        )
+    });
+    none_are_found(&read.each_ref().map(String::as_str));
+    for more in [
+        format!("impl W for B {{ {bad} }}"),
+        format!("impl W for [u8] {{ {bad} }}"),
+        format!("impl<T: Z> W for T {{ {bad} }}"),
+        format!("macro_rules! m {{ ($t:ty) => {{ impl W for $t {{ {bad} }} }} }} m!(B);"),
+    ] {
+        let found = ways.map(|way| with(&more, way));
+        all_are_found(&found.each_ref().map(String::as_str));
+    }
+    all_are_found(&[
+        // What a macro writes is not there, and neither is a method without any code.
+        &with("#[derive(W)] struct C;", ways[2]),
+        &with("#[cfg_attr(unix, derive(W))] struct C;", ways[2]),
+        &with("#[lib::plugin(W)] struct C;", ways[2]),
+        &with("struct C; lib::implement!(C, W);", ways[2]),
+        &with("struct C; impl W for C { lib::methods!(); }", ways[2]),
+        &with(
+            "macro_rules! m { ($t:ident) => { impl $t for B { fn run(&self, a: String) -> String { a } } } } m!(W);",
+            ways[2],
+        ),
+        "trait W { fn run(&self, a: String) -> String; }
+         fn go<T: W>(w: T, a: String) { sqlx::query(&w.run(a)); } f { go(w(), p.name); }",
+        // It can be the one of `Other`.
+        "trait W { fn walk(&self); } fn go<T: W + Other>(w: T, a: String) { sqlx::query(&w.run(a)); }
+         f { go(w(), p.name); }",
+    ]);
+    // Nobody can follow that many, and the last one gives it back.
+    let more = |body: &str, number: u8| {
+        format!(
+            "struct C{number}; impl W for C{number} {{ fn run(&self, a: String) -> String {{ {body} }} }} "
+        )
+    };
+    let more: String = (0..20)
+        .map(|n| more("x()", n))
+        .chain([more("a", 20)])
+        .collect();
+    all_are_found(&[&with(&more, ways[2])]);
+    // An error is a message about a field that is safe.
+    none_are_found(&[
+        "trait W { fn run(self) -> Result<(), E>; } struct A { b: String, n: u32 }
+        impl W for A { fn run(self) -> Result<(), E> { Err(E::Bad(self.n)) } }
+        fn go<T: W>(w: T) { if let Err(e) = w.run() { sqlx::query(&e); } }
+        f { go(A { b: p.name, n: 1 }); }",
     ]);
 }

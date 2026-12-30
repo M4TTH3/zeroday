@@ -380,6 +380,61 @@ fn a_route_is_not_empty() {
     Route::new([]);
 }
 
+/// Reports where each method call leads to.
+struct Leads;
+
+impl Plugin for Leads {
+    fn id(&self) -> &'static str {
+        "leads"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        for call in cx.find(|code| matches!(code.kind(), Kind::MethodCall { .. })) {
+            let lines = call.targets().into_iter().map(|target| target.line());
+            out.report(call, format!("{:?}", lines.collect::<Vec<_>>()));
+        }
+    }
+}
+
+/// Everything in such a file has two names.
+#[test]
+fn a_file_in_two_programs_leads_to_the_same_functions() {
+    let backend = "pub trait Backend {\n fn verify(&self) {} }";
+    let bun = "use crate::backend::Backend;
+        #[derive(Default)] pub struct Bun;
+        impl Backend for Bun {}
+        impl Bun { fn own(&self) { self.verify(); } }
+        fn f() { Bun::default().own(); Bun::default().verify(); }";
+    let modules = "mod backend; mod bun;";
+    let mise = "[package]\nname = 'mise'\n";
+    let named = format!("{mise}[[bin]]\nname = 'mise'\npath = 'src/main.rs'");
+    let twice = format!("{named}\n[[bin]]\nname = 'other'\npath = 'src/main.rs'");
+    let library = format!("{mise}[lib]\npath = 'src/lib.rs'");
+    let mut wrong = Vec::new();
+    for (manifest, starts) in [
+        (mise, &["src/main.rs"][..]),
+        (&named, &["src/main.rs"]),
+        (&twice, &["src/main.rs"]),
+        (&library, &["src/lib.rs"]),
+        (mise, &["src/lib.rs", "src/main.rs"]),
+    ] {
+        let check = check(Leads).file("Cargo.toml", manifest);
+        let check = check
+            .file("src/backend.rs", backend)
+            .file("src/bun.rs", bun);
+        let all = starts
+            .iter()
+            .fold(check, |all, start| all.file(start, modules));
+        let found = all.run();
+        let found: Vec<&str> = found.iter().map(Finding::message).collect();
+        // `self.verify()`, `own()` and the other `verify()`.
+        if found != ["[2]", "[4]", "[2]"] {
+            wrong.push(format!("{starts:?} {manifest}\n{found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 #[test]
 fn the_shortest_way_is_shown() {
     let code = "fn a() { b(); d(); } fn b() { c(); } fn c() { d(); } fn d() { x.save(); }";
@@ -420,6 +475,27 @@ fn a_question_cannot_have_a_name_of_our_own() {
         let finding = out.report(cx.functions()[0], "");
         finding.dismiss_if_no("reads_1", "Is it safe?");
     });
+}
+
+#[test]
+fn a_range_knows_its_ends() {
+    let ends = |code: &str| {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            for code in cx.find(|code| code.range_ends().is_some()) {
+                let (start, end) = code.range_ends().unwrap();
+                let text = |end: Option<Code>| end.map_or("-", Code::text).to_owned();
+                out.report(code, format!("{} {}", text(start), text(end)));
+            }
+        };
+        let findings = run(&[("src/lib.rs", code)], rule);
+        let messages = findings.iter().map(|f| f.message().to_owned());
+        messages.collect::<Vec<_>>()
+    };
+    let code = "fn f() { t[..200]; t[200..]; t[..=n]; t[1..*n]; t[..]; t[1]; }";
+    assert_eq!(ends(code), ["- 200", "200 -", "- n", "1 *n", "- -"]);
+    let patterns = "fn f() { match n { ..=3 => 1, 5..=6 => 2, 7.. => 3, 4 => 5 } }";
+    assert_eq!(ends(patterns), ["- 3", "5 6", "7 -"]);
+    assert_eq!(ends("fn f() { m!(a, t[..=3]) }"), ["- 3"]);
 }
 
 #[test]

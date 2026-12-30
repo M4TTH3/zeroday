@@ -20,6 +20,8 @@ pub enum Effect {
     First,
     /// The first two, which are `x` and `a` in `x.name(a, b)`.
     FirstTwo,
+    /// What was in the first one before. The others are in there now.
+    Old,
     /// What its closure gives back.
     Closure,
     /// The same, or its second argument, which is the `other` in `x.map_or(other, f)`.
@@ -275,6 +277,35 @@ pub fn answers(ty: &str, method: &str) -> bool {
 pub fn gives_a_number(method: &str) -> bool {
     let ty = method.strip_prefix("as_");
     ty.is_some_and(|ty| cannot_hold_text(ty) && ty.starts_with(|c: char| c.is_ascii_lowercase()))
+}
+
+/// Whether a name in [`function`] is only known from servers and a few libraries. Your own
+/// method can well have the same one.
+pub fn is_a_name_of_servers(method: &str) -> bool {
+    matches!(
+        method,
+        "call"
+            | "into_temp_path"
+            | "make_service_fn"
+            | "oneshot"
+            | "serve_connection"
+            | "serve_connection_with_upgrades"
+            | "service_fn"
+    )
+}
+
+/// Whether a function keeps its last argument, and gives back what was there before. That is
+/// so for `map.insert(key, new)`, and for `replace(&mut old, new)` but not for
+/// `text.replace(from, to)`. `count` is how many arguments there are, with the `map`.
+pub fn gives_the_old_one(name: &str, count: usize) -> bool {
+    matches!((name, count), ("replace", 2) | ("insert", 3))
+}
+
+/// Whether a function moves whole values, by its full name. All fields stay the same.
+pub fn moves_a_value(function: &str) -> bool {
+    let name = function.strip_prefix("std::mem::");
+    let name = name.or_else(|| function.strip_prefix("core::mem::"));
+    matches!(name, Some("replace" | "swap" | "take"))
 }
 
 /// Methods that do something else on other types. `map.get(key)` gives something
@@ -743,7 +774,8 @@ pub fn is_a_view(method: &str) -> bool {
 
 /// Functions of one or more types or modules that do harm with untrusted data.
 pub struct Sinks {
-    /// Those with the same kind are dangerous for the same reason.
+    /// Those with the same kind are dangerous for the same reason. With `path`, a file or
+    /// folder is only read, and with `path-write` it can also change.
     pub kind: &'static str,
     pub owners: &'static [&'static str],
     pub names: &'static [&'static str],
@@ -813,10 +845,13 @@ pub const SINKS: &[Sinks] = &[
             "libsql::Transaction",
             "rusqlite::Connection",
             "rusqlite::Transaction",
+            "turso::Connection",
+            "turso::transaction::Transaction",
         ],
         names: &[
             "execute",
             "execute_batch",
+            "execute_transactional_batch",
             "prepare",
             "prepare_cached",
             "prepare_with_flags",
@@ -826,7 +861,7 @@ pub const SINKS: &[Sinks] = &[
             "query_row_and_then",
         ],
         args: &[0],
-        used_by: &["duckdb", "libsql", "sqlite"],
+        used_by: &["duckdb", "libsql", "sqlite", "turso"],
     },
     Sinks {
         kind: "sql",
@@ -925,23 +960,292 @@ pub const SINKS: &[Sinks] = &[
         used_by: &["sea_orm"],
     },
     Sinks {
-        kind: "path",
-        owners: &["async_std::fs", "fs_err", "std::fs", "tokio::fs"],
+        kind: "sql",
+        owners: &["tiberius::Client"],
+        names: &["execute", "query", "simple_query"],
+        args: &[0],
+        used_by: &["tiberius"],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["tiberius::Query"],
+        names: &["new"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "scylla::LegacySession",
+            "scylla::Session",
+            "scylla::client::session::Session",
+            "scylla::transport::session::Session",
+        ],
         names: &[
-            "create_dir",
-            "create_dir_all",
+            "prepare",
+            "query",
+            "query_iter",
+            "query_paged",
+            "query_single_page",
+            "query_unpaged",
+        ],
+        args: &[0],
+        used_by: &["scylla"],
+    },
+    // Those of a `Session` get a statement that is prepared.
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "scylla::CachingSession",
+            "scylla::client::caching_session::CachingSession",
+        ],
+        names: &[
+            "add_prepared_statement",
+            "execute",
+            "execute_iter",
+            "execute_single_page",
+            "execute_unpaged",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["scylla::batch::Batch", "scylla::statement::batch::Batch"],
+        names: &["append_statement"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["cdrs_tokio::cluster::session::Session"],
+        names: &[
+            "prepare",
+            "prepare_raw",
+            "query",
+            "query_with_params",
+            "query_with_values",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["clickhouse::Client"],
+        names: &["insert_native", "query", "query_raw"],
+        args: &[0],
+        used_by: &["clickhouse"],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["clickhouse_rs::ClientHandle", "klickhouse::Client"],
+        names: &[
+            "execute",
+            "insert_native",
+            "insert_native_block",
+            "query",
+            "query_collect",
+            "query_one",
+            "query_opt",
+            "query_raw",
+        ],
+        args: &[0],
+        used_by: &["clickhouse_rs", "klickhouse"],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["odbc_api::Connection", "odbc_api::Preallocated"],
+        names: &[
+            "execute",
+            "execute_polling",
+            "into_cursor",
+            "into_prepared",
+            "prepare",
+        ],
+        args: &[0],
+        used_by: &["odbc_api"],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["oracle::Connection"],
+        names: &[
+            "batch",
+            "execute",
+            "execute_named",
+            "query",
+            "query_as",
+            "query_as_named",
+            "query_named",
+            "query_row",
+            "query_row_as",
+            "query_row_as_named",
+            "query_row_named",
+            "statement",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["sqlite::Connection"],
+        names: &["execute", "iterate", "prepare"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "rbatis::RBatis",
+            "rbatis::RBatisConnExecutor",
+            "rbatis::RBatisTxExecutor",
+            "rbatis::RBatisTxExecutorGuard",
+            "rbatis::executor::RBatisConnExecutor",
+            "rbatis::executor::RBatisTxExecutor",
+            "rbatis::executor::RBatisTxExecutorGuard",
+        ],
+        names: &["exec", "exec_decode", "query", "query_decode"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["neo4rs"],
+        names: &["query"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "gcp_bigquery_client::model::query_request::QueryRequest",
+            "neo4rs::Query",
+        ],
+        names: &["new"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "surrealdb::Surreal",
+            "surrealdb::method::Query",
+            "surrealdb::method::Transaction",
+        ],
+        names: &["query"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "datafusion::execution::context::SessionContext",
+            "datafusion::prelude::SessionContext",
+        ],
+        names: &["sql", "sql_with_options"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["polars::sql", "polars_sql"],
+        names: &["sql_expr"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &["polars::sql::SQLContext", "polars_sql::SQLContext"],
+        names: &["execute"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "snowflake_api::SnowflakeApi",
+            "worker::D1Database",
+            "worker::D1DatabaseSession",
+            "worker::SqlStorage",
+        ],
+        names: &["exec", "exec_json", "exec_raw", "prepare"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "spin_sdk::mysql::Connection",
+            "spin_sdk::pg3::Connection",
+            "spin_sdk::pg4::Connection",
+            "spin_sdk::pg::Connection",
+            "spin_sdk::sqlite3::Connection",
+            "spin_sdk::sqlite::Connection",
+        ],
+        names: &["execute", "query"],
+        args: &[0],
+        used_by: &[],
+    },
+    // A text in a query that is built.
+    Sinks {
+        kind: "sql",
+        owners: &[
+            "sea_orm::entity::prelude::Expr",
+            "sea_orm::prelude::Expr",
+            "sea_query::Expr",
+            "sea_query::SimpleExpr",
+        ],
+        names: &[
+            "Custom",
+            "cust",
+            "cust_with_expr",
+            "cust_with_exprs",
+            "cust_with_values",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "async_fs",
+            "async_std::fs",
+            "fs_err",
+            "fs_err::tokio",
+            "smol::fs",
+            "std::fs",
+            "tokio::fs",
+        ],
+        names: &[
             "exists",
             "metadata",
             "read",
             "read_dir",
             "read_link",
             "read_to_string",
+            "symlink_metadata",
+            "try_exists",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "async_fs",
+            "async_std::fs",
+            "fs_err",
+            "fs_err::tokio",
+            "smol::fs",
+            "std::fs",
+            "tokio::fs",
+        ],
+        names: &[
+            "create_dir",
+            "create_dir_all",
             "remove_dir",
             "remove_dir_all",
             "remove_file",
             "set_permissions",
-            "symlink_metadata",
-            "try_exists",
             "write",
         ],
         args: &[0],
@@ -950,15 +1254,50 @@ pub const SINKS: &[Sinks] = &[
     Sinks {
         kind: "path",
         owners: &[
+            "async_fs",
             "async_std::fs",
             "fs_err",
+            "fs_err::tokio",
+            "smol::fs",
+            "std::fs",
+            "tokio::fs",
+        ],
+        names: &["copy"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "async_fs",
+            "async_std::fs",
+            "fs_err",
+            "fs_err::tokio",
+            "smol::fs",
+            "std::fs",
+            "tokio::fs",
+        ],
+        names: &["copy"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "async_fs",
+            "async_fs::unix",
+            "async_fs::windows",
+            "async_std::fs",
+            "fs_err",
+            "fs_err::os::unix::fs",
+            "fs_err::tokio",
+            "smol::fs",
             "std::fs",
             "std::os::unix::fs",
             "std::os::windows::fs",
             "tokio::fs",
         ],
         names: &[
-            "copy",
             "hard_link",
             "rename",
             "soft_link",
@@ -972,31 +1311,71 @@ pub const SINKS: &[Sinks] = &[
     Sinks {
         kind: "path",
         owners: &[
+            "async_fs::File",
             "async_std::fs::File",
-            "async_std::fs::OpenOptions",
             "fs_err::File",
-            "fs_err::OpenOptions",
-            "std::fs::DirBuilder",
+            "fs_err::tokio::File",
+            "smol::fs::File",
             "std::fs::File",
-            "std::fs::OpenOptions",
-            "tokio::fs::DirBuilder",
             "tokio::fs::File",
+        ],
+        names: &["open", "open_buffered"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "async_fs::File",
+            "async_std::fs::File",
+            "fs_err::File",
+            "fs_err::tokio::File",
+            "smol::fs::File",
+            "std::fs::File",
+            "tokio::fs::File",
+        ],
+        names: &["create", "create_buffered", "create_new"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "async_fs::DirBuilder",
+            "async_std::fs::DirBuilder",
+            "fs_err::tokio::DirBuilder",
+            "smol::fs::DirBuilder",
+            "std::fs::DirBuilder",
+            "tokio::fs::DirBuilder",
+        ],
+        names: &["create"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "async_fs::OpenOptions",
+            "async_std::fs::OpenOptions",
+            "fs_err::OpenOptions",
+            "fs_err::tokio::OpenOptions",
+            "smol::fs::OpenOptions",
+            "std::fs::OpenOptions",
             "tokio::fs::OpenOptions",
         ],
-        names: &[
-            "create",
-            "create_buffered",
-            "create_new",
-            "open",
-            "open_buffered",
-        ],
+        names: &["open"],
         args: &[0],
         used_by: &[],
     },
     Sinks {
         kind: "path",
-        owners: &["actix_files::NamedFile", "rocket::fs::NamedFile"],
-        names: &["open", "open_async"],
+        owners: &[
+            "actix_files::NamedFile",
+            "rocket::fs::NamedFile",
+            "salvo::fs::NamedFile",
+            "salvo_core::fs::NamedFile",
+        ],
+        names: &["builder", "open", "open_async"],
         args: &[0],
         used_by: &[],
     },
@@ -1006,8 +1385,451 @@ pub const SINKS: &[Sinks] = &[
             "tower_http::services::ServeDir",
             "tower_http::services::ServeFile",
         ],
+        names: &["new", "new_with_mime"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["actix_files::Files"],
+        names: &["new"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "gotham::handler::DirHandler",
+            "gotham::handler::FileHandler",
+            "gotham::handler::FileOptions",
+            "gotham::handler::assets::DirHandler",
+            "gotham::handler::assets::FileHandler",
+            "gotham::handler::assets::FileOptions",
+            "poem::endpoint::StaticFileEndpoint",
+            "poem::endpoint::StaticFilesEndpoint",
+            "rocket::fs::FileServer",
+            "salvo::serve_static::StaticDir",
+            "salvo::serve_static::StaticFile",
+            "salvo_serve_static::StaticDir",
+            "salvo_serve_static::StaticFile",
+        ],
+        names: &["from", "new"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "salvo::Response",
+            "salvo::http::Response",
+            "salvo_core::Response",
+            "salvo_core::http::Response",
+        ],
+        names: &["send_file"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "axum_extra::response::FileStream",
+            "axum_extra::response::file_stream::FileStream",
+        ],
+        names: &["from_path", "try_range_response"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["http_types::Body", "tide::Body"],
+        names: &["from_file"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["poem::web::StaticFileRequest"],
+        names: &["create_response"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["rocket::fs::TempFile"],
+        names: &["copy_to", "move_copy_to", "persist_to"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["rouille"],
+        names: &["match_assets"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["warp::fs"],
+        names: &["dir", "file"],
+        args: &[0],
+        used_by: &[],
+    },
+    // This sends the file to another server.
+    Sinks {
+        kind: "path",
+        owners: &[
+            "reqwest::blocking::multipart::Part",
+            "reqwest::multipart::Part",
+        ],
+        names: &["file"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "reqwest::blocking::multipart::Form",
+            "reqwest::multipart::Form",
+        ],
+        names: &["file"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "async_walkdir::WalkDir",
+            "ignore::Walk",
+            "ignore::WalkBuilder",
+            "jwalk::WalkDir",
+            "jwalk::WalkDirGeneric",
+            "walkdir::WalkDir",
+        ],
+        names: &["add", "new"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["glob"],
+        names: &["glob", "glob_with"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["image"],
+        names: &["image_dimensions", "open"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["image"],
+        names: &["save_buffer", "save_buffer_with_format"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "image::DynamicImage",
+            "image::ImageBuffer",
+            "image::RgbImage",
+            "image::RgbaImage",
+        ],
+        names: &["save", "save_with_format"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["csv::Reader", "csv::ReaderBuilder"],
+        names: &["from_path"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["csv::Writer", "csv::WriterBuilder"],
+        names: &["from_path"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["calamine"],
+        names: &["open_workbook", "open_workbook_auto"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["lopdf::Document", "lopdf::IncrementalDocument"],
+        names: &["load"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["lopdf::Document", "lopdf::IncrementalDocument"],
+        names: &["save"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &[
+            "hound::WavReader",
+            "image::ImageReader",
+            "image::io::Reader",
+        ],
+        names: &["open"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["hound::WavWriter"],
+        names: &["append", "create"],
+        args: &[0],
+        used_by: &[],
+    },
+    // Not `new_in(folder)`, because that file has a random name and is deleted again.
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "camino_tempfile::NamedUtf8TempFile",
+            "camino_tempfile::Utf8TempPath",
+            "tempfile::NamedTempFile",
+            "tempfile::TempPath",
+        ],
+        names: &["persist", "persist_noclobber"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["atomicwrites::AtomicFile"],
         names: &["new"],
         args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["trash"],
+        names: &["delete"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["remove_dir_all"],
+        names: &["ensure_empty_dir", "remove_dir_all", "remove_dir_contents"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["fs_extra::dir", "fs_extra::file"],
+        names: &[
+            "get_dir_content",
+            "get_dir_content2",
+            "get_size",
+            "ls",
+            "read_to_string",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["fs_extra::dir", "fs_extra::file"],
+        names: &["create", "create_all", "remove", "write_all"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["fs_extra", "fs_extra::dir", "fs_extra::file"],
+        names: &["copy", "copy_items", "copy_with_progress"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["fs_extra", "fs_extra::dir", "fs_extra::file"],
+        names: &["copy", "copy_items", "copy_with_progress"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["fs_extra", "fs_extra::dir", "fs_extra::file"],
+        names: &[
+            "move_dir",
+            "move_dir_with_progress",
+            "move_file",
+            "move_file_with_progress",
+            "move_items",
+        ],
+        args: &[0, 1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["fs_extra"],
+        names: &["remove_items"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["xshell::Shell"],
+        names: &[
+            "change_dir",
+            "copy_file",
+            "path_exists",
+            "push_dir",
+            "read_binary_file",
+            "read_dir",
+            "read_file",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["xshell::Shell"],
+        names: &["create_dir", "remove_path", "write_file"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["xshell::Shell"],
+        names: &["copy_file"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["xshell::Shell"],
+        names: &["hard_link"],
+        args: &[0, 1],
+        used_by: &[],
+    },
+    // A database in a file. Most of these make the file if it is not there.
+    Sinks {
+        kind: "path-write",
+        owners: &[
+            "duckdb::Connection",
+            "rusqlite::Connection",
+            "sqlite::Connection",
+        ],
+        names: &[
+            "open",
+            "open_thread_safe",
+            "open_with_flags",
+            "open_with_flags_and_vfs",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["sled", "sqlite"],
+        names: &["open"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["sled::Config"],
+        names: &["path"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["libsql::Builder"],
+        names: &[
+            "new_local",
+            "new_local_replica",
+            "new_remote_replica",
+            "new_synced_database",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["heed::EnvOpenOptions", "redb::Builder", "redb::Database"],
+        names: &["create", "open"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["redb::ReadOnlyDatabase"],
+        names: &["open"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["rocksdb::DB"],
+        names: &["open_default"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["rocksdb::DB"],
+        names: &["destroy", "open", "open_cf", "repair"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["rocksdb::DB"],
+        names: &["list_cf", "open_for_read_only"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["tantivy::Index"],
+        names: &["create_in_dir", "open_in_dir"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["sqlx::sqlite::SqliteConnectOptions"],
+        names: &["filename"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path",
+        owners: &["git2::Repository"],
+        names: &["discover", "open", "open_bare", "open_ext"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["git2::Repository"],
+        names: &["init", "init_bare", "init_opts"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "path-write",
+        owners: &["git2::Repository", "git2::build::RepoBuilder"],
+        names: &["clone", "clone_recurse"],
+        args: &[1],
         used_by: &[],
     },
     Sinks {
@@ -1015,11 +1837,147 @@ pub const SINKS: &[Sinks] = &[
         owners: &[
             "async_process::Command",
             "async_std::process::Command",
+            "smol::process::Command",
             "std::process::Command",
             "tokio::process::Command",
         ],
-        names: &["arg", "args", "new"],
+        names: &["arg", "args", "new", "raw_arg"],
         args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["duct"],
+        names: &["cmd"],
+        args: &[0, 1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["subprocess::Exec"],
+        names: &["arg", "args", "cmd", "raw_arg", "shell"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["subprocess::Popen"],
+        names: &["create"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["xshell::Cmd", "xshell::Shell"],
+        names: &["arg", "args", "cmd"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &[
+            "openssh::OwningCommand",
+            "portable_pty::CommandBuilder",
+            "pty_process::Command",
+            "pty_process::blocking::Command",
+        ],
+        names: &["arg", "args", "from_argv", "new", "raw_arg", "raw_args"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &[
+            "process_wrap::std::CommandWrap",
+            "process_wrap::std::StdCommandWrap",
+            "process_wrap::tokio::CommandWrap",
+            "process_wrap::tokio::TokioCommandWrap",
+        ],
+        names: &["with_new"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["expectrl", "rexpect", "rexpect::session"],
+        names: &["spawn"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["run_script"],
+        names: &["run", "run_or_exit", "spawn"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["execute"],
+        names: &["command", "shell"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["nix::unistd"],
+        names: &["execv", "execve", "execvp", "execvpe"],
+        args: &[0, 1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["libc"],
+        names: &["system"],
+        args: &[0],
+        used_by: &[],
+    },
+    // On another computer, or in a container.
+    Sinks {
+        kind: "shell",
+        owners: &["openssh::Session"],
+        names: &[
+            "arc_command",
+            "arc_raw_command",
+            "command",
+            "raw_command",
+            "shell",
+        ],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["openssh::Session"],
+        names: &["to_command", "to_raw_command"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["ssh2::Channel"],
+        names: &["exec"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &[
+            "kube::Api",
+            "kube::api::Api",
+            "kube_client::Api",
+            "russh::Channel",
+            "russh::ChannelWriteHalf",
+        ],
+        names: &["exec"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "shell",
+        owners: &["bollard::Docker"],
+        names: &["create_exec"],
+        args: &[1],
         used_by: &[],
     },
     // Not every client has all of these.
@@ -1045,11 +2003,15 @@ pub const SINKS: &[Sinks] = &[
             "reqwest::blocking::ClientBuilder",
             "reqwest_middleware::ClientBuilder",
             "reqwest_middleware::ClientWithMiddleware",
+            "rquest",
+            "rquest::Client",
             "surf",
             "surf::Client",
             "ureq",
             "ureq::Agent",
             "ureq::AgentBuilder",
+            "wreq",
+            "wreq::Client",
         ],
         names: &[
             "connect",
@@ -1067,6 +2029,7 @@ pub const SINKS: &[Sinks] = &[
             "put_async",
             "request_from",
             "trace",
+            "websocket",
             "ws",
         ],
         args: &[0],
@@ -1082,10 +2045,14 @@ pub const SINKS: &[Sinks] = &[
             "reqwest::blocking::ClientBuilder",
             "reqwest_middleware::ClientBuilder",
             "reqwest_middleware::ClientWithMiddleware",
+            "rquest",
+            "rquest::Client",
             "surf::Client",
             "ureq",
             "ureq::Agent",
             "ureq::AgentBuilder",
+            "wreq",
+            "wreq::Client",
         ],
         names: &["request", "request_url"],
         args: &[1],
@@ -1142,7 +2109,9 @@ pub const SINKS: &[Sinks] = &[
     Sinks {
         kind: "url",
         owners: &[
+            "async_net::TcpStream",
             "async_std::net::TcpStream",
+            "smol::net::TcpStream",
             "std::net::TcpStream",
             "tokio::net::TcpSocket",
             "tokio::net::TcpStream",
@@ -1178,23 +2147,246 @@ pub const SINKS: &[Sinks] = &[
         args: &[0],
         used_by: &[],
     },
+    Sinks {
+        kind: "url",
+        owners: &["spin_sdk::http::RequestBuilder"],
+        names: &["uri"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "ehttp::Request",
+            "rquest::Request",
+            "spin_sdk::http::Request",
+            "spin_sdk::http::RequestBuilder",
+            "wreq::Request",
+        ],
+        names: &["new"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["worker::Request"],
+        names: &["new", "new_with_init"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["worker::Fetch"],
+        names: &["Url"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["worker::Fetcher"],
+        names: &["fetch"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["ehttp::Request", "reqwest_eventsource::EventSource"],
+        names: &["get", "head", "post"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["eventsource_client::ClientBuilder"],
+        names: &["for_url"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "rust_socketio::ClientBuilder",
+            "rust_socketio::asynchronous::ClientBuilder",
+        ],
+        names: &["new"],
+        args: &[0],
+        used_by: &[],
+    },
+    // A browser on the server.
+    Sinks {
+        kind: "url",
+        owners: &[
+            "chromiumoxide::Browser",
+            "chromiumoxide::Page",
+            "fantoccini::Client",
+            "headless_chrome::Tab",
+            "headless_chrome::browser::Tab",
+            "thirtyfour::WebDriver",
+        ],
+        names: &["goto", "navigate_to", "new_page"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["git2::Repository", "git2::build::RepoBuilder"],
+        names: &["clone", "clone_recurse", "remote_anonymous"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["git2::Repository"],
+        names: &["remote"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "ftp::FtpStream",
+            "suppaftp::AsyncFtpStream",
+            "suppaftp::AsyncNativeTlsFtpStream",
+            "suppaftp::AsyncRustlsFtpStream",
+            "suppaftp::FtpStream",
+            "suppaftp::ImplFtpStream",
+            "suppaftp::NativeTlsFtpStream",
+            "suppaftp::RustlsFtpStream",
+            "suppaftp::smol::AsyncFtpStream",
+            "suppaftp::smol::AsyncNativeTlsFtpStream",
+            "suppaftp::smol::AsyncRustlsFtpStream",
+            "suppaftp::smol::ImplAsyncFtpStream",
+            "suppaftp::tokio::AsyncFtpStream",
+            "suppaftp::tokio::AsyncNativeTlsFtpStream",
+            "suppaftp::tokio::AsyncRustlsFtpStream",
+            "suppaftp::tokio::ImplAsyncFtpStream",
+        ],
+        names: &["connect", "connect_secure_implicit", "connect_timeout"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "lettre::AsyncSmtpTransport",
+            "lettre::SmtpTransport",
+            "lettre::transport::smtp::AsyncSmtpTransport",
+            "lettre::transport::smtp::SmtpTransport",
+        ],
+        names: &["builder_dangerous", "from_url", "relay", "starttls_relay"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["imap"],
+        names: &["connect", "connect_starttls"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["redis::Client"],
+        names: &["open"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["rumqttc::MqttOptions"],
+        names: &["parse_url"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["rumqttc::MqttOptions"],
+        names: &["new"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["openssh::Session", "openssh::SessionBuilder"],
+        names: &["connect", "connect_mux"],
+        args: &[0],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &["russh::client"],
+        names: &["connect"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "tokio_socks::tcp::Socks4Stream",
+            "tokio_socks::tcp::Socks5Stream",
+        ],
+        names: &["connect"],
+        args: &[1],
+        used_by: &[],
+    },
+    Sinks {
+        kind: "url",
+        owners: &[
+            "pingora::prelude::HttpPeer",
+            "pingora::upstreams::peer::HttpPeer",
+            "pingora_core::prelude::HttpPeer",
+            "pingora_core::upstreams::peer::HttpPeer",
+        ],
+        names: &["new"],
+        args: &[0],
+        used_by: &[],
+    },
 ];
 
 /// Types with a `Type::get(address)`, but without an `x.get(address)`.
 const ONLY_FUNCTIONS: &[&str] = &["http::Request", "hyper::Request", "isahc::Request"];
 
 /// Whether a type does not have a method that we know as a function of it. In
-/// `request.headers_ref().get(name)`, the `get` is of something else.
+/// `request.headers_ref().get(name)`, the `get` is of something else. And in
+/// `AtomicFile::new(path, options)`, the first input is not the file.
 pub fn is_no_method(ty: &str, name: &str) -> bool {
-    ONLY_FUNCTIONS.contains(&ty) && !matches!(name, "uri" | "uri_mut")
+    match (ty, name) {
+        (_, "connect_secure_implicit" | "connect_timeout" | "create_in_dir") => true,
+        (_, "new" | "with_new") => true,
+        (_, "new_remote_replica" | "new_synced_database" | "new_with_init" | "new_with_mime") => {
+            true
+        }
+        (_, "open_with_flags" | "open_with_flags_and_vfs" | "try_range_response") => true,
+        (_, "cust_with_expr" | "cust_with_exprs" | "cust_with_values") => true,
+        ("ehttp::Request" | "worker::Request", _) => true,
+        ("git2::Repository", "clone" | "clone_recurse" | "init_opts" | "open_ext") => true,
+        ("hound::WavWriter", "create") => true,
+        ("openssh::Session", "connect" | "connect_mux") => true,
+        _ => ONLY_FUNCTIONS.contains(&ty) && !matches!(name, "uri" | "uri_mut"),
+    }
 }
 
 /// The type that a function gives, if that is not the one it belongs to.
 pub fn gives(function: &str) -> Option<&'static str> {
     match function {
+        "image::load_from_memory" | "image::load_from_memory_with_format" | "image::open" => {
+            Some("image::DynamicImage")
+        }
         "surf::client" => Some("surf::Client"),
         "ureq::agent" => Some("ureq::Agent"),
         "ureq::builder" => Some("ureq::AgentBuilder"),
+        _ => None,
+    }
+}
+
+/// The type that a method gives, if only one library has a method with that name.
+pub fn method_gives(method: &str) -> Option<&'static str> {
+    match method {
+        "channel_open_session" => Some("russh::Channel"),
+        "channel_session" => Some("ssh2::Channel"),
+        "d1" => Some("worker::D1Database"),
+        "new_page" => Some("chromiumoxide::Page"),
+        "new_tab" => Some("headless_chrome::Tab"),
         _ => None,
     }
 }
@@ -1333,16 +2525,37 @@ pub fn runs_on(method: &str) -> bool {
     )
 }
 
+/// Types where every method gives the same value back. Many others have a name such as
+/// `Request` or `Config`.
+const BUILDERS: &[&str] = &[
+    "csv::ReaderBuilder",
+    "csv::WriterBuilder",
+    "git2::build::RepoBuilder",
+    "heed::EnvOpenOptions",
+    "http::Request",
+    "http::request::Builder",
+    "hyper::Request",
+    "ignore::WalkBuilder",
+    "image::DynamicImage",
+    "isahc::Request",
+    "openssh::OwningCommand",
+    "openssh::SessionBuilder",
+    "portable_pty::CommandBuilder",
+    "redb::Builder",
+    "sled::Config",
+    "sqlx::sqlite::SqliteConnectOptions",
+    "subprocess::Exec",
+    "xshell::Cmd",
+];
+
 /// Whether every method of a type gives the same value back, so that
 /// `Command::new("ls").arg("-l")` is still a `Command`.
 pub fn is_a_builder(ty: &str) -> bool {
     let last = ty.rsplit("::").next().unwrap_or(ty);
-    matches!(last, "Command" | "DirBuilder" | "OpenOptions" | "QueryBuilder")
-        // Many other types are called `Request`.
-        || matches!(
-            ty,
-            "http::Request" | "http::request::Builder" | "hyper::Request" | "isahc::Request"
-        )
+    matches!(
+        last,
+        "Command" | "DirBuilder" | "OpenOptions" | "QueryBuilder"
+    ) || BUILDERS.contains(&ty)
 }
 
 /// Whether a method makes what the builder is for, as in
@@ -1351,67 +2564,194 @@ pub fn builds(method: &str) -> bool {
     matches!(method, "build" | "build_http" | "finish" | "new_agent")
 }
 
-/// Web frameworks, by the first part of their names.
+/// Web frameworks and what they are made of, by the first part of their names.
 const FRAMEWORKS: &[&str] = &[
+    "actix_http",
     "actix_multipart",
     "actix_web",
     "actix_web_actors",
+    "actix_web_httpauth",
     "actix_web_lab",
+    "actix_web_validator",
     "actix_ws",
+    "aws_lambda_events",
     "axum",
+    "axum_core",
     "axum_extra",
+    "axum_jsonschema",
+    "axum_serde",
+    "axum_typed_multipart",
+    "dropshot",
+    "fastly",
+    "gotham",
     "http",
     "hyper",
+    "iron",
+    "jsonrpc_core",
+    "jsonrpsee",
+    "jsonrpsee_core",
+    "jsonrpsee_types",
     "lambda_http",
+    "lambda_runtime",
+    "multer",
+    "multipart",
+    "nickel",
     "ntex",
+    "pingora",
+    "pingora_core",
+    "pingora_http",
+    "pingora_proxy",
     "poem",
+    "poem_grpc",
+    "poem_openapi",
     "rocket",
+    "rocket_http",
+    "rocket_ws",
+    "rouille",
     "salvo",
+    "salvo_core",
+    "salvo_extra",
+    "salvo_oapi",
+    "serde_qs",
+    "socketioxide",
+    "spin_sdk",
     "tide",
+    "tide_websockets",
+    "tiny_http",
     "tonic",
+    "tower_cookies",
+    "trillium",
+    "trillium_api",
+    "trillium_http",
+    "vercel_runtime",
+    "viz",
+    "viz_core",
     "warp",
     "web",
+    "worker",
 ];
 
 /// Types of a function input that hold what a visitor sent.
 const REQUESTS: &[&str] = &[
+    "AlbTargetGroupRequest",
+    "ApiGatewayCustomAuthorizerRequest",
+    "ApiGatewayCustomAuthorizerRequestTypeRequest",
+    "ApiGatewayProxyRequest",
+    "ApiGatewayV2CustomAuthorizerV1Request",
+    "ApiGatewayV2CustomAuthorizerV2Request",
+    "ApiGatewayV2httpRequest",
+    "ApiGatewayWebsocketProxyRequest",
+    "AppSyncRequest",
+    "BaseMultipart",
+    "BasicAuth",
+    "BearerAuth",
     "BodyStream",
     "Bytes",
     "CookieJar",
+    "CookieParam",
     "Cookies",
     "Form",
+    "FormBody",
+    "FormFile",
+    "FormFiles",
     "HeaderMap",
+    "HeaderParam",
     "Host",
     "HttpRequest",
+    "IncomingRequest",
     "Json",
+    "JsonBody",
+    "JsonDeserializer",
+    "JsonLines",
+    "LambdaEvent",
+    "LambdaFunctionUrlRequest",
     "Multipart",
+    "MultipartBody",
     "MultipartForm",
+    "OptionalPath",
+    "OptionalQuery",
     "OriginalUri",
     "Parts",
     "Path",
+    "PathParam",
     "Payload",
     "Protobuf",
+    "QsForm",
+    "QsQuery",
     "Query",
+    "QueryParam",
     "RawForm",
     "RawPathParams",
     "RawQuery",
+    "RawRequest",
     "Request",
+    "RequestParts",
+    "RouteContext",
     "ServiceRequest",
+    "StaticFileRequest",
+    "TypedBody",
     "TypedHeader",
+    "TypedMultipart",
+    "UntypedBody",
     "Uri",
+    "UrlEncodedForm",
     "WebSocket",
+];
+
+/// More of them. Many programs have a type of their own with such a name, so these only
+/// count together with a framework.
+const OFTEN_OWN: &[&str] = &[
+    "Base64",
+    "Binary",
+    "Cbor",
+    "ConnectionInfo",
+    "Message",
+    "MsgPack",
+    "Params",
+    "PlainText",
+    "Sonic",
+    "Toml",
+    "Xml",
+    "Yaml",
+];
+
+/// Those of only some frameworks. In others, the same name can be something that the server
+/// keeps or sends.
+const ONLY_THERE: &[&str] = &[
+    "actix_web::Header",
+    "dropshot::Header",
+    "dropshot::StreamingBody",
+    "gotham::State",
+    "pingora::RequestHeader",
+    "pingora::ServerSession",
+    "pingora::Session",
+    "pingora_core::ServerSession",
+    "pingora_http::RequestHeader",
+    "pingora_proxy::Session",
+    "poem_openapi::Cookie",
+    "poem_openapi::Header",
+    "rocket::Data",
+    "rocket::Origin",
+    "rocket_http::Origin",
+    "socketioxide::Data",
+    "socketioxide::TryData",
+    "trillium::Conn",
+    "trillium_api::Body",
+    "trillium_http::Conn",
+    "viz::Header",
+    "viz_core::Header",
 ];
 
 /// Whether a type holds what a visitor sent. A name with only one part comes
 /// from code without its imports, such as an example.
 pub fn is_from_a_visitor(ty: &str) -> bool {
-    let (framework, name) = match ty.rsplit_once("::") {
-        Some((path, name)) => (path.split("::").next(), name),
-        None => (None, ty),
+    let Some((path, name)) = ty.rsplit_once("::") else {
+        return REQUESTS.contains(&ty);
     };
-    let is_known = framework.is_some_and(|first| FRAMEWORKS.contains(&first));
-    // Many programs have a `Message` of their own.
-    REQUESTS.contains(&name) && (is_known || framework.is_none()) || name == "Message" && is_known
+    let framework = path.split("::").next().unwrap_or(path);
+    let is_it = |only: &&str| only.split_once("::") == Some((framework, name));
+    FRAMEWORKS.contains(&framework) && (REQUESTS.contains(&name) || OFTEN_OWN.contains(&name))
+        || ONLY_THERE.iter().any(is_it)
 }
 
 /// Who has a value of a type from the `http` crate, which servers and clients
@@ -1562,6 +2902,14 @@ pub fn answers_requests(attribute: &str) -> bool {
         )
 }
 
+/// Whether an attribute makes the methods of an `impl` answer requests to a GraphQL API.
+pub fn is_for_graphql(attribute: &str) -> bool {
+    matches!(
+        attribute,
+        "ComplexObject" | "Object" | "Subscription" | "graphql_object" | "graphql_subscription"
+    )
+}
+
 /// Functions and methods that get another one to answer requests with, such as
 /// `axum::routing::get`.
 pub fn is_router(name: &str) -> bool {
@@ -1581,7 +2929,20 @@ pub fn is_a_body(name: &str) -> bool {
 pub fn reads_a_request(name: &str) -> bool {
     matches!(
         name,
-        "FromData" | "FromRequest" | "FromRequestParts" | "OptionalFromRequestParts" | "TypedPath"
+        "ApiRequest"
+            | "ExclusiveExtractor"
+            | "Extractible"
+            | "FromConn"
+            | "FromData"
+            | "FromRequest"
+            | "FromRequestParts"
+            | "Multipart"
+            | "OptionalFromRequest"
+            | "OptionalFromRequestParts"
+            | "SharedExtractor"
+            | "ToParameters"
+            | "TryFromConn"
+            | "TypedPath"
     )
 }
 
@@ -1633,7 +2994,26 @@ const HARMLESS: &[&str] = &[
 
 /// Types that are as harmless as what is in them.
 const HOLDERS: &[&str] = &[
-    "Arc", "BTreeSet", "Box", "Form", "HashSet", "Json", "Option", "Path", "Query", "Rc", "Result",
+    "Arc",
+    "BTreeSet",
+    "Box",
+    "CookieParam",
+    "Form",
+    "FormBody",
+    "HashSet",
+    "Header",
+    "HeaderParam",
+    "Json",
+    "JsonBody",
+    "Option",
+    "Params",
+    "Path",
+    "PathParam",
+    "Query",
+    "QueryParam",
+    "Rc",
+    "Result",
+    "TypedBody",
     "Vec",
 ];
 
@@ -1742,6 +3122,7 @@ mod tests {
         let kinds = [
             ("sql", "sqlx::query"),
             ("path", "std::fs::File::open"),
+            ("path-write", "std::fs::File::create"),
             ("shell", "std::process::Command::new"),
             ("url", "reqwest::Client::get"),
         ];
@@ -1760,7 +3141,9 @@ mod tests {
                     for &arg in sinks.args {
                         let args = format!("{}p.name, 1", "1, ".repeat(arg));
                         let mut calls = vec![format!("{owner}::{name}({args})")];
-                        if is_type && arg == 0 {
+                        // The one that the rule itself names also counts as a method.
+                        let is_from_rule = *function == format!("{owner}::{name}");
+                        if is_type && arg == 0 && !is_from_rule {
                             calls.push(format!("x.{name}(p.name)"));
                         }
                         for code in calls {
@@ -1785,6 +3168,9 @@ mod tests {
         for sinks in SINKS {
             assert!(sinks.names.is_sorted(), "{:?}", sinks.names);
             assert!(sinks.owners.is_sorted(), "{:?}", sinks.owners);
+        }
+        for list in [FRAMEWORKS, REQUESTS, OFTEN_OWN, ONLY_THERE, BUILDERS] {
+            assert!(list.is_sorted(), "{list:?}");
         }
     }
 }

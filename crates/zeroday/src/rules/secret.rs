@@ -1,7 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use zeroday_sdk::{Code, Example, Findings, Kind, Literal, Plugin, ProjectCx, Type};
+use zeroday_sdk::{
+    Code, Example, Findings, FormatPart, Kind, Literal, Plugin, ProjectCx, Type, words,
+};
+
+use super::LONG;
 
 /// Reports where a password, token or key is written to a log or into the text of an
 /// error. Others can often read those, such as whoever gets a bug report.
@@ -387,7 +391,7 @@ struct Types<'a> {
 impl<'a> Types<'a> {
     fn of(cx: &ProjectCx<'a>) -> Self {
         let mut named: HashMap<_, Vec<_>> = HashMap::new();
-        for ty in cx.files().flat_map(|file| file.types()) {
+        for ty in cx.types() {
             for name in ty.full_names() {
                 named.entry(name).or_default().push(ty);
             }
@@ -418,9 +422,16 @@ impl<'a> Types<'a> {
     /// Looks into a type and everything in it. This is a loop, because types can be in each
     /// other any number of times.
     fn shown_by_type(&self, ty: Type) -> Option<String> {
+        /// Real ones have far fewer in them. Without a limit, a file with thousands of types
+        /// that are all in each other takes minutes.
+        const MAX_TYPES: usize = 500;
+
         let mut seen = HashSet::new();
         let mut todo = VecDeque::from([ty]);
         while let Some(ty) = todo.pop_front() {
+            if seen.len() > MAX_TYPES {
+                break;
+            }
             if !seen.insert(format!("{ty:?}")) {
                 continue;
             }
@@ -563,37 +574,26 @@ fn last(name: &str) -> &str {
 }
 
 fn is_secret<'t>(name: &str, around: impl Fn() -> &'t str) -> bool {
-    let words = words(name);
-    if words.split(' ').any(|word| NOT_SECRET.contains(&word)) {
+    let words: Vec<String> = words(name).collect();
+    if words.iter().any(|word| NOT_SECRET.contains(&&**word)) {
         return false;
     }
+    let name = words.join(" ");
+    // `password2` is one too.
+    let name = name.trim_end_matches(|letter: char| letter.is_numeric() || letter == ' ');
     let ends_with = |end: &&str| {
-        let before = words.strip_suffix(end);
+        let before = name.strip_suffix(end);
         before.is_some_and(|before| before.is_empty() || before.ends_with(' '))
     };
     let is_for_login = || {
-        let around = around().to_lowercase();
+        let around = around();
+        if around.len() > LONG {
+            return true;
+        }
+        let around = around.to_lowercase();
         ABOUT_LOGIN.iter().any(|word| around.contains(word))
     };
-    SECRET.iter().any(ends_with) || words == "token" && is_for_login()
-}
-
-/// `admin password` for `admin_password`, `AdminPassword`, `ADMIN_PASSWORD` and
-/// `admin_password2`.
-fn words(name: &str) -> String {
-    let mut words = String::new();
-    let mut before = '_';
-    for letter in name.chars() {
-        if letter == '_' || letter.is_uppercase() && before.is_lowercase() {
-            words.push(' ');
-        }
-        if letter != '_' {
-            words.extend(letter.to_lowercase());
-        }
-        before = letter;
-    }
-    let words = words.trim_end_matches(|letter: char| letter.is_numeric() || letter == ' ');
-    words.trim_start().to_owned()
+    SECRET.iter().any(ends_with) || name == "token" && is_for_login()
 }
 
 /// The `x` in `&x.as_str()` and `hex::encode(x)`.
@@ -656,33 +656,27 @@ fn printed(print: Code<'_>) -> Vec<(Code<'_>, bool)> {
         *arg.kind() == Kind::Literal(Literal::Text) && !before.ends_with(':')
     };
     let format = args.iter().position(is_format);
-    let holes = format.map_or(Vec::new(), |at| holes(args[at].text()));
-    let end = format.map_or(0, |at| start_in(print, args[at]) + args[at].text().len());
-    let mut number = 0;
+    let parts = format.map_or(Vec::new(), |at| args[at].format_parts());
+    // The first one with a value counts.
+    let styles = parts.iter().rev().filter_map(|part| match part {
+        FormatPart::Value { arg, style } => Some(((*arg)?, style)),
+        _ => None,
+    });
+    let styles: HashMap<usize, _> = styles.collect();
     let mut found = Vec::new();
     for (index, &arg) in args.iter().enumerate() {
-        let (label, value) = match arg.kind() {
-            Kind::Named { name, value } => (arg.text_of(*name), arg.at(*value)),
-            _ => ("", arg),
+        let value = match arg.kind() {
+            Kind::Named { value, .. } => arg.at(*value),
+            _ => arg,
         };
-        let start = start_in(print, value);
         if format.is_none_or(|format| index < format) {
             // `info!(password = ?x, "text")`
-            let is_debug = print.text()[..start].trim_end().ends_with('?');
-            found.push((value, is_debug));
+            let before = &print.text()[..start_in(print, value)];
+            found.push((value, before.trim_end().ends_with('?')));
             continue;
         }
-        let name = match label {
-            // `{name}` in the text is an argument too.
-            "" if start < end => value.name().to_owned(),
-            "" => {
-                number += 1;
-                (number - 1).to_string()
-            }
-            label => label.to_owned(),
-        };
-        let hole = holes.iter().find(|hole| hole.0 == name);
-        found.extend(hole.map(|hole| (value, hole.1)));
+        let style = styles.get(&index);
+        found.extend(style.map(|style| (value, style.trim_end().ends_with('?'))));
     }
     found
 }
@@ -690,24 +684,6 @@ fn printed(print: Code<'_>) -> Vec<(Code<'_>, bool)> {
 /// Where some code starts in the text of the code around it.
 fn start_in(outer: Code, inner: Code) -> usize {
     inner.text().as_ptr() as usize - outer.text().as_ptr() as usize
-}
-
-/// The name or number of each `{}`, and whether it is `{:?}`.
-fn holes(format: &str) -> Vec<(String, bool)> {
-    let mut number = 0;
-    let format = format.replace("{{", "");
-    let holes = format.split('{').skip(1);
-    let holes = holes.filter_map(|hole| Some(hole.split_once('}')?.0));
-    let read = |hole: &str| {
-        let (name, style) = hole.split_once(':').unwrap_or((hole, ""));
-        let mut name = name.trim().to_owned();
-        if name.is_empty() {
-            name = number.to_string();
-            number += 1;
-        }
-        (name, style.trim_end().ends_with('?'))
-    };
-    holes.map(read).collect()
 }
 
 /// The `#[instrument(..)]` of a function, also inside a `#[cfg_attr(..)]`.
@@ -728,7 +704,7 @@ fn is_instrumented(code: Code) -> bool {
 fn logged(function: Code<'_>) -> Vec<Code<'_>> {
     let text = instrument(function).unwrap_or_default();
     let skipped = inside(text, "skip(").split(',').map(str::trim);
-    let skipped: Vec<&str> = skipped.collect();
+    let skipped: HashSet<&str> = skipped.collect();
     let fields = inside(text, "fields(").split(',').map(|field| {
         let field = field.trim();
         // `fields(token)` is empty, but `fields(%token)` is not.
@@ -741,11 +717,11 @@ fn logged(function: Code<'_>) -> Vec<Code<'_>> {
         let value = value.trim().trim_start_matches(['%', '?', '&']);
         (name.trim(), value)
     });
-    let fields: Vec<(&str, &str)> = fields.collect();
+    let (names, values): (HashSet<&str>, HashSet<&str>) = fields.unzip();
+    let skips_all = text.contains("skip_all");
     let is_logged = |name: &str| {
-        let is_skipped = text.contains("skip_all") || skipped.contains(&name);
-        let is_replaced = fields.iter().any(|field| field.0 == name);
-        !is_skipped && !is_replaced || fields.iter().any(|field| field.1 == name)
+        let is_skipped = skips_all || skipped.contains(name);
+        !is_skipped && !names.contains(name) || values.contains(name)
     };
     let Kind::Function { params, .. } = function.kind() else {
         return Vec::new();
@@ -776,6 +752,15 @@ fn inside<'t>(text: &'t str, start: &str) -> &'t str {
 mod tests {
     use super::*;
     use crate::check;
+
+    /// Looking through all of it for each `token` would take hours.
+    #[test]
+    fn a_token_in_a_very_long_function_counts() {
+        let code = |more: &str| format!("fn f(token: &str) {{ {more} info!(\"{{token}}\"); }}");
+        check(SecretInLog).file("src/lib.rs", &code("")).finds(0);
+        let long = code(&"x();".repeat(LONG / 4));
+        check(SecretInLog).file("src/lib.rs", &long).finds(1);
+    }
 
     #[test]
     fn examples_fit() {
@@ -820,6 +805,7 @@ mod tests {
             r#"fn f(jwt: &str) { assert!(jwt.len() > 3, "bad {jwt}"); }"#,
             r#"fn f(jwt: &str) { read(jwt).expect(&format!("bad {jwt}")); }"#,
             r#"fn f(password2: &str) { info!("a {password2}"); }"#,
+            r#"fn f(password: &str) { info!("{:.*} {}", 3, x, password); }"#,
             r#"fn f(password: &str) { info!("{} {}", password, "a"); }"#,
             r#"fn f(password: &str) { info!(target: "a", "{password}"); }"#,
             r#"fn f(password: SecretString) { info!("{}", password.expose_secret()); }"#,

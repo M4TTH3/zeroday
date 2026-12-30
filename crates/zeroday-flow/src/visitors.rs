@@ -1,7 +1,8 @@
 //! Finds the inputs that a web framework fills in, if their types do not say so.
 //!
 //! In axum that is `body: String` in a function that is passed to `post`. In
-//! Rocket it is every name in `#[get("/users/<name>")]`.
+//! Rocket it is every name in `#[get("/users/<name>")]`, and in GraphQL every input of
+//! a method in `#[Object] impl Query { .. }`.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -35,6 +36,7 @@ impl Visitors {
             let look = move |node: NodeId| match file.tree.kind(node) {
                 Kind::Function { params, .. } => {
                     in_attributes(project, file, node, params, is_about_paths)
+                        .chain(all_inputs(file, node, params))
                         .map(|node| Place { file: id, node })
                         .collect()
                 }
@@ -152,15 +154,9 @@ fn in_attributes(
     is_about_paths: bool,
 ) -> impl Iterator<Item = NodeId> {
     let tree = &file.tree;
-    let routes: Vec<&str> = tree
-        .extra(function)
-        .iter()
-        .filter(|&&extra| {
-            let name = tree.kind(tree.name_node(extra)).name();
-            matches!(tree.kind(extra), Kind::Attribute { .. })
-                && name.is_some_and(|name| library::is_route(tree.text(name)))
-        })
-        .map(|&extra| tree.text(tree.node(extra).span))
+    let routes: Vec<&str> = attributes(file, function)
+        .filter(|&(_, name)| library::answers_requests(name))
+        .map(|(node, _)| tree.text(tree.node(node).span))
         .collect();
     params.iter().copied().filter(move |&param| {
         let Kind::Param { pattern, .. } = tree.kind(param) else {
@@ -175,6 +171,35 @@ fn in_attributes(
         name.is_some_and(|name| has(format!("<{name}>")))
             || !routes.is_empty() && is_a_body(file, param)
     })
+}
+
+/// The attributes of some code, and their last names.
+fn attributes(file: &File, node: NodeId) -> impl Iterator<Item = (NodeId, &str)> {
+    let tree = &file.tree;
+    let extra = tree.extra(node).iter().copied();
+    extra.filter_map(|extra| {
+        let name = tree.kind(tree.name_node(extra)).name()?;
+        matches!(tree.kind(extra), Kind::Attribute { .. }).then(|| (extra, tree.text(name)))
+    })
+}
+
+/// The inputs of a function that gets all of them from a visitor. That is one with
+/// `#[server]`, as in leptos, or a method in `#[Object] impl Query { .. }` for GraphQL.
+fn all_inputs(file: &File, function: NodeId, params: &[NodeId]) -> impl Iterator<Item = NodeId> {
+    let has = |node, is_it: fn(&str) -> bool| attributes(file, node).any(|(_, name)| is_it(name));
+    let around = file.tree.around(function).next();
+    // `#[graphql(skip)]` is for a method that is not part of the API.
+    let is_skipped = attributes(file, function).any(|(node, name)| {
+        let says_so =
+            |&arg: &NodeId| matches!(file.tree.text(file.tree.node(arg).span), "ignore" | "skip");
+        matches!(file.tree.kind(node), Kind::Attribute { args, .. } if args.iter().any(says_so))
+            && name == "graphql"
+    });
+    let is_open = has(function, |name| name == "server")
+        || around.is_some_and(|around| has(around, library::is_for_graphql)) && !is_skipped;
+    let params = params.iter().copied().filter(move |_| is_open);
+    // All references but `&str` lead to something of the server, such as `&Context`.
+    params.filter(|&param| is_owned(file, param) || type_name(file, param) == "str")
 }
 
 /// A function or closure that answers requests.

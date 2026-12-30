@@ -119,8 +119,16 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
     for (number, package) in packages.iter().enumerate() {
         for (path, name) in &package.starts {
             let path = clean_path(&format!("{}/{path}", package.folder));
-            if let Some(&file) = path.and_then(|path| finder.numbers.get(path.as_str())) {
-                starts.push((file, Start::named(name), Some(number)));
+            let Some(&file) = path.and_then(|path| finder.numbers.get(path.as_str())) else {
+                continue;
+            };
+            let start = Start::named(name);
+            // `[[bin]] path = "src/main.rs"` says nothing new.
+            let is_known = |(other, known, package): &(usize, Start, Option<usize>)| {
+                (*other, *package) == (file, Some(number)) && known.is_like(&start)
+            };
+            if !starts.iter().any(is_known) {
+                starts.push((file, start, Some(number)));
             }
         }
     }
@@ -180,6 +188,12 @@ impl Start {
             name: name.to_owned(),
             is_test,
         }
+    }
+
+    /// Whether the code in the file means the same for both. Only the name of the program
+    /// can be another one.
+    fn is_like(&self, other: &Start) -> bool {
+        (self.name.is_empty(), self.is_test) == (other.name.is_empty(), other.is_test)
     }
 
     /// The places Cargo looks at by itself.

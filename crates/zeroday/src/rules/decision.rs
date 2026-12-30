@@ -352,10 +352,6 @@ impl Plugin for Decision {
         self.with_tests
     }
 
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "the hash of code is only about its place"
-    )]
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
         // Two checks can find the same code.
         let mut reported = HashSet::new();

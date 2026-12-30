@@ -13,7 +13,7 @@ use crate::exports::{self, Part};
 use crate::hidden::Hidden;
 use crate::known::{KnownMethods, NameAt};
 use crate::modules::{self, Home, NO_PACKAGE, Package};
-use crate::names::{Names, Surroundings};
+use crate::names::{MAX_LENGTH, Names, Surroundings};
 use crate::passed_on::PassedOn;
 use crate::reach::Reach;
 use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names, unseen};
@@ -94,6 +94,8 @@ pub struct Project {
     paths: HashMap<String, FileId>,
     /// What `crate` can mean.
     roots: HashSet<String>,
+    /// The packages in the `Cargo.toml` files.
+    dependencies: HashSet<String>,
     definitions: HashMap<String, Vec<Place>>,
     /// The cases of every enum, such as `my_app::Shape::Circle`.
     cases: HashMap<String, Vec<Place>>,
@@ -108,6 +110,9 @@ pub struct Project {
     known: HashMap<Place, Vec<Place>>,
     calls: Calls,
     hidden: OnceLock<Hidden>,
+    /// See [`Project::is_in_a_macro`]. Not in a `OnceLock`, because whoever fills one with
+    /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
+    in_macros: HashSet<String>,
 }
 
 /// What the names in each file mean. A file can be several modules.
@@ -142,6 +147,78 @@ fn is_example(home: &Home, packages: &[Package]) -> bool {
     let package = home.package.map(|number| &packages[number]);
     package.is_some_and(|package| package.folder.split('/').any(|part| part == "examples"))
         || home.root.split("::").nth(1) == Some("examples")
+}
+
+/// Every package that these use, by the name in the code and by its real name.
+fn used_by(packages: &[Package]) -> HashSet<String> {
+    let names = packages
+        .iter()
+        .flat_map(|package| package.dependencies.iter().chain(package.others.values()));
+    names.cloned().collect()
+}
+
+/// Everything with a name in some files.
+#[derive(Default)]
+struct Named {
+    definitions: HashMap<String, Vec<Place>>,
+    /// The cases of enums, such as `app::Shape::Circle`.
+    cases: HashMap<String, Vec<Place>>,
+    macros: HashMap<String, Vec<Place>>,
+}
+
+impl Named {
+    fn add(&mut self, id: FileId, file: &mut File) {
+        if file.names.too_many {
+            file.unread.push(Unread {
+                span: file.tree.node(file.tree.root()).span,
+                why: Why::TooManyNames,
+            });
+        }
+        let at = |node| Place { file: id, node };
+        for &node in file.names.macros() {
+            // It starts with `macro_rules! name`.
+            let tokens = file.tree.tokens(file.tree.node(node).span).iter();
+            let mut words = tokens.map(|&token| file.tree.text(token));
+            if let Some(name) =
+                words.find(|word| !matches!(*word, "macro_rules!" | "macro_rules" | "!"))
+            {
+                self.macros
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(at(node));
+            }
+        }
+        let mut is_too_long = false;
+        for &node in file.names.definitions() {
+            let place = at(node);
+            for name in file.names.globals(node) {
+                self.definitions
+                    .entry(name.clone())
+                    .or_default()
+                    .push(place);
+                let Kind::TypeDef { parts, .. } = file.tree.kind(node) else {
+                    continue;
+                };
+                for &part in parts {
+                    if let Kind::Variant { name: case, .. } = file.tree.kind(part) {
+                        let case = file.tree.text(*case);
+                        if name.len() + case.len() >= MAX_LENGTH {
+                            is_too_long = true;
+                            continue;
+                        }
+                        let full = format!("{name}::{case}");
+                        self.cases.entry(full).or_default().push(at(part));
+                    }
+                }
+            }
+        }
+        if is_too_long && !file.names.too_many {
+            file.unread.push(Unread {
+                span: file.tree.node(file.tree.root()).span,
+                why: Why::TooManyNames,
+            });
+        }
+    }
 }
 
 impl Project {
@@ -192,54 +269,20 @@ impl Project {
             });
         }
 
-        let mut definitions: HashMap<String, Vec<Place>> = HashMap::new();
-        let mut cases: HashMap<String, Vec<Place>> = HashMap::new();
-        let mut macros: HashMap<String, Vec<Place>> = HashMap::new();
+        let mut named = Named::default();
         for (index, file) in files.iter_mut().enumerate() {
-            if file.names.too_many {
-                file.unread.push(Unread {
-                    span: file.tree.node(file.tree.root()).span,
-                    why: Why::TooManyNames,
-                });
-            }
-            let at = |node| Place {
-                file: FileId::new(index),
-                node,
-            };
-            for &node in file.names.macros() {
-                // It starts with `macro_rules! name`.
-                let tokens = file.tree.tokens(file.tree.node(node).span).iter();
-                let mut words = tokens.map(|&token| file.tree.text(token));
-                if let Some(name) =
-                    words.find(|word| !matches!(*word, "macro_rules!" | "macro_rules" | "!"))
-                {
-                    macros.entry(name.to_owned()).or_default().push(at(node));
-                }
-            }
-            for &node in file.names.definitions() {
-                let place = at(node);
-                for name in file.names.globals(node) {
-                    definitions.entry(name.clone()).or_default().push(place);
-                    let Kind::TypeDef { parts, .. } = file.tree.kind(node) else {
-                        continue;
-                    };
-                    for &part in parts {
-                        if let Kind::Variant { name: case, .. } = file.tree.kind(part) {
-                            let full = format!("{name}::{}", file.tree.text(*case));
-                            cases.entry(full).or_default().push(at(part));
-                        }
-                    }
-                }
-            }
+            named.add(FileId::new(index), file);
         }
         let paths = files.iter().map(|file| file.path.clone());
         let mut project = Project {
+            dependencies: used_by(&packages),
             paths: paths.zip((0..).map(FileId::new)).collect(),
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
+            in_macros: files.par_iter().flat_map_iter(names_in_macros).collect(),
             files,
-            definitions,
-            cases,
-            macros,
+            definitions: named.definitions,
+            cases: named.cases,
+            macros: named.macros,
             passed_on: OnceLock::new(),
             hidden: OnceLock::new(),
             reach: Reach::of(&packages),
@@ -423,6 +466,14 @@ impl Project {
             || all.any(|name| self.name_ends_with(name, wanted))
     }
 
+    /// Whether a macro can write an `impl` for the trait with this name, where nobody sees it.
+    /// So it is in `#[derive(Show)]` or `impl_it!(Page, Show)`, or an `impl Show for Page` has
+    /// a macro in it. Only the last name counts.
+    pub(crate) fn is_in_a_macro(&self, full_name: &str) -> bool {
+        let last = full_name.rsplit("::").next().unwrap_or(full_name);
+        self.in_macros.contains(last)
+    }
+
     /// Every case of an enum with this full name.
     pub fn cases(&self, full_name: &str) -> &[Place] {
         self.cases.get(full_name).map_or(&[], Vec::as_slice)
@@ -490,6 +541,12 @@ impl Project {
             )) => is_open(*target) && is_open(*interface),
             _ => tree.marks(node).public,
         }
+    }
+
+    /// Whether the code can use a package. Without any in a `Cargo.toml`, such as in an
+    /// example, nobody knows, so it can be each one.
+    pub fn can_use(&self, package: &str) -> bool {
+        self.dependencies.is_empty() || self.dependencies.contains(package)
     }
 
     /// Whether a full name is for something in one of the project's own packages.
@@ -677,4 +734,31 @@ fn without_folder(full_name: &str) -> &str {
     let package = full_name.split("::").next().unwrap_or(full_name);
     let folder = package.rfind('/').map_or(0, |end| end + 1);
     &full_name[folder..]
+}
+
+/// The names of traits and types in the macros of a file, see [`Project::is_in_a_macro`].
+fn names_in_macros(file: &File) -> impl Iterator<Item = String> {
+    let tree = &file.tree;
+    let is_macro = |id: NodeId| matches!(tree.kind(id), Kind::Macro { .. });
+    let spans = tree.nodes().filter_map(move |id| match tree.kind(id) {
+        Kind::Attribute { .. } => Some(tree.node(id).span),
+        Kind::Impl {
+            interface: Some(interface),
+            items,
+            ..
+        } => {
+            let has_macro = items.iter().any(|&id| is_macro(id));
+            has_macro.then(|| tree.node(*interface).span)
+        }
+        Kind::Macro { .. } => {
+            let mut around = tree.around(id);
+            let is_code = around.any(|id| matches!(tree.kind(id), Kind::Function { .. }));
+            (!is_code).then(|| tree.node(id).span)
+        }
+        _ => None,
+    });
+    let words = spans.flat_map(|span| tree.tokens(span));
+    let words = words.map(|&word| tree.text(word));
+    let names = words.filter(|word| word.starts_with(char::is_uppercase));
+    names.map(str::to_owned)
 }

@@ -39,9 +39,12 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | To report the calls that lead to a problem | `out.report_route(&Route::new([call, problem]), "message")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
-| The function around some code, or its arguments | `code.function()`, `code.args()` |
+| The function or `impl` around some code, or its arguments | `code.function()`, `code.self_type()`, `code.args()` |
+| A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
+| What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
 | The type of a value, if somebody wrote it down | `code.type_of()`, `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
 | Where a variable comes from | `code.created_by()` |
+| The start and the end of a range such as `..200` | `code.range_ends()` |
 | Anything else | `cx.find(...)` with `code.kind()` |
 
 To see how code looks as a tree, run `Z outline 'text[..200]'`, or `Z outline src/main.rs:12` for a line of a file.

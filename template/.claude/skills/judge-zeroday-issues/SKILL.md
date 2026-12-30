@@ -17,6 +17,8 @@ If there is no fresh `zeroday-out` folder, scan first. For a pull request, use t
 cargo run --release --manifest-path zeroday/Cargo.toml -- scan . --out zeroday-out --new-since "$(git merge-base origin/main HEAD)"
 ```
 
+If the repo has no folder `zeroday`, write `zeroday scan` instead of everything before the `scan`.
+
 This asks the small model only if `ZERODAY_API_KEY` is set. Do not ask for the key in a chat. Without it, more issues are `untriaged`, and you judge those too.
 
 List what is left, without the rest of the files:

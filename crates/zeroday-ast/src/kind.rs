@@ -268,6 +268,8 @@ pub enum Kind {
     /// These names will stay the same: `unsafe`, `range`, `extern`, `impl` and
     /// `dyn` for types such as `dyn Show`, and `macro_rules`. The others come
     /// from the parser and may change.
+    ///
+    /// `..200` and `200..` both have one child. `Code::range_ends` tells which end it is.
     Other {
         name: &'static str,
         children: Vec<NodeId>,

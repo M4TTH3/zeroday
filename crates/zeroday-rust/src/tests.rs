@@ -118,6 +118,71 @@ fn expressions() {
     ]);
 }
 
+/// The grammar has no `..=b`, and reads the sign in `..*b` as if it was in `a * b`.
+#[test]
+fn ranges_have_the_right_end() {
+    check(&[
+        ("t[..=199]", "Index(Path t, range(199))"),
+        ("t[..*n]", "Index(Path t, range(Unary(Path n)))"),
+        ("t[a..*n]", "Index(Path t, range(Path a, Unary(Path n)))"),
+        ("t[..&x]", "Index(Path t, range(Borrow(Path x)))"),
+        ("t[..&&x]", "Index(Path t, range(Borrow(Borrow(Path x))))"),
+        ("t[..&mut x]", "Index(Path t, range(Borrow(Path x)))"),
+        ("t[..-1]", "Index(Path t, range(Unary(1)))"),
+        ("t[..!x]", "Index(Path t, range(Unary(Path x)))"),
+        ("t[..=-1]", "Index(Path t, range(Unary(1)))"),
+        ("t[..= /* - */ *n]", "Index(Path t, range(Unary(Path n)))"),
+        (
+            "t[..*n as usize * 2 + 1]",
+            "Index(Path t, range(Binary(Binary(Cast(Unary(Path n), NamedType usize), 2), 1)))",
+        ),
+        (
+            "t[..=a][..=b]",
+            "Index(Index(Path t, range(Path a)), range(Path b))",
+        ),
+        (
+            "(..=3).contains(&x)",
+            "MethodCall contains(range(3), Borrow(Path x))",
+        ),
+        ("run(..=3, a)", "Call(Path run, range(3), Path a)"),
+        (
+            "run!(a, t[..=3])",
+            "Macro(Path run, Path a, Index(Path t, range(3)))",
+        ),
+        ("run!(..*n)", "Macro(Path run, range(Unary(Path n)))"),
+        ("a = ..=3;", "Assign(Path a, range(3))"),
+        (
+            "for x in 0..*n {}",
+            "For(Binding x, range(0, Unary(Path n)), Block)",
+        ),
+        ("for x in a.. {}", "For(Binding x, range(Path a), Block)"),
+        ("a..=b", "range(Path a, Path b)"),
+        ("t[..]", "Index(Path t, range)"),
+        (
+            "if let ..=3 = x {}",
+            "If(LetCondition(range_pattern(3), Path x), Block)",
+        ),
+        ("break &&a", "Break(Borrow(Borrow(Path a)))"),
+        ("break &mut a", "Break(Borrow(Path a))"),
+        ("break 'a -a + b", "Break(Binary(Unary(Path a), Path b))"),
+        ("return &&a", "Return(Borrow(Borrow(Path a)))"),
+    ]);
+}
+
+#[test]
+fn signs_after_a_range_keep_their_text() {
+    let code = "fn f() { t[..=&mut x]; }";
+    let tree = tree(code);
+    let borrow = tree.nodes().find_map(|id| match tree.kind(id) {
+        Kind::Borrow { mutable, .. } => Some((*mutable, tree.text(tree.node(id).span))),
+        _ => None,
+    });
+    assert_eq!(borrow, Some((true, "&mut x")));
+    let words = tree.tokens(tree.node(tree.root()).span);
+    let words: Vec<&str> = words.iter().map(|&word| tree.text(word)).collect();
+    assert!(words.contains(&"=") && words.contains(&"mut"), "{words:?}");
+}
+
 #[test]
 fn patterns() {
     check(&[
@@ -554,6 +619,10 @@ fn blocks_of_such_a_macro_are_read_by_themselves() {
     // This one needs what is before it.
     let outline = see("run! { with a fn b(c: D) -> E { f(c) } }");
     assert!(outline.contains("Param"), "{outline}");
+    // After 1,000 blocks, the others are read together, and not all of that works.
+    let outline = see(&format!("run! {{ {} }}", "a { b(); c() } ".repeat(3_000)));
+    let found = outline.matches("Call(Path b)").count();
+    assert!((1_000..3_000).contains(&found), "{found}");
 }
 
 #[test]

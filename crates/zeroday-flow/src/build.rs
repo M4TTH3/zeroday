@@ -3,7 +3,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
-use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId};
+use zeroday_ast::{
+    File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId,
+};
 
 use crate::fields::{Fields, Meeting, Path};
 use crate::fixed;
@@ -41,7 +43,17 @@ impl Graph {
         let file_id = function.file;
         let file = project.file(file_id);
         let function = function.node;
+        let gives_new = |place: &Place| shared_types.gives_a_new_one(project, *place);
+        let calls = project.calls().targets_of(
+            Place {
+                file: file_id,
+                node: function,
+            },
+            |_| Guess::Nothing,
+        );
+        let calls = calls.filter(|call| call.is_sure && call.functions.iter().all(gives_new));
         let mut builder = Builder {
+            gives_new: calls.map(|call| call.node).collect(),
             project,
             fields,
             shared_types,
@@ -205,6 +217,8 @@ struct Builder<'a> {
     same_fields: HashSet<NodeId>,
     /// See [`Graph::inputs_of_closures`].
     inputs_of_closures: HashMap<StepId, Handed>,
+    /// The calls that give something that is no part of what they get.
+    gives_new: HashSet<NodeId>,
 }
 
 /// Code that a function starts, and that shares a value with what comes after it.
@@ -400,7 +414,13 @@ impl<'a> Builder<'a> {
                     && !(name == "collect" && self.project.calls().is_added("from_iter"))
                     && !self.is_changing(receiver)
             }
-            Kind::Call { callee, ref args } => self.is_wrapper(callee) || self.runs(callee, args),
+            Kind::Call { callee, ref args } => {
+                let names = self.file.names.globals(callee);
+                let moves = |name: &String| library::moves_a_value(name);
+                self.is_wrapper(callee)
+                    || self.runs(callee, args)
+                    || !names.is_empty() && names.iter().all(moves)
+            }
             Kind::Macro { path, .. } => {
                 let name = library::macro_name(self.project, self.file, path);
                 matches!(name, Some("dbg" | "pin" | "vec"))
@@ -1545,8 +1565,10 @@ impl<'a> Builder<'a> {
             functions.flat_map(|(number, all)| all.into_iter().map(move |f| (number, f)));
         let functions = functions.collect();
         let to = self.new_value();
-        self.point_to(to, targets);
-        self.note(to).owner = owner;
+        if !self.gives_new.contains(&node) {
+            self.point_to(to, targets);
+            self.note(to).owner = owner;
+        }
         let call = Action::Call(Call {
             about: About::Run,
             to,

@@ -134,6 +134,15 @@ impl Manifest {
             all.filter_map(Value::as_table).flatten()
         })
     }
+
+    /// The packages that this one puts in place of others, as in
+    /// `[patch.crates-io] serde = { path = "tests/serde" }`.
+    fn replaced(&self) -> impl Iterator<Item = (&String, &Value)> {
+        let patches = self.table.get("patch").and_then(Value::as_table);
+        let patches = patches.into_iter().flat_map(Table::values);
+        let all = patches.chain(self.table.get("replace"));
+        all.filter_map(Value::as_table).flatten()
+    }
 }
 
 /// All packages, with what they call each other.
@@ -201,16 +210,20 @@ impl<'a> Manifests<'a> {
         let mut todo: Vec<String> = folders.filter(|folder| !is_test(folder)).collect();
         let mut real = HashSet::new();
         while let Some(folder) = todo.pop() {
-            if let Some(manifest) = by_folder.get(&*folder) {
-                let needed = manifest.dependencies_in(&["build-dependencies", "dependencies"]);
-                todo.extend(needed.filter_map(
-                    |(key, value)| match self.source(manifest, key, value) {
-                        Source::Folder(folder) if !real.contains(&folder) => Some(folder),
-                        _ => None,
-                    },
-                ));
+            if !real.insert(folder.clone()) {
+                continue;
             }
-            real.insert(folder);
+            let Some(manifest) = by_folder.get(&*folder) else {
+                continue;
+            };
+            let needed = manifest.dependencies_in(&["build-dependencies", "dependencies"]);
+            let needed = needed.chain(manifest.replaced());
+            todo.extend(needed.filter_map(
+                |(key, value)| match self.source(manifest, key, value) {
+                    Source::Folder(folder) if !real.contains(&folder) => Some(folder),
+                    _ => None,
+                },
+            ));
         }
         real
     }
@@ -349,6 +362,46 @@ mod tests {
         let mut tests: Vec<&str> = tests.map(|package| &*package.name).collect();
         tests.sort_unstable();
         assert_eq!(tests, ["app_fuzz", "helper", "server"]);
+    }
+
+    /// Each was once looked at again for every package that needs it.
+    #[test]
+    fn hundreds_of_packages_can_need_each_other() {
+        let all = 0..300;
+        let needed = all
+            .clone()
+            .map(|n| format!("p{n} = {{ path = \"../p{n}\" }}\n"));
+        let needed: String = needed.collect();
+        let files = all.map(|n| {
+            let text = format!("[package]\nname = \"p{n}\"\n[dependencies]\n{needed}");
+            (format!("p{n}/Cargo.toml"), text)
+        });
+        let files: Vec<(String, String)> = files.collect();
+        let files: Vec<_> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let start = std::time::Instant::now();
+        assert_eq!(found(&files).packages.len(), 300);
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
+    /// cargo then uses this one in place of the real one.
+    #[test]
+    fn a_package_that_replaces_another_is_real() {
+        for line in [
+            "[patch.crates-io]\nx = { path = \"tests/x\" }",
+            "[patch.\"https://example.com/x\"]\nx = { path = \"tests/x\" }",
+            "[replace]\n\"x:1.0.0\" = { path = \"tests/x\" }",
+        ] {
+            let app = format!("[package]\nname = \"app\"\n[dependencies]\nx = \"1\"\n{line}");
+            let found = found(&[
+                ("Cargo.toml", &app),
+                ("tests/x/Cargo.toml", "[package]\nname = \"x\""),
+            ]);
+            let tests = found.packages.iter().filter(|package| package.is_test);
+            assert_eq!(tests.count(), 0, "{line}");
+        }
     }
 
     #[test]

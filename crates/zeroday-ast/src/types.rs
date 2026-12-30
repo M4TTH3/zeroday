@@ -158,9 +158,12 @@ impl Project {
         };
         let method = file.tree.text(*method);
         let mut names = Vec::new();
-        // The `T` of `fn save<T: Store>(store: T)` can be any type.
-        let can_tell = |ty: &&Type| ty.is_known() && !ty.name.starts_with('<');
-        for ty in ty.with_target().filter(can_tell) {
+        for ty in ty.with_target().filter(|ty| ty.is_known()) {
+            // The `T` of `fn save<T: Store>(store: T)` can be any type that is a `Store`.
+            if let Some(parameter) = ty.parameter() {
+                names.extend(self.needed_methods(call, parameter, method));
+                break;
+            }
             let name = format!("{}::{method}", ty.name);
             // A type hides what it points to, so the first one that has the
             // method is it. Cloning an `Rc` never clones what is in it.
@@ -174,12 +177,39 @@ impl Project {
         names
     }
 
+    /// The full names that a method of a type parameter has in the traits of the project that
+    /// the code asks for. A macro can write code that we cannot see, so then there are none.
+    fn needed_methods(&self, call: Place, parameter: &str, method: &str) -> Vec<String> {
+        let file = self.file(call.file);
+        let mut traits = Vec::new();
+        for bound in file.tree.bounds(call.node, parameter).unwrap_or_default() {
+            file.tree.each_child(bound, &mut |needs| {
+                if let Kind::Other { children, .. } = file.tree.kind(needs) {
+                    traits.extend(children.iter().flat_map(|&id| file.names.globals(id)));
+                }
+            });
+        }
+        let is_seen = |name: &&String| !self.is_in_a_macro(name);
+        let names = traits.into_iter().filter(is_seen);
+        let names = names.map(|name| format!("{name}::{method}"));
+        names
+            .filter(|name| !self.defined(name).is_empty())
+            .collect()
+    }
+
     /// The name, if there is one or if all of them mean the same thing. A file
-    /// that is in two modules gives everything in it two names.
+    /// that is in two modules gives everything in it two names. Nobody defines a name such as
+    /// `Page::default` after a `derive`, so then it is about what it belongs to.
     fn only_name<'n>(&self, names: &'n [String]) -> Option<&'n String> {
         let (first, more) = names.split_first()?;
-        let places = self.defined(first);
-        let is_same = |name: &String| !places.is_empty() && self.defined(name) == places;
+        let meaning = |name: &'n str| match self.defined(name) {
+            [] => name
+                .rsplit_once("::")
+                .map(|(owner, last)| (self.defined(owner), last)),
+            places => Some((places, "")),
+        };
+        let known = meaning(first).filter(|(places, _)| !places.is_empty());
+        let is_same = |name: &'n String| known.is_some() && meaning(name) == known;
         more.iter().all(is_same).then_some(first)
     }
 }
@@ -254,8 +284,12 @@ impl Search<'_> {
             Kind::Call { callee, .. } => self.result(file.names.globals(*callee)),
             Kind::MethodCall { receiver, .. } => self.method(place, at(*receiver)),
             // All ways have the same type, so one with a known type is enough. Others may
-            // only leave the function.
-            Kind::Match { arms, .. } => arms.iter().find_map(|&arm| self.value(at(arm))),
+            // only leave the function. One with a `#[cfg]` may not be there at all.
+            Kind::Match { arms, .. } => {
+                let arms = arms.iter().take_while(|_| self.left.get() > 0);
+                let mut arms = arms.filter(|&&arm| !file.tree.is_conditional(arm));
+                arms.find_map(|&arm| self.value(at(arm)))
+            }
             Kind::Arm { body, .. } => self.value(at(*body)),
             Kind::If {
                 then,
@@ -264,7 +298,7 @@ impl Search<'_> {
             } => self.value(at(*then)).or_else(|| self.value(at(*otherwise))),
             Kind::Block {
                 value: Some(value), ..
-            } => self.value(at(*value)),
+            } if !file.tree.is_conditional(*value) => self.value(at(*value)),
             _ => None,
         }
     }
@@ -301,8 +335,10 @@ impl Search<'_> {
             known.or_else(|| self.result_of(self.called(call)?))
         };
         let method = file.tree.text(*method);
+        // Your own `get::<T>()` can give anything.
         if let [ty] = types[..]
             && let Some(outside) = opens(method, args.is_empty())
+            && self.called(call).is_none()
         {
             return Some(Type {
                 name: outside.to_owned(),
@@ -587,7 +623,7 @@ impl Search<'_> {
                 }
                 Kind::For { over, .. } => self.each(at(*over))?,
                 Kind::Param { ty: None, .. } if file.tree.is_self_name(binding) => {
-                    return self.own_type(file, around);
+                    return self.own_type(at(around));
                 }
                 Kind::Param { ty: None, .. } => self.closure_input(at(around))?,
                 Kind::Pattern { .. } | Kind::Named { .. } => {
@@ -828,13 +864,21 @@ impl Search<'_> {
     }
 
     /// What `self` is in a method.
-    fn own_type(&self, file: &File, inside: NodeId) -> Option<Type> {
-        file.tree.around(inside).find_map(|id| {
+    fn own_type(&self, inside: Place) -> Option<Type> {
+        let file = self.project.file(inside.file);
+        file.tree.around(inside.node).find_map(|id| {
             let Kind::Impl { target, .. } = file.tree.kind(id) else {
                 return None;
             };
             let name = self.project.only_name(file.names.globals(*target))?;
-            Some(Type::plain(name))
+            let args = match file.tree.kind(*target) {
+                Kind::NamedType { types, .. } => self.all_written(inside, types)?,
+                _ => Vec::new(),
+            };
+            Some(Type {
+                name: name.clone(),
+                args,
+            })
         })
     }
 }

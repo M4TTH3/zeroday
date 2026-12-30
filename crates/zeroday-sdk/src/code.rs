@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use zeroday_ast::{File, Kind, NodeId, Place, Span, Type};
+use zeroday_ast::{File, FormatPart, Kind, Literal, NodeId, Place, Span, Type};
 
 use crate::{Sources, secrets};
 
@@ -75,6 +75,43 @@ impl<'a> Code<'a> {
     /// `Binary`.
     pub fn text_of(self, span: Span) -> &'a str {
         self.source().tree.text(span)
+    }
+
+    /// What is between the quotes of a text such as `"a"`, `r#"a"#` or `'a'`. `None` for
+    /// other code. A `\n` in it is still two letters.
+    pub fn quoted(self) -> Option<&'a str> {
+        if !matches!(self.kind(), Kind::Literal(Literal::Text | Literal::Char)) {
+            return None;
+        }
+        let text = self.text();
+        let quotes = ['"', '\''];
+        text.get(text.find(quotes)? + 1..text.rfind(quotes)?)
+    }
+
+    /// The parts of a text that a macro such as `format!` or `info!` puts values into. Call it
+    /// on the text itself. The numbers are those in [`Code::args`] of the macro.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FormatPart};
+    ///
+    /// /// The values that a `format!` shows with `{:?}`.
+    /// fn debugged(format: Code) -> Vec<Code> {
+    ///     let args = format.args();
+    ///     let parts = args.first().map_or(Vec::new(), |text| text.format_parts());
+    ///     let shown = parts.into_iter().filter_map(|part| match part {
+    ///         FormatPart::Value { arg, style: "?" } => arg,
+    ///         _ => None,
+    ///     });
+    ///     shown.map(|arg| args[arg]).collect()
+    /// }
+    /// ```
+    pub fn format_parts(self) -> Vec<FormatPart<'a>> {
+        let Some(Kind::Macro { args, .. }) = self.parent().map(Code::kind) else {
+            return Vec::new();
+        };
+        let number = args.iter().position(|&arg| arg == self.place.node);
+        let tree = &self.source().tree;
+        number.map_or(Vec::new(), |number| tree.format_parts(args, number))
     }
 
     /// Its name without what comes before it, so `b` for `a.b()`, `a::b()` and
@@ -187,6 +224,14 @@ impl<'a> Code<'a> {
             .find(|code| matches!(code.kind(), Kind::Function { .. }))
     }
 
+    /// The type of the `impl` around it, which is `Self` there.
+    pub fn self_type(self) -> Option<Code<'a>> {
+        self.around().find_map(|around| match around.kind() {
+            Kind::Impl { target, .. } => Some(self.at(*target)),
+            _ => None,
+        })
+    }
+
     /// Everything around it, from the inside out.
     pub fn around(self) -> impl Iterator<Item = Code<'a>> {
         let tree = &self.source().tree;
@@ -247,6 +292,24 @@ impl<'a> Code<'a> {
             Kind::MethodCall { receiver, .. } => Some(self.at(*receiver)),
             _ => None,
         }
+    }
+
+    /// The `a` and the `b` in `a..b`, also in a pattern. One that nobody wrote is `None`, so
+    /// `..200` has only an end. Gives `None` for code that is not a range.
+    pub fn range_ends(self) -> Option<(Option<Code<'a>>, Option<Code<'a>>)> {
+        let Kind::Other { name, children } = self.kind() else {
+            return None;
+        };
+        if !matches!(*name, "range" | "range_pattern") {
+            return None;
+        }
+        let ends: Vec<Code> = children.iter().map(|&end| self.at(end)).collect();
+        Some(match ends[..] {
+            [start, end] => (Some(start), Some(end)),
+            [end] if self.text().starts_with("..") => (None, Some(end)),
+            [start] => (Some(start), None),
+            _ => (None, None),
+        })
     }
 
     /// The type of a value, variable or field. `None` if nobody wrote it down,

@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use zeroday_sdk::{
-    Code, Example, Findings, Kind, Literal, Plugin, ProjectCx, Taint, any_of, call, method,
-    parse_to_number, value_of, web_request_params,
+    Code, Example, Findings, FormatPart, Kind, Literal, Plugin, ProjectCx, Taint, any_of, call,
+    method, parse_to_number, value_of, web_request_params,
 };
+
+use super::LONG;
 
 /// Reports a redirect to an address that a visitor can choose. A link to your site can then
 /// end at a page that looks the same and asks for a password.
@@ -195,7 +197,8 @@ fn location_headers<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
         let is_header = code.name() == "LOCATION" || sets_a_header(around);
         // This says where something new is. No browser goes there.
         let statement = code.around().take_while(|code| !is_statement(*code)).last();
-        let is_new = statement.is_some_and(|code| code.inside().any(says_created));
+        let is_new = statement
+            .is_some_and(|code| code.text().len() <= LONG && code.inside().any(says_created));
         let mut parts = parts.iter().map(|&part| code.at(part));
         if is_header && !is_new && parts.any(|part| part == code) {
             found.extend(parts.next());
@@ -217,10 +220,10 @@ fn says_created(code: Code) -> bool {
 
 fn is_location(code: Code) -> bool {
     match code.kind() {
-        Kind::Literal(Literal::Text) => code
-            .text()
-            .trim_matches('"')
-            .eq_ignore_ascii_case("location"),
+        Kind::Literal(_) => {
+            let text = code.quoted();
+            text.is_some_and(|text| text.eq_ignore_ascii_case("location"))
+        }
         Kind::Path { .. } => code.name() == "LOCATION" && code.is_named("header::LOCATION"),
         _ => false,
     }
@@ -245,8 +248,10 @@ fn sets_a_header(code: Code) -> bool {
                         .is_some_and(|made| made.text().contains("HeaderMap"));
                 is_header(code.name()) || is_map && code.name() != "get"
             }
+            // An answer has a status, some headers and a body.
             Kind::List { items } => items
                 .iter()
+                .take(10)
                 .any(|&item| code.at(item).text().starts_with("StatusCode::")),
             _ => false,
         })
@@ -298,9 +303,9 @@ fn gets_another_host(code: Code) -> bool {
     };
     matches!(code.kind(), Kind::MethodCall { .. })
         && code.name() == "into_parts"
-        && code
-            .function()
-            .is_some_and(|function| function.inside().any(is_of_this))
+        && code.function().is_some_and(|function| {
+            function.text().len() <= LONG && function.inside().any(is_of_this)
+        })
 }
 
 /// Whether some code is a sum such as `"/users/".to_owned() + name`, or the `name` in
@@ -322,6 +327,9 @@ fn is_after_a_host(code: Code) -> bool {
     let (Some(made), Some(function)) = (text.created_by(), call.function()) else {
         return false;
     };
+    if function.text().len() > LONG {
+        return false;
+    }
     let is_started = match made.kind() {
         Kind::Let {
             value: Some(value), ..
@@ -379,7 +387,7 @@ fn is_replaced(made: Code) -> bool {
         _ => false,
     };
     made.function()
-        .is_none_or(|function| function.inside().any(changes))
+        .is_none_or(|function| function.text().len() > LONG || function.inside().any(changes))
 }
 
 /// Methods that give the same text again.
@@ -408,7 +416,9 @@ fn has_a_host(mut code: Code) -> bool {
                 return code.is_named("format") && host_arguments(code).is_empty();
             }
             _ => {
-                return fixed_text(code)
+                return code
+                    .quoted()
+                    .map(fixed)
                     .is_some_and(|text| host_end(&format!("{text}{VALUE}")) <= text.len());
             }
         };
@@ -462,50 +472,26 @@ fn taken_apart<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
 fn host_arguments(format: Code) -> Vec<usize> {
     let args = format.args();
     let all = (1..args.len()).collect();
-    let Some(text) = args.first().and_then(|&text| fixed_text(text)) else {
+    let parts = args.first().map_or(Vec::new(), |text| text.format_parts());
+    // Something like `concat!("/", "{}")`.
+    if parts.is_empty() {
         return all;
-    };
-    let mut rest = &text[..];
+    }
     let mut address = String::new();
     let mut numbers = Vec::new();
-    let mut next = 1;
-    while let Some(at) = rest.find(['{', '}']) {
-        address += &rest[..at];
-        let (brace, after) = rest[at..].split_at(1);
-        if let Some(after) = after.strip_prefix(brace) {
-            address += brace;
-            rest = after;
-            continue;
-        }
-        let Some((inside, after)) = after.split_once('}') else {
-            return all;
-        };
-        let name = inside.split(':').next().unwrap_or_default().trim();
-        let is_it = |arg: &Code| match arg.kind() {
-            Kind::Named { .. } => arg.name() == name,
-            _ => arg.text() == name,
-        };
-        let number = match name.parse::<usize>() {
-            Ok(number) => number.checked_add(1),
-            Err(_) if name.is_empty() => {
-                next += 1;
-                Some(next - 1)
+    for part in parts {
+        match part {
+            FormatPart::Text(text) => address += &fixed(text),
+            FormatPart::Value { arg: None, .. } => return all,
+            FormatPart::Value { arg: Some(arg), .. } => {
+                if starts_with_slash(args[arg]) {
+                    address.push('/');
+                }
+                address.push(VALUE);
+                numbers.push(arg);
             }
-            Err(_) => args.iter().position(is_it),
-        };
-        // `{:.*}` and `{:1$}` use more than one argument.
-        let is_plain = !inside.contains(".*") && !inside.contains('$');
-        let Some(number) = number.filter(|&number| is_plain && number < args.len()) else {
-            return all;
-        };
-        if starts_with_slash(args[number]) {
-            address.push('/');
         }
-        address.push(VALUE);
-        numbers.push(number);
-        rest = after;
     }
-    address += rest;
     numbers.truncate(address[..host_end(&address)].matches(VALUE).count());
     numbers
 }
@@ -513,16 +499,10 @@ fn host_arguments(format: Code) -> Vec<usize> {
 /// Stands for a part of an address that we do not know.
 const VALUE: char = '\0';
 
-/// What is between the quotes of a text. A `\` counts as something that we do not know,
-/// because it can be a `/` or nothing at all, and browsers read it as a `/` too.
-fn fixed_text(code: Code) -> Option<String> {
-    if !matches!(code.kind(), Kind::Literal(Literal::Text | Literal::Char)) {
-        return None;
-    }
-    let quotes = ['"', '\''];
-    let (start, end) = (code.text().find(quotes)?, code.text().rfind(quotes)?);
-    let text = code.text().get(start + 1..end)?;
-    Some(text.replace('\\', &VALUE.to_string()))
+/// What we know of a text in the code. A `\` counts as something that we do not know, because
+/// it can be a `/` or nothing at all, and browsers read it as a `/` too.
+fn fixed(text: &str) -> String {
+    text.replace('\\', &VALUE.to_string())
 }
 
 /// Where the host of an address surely ends. What comes after it cannot change the host. If
@@ -716,6 +696,14 @@ async fn folder(uri: Uri) -> Response {
 mod tests {
     use super::*;
     use crate::check;
+
+    /// Looking through all of it for each call would take hours.
+    #[test]
+    fn nothing_is_safe_in_a_very_long_function() {
+        let code = "let mut a = String::from(\"/a/\"); a.push_str(&p.next); Redirect::to(&a)";
+        finds(code, 0);
+        finds(&format!("{} {code}", "x();".repeat(LONG / 4)), 1);
+    }
 
     #[test]
     fn examples_fit() {

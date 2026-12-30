@@ -1,11 +1,6 @@
-#![expect(
-    clippy::mutable_key_type,
-    reason = "the hash of code is only about its place"
-)]
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use zeroday_sdk::{Code, Example, Findings, Kind, Literal, Plugin, ProjectCx};
+use zeroday_sdk::{Code, Example, Findings, Kind, Literal, Plugin, ProjectCx, words};
 
 /// Reports a check that keeps requests out of your own network, but forgets some
 /// addresses. A visitor can use those to make the server talk to machines that only it can
@@ -144,32 +139,22 @@ impl<'a> Checks<'a> {
             _ => is_list(code),
         });
         let function = |code: Code<'a>| code.function().filter(|f| !f.is_test());
-        let mut last: HashSet<_> = looks.into_iter().filter_map(function).collect();
-        let mut all = last.clone();
+        let mut all = HashSet::new();
+        let mut last: Vec<_> = looks.into_iter().filter_map(function).collect();
+        last.retain(|&function| all.insert(function));
         let (mut callers, mut callees) = (HashMap::new(), HashMap::new());
         for _ in 0..3 {
-            let names: HashSet<_> = last.iter().map(|function| function.name()).collect();
-            let calls = cx.find(|code| {
-                let is_call = matches!(
-                    code.kind(),
-                    Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Path { .. }
-                );
-                is_call && names.contains(code.name())
-            });
-            let mut next = HashSet::new();
-            for call in calls {
-                let Some(caller) = function(call) else {
-                    continue;
-                };
-                for callee in call.targets() {
-                    if last.contains(&callee) && callee != caller {
-                        callers.entry(callee).or_insert_with(Vec::new).push(caller);
-                        callees.entry(caller).or_insert_with(Vec::new).push(callee);
-                        next.insert(caller);
-                    }
+            let mut next = Vec::new();
+            for callee in last {
+                let calls = cx.callers(callee).into_iter().filter_map(function);
+                for caller in calls.filter(|&caller| caller != callee) {
+                    callers.entry(callee).or_insert_with(Vec::new).push(caller);
+                    callees.entry(caller).or_insert_with(Vec::new).push(callee);
+                    next.push(caller);
                 }
             }
-            last = next.into_iter().filter(|&f| all.insert(f)).collect();
+            next.retain(|&function| all.insert(function));
+            last = next;
         }
         let read = |&function: &Code<'a>| (function, Function::read(function, &constants));
         Checks {
@@ -509,7 +494,7 @@ impl<'a> Function<'a> {
             _ if refuses_ipv6(code) => self.knows.extend(IPV6),
             // `127.0.0.0/8` is always a network, but `127.0.0.1` can be where a server listens.
             Kind::Literal(Literal::Text) if code.text().contains('/') || is_compared(code) => {
-                self.look_at_text(code.text().trim_matches('"'));
+                self.look_at_text(code.quoted().unwrap_or_default());
             }
             Kind::Literal(Literal::Number) => {
                 let number = code.text().to_lowercase().replace('_', "");
@@ -808,7 +793,7 @@ fn refuses_ipv6(code: Code) -> bool {
         _ => (None, None),
     };
     let name = code.function().map_or("", |function| function.name());
-    let is_turned_around = name.split('_').any(|part| ["non", "not"].contains(&part));
+    let is_turned_around = words(name).any(|word| word == "non" || word == "not");
     let is_positive = (has_word(name, LETS_THROUGH) && !is_turned_around)
         || other.is_some_and(|v4| last_line(v4).text().starts_with('!'));
     body.is_some_and(|body| match last_line(body).text() {
@@ -834,9 +819,8 @@ fn last_line(mut code: Code) -> Code {
 }
 
 /// Whether a word in a name such as `is_blocked_ip` starts with one of these.
-fn has_word(name: &str, words: &[&str]) -> bool {
-    let mut parts = name.split('_').map(str::to_lowercase);
-    parts.any(|part| words.iter().any(|word| part.starts_with(word)))
+fn has_word(name: &str, starts: &[&str]) -> bool {
+    words(name).any(|word| starts.iter().any(|start| word.starts_with(start)))
 }
 
 #[cfg(test)]
@@ -871,6 +855,18 @@ mod tests {
             }}
             fn is_blocked4(ip: Ipv4Addr) -> bool {{ {v4} }}"
         )
+    }
+
+    #[test]
+    fn a_check_can_be_imported_under_another_name() {
+        let check = check_with("ip.is_loopback() || ip.is_private()", "false")
+            .replace("is_blocked", "is_own");
+        let code = format!(
+            "mod net {{ pub {check} }}
+            mod web {{ use crate::net::is_own as stop_at;
+                fn f(url: &Url) {{ if stop_at(url.ip()) {{ return; }} get(url); }} }}"
+        );
+        assert_eq!(forgets(&code).len(), 1);
     }
 
     #[test]

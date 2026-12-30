@@ -466,7 +466,7 @@ pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     problems.extend(functions.into_iter().map(|(path, lines)| Problem {
         path: path.to_owned(),
         what: format!(
-            "has too much code to follow all data through {}",
+            "has too much code to follow all data through {}, so issues can be missing, and others can come from a guess about what it does",
             functions_on(&lines)
         ),
     }));

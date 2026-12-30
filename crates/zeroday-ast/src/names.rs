@@ -546,8 +546,11 @@ impl<'t> Resolver<'t> {
             if let Kind::TypeDef { name, parts } = self.tree.kind(id) {
                 for &part in parts {
                     if let Kind::Variant { name: case, .. } = self.tree.kind(part) {
-                        let case = join(self.text(*name), &[self.text(*case)]);
-                        module.cases.insert(case);
+                        let (ty, case) = (self.text(*name), self.text(*case));
+                        // All cases have the name of the enum in theirs.
+                        if ty.len() + case.len() < MAX_LENGTH {
+                            module.cases.insert(join(ty, &[case]));
+                        }
                     }
                 }
             }

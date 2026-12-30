@@ -27,6 +27,11 @@ mod secret;
 mod sql;
 mod unwrap;
 
+/// How many letters a function can have if a rule looks through all of it for every call in
+/// there. That is about 800 lines. In longer ones a rule says that nothing makes the call
+/// safe. Without this, a file with one very long function takes hours.
+const LONG: usize = 30_000;
+
 pub use address::IncompleteAddressCheck;
 pub use adjust::{Adjust, Adjusted, leave_out, with_limits};
 pub use allocation::HugeAllocation;

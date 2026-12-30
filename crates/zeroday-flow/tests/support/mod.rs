@@ -19,8 +19,13 @@ pub fn look(taint: &Taint, code: &str) -> Outcome {
     find_routes(&project, taint, Options::default())
 }
 
-/// Every piece of code has one bug. `f {` is short for a function that gets `p`
-/// from a visitor.
+/// `f {` is short for a function that gets `p` from a visitor.
+pub fn full(code: &str) -> String {
+    let code = format!(" {code}");
+    code.replace(" f {", " fn f(Query(p): Query<P>) {")
+}
+
+/// Every piece of code has one bug. It can be short, see [`full`].
 #[track_caller]
 pub fn all_are_found(codes: &[&str]) {
     each_has(1, codes);
@@ -34,10 +39,6 @@ pub fn none_are_found(codes: &[&str]) {
 
 #[track_caller]
 fn each_has(count: usize, codes: &[&str]) {
-    let full = |code: &str| {
-        let code = format!(" {code}");
-        code.replace(" f {", " fn f(Query(p): Query<P>) {")
-    };
     let is_wrong = |code: &String| look(&sql(), code).routes.len() != count;
     let wrong: Vec<String> = codes
         .iter()

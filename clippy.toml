@@ -1,0 +1,2 @@
+# The hash of `Code` is only about its place, which never changes.
+ignore-interior-mutability = ["zeroday_sdk::Code"]

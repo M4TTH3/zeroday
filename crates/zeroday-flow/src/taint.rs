@@ -467,7 +467,9 @@ impl Taint {
     /// not the `x` in `x.name()`.
     ///
     /// If we know the function, dangerous functions of the same kind are added.
-    /// With `sqlx::query`, those are the ones that run SQL in other libraries.
+    /// With `sqlx::query`, those are the ones that run SQL in other libraries. With
+    /// `std::fs::File::open`, they only read a file or folder, and with
+    /// `std::fs::File::create`, they can change it.
     /// [`Taint::without_library_data`] turns that off.
     pub fn sink(mut self, sink: impl Into<Argument>) -> Self {
         self.sinks.push(sink.into());

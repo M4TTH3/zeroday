@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx, Route};
+use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx, Route, words};
 
 /// Reports a parser or decoder that calls itself while it reads, such as once for each open
 /// bracket, if nothing limits how deep that goes. A small file with 100,000 brackets then
@@ -336,13 +336,9 @@ impl Plugin for EndlessNesting {
         "endless-nesting"
     }
 
-    #[expect(
-        clippy::mutable_key_type,
-        reason = "the hash of code is only about its place"
-    )]
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let names = &Names::new(cx);
-        let functions = cx.find(|code| matches!(code.kind(), Kind::Function { .. }));
+        let functions = cx.functions();
         let mut formats = HashSet::new();
         for visit in nested_visits(cx, &functions, names) {
             if formats.insert(parser(visit)) {
@@ -457,7 +453,7 @@ fn functions_of<'a>(calls: &[Code<'a>]) -> Vec<Code<'a>> {
 /// The type that some code is a method of, or its file. Two functions of one parser have
 /// the same.
 fn parser(code: Code) -> String {
-    let names = own_type(code).map(Code::full_names);
+    let names = code.self_type().map(Code::full_names);
     let name = names.and_then(|names| names.into_iter().next());
     name.unwrap_or_else(|| code.file().to_owned())
 }
@@ -477,10 +473,6 @@ fn parser_or_folder(function: Code) -> String {
 /// Where a serde format of your own goes one level deeper, which is a `visit_seq` or
 /// `visit_map` without a limit. serde then calls the same deserializer again for what is
 /// in there, so the project itself has no circle of calls.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "the hash of code is only about its place"
-)]
 fn nested_visits<'a>(cx: &ProjectCx<'a>, functions: &[Code<'a>], names: &Names) -> Vec<Code<'a>> {
     let formats = formats_of_serde(cx);
     if formats.is_empty() {
@@ -594,7 +586,11 @@ fn input<'a>(function: Code<'a>, names: &Names) -> Option<Input<'a>> {
     if result.is_some_and(|result| function.at(result).inside().any(is_result)) {
         return Some(Input::Combinator);
     }
-    let params: Vec<Code> = params.iter().map(|&param| function.at(param)).collect();
+    /// Each one needs a look at the whole function. Real ones have far fewer.
+    const MAX_PARAMS: usize = 50;
+
+    let params = params.iter().take(MAX_PARAMS);
+    let params: Vec<Code> = params.map(|&param| function.at(param)).collect();
     if let Some(&reader) = params.iter().find(|&&param| is_reader(param, names)) {
         return Some(Input::Reader(variable(reader)));
     }
@@ -625,7 +621,8 @@ fn is_reader(param: Code, names: &Names) -> bool {
                 .iter()
                 .any(|name| names.holders.contains(name))
         };
-        return own_type(param).is_some_and(|ty| is_reader_name(ty.name()) || is_holder(ty));
+        let own = param.self_type();
+        return own.is_some_and(|ty| is_reader_name(ty.name()) || is_holder(ty));
     }
     let Some(ty) = ty.map(|ty| param.at(ty)) else {
         return false;
@@ -717,14 +714,6 @@ fn has_type_named(ty: Code, is_it: impl Fn(&str) -> bool) -> bool {
         .inside()
         .filter(|part| !part.text().starts_with("Self::"));
     parts.any(|part| matches!(part.kind(), Kind::NamedType { .. }) && is_it(part.name()))
-}
-
-/// The type in the `impl` around some code.
-fn own_type(code: Code<'_>) -> Option<Code<'_>> {
-    code.around().find_map(|around| match around.kind() {
-        Kind::Impl { target, .. } => Some(around.at(*target)),
-        _ => None,
-    })
 }
 
 /// The name of the variable that an input makes. Empty if it takes something apart.
@@ -918,10 +907,6 @@ fn inner(value: Code) -> Option<NodeId> {
 
 /// Whether something limits how often these calls can go in a circle. That can also be in
 /// a function that is called on the way, such as `self.enter()?`, or in the lexer.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "the hash of code is only about its place"
-)]
 fn is_limited<'a>(circle: &[Code<'a>], names: &Names, called: &mut Called<'a>) -> bool {
     let functions = functions_of(circle);
     // What another way through the parser checks does not help here.
@@ -970,10 +955,6 @@ fn is_limited<'a>(circle: &[Code<'a>], names: &Names, called: &mut Called<'a>) -
 type Called<'a> = HashMap<Code<'a>, Vec<Code<'a>>>;
 
 /// Everything that some functions call and that leads back to them.
-#[expect(
-    clippy::mutable_key_type,
-    reason = "the hash of code is only about its place"
-)]
 fn others_in_parser<'a>(functions: &[Code<'a>], called: &mut Called<'a>) -> HashSet<Code<'a>> {
     let mut callers: HashMap<Code, Vec<Code>> = HashMap::new();
     let mut seen: HashSet<Code> = functions.iter().copied().collect();
@@ -1119,9 +1100,8 @@ fn is_depth(value: Code) -> bool {
 }
 
 /// Whether one of the words in a name such as `max_depth` is one of these.
-fn has_word(name: &str, words: &[&str]) -> bool {
-    name.split('_')
-        .any(|word| words.iter().any(|known| word.eq_ignore_ascii_case(known)))
+fn has_word(name: &str, wanted: &[&str]) -> bool {
+    words(name).any(|word| wanted.contains(&&*word))
 }
 
 #[cfg(test)]

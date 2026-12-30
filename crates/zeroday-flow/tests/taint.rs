@@ -839,10 +839,10 @@ fn a_method_of_an_unknown_type_is_a_guess() {
 
 #[test]
 fn a_function_with_too_many_sinks_is_listed() {
-    let sinks = "sqlx::query(x);".repeat(250);
+    let sinks = "sqlx::query(x);".repeat(1_050);
     let code = format!("fn f(Query(p): Query<P>) {{ g(&p.name); }} fn g(x: &str) {{ {sinks} }}");
     let (_, outcome) = look(&sql(), &code);
-    assert_eq!((outcome.routes.len(), outcome.skipped.len()), (200, 1));
+    assert_eq!((outcome.routes.len(), outcome.skipped.len()), (1_000, 1));
 }
 
 #[test]

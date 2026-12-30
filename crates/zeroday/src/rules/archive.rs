@@ -2,9 +2,9 @@ use zeroday_sdk::{
     Example, Findings, Plugin, ProjectCx, Taint, call, input_of_type, method, parse_to_number,
 };
 
-/// Reports a file or folder with a path that comes out of a zip, tar, 7z, rar or cab
-/// file. A file in there can be called `../../.bashrc`, and then it ends up outside the
-/// folder that you unpack to.
+/// Reports a file or folder that is written, moved or deleted, if its path comes out of a
+/// zip, tar, 7z, rar or cab file. A file in there can be called `../../.bashrc`, and then it
+/// ends up outside the folder that you unpack to.
 ///
 /// To fix it, unpack everything at once with `unpack` or `extract`, or one file of a tar
 /// with `unpack_in`. For a zip there is also `enclosed_name`, but that only looks at the
@@ -18,6 +18,9 @@ const STAYS_INSIDE: &str = "Does `function` make sure that the file in `matched`
 
 /// What is in an unpacked file also comes out of the archive.
 const READS: &[&str] = &[
+    "async_std::fs::File::open",
+    "async_std::fs::read",
+    "async_std::fs::read_to_string",
     "fs_err::File::open",
     "fs_err::read",
     "fs_err::read_to_string",
@@ -108,7 +111,9 @@ impl Plugin for ArchivePath {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let mut path = Taint::new()
-            .sink(call("std::fs::File::open").arg(0))
+            // Everything that writes, moves or deletes. If a program only reads a file with
+            // such a name, that does little harm.
+            .sink(call("std::fs::File::create").arg(0))
             // Of one file in a tar. `unpack_in` checks the path, but this does not.
             .sink(method("unpack").arg(0))
             .cleaned_by(parse_to_number())
@@ -243,8 +248,12 @@ mod tests {
                 "fn f(e: zip::read::ZipFile<'_, R>) {{ let text = {read}?; fs::write(text.line(), b); }}"
             )
         };
-        finds(&code("fs::read_to_string(to.join(e.name()))"), 2);
-        finds(&code("read(fs::File::open(to.join(e.name()))?)"), 2);
+        finds(&code("fs::read_to_string(to.join(e.name()))"), 1);
+        finds(&code("read(fs::File::open(to.join(e.name()))?)"), 1);
+        finds(
+            &code("async_std::fs::read_to_string(to.join(e.name())).await"),
+            1,
+        );
         finds(&code("fs::read_to_string(to)"), 0);
     }
 

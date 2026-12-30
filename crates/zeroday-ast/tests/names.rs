@@ -420,6 +420,26 @@ fn a_program_and_its_library_are_apart() {
     assert!(!project.name_ends_with("app::db::save", "crate::save"));
 }
 
+/// Otherwise everything in the program would have two names.
+#[test]
+fn a_program_that_is_named_in_the_manifest_is_the_same_one() {
+    let mut app = package("", "app");
+    let start = |path: &str, name: &str| (path.to_owned(), name.to_owned());
+    app.starts = vec![
+        start("src/main.rs", "bin::app"),
+        start("src/main.rs", "bin::other"),
+        start("tool.rs", "bin::tool"),
+    ];
+    let files = [
+        ("src/main.rs", "fn f() { g(); } fn g() {}"),
+        ("tool.rs", "fn h() {}"),
+    ];
+    let project = project_of(&files, vec![app]);
+    assert_eq!(called_from(&project), ["app::g"]);
+    assert_eq!(project.defined("app::bin::app::g"), []);
+    assert_eq!(project.defined("app::bin::tool::h").len(), 1);
+}
+
 #[test]
 fn packages_only_see_what_they_depend_on() {
     let mut app = package("", "app");
@@ -1316,6 +1336,10 @@ fn a_derived_default_has_a_type() {
         ("fn f() { Page::other(); }", "unknown"),
         ("fn f() { Other::default(); }", "unknown"),
         ("mod page { pub fn new() {} } fn f() { page::default(); }", "unknown"),
+        (
+            "type Other = other::Page; fn f() { Other::default(); }",
+            "unknown",
+        ),
         // Your own can give anything.
         (
             "impl Page { fn default() -> u8 { 1 } } fn f() { Page::default(); }",
@@ -1337,7 +1361,6 @@ fn a_derived_default_has_a_type() {
         "macro_rules! make { ($t:ident) => { impl $t { fn default() -> u8 { 1 } } } }
          struct Page; make!(Page);",
         "#[cfg(a)] #[derive(Default)] struct Page(u8); #[cfg(b)] #[derive(Default)] struct Page(u16);",
-        "#[derive(Default)] type Page = other::Page;",
     ] {
         let code = format!("{page} fn f() {{ Page::default(); }}");
         assert_eq!(type_in_package(&code), "unknown", "{page}");

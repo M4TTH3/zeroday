@@ -35,10 +35,12 @@ pub fn print_start(
         let text = secrets::hide(tree.source(), range, secrets);
         text.replace(">>>", "> > >").replace("<<<", "< < <")
     };
+    // The `name` in `"{name}"` has only letters. It is no secret, also if one is around it.
+    let name = |range: Range<usize>| tree.source()[range].to_owned();
     let tokens = tree.tokens(span);
     if tokens.is_empty() {
         // The `name` in `"{name}"` is only a part of a token.
-        let text = part(span.start as usize..span.end as usize);
+        let text = name(span.start as usize..span.end as usize);
         let is_all = text.len() <= limit;
         return (text, is_all);
     }
@@ -68,7 +70,7 @@ pub fn print_start(
                 Some(marked) => {
                     let (start, end) = (marked.start as usize, marked.end as usize);
                     let (before, after) = (part(range.start..start), part(end..range.end));
-                    format!("{before}>>>{}<<<{after}", part(start..end))
+                    format!("{before}>>>{}<<<{after}", name(start..end))
                 }
                 None => part(range),
             };
@@ -347,6 +349,35 @@ pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<
         };
         assert_eq!(print(&tree, span, None, &[], 10).unwrap(), "user");
         assert_eq!(print(&tree, span, None, &[], 3), None);
+    }
+
+    /// Otherwise the model reads that the value itself is hidden.
+    #[test]
+    fn a_name_inside_of_a_secret_is_shown() {
+        let code = r#"fn f() { info!("a://b:{password}secret1@c"); }"#;
+        let tree = zeroday_rust::read(code.to_owned());
+        let start = code.find("password").unwrap();
+        let end = start + "password".len();
+        let mark = Span {
+            start: start as u32,
+            end: end as u32,
+        };
+        let secret = start - 1..code.find('@').unwrap();
+        let span = tree.node(tree.root()).span;
+        let text = print(
+            &tree,
+            span,
+            Some(mark),
+            std::slice::from_ref(&secret),
+            1_000,
+        )
+        .unwrap();
+        assert!(text.contains(">>>password<<<"), "{text}");
+        assert!(!text.contains("secret1"), "{text}");
+        assert_eq!(
+            print(&tree, mark, None, &[secret], 100).unwrap(),
+            "password"
+        );
     }
 
     #[test]

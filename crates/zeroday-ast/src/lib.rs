@@ -9,6 +9,7 @@
 mod calls;
 mod circles;
 mod exports;
+mod format;
 mod hidden;
 mod kind;
 mod known;
@@ -25,6 +26,7 @@ mod uses;
 
 pub use calls::{Calls, Guess, Leads, MAX_TARGETS, Targets};
 pub use circles::{Circles, Use};
+pub use format::{FormatPart, holes};
 pub use hidden::Hidden;
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};

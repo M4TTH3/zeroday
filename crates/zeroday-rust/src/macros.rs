@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree as Parsed};
-use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why};
+use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, holes};
 
 use crate::parser::{child, children, is_comment};
 use crate::translate::Translator;
@@ -220,6 +220,9 @@ impl Translator<'_> {
             "enum", "fn", "for", "if", "impl", "let", "loop", "match", "mod", "struct", "trait",
             "union", "unsafe", "while", "|",
         ];
+        /// Each one takes a parser of its own and much memory. The macro is listed as not
+        /// fully read in any case.
+        const MAX_BLOCKS: usize = 1_000;
 
         let mut cursor = group.walk();
         let all: Vec<Node> = group.children(&mut cursor).collect();
@@ -235,7 +238,7 @@ impl Translator<'_> {
             }
             let span = self.span(*part);
             let is_after_words = std::mem::replace(&mut is_apart, true);
-            if !is_after_words {
+            if !is_after_words || blocks.len() >= MAX_BLOCKS {
                 continue;
             }
             let Some(parsed) = self.parser.parse(text) else {
@@ -620,29 +623,13 @@ fn end_of_repeated(body: &str, from: usize) -> Option<usize> {
 /// Each comes with its place in the text.
 fn names_in_text(text: &str) -> Vec<(usize, &str)> {
     let mut names = Vec::new();
-    let mut from = 0;
-    while let Some(open) = text[from..].find('{').map(|at| from + at) {
-        if text[open + 1..].starts_with('{') {
-            from = open + 2;
-            continue;
-        }
-        let Some(close) = text[open..].find('}').map(|at| open + at) else {
-            break;
-        };
-        from = close + 1;
-        // `\u{e9}` is a letter, not a name.
-        if text[..open].ends_with("\\u") && !text.starts_with('r') {
-            continue;
-        }
-        let inside = &text[open + 1..close];
-        let (name, style) = match inside.split_once(':') {
-            Some((name, style)) => (name, style),
-            None => (inside, ""),
-        };
+    for hole in holes(text) {
+        let inside = &text[hole.clone()];
+        let (name, style) = inside.split_once(':').unwrap_or((inside, ""));
         if is_name(name) {
-            names.push((open + 1, name));
+            names.push((hole.start, name));
         }
-        let style_start = close - style.len();
+        let style_start = hole.end - style.len();
         for (dollar, _) in style.match_indices('$') {
             let before = &style[..dollar];
             let is_part = |c: char| c.is_alphanumeric() || c == '_';

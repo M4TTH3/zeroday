@@ -284,7 +284,8 @@ fn a_function_that_is_too_long_is_listed() {
     let test = SystemTest::new()
         .rules("sql-normal,sql-precise")
         .file("src/lib.rs", &code);
-    let expected = "src/lib.rs has too much code to follow all data through the function on line 2";
+    let expected = "src/lib.rs has too much code to follow all data through the function on line 2, \
+        so issues can be missing, and others can come from a guess about what it does";
     assert_eq!(test.scan().problems(), [expected]);
 }
 

@@ -27,15 +27,19 @@ pub fn guess(project: &Project, call: Place) -> Guess {
         node: *receiver,
         ..call
     };
-    if !library::is_likely_own(name, file, args) {
-        return Guess::Nothing;
-    }
-    // Your trait can add a method to a type of others.
     let calls = project.calls();
+    // Your `call` is only the one of tower if it is in an `impl Service`, which others call.
+    let can_be = match library::is_likely_own(name, file, args) {
+        true => Guess::Any,
+        false if library::is_a_name_of_servers(name) && calls.has_own(name) => Guess::Own,
+        false => return Guess::Nothing,
+    };
+    // Your trait can add a method to a type of others.
     match made_by_others(project, value) {
-        None => Guess::Any,
+        None => can_be,
         Some(Foreign::Type(ty)) if calls.is_added_to(name, &ty) => Guess::Added(Some(ty)),
         Some(Foreign::Unknown) if calls.is_added(name) => Guess::Added(None),
+        Some(Foreign::Builder) if adds_to_a_builder(project, name) => Guess::Any,
         Some(_) => Guess::Nothing,
     }
 }
@@ -44,6 +48,8 @@ pub fn guess(project: &Project, call: Place) -> Guess {
 enum Foreign {
     /// Its last name.
     Type(String),
+    /// The one that a macro made for your own type.
+    Builder,
     Unknown,
 }
 
@@ -55,6 +61,7 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
     let file = project.file(value.file);
     let mut node = value.node;
     let mut is_direct = true;
+    let mut is_built = false;
     for _ in 0..MAX_STEPS {
         node = match file.tree.kind(node) {
             Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
@@ -77,6 +84,7 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                     return None;
                 }
                 is_direct = false;
+                is_built |= name == "build";
                 *receiver
             }
             Kind::Call { callee, args } => {
@@ -84,8 +92,11 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 // What comes out of a list can be yours, but a list itself is not.
                 let is_list = is_direct && is_a_container(project, at(*callee));
                 // `Data::new(Store::new())` has the methods of your `Store`.
+                // What it builds is yours again.
+                if !is_built && is_a_made_up_builder(project, at(*callee)) {
+                    return Some(Foreign::Builder);
+                }
                 let is_foreign = is_list
-                    || is_a_made_up_builder(project, at(*callee))
                     || is_made_elsewhere(project, at(*callee))
                         && !args.iter().any(|&arg| is_ours(project, at(arg)));
                 let name = file.names.globals(*callee).iter().next();
@@ -140,11 +151,27 @@ fn is_a_made_up_builder(project: &Project, callee: Place) -> bool {
     let mut names = project.file(callee.file).names.globals(callee.node).iter();
     names.any(|name| {
         name.rsplit_once("::").is_some_and(|(ty, function)| {
-            function.ends_with("builder")
+            (function == "builder" || function.ends_with("_builder"))
                 && !project.defined(ty).is_empty()
                 && project.defined(name).is_empty()
         })
     })
+}
+
+/// Whether the project has a method with this name in something like `impl UserBuilder`.
+fn adds_to_a_builder(project: &Project, method: &str) -> bool {
+    /// Far more than a name of a builder has. Then we do not look at all of them.
+    const MAX: usize = 100;
+
+    let all = project.calls().with_last_name(method);
+    all.len() > MAX
+        || all.iter().any(|at| {
+            let tree = &project.file(at.file).tree;
+            tree.around(at.node).any(|id| match tree.kind(id) {
+                Kind::Impl { target, .. } => tree.text(tree.node(*target).span).contains("Builder"),
+                _ => false,
+            })
+        })
 }
 
 /// Whether a function makes a standard list, map or text, as `HashMap::new()` does.

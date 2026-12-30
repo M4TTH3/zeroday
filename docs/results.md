@@ -181,7 +181,7 @@ For all features and no test code, give rust-analyzer this file with `--config-p
 
 In a git repo, every `.rs` file that git tracks, and new ones it does not ignore. Elsewhere, every `.rs` file outside of hidden folders and build output.
 
-- **Issues in test code are left out**, unless a rule asks for them. This includes the folders `tests`, `benches` and `examples`. Data that a test puts somewhere is not followed, but data from an example is.
+- **Issues in test code are left out**, unless a rule asks for them. This includes the folders `tests`, `benches`, `examples` and `fuzz`, but not a package in there that other code needs. Data that a test puts somewhere is not followed, but data from an example is.
 - **Macros are read** if what is inside looks like normal Rust, or like an object such as `json!({ "name": x.unwrap() })`.
 - **Some code is not fully read**: broken code, symbolic links, files over 5 MB, git repos inside the repo, and functions that are too large to follow data through. `problems` lists it.
 

@@ -169,8 +169,8 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
     }
 
     /// Makes sure that there are not more than `max`. Loses detail first. If that is not
-    /// enough, it leaves out the last ones and says so.
-    pub fn limit(&mut self, max: usize, fields: &Fields) -> bool {
+    /// enough, it leaves out the ones with the greatest `length` and says so.
+    pub fn limit(&mut self, max: usize, fields: &Fields, length: fn(&T) -> usize) -> bool {
         for (from, at) in LENGTHS {
             if self.len() <= max {
                 return false;
@@ -179,11 +179,14 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
                 self.put(of, mark.shortened(from, at), value, fields);
             }
         }
-        let is_too_much = self.len() > max;
-        while self.len() > max {
-            self.0.pop_last();
+        if self.len() <= max {
+            return false;
         }
-        is_too_much
+        let mut all: Vec<_> = std::mem::take(&mut self.0).into_iter().collect();
+        all.sort_by_key(|(_, value)| length(value));
+        all.truncate(max);
+        self.0.extend(all);
+        true
     }
 
     /// Changes what belongs to a mark.
@@ -327,8 +330,10 @@ mod tests {
         }
         let mut many = Marked::default();
         for number in 0..100 {
-            many.put(number, mark(parts[0], parts[1]), (), &fields);
+            many.put(number, mark(parts[0], parts[1]), 100 - number, &fields);
         }
-        assert!(many.limit(10, &fields) && many.len() == 10);
+        // The ones with the shortest way are kept.
+        assert!(many.limit(10, &fields, |&length| length));
+        assert!(many.iter().map(|(number, ..)| number).eq(90..100));
     }
 }

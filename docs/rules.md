@@ -61,17 +61,17 @@ The `zeroday` program has all of these but the last. In your own scanner, add th
 | `command-injection` | Text from a web request in a command that the server runs |
 | `request-forgery` | A request that the server sends to an address with text from a web request |
 | `open-redirect` | A redirect to an address that a visitor can choose |
-| `archive-path` | A file whose path comes out of a zip, tar, 7z, rar or cab file |
+| `archive-path` | A file that is written, moved or deleted, and whose path comes out of a zip, tar, 7z, rar or cab file |
 | `huge-allocation` | Memory for as many items as a file or message says it has, without a limit |
-| `secret-in-log` | A password, token or key that is written to a log or into the text of an error, also as a field of a struct with `{:?}`, or by `#[instrument]` |
-| `incomplete-address-check` | A check that keeps requests out of your own network, but forgets addresses such as `0.0.0.0`, `169.254.169.254` or `::ffff:127.0.0.1` |
+| `secret-in-log` | A password, token or key in a log or in the text of an error. Also if `{:?}` or `#[instrument]` prints it |
+| `incomplete-address-check` | A check that should keep requests out of your own network, but forgets addresses such as `0.0.0.0` or `169.254.169.254` |
 | `no-certificate-check` | A TLS or SSH connection that does not check who the server is, unless a setting such as `insecure` asks for it |
 | `endless-nesting` | A parser that calls itself for each level of its input with no limit, so a small file can end the program |
 | `unwrap` | Every `unwrap()`. It is only an example of a simple rule, and off unless you add `Unwrap` |
 
-The first five know web frameworks such as axum, actix-web and rocket, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq.
+The first five know web frameworks such as axum, actix-web and rocket, GraphQL libraries such as async-graphql, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq.
 
-The four after `huge-allocation` go by the names of variables, functions and libraries, so they miss a password that is called `text`. What each rule cannot see is written above it in [`crates/zeroday/src/rules`](../crates/zeroday/src/rules).
+The four after `huge-allocation` go by the names of variables, functions and libraries, so they miss a password that is called `text`. The comment above each one in [`crates/zeroday/src/rules`](../crates/zeroday/src/rules) says what else it misses.
 
 ## Write a rule in Rust
 
@@ -147,7 +147,7 @@ Name a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
 
 | What you mean | How to say it |
 |---|---|
-| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments |
+| A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments. For a function that we know, a sink also has those like it in other libraries. `std::fs::File::open` stands for all that read a file, and `std::fs::File::create` for all that change one |
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read, as in `log(&app)` |

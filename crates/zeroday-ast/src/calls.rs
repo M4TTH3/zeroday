@@ -82,6 +82,8 @@ pub struct Targets {
     pub functions: Vec<Place>,
     /// Whether some are left out, because there are far too many.
     pub is_cut: bool,
+    /// Whether the call surely goes to one of them.
+    pub is_sure: bool,
 }
 
 /// One function of the project.
@@ -111,23 +113,68 @@ fn is_conditional(tree: &Tree, node: NodeId) -> bool {
     nodes.any(|id| tree.is_conditional(id))
 }
 
-/// The type or trait in an `impl` or `trait` with a method, if the project adds this method
-/// to types of others, as in `impl Users for PgPool`. A trait can have its code too.
-fn added_by(project: &Project, file: &File, method: NodeId) -> Option<NodeId> {
-    file.tree
-        .around(method)
-        .find_map(|id| match file.tree.kind(id) {
-            Kind::Impl { target, .. } => {
-                let mut names = file.names.globals(*target).iter();
-                (!names.any(|name| project.is_own(name))).then_some(*target)
+/// The `impl` or `trait` with a method, if the project adds this method to types of others, as
+/// in `impl Users for PgPool`. A trait can have its code too. Also has the names of the type
+/// or the trait.
+fn added_by<'a>(
+    project: &'a Project,
+    file: &'a File,
+    method: NodeId,
+) -> Option<(NodeId, &'a [String])> {
+    let mut around = file.tree.around(method);
+    around.find_map(|id| match file.tree.kind(id) {
+        Kind::Impl { target, .. } => {
+            let names = file.names.globals(*target);
+            let is_own = |names: &[String]| names.iter().any(|name| project.is_own(name));
+            if !is_own(names) {
+                return Some((id, names));
             }
-            Kind::Interface { .. } => Some(id),
-            _ => None,
-        })
+            // `type Db = Pool<Postgres>` is not a type of its own.
+            let [name] = names else {
+                return None;
+            };
+            let [at] = project.defined(name)[..] else {
+                return None;
+            };
+            let file = project.file(at.file);
+            let Kind::TypeAlias { ty, .. } = file.tree.kind(at.node) else {
+                return None;
+            };
+            let real = file.names.globals(*ty);
+            (!real.is_empty() && !is_own(real)).then_some((id, real))
+        }
+        Kind::Interface { .. } => Some((id, file.names.globals(id))),
+        _ => None,
+    })
+}
+
+/// Whether a method is in the `impl` of a trait that is not from the project, as `call` is in
+/// `impl Service<Request> for App`.
+fn is_of_another_trait(project: &Project, file: &File, method: NodeId) -> bool {
+    let mut around = file.tree.around(method);
+    around.any(|id| match file.tree.kind(id) {
+        Kind::Impl {
+            interface: Some(interface),
+            ..
+        } => {
+            let names = file.names.globals(*interface);
+            !names.iter().any(|name| project.is_own(name))
+        }
+        _ => false,
+    })
 }
 
 fn last_of(name: &str) -> String {
-    name.rsplit("::").next().unwrap_or(name).to_owned()
+    let last = name.rsplit("::").next().unwrap_or(name);
+    real_name(last).to_owned()
+}
+
+/// Some libraries have a second name for a type, such as sqlx with `type PgPool = Pool<Postgres>`.
+fn real_name(last: &str) -> &str {
+    match last {
+        "AnyPool" | "MySqlPool" | "PgPool" | "SqlitePool" => "Pool",
+        _ => last,
+    }
 }
 
 /// Whether nobody says where the type of a method comes from. A macro may have
@@ -213,6 +260,8 @@ pub enum Guess {
     /// Only those that the project adds to types of others, as with `impl Users for PgPool`.
     /// Has the type if we know it.
     Added(Option<String>),
+    /// Those that are not from a trait of others, as `call` in `impl Service<R> for App` is.
+    Own,
     /// All with its name.
     Any,
 }
@@ -238,6 +287,9 @@ pub struct Calls {
     /// The methods in `impl Trait for ..`, by the last name of the trait and their own.
     /// This also has those for a type without a name, such as `[u8]`.
     implemented: HashMap<(String, String), Vec<usize>>,
+    /// The same by the full name of the method in the trait, for types without a name such
+    /// as `[u8]`.
+    of_unnamed: HashMap<String, Vec<usize>>,
     /// The methods with the same name that a package can use, for all names that
     /// are not too common there.
     same_name: Vec<Vec<usize>>,
@@ -246,6 +298,9 @@ pub struct Calls {
     added: HashMap<String, HashSet<String>>,
     /// The same for each of these methods, by its number.
     added_to: HashMap<usize, HashSet<String>>,
+    /// The methods that are not from a trait of others, by number.
+    own: HashSet<usize>,
+    own_names: HashSet<String>,
     /// All functions and methods by their name.
     by_name: HashMap<String, Vec<Place>>,
     /// The names of those that a trait has without code.
@@ -263,7 +318,12 @@ impl Calls {
         self.added.contains_key(method)
     }
 
-    /// The same for one type, by its full name.
+    /// Whether the project has a method with this name that is not from a trait of others.
+    pub fn has_own(&self, method: &str) -> bool {
+        self.own_names.contains(method)
+    }
+
+    /// The same as [`Calls::is_added`] for one type, by its full name.
     pub fn is_added_to(&self, method: &str, ty: &str) -> bool {
         let types = self.added.get(method);
         types.is_some_and(|types| Self::is_one_of(types, ty))
@@ -271,7 +331,7 @@ impl Calls {
 
     /// Whether a type of others, by its full name, is one of these last names.
     fn is_one_of(types: &HashSet<String>, ty: &str) -> bool {
-        let last = ty.rsplit("::").next().unwrap_or(ty);
+        let last = real_name(ty.rsplit("::").next().unwrap_or(ty));
         // It has the methods of what is in it too.
         let inner = match last {
             "String" => "str",
@@ -396,14 +456,21 @@ impl Calls {
                     });
                     let parent = file.tree.node(node).parent;
                     if let Some(Kind::Impl {
+                        target,
                         interface: Some(interface),
                         ..
                     }) = parent.map(|parent| file.tree.kind(parent))
                     {
+                        let has_name = !file.names.globals(*target).is_empty();
+                        let name = file.tree.text(*name);
                         for interface in file.names.globals(*interface) {
-                            let key = (last_of(interface), file.tree.text(*name).to_owned());
+                            let key = (last_of(interface), name.to_owned());
                             let same = calls.implemented.entry(key).or_default();
                             same.push(number);
+                            if !has_name {
+                                let key = format!("{interface}::{name}");
+                                calls.of_unnamed.entry(key).or_default().push(number);
+                            }
                         }
                     }
                     let name = file.tree.text(*name);
@@ -416,19 +483,28 @@ impl Calls {
                         if is_for_any_type(file, node) {
                             methods.of_any_type.insert(name);
                         }
-                        if let Some(by) = added_by(project, file, node) {
-                            added.push((name, number, id, by));
+                        if let Some((by, names)) = added_by(project, file, node) {
+                            added.push((name, number, file.tree.kind(by), names));
+                        }
+                        if !is_of_another_trait(project, file, node) {
+                            calls.own_names.insert(name.to_owned());
+                            calls.own.insert(number);
                         }
                     }
                 }
             }
         }
-        for (method, number, file, by) in added {
-            let File { tree, names, .. } = project.file(file);
-            let types = names.globals(by).iter();
-            let types: Vec<&String> = match tree.kind(by) {
+        calls.read_added(added);
+        methods
+    }
+
+    /// Remembers which types get which methods, see [`Calls::added`].
+    fn read_added(&mut self, added: Vec<(&str, usize, &Kind, &[String])>) {
+        for (method, number, by, names) in added {
+            let types = names.iter();
+            let types: Vec<&String> = match by {
                 Kind::Interface { .. } => {
-                    let types = types.filter_map(|name| calls.types.get(name));
+                    let types = types.filter_map(|name| self.types.get(name));
                     types.flatten().collect()
                 }
                 _ => types.collect(),
@@ -442,11 +518,10 @@ impl Calls {
             if last.is_empty() {
                 last.insert(ANY.to_owned());
             }
-            let all = calls.added.entry(method.to_owned()).or_default();
+            let all = self.added.entry(method.to_owned()).or_default();
             all.extend(last.iter().cloned());
-            calls.added_to.insert(number, last);
+            self.added_to.insert(number, last);
         }
-        methods
     }
 
     /// The calls in a function, and whether each one can also go to any method with
@@ -539,11 +614,25 @@ impl Calls {
         let names = project.full_names(call);
         // A type hides what it points to, so the first name that fits is it.
         let kind = project.file(call.file).tree.kind(call.node);
-        let of_method = matches!(kind, Kind::MethodCall { .. });
         let mut targets = names.iter().map(|name| self.named(project, name));
-        match of_method {
-            true => targets.find(|found| !found.is_empty()).unwrap_or_default(),
-            false => {
+        match *kind {
+            Kind::MethodCall { receiver, .. } => {
+                let found = targets.find(|found| !found.is_empty()).unwrap_or_default();
+                // With so many types that are a `W`, any could be the `T` of `T: W`. A guess
+                // about what the method does hides nothing.
+                let is_open = || {
+                    let ty = project.type_of(Place {
+                        node: receiver,
+                        ..call
+                    });
+                    ty.is_some_and(|ty| ty.with_target().any(|ty| ty.parameter().is_some()))
+                };
+                match found.is_cut && is_open() {
+                    true => Found::default(),
+                    false => found,
+                }
+            }
+            _ => {
                 let mut all = Found::default();
                 targets.for_each(|found| all.add(found));
                 all
@@ -604,13 +693,25 @@ impl Calls {
             for ty in self.types.get(owner).into_iter().flatten() {
                 all.add(self.with_name(project, &format!("{ty}::{method}")));
                 all.is_unsure = true;
+                if all.is_cut {
+                    break;
+                }
+            }
+            if let Some(functions) = self.of_unnamed.get(name) {
+                all.add(Found {
+                    functions: functions.clone(),
+                    is_unsure: true,
+                    is_cut: false,
+                });
             }
             return all;
         }
         let mut all = Found::default();
         for name in self.traits.get(owner).into_iter().flatten() {
             let found = self.with_name(project, &format!("{name}::{method}"));
-            all.is_unsure |= !all.is_empty() && !found.is_empty();
+            // One trait can have two names, see `Project::only_name`.
+            let is_same = all.functions == found.functions;
+            all.is_unsure |= !all.is_empty() && !found.is_empty() && !is_same;
             all.add(found);
         }
         all
@@ -704,6 +805,7 @@ impl Calls {
             Guess::Nothing => false,
             Guess::Any => true,
             Guess::Added(None) => types().is_some(),
+            Guess::Own => self.own.contains(&method),
             Guess::Added(Some(ty)) => types().is_some_and(|types| Self::is_one_of(types, ty)),
         }
     }
@@ -718,8 +820,8 @@ impl Calls {
     /// that is passed on counts as called.
     ///
     /// `can_guess` says which methods with its name to give for one of an unknown type.
-    /// That is none for a name like `clone`, which most types have. If the caller can use too many of them, there are none, and the call is
-    /// cut.
+    /// That is none for a name like `clone`, which most types have. If there are too many,
+    /// it gives none of them, and the call is cut.
     pub fn targets_of(
         &self,
         function: Place,
@@ -737,6 +839,7 @@ impl Calls {
                 functions: functions.map(|&to| self.functions[to].place).collect(),
                 is_cut: call.found.is_cut
                     || call.is_too_common && call.found.is_empty() && can_guess() != Guess::Nothing,
+                is_sure: !call.found.sure().is_empty(),
             }
         })
     }

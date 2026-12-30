@@ -473,3 +473,43 @@ fn select_runs_one_of_its_branches() {
         ),
     ]);
 }
+
+#[test]
+fn what_was_there_before_comes_out() {
+    all_are_found(&[
+        "f { let mut a = p.name; let b = std::mem::replace(&mut a, x()); sqlx::query(&b); }",
+        "f { let mut a = x(); std::mem::replace(&mut a, p.name); sqlx::query(&a); }",
+        "f { let mut a = p.name; let b = std::mem::take(&mut a); sqlx::query(&b); }",
+        "f { let (mut a, mut b) = (x(), p.name); std::mem::swap(&mut a, &mut b); sqlx::query(&a); }",
+        "f { let mut a: Option<String> = Some(p.name); let b = a.replace(x()); sqlx::query(&b); }",
+        "f { let mut a: Option<String> = None; a.replace(p.name); sqlx::query(&a); }",
+        "f { let mut a: Option<String> = None; let b = a.insert(p.name); sqlx::query(b); }",
+        "f { let a: Cell<String> = x(); a.replace(p.name); sqlx::query(&a.take()); }",
+        "f { let mut a: HashMap<u8, String> = x(); a.insert(1, p.name); sqlx::query(&a[&1]); }",
+        "f { let mut a: HashMap<u8, String> = x(); a.insert(1, p.name); sqlx::query(&a.insert(1, x())); }",
+        "f { let a: String = x(); let b = a.replace(\"a\", &p.name); sqlx::query(&b); }",
+        "f { let mut u = U { a: p.name, b: x() }; let v = std::mem::take(&mut u); sqlx::query(&v.a); }",
+        "f { let (mut u, v) = (U::new(), U { a: p.name, b: x() }); std::mem::replace(&mut u, v); sqlx::query(&u.a); }",
+        "f { let mut a: HashSet<String> = x(); let b = a.replace(p.name); sqlx::query(&b); }",
+        // Who knows what these types do.
+        "f { let a = x(); let b = a.replace(p.name); sqlx::query(&b); }",
+        "f { let a = x(); let b = a.insert(1, p.name); sqlx::query(&b); }",
+        "use other::replace; f { let b = replace(&mut x(), p.name); sqlx::query(&b); }",
+        "struct S; impl S { fn replace(&self, a: String) -> String { a } } f { sqlx::query(&S.replace(p.name)); }",
+    ]);
+    none_are_found(&[
+        "f { let mut a = x(); let b = std::mem::replace(&mut a, p.name); sqlx::query(&b); }",
+        "use std::mem; f { let mut a = x(); let b = mem::replace(&mut a, p.name); sqlx::query(&b); }",
+        "f { let mut a: Option<String> = None; let b = a.replace(p.name); sqlx::query(&b); }",
+        "f { let a: Cell<String> = x(); let b = a.replace(p.name); sqlx::query(&b); }",
+        "f { let a: RefCell<String> = x(); let b = a.replace(p.name); sqlx::query(&b); }",
+        "f { let mut a: HashMap<u8, String> = x(); let b = a.insert(1, p.name); sqlx::query(&b); }",
+        "f { let mut u = U { a: p.name, b: x() }; let v = std::mem::take(&mut u); sqlx::query(&v.b); }",
+        "f { let (mut u, v) = (y(), U { a: p.name, b: x() }); std::mem::replace(&mut u, v); sqlx::query(&u.b); }",
+        "enum S { One(M), Two } struct M { a: String }
+        fn f(s: &mut S, Query(p): Query<P>) {
+            let S::One(old) = std::mem::replace(s, S::One(M { a: p.name })) else { return };
+            sqlx::query(&old.a);
+        }",
+    ]);
+}

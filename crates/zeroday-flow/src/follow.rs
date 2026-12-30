@@ -85,10 +85,13 @@ impl Summary {
     /// Leaves out what is too much. Each caller copies all of this.
     fn limit(&mut self, fields: &Fields) {
         const MAX: usize = 200;
+        /// Of these there are more, because all sinks of the functions below count. If a
+        /// thousand functions call each other, 5,000 already takes 2 GB.
+        const MAX_SINKS: usize = 1_000;
 
-        self.is_cut |= self.changes.limit(MAX, fields)
-            | self.sinks.limit(MAX, fields)
-            | self.given.limit(MAX, fields);
+        self.is_cut |= self.changes.limit(MAX, fields, Trail::len)
+            | self.sinks.limit(MAX_SINKS, fields, Trail::len)
+            | self.given.limit(MAX, fields, Trail::len);
     }
 }
 
@@ -817,6 +820,11 @@ impl<'a> Follower<'a> {
                 Output::Library(Effect::FirstTwo) => {
                     came.add(given, &all[..all.len().min(2)], shown);
                 }
+                Output::Library(Effect::Old) => {
+                    let (old, all) = (came.holders(given, &[0]), came.holders(given, &all));
+                    came.add_result(&old, shown);
+                    came.add_changes(&all, given, shown);
+                }
                 // This is the `map_or` of some other type.
                 Output::Library(Effect::ClosureOrOther) if given.args.len() != 3 => {
                     came.is_open = true;
@@ -1302,6 +1310,9 @@ fn vague(marks: &Marks) -> Marks {
     marks.map(|(mark, &trace)| (mark.vague(), trace)).collect()
 }
 
+/// For each mark, the numbers of the arguments that have it.
+type Holders = BTreeMap<Mark, Vec<(usize, TraceId)>>;
+
 /// What comes out of one call.
 struct CallOutput<'a> {
     fields: &'a Fields,
@@ -1354,8 +1365,14 @@ impl<'a> CallOutput<'a> {
     /// The arguments `from` reach the result, and any argument that the call can
     /// change.
     fn add(&mut self, given: &CallInput, from: &[usize], shown: Option<Stop>) {
-        // For each mark, the arguments that have it, with the best trace first.
-        let mut holders: BTreeMap<Mark, Vec<(usize, TraceId)>> = BTreeMap::new();
+        let holders = self.holders(given, from);
+        self.add_result(&holders, shown);
+        self.add_changes(&holders, given, shown);
+    }
+
+    /// For each mark, the arguments of `from` that have it, with the best trace first.
+    fn holders(&mut self, given: &CallInput, from: &[usize]) -> Holders {
+        let mut holders = Holders::new();
         for &number in from {
             for (&mark, &trace) in given.args.get(number).into_iter().flatten() {
                 let mark = match self.keeps_fields {
@@ -1374,8 +1391,15 @@ impl<'a> CallOutput<'a> {
             let others = all[1..].iter();
             self.met.extend(others.map(|other| (all[0].1, other.1)));
         }
+        holders
+    }
+
+    fn add_result(&mut self, holders: &Holders, shown: Option<Stop>) {
         let first = holders.iter().map(|(&mark, all)| (mark, all[0].1));
         self.result.push((first.collect(), shown, None));
+    }
+
+    fn add_changes(&mut self, holders: &Holders, given: &CallInput, shown: Option<Stop>) {
         for &to in &given.changes {
             let others = holders.iter().filter_map(|(&mark, all)| {
                 let other = all.iter().find(|(number, _)| *number != to)?;

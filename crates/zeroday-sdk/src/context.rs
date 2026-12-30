@@ -56,6 +56,12 @@ impl<'a> ProjectCx<'a> {
         self.files().flat_map(|file| file.calls(name)).collect()
     }
 
+    /// Like [`FileCx::method_calls`], in every file.
+    pub fn method_calls(self, name: &str) -> Vec<Code<'a>> {
+        let files = self.files();
+        files.flat_map(|file| file.method_calls(name)).collect()
+    }
+
     /// Like [`FileCx::macros`], in every file.
     pub fn macros(self, name: &str) -> Vec<Code<'a>> {
         self.files().flat_map(|file| file.macros(name)).collect()
@@ -64,6 +70,16 @@ impl<'a> ProjectCx<'a> {
     /// Like [`FileCx::uses_of`], in every file.
     pub fn uses_of(self, name: &str) -> Vec<Code<'a>> {
         self.files().flat_map(|file| file.uses_of(name)).collect()
+    }
+
+    /// Like [`FileCx::functions`], in every file.
+    pub fn functions(self) -> Vec<Code<'a>> {
+        self.files().flat_map(FileCx::functions).collect()
+    }
+
+    /// Like [`FileCx::types`], in every file.
+    pub fn types(self) -> Vec<Code<'a>> {
+        self.files().flat_map(FileCx::types).collect()
     }
 
     /// All code in the project that `wanted` accepts.
@@ -135,7 +151,7 @@ impl<'a> ProjectCx<'a> {
     ///
     /// If `function` is not a function.
     pub fn callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        let mut calls = self.possible_callers(function);
+        let mut calls = self.any_caller(function);
         calls.retain(|call| call.targets().contains(&function));
         calls
     }
@@ -167,15 +183,19 @@ impl<'a> ProjectCx<'a> {
     ///
     /// If `function` is not a function.
     pub fn possible_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        assert_function(function);
-        let calls = self.project().calls();
+        let callers = self.any_caller(function);
         let name = function.name();
-        if calls.is_too_common(name) {
+        if self.project().calls().is_too_common(name) {
             self.run
                 .note(|notes| notes.missed_calls.extend([name.to_owned()]));
         }
-        let callers = calls.callers(function.place).iter();
-        callers.map(|&call| Code::new(self.sources, call)).collect()
+        callers
+    }
+
+    fn any_caller(self, function: Code<'a>) -> Vec<Code<'a>> {
+        assert_function(function);
+        let calls = self.project().calls().callers(function.place).iter();
+        calls.map(|&call| Code::new(self.sources, call)).collect()
     }
 
     /// Whether a function ends up calling something with this name, directly or

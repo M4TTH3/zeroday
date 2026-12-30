@@ -8,7 +8,9 @@ use std::time::Duration;
 use tree_sitter::Node;
 use zeroday_ast::{Kind, Literal, Marks, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 
-use crate::parser::{Next, Parser, RUST, child, children, is_comment, is_only_brackets, walk};
+use crate::parser::{
+    Next, Parser, RUST, after_mut, child, children, is_comment, is_only_brackets, walk,
+};
 
 /// How deep code can be nested. Real code stays below 130 levels, and going
 /// much deeper would overflow the stack.
@@ -38,7 +40,7 @@ const TEST_ATTRIBUTES: [&str; 14] = [
 /// Reads a file, but stops if parsing takes longer than `limit`.
 pub fn translate(text: String, limit: Duration) -> Tree {
     let mut parser = Parser::with_limit(limit);
-    let Some(parsed) = parser.parse(&join_first_attribute(&text)) else {
+    let Some((written, parsed)) = parse(&mut parser, &text) else {
         return unread_file(text);
     };
     let mut translator = Translator {
@@ -53,11 +55,19 @@ pub fn translate(text: String, limit: Duration) -> Tree {
         other_names: HashSet::new(),
     };
     translator.other_names = translator.other_names(parsed.root_node());
-    translator.tokens(parsed.root_node());
+    translator.tokens(written.root_node());
     translator.broken_parts(parsed.root_node());
     let root = translator.any(parsed.root_node());
     let out = translator.out;
     out.finish(root, text)
+}
+
+/// Gives the tree with every sign as it was written, and the one to read.
+fn parse(parser: &mut Parser, text: &str) -> Option<(tree_sitter::Tree, tree_sitter::Tree)> {
+    let code = join_first_attribute(text);
+    let written = parser.parse_as_written(&code)?;
+    let parsed = parser.with_values(written.clone(), &code);
+    Some((written, parsed))
 }
 
 fn unread_file(text: String) -> Tree {
@@ -90,7 +100,7 @@ fn join_first_attribute(text: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}{}#!{rest}", &text[..start], " ".repeat(gap)))
 }
 
-fn skip_space_and_comments(mut text: &str) -> &str {
+pub fn skip_space_and_comments(mut text: &str) -> &str {
     loop {
         text = text.trim_start_matches(is_space);
         if text.starts_with("//") {
@@ -686,6 +696,17 @@ impl<'s> Translator<'s> {
             "tuple_expression" | "array_expression" | "unit_expression" => Kind::List {
                 items: self.list(children(node)),
             },
+            "unary_expression" if self.text(node).starts_with('&') => {
+                // It was changed for the parser, see `with_plain_signs`.
+                let after = skip_space_and_comments(&self.text(node)[1..]);
+                Kind::Borrow {
+                    mutable: after_mut(after).is_some(),
+                    value: match self.only_child(node) {
+                        Some(value) => value,
+                        None => return self.missing(node),
+                    },
+                }
+            }
             "unary_expression" => match (node.child(0), self.only_child(node)) {
                 (Some(op), Some(value)) => Kind::Unary {
                     op: self.span(op),
@@ -693,13 +714,10 @@ impl<'s> Translator<'s> {
                 },
                 _ => return self.missing(node),
             },
-            "binary_expression" => match self.break_with_sign(node) {
-                Some(kind) => kind,
-                None => Kind::Binary {
-                    left: self.needed(node, "left"),
-                    op: self.name_field(node, "operator"),
-                    right: self.needed(node, "right"),
-                },
+            "binary_expression" => Kind::Binary {
+                left: self.needed(node, "left"),
+                op: self.name_field(node, "operator"),
+                right: self.needed(node, "right"),
             },
             "reference_expression" => Kind::Borrow {
                 mutable: child(node, "mutable_specifier").is_some(),
@@ -1115,33 +1133,6 @@ impl<'s> Translator<'s> {
             guard: guard.map(|guard| self.any(guard)),
             body: self.needed(node, "value"),
         }
-    }
-
-    /// The grammar reads `break &x` as if it was `a & x`.
-    fn break_with_sign(&mut self, node: Node) -> Option<Kind> {
-        let left = node.child_by_field_name("left")?;
-        let op = node.child_by_field_name("operator")?;
-        if left.kind() != "break_expression" || !matches!(op.kind(), "&" | "&&" | "*" | "-") {
-            return None;
-        }
-        let value = self.needed(node, "right");
-        let kind = match op.kind() {
-            "&" | "&&" => Kind::Borrow {
-                mutable: false,
-                value,
-            },
-            _ => Kind::Unary {
-                op: self.span(op),
-                value,
-            },
-        };
-        let span = Span {
-            start: self.span(op).start,
-            end: self.span(node).end,
-        };
-        let value = Some(self.out.add(kind, span));
-        let label = self.label(left);
-        Some(Kind::Break { label, value })
     }
 
     fn call(&mut self, node: Node) -> Kind {

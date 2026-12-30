@@ -15,7 +15,7 @@ Most scanners make you choose. Some only report what they are sure of, and miss 
 
 1. **Fast rules report anything suspicious.** They can follow data through the whole project, such as from a web request to a SQL query.
 2. **A small AI model looks for the false alarms.** It reads the code around a report, and the functions that this code depends on. Then it answers yes or no questions.
-3. **Your AI agent judges the rest.** You give it the list with [this prompt](docs/results.md#let-an-ai-agent-go-through-the-list). It starts with the code that the small model saw, which is in the results.
+3. **Your AI agent judges the rest.** You give it the list and [these instructions](docs/results.md#let-an-ai-agent-go-through-the-list). It reads the code, and says what is real and how to fix it.
 
 It is worth a try if one of these sounds familiar:
 
@@ -93,7 +93,7 @@ For the small AI model, set a key from [OpenRouter](https://openrouter.ai) as `Z
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-This runs the [built in rules](docs/rules.md#the-built-in-rules). They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives.
+This runs the built in rules. They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives. The next release has [five more](docs/rules.md#the-built-in-rules).
 
 ## Add your own rules
 

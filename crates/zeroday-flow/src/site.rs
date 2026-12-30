@@ -105,17 +105,29 @@ impl<'a> Matcher<'a> {
                     known.names.contains(&last) && known.owners.iter().any(is_it)
                 });
                 let known: Vec<&str> = known.map(|known| known.kind).collect();
-                is_path = known.contains(&"path");
+                is_path = known.iter().any(|kind| kind.starts_with("path"));
                 kinds.extend(known);
             }
             is_about_paths &= is_path;
         }
         if !taint.no_library_sinks {
+            // `Page::open` can be of any package, but not of one that nobody uses.
+            let mut packages: HashMap<&str, bool> = HashMap::from([("std", true)]);
+            let mut is_used = |owner: &'static str| {
+                let package = owner.split("::").next().unwrap_or(owner);
+                // Some libraries pass on others, as in `sea_orm::sqlx::query`.
+                let is_there =
+                    || project.can_use(package) || is_mentioned(project, &format!("{package}::"));
+                *packages.entry(package).or_insert_with(is_there)
+            };
             for known in SINKS.iter().filter(|known| kinds.contains(known.kind)) {
                 let used_by = known.used_by.iter().copied();
                 let used_by: Vec<_> = used_by.filter(|name| is_mentioned(project, name)).collect();
+                let owners = known.owners.iter();
+                let owners = owners.filter(|owner| !used_by.is_empty() || is_used(owner));
+                let owners: Vec<_> = owners.copied().collect();
                 for &name in known.names {
-                    for (&owner, &arg) in pairs(known.owners, known.args) {
+                    for (&owner, &arg) in pairs(&owners, known.args) {
                         sinks.entry(name).or_default().push(Danger {
                             owner: Some(owner),
                             argument: crate::taint::call(name).arg(arg),
@@ -255,17 +267,21 @@ impl<'a> Matcher<'a> {
                         // Without an import that we can see, `File::open` is all
                         // there is.
                         let is_part = |name: &str| name.contains("::") && fits_end(&full, name);
+                        // Not your own `crate::trash::delete`. We can look into that one.
+                        let is_own = |name: &str| name != full && !project.defined(name).is_empty();
                         names
                             .iter()
-                            .any(|name| fits_end(name, &full) || is_part(name))
+                            .any(|name| fits_end(name, &full) && !is_own(name) || is_part(name))
                     }
                     None => may_be(project, call, &danger.argument.function),
                 };
                 if is_it {
                     found.push(danger.argument.which);
                     // `Connection::execute(db, text)` has the connection first.
-                    let is_type = danger.owner.is_some_and(is_type_name);
-                    if is_type && danger.argument.which == Which::Number(0) {
+                    let has_method = danger.owner.is_some_and(|owner| {
+                        is_type_name(owner) && !library::is_no_method(owner, last)
+                    });
+                    if has_method && danger.argument.which == Which::Number(0) {
                         found.push(Which::Number(1));
                     }
                 }
@@ -300,7 +316,7 @@ impl<'a> Matcher<'a> {
         let mut seen = HashSet::new();
         let mut todo = vec![Place { node: ty, ..param }];
         let name = file.tree.text(file.tree.node(ty).span);
-        let Some(bounds) = bounds(file, ty, name) else {
+        let Some(bounds) = file.tree.bounds(ty, name) else {
             return Some(Untrusted::All);
         };
         todo.extend(bounds.into_iter().map(|node| Place { node, ..param }));
@@ -399,32 +415,6 @@ impl<'a> Matcher<'a> {
             _ => None,
         })
     }
-}
-
-/// What the code around `inside` asks of a type parameter, such as `Into<String>`
-/// for the `T` in `fn f<T: Into<String>>(name: T)`. That can also be the `impl`.
-/// `None` if there is too much to look at.
-fn bounds(file: &File, inside: NodeId, ty: &str) -> Option<Vec<NodeId>> {
-    /// How much code there can be in all the `where` clauses. Real ones are far
-    /// shorter.
-    const MAX_NODES: usize = 2_000;
-
-    let tree = &file.tree;
-    let text = |id: NodeId| tree.text(tree.node(id).span);
-    let has_it = |&id: &NodeId| tree.generics(id).iter().any(|&name| tree.text(name) == ty);
-    let extra = tree.around(inside).filter(has_it);
-    let extra = extra.flat_map(|id| tree.extra(id)).copied();
-    // Both `<T: A>` and `where T: A` have a node with `T` and what it needs.
-    let is_about = |&id: &NodeId| {
-        let mut first = None;
-        tree.each_child(id, &mut |child| {
-            first.get_or_insert(child);
-        });
-        matches!(tree.kind(id), Kind::Other { .. }) && first.is_some_and(|id| text(id) == ty)
-    };
-    let mut nodes = extra.flat_map(|id| tree.inside(id));
-    let found = nodes.by_ref().take(MAX_NODES).filter(is_about).collect();
-    nodes.next().is_none().then_some(found)
 }
 
 /// The project's own functions that share their name with a well known one, if
@@ -773,7 +763,7 @@ impl<'a> Sites<'a> {
             });
             count == 1 && FUNCTIONS.iter().any(|f| code.starts_with(f)) && !can_give_another
         };
-        let needs = || bounds(file, ty, parameter);
+        let needs = || file.tree.bounds(ty, parameter);
         is_one(ty, name)
             || needs().is_some_and(|all| {
                 all.into_iter().any(|id| {
@@ -1245,12 +1235,41 @@ impl<'a> Sites<'a> {
                 .starts_with(char::is_uppercase)
                 .then_some(Effect::Passes)
                 .or_else(|| library::function(name).filter(|&effect| effect == Effect::Passes)),
+            // Nobody knows what is in the field of `(self.call)(x)`.
+            Kind::Call { callee, .. }
+                if !matches!(self.file().tree.kind(callee), Kind::Path { .. }) =>
+            {
+                None
+            }
             _ => self.library_function(node, name),
         };
         match known {
+            Some(Effect::Passes) if self.gives_the_old_one(node) => Output::Library(Effect::Old),
             Some(effect) => Output::Library(effect),
             None if self.matcher.taint.unknown_is_clean => Output::Library(Effect::Clean),
             None => Output::Guess,
+        }
+    }
+
+    /// Whether a call of a function we know surely gives back what was there before.
+    fn gives_the_old_one(&self, node: NodeId) -> bool {
+        let is_sure = |count| library::gives_the_old_one(self.name(node), count);
+        match *self.file().tree.kind(node) {
+            Kind::MethodCall {
+                receiver, ref args, ..
+            } => {
+                // Others can have a `replace` that gives anything. The old item of a set is
+                // equal to the new one.
+                let is_known = |ty: Rc<Type>| {
+                    let ty = ty.with_target().last();
+                    ty.is_some_and(|ty| ty.is_known() && !ty.name.ends_with("Set"))
+                };
+                is_sure(args.len() + 1) && self.type_of(receiver).is_some_and(is_known)
+            }
+            Kind::Call { callee, ref args } => {
+                is_sure(args.len()) && !self.file().names.globals(callee).is_empty()
+            }
+            _ => false,
         }
     }
 
@@ -1420,7 +1439,7 @@ impl<'a> Sites<'a> {
             return known.clone();
         }
         let file = self.file();
-        let found = bounds(file, call, parameter).map(|nodes| {
+        let found = file.tree.bounds(call, parameter).map(|nodes| {
             let nodes = nodes.into_iter().flat_map(|id| file.tree.inside(id));
             nodes
                 .flat_map(|id| file.names.globals(id))
@@ -1530,6 +1549,9 @@ impl<'a> Sites<'a> {
                 let mut types = ty.with_target();
                 types.any(|ty| self.is_type(&ty.name, wanted.ty, wanted.is_safe))
             }
+            // This is a guess, and those must not make anything safe.
+            MadeFrom::Method(node) if !wanted.is_safe => library::method_gives(self.name(*node))
+                .is_some_and(|ty| self.is_type(ty, wanted.ty, false)),
             MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
             MadeFrom::Call(node) => {
                 let mut names = names.globals(tree.name_node(*node)).iter();

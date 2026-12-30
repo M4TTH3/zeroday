@@ -78,6 +78,135 @@ fn writers_around_an_input() {
     ]);
 }
 
+/// A type can hide that it has a `&mut` in it.
+#[test]
+fn what_a_function_gives_back_can_be_a_hidden_part() {
+    let wrap = "struct Wrap<T> { row: T }";
+    let make = |own: &str, call: &str| {
+        format!(
+            "struct Row {{ name: String }} struct Opts {{ row: Row }} {own}
+            fn f(Query(p): Query<P>, opts: &mut Opts) {{
+                let mut new = {call}; new.row.name = p.name; sqlx::query(&opts.row.name); }}"
+        )
+    };
+    let count = |code: &String| look(&sql(), code).routes.len();
+    for (own, call) in [
+        (
+            "impl<T> Wrap<T> { fn new(row: T) -> Self { Wrap { row } } }",
+            "Wrap::new(&mut opts.row)",
+        ),
+        (
+            "impl<T> Wrap<T> { fn new(row: T) -> Option<Self> { x(row) } }",
+            "Wrap::new(&mut opts.row).unwrap()",
+        ),
+        (
+            "trait Same { fn same(self) -> Self; }
+            impl Same for &mut Row { fn same(self) -> Self { self } }",
+            "Wrap { row: Same::same(&mut opts.row) }",
+        ),
+        (
+            "fn load(row: &'static mut Row) -> &'static mut Row { row }",
+            "Wrap { row: load(&mut opts.row) }",
+        ),
+        (
+            "struct Page { row: &'static mut Row } fn load(row: &mut Row) -> Page { x(row) }",
+            "load(&mut opts.row)",
+        ),
+        (
+            "fn load(row: &mut Row) -> Vec<part!(Row)> { x(row) }",
+            "load(&mut opts.row)[0]",
+        ),
+        (
+            "trait Store { type Row; } struct Page<S: Store> { row: S::Row }
+            fn load(row: &mut Row) -> Page<A> { x(row) }",
+            "load(&mut opts.row)",
+        ),
+        (
+            "fn load(row: &mut Row) -> mlua::Value { x(row) }",
+            "load(&mut opts.row)",
+        ),
+    ] {
+        let code = make(&format!("{wrap} {own}"), call);
+        assert_eq!(count(&code), 1, "{code}");
+    }
+    let own = "impl Wrap<Row> { fn new(row: &mut Row) -> Self { x(row) } }";
+    let code = make(&format!("{wrap} {own}"), "Wrap::new(&mut opts.row)");
+    assert_eq!(count(&code), 0, "{code}");
+}
+
+/// `messages.push(x)` changes `opts` if `messages` is a part of it. For a new list it is not.
+#[test]
+fn what_a_function_gives_back_can_be_new() {
+    let with = |own: &str, load: &str| {
+        format!(
+            "struct Row {{ name: String }} struct Opts {{ row: Row, stop: Arc<Mutex<bool>> }} {own}
+            {load} {{ make(row) }} impl Row {{ {load} {{ make(row) }} }}
+            fn f(Query(p): Query<P>, opts: &mut Opts) {{
+                let mut all = load(&mut opts.row); all.push(p.name); sqlx::query(&opts.row.name); }}
+            fn g(Query(p): Query<P>, opts: &mut Opts) {{
+                loop {{ let mut all = Row::load(&mut opts.row); sqlx::query(&opts.row.name); all.push(p.name); }} }}"
+        )
+    };
+    let count = |code: &String| look(&sql(), code).routes.len();
+    for (own, load) in [
+        ("", "fn load(row: &mut Row) -> Vec<String>"),
+        (
+            "",
+            "async fn load(row: &mut Row) -> Option<HashMap<String, Vec<u8>>>",
+        ),
+        ("", "fn load(row: &mut Row) -> Row"),
+        (
+            "enum E { Bad(Row), No } type Result<T> = std::result::Result<T, E>;",
+            "fn load(row: &mut Row) -> Result<Vec<Row>>",
+        ),
+        (
+            "struct Page<T> { all: Vec<T>, next: Option<u64> }",
+            "fn load(row: &mut Row) -> Page<Row>",
+        ),
+    ] {
+        let code = with(own, load);
+        assert_eq!(count(&code), 0, "{code}");
+    }
+    for (own, load) in [
+        ("", "fn load(row: &mut Row) -> &mut String"),
+        ("", "fn load(row: &mut Row) -> Vec<&mut String>"),
+        ("", "fn load(row: &mut Row) -> *mut Row"),
+        ("", "fn load(row: &mut Row) -> Box<dyn Write + '_>"),
+        ("", "fn load(row: &mut Row) -> impl Write"),
+        ("", "fn load<T: From<Row>>(row: &mut Row) -> T"),
+        ("", "fn load(row: &mut Row) -> Arc<Mutex<Row>>"),
+        // Nobody says what is in these.
+        ("", "fn load(row: &mut Row) -> Other"),
+        (
+            "struct Part { a: Receiver<Row> }",
+            "fn load(row: &mut Row) -> Part",
+        ),
+        (
+            "struct Part<'a> { a: &'a mut Row }",
+            "fn load(row: &mut Row) -> Part<'_>",
+        ),
+        (
+            "struct Part<'a> { a: &'a mut Row }",
+            "fn load(row: &mut Row) -> Part",
+        ),
+        (
+            "struct Part { a: *mut Row }",
+            "fn load(row: &mut Row) -> Part",
+        ),
+        (
+            "struct Part { a: *mut Row } struct More { all: Vec<Part> }",
+            "fn load(row: &mut Row) -> More",
+        ),
+        (
+            "type Part<'a> = &'a mut Row;",
+            "fn load(row: &mut Row) -> Part",
+        ),
+    ] {
+        let code = with(own, load);
+        assert_eq!(count(&code), 2, "{code}");
+    }
+}
+
 #[test]
 fn stores_that_change_without_mut() {
     let store = "struct Store { q: Mutex<String> } impl Store {

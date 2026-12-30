@@ -274,9 +274,11 @@ impl Fields {
         for cases in cases.chunk_by(|(a, _), (b, _)| a[..owner(a)] == b[..owner(b)]) {
             let mut names = Vec::new();
             for (case, parts) in cases {
+                // A number, because a long name for each part takes too much memory.
+                let short = self.name(&case[owner(case)..]);
                 for part in parts {
                     let plain = self.name(part);
-                    let full = self.name(&format!("{}::{part}", &case[owner(case)..]));
+                    let full = self.name(&format!("{short}::{part}"));
                     names.push((case, plain, full));
                 }
             }
@@ -596,13 +598,21 @@ impl Found {
         let Kind::Variant { name, parts, .. } = tree.kind(case) else {
             return;
         };
+        /// No real name of a case is longer, and each one has the name of the enum in it.
+        const MAX_LENGTH: usize = 1_000;
+
+        // Most cases have nothing in them.
+        if parts.is_empty() {
+            return;
+        }
         let mut names = names_of(tree, parts);
         if names.is_empty() {
             names.extend((0..parts.len()).map(|number| number.to_string()));
         }
         self.used.extend(names.iter().cloned());
-        for ty in types {
-            let case = format!("{ty}::{}", tree.text(*name));
+        let name = tree.text(*name);
+        for ty in types.iter().filter(|ty| ty.len() + name.len() < MAX_LENGTH) {
+            let case = format!("{ty}::{name}");
             self.types.push((case.clone(), names.clone()));
             self.cases.push(case);
         }

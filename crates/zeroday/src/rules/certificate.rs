@@ -1,11 +1,8 @@
-#![expect(
-    clippy::mutable_key_type,
-    reason = "the hash of code is only about its place"
-)]
-
 use std::collections::HashSet;
 
 use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx};
+
+use super::LONG;
 
 /// Reports a connection where nobody checks the certificate of the server, or the key of
 /// an SSH server. Somebody on the way, such as the owner of a WiFi, can then pretend to be
@@ -445,7 +442,7 @@ fn turned_off(cx: &ProjectCx, code: Code) -> Option<Missing> {
             if let Some((value, missing)) = pick(CHOICES, name, &has) {
                 return (value != VERIFY_NONE || !is_server(code)).then_some(missing);
             }
-            let is_text = |arg: Code, text: &str| arg.text().trim_matches('"') == text;
+            let is_text = |arg: Code, text: &str| arg.quoted() == Some(text);
             match args[..] {
                 [] => {
                     let is_it = AT_ONCE.contains(&name) && is_in_use(cx, name);
@@ -488,7 +485,9 @@ fn is_server(code: Code) -> bool {
     };
     let function = code.function();
     function.is_some_and(|function| {
-        !function.text().contains("SslConnector") && function.inside().any(is_it)
+        function.text().len() <= LONG
+            && !function.text().contains("SslConnector")
+            && function.inside().any(is_it)
     })
 }
 
@@ -525,26 +524,15 @@ fn ssh<'a>(cx: &ProjectCx<'a>, known: &mut HashSet<Code<'a>>) -> Vec<Code<'a>> {
 
 /// Every type where a method with this name says yes to everything, and that method.
 fn method_of<'a>(cx: &ProjectCx<'a>, name: &str) -> Vec<(&'a str, Code<'a>)> {
-    let is_method =
-        |code: Code| matches!(code.kind(), Kind::Function { .. }) && code.name() == name;
-    let methods = cx
-        .find(|code| is_method(code) && says_yes(code))
-        .into_iter();
-    let with_type = methods.filter_map(|method| match method.parent()?.kind() {
-        Kind::Impl { target, .. } => Some((method.at(*target).name(), method)),
-        _ => None,
-    });
+    let methods = cx.functions().into_iter();
+    let methods = methods.filter(|method| method.name() == name && says_yes(*method));
+    let with_type = methods.filter_map(|method| Some((method.self_type()?.name(), method)));
     with_type.collect()
 }
 
 /// Where a value of a type is made, outside its own methods.
 fn uses<'a>(cx: &ProjectCx<'a>, ty: &str) -> Vec<Code<'a>> {
-    let is_own = |code: Code| {
-        code.around().any(|around| match around.kind() {
-            Kind::Impl { target, .. } => code.at(*target).name() == ty,
-            _ => false,
-        })
-    };
+    let is_own = |code: Code| code.self_type().is_some_and(|own| own.name() == ty);
     let is_it = |code: Code| match code.kind() {
         Kind::New { ty: made, .. } => code.at(*made).name() == ty,
         Kind::Path { segments, .. } => segments.iter().any(|&part| code.text_of(part) == ty),
@@ -720,6 +708,19 @@ fn says(text: &str, words: &[&str]) -> bool {
 mod tests {
     use super::*;
     use crate::check;
+
+    /// Looking through all of it for each call would take hours.
+    #[test]
+    fn a_very_long_function_is_no_server() {
+        let code = |more: &str| {
+            format!(
+                "fn f() {{ let mut b = SslAcceptor::mozilla_modern(m); {more}
+                    b.set_verify(SslVerifyMode::NONE); }}"
+            )
+        };
+        finds(&code(""), 0);
+        finds(&code(&"x();".repeat(LONG / 4)), 1);
+    }
 
     #[test]
     fn examples_fit() {

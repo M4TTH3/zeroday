@@ -59,5 +59,6 @@ RULES=busy-normal cargo run --release -p system-tests -- scan path/to/repo --out
 ## Release a new version
 
 1. Change `version` in `Cargo.toml`, and the tag in `template/Cargo.toml` and in the docs. `cargo test` fails if you miss one.
-2. Push to `main`, and wait until CI passes.
-3. Tag that commit, for example with `v0.0.2`, and push the tag. People choose a version by its tag, so never move one.
+2. Add new built in rules to `template/src/main.rs`, and to the README under "Try it". They have to wait for the tag, because both use the last release.
+3. Push to `main`, and wait until CI passes.
+4. Tag that commit, for example with `v0.0.2`, and push the tag. People choose a version by its tag, so never move one.

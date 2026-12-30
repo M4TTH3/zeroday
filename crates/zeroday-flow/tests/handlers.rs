@@ -374,6 +374,7 @@ fn addresses_that_nobody_sent() {
     all_are_found(&[
         "async fn list(to: axum::http::Uri) { sqlx::query(to.path()); }",
         "fn list(to: http::Uri) -> impl Future<Output = S> { sqlx::query(to.path()); x() }",
+        "type Answer = Pin<Box<dyn Future<Output = S>>>; fn list(to: http::Uri) -> Answer { sqlx::query(to.path()); x() }",
         "#[get(\"/\")] fn list(to: http::Uri) { sqlx::query(to.path()); }",
     ]);
 }

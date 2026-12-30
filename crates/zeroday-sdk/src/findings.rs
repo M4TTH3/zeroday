@@ -139,13 +139,13 @@ impl Finding {
     /// Adds a question for the AI model. A confident yes means that this is a
     /// false alarm. `name` identifies the question within the rule.
     ///
-    /// The question can say `matched` for the reported code and `function` for
-    /// the function around it. For a finding with a [route](Finding::route),
-    /// `steps` has every step, and `function` has the last functions on a route of data, or
-    /// all of them for calls, if they fit. If the route goes into another function, `entry` is the call that leads there. They
-    /// are sent without comments. A
-    /// [`TextHit`] has `nearby` in place of `function`, with the 20 lines above and
-    /// below.
+    /// The question can say `matched` for the reported code and `function` for the function
+    /// around it. Code is sent without comments. A [`TextHit`] has `nearby` in place of
+    /// `function`, with the 20 lines above and below.
+    ///
+    /// For a finding with a [route](Finding::route), `steps` has every step. `function` then
+    /// has the last functions on a route of data, or all of them on a route of calls, if they
+    /// fit. If the route goes into another function, `entry` is the call that leads there.
     ///
     /// With several questions, all of them have to say that it is a false alarm.
     ///

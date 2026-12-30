@@ -20,7 +20,9 @@ impl Plugin for PathTraversal {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let path = Taint::new()
             .source(web_request_params())
+            // All that read a file, and all that change one.
             .sink(call("std::fs::File::open").arg(0))
+            .sink(call("std::fs::File::create").arg(0))
             .cleaned_by(parse_to_number())
             // Only that of `Path`. An uploaded file also has a `file_name`, but
             // the visitor chose that one.
