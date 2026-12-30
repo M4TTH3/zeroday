@@ -146,6 +146,7 @@ You also need git, and an AI agent that can edit files.
 - [Write your own rules](docs/rules.md)
 - [What a scan gives you](docs/results.md)
 - [Scan in CI](docs/ci.md)
+- [What changed](CHANGELOG.md)
 - [Work on zeroday](CONTRIBUTING.md)
 
 [MIT](LICENSE) license.
