@@ -55,7 +55,8 @@ impl<'a> Search<'a> {
     fn read(&mut self) {
         let project = self.project;
         for (id, file) in project.files() {
-            for node in file.tree.nodes() {
+            // Nobody gets the code that is only for our own tests.
+            for node in file.tree.nodes().filter(|&node| !file.is_test(node)) {
                 let place = Place { file: id, node };
                 if let Kind::Impl { target, .. } = file.tree.kind(node) {
                     for name in file.names.globals(*target) {
@@ -176,7 +177,7 @@ fn is_item(tree: &Tree, node: NodeId) -> bool {
 }
 
 /// The full names of the modules that some code is in.
-fn modules_of(file: &File, node: NodeId) -> Vec<&str> {
+pub(crate) fn modules_of(file: &File, node: NodeId) -> Vec<&str> {
     let parent = file.tree.node(node).parent;
     let inner = parent.and_then(|parent| file.names.module_at(&file.tree, parent));
     match inner {
@@ -240,6 +241,9 @@ impl Project {
     pub fn is_exported(&self, at: Place) -> bool {
         let exported = &self.exported.get_or_init(|| Exported::of(self)).0;
         let File { tree, names, .. } = self.file(at.file);
+        if self.file(at.file).is_test(at.node) {
+            return false;
+        }
         // What comes from a library is always there for others.
         let is_open = |ty: NodeId| {
             let names = names.globals(ty).iter();

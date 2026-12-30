@@ -162,12 +162,16 @@ impl Tree {
     /// The same, where `left` is how many more conditions to look at.
     fn is_built_up_to(&self, node: NodeId, ask: Ask, left: &mut usize) -> Option<bool> {
         let conditions = &self.conditions;
+        let known = ask;
         let ask = |name: Span, value: Option<Span>| {
-            ask(self.text(name), value.map(|value| self.text(value)))
+            known(self.text(name), value.map(|value| self.text(value)))
         };
         let around = conditions.with_outer(self.choice_around(node));
         let around = around.map(|number| conditions.choices[number].condition);
-        all_of(around.map(|condition| conditions.holds(condition, &ask, left)))
+        let all = around.map(|condition| conditions.holds(condition, &ask, left));
+        // A `#[test]` is no condition, but only the tests have its function.
+        let for_tests = self.is_test(node).then(|| known("test", None));
+        all_of(all.chain(for_tests))
     }
 
     /// Whether some code has a condition of its own, as with `#[cfg(unix)]`. So it can be

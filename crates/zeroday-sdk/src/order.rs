@@ -12,8 +12,8 @@ use crate::{Code, Kind};
 #[non_exhaustive]
 pub struct Exit<'a> {
     /// The code that ends it: a `return`, a `x?`, a macro such as `bail!`, or the last value. A
-    /// `match` at the end has one exit for each branch. Without a last value, it is the whole
-    /// body.
+    /// `match` at the end or after `return` has one exit for each branch. Without a last value, it
+    /// is the whole body.
     pub code: Code<'a>,
     /// How it ends.
     pub kind: ExitKind,
@@ -44,6 +44,9 @@ pub struct Condition<'a> {
 ///   one piece of code, and it has an order of its own.
 /// - Code with a `#[cfg]` can be missing. Only with `#[cfg(unix)]` and `#[cfg(not(unix))]` right
 ///   after each other, one of them always runs.
+/// - What is in a macro such as `debug!` or `defer!` may not run there, so that can be missing too.
+///   They know the usual ones that always run it, such as `println!`, and that one of your own
+///   macros can have a `return`.
 /// - Names and types do not run, so they are not in the lists. Look for a call with
 ///   [`Code::is_call_to`].
 impl<'a> Code<'a> {
@@ -114,8 +117,13 @@ impl<'a> Code<'a> {
     }
 
     /// Whether `wanted` says yes to something on every way that leads here, from the start of
-    /// the function. Also yes for code that never runs, and never for a function or closure
-    /// itself, or for code such as the value of a `const`.
+    /// the function. Also yes for code that never runs, and never for a function itself, or for
+    /// code such as the value of a `const`.
+    ///
+    /// A closure or `async` block only runs after somebody made it. So in
+    /// `check(); ids.iter().for_each(|id| delete(id))`, the check always runs before `delete`. In
+    /// `let run = || delete(); check(); run();`, the answer is no, because the closure was there
+    /// before the check.
     ///
     /// In `if a && check() { delete() }`, the check always runs before `delete`, but not with
     /// `||`. In `let ok = a && check(); if ok { delete() }`, nobody knows what `ok` is, so the
@@ -125,10 +133,9 @@ impl<'a> Code<'a> {
     /// answer is yes, because the check ran. For many calls, [`Code::without_before`] is faster.
     pub fn is_always_after(self, wanted: impl Fn(Code<'a>) -> bool) -> bool {
         let wanted = |node| wanted(self.at(node));
-        let before = self
-            .order()
-            .and_then(|(order, _)| order.before(&self.source().tree, self.place.node, &wanted));
-        before.is_some_and(|before| !before.from_start)
+        let tree = &self.source().tree;
+        let mut orders = self.orders_around();
+        orders.any(|(order, _, node)| order.is_always_after(tree, node, &wanted))
     }
 
     /// The ones of `all` that can run without a `wanted` before them in the same function.
@@ -150,22 +157,21 @@ impl<'a> Code<'a> {
         let mut reached: BTreeMap<Place, After> = BTreeMap::new();
         let mut all: Vec<Code> = all.into_iter().collect();
         all.retain(|code| {
-            let Some((order, root)) = code.order() else {
-                return true;
-            };
-            let place = Place {
-                node: root,
-                ..code.place
-            };
             let tree = &code.source().tree;
-            let reached = reached.entry(place).or_insert_with(|| {
-                let stop = |node| wanted(code.at(node));
-                order.after(tree, root, &stop).unwrap_or_default()
-            });
-            order.piece_of(tree, code.place.node).is_none_or(|piece| {
-                piece == root
-                    || reached.nodes.binary_search(&piece).is_ok()
-                    || reached.stops.binary_search(&piece).is_ok()
+            !code.orders_around().any(|(order, root, node)| {
+                let place = Place {
+                    node: root,
+                    ..code.place
+                };
+                let reached = reached.entry(place).or_insert_with(|| {
+                    let stop = |node| wanted(code.at(node));
+                    order.after(tree, root, &stop).unwrap_or_default()
+                });
+                order.piece_of(tree, node).is_some_and(|piece| {
+                    piece != root
+                        && reached.nodes.binary_search(&piece).is_err()
+                        && reached.stops.binary_search(&piece).is_err()
+                })
             })
         });
         all
@@ -316,11 +322,16 @@ impl<'a> Code<'a> {
     ///   after `if let` and `for`, that is the end of all of it.
     /// - where a function or method gets it, as in `drop(x)`, `list.push(x)` and
     ///   `spawn(async move { x.go() })`. With `send(x).await`, only after the `.await`.
+    /// - with one of your methods that takes `self`, and with `commit`, `rollback`, `finish` and
+    ///   `close` of a library
     ///
     /// It is still there after `Some(x)`, `x.unwrap()`, `x?` and functions of a type, such as
     /// `Box::pin(x)` and `MutexGuard::map(x, ..)`, because their result mostly has it inside. In
-    /// a field, it is there until the end of the function. What a closure does with its input
-    /// is not known, so the result of `x.map(|x| ..)` does not count as the value.
+    /// a field, it is there until the end of the function. For your own functions, the types say
+    /// it: after `fn wrap(guard: Guard) -> Locked`, it is still there if `Locked` has a `Guard`.
+    ///
+    /// What a closure does with its input is not known, so the result of `x.map(|x| ..)` does not
+    /// count as the value.
     ///
     /// Since the edition of 2024, Rust drops some values earlier, such as the one of an `if let`
     /// before its `else`. The edition comes from the `Cargo.toml`. Without one, it is 2024.
@@ -330,9 +341,14 @@ impl<'a> Code<'a> {
     ///
     /// /// Every `.await` while a lock is held.
     /// fn waits_with_a_lock<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
-    ///     let locks = cx.method_calls("lock").into_iter();
-    ///     let held = locks.flat_map(Code::code_while_alive);
-    ///     held.filter(|code| matches!(code.kind(), Kind::Await { .. })).collect()
+    ///     let mut found = Vec::new();
+    ///     for lock in cx.method_calls("lock") {
+    ///         let mut held = lock.code_while_alive();
+    ///         // `x.lock().await` still waits for the lock itself.
+    ///         held.retain(|code| matches!(code.kind(), Kind::Await { .. }) && !code.contains(lock));
+    ///         found.extend(held);
+    ///     }
+    ///     found
     /// }
     /// ```
     pub fn code_while_alive(self) -> Vec<Code<'a>> {
@@ -340,8 +356,13 @@ impl<'a> Code<'a> {
         let Some(root) = Order::root_of(&self.source().tree, self.place.node) else {
             return Vec::new();
         };
-        let order = self.order_of(root);
-        self.sorted(while_alive(self.source(), &order, root, self.place.node))
+        let project = self.project();
+        let root = Place {
+            node: root,
+            ..self.place
+        };
+        let order = project.order_of(root);
+        self.sorted(while_alive(project, &order, root, self.place.node))
     }
 
     fn after(self, stop: &dyn Fn(Code<'a>) -> bool) -> (Vec<Code<'a>>, Vec<Exit<'a>>) {
@@ -372,8 +393,24 @@ impl<'a> Code<'a> {
         Some((self.order_of(root), root))
     }
 
-    fn order_of(self, root: NodeId) -> Arc<Order> {
-        self.sources().order_of(Place {
+    /// The order of the function around this, with that function and with where this is in it. For
+    /// a closure or an `async` block, the next ones are about the code that makes it.
+    fn orders_around(self) -> impl Iterator<Item = (Arc<Order>, NodeId, NodeId)> {
+        let tree = &self.source().tree;
+        let mut next = Some(self.place.node);
+        std::iter::from_fn(move || {
+            let node = next.take()?;
+            if matches!(tree.kind(node), Kind::Function { .. }) {
+                return None;
+            }
+            let root = Order::root_of(tree, node)?;
+            next = Some(root);
+            Some((self.order_of(root), root, node))
+        })
+    }
+
+    pub(crate) fn order_of(self, root: NodeId) -> Arc<Order> {
+        self.project().order_of(Place {
             node: root,
             ..self.place
         })

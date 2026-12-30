@@ -1,8 +1,10 @@
 //! In which order the code of a function can run.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use crate::dominators::Dominators;
+use crate::leaving::{Leaving, LeavingMacros};
 use crate::{
     ExitKind, Kind, Literal, NodeId, Place, Project, Span, Tree, ends, macro_name, together,
 };
@@ -20,11 +22,11 @@ use crate::{
 pub struct Order {
     /// What is done at each point. `None` for the start, for the end, and for places where ways
     /// meet.
-    nodes: Vec<Option<NodeId>>,
+    pub(crate) nodes: Vec<Option<NodeId>>,
     /// The points of each piece of code, sorted by code.
     points: Vec<(NodeId, u32)>,
-    next: Arrows,
-    before: Arrows,
+    pub(crate) next: Arrows,
+    pub(crate) before: Arrows,
     exits: Vec<(u32, NodeId, ExitKind)>,
     /// Sorted by point.
     answers: Vec<Answered>,
@@ -105,24 +107,29 @@ impl Order {
 
     /// Reads a function, closure or `async` block.
     pub fn of(project: &Project, root: Place) -> Self {
-        let mut builder = Builder {
-            project,
-            root,
-            tree: &project.file(root.file).tree,
-            nodes: vec![None],
-            points: vec![(root.node, START)],
-            arrows: Vec::new(),
-            exits: Vec::new(),
-            answers: Vec::new(),
-            last: Vec::new(),
-            current: vec![START],
-            saved: Vec::new(),
-            frames: Vec::new(),
-            groups: Vec::new(),
-            todo: Vec::new(),
-        };
+        let mut builder = Builder::new(project, project.leaving_macros(), root);
         builder.run();
         builder.finish()
+    }
+
+    /// How a `macro_rules` can leave the code that uses it. These are its rules, and `macros` are
+    /// the others that we already know.
+    pub(crate) fn leaving(
+        project: &Project,
+        macros: &LeavingMacros,
+        definition: Place,
+        rules: &[Vec<NodeId>],
+    ) -> Leaving {
+        let mut builder = Builder::new(project, macros, definition);
+        builder.run_one_of(rules);
+        let mut exits: Vec<ExitKind> = builder.exits.iter().map(|&(.., kind)| kind).collect();
+        exits.sort_unstable();
+        exits.dedup();
+        Leaving {
+            exits,
+            goes_on: !builder.current.is_empty(),
+            leaves_loop: builder.leaves_loop,
+        }
     }
 
     /// How many points and arrows it has, as a measure for how much memory it takes.
@@ -201,13 +208,45 @@ impl Order {
         answers
     }
 
+    /// Whether `wanted` says yes to something on every way from the start to some code. Not for
+    /// the function itself, or for code that is not in it.
+    pub fn is_always_after(
+        &self,
+        tree: &Tree,
+        to: NodeId,
+        wanted: &dyn Fn(NodeId) -> bool,
+    ) -> bool {
+        let points = self.piece(tree, to).map_or(&[][..], |(_, points)| points);
+        if points.first().is_none_or(|&(_, point)| point == START) {
+            return false;
+        }
+        let mut seen = vec![false; self.nodes.len()];
+        let mut todo: Vec<u32> = points.iter().map(|&(_, point)| point).collect();
+        while let Some(at) = todo.pop() {
+            for &from in self.before.from(at) {
+                // One way without it is enough, so there is no need to look at the others.
+                if from == START {
+                    return false;
+                }
+                let is_new = !std::mem::replace(&mut seen[from as usize], true);
+                if is_new && !self.nodes[from as usize].is_some_and(wanted) {
+                    todo.push(from);
+                }
+            }
+        }
+        true
+    }
+
     /// Whether the function can get past some code. Not if the code always ends with something
     /// like `return` or `break`, or if it never runs.
     pub fn is_passed(&self, tree: &Tree, node: NodeId) -> bool {
-        let is_reached =
-            |&(_, point): &(_, u32)| point == START || !self.before.from(point).is_empty();
+        let is_passed = |&(_, point): &(_, u32)| {
+            let is_reached = point == START || !self.before.from(point).is_empty();
+            is_reached && !self.next.from(point).is_empty()
+        };
+        let is_jump = |node| matches!(tree.kind(node), Kind::Break { .. } | Kind::Continue { .. });
         let piece = self.piece(tree, node);
-        piece.is_some_and(|(_, points)| points.iter().any(is_reached))
+        piece.is_some_and(|(node, points)| !is_jump(node) && points.iter().any(is_passed))
     }
 
     /// The piece that some code belongs to. That is mostly the code itself. A type or a name does
@@ -217,7 +256,7 @@ impl Order {
     }
 
     /// The same, with its points.
-    fn piece(&self, tree: &Tree, node: NodeId) -> Option<(NodeId, &[(NodeId, u32)])> {
+    pub(crate) fn piece(&self, tree: &Tree, node: NodeId) -> Option<(NodeId, &[(NodeId, u32)])> {
         let mut around = std::iter::once(node).chain(tree.around(node));
         around.find_map(|node| {
             let first = self.points.partition_point(|&(other, _)| other < node);
@@ -360,6 +399,7 @@ struct Frame {
 
 struct Builder<'a> {
     project: &'a Project,
+    macros: &'a LeavingMacros,
     root: Place,
     tree: &'a Tree,
     nodes: Vec<Option<NodeId>>,
@@ -369,6 +409,10 @@ struct Builder<'a> {
     answers: Vec<Answered>,
     /// The code that gives the result, sorted.
     last: Vec<NodeId>,
+    /// The same for a `return` with several branches, as in `return match x { .. }`.
+    returned: HashSet<NodeId>,
+    /// Whether there is a `break` or `continue` for a loop that is not in here.
+    leaves_loop: bool,
     /// The points that lead to the next one. Empty after a `return`.
     current: Vec<u32>,
     saved: Vec<Vec<u32>>,
@@ -378,7 +422,48 @@ struct Builder<'a> {
     todo: Vec<Todo>,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(project: &'a Project, macros: &'a LeavingMacros, root: Place) -> Self {
+        Builder {
+            macros,
+            project,
+            root,
+            tree: &project.file(root.file).tree,
+            nodes: vec![None],
+            points: vec![(root.node, START)],
+            arrows: Vec::new(),
+            exits: Vec::new(),
+            answers: Vec::new(),
+            last: Vec::new(),
+            current: vec![START],
+            saved: Vec::new(),
+            frames: Vec::new(),
+            groups: Vec::new(),
+            todo: Vec::new(),
+            returned: HashSet::new(),
+            leaves_loop: false,
+        }
+    }
+
+    /// Reads the rules of a macro. Each use of it runs one of them.
+    fn run_one_of(&mut self, rules: &[Vec<NodeId>]) {
+        use Todo::{Back, Meet, Save, Swap};
+
+        let mut plan = Vec::new();
+        for rule in rules {
+            plan.push(Save);
+            plan.extend(self.one_after_another(rule));
+            plan.push(Swap);
+        }
+        // Without a rule that we can read, it stays at the start.
+        if !rules.is_empty() {
+            plan.push(Back);
+        }
+        plan.extend(rules.iter().skip(1).map(|_| Meet));
+        self.plan(plan);
+        self.work();
+    }
+
     fn run(&mut self) {
         let (params, body) = match self.tree.kind(self.root.node) {
             Kind::Function { params, body, .. } => (&params[..], *body),
@@ -390,6 +475,10 @@ impl Builder<'_> {
         self.last.sort_unstable();
         let all = params.iter().copied().chain(body);
         self.plan(all.map(Todo::Visit).collect());
+        self.work();
+    }
+
+    fn work(&mut self) {
         while let Some(todo) = self.todo.pop() {
             self.act(todo);
         }
@@ -603,6 +692,13 @@ impl Builder<'_> {
                 plan.push(Visit(*pattern));
             }
             Kind::Assign { target, value, .. } => plan.extend([Visit(*value), Visit(*target)]),
+            Kind::Return { value: Some(value) } => {
+                let values = tree.last_values(*value);
+                if values.len() > 1 {
+                    self.returned.extend(values);
+                }
+                plan.push(Visit(*value));
+            }
             Kind::Loop { body, .. } => plan.extend([Open(node), Visit(*body), Close]),
             Kind::While {
                 condition, body, ..
@@ -625,7 +721,7 @@ impl Builder<'_> {
                 plan.push(Visit(*on));
                 plan.extend(self.choice(arms));
             }
-            Kind::Macro { path, args } => plan.extend(self.macro_call(node, *path, args)),
+            Kind::Macro { args, .. } => plan.extend(self.macro_call(node, args)),
             // Nothing runs at the name of a function. `x.f` in `(x.f)(y)` is not only a name.
             Kind::Call { callee, args } if matches!(tree.kind(*callee), Kind::Path { .. }) => {
                 plan.extend(args.iter().copied().map(Visit));
@@ -639,7 +735,7 @@ impl Builder<'_> {
             kind if Self::is_one_piece(kind) => {}
             kind => match self.value(node) {
                 Some(both) => plan.extend(both),
-                None => kind.each_child(&mut |child| plan.push(Visit(child))),
+                None => plan.extend(parts_that_run(kind).into_iter().map(Visit)),
             },
         }
         plan.push(Done(node));
@@ -787,14 +883,24 @@ impl Builder<'_> {
     }
 
     /// Plans the inputs of a macro. `assert!(a && b)` only goes on if both are true.
-    fn macro_call(&self, node: NodeId, path: NodeId, args: &[NodeId]) -> Vec<Todo> {
+    fn macro_call(&self, node: NodeId, args: &[NodeId]) -> Vec<Todo> {
         use Todo::{Asked, Back, Fail, Meet, Save, Swap, Test, Visit};
 
-        let name = self.macro_name(path).unwrap_or_default();
-        if matches!(name, "select" | "select_biased") {
-            return self.select(node, args);
+        let place = self.same_macro(Place { node, ..self.root });
+        let file = self.project.file(place.file);
+        let name = macro_name(self.project, file, file.tree.name_node(place.node));
+        let name = name.unwrap_or_default();
+        let inputs = || args.iter().copied().map(Visit);
+        match name {
+            "select" | "select_biased" => return self.select(node, args),
+            // Without an answer yet, `ready!` ends the function, and the caller asks again later.
+            "ready" => {
+                let mut plan: Vec<Todo> = inputs().collect();
+                plan.extend([Save, Fail(node, ExitKind::Return), Back]);
+                return plan;
+            }
+            _ => {}
         }
-        let place = Place { node, ..self.root };
         if let Some((kind, false)) = ends(self.project, place) {
             // The first ones are always read, and the others are for the message.
             let is_equal = name.ends_with("_eq") || name.ends_with("_ne");
@@ -817,8 +923,15 @@ impl Builder<'_> {
             }
             return plan;
         }
-        let as_inputs = || args.iter().copied().map(Visit).collect();
-        self.value(node).unwrap_or_else(as_inputs)
+        self.value(node).unwrap_or_else(|| {
+            let mut plan = self.one_after_another(args);
+            // `debug!` only reads its inputs if somebody wants to see them, and `defer!` later.
+            if !runs_its_inputs(name) {
+                plan.insert(0, Save);
+                plan.push(Meet);
+            }
+            plan
+        })
     }
 
     /// It waits for all of them, again and again, until one is there. Only that one runs.
@@ -854,21 +967,19 @@ impl Builder<'_> {
         plan
     }
 
-    fn macro_name(&self, path: NodeId) -> Option<&str> {
-        macro_name(self.project, self.project.file(self.root.file), path)
-    }
-
     /// Everything in some code has run.
     fn done(&mut self, node: NodeId) {
         let point = self.add_point(Some(node));
         self.points.push((node, point));
         match *self.tree.kind(node) {
             Kind::Return { value } => {
-                let kind = match value.is_some_and(|value| self.is_error(value)) {
-                    true => ExitKind::Error,
-                    false => ExitKind::Return,
-                };
-                self.leave(point, node, kind, true);
+                let values = value.map_or_else(Vec::new, |value| self.tree.last_values(value));
+                match values[..] {
+                    [one] if self.is_error(one) => self.leave(point, node, ExitKind::Error, true),
+                    [] | [_] => self.leave(point, node, ExitKind::Return, true),
+                    // Each branch has an exit of its own.
+                    _ => self.current.clear(),
+                }
             }
             Kind::OrReturn { value } => {
                 let is_sure = self.is_error(value);
@@ -881,29 +992,39 @@ impl Builder<'_> {
                 self.answer(after, answer, true);
             }
             Kind::Break { label, .. } => {
-                if let Some(frame) = self.frame(label) {
-                    frame.leaves.push(point);
+                match self.frame(label) {
+                    Some(frame) => frame.leaves.push(point),
+                    None => self.leaves_loop = true,
                 }
                 self.current.clear();
             }
             Kind::Continue { label } => {
-                if let Some(again) = self.frame(label).and_then(|frame| frame.again) {
-                    self.lead_to(again);
+                match self.frame(label).and_then(|frame| frame.again) {
+                    Some(again) => self.lead_to(again),
+                    None => self.leaves_loop = true,
                 }
                 self.current.clear();
             }
             _ => {
                 let place = Place { node, ..self.root };
-                // For the others, `macro_call` planned what happens.
-                if let Some((kind, true)) = ends(self.project, place) {
-                    self.leave(point, node, kind, true);
+                match ends(self.project, self.same_macro(place)) {
+                    Some((kind, true)) => self.leave(point, node, kind, true),
+                    // `macro_call` planned what happens.
+                    Some((_, false)) => {}
+                    None => {
+                        if let Some(leaving) = self.macros.at(self.project, place) {
+                            self.leave_macro(point, node, &leaving);
+                        }
+                    }
                 }
             }
         }
-        if !self.current.is_empty() && self.last.binary_search(&node).is_ok() {
+        let is_last = self.last.binary_search(&node).is_ok();
+        if !self.current.is_empty() && (is_last || self.returned.contains(&node)) {
             let kind = match self.is_error(node) {
                 true => ExitKind::Error,
-                false => ExitKind::End,
+                false if is_last => ExitKind::End,
+                false => ExitKind::Return,
             };
             // It has a point of its own, so that the end also comes after the last value.
             let end = self.add_point(None);
@@ -932,6 +1053,29 @@ impl Builder<'_> {
         }
     }
 
+    /// One of the project's own macros can leave the function, or the loop around it.
+    fn leave_macro(&mut self, point: u32, node: NodeId, leaving: &Leaving) {
+        for &kind in &leaving.exits {
+            self.leave(point, node, kind, false);
+        }
+        if leaving.leaves_loop
+            && let Some(frame) = self.frame(None)
+        {
+            frame.leaves.push(point);
+            if let Some(again) = frame.again {
+                self.lead_to(again);
+            }
+        }
+        if !leaving.goes_on {
+            self.current.clear();
+        }
+    }
+
+    /// For one of the project's own macros that only passes everything on, the one that gets it.
+    fn same_macro(&self, call: Place) -> Place {
+        self.project.same_macro(call).unwrap_or(call)
+    }
+
     /// What a `break` or `continue` leaves.
     fn frame(&mut self, label: Option<Span>) -> Option<&mut Frame> {
         let tree = self.tree;
@@ -950,6 +1094,69 @@ impl Builder<'_> {
             }
         })
     }
+}
+
+/// Whether a macro always runs what is in it, right where it is. For all others, nobody knows.
+/// The ones that end a function are in [`ends`].
+fn runs_its_inputs(name: &str) -> bool {
+    matches!(
+        name,
+        "addr_of"
+            | "addr_of_mut"
+            | "anyhow"
+            | "bail"
+            | "btreemap"
+            | "cfg_if"
+            | "dbg"
+            | "eprint"
+            | "eprintln"
+            | "eyre"
+            | "format"
+            | "format_args"
+            | "formatdoc"
+            | "hashmap"
+            | "hashset"
+            | "indexmap"
+            | "join"
+            | "json"
+            | "matches"
+            | "miette"
+            | "panic"
+            | "pin"
+            | "pin_mut"
+            | "print"
+            | "println"
+            | "query"
+            | "query_as"
+            | "query_scalar"
+            | "smallvec"
+            | "todo"
+            | "try"
+            | "try_join"
+            | "unimplemented"
+            | "unreachable"
+            | "vec"
+            | "write"
+            | "writeln"
+    )
+}
+
+/// What is in some code, without the types and the names of types. They have no point, so they
+/// belong to what is around them.
+fn parts_that_run(kind: &Kind) -> Vec<NodeId> {
+    let mut parts = Vec::new();
+    match kind {
+        Kind::Path { .. } => {}
+        Kind::Param { pattern: part, .. } | Kind::Cast { value: part, .. } => parts.push(*part),
+        Kind::MethodCall { receiver, args, .. } => {
+            parts.push(*receiver);
+            parts.extend(args);
+        }
+        Kind::New { fields, base, .. } => parts.extend(fields.iter().chain(base)),
+        Kind::Pattern { parts: inner, .. } => parts.extend(inner),
+        kind => kind.each_child(&mut |child| parts.push(child)),
+    }
+    parts
 }
 
 /// Whether a pattern is only `x` or `_`.

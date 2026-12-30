@@ -298,6 +298,13 @@ fn a_function_knows_who_calls_it() {
     let expected = ["save(1)", "save", "s(3)"];
     assert_eq!(callers(code, "save"), [expected, expected]);
 
+    // Not all calls are in a function.
+    let code = r#"macro_rules! keep { () => { save(1) } } fn a() { keep!(); }
+        #[error("{}", save(2))] struct A { #[error("{}", save(3))] a: u8 } fn save(x: u8) {}
+        #[error("{}", save(4))] fn b() { #[error("{}", save(5))] let x = 1; }"#;
+    let expected = ["save(4)", "save(5)", "save(1)", "save(2)", "save(3)"];
+    assert_eq!(callers(code, "save"), [expected, expected]);
+
     // Nobody wrote down the type of `x`, and `T` can be both.
     let code = "trait T { fn go(&self); } struct A; struct B; fn f(a: A, t: &dyn T) { a.go(); t.go(); x.go(); }
         impl T for A { fn go(&self) {} }";

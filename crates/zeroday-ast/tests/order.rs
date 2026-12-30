@@ -1,5 +1,7 @@
 //! Checks in which order code can run. The code comes from the Rust reader.
 
+use std::collections::HashSet;
+
 use zeroday_ast::{Answer, ExitKind, FileId, Kind, NodeId, Order, Place, Project, Tree};
 
 /// The first call or macro with this name.
@@ -55,7 +57,8 @@ fn around_a(body: &str) -> [String; 2] {
     let own = "fn stop() -> ! { loop {} } macro_rules! own_bail { () => {} }";
     let (project, file) = project(format!("fn f(x: X) {{ {body} }} {own}"));
     let tree = &project.file(file).tree;
-    assert_eq!(tree.unread(), [], "{body}");
+    // Nobody can read a macro that calls its input.
+    assert_eq!(tree.unread().is_empty(), !body.contains("$f!"), "{body}");
     let root = function(tree);
     let order = Order::of(&project, Place { file, node: root });
     let a = find(tree, "a");
@@ -125,8 +128,41 @@ fn what_comes_after() {
             "macro_rules! leave { () => { return }; } a(); b();",
             "b | end",
         ),
+        // Something else with a known name.
+        (
+            "#[cfg(unix)] use libc::exit; #[cfg(windows)] use other::exit; a(); exit(1); b();",
+            "exit b | end",
+        ),
+        (
+            "#[cfg(unix)] fn halt() -> ! {} #[cfg(windows)] fn halt() {} a(); halt(); b();",
+            "halt b | end",
+        ),
+        ("a(); other::panic!(1); b();", "panic b | end"),
+        ("use other::panic; a(); panic!(1); b();", "panic b | end"),
+        ("use own::Err; a(); return Err(1); b();", "Err | return"),
+        // Each branch is a way out.
+        (
+            "a(); return match x { Ok(y) => b(y), Err(y) => Err(y) }; c();",
+            "b Err | error return",
+        ),
+        ("a(); return if x { b() } else { c() };", "b c | return"),
+        ("a(); return { Err(b()) };", "b Err | error"),
+        ("a(); ready!(b()); c();", "b ready c | end return"),
+        // These never run.
+        ("a(); if false { b(); } c();", "c | end"),
+        ("a(); while false { b(); } c();", "c | end"),
         // Only one of the arms runs.
         ("match x { 1 => a(), _ => b() } c();", "c | end"),
+        (
+            "a(); match x { Some(y) if z() => {} _ => {} } b();",
+            "b | end",
+        ),
+        (
+            "a(); match x { y @ 1..=5 if z() => {} _ => {} } b();",
+            "b | end",
+        ),
+        ("a(); match x { y if z() => {} _ => {} } b();", "|"),
+        ("a(); assert_eq!(b(), z()); c();", "b |"),
         (
             "a(); match x { 1 if b() => c(), 2 => d(), _ => z() } e();",
             "b c d e | end",
@@ -197,6 +233,132 @@ fn what_comes_after() {
     }
 }
 
+/// Macros of the project itself, with what comes after `a()` and how the function ends then.
+#[test]
+fn an_own_macro_can_leave_the_function() {
+    for (rules, body, expected) in [
+        ("() => { return }", "own!(); b();", "own | return"),
+        (
+            "() => { return; }",
+            "if x { own!(); } b();",
+            "own b | end return",
+        ),
+        (
+            "($x:expr) => {{ return Err($x); }}",
+            "own!(1); b();",
+            "own | error",
+        ),
+        (
+            "($x:expr) => { b(); return $x }",
+            "own!(1); b();",
+            "own | return",
+        ),
+        ("($x:expr) => { $x? }", "own!(1); b();", "own b | end error"),
+        ("() => { panic!(\"no\") }", "own!(); b();", "own | panic"),
+        ("() => { || return }", "own!(); b();", "own b | end"),
+        (
+            "($x:expr) => { if $x { return Err(1); } else { return; } }",
+            "own!(1); b();",
+            "own | error return",
+        ),
+        // It depends on the rule, or on what we could not read.
+        (
+            "() => {}; ($x:expr) => { return $x }",
+            "own!(1); b();",
+            "own b | end return",
+        ),
+        (
+            "($x:expr) => { return $x }; () => {}",
+            "own!(1); b();",
+            "own b | end return",
+        ),
+        (
+            "() => { return 1 }; ($x:expr) => { return $x }",
+            "own!(1); b();",
+            "own | return",
+        ),
+        ("($($x:tt)*) => { $($x)* }", "own!(x); b();", "own b | end"),
+        ("", "own!(); b();", "own b | end"),
+        (
+            "($f:ident) => { $f!(1); return }",
+            "own!(c); b();",
+            "own b | end return",
+        ),
+        // With other macros.
+        (
+            "($x:expr) => { inner!($x) }",
+            "own!(1); b();",
+            "own | error",
+        ),
+        (
+            "($x:expr) => { b(); inner!(1, $x); }",
+            "own!(1); b();",
+            "own | error",
+        ),
+        ("() => { own!() }", "own!(); b();", "own b | end"),
+        (
+            "($($x:tt)*) => { ensure!($($x)*) }",
+            "own!(b(), \"{}\", c()); d();",
+            "b c own d | end error",
+        ),
+        // In a loop, it can go on after it or in the next round.
+        (
+            "() => { continue }",
+            "loop { own!(); b(); } c();",
+            "own c | end",
+        ),
+        (
+            "() => { if x { break; } }",
+            "loop { own!(); b(); } c();",
+            "own b c | end",
+        ),
+        // Nobody knows if it runs its input.
+        (
+            "($x:expr) => { if false { $x } }",
+            "own!(z()); b();",
+            "own b | end",
+        ),
+        (
+            "($($x:tt)*) => { println!($($x)*) }",
+            "own!(\"{}\", z()); b();",
+            "|",
+        ),
+        (
+            "($($x:tt)*) => { log::info!($($x)*) }",
+            "own!(\"{}\", z()); b();",
+            "own b | end",
+        ),
+    ] {
+        let inner = "macro_rules! inner { ($($x:expr),*) => { return Err(1) }; }";
+        let body = format!("macro_rules! own {{ {rules} }} {inner} a(); {body}");
+        assert_eq!(around_a(&body)[0], expected, "{body}");
+    }
+}
+
+/// Whether `z()` surely ran in the input of a macro.
+#[test]
+fn a_macro_can_leave_out_its_input() {
+    for (code, is_sure) in [
+        ("println!(\"{}\", z())", true),
+        ("let y = format!(\"{}\", z())", true),
+        ("write!(x, \"{}\", z())?", true),
+        ("let y = vec![1, z()]", true),
+        ("let y = json!({ \"a\": z() })", true),
+        ("tokio::join!(b(), z())", true),
+        ("dbg!(z())", true),
+        ("log::debug!(\"{}\", z())", false),
+        ("tracing::info!(id = z(), \"hello\")", false),
+        ("warn!(\"{}\", z())", false),
+        ("defer! { z(); }", false),
+        ("stringify!(z())", false),
+        ("cfg_if! { if #[cfg(unix)] { z(); } else { z(); } }", true),
+        ("cfg_if! { if #[cfg(unix)] { z(); } else { b(); } }", false),
+    ] {
+        let before = &around_a(&format!("{code}; a();"))[1];
+        assert_eq!(!before.contains("(start)"), is_sure, "{code}: {before}");
+    }
+}
+
 #[test]
 fn what_comes_before() {
     for (body, expected) in [
@@ -222,6 +384,11 @@ fn what_comes_before() {
         ("select! { y = z() => a(), _ = d() => c() }", ""),
         ("select! { y = b() => a(), _ = z() => c() }", "(start) b"),
         ("select! { _ = b() => z(), _ = c() => z() } a();", "select"),
+        // It is never compiled without `z`.
+        (
+            "#[cfg(unix)] { #[cfg(unix)] z(); #[cfg(windows)] b(); a(); }",
+            "b",
+        ),
     ] {
         assert_eq!(around_a(body)[1], expected, "{body}");
     }
@@ -567,4 +734,58 @@ fn a_lot_of_questions_are_no_problem() {
         let answers = order.answers_for(tree, find(tree, "c"));
         assert!(answers.len() <= count, "{one}");
     }
+}
+
+/// Which calls of `x` can be the last one before `a()`, by the number each one gets.
+fn last_before_a(body: &str) -> String {
+    let (project, file) = project(format!("fn f() {{ {body} }}"));
+    let tree = &project.file(file).tree;
+    let order = Order::of(
+        &project,
+        Place {
+            file,
+            node: function(tree),
+        },
+    );
+    let changes = tree.nodes().filter(|&id| calls(tree, id) == Some("x"));
+    let changes: HashSet<NodeId> = changes.collect();
+    let last = order
+        .last_changes(&changes)
+        .unwrap()
+        .before(tree, find(tree, "a"));
+    let Some(last) = last else {
+        return "too many".to_owned();
+    };
+    let mut last: Vec<&str> = last
+        .iter()
+        .map(|&id| tree.text(tree.node(id).span))
+        .collect();
+    last.sort_unstable();
+    last.join(" ")
+}
+
+#[test]
+fn the_last_changes_before_some_code() {
+    for (body, expected) in [
+        ("x(1); x(2); a(); x(3);", "x(2)"),
+        ("x(1); if c { x(2); } a();", "x(1) x(2)"),
+        ("x(1); if c { x(2); } else { x(3); } a();", "x(2) x(3)"),
+        ("x(1); if c { x(2); return; } a();", "x(1)"),
+        ("x(1); a(x(2));", "x(2)"),
+        // The end of a loop leads back to its start.
+        ("x(1); loop { a(); x(2); x(3); }", "x(1) x(3)"),
+        ("x(1); loop { x(2); a(); x(3); }", "x(2)"),
+        (
+            "x(1); loop { loop { if c { a(); } if d { break; } } x(2); }",
+            "x(1) x(2)",
+        ),
+        // It never runs, or nothing comes before it.
+        ("x(1); return; a();", ""),
+        ("a(); x(1);", ""),
+    ] {
+        assert_eq!(last_before_a(body), expected, "{body}");
+    }
+    let many = |count| "if c { x(1); } ".repeat(count) + "a();";
+    assert_eq!(last_before_a(&many(64)).split(' ').count(), 64);
+    assert_eq!(last_before_a(&many(65)), "too many");
 }

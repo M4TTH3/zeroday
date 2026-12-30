@@ -1,5 +1,7 @@
 //! Which texts some code can give, as far as that can be read from the code.
 
+mod variable;
+
 use zeroday_ast::{ExitKind, Kind, Literal, keeps_it};
 
 use crate::{Code, FormatPart};
@@ -14,6 +16,7 @@ const MAX_TEXTS: usize = 64;
 const MAX_PIECES: usize = 1_000;
 
 /// One thing to do while we work out a text. Most of them take what the jobs before them gave.
+#[derive(Clone)]
 enum Job<'a> {
     Know(String),
     Read(Code<'a>),
@@ -21,12 +24,6 @@ enum Job<'a> {
     AnyOf(usize),
     /// Puts the last texts one after the other. Has how many, and what is between them.
     Join(usize, String),
-    /// The last text goes to the end of the one before, or replaces it.
-    Change {
-        is_added: bool,
-        /// Whether that always happens.
-        is_sure: bool,
-    },
 }
 
 impl<'a> Code<'a> {
@@ -42,7 +39,8 @@ impl<'a> Code<'a> {
     /// fn deletes_too_much<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
     ///     let mut queries = cx.calls("sqlx::query");
     ///     queries.retain(|query| {
-    ///         let texts = query.args()[0].possible_texts();
+    ///         // A function that is only passed on, as in `map(sqlx::query)`, has no input here.
+    ///         let texts = query.args().first().map_or(Vec::new(), |sql| sql.possible_texts());
     ///         let mut texts = texts.iter().map(|text| text.to_uppercase());
     ///         texts.any(|sql| sql.starts_with("DELETE") && !sql.contains("TENANT_ID"))
     ///     });
@@ -50,8 +48,8 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     ///
-    /// Code that nobody can read gives just `{}`. What is added in an `if` or a loop is there
-    /// once or not at all.
+    /// Code that nobody can read gives just `{}`. A text that really has a `{}` in it, as after
+    /// `format!("{{}}")`, looks the same. What a loop adds is there once or not at all.
     pub fn possible_texts(self) -> Vec<String> {
         let mut jobs = vec![Job::Read(self)];
         let mut done: Vec<Vec<String>> = Vec::new();
@@ -76,18 +74,6 @@ impl<'a> Code<'a> {
                 Job::Join(count, between) => {
                     let parts = done.split_off(done.len() - count);
                     done.push(joined(&parts, &between));
-                }
-                Job::Change { is_added, is_sure } => {
-                    let new = done.pop().unwrap_or_default();
-                    let old = done.pop().unwrap_or_default();
-                    let mut all = match is_added {
-                        true => joined(&[old.clone(), new], ""),
-                        false => new,
-                    };
-                    if !is_sure {
-                        all.extend(old);
-                    }
-                    done.push(any_of(all));
                 }
             }
         }
@@ -143,17 +129,24 @@ fn unknown<'a>() -> Vec<Job<'a>> {
 fn read(code: Code<'_>) -> Vec<Job<'_>> {
     let at = |node| Job::Read(code.at(node));
     match code.kind() {
-        Kind::Literal(Literal::Text | Literal::Char) => {
+        // `b'a'` is a number.
+        Kind::Literal(Literal::Text | Literal::Char) if !code.text().starts_with('b') => {
             vec![Job::Know(code.unescaped().unwrap_or_default())]
         }
-        Kind::Literal(_) => vec![Job::Know(code.text().to_owned())],
-        Kind::Borrow { value, .. }
-        | Kind::OrReturn { value }
-        | Kind::Unary { value, .. }
-        | Kind::Named { value, .. } => vec![at(*value)],
-        Kind::Binary { op, left, right } if code.text_of(*op) == "+" => {
+        Kind::Literal(Literal::Bool) => vec![Job::Know(code.text().to_owned())],
+        Kind::Borrow { value, .. } | Kind::OrReturn { value } | Kind::Named { value, .. } => {
+            vec![at(*value)]
+        }
+        Kind::Unary { op, value } if code.text_of(*op) == "*" => vec![at(*value)],
+        Kind::Binary { op, left, right }
+            if code.text_of(*op) == "+" && is_text(code.at(*left), code.at(*right)) =>
+        {
             vec![at(*left), at(*right), Job::Join(2, String::new())]
         }
+        Kind::Literal(_) | Kind::Binary { .. } | Kind::Cast { .. } => match code.number() {
+            Some(number) => vec![Job::Know(number.to_string())],
+            None => unknown(),
+        },
         Kind::Macro { .. } => read_macro(code),
         Kind::Path { .. } => read_name(code),
         Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
@@ -174,6 +167,12 @@ fn read(code: Code<'_>) -> Vec<Job<'_>> {
         Kind::Call { .. } | Kind::MethodCall { .. } => read_call(code),
         _ => unknown(),
     }
+}
+
+/// Whether `left + right` is a text, and not a number.
+fn is_text(left: Code, right: Code) -> bool {
+    let is_literal = |code: Code| matches!(code.kind(), Kind::Literal(Literal::Text));
+    is_literal(right) || left.type_of().is_some_and(|ty| ty.name == "String")
 }
 
 /// Any of some code. Without any, nobody knows.
@@ -225,27 +224,16 @@ fn read_format<'a>(args: &[Code<'a>], number: usize) -> Vec<Job<'a>> {
 
 /// The value of a variable at this place, or of a constant.
 fn read_name(code: Code<'_>) -> Vec<Job<'_>> {
-    let Some(created) = code.created_by() else {
-        let defined = code.definitions();
-        let values: Option<Vec<Code>> = defined.into_iter().map(constant).collect();
-        return values.map_or_else(unknown, read_any);
-    };
-    let Kind::Let { pattern, .. } = created.kind() else {
+    if let Some(created) = code.created_by() {
+        return variable::read(code, created);
+    }
+    let project = code.project();
+    let Some(constants) = project.calls().constants(project, code.place) else {
         return unknown();
     };
-    if !matches!(code.at(*pattern).kind(), Kind::Binding { inner: None, .. }) {
-        return unknown();
-    }
-    let mut jobs = match created.value() {
-        Some(value) => vec![Job::Read(value)],
-        None => vec![Job::AnyOf(0)],
-    };
-    for used in created.variable_uses() {
-        if used.is_written_before(code) {
-            jobs.extend(read_change(used, code));
-        }
-    }
-    jobs
+    let constants = constants.into_iter().map(|place| Code { place, ..code });
+    let values: Option<Vec<Code>> = constants.map(constant).collect();
+    values.map_or_else(unknown, read_any)
 }
 
 /// The value of a constant that nothing changes.
@@ -254,50 +242,6 @@ fn constant(defined: Code<'_>) -> Option<Code<'_>> {
         Kind::Global { mutable: false, .. } => defined.value(),
         _ => None,
     }
-}
-
-/// How a use of a variable changes the text in it. `after` is the place where we read it.
-fn read_change<'a>(used: Code<'a>, after: Code<'a>) -> Vec<Job<'a>> {
-    let Some(mut parent) = used.parent() else {
-        return Vec::new();
-    };
-    let is_borrowed = matches!(parent.kind(), Kind::Borrow { mutable: true, .. });
-    if is_borrowed {
-        parent = parent.parent().unwrap_or(parent);
-    }
-    let (is_added, mut jobs) = match *parent.kind() {
-        Kind::Assign { target, op, value } if target == used.place.node => {
-            (op.is_some(), vec![Job::Read(used.at(value))])
-        }
-        Kind::MethodCall { receiver, .. } if receiver == used.place.node => {
-            match (parent.name(), &parent.args()[..]) {
-                ("push_str" | "push" | "write_str", &[text]) => (true, vec![Job::Read(text)]),
-                ("clear", _) => (false, vec![Job::Know(String::new())]),
-                (
-                    "drain" | "insert" | "insert_str" | "pop" | "remove" | "replace_range"
-                    | "retain" | "truncate" | "extend",
-                    _,
-                ) => (false, unknown()),
-                _ => return Vec::new(),
-            }
-        }
-        Kind::Macro { .. } => match parent.library_macro() {
-            Some(name @ ("write" | "writeln")) => {
-                let mut jobs = read_format(&parent.args(), 1);
-                if name == "writeln" {
-                    jobs.extend([Job::Know("\n".to_owned()), Job::Join(2, String::new())]);
-                }
-                (true, jobs)
-            }
-            _ => return Vec::new(),
-        },
-        // Somebody else can do anything with it.
-        _ if is_borrowed => (false, unknown()),
-        _ => return Vec::new(),
-    };
-    let is_sure = after.is_always_after(|code| code == parent);
-    jobs.push(Job::Change { is_added, is_sure });
-    jobs
 }
 
 /// The text that a function gives.
@@ -360,12 +304,25 @@ fn read_call(code: Code<'_>) -> Vec<Job<'_>> {
 fn read_items<'a>(list: Code<'a>, between: &str) -> Vec<Job<'a>> {
     match list.kind() {
         Kind::List { items } => {
-            let items = items.iter().map(|&item| list.at(item));
-            read_all(items.collect(), between)
+            let items: Vec<Code> = items.iter().map(|&item| list.at(item)).collect();
+            read_list(list, items, between)
         }
-        Kind::Macro { .. } if list.library_macro() == Some("vec") => read_all(list.args(), between),
+        Kind::Macro { .. } if list.library_macro() == Some("vec") => {
+            read_list(list, list.args(), between)
+        }
         _ => unknown(),
     }
+}
+
+fn read_list<'a>(list: Code<'a>, items: Vec<Code<'a>>, between: &str) -> Vec<Job<'a>> {
+    // `["a"; 3]` has the `"a"` three times.
+    if let [item, _] = items[..] {
+        let after = (item.span().end - list.span().start) as usize;
+        if list.text()[after..].trim_start().starts_with(';') {
+            return unknown();
+        }
+    }
+    read_all(items, between)
 }
 
 /// What a function gives, for each way out of it. `None` if one of them has no value.

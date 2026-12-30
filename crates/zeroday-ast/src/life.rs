@@ -9,19 +9,23 @@
 
 use std::collections::HashSet;
 
+use crate::holds::{result_holds, takes_self};
 use crate::same::{Gives, gives};
-use crate::{File, Kind, NodeId, Order, Span, Tree, VariableId};
+use crate::{File, Kind, NodeId, Order, Place, Project, Span, Tree, VariableId};
 
 /// Everything that can run while the value of some code is still there, as for a lock. `order`
 /// is the one of `root`, the function that the code is in.
-pub fn while_alive(file: &File, order: &Order, root: NodeId, value: NodeId) -> Vec<NodeId> {
+pub fn while_alive(project: &Project, order: &Order, root: Place, value: NodeId) -> Vec<NodeId> {
     /// Real values go to a few places at most.
     const MAX_STAYS: usize = 200;
 
+    let file = project.file(root.file);
     let life = Life {
+        project,
         file,
         tree: &file.tree,
-        root,
+        root: root.node,
+        place: root,
     };
     let mut found = Vec::new();
     let mut known = HashSet::from([value]);
@@ -163,9 +167,12 @@ fn end(stay: Stay) -> Step {
 }
 
 struct Life<'a> {
+    project: &'a Project,
     file: &'a File,
     tree: &'a Tree,
     root: NodeId,
+    /// The same with its file.
+    place: Place,
 }
 
 impl Life<'_> {
@@ -218,8 +225,17 @@ impl Life<'_> {
                     false => end(self.given_to(parent)),
                 }
             }
+            Kind::MethodCall {
+                receiver, method, ..
+            } if *receiver == node && !keeps_it(self.tree.text(*method)) => {
+                match self.taken_by(parent, self.tree.text(*method)) {
+                    Taken::No => self.step_without_name(has, parent, node),
+                    Taken::AndGone => end(self.given_to(parent)),
+                    Taken::AndGivenBack => to(Has::All),
+                }
+            }
             Kind::Call { callee, args } if args.contains(&node) => {
-                match keeps_input(self.tree, *callee) {
+                match self.keeps_value(parent, *callee, args, node) {
                     true => to(Has::All),
                     false => end(self.given_to(parent)),
                 }
@@ -288,7 +304,8 @@ impl Life<'_> {
             | Kind::Cast { .. }
             | Kind::Other { name: "unsafe", .. } => stay_a_reference(),
             Kind::Call { callee, args } if args.contains(&node) => {
-                match keeps_input(self.tree, *callee) {
+                // `Some(&x)` has it in it, but not `Arc::clone(&x)`.
+                match is_case(self.tree, *callee) {
                     true => stay_a_reference(),
                     false => to(Has::Nothing),
                 }
@@ -328,6 +345,25 @@ impl Life<'_> {
             }
         }
         Step::To(node, Has::Nothing)
+    }
+
+    /// Whether what a call gives has this value in it.
+    fn keeps_value(&self, call: NodeId, callee: NodeId, args: &[NodeId], value: NodeId) -> bool {
+        let call = Place {
+            node: call,
+            ..self.place
+        };
+        let input = args.iter().position(|&arg| arg == value).unwrap_or(0);
+        let functions = self.project.calls().sure_targets(self.project, call);
+        let functions = functions.into_iter();
+        let answers: Vec<Option<bool>> = functions
+            .map(|function| result_holds(self.project, function, input))
+            .collect();
+        if answers.contains(&Some(true)) {
+            return true;
+        }
+        let is_gone = !answers.is_empty() && answers.iter().all(|&answer| answer == Some(false));
+        !is_gone && keeps_input(self.tree, callee)
     }
 
     /// A call gets the value. If somebody waits for that right away, the value is there until
@@ -534,10 +570,17 @@ impl Life<'_> {
                 method,
                 args,
                 ..
-            } => args.contains(&node) || *receiver == node && keeps_it(self.tree.text(*method)),
+            } => {
+                let method = self.tree.text(*method);
+                args.contains(&node)
+                    || *receiver == node
+                        && (keeps_it(method) || self.taken_by(parent, method) != Taken::No)
+            }
             Kind::Macro { path, .. } => {
                 let name = self.tree.kind(*path).name();
-                name.is_some_and(|name| macro_keeps_it(self.tree.text(name)))
+                let name = name.map_or("", |name| self.tree.text(name));
+                // After the line `pin!(x);`, there is a new `x` that has the old one.
+                macro_keeps_it(name) && !(name == "pin" && self.is_line(parent))
             }
             Kind::Assign { target, value, .. } => {
                 let target = self.tree.node(*target).span;
@@ -553,6 +596,7 @@ impl Life<'_> {
             Kind::New { base, .. } => *base == Some(node),
             Kind::Await { .. }
             | Kind::Break { .. }
+            | Kind::Cast { .. }
             | Kind::List { .. }
             | Kind::Repeat { .. }
             | Kind::OrReturn { .. }
@@ -561,9 +605,51 @@ impl Life<'_> {
         }
     }
 
+    /// What a method does with the value that it is called on.
+    fn taken_by(&self, call: NodeId, method: &str) -> Taken {
+        let call = Place {
+            node: call,
+            ..self.place
+        };
+        let functions = self.project.calls().sure_targets(self.project, call);
+        if functions.is_empty() {
+            // Libraries have these for a value that is done.
+            return match method {
+                "close" | "commit" | "finish" | "rollback" => Taken::AndGone,
+                _ => Taken::No,
+            };
+        }
+        let takes_self = |&function: &Place| takes_self(self.project, function);
+        if !functions.iter().all(takes_self) {
+            return Taken::No;
+        }
+        let gives_back = |&function: &Place| result_holds(self.project, function, 0) == Some(true);
+        match functions.iter().any(gives_back) {
+            true => Taken::AndGivenBack,
+            false => Taken::AndGone,
+        }
+    }
+
+    /// Whether this is a line of its own, so nobody uses what it gives.
+    fn is_line(&self, node: NodeId) -> bool {
+        let parent = self.tree.node(node).parent;
+        let parent = parent.map(|parent| self.tree.kind(parent));
+        matches!(parent, Some(Kind::Block { body, .. }) if body.contains(&node))
+    }
+
     fn block_of(&self, line: NodeId) -> NodeId {
         self.tree.node(line).parent.unwrap_or(self.root)
     }
+}
+
+/// What a method does with the value that it is called on.
+#[derive(Clone, Copy, PartialEq)]
+enum Taken {
+    /// It only borrows it.
+    No,
+    AndGone,
+    /// What it gives has it in it, as for `fn name(self, name: &str) -> Self`.
+    AndGivenBack,
 }
 
 /// Whether what a method gives still holds the value it is called on, as `x.lock().unwrap()`
@@ -592,7 +678,13 @@ fn keeps_input(tree: &Tree, callee: NodeId) -> bool {
     segments.iter().rev().take(2).any(is_type) || matches!(name, "new" | "timeout" | "timeout_at")
 }
 
-/// The same for a macro.
+/// Whether this is a name such as `Some` or `Wrapper`, and not a function.
+fn is_case(tree: &Tree, callee: NodeId) -> bool {
+    let name = tree.kind(callee).name();
+    name.is_some_and(|name| tree.text(name).starts_with(char::is_uppercase))
+}
+
+/// The same as [`keeps_input`] for a macro.
 fn macro_keeps_it(name: &str) -> bool {
     matches!(name, "dbg" | "join" | "pin" | "try_join" | "vec")
 }

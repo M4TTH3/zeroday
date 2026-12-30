@@ -4,7 +4,7 @@
 //! `crate::db::query` when `db` has the line `pub use sqlx::query`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rayon::prelude::*;
 
@@ -15,12 +15,14 @@ use crate::exports::{self, Part};
 use crate::for_others::Exported;
 use crate::hidden::Hidden;
 use crate::known::{KnownMethods, NameAt};
+use crate::leaving::LeavingMacros;
 use crate::modules::{self, Above, Home, NO_PACKAGE, Package};
 use crate::names::{MAX_LENGTH, Names, Surroundings};
+use crate::orders::Orders;
 use crate::passed_on::PassedOn;
 use crate::passing_macros::PassingMacros;
 use crate::reach::Reach;
-use crate::{Kind, NodeId, Span, Tree, Unread, Why, std_names, unseen};
+use crate::{Kind, NodeId, Order, Span, Tree, Unread, Why, std_names, unseen};
 
 /// The number of a file in its [`Project`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,8 +120,10 @@ pub struct Project {
     known: HashMap<Place, Vec<Place>>,
     calls: Calls,
     hidden: OnceLock<Hidden>,
+    orders: Orders,
     pub(crate) exported: OnceLock<Exported>,
     pub(crate) passing_macros: OnceLock<PassingMacros>,
+    leaving_macros: OnceLock<LeavingMacros>,
     /// See [`Project::is_in_a_macro`]. Not in a `OnceLock`, because whoever fills one with
     /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
     in_macros: HashSet<String>,
@@ -309,8 +313,10 @@ impl Project {
             macros: named.macros,
             passed_on: OnceLock::new(),
             hidden: OnceLock::new(),
+            orders: Orders::default(),
             exported: OnceLock::new(),
             passing_macros: OnceLock::new(),
+            leaving_macros: OnceLock::new(),
             reach: Reach::of(&packages),
             known: HashMap::new(),
             calls: Calls::default(),
@@ -469,6 +475,18 @@ impl Project {
     /// Code that runs without a sign of it, see [`Hidden`].
     pub fn hidden(&self) -> &Hidden {
         self.hidden.get_or_init(|| Hidden::of(self))
+    }
+
+    /// Which macros can leave the function that uses them.
+    pub(crate) fn leaving_macros(&self) -> &LeavingMacros {
+        let find = || LeavingMacros::of(self);
+        self.leaving_macros.get_or_init(find)
+    }
+
+    /// In which order the code of a function, closure or `async` block runs. It remembers the
+    /// last ones, so this is fast for one question after another.
+    pub fn order_of(&self, root: Place) -> Arc<Order> {
+        self.orders.get(self, root)
     }
 
     /// The name in a definition, such as `load` for `fn load() {}`.

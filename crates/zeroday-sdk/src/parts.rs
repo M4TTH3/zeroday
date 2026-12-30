@@ -77,8 +77,9 @@ impl<'a> Code<'a> {
 
     /// What the name in this code stands for in this project, such as the struct for a type, the
     /// variant for `State::Open`, or the function for a call. For a macro such as `fail!(x)`, that is
-    /// its `macro_rules`. There can be several, for example one for each system. Empty for a
-    /// library, and for code without a name.
+    /// its `macro_rules`. For a function that such a macro makes, it is the one in there. There can
+    /// be several, for example one for each system. Empty for a library, and for code without a
+    /// name.
     ///
     /// [`ProjectCx::definitions_of`](crate::ProjectCx::definitions_of) does this for a name that
     /// you know, and [`ProjectCx::definitions_of_type`](crate::ProjectCx::definitions_of_type)
@@ -109,6 +110,10 @@ impl<'a> Code<'a> {
         let mut found: Vec<Place> = Vec::new();
         for name in name.full_names() {
             found.extend(project.defined(&name).iter().chain(project.cases(&name)));
+        }
+        // `Post` can have the function in `Post::read(1)` from a trait, or a macro made it.
+        if found.is_empty() && matches!(self.kind(), Kind::Call { .. } | Kind::Path { .. }) {
+            return self.sure_targets();
         }
         found.sort_unstable();
         found.dedup();

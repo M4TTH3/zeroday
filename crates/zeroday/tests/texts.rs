@@ -20,7 +20,13 @@ fn shows(cases: &[(&str, &[&str])]) {
             struct User; impl Named for User {{ const NAME: &'static str = "User"; fn name() -> &'static str {{ "user" }} }}
             struct Page; impl Page {{ fn title(&self) -> &'static str {{ "title" }} }}
             struct Post; impl Named for Post {{ const NAME: &'static str = "Post"; fn name() -> &'static str {{ "post" }} }}
-            fn f<T: Named>(id: &str, x: bool, list: Vec<u8>) -> Result<(), E> {{ {body} Ok(()) }}"#
+            const SIZE: usize = 4 * 1_024;
+            trait Based {{ const BASE: &'static str = "base"; fn sql(&self) -> String {{ format!("FROM {{}}", Self::BASE) }} }}
+            impl Based for User {{ const BASE: &'static str = "users"; }} impl Based for Page {{}}
+            trait Filter {{ fn add_filter(&mut self, by: &str); fn shown(&self); }}
+            impl Filter for String {{ fn add_filter(&mut self, by: &str) {{ self.push_str(by) }} fn shown(&self) {{}} }}
+            macro_rules! end {{ ($text:expr) => {{ $text.push(';') }} }}
+            fn f<T: Named>(id: &str, out: &mut String, x: bool, list: Vec<u8>) -> Result<(), E> {{ {body} Ok(()) }}"#
         );
         let rule = |cx: FileCx, out: &mut Findings| {
             for call in cx.find(|code| code.is_call_to("show")) {
@@ -140,6 +146,196 @@ fn a_text_that_gets_longer() {
     ]);
 }
 
+/// What a loop adds is there once or not at all.
+#[test]
+fn a_text_that_a_loop_changes_later() {
+    shows(&[
+        (
+            r#"let mut a = "a"; loop { show(a); if x { a = "b"; continue; } break; }"#,
+            &["a", "b"],
+        ),
+        (
+            r#"let mut a = String::from("a"); for b in list { show(&a); a.push('b'); }"#,
+            &["a", "ab"],
+        ),
+        (
+            r#"let mut a = String::new(); let mut between = "";
+            for b in list { a.push_str(between); a.push('?'); between = ", "; } show(&a);"#,
+            &["", ", ?", "?"],
+        ),
+        // What it was in the round before can be a lot.
+        (
+            r#"let mut a = String::from("a"); for b in list { a = format!("{a}b"); } show(&a);"#,
+            &["a", "ab", "{}b"],
+        ),
+        (
+            r#"let mut a = String::from("a"); for b in list { a.push_str(&a.clone()); } show(&a);"#,
+            &["a", "aa", "a{}"],
+        ),
+        // The old text is gone before the next round.
+        (
+            r#"let mut a = "a"; for b in list { a = "b"; show(a); a = "c"; }"#,
+            &["b"],
+        ),
+    ]);
+}
+
+#[test]
+fn only_what_runs_changes_a_text() {
+    shows(&[
+        (
+            r#"let mut a = String::from("a"); if x { a.push('1'); } else { a.push('2'); } show(&a);"#,
+            &["a1", "a2"],
+        ),
+        (
+            r#"let mut a = "a"; if x { a = "b"; return Ok(()); } show(a);"#,
+            &["a"],
+        ),
+        // Nobody knows when a closure runs, but it can only use what is there.
+        (
+            r#"let mut a = String::from("a"); list.iter().for_each(|b| a.push('b')); show(&a);"#,
+            &["{}"],
+        ),
+        (r#"let a = "a"; list.iter().for_each(|b| show(a));"#, &["a"]),
+        (r#"let a = "a"; return Ok(()); show(a);"#, &["{}"]),
+    ]);
+}
+
+#[test]
+fn what_can_change_a_text() {
+    shows(&[
+        (
+            r#"let mut a = String::from("a"); a.make_ascii_uppercase(); show(&a);"#,
+            &["{}"],
+        ),
+        (
+            r#"let mut a = String::from("a"); a.write_char('b')?; show(&a);"#,
+            &["ab"],
+        ),
+        (
+            r#"let mut a = String::from("a"); a.write_fmt(format_args!("b{}", 1))?; show(&a);"#,
+            &["ab1"],
+        ),
+        (
+            r#"let mut a = String::from("a"); a.add_filter("b"); show(&a);"#,
+            &["{}"],
+        ),
+        (
+            r#"let mut a = String::from("a"); a.shown(); a.trim(); show(&a);"#,
+            &["a"],
+        ),
+        (
+            r#"let mut a = String::from("a"); end!(a); show(&a);"#,
+            &["{}"],
+        ),
+        (
+            r#"let mut a = String::from("a"); let b = &mut a; *b += "b"; show(b);"#,
+            &["ab"],
+        ),
+        (
+            r#"let mut a = String::from("a"); let b = &mut a; *b = "b".into(); show(&a);"#,
+            &["{}"],
+        ),
+        // This changes another one.
+        (
+            r#"let mut a = String::from("a"); write!(out, "{}", a)?; show(&a);"#,
+            &["a"],
+        ),
+        (
+            r#"let mut a = "a"; let b; ((a, _), b) = make(); show(a);"#,
+            &["{}"],
+        ),
+        (r#"let mut a = "a"; let b = (a, 1); show(a);"#, &["a"]),
+        // `out` can be a `&mut String`, and then `b` needs no `mut`.
+        (
+            r#"let b = out; b.clear(); b.push_str("b"); show(b); b.unheard_of();"#,
+            &["b"],
+        ),
+        (
+            r#"let b = out; b.clear(); b.unheard_of(); show(b);"#,
+            &["{}"],
+        ),
+        // Whoever gets it can change it.
+        (
+            r#"let mut a = String::from("a"); let b = &mut a; b.clear(); change(b); show(b);"#,
+            &["{}"],
+        ),
+        (r#"let b = out; b.clear(); change(b); show(b);"#, &["{}"]),
+        (
+            r#"let a = if x { "a" } else { "b" }; load(a); show(a);"#,
+            &["a", "b"],
+        ),
+        (
+            r#"let mut a = String::from("a"); on_unix! { a.push('b'); } show(&a);"#,
+            &["{}"],
+        ),
+        // This is no text.
+        (r#"let mut a = 1; a += 1; show(&format!("{a}"));"#, &["{}"]),
+        // Nothing can change it.
+        (r#"let a = "a"; a.unheard_of(); show(a);"#, &["a"]),
+    ]);
+}
+
+#[test]
+fn a_variable_can_be_different_on_each_system() {
+    shows(&[
+        (
+            r#"#[cfg(unix)] let a = "/"; #[cfg(windows)] let a = "c:"; show(a);"#,
+            &["/", "c:"],
+        ),
+        (
+            r#"let a = "a"; #[cfg(windows)] let a = "b"; show(a);"#,
+            &["a", "b"],
+        ),
+        // Elsewhere, it is the input.
+        (r#"#[cfg(windows)] let id = "a"; show(id);"#, &["{}"]),
+    ]);
+}
+
+#[test]
+fn a_number_is_shown_as_rust_does() {
+    for (number, expected) in [
+        ("1_000", "1000"),
+        ("50u32", "50"),
+        ("0x10", "16"),
+        ("SIZE", "4096"),
+        ("SIZE + 4", "4100"),
+        ("4_0 as u8", "40"),
+        ("true", "true"),
+        ("'a'", "a"),
+        // These are not worth it.
+        ("1.50", "{}"),
+        ("-5", "{}"),
+        ("!true", "{}"),
+        ("b'a'", "{}"),
+        ("id + 1", "{}"),
+    ] {
+        shows(&[(
+            &format!(r#"show(&format!("{{}}", {number}));"#),
+            &[expected],
+        )]);
+    }
+    shows(&[
+        (r#"show(&["a"; 3].concat());"#, &["{}"]),
+        (r#"show(&vec!["a"; 3].join(","));"#, &["{}"]),
+    ]);
+}
+
+/// The function has no input there, so a rule has to ask for the first one with care.
+#[test]
+fn a_function_that_is_only_passed_on_has_no_text() {
+    let code = "fn f(list: Vec<&str>) { list.into_iter().map(sqlx::query); sqlx::query(\"a\"); }";
+    let rule = |cx: FileCx, out: &mut Findings| {
+        for query in cx.calls("sqlx::query") {
+            let sql = query.args().first().copied();
+            let texts = sql.map_or(Vec::new(), |sql| sql.possible_texts());
+            out.report(query, format!("{texts:?} {:?}", query.possible_texts()));
+        }
+    };
+    let found = support::messages(&[("src/lib.rs", code)], rule);
+    assert_eq!(found, [r#"[] ["{}"]"#, r#"["a"] ["{}"]"#]);
+}
+
 #[test]
 fn a_text_with_several_ways() {
     shows(&[
@@ -159,6 +355,11 @@ fn a_text_with_several_ways() {
         ("show(User::name());", &["user"]),
         ("show(User::NAME);", &["User"]),
         ("show(T::name());", &["post", "user"]),
+        // The value in the trait is for all types that have none.
+        ("show(User::BASE);", &["users"]),
+        ("show(Page::BASE);", &["base"]),
+        ("show(T::NAME);", &["Post", "User"]),
+        ("show(&User.sql());", &["FROM base", "FROM users"]),
         ("show(&forever(id));", &["a{}"]),
         ("show(Page.title());", &["title"]),
         ("show(lib::load().title());", &["{}"]),
@@ -171,4 +372,35 @@ fn a_text_with_too_many_ways() {
     let part = r#"if x { a.push('1'); } else { a.push('2'); } "#;
     let body = format!("let mut a = String::new(); {} show(&a);", part.repeat(20));
     shows(&[(&body, &["{}"])]);
+    // Each one is only there if nobody knows.
+    let body = "let mut a = String::new(); ".to_owned() + &"if x { a.push('1'); } ".repeat(5_000);
+    shows(&[(&(body + "show(&a);"), &["{}"])]);
+    // The first part is still known.
+    let nine =
+        "match id { 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5, 6 => 6, 7 => 7, 8 => 8, _ => 9 }";
+    let body = format!(r#"let a = {nine}; let b = {nine}; show(&format!("{{a}}{{b}}"));"#);
+    let all = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|number| format!("{number}{{}}"));
+    shows(&[(&body, &all.each_ref().map(String::as_str))]);
+}
+
+/// A list of functions that is not complete says nothing.
+#[test]
+fn one_of_very_many_types_is_not_known() {
+    let one = |n: u8| {
+        format!("struct A{n}; impl Named for A{n} {{ fn go(&self) -> &str {{ check(); \"a\" }} }} ")
+    };
+    for (count, expected) in [(3, "a true"), (40, "{} false")] {
+        let types: String = (0..count).map(one).collect();
+        let code = format!(
+            "trait Named {{ fn go(&self) -> &str; }} {types} fn f(x: &dyn Named) {{ show(x.go()); }}"
+        );
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let call = cx.find(|code| code.is_call_to("show"))[0];
+            let texts = call.args()[0].possible_texts().join(" | ");
+            let checks = call.function().unwrap().always_calls("check");
+            out.report(call, format!("{texts} {checks}"));
+        };
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [expected], "{count}");
+    }
 }

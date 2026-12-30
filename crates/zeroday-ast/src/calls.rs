@@ -13,6 +13,7 @@ mod around;
 mod inputs;
 mod leads;
 mod macros;
+mod made;
 mod operators;
 mod same_name;
 
@@ -28,6 +29,7 @@ use crate::ty::{LIST, TUPLE};
 use crate::{Kind, NodeId, Tree, std_methods};
 
 use macros::Macros;
+use made::Made;
 use same_name::{Homes, Methods, Others, Question, SameName, count};
 
 pub use leads::{Leads, Walk};
@@ -350,6 +352,7 @@ pub struct Calls {
     /// For each function, every call that can go to it.
     callers: OnceLock<Vec<Vec<Caller>>>,
     macros: OnceLock<Macros>,
+    made: Made,
     /// The names in calls that can go to too many functions.
     too_common: HashSet<String>,
     /// The same for calls where the types say that they go to one of very many.
@@ -411,6 +414,18 @@ impl Calls {
     pub(crate) fn of(project: &Project) -> Self {
         let mut calls = Calls::default();
         let methods = calls.read_definitions(project);
+        calls.made = Made::of(project);
+        for (name, functions) in calls.made.given_names() {
+            let is_own = |place| {
+                let number = calls.numbers.get(place);
+                number.is_some_and(|number| calls.own.contains(number))
+            };
+            if functions.iter().any(is_own) {
+                calls.own_names.insert(name.to_owned());
+            }
+            let same = calls.by_name.entry(name.to_owned()).or_default();
+            same.extend(functions);
+        }
         let functions = calls.functions.par_iter();
         let found: Vec<_> = functions
             .map(|function| calls.calls_of(project, &methods, function.place))
@@ -632,6 +647,17 @@ impl Calls {
                 });
             }
         }
+        match found.is_empty() {
+            true => self.of_macro(project, call, names),
+            false => found,
+        }
+    }
+
+    /// The functions that a call can go to if a macro makes them.
+    fn of_macro(&self, project: &Project, call: Place, names: &[String]) -> Found {
+        let made = self.made.find(project, call, names);
+        let mut found = self.of_places(project, &made.places);
+        found.is_unsure |= made.is_unsure;
         found
     }
 
@@ -761,6 +787,19 @@ impl Calls {
         let functions = found.sure().iter().map(|&number| &self.functions[number]);
         let functions = functions.filter(|function| !function.is_constant);
         functions.map(|function| function.place).collect()
+    }
+
+    /// Every constant or `static` of the project that a name can stand for. For the constant of
+    /// a trait, that is the one of each type with the trait. `None` if there are too many.
+    pub fn constants(&self, project: &Project, name: Place) -> Option<Vec<Place>> {
+        let found = self.targets(project, name, &project.full_names(name));
+        let functions = found
+            .functions
+            .iter()
+            .map(|&number| &self.functions[number]);
+        let constants = functions.filter(|function| function.is_constant);
+        let constants = constants.map(|constant| constant.place).collect();
+        (!found.is_cut).then_some(constants)
     }
 
     /// Whether one of the project's own types always has a method, itself or from a trait.
@@ -1043,6 +1082,13 @@ impl Calls {
             targets.certainty = Certainty::SameName;
         }
         targets
+    }
+
+    /// The calls that can go to a function from code that is in no function: from the body of a
+    /// `macro_rules`, and from an attribute.
+    pub fn callers_outside(&self, project: &Project, function: Place) -> &[Caller] {
+        let number = self.numbers.get(&function);
+        number.map_or(&[], |&number| self.macros(project).callers(number))
     }
 
     /// Every call that can go to one of these functions, and whether it is sure that it

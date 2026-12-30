@@ -62,6 +62,11 @@ impl Helper {
                 code.extend(names.flat_map(|name| project.hidden().functions(project, &name)));
                 code.extend(macros_for(project, at));
             }
+            // What the macro with a `fn $name()` gets says what this function is.
+            let name = project.name_of(at).unwrap_or_default();
+            if name.starts_with('$') {
+                code.extend(macros_with(project, self.last_name()));
+            }
         }
         // A file can be two modules, and then each has two names.
         let mut seen = HashSet::new();
@@ -69,9 +74,13 @@ impl Helper {
         code
     }
 
+    fn last_name(&self) -> &str {
+        self.name.rsplit("::").next().unwrap_or(&self.name)
+    }
+
     /// Everything that it could be, also if that is too much to show.
     pub fn all_code(&self, project: &Project) -> Vec<Place> {
-        let last = self.name.rsplit("::").next().unwrap_or(&self.name);
+        let last = self.last_name();
         match self.missing {
             Some(Missing::TooMany) => {
                 let all = project.calls().with_last_name(last).iter().copied();

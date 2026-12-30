@@ -2,7 +2,7 @@
 //! how somebody gets to some code.
 
 use zeroday::check;
-use zeroday::sdk::{Certainty, Code, Findings, Kind, Plugin, ProjectCx, Route};
+use zeroday::sdk::{Certainty, Code, Findings, Kind, Plugin, ProjectCx, Route, Taint, call};
 
 /// A rule made from a function.
 struct Rule<F>(F, bool);
@@ -193,6 +193,112 @@ fn a_walk_goes_through_own_macros() {
     }
 }
 
+/// What every question about a call says for the `save` in `a`: how sure it is that it goes to
+/// the function in the macro, and then for each other question whether it knows that function.
+fn made_by_a_macro(code: &str) -> String {
+    let knows = |cx: &ProjectCx| {
+        let a = function(cx, "a");
+        let is_save = |code: &Code| {
+            let is_call = matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
+            is_call && code.name() == "save"
+        };
+        let save = a.inside().find(is_save).unwrap();
+        let targets = save.possible_targets();
+        let how = targets.first().and_then(|&target| save.goes_to(target));
+        let is_sure = how == Some(Certainty::Sure);
+        assert_eq!(save.sure_targets().is_empty(), !is_sure);
+        assert_eq!(save.definitions().is_empty(), !is_sure);
+        assert_eq!(cx.reaches(a, "end"), !targets.is_empty());
+        for &target in &targets {
+            assert!(cx.possible_callers(target).contains(&save));
+        }
+        let taint = Taint::new().source(call("secret")).sink(call("end"));
+        assert_eq!(cx.taint(taint).is_empty(), targets.is_empty());
+        vec![format!("{} {how:?}", targets.len())]
+    };
+    lines(code, knows).remove(0)
+}
+
+#[test]
+fn a_function_can_be_from_a_macro() {
+    let macros = "macro_rules! make { () => { pub fn save(x: u8) { end(x); } } }
+        macro_rules! named { ($name:ident) => { fn $name(x: u8) { end(x); } } }
+        macro_rules! two { ($a:ident, $b:ident) => { fn $a(x: u8) { end(x); } fn $b(x: u8) { end(x); } } }
+        macro_rules! maybe { () => { fn save(x: u8) { end(x); } }; (no) => {} }
+        macro_rules! method { ($t:ident, $name:ident) => { impl $t { fn $name(&self, x: u8) { end(x); } } } }
+        macro_rules! of_t { () => { impl T { fn save(x: u8) { end(x); } } } } struct S; struct T; struct O;
+        macro_rules! hidden { () => { fn b() { fn save(x: u8) { end(x); } } } }";
+    let (sure, unsure, none) = ("1 Some(Sure)", "1 Some(OneOfFew)", "0 None");
+    for (code, expected) in [
+        ("mod c { make!(); fn a() { save(secret()); } }", sure),
+        ("mod c { named!(save); fn a() { save(secret()); } }", sure),
+        ("mod c { fn a() { named!(save); save(secret()); } }", sure),
+        ("mod c { make!(); } fn a() { c::save(secret()); }", sure),
+        (
+            "mod c { make!(); } use c::save; fn a() { save(secret()); }",
+            sure,
+        ),
+        (
+            "mod c { make!(); } mod d { use super::c::*; fn a() { save(secret()); } }",
+            sure,
+        ),
+        // Any of the two can have the name, and not each rule makes one.
+        (
+            "mod c { two!(save, load); fn a() { save(secret()); } }",
+            "2 Some(OneOfFew)",
+        ),
+        ("mod c { maybe!(); fn a() { save(secret()); } }", unsure),
+        // This code cannot use it.
+        (
+            "mod c { make!(); } mod d { fn a() { save(secret()); } }",
+            none,
+        ),
+        (
+            "mod c { fn b() { make!(); } fn a() { save(secret()); } }",
+            none,
+        ),
+        ("mod c { named!(load); fn a() { save(secret()); } }", none),
+        ("mod c { hidden!(); fn a() { save(secret()); } }", none),
+        // Methods belong to the type, wherever the macro is used.
+        (
+            "mod c { use super::S; method!(S, save); } fn a(s: S) { s.save(secret()); }",
+            sure,
+        ),
+        (
+            "mod c { fn b() { of_t!(); } } fn a() { T::save(secret()); }",
+            sure,
+        ),
+        (
+            "mod c { use super::S; method!(S, save); } fn a() { O::save(secret()); }",
+            none,
+        ),
+        ("of_t!(); fn a() { save(secret()); }", none),
+        // Its own function comes first.
+        (
+            "mod c { fn save(x: u8) { end(x); } fn b() { make!(); } fn a() { save(secret()); } }",
+            "1 Some(Sure)",
+        ),
+    ] {
+        let code = format!("{code} {macros}");
+        assert_eq!(made_by_a_macro(&code), expected, "{code}");
+    }
+}
+
+/// Written by somebody who wants us to be slow.
+#[test]
+fn a_lot_of_functions_from_macros_are_no_problem() {
+    let functions: String = (0..3_000)
+        .map(|n| format!("fn f{n}() {{ end(1); }} "))
+        .collect();
+    let code = format!(
+        "macro_rules! make {{ ($name:ident) => {{ {functions} fn $name() {{}} }} }}
+        {} fn f() {{ {} }}",
+        "make!(a); ".repeat(3_000),
+        "f1(); a(); ".repeat(3_000)
+    );
+    assert_eq!(ways(&code)[0], "f1() > end(1)");
+}
+
 #[test]
 fn a_walk_stops_where_the_rule_says() {
     let own = "fn save() { end(1); } fn log(x: u8) {}
@@ -315,6 +421,11 @@ fn a_walk_can_go_up() {
         ),
         (
             "pub fn f() { x(async { a() }); } fn a() { end(1); }",
+            &["a() > end(1)"],
+        ),
+        // What keeps the start from running does not matter for the way from there.
+        (
+            "fn f() { away(|| x(async { a() })); } fn a() { end(1); }",
             &["a() > end(1)"],
         ),
         ("pub fn f() { away(|| a()); } fn a() { end(1); }", &[]),

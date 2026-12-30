@@ -10,6 +10,7 @@
 - What one web handler answers does not go into the next one.
 - What only is near the data does not count, such as the other parts of a tuple, or a field that your own `Debug` leaves out.
 - Data in a constant or a `static` is followed.
+- Functions that your own `macro_rules!` makes are followed like all others.
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.
 - A scan gives the same result on a busy computer. Before, it could skip a large file there.
 - Places that get the same data one after another are one issue.
@@ -34,7 +35,7 @@
 - `conditions` gives all that has to be so for some code to run, as after `if !user.is_admin() { return; }`.
 - New questions about the order in which code runs: `is_always_after` for a check that has to come first, `exits_without` for what somebody forgot on a way out, and `code_while_alive` for what runs while a lock is held. With `always_calls`, a check in a helper counts too.
 - `is_written_before` says what comes first in the text of a function. On `main`, it was called `is_before` for a while.
-- `targets` also knows your own operators, such as `a + b` with an `impl Add`.
+- `sure_targets` also knows your own operators, such as `a + b` with an `impl Add`.
 - `outline` shows how a rule sees some code.
 - `type_of` knows many more types: lists such as `[u8]`, constructors such as `PathBuf::from(..)`, guards such as `std::sync::MutexGuard`, errors, `Self::Item` and own operators. A call of an `async fn` gives a `std::future::Future` now. `has_type` still finds what it gives.
 - `is_borrowed` tells `&Db` from `Db`, and `outer_type_of` gives the `Arc` of `Arc::new(unknown())`.

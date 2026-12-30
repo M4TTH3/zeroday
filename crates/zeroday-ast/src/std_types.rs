@@ -12,7 +12,7 @@ pub const ITERATOR: &str = "Iterator";
 
 /// Types that every file can use. A library that has its own `Vec` or `Result` means
 /// something very similar with it, and nobody makes another `u8`.
-const USUAL: &[&str] = &[
+pub(crate) const USUAL: &[&str] = &[
     "Box", "Option", "Result", "String", "Vec", "bool", "char", "f32", "f64", "i128", "i16", "i32",
     "i64", "i8", "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize",
 ];

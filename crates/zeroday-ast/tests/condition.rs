@@ -43,6 +43,35 @@ fn a_file_is_not_its_only_item() {
     }
 }
 
+#[test]
+fn a_test_is_only_there_for_tests() {
+    for (code, without_tests, nobody_knows) in [
+        ("fn f() {}", Some(true), Some(true)),
+        ("#[test] fn f() {}", Some(false), None),
+        ("#[tokio::test] async fn f() {}", Some(false), None),
+        (
+            "mod a { #[cfg(test)] mod b { fn f() {} } }",
+            Some(false),
+            None,
+        ),
+        ("#[cfg(off)] #[test] fn f() {}", Some(false), Some(false)),
+    ] {
+        let tree = read(code);
+        let mut nodes = tree.nodes();
+        let function = nodes.find(|&id| matches!(tree.kind(id), Kind::Function { .. }));
+        let is_built = |test: Option<bool>| {
+            let ask = |name: &str, _: Option<&str>| match name {
+                "off" => Some(false),
+                _ => test,
+            };
+            tree.is_built(function.unwrap(), &ask)
+        };
+        assert_eq!(is_built(Some(true)), nobody_knows.or(Some(true)), "{code}");
+        assert_eq!(is_built(Some(false)), without_tests, "{code}");
+        assert_eq!(is_built(None), nobody_knows, "{code}");
+    }
+}
+
 /// The names of everything in the code that has a condition of its own.
 #[test]
 fn a_condition_is_about_one_piece_of_code() {

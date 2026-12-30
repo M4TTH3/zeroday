@@ -152,10 +152,17 @@ fn all<'a>(
     file: &Arc<File<'a>>,
     places: impl Iterator<Item = Range<usize>>,
 ) -> impl Iterator<Item = TextHit<'a>> {
-    let (mut line, mut counted) = (1, 0);
+    let (mut counted, mut last) = (1, 0);
     places.map(move |range| {
-        line += file.text[counted..range.start].matches('\n').count();
-        counted = range.start;
+        let line = match file.code {
+            // Fast enough for a rule that asks for each comment on its own.
+            Some(code) => code.source().tree.line(range.start as u32),
+            None => {
+                counted += file.text[last..range.start].matches('\n').count();
+                last = range.start;
+                counted
+            }
+        };
         TextHit {
             file: Arc::clone(file),
             line,

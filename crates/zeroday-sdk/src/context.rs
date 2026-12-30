@@ -279,8 +279,8 @@ impl<'a> ProjectCx<'a> {
     /// [`Code::goes_to`] says how sure each one is. Calls in tests are left out as in
     /// [`ProjectCx::sure_callers`].
     ///
-    /// It has no calls outside of functions, such as in a `static`, and none that a macro
-    /// or a library makes. If more than 16 methods have the same name, it only has the calls
+    /// It also has the calls in the body of a `macro_rules` and in an attribute, where
+    /// [`Code::function`] is `None`. It has none that a library makes. If more than 16 methods have the same name, it only has the calls
     /// where the type is clear, and `problems` in the manifest says so. It is empty for a
     /// function without a body.
     ///
@@ -302,7 +302,9 @@ impl<'a> ProjectCx<'a> {
 
     pub(crate) fn callers_with(self, function: Code<'a>, least: Certainty) -> Vec<Code<'a>> {
         assert_function(function);
-        let callers = self.project().calls().callers(function.place).iter();
+        let project = self.project();
+        let callers = project.calls().callers(function.place).iter();
+        let callers = callers.chain(project.calls().callers_outside(project, function.place));
         let callers = callers.filter(|caller| caller.certainty >= least);
         let calls = callers.map(|caller| Code::new(self.run, caller.call));
         let with_tests = self.includes_tests() || function.is_test();

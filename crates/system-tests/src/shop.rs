@@ -59,7 +59,10 @@ impl Plugin for DeleteNeedsWhere {
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
         for query in cx.calls("sqlx::query") {
-            let texts = query.args()[0].possible_texts();
+            let texts = query
+                .args()
+                .first()
+                .map_or(Vec::new(), |sql| sql.possible_texts());
             let is_bad = |sql: &String| sql.starts_with("DELETE") && !sql.contains("WHERE");
             if let Some(sql) = texts.into_iter().find(is_bad) {
                 out.report(query, format!("this can delete everything: {sql}"));

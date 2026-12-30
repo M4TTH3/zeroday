@@ -111,6 +111,21 @@ fn comments_above() {
     }
 }
 
+/// Written by somebody who wants us to be slow. A rule asks for each function.
+#[test]
+fn a_lot_of_comments_are_no_problem() {
+    let code = "// One.\nfn it() {}\n".repeat(20_000);
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let lines = cx.functions().into_iter();
+        let lines = lines
+            .flat_map(|one| one.comments_above())
+            .map(|comment| comment.line());
+        out.report(cx.code(), format!("{:?}", lines.max()));
+    };
+    let found = support::messages(&[("src/lib.rs", &code)], rule);
+    assert_eq!(found, ["Some(39999)"]);
+}
+
 /// Whether `it` is compiled for Windows, without knowing about features.
 fn on_windows(files: &[(&str, &str)]) -> Vec<String> {
     about_it(files, |_, code| {
@@ -356,6 +371,11 @@ fn definitions() {
         ("enum A { B, C(u8) } A::C;", "C(u8)"),
         ("type A = u8; fn f() -> A {}", "type A = u8;"),
         ("struct A { a: Vec<u8> }", ""),
+        // Both the call and the name in it are the function.
+        (
+            "struct A; trait B { fn b() { 1 } } impl B for A {} fn f() { A::b(); }",
+            "trait B { fn b() { 1 } } | struct A; | fn b() { 1 } | fn b() { 1 }",
+        ),
     ] {
         assert_eq!(
             inside_of(code, |code| code.definitions()),
@@ -460,6 +480,11 @@ fn attributes() {
         (
             "#[cfg_attr(feature = \"x\", derive(Debug), serde(skip))] struct it;",
             "skip none +--",
+        ),
+        // Other macros write these for a type too. This one is no `serde::Serialize`.
+        (
+            "#[derivative(Debug = \"transparent\")] #[educe(Clone, Serialize)] struct it;",
+            " none +-+",
         ),
         (
             "struct A { #[serde(rename = \"b\", skip)] it: u8 }",
@@ -694,10 +719,19 @@ fn what_others_can_use() {
         ("pub struct A; trait B {} impl B for A { fn it(&self) {} }", "none"),
         ("pub trait B {} impl B for Vec<u8> { fn it(&self) {} }", "src/lib.rs"),
         ("pub trait B {} impl<T> B for T { fn it(&self) {} }", "src/lib.rs"),
+        // Only our own tests have it.
+        ("#[cfg(test)] pub fn it() {}", "none"),
+        ("#[cfg(test)] pub mod a { pub fn it() {} }", "none"),
+        ("pub struct A; #[cfg(test)] impl A { pub fn it(&self) {} }", "none"),
+        ("#[cfg(any(test, feature = \"a\"))] pub fn it() {}", "src/lib.rs"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } #[cfg(test)] pub fn b() -> a::A {}", "none"),
         // Others get a value of it.
         ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub fn b() -> Option<a::A> {}", "src/lib.rs"),
         ("mod a { pub struct A; impl A { pub fn it(&self) {} } } fn b() -> a::A {}", "none"),
         ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub fn b() { a::A; }", "none"),
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B; impl B { pub fn b(&self) -> a::A {} }", "src/lib.rs"),
+        // Nobody else can call this method.
+        ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B; impl B { fn b(&self) -> a::A {} }", "none"),
         ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub type B = a::A;", "src/lib.rs"),
         ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B { pub a: a::A }", "src/lib.rs"),
         ("mod a { pub struct A; impl A { pub fn it(&self) {} } } pub struct B { a: a::A }", "none"),

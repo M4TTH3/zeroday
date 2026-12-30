@@ -92,7 +92,6 @@ pub struct Walk<'a> {
     /// for no call.
     calls: Vec<(Place, u32)>,
     call_numbers: HashMap<(Place, u32), u32>,
-    orders: HashMap<Place, Rc<Order>>,
     variables: HashMap<Place, Rc<Uses>>,
     /// The names of fields, with their numbers.
     fields: HashMap<&'a str, u32>,
@@ -129,7 +128,6 @@ impl<'a> Walk<'a> {
             arrows: Vec::new(),
             calls: Vec::new(),
             call_numbers: HashMap::new(),
-            orders: HashMap::new(),
             variables: HashMap::new(),
             fields: HashMap::new(),
             wide: HashMap::new(),
@@ -664,12 +662,10 @@ impl<'a> Walk<'a> {
         let Some(root) = Order::root_of(tree, from) else {
             return uses.to_vec();
         };
-        let place = Place {
+        let order = self.project.order_of(Place {
             node: root,
             ..spot.at
-        };
-        let read = || Rc::new(Order::of(self.project, place));
-        let order = Rc::clone(self.orders.entry(place).or_insert_with(read));
+        });
         let is_new_value = |node: NodeId| match *tree.kind(node) {
             Kind::Assign {
                 target, op: None, ..

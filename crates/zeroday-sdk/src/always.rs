@@ -28,7 +28,9 @@ impl<'a> Code<'a> {
     /// closure, because nobody knows whether it runs.
     ///
     /// A helper that leaves with an error before the call still counts, because most code then
-    /// stops too. If a call can go to several functions, all of them have to do it.
+    /// stops too. But if nobody looks at the `Result`, as in `check();` or `let _ = check();`, the
+    /// code goes on after an error, so the answer is no. If a call can go to several functions,
+    /// all of them have to do it.
     ///
     /// Names work like in [`Code::is_surely_named`]. Only a single name such as `commit` also fits
     /// every method called that. So write `crate::auth::check` for your own function, or somebody
@@ -56,11 +58,49 @@ impl<'a> Code<'a> {
 
     /// Like [`Code::is_call_to`], for a name that makes code safe.
     fn is_sure_call_to(self, name: &str) -> bool {
-        self.is_any_call() && (self.has_single_name(name) || self.is_surely_named(name))
+        self.is_any_call()
+            && (self.has_single_name(name) || self.is_surely_named(name))
+            && !self.is_error_ignored()
     }
 
-    /// Whether this only goes to these functions.
+    /// Whether the code goes on if this call gives an error, because nobody looks at that.
+    fn is_error_ignored(self) -> bool {
+        let is_result = |code: Code| {
+            let ty = code.type_of()?;
+            let mut names = ty.names();
+            Some(names.any(|name| name.rsplit("::").next() == Some("Result")))
+        };
+        let mut at = self;
+        let mut is_sure = false;
+        while let Some(parent) = at.parent() {
+            match *parent.kind() {
+                Kind::Await { .. } => at = parent,
+                // `check().ok();`
+                Kind::MethodCall { receiver, .. }
+                    if receiver == at.place.node && parent.name() == "ok" =>
+                {
+                    is_sure = true;
+                    at = parent;
+                }
+                Kind::Block { ref body, .. } => {
+                    let is_line = body.contains(&at.place.node);
+                    return is_line && (is_sure || is_result(at) == Some(true));
+                }
+                Kind::Let { pattern, .. }
+                | Kind::Assign {
+                    target: pattern, ..
+                } => return self.at(pattern).text() == "_" && is_result(at) != Some(false),
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether this only goes to these functions, and somebody looks at the error.
     fn only_goes_to(self, functions: &HashSet<Place>) -> bool {
+        if self.is_error_ignored() {
+            return false;
+        }
         let targets = self.possible_bodies().unwrap_or_default();
         let mut targets = targets.iter();
         let is_one = |target: &Code| functions.contains(&target.place);

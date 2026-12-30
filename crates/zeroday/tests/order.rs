@@ -95,7 +95,21 @@ fn a_variable_keeps_a_value_until_the_end_of_its_block() {
         // Nobody knows how long a field is there.
         ("{ x.g = m.a(); b(); } c();", "b c"),
     ]);
-    for method in ["unwrap", "expect", "ok", "map_err", "context"] {
+    // The usual way without a panic.
+    check_alive(&[(
+        "let g = m.a().unwrap_or_else(PoisonError::into_inner); c().await;",
+        "unwrap_or_else c .await",
+    )]);
+    for method in [
+        "unwrap",
+        "expect",
+        "ok",
+        "map_err",
+        "context",
+        "unwrap_or_else",
+        "into_inner",
+        "inspect_err",
+    ] {
         let body = format!("let g = m.a().{method}(x); c();");
         check_alive(&[(&body, &format!("{method} c"))]);
     }
@@ -170,6 +184,22 @@ fn a_value_can_be_given_away() {
             "let g = m.a(); let g = cv.wait(g).unwrap(); c();",
             "wait unwrap c",
         ),
+        // Libraries have methods for a value that is done.
+        (
+            "let g = m.a()?; b(); g.commit().await?; c();",
+            "b commit .await",
+        ),
+        ("let g = m.a(); g.finish(); c();", ""),
+        ("let g = m.a(); if x { g.rollback()?; return; } c();", "c"),
+        ("m.a().close(); c();", ""),
+        // It is only pinned.
+        ("let g = m.a(); tokio::pin!(g); c();", "c"),
+        ("let g = m.a(); let g = pin!(g); c();", "c"),
+        ("let g = m.a() as Box<dyn X>; c();", "c"),
+        (
+            "let g = m.a(); let h = Box::new(g) as Box<dyn X>; drop(h); c();",
+            "new",
+        ),
         // Another value takes its place.
         ("let mut g = m.a(); g = b(); c();", "b"),
         ("let mut g = m.a(); g += b(); c();", "b c"),
@@ -184,6 +214,52 @@ fn a_value_can_be_given_away() {
     ]);
 }
 
+/// The types of a function say if it gives the value back.
+#[test]
+fn an_own_function_can_keep_a_value() {
+    let more = "struct Locked { inner: Option<Inner>, name: String } struct Inner(Guard);
+        struct Loop { next: Box<Loop> } type Same = Guard;
+        fn wrap(g: Guard) -> Locked {} fn same(g: Guard) -> Result<(Guard, u8), E> {}
+        fn alias(g: Guard) -> Same {} fn any<T>(x: T, y: u8) -> Vec<T> {}
+        fn second(x: u8, g: Guard) -> Locked {} fn other(g: Guard, x: Inner) -> Option<Loop> {}
+        async fn later(g: Guard) -> Locked {} fn unknown(g: Guard) -> lib::Thing {}
+        fn plain(g: Guard) -> String {} fn done(g: Guard) {}
+        impl Guard { fn done(self) -> u8 {} fn look(&self) {} fn name(mut self, x: u8) -> Self {}
+        fn lock(self) -> Locked {} fn finish(&mut self) {} } struct Guard;
+        impl Locked { fn new(g: Guard) -> Self {} fn save(g: Guard) {} fn len(g: Guard) -> usize {} }";
+    for (line, expected) in [
+        ("let y = wrap(g); b();", "wrap b"),
+        ("let y = same(g)?; b();", "same b"),
+        ("let y = alias(g); b();", "alias b"),
+        ("let y = any(g, 1); b();", "any b"),
+        ("let y = second(1, g); b();", "second b"),
+        ("let y = later(g).await; b();", "later .await b"),
+        ("wrap(g); b();", "wrap"),
+        ("let y = wrap(g); drop(y); b();", "wrap"),
+        ("let y = Locked::new(g); b();", "new b"),
+        ("let y = other(g, x); b();", ""),
+        ("let y = unknown(g); b();", ""),
+        ("let y = plain(g); b();", ""),
+        ("done(g); b();", ""),
+        ("let y = Locked::save(g); b();", ""),
+        ("let y = Locked::len(g); b();", ""),
+        ("let y = Unknown::len(g); b();", "len b"),
+        // Methods can take it too.
+        ("let g: Guard = g; g.done(); b();", ""),
+        ("let g: Guard = g; g.look(); b();", "look b"),
+        ("let g: Guard = g; let g = g.name(1); b();", "name b"),
+        ("let g: Guard = g; let g = g.lock(); b();", "lock b"),
+        (
+            "let g: Guard = g; let g = g.name(1); g.done(); b();",
+            "name",
+        ),
+        ("let g: Guard = g; g.finish(); b();", "finish b"),
+    ] {
+        let body = format!("let g = m.a(); {line} }} {more} fn end() {{");
+        assert_eq!(calls(&body, |a| a.code_while_alive()), expected, "{line}");
+    }
+}
+
 #[test]
 fn a_value_without_a_variable_is_soon_gone() {
     check_alive(&[
@@ -194,6 +270,14 @@ fn a_value_without_a_variable_is_soon_gone() {
         ("save(m.a().unwrap().name, b()); c();", "unwrap b save"),
         ("save(&m.a().unwrap()).await; c();", "unwrap save .await"),
         ("return m.a().get(); c();", "get"),
+        // A function only gets a reference, so what it gives is something else.
+        ("let y = Arc::clone(&m.a().unwrap()); b();", "unwrap clone"),
+        (
+            "let y = String::from(&*m.a().unwrap()); b();",
+            "unwrap from",
+        ),
+        ("let y = Config::from(&m.a().cfg); b();", "from"),
+        ("let y = Some(&m.a().unwrap()); b();", "unwrap Some b"),
         // A condition is done before the rest runs.
         ("if m.a().is_empty() { b(); } c();", "is_empty"),
         ("if m.a().is_empty() && b() { c(); }", "is_empty"),
@@ -292,8 +376,28 @@ fn a_forgotten_way_out_is_found() {
             "match x {\n1 => audit(),\n2 => save(),\n3 => Err(1),\n_ => return }",
             vec!["4 End", "5 Error", "6 Return"],
         ),
+        (
+            "return match x {\n1 => audit(),\n2 => save(),\n_ => Err(1) };",
+            vec!["4 Return", "5 Error"],
+        ),
         // The name alone does not call it.
         ("let f = audit;", vec!["3 End"]),
+        // The macro has the way out.
+        (
+            "macro_rules! done { () => { return Ok(()) } }\nif x {\ndone!(); }\naudit();",
+            vec!["4 Return"],
+        ),
+        (
+            "macro_rules! err { ($x:expr) => {{ return Err($x); }} }\nif x { audit(); } else { err!(1) }",
+            vec!["3 Error"],
+        ),
+        (
+            "macro_rules! own { ($($x:tt)*) => { ensure!($($x)*) } }\nown!(x, \"no\");\naudit();",
+            vec!["3 Error"],
+        ),
+        // With the log turned off, nobody reads what is in there.
+        ("log::debug!(\"{}\", audit());", vec!["3 End"]),
+        ("println!(\"{}\", audit());", vec![]),
     ] {
         assert_eq!(silent(body), expected, "{body}");
     }
@@ -303,6 +407,20 @@ fn a_forgotten_way_out_is_found() {
 #[test]
 fn a_check_has_to_be_on_every_way() {
     for (body, is_checked) in [
+        // A closure only runs after somebody made it.
+        ("can_delete(user); each(|id| delete(id));", true),
+        ("can_delete(user); spawn(async move { delete() });", true),
+        (
+            "can_delete(user); each(|x| each(|y| { a(); delete() }));",
+            true,
+        ),
+        ("each(|id| { can_delete(id); delete(id) });", true),
+        ("each(|x| { can_delete(x); each(|y| delete(y)) });", true),
+        ("if x { can_delete(user); } each(|id| delete(id));", false),
+        ("let c = || delete(); can_delete(user); c();", false),
+        ("each(|x| can_delete(x)); each(|x| delete(x));", false),
+        ("each(|id| delete(id)); can_delete(user);", false),
+        ("can_delete(user); fn g() { delete(); }", false),
         ("if user.is_active && can_delete(user) { delete(); }", true),
         ("if user.is_admin || can_delete(user) { delete(); }", false),
         (
@@ -359,7 +477,7 @@ fn a_check_has_to_be_on_every_way() {
             false,
         ),
         ("let check = || can_delete(user); delete();", false),
-        ("can_delete(user); let later = || delete();", false),
+        ("can_delete(user); let later = || delete();", true),
         // The name comes first, but nothing runs there.
         ("let check = can_delete; delete();", false),
         ("can_delete(delete());", false),
@@ -387,8 +505,8 @@ fn messages(
     support::messages(&[("src/lib.rs", code)], rule)
 }
 
-/// Somebody who asks about a type, a closure or the function itself has to hear "no", because
-/// "yes" would hide a missing check.
+/// Somebody who asks about a type or the function itself has to hear "no", because "yes" would
+/// hide a missing check.
 #[test]
 fn code_that_does_not_run_is_not_checked() {
     let code = "const N: u8 = b(); fn f() -> R { let y: T = b(); z(); let y: U = c(); || c() }";
@@ -421,15 +539,59 @@ fn code_that_does_not_run_is_not_checked() {
             &"z() false",
             &"U true",
             &"c() true",
-            &"|| c() false",
-            &"c() false"
+            &"|| c() true",
+            &"c() true"
         ]
     );
 }
 
+/// Types do not run, wherever they are.
+#[test]
+fn types_are_in_no_list() {
+    for line in [
+        "let y = x as T;",
+        "let y: T = x;",
+        "let y: Vec<[T; 2]> = x;",
+        "let y = x as (T, u8);",
+        "let y = x as Box<dyn T>;",
+        "x.go::<T>();",
+        "x.go::<(T, u8)>();",
+        "go::<[T; 2]>(x);",
+        "let y = Vec::<T>::new();",
+        "let y = <Vec<T>>::new();",
+        "own!(x as T, <T>::go);",
+        "go::<T>(x);",
+        "T::go(x);",
+        "<T as Go>::go(x);",
+        "let y = go::<T>;",
+        "let y = T { x };",
+        "let T { x } = x;",
+        "if let T(y) = x {}",
+        "let y = |y: T| -> T { y };",
+    ] {
+        let code = format!("fn f(user: &T, y: (T, u8)) -> T {{ {line} a(); }}");
+        let found = messages(&code, |cx, out| {
+            let is_type = |code: Code| matches!(code.kind(), Kind::NamedType { .. });
+            let a = cx.find(|code| code.is_call_to("a"))[0];
+            let mut all = a.code_before(|_| false);
+            all.extend(cx.functions()[0].code_after(|_| false));
+            let types = ["T", "u8", "(T, u8)", "[T; 2]", "dyn T", "Vec<T>"];
+            all.retain(|&code| is_type(code) || types.contains(&code.text()));
+            for code in all {
+                out.report(code, code.text());
+            }
+            if a.is_always_after(is_type) {
+                out.report(a, "after a type");
+            }
+        });
+        assert!(found.is_empty(), "{line}: {found:?}");
+    }
+}
+
 #[test]
 fn a_block_can_always_leave() {
-    let own = "macro_rules! own_bail { () => {} } fn stop() -> ! { loop {} }";
+    let own = "macro_rules! own_bail { () => {} } macro_rules! own_return { () => { return } }
+        fn stop() -> ! { loop {} }";
     for (block, expected) in [
         ("return;", true),
         ("b(); bail!(\"no\");", true),
@@ -441,19 +603,67 @@ fn a_block_can_always_leave() {
         ("b()?;", false),
         ("if y { return; }", false),
         ("own_bail!();", false),
+        ("own_return!();", true),
         ("exit(1);", false),
     ] {
         let code = format!("{own} fn f() {{ loop {{ if x {{ {block} }} a(); }} }}");
         let found = messages(&code, |cx, out| {
-            // The block can have an `if` too.
-            for code in cx.find(|code| code.text().starts_with("if x ")) {
-                if let Kind::If { then, .. } = *code.kind() {
-                    out.report(code, format!("{}", code.at(then).always_leaves()));
-                }
-            }
+            let outer = cx.find(|code| matches!(code.kind(), Kind::Loop { .. }))[1];
+            let mut inside = outer.inside();
+            let Some(Kind::If { then, .. }) = inside.find_map(|code| match code.kind() {
+                kind @ Kind::If { .. } => Some(kind),
+                _ => None,
+            }) else {
+                return;
+            };
+            out.report(outer, outer.at(*then).always_leaves().to_string());
         });
         assert_eq!(found, [expected.to_string()], "{block}");
     }
+}
+
+/// The same for the code that leaves, and not for the block around it.
+#[test]
+fn some_code_always_leaves() {
+    let own =
+        "macro_rules! done { () => { return } } macro_rules! maybe { () => { if x { return } } }";
+    for (line, wanted, expected) in [
+        ("return;", "return", true),
+        ("break;", "break", true),
+        ("continue;", "continue", true),
+        ("bail!(1);", "bail!(1)", true),
+        ("done!();", "done!()", true),
+        ("maybe!();", "maybe!()", false),
+        ("b()?;", "b()?", false),
+        ("b();", "b()", false),
+        ("if y { b() }", "y", false),
+        ("while y { b() }", "b()", false),
+    ] {
+        let code = format!("{own} fn f() {{ loop {{ a(); {line} c(); }} }}");
+        let found = messages(&code, move |cx, out| {
+            let function = cx.functions()[0];
+            let mut all = function.inside().filter(|code| code.text() == wanted);
+            let leaves = all.next().unwrap();
+            out.report(leaves, leaves.always_leaves().to_string());
+        });
+        assert_eq!(found, [expected.to_string()], "{line}");
+    }
+}
+
+/// If the value of `a` does not fit, `select!` goes on to wait for the others.
+#[test]
+fn a_branch_of_select_can_get_something_else() {
+    let code = "fn f() { select! { Some(y) = a() => b(), z = c() => d() } }";
+    let found = messages(code, |cx, out| {
+        let a = cx.find(|code| code.is_call_to("a"))[0];
+        let is_y = |code: Code| matches!(code.kind(), Kind::Binding { .. }) && code.text() == "y";
+        for call in a.code_after(is_y) {
+            if matches!(call.kind(), Kind::Call { .. }) {
+                out.report(call, call.name());
+            }
+        }
+    });
+    assert_eq!(found, ["a", "c", "d"]);
 }
 
 /// One rule that asks about each call has to stay fast in a very long function.
@@ -482,7 +692,11 @@ fn is_checked(more: &str, body: &str) -> bool {
         "fn check(x: X) -> Result<(), E> {{ go(x) }} fn delete() {{}}
         fn first(x: X) -> Result<(), E> {{ log(); check(x)?; Ok(()) }}
         fn second(x: X) -> Result<(), E> {{ if x.old {{ return Err(E); }} first(x) }}
-        fn either(x: X) {{ if x.old {{ check(x); }} else {{ second(x); }} }}
+        fn either(x: X) -> Result<(), E> {{ if x.old {{ check(x)?; Ok(()) }} else {{ second(x) }} }}
+        fn careless(x: X) {{ check(x); }}
+        fn strict(x: X) {{ check(x).unwrap(); }}
+        fn simple(x: X) -> bool {{ check(x).is_ok() }}
+        async fn wait(x: X) -> Result<(), E> {{ check(x) }}
         fn maybe(x: X) -> Result<(), E> {{ if x.old {{ return Ok(()); }} check(x) }}
         fn later(x: X) {{ spawn(|| check(x)); }}
         fn again(x: X, n: u8) {{ if n > 0 {{ again(x, n - 1); }} else {{ check(x); }} }}
@@ -497,11 +711,29 @@ fn a_check_in_a_helper_counts() {
         ("check(x)?;", true),
         ("first(x)?;", true),
         ("second(x)?;", true),
-        ("either(x);", true),
-        ("if x.old { first(x); } else { second(x); }", true),
+        ("either(x)?;", true),
+        ("if x.old { first(x)?; } else { second(x)?; }", true),
+        // Nobody looks at the error.
+        ("check(x);", false),
+        ("first(x);", false),
+        ("let _ = check(x);", false),
+        ("let _ = first(x);", false),
+        ("_ = first(x);", false),
+        ("first(x).ok();", false),
+        ("wait(x).await;", false),
+        ("let _ = wait(x).await;", false),
+        ("careless(x);", false),
+        // Here somebody does, or there is none.
+        ("wait(x).await?;", true),
+        ("strict(x);", true),
+        ("simple(x);", true),
+        ("let _ = simple(x);", true),
+        ("let _y = first(x);", true),
+        ("if first(x).is_err() { return; }", true),
+        ("let Ok(y) = check(x) else { return };", true),
         ("maybe(x)?;", false),
         ("later(x);", false),
-        ("if x.old { first(x); }", false),
+        ("if x.old { first(x)?; }", false),
         ("other::first(x);", false),
         // We only know that it does it if it comes back, and here it does not matter.
         ("again(x, 1);", false),
@@ -509,9 +741,9 @@ fn a_check_in_a_helper_counts() {
         assert_eq!(is_checked("", body), expected, "{body}");
     }
     let has = "trait Has { fn has(&self); } struct A; struct B;
-        impl Has for A { fn has(&self) { check(self); } }";
+        impl Has for A { fn has(&self) { check(self).unwrap(); } }";
     let with_b = |body: &str| format!("{has} impl Has for B {{ fn has(&self) {{ {body} }} }}");
-    assert!(is_checked(&with_b("first(self);"), "h.has();"));
+    assert!(is_checked(&with_b("first(self).unwrap();"), "h.has();"));
     assert!(!is_checked(&with_b("log();"), "h.has();"));
     // Nobody knows what `made` is, so it can also be something else that has a `has`.
     assert!(!is_checked(has, "let made = lib::make(); made.has();"));

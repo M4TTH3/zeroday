@@ -71,7 +71,7 @@ impl Dominators {
 
 /// Every point that can be reached. Each comes after all that lead to it, but for the ways back in
 /// a loop.
-fn in_order(next: &Arrows) -> Vec<u32> {
+pub(crate) fn in_order(next: &Arrows) -> Vec<u32> {
     let mut seen = vec![false; next.len()];
     seen[START as usize] = true;
     let mut done = Vec::new();
