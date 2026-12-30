@@ -63,16 +63,19 @@ The `zeroday` program has all of these but the last. In your own scanner, add th
 | `open-redirect` | A redirect to an address that a visitor can choose |
 | `archive-path` | A file that is written, moved or deleted, and whose path comes out of a zip, tar, 7z, rar or cab file |
 | `huge-allocation` | Memory for as many items as a file or message says it has, without a limit |
+| `panic-on-input` | Code that panics if data or text is not as expected, such as `data.split_at(length)` with a length out of the data, or `&text[..200]` in the middle of a character |
 | `fixed-temp-file` | A file, folder or socket with a name that others can guess, in a folder where every user can write, such as `/tmp/app.pid` |
 | `secret-in-log` | A password, token or key in a log or in the text of an error. Also if `{:?}` or `#[instrument]` prints it |
 | `incomplete-address-check` | A check that should keep requests out of your own network, but forgets addresses such as `0.0.0.0` or `169.254.169.254` |
 | `no-certificate-check` | A TLS or SSH connection that does not check who the server is, unless a setting such as `insecure` asks for it |
 | `endless-nesting` | A parser that calls itself for each level of its input with no limit, so a small file can end the program |
+| `send-without-bound` | An `unsafe impl<T> Send` or `Sync` that never says what `T` needs, so safe code can use an `Rc` or a `Cell` from two threads |
+| `uninitialized-memory` | Memory that nobody wrote to yet, given to a reader or function that the caller picks |
 | `unwrap` | Every `unwrap()`. It is only an example of a simple rule, and off unless you add `Unwrap` |
 
 The first five know web frameworks such as axum, actix-web and rocket, GraphQL libraries such as async-graphql, database libraries such as sqlx, diesel and rusqlite, and HTTP clients such as reqwest and ureq.
 
-The four after `fixed-temp-file` go by the names of variables, functions and libraries, so they miss a password that is called `text`. The comment above each one in [`crates/zeroday/src/rules`](../crates/zeroday/src/rules) says what else it misses.
+The four after `fixed-temp-file` go by the names of variables, functions and libraries, so they miss a password that is called `text`. The last two before `unwrap` look at `unsafe` code, and are most useful in a library. The comment above each one in [`crates/zeroday/src/rules`](../crates/zeroday/src/rules) says what else it misses.
 
 ## Write a rule in Rust
 

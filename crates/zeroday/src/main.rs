@@ -11,10 +11,13 @@ fn main() -> std::process::ExitCode {
         rules::OpenRedirect,
         rules::ArchivePath,
         rules::HugeAllocation,
+        rules::PanicOnInput,
         rules::FixedTempFile,
         rules::SecretInLog,
         rules::IncompleteAddressCheck,
         rules::NoCertificateCheck,
         rules::EndlessNesting,
+        rules::SendWithoutBound,
+        rules::UninitializedMemory,
     ])
 }

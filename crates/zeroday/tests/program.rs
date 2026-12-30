@@ -38,7 +38,11 @@ fn has_all_the_rules() {
         }
         fn is_blocked(ip: std::net::Ipv4Addr) -> bool { ip.is_private() || ip.is_loopback() }
         fn parse_list(parser: &mut Parser) { while parser.next() { parse_list(parser); } }
-        fn read_all(mut data: impl Read) { let count = data.read_u32()?; Vec::with_capacity(count as usize); }";
+        fn read_all(mut data: impl Read) { let count = data.read_u32()?; Vec::with_capacity(count as usize); }
+        fn first(data: &[u8]) -> Result<u8> { Ok(data[0]) }
+        pub struct Shared<T> { pub value: T }
+        unsafe impl<T> Sync for Shared<T> {}
+        pub fn fill(mut data: impl Read) { let mut all = Vec::with_capacity(9); unsafe { all.set_len(9) }; data.read(&mut all); }";
     fs::write(folder.path().join("a.rs"), code).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_zeroday"))
         .current_dir(&folder)
@@ -61,10 +65,13 @@ fn has_all_the_rules() {
         "incomplete-address-check",
         "no-certificate-check",
         "open-redirect",
+        "panic-on-input",
         "path-traversal",
         "request-forgery",
         "secret-in-log",
+        "send-without-bound",
         "sql-injection",
+        "uninitialized-memory",
     ];
     assert_eq!(rules, expected);
 }

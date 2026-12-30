@@ -152,11 +152,14 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         ),
         rules::OpenRedirect,
         rules::HugeAllocation,
+        rules::PanicOnInput,
         rules::FixedTempFile,
         rules::SecretInLog,
         rules::IncompleteAddressCheck,
         rules::NoCertificateCheck,
         rules::EndlessNesting,
+        rules::SendWithoutBound,
+        rules::UninitializedMemory,
     ];
     let snippets = Snippets::all().into_iter();
     all.extend(snippets.map(|rule| Box::new(rule) as Box<dyn Plugin>));

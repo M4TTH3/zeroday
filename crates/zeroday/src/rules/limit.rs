@@ -126,7 +126,7 @@ fn number(code: Code) -> Option<u128> {
 }
 
 /// The number in `4_096` or `0xffusize`.
-fn written_number(code: Code) -> Option<u128> {
+pub(super) fn written_number(code: Code) -> Option<u128> {
     if !matches!(code.kind(), Kind::Literal(Literal::Number)) {
         return None;
     }

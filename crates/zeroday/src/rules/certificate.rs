@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx, words};
 
-use super::LONG;
+use super::{LOGS, LONG};
 
 /// Reports a connection where nobody checks the certificate of the server, or the key of
 /// an SSH server. Somebody on the way, such as the owner of a WiFi, can then pretend to be
@@ -754,9 +754,6 @@ fn says_yes(mut code: Code) -> bool {
 
 /// Whether a line does not matter for the answer, such as `let _ = key;` or `info!(..)`.
 fn does_nothing(line: Code) -> bool {
-    const LOGS: &[&str] = &[
-        "debug", "eprintln", "error", "info", "log", "println", "trace", "warn",
-    ];
     match line.kind() {
         Kind::Macro { .. } => LOGS.contains(&line.name()),
         Kind::Let {

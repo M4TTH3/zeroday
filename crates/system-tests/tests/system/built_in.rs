@@ -29,6 +29,21 @@ fn huge_allocation() {
 }
 
 #[test]
+fn panic_on_input() {
+    check("panic_on_input", "panic-on-input", "enough_data", 0.02);
+}
+
+#[test]
+fn panic_at_a_fixed_place() {
+    check(
+        "panic_at_a_fixed_place",
+        "panic-on-input",
+        "only_ascii",
+        0.02,
+    );
+}
+
+#[test]
 fn fixed_temp_file() {
     check("fixed_temp_file", "fixed-temp-file", "is_own", 0.02);
 }
@@ -61,4 +76,21 @@ fn no_certificate_check() {
 #[test]
 fn endless_nesting() {
     check("endless_nesting", "endless-nesting", "limited", 0.02);
+}
+
+/// These two ask the model nothing.
+#[test]
+fn send_without_bound() {
+    SystemTest::with_case("built_in", "send_without_bound")
+        .rules("send-without-bound")
+        .scan()
+        .assert_expected();
+}
+
+#[test]
+fn uninitialized_memory() {
+    SystemTest::with_case("built_in", "uninitialized_memory")
+        .rules("uninitialized-memory")
+        .scan()
+        .assert_expected();
 }

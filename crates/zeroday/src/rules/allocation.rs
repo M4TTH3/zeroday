@@ -89,7 +89,7 @@ const SMALL: &[&str] = &["bool", "i16", "i8", "u16", "u8"];
 const LISTS: &[&str] = &["BytesMut", "SmallVec", "String", "Vec", "VecDeque"];
 
 /// Methods of a number that give another one, made of both.
-const ARITHMETIC: &[&str] = &[
+pub(super) const ARITHMETIC: &[&str] = &[
     "abs",
     "abs_diff",
     "checked_add",
@@ -361,7 +361,7 @@ fn with_sinks(mut numbers: Taint, reserves: &[Code], others: &[Code], safe: &[Co
 }
 
 /// Whether some code reads a number that can be large, such as `r.read_u32()`.
-fn reads_a_number(code: Code) -> bool {
+pub(super) fn reads_a_number(code: Code) -> bool {
     let reader = match code.kind() {
         // `be_u32.parse_next(input)`
         Kind::MethodCall { receiver, .. } if code.name() == "parse_next" => code.at(*receiver),
@@ -378,16 +378,21 @@ fn reads_a_number(code: Code) -> bool {
             .iter()
             .any(|ty| reader.is_named(&format!("{ty}::{name}")));
     }
-    let mut types = READS.iter().filter_map(|start| name.strip_prefix(start));
-    LENGTHS.contains(&name)
-        || types.any(|ty| {
-            let ends = ["_le", "_ne"].iter().find_map(|end| ty.strip_suffix(end));
-            TYPES.contains(&ends.unwrap_or(ty))
-        })
+    LENGTHS.contains(&name) || reads_one_of(TYPES, name)
+}
+
+/// Whether a function with this name reads a number of one of these types, as `read_u32_le`
+/// does for `u32`.
+pub(super) fn reads_one_of(types: &[&str], name: &str) -> bool {
+    let mut read = READS.iter().filter_map(|start| name.strip_prefix(start));
+    read.any(|ty| {
+        let ends = ["_le", "_ne"].iter().find_map(|end| ty.strip_suffix(end));
+        types.contains(&ends.unwrap_or(ty))
+    })
 }
 
 /// Whether some code puts a number together out of bytes, as in `(byte as u32) << shift`.
-fn puts_bytes_together(code: Code) -> bool {
+pub(super) fn puts_bytes_together(code: Code) -> bool {
     let Kind::Binary { op, left, right } = *code.kind() else {
         return false;
     };
