@@ -194,9 +194,7 @@ pub(super) fn runs_for_a_yes(code: Code) -> Vec<Goal> {
             };
             return Some(Goal::Value(on, says));
         }
-        let is_then = call.name() == "then" && closure.params().is_empty();
-        let on = call.receiver().filter(|_| is_then)?;
-        Some(Goal::Value(on, Says::is(true)))
+        Some(Goal::Value(closure.runs_if()?, Says::is(true)))
     });
     facts.collect()
 }

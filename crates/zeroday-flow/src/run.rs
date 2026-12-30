@@ -248,6 +248,11 @@ fn short_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> 
         .collect()
 }
 
+/// The same as [`Outcome::unused`], for a [`Taint`] that nobody follows.
+pub fn unused_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
+    unused(project, &picked::find(project, taint.clone()))
+}
+
 /// The names in settings that do not exist, and what a rule looked for without finding
 /// anything. Only names of the project, because not everyone uses every library.
 fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {

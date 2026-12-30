@@ -63,7 +63,7 @@ impl<'a> Code<'a> {
     pub fn is_allowed_by(self, name: &str) -> bool {
         self.run.check_name("is_allowed_by", name);
         let is_check = |code: Code<'a>| {
-            code.is_any_call() && (code.has_single_name(name) || code.is_surely_named(name))
+            code.is_call() && (code.has_single_name(name) || code.is_surely_named(name))
         };
         let find = || Helpers::find(self.run, &is_check);
         let helpers = self.sources().helpers_for(name, find);

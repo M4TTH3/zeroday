@@ -762,14 +762,17 @@ fn of_any_value(owner: &Type, method: &str) -> Option<Type> {
     Some(option(given))
 }
 
-/// What the `Deref` of a type gives.
+/// What the `Deref` of a type gives. If we do not know that, it is still the same type, because
+/// that finds the methods it has through its `Deref`.
 fn deref_of(ty: Type) -> Type {
     match ty {
+        // For an `Option<&mut Vec<u8>>`, that is the `Vec` behind the `&mut`.
+        _ if ty.is_borrowed() == Some(true) => ty,
         _ if ty.is_one_of(&["Vec"]) => Type::new(LIST, ty.args),
         _ if ty.is_one_of(&["String"]) => Type::plain("str"),
         _ if ty.is_one_of(&["PathBuf"]) => Type::plain("std::path::Path"),
         _ if is_pointer(&ty) => ty.args.into_iter().next().unwrap_or_else(Type::unknown),
-        _ => Type::unknown(),
+        _ => ty,
     }
 }
 

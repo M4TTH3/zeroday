@@ -1,8 +1,8 @@
 use zeroday::plugins;
 use zeroday::rules::{self, Adjust, Decision};
 use zeroday::sdk::{
-    Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust, any_of,
-    call, field, input_of_type, inputs_of, parse_to_number, web_request_params,
+    Code, Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust,
+    any_of, call, field, input_of_type, inputs_of, parse_to_number, web_request_params,
 };
 
 use crate::snippets::Snippets;
@@ -137,6 +137,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         )
         .must_call("check_permission")
         .in_files("src/handlers"),
+        AsksWrongNames,
         ApprovedOrders,
         NoDropTable,
         Broken,
@@ -238,6 +239,48 @@ impl Plugin for OwnNames {
             .trusted_check("crate::text::is_word");
         for route in cx.taint(sql) {
             out.report_route(&route, "text from a request in SQL");
+        }
+    }
+}
+
+/// Asks each question about a name that nobody has.
+struct AsksWrongNames;
+
+impl Plugin for AsksWrongNames {
+    fn id(&self) -> &'static str {
+        "asks-wrong-names"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let endpoint = cx.endpoints()[0];
+        let function = endpoint.handlers()[0];
+        let input = function.params()[0];
+        let is_call = |code: &Code| matches!(code.kind(), Kind::Call { .. });
+        let call = function.inside().find(is_call).unwrap();
+        let has_answers = [
+            endpoint.is_behind("crate::is_behind"),
+            endpoint.has_input("crate::has_input"),
+            function.always_calls("crate::always_calls"),
+            function.is_named("crate::is_named"),
+            function.is_surely_named("crate::is_surely_named"),
+            function.is_in("crate::is_in"),
+            function.is_from("crate::is_from"),
+            function.derives("crate::derives"),
+            input.has_type("crate::has_type"),
+            input.has_type_inside("crate::has_type_inside"),
+            call.is_call_to("crate::is_call_to"),
+            call.is_allowed_by("crate::is_allowed_by"),
+            function.reaches("crate::reaches"),
+        ];
+        let found = [
+            cx.calls("crate::calls"),
+            cx.macros("crate::macros"),
+            cx.uses_of("crate::uses_of"),
+            cx.definitions_of("crate::definitions_of"),
+            cx.compared_with(input_of_type("crate::compared_with")),
+        ];
+        if has_answers.contains(&true) || !found.concat().is_empty() {
+            out.report(function, "nobody has these names");
         }
     }
 }
@@ -360,7 +403,7 @@ impl Plugin for ReachesBoom {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let functions = cx.files().flat_map(|file| file.functions());
         let starts = functions.filter(|function| function.name() == "start");
-        for route in starts.filter_map(|start| cx.route_to(start, "crate::boom")) {
+        for route in starts.filter_map(|start| start.route_to("crate::boom")) {
             out.report_route(&route, "this calls boom")
                 .dismiss_if_yes("fine", "Is it fine?");
         }

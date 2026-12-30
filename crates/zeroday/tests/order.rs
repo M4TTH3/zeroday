@@ -219,6 +219,7 @@ fn a_value_can_be_given_away() {
 fn an_own_function_can_keep_a_value() {
     let more = "struct Locked { inner: Option<Inner>, name: String } struct Inner(Guard);
         struct Loop { next: Box<Loop> } type Same = Guard;
+        struct Maker; impl Maker { fn new(g: Guard) -> lib::Thing {} }
         fn wrap(g: Guard) -> Locked {} fn same(g: Guard) -> Result<(Guard, u8), E> {}
         fn alias(g: Guard) -> Same {} fn any<T>(x: T, y: u8) -> Vec<T> {}
         fn second(x: u8, g: Guard) -> Locked {} fn other(g: Guard, x: Inner) -> Option<Loop> {}
@@ -239,6 +240,8 @@ fn an_own_function_can_keep_a_value() {
         ("let y = Locked::new(g); b();", "new b"),
         ("let y = other(g, x); b();", ""),
         ("let y = unknown(g); b();", ""),
+        // Nobody knows the type, but a `new` mostly keeps what it gets.
+        ("let y = Maker::new(g); b();", "new b"),
         ("let y = plain(g); b();", ""),
         ("done(g); b();", ""),
         ("let y = Locked::save(g); b();", ""),
@@ -678,6 +681,7 @@ fn is_checked(more: &str, body: &str) -> bool {
         fn either(x: X) -> Result<(), E> {{ if x.old {{ check(x)?; Ok(()) }} else {{ second(x) }} }}
         fn careless(x: X) {{ check(x); }}
         fn strict(x: X) {{ check(x).unwrap(); }}
+        fn stern(x: X) {{ if x.is_new {{ panic!(\"no\"); }} check(x).unwrap(); }}
         fn simple(x: X) -> bool {{ check(x).is_ok() }}
         async fn wait(x: X) -> Result<(), E> {{ check(x) }}
         fn maybe(x: X) -> Result<(), E> {{ if x.old {{ return Ok(()); }} check(x) }}
@@ -745,6 +749,7 @@ fn a_check_in_a_helper_counts() {
         // Here somebody does, or there is none.
         ("wait(x).await?;", true),
         ("strict(x);", true),
+        ("stern(x);", true),
         ("simple(x);", true),
         ("let _ = simple(x);", true),
         ("let _y = first(x);", false),
@@ -854,6 +859,11 @@ fn what_decides_about_some_code() {
             "not y, x.go().await? of x.go().await",
         ),
         ("let go = || { if y { return; } a(); }; go();", "not y"),
+        ("x.ok().then(|| a());", "x.ok()"),
+        ("if y { (x.ok() && !z).then(|| a()); }", "y, x.ok(), not z"),
+        // The `then` of a future always runs.
+        ("x.go().then(|z| a());", ""),
+        ("x.ok().map(|| a());", ""),
     ] {
         assert_eq!(conditions(body), expected, "{body}");
     }
@@ -898,5 +908,41 @@ fn some_macros_also_wait() {
             }
         });
         assert_eq!(found.len(), usize::from(expected), "{body}");
+    }
+}
+
+#[test]
+fn a_name_only_has_the_ways_out_after_it_got_a_value() {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        for name in cx.find(|code| code.name() == "made" && code.parent().is_some()) {
+            if !matches!(name.kind(), Kind::Binding { .. }) {
+                continue;
+            }
+            for exit in name.exits_without(|code| code.is_call_to("clean")) {
+                out.report(exit.code, exit.code.text().to_owned());
+            }
+        }
+    };
+    for (body, expected) in [
+        (
+            "let made = make()?; if x { return early(); } clean(made)",
+            &["return early()"][..],
+        ),
+        (
+            "if let Ok(made) = make() { if x { return early(); } clean(made) } else { late() }",
+            &["return early()"],
+        ),
+        (
+            "let Ok(made) = make() else { return never() }; clean(made); done()",
+            &[],
+        ),
+        (
+            "match make() { Ok(made) => done(), Err(e) => return never() }",
+            &["done()"],
+        ),
+    ] {
+        let code = format!("fn f(x: bool) -> Result<(), E> {{ {body} }}");
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, expected, "{body}");
     }
 }

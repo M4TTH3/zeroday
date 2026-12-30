@@ -151,7 +151,7 @@ impl Plugin for UninitializedMemory {
             if !is_seen(&start) {
                 continue;
             }
-            let after = uninit_after(start, cx).unwrap_or_default();
+            let after = uninit_after(start).unwrap_or_default();
             let memory = uninit(start).into_iter().chain(after).filter(is_seen);
             for call in memory
                 .filter_map(given_to)
@@ -199,7 +199,7 @@ fn uninit(call: Code) -> Option<Code> {
 
 /// The same after each call of a function such as `make_room(list, len)`, if a `set_len` in it
 /// leaves an input with such memory.
-fn uninit_after<'a>(start: Code<'a>, cx: &ProjectCx<'a>) -> Option<Vec<Code<'a>>> {
+fn uninit_after(start: Code<'_>) -> Option<Vec<Code<'_>>> {
     let list = new_list(start).filter(|list| next_use(*list, start).is_none())?;
     let (input, function) = (list.created_by()?, start.function()?);
     let Kind::Function { params, .. } = function.kind() else {
@@ -208,7 +208,7 @@ fn uninit_after<'a>(start: Code<'a>, cx: &ProjectCx<'a>) -> Option<Vec<Code<'a>>
     // From the end, since a `self` is not always one of the `args`.
     let mut params = params.iter().rev();
     let number = params.position(|&param| function.at(param) == input)?;
-    let calls = cx.sure_callers(function).into_iter();
+    let calls = function.sure_callers().into_iter();
     let after = calls.filter_map(|call| {
         let given = call.args().into_iter().rev().nth(number)?;
         let list = match given.kind() {

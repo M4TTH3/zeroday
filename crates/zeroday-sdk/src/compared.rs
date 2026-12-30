@@ -42,6 +42,11 @@ impl<'a> ProjectCx<'a> {
         let all = self.find(|code| sides(code).is_some()).into_iter();
         let all: Vec<_> = all.filter_map(|code| Some((code, sides(code)?))).collect();
         if all.is_empty() {
+            // Nothing follows the data then, but a typo in it is still one.
+            let taint = Taint::new().source(data);
+            let unused = zeroday_flow::unused_names(self.project(), &taint).into_iter();
+            let owned = unused.map(|(setting, name)| (setting.to_owned(), name));
+            self.run.note(|notes| notes.unused.extend(owned));
             return Vec::new();
         }
         let sides = all.iter().flat_map(|&(_, sides)| sides);
@@ -109,7 +114,7 @@ impl<'a> ProjectCx<'a> {
             return vec![None];
         };
         // Also those through a trait, but not each call where only the name is the same.
-        let calls = self.callers_with(function, Certainty::OneOfFew);
+        let calls = function.callers_with(Certainty::OneOfFew);
         if calls.is_empty() {
             return vec![None];
         }

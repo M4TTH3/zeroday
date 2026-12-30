@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 use axum::extract::Path;
 
@@ -8,6 +9,23 @@ static STOCK: LazyLock<Mutex<HashMap<i64, u32>>> = LazyLock::new(Mutex::default)
 async fn ask_supplier(id: i64) -> u32 {
     let answer = reqwest::get(format!("https://supplier.example/{id}")).await;
     answer.map_or(0, |answer| u32::from(answer.status().is_success()))
+}
+
+#[cfg(not(feature = "batch"))]
+const PATIENCE: u64 = 5;
+#[cfg(feature = "batch")]
+const PATIENCE: u64 = 10 * 60;
+
+pub async fn price(id: i64) -> reqwest::Result<String> {
+    let patience = &Duration::from_secs(PATIENCE);
+    let request = reqwest::Client::new().get(format!("https://supplier.example/{id}/price"));
+    request.timeout(*patience).send().await?.text().await // expect: no-long-wait
+}
+
+pub async fn is_open() -> bool {
+    let soon = Duration::from_secs(5);
+    let request = reqwest::Client::new().get("https://supplier.example");
+    request.timeout(soon).send().await.is_ok()
 }
 
 pub async fn order_more(Path(id): Path<i64>) -> String {

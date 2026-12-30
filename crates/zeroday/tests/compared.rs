@@ -192,3 +192,30 @@ fn what_was_loaded_for_the_visitor_is_not_the_visitor() {
          fn show(user: User) { let invoice = find(user.id); if invoice.is_paid == x() { send(invoice); } }";
     check(InvoiceNeedsOwner).file("src/lib.rs", code).finds(1);
 }
+
+/// Also if there is no comparison yet, because then the rule reports everything.
+#[test]
+fn a_wrong_name_is_a_problem() {
+    struct Compares(&'static str);
+
+    impl Plugin for Compares {
+        fn id(&self) -> &'static str {
+            "compares"
+        }
+
+        fn check_project(&self, cx: &ProjectCx, _: &mut Findings) {
+            cx.compared_with(input_of_type(self.0));
+        }
+    }
+
+    for body in ["", "user.id == 1;"] {
+        let code = format!("pub struct User {{ id: u64 }} fn f(user: User) {{ {body} }}");
+        let problems = |name| check(Compares(name)).file("src/lib.rs", &code).problems();
+        let wrong = problems("crate::Usre");
+        assert_eq!(wrong.len(), 1, "{body}: {wrong:?}");
+        assert!(wrong[0].starts_with("source(\"crate::Usre\")"), "{wrong:?}");
+        assert!(problems("crate::User").is_empty(), "{body}");
+        // Not everyone uses every library.
+        assert!(problems("lib::Usre").is_empty(), "{body}");
+    }
+}

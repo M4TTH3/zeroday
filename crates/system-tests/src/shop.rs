@@ -11,6 +11,8 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         TransactionNeedsAnEnd,
         NoAwaitWithLock,
         BuildsOnWindows,
+        NoLongWait,
+        CommitNeedsANote,
     ]
 }
 
@@ -125,6 +127,52 @@ impl Plugin for BuildsOnWindows {
         for usage in cx.uses_of("std::os::unix") {
             if usage.is_built(on_windows) != Some(false) {
                 out.report(usage, "Windows does not have this");
+            }
+        }
+    }
+}
+
+/// Looks up where the time comes from. A constant can have another value with some feature.
+struct NoLongWait;
+
+impl Plugin for NoLongWait {
+    fn id(&self) -> &'static str {
+        "no-long-wait"
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        for timeout in cx.method_calls("timeout") {
+            let Some(mut wait) = timeout.arg(0).map(Code::unwrapped) else {
+                continue;
+            };
+            while let Some(from) = wait.made_from() {
+                wait = from.unwrapped();
+            }
+            if !wait.is_call_to("std::time::Duration::from_secs") {
+                continue;
+            }
+            let seconds = wait.arg(0).map_or(Vec::new(), Code::possible_numbers);
+            let most = seconds.into_iter().flatten().max().unwrap_or(0);
+            if most > 30 {
+                out.report(timeout, format!("a visitor may wait {most} seconds"));
+            }
+        }
+    }
+}
+
+/// A helper can also write the note.
+struct CommitNeedsANote;
+
+impl Plugin for CommitNeedsANote {
+    fn id(&self) -> &'static str {
+        "commit-needs-a-note"
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        let is_note = |code: Code| code.always_calls("crate::db::note_change");
+        for commit in cx.method_calls("commit") {
+            if !commit.is_always_after(is_note) {
+                out.report(commit, "nobody will know who changed this");
             }
         }
     }

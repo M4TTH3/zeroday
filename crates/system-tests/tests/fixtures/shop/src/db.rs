@@ -54,7 +54,10 @@ impl Shop {
         if count == 0 {
             return Ok(false);
         }
-        tx.commit().await?;
+        if count > 1 {
+            note_change(&tx, id).await?;
+        }
+        tx.commit().await?; // expect: commit-needs-a-note
         Ok(true)
     }
 
@@ -72,6 +75,11 @@ async fn change_customer(_: &sqlx::Transaction<'_, sqlx::Postgres>, _: i64, _: i
     Ok(1)
 }
 
-async fn set_name(_: &sqlx::Transaction<'_, sqlx::Postgres>, _: i64, _: &str) -> sqlx::Result<u64> {
+async fn set_name(tx: &sqlx::Transaction<'_, sqlx::Postgres>, id: i64, _: &str) -> sqlx::Result<u64> {
+    note_change(tx, id).await?;
     Ok(1)
+}
+
+async fn note_change(_: &sqlx::Transaction<'_, sqlx::Postgres>, _: i64) -> sqlx::Result<()> {
+    Ok(())
 }

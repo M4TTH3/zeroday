@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use zeroday_ast::{Certainty, FileId, Kind, NodeId, Place, Project, Type};
+use zeroday_ast::{FileId, Kind, NodeId, Place, Project, Type};
 use zeroday_flow::{Taint, check_name};
 
 use crate::text::{self, TextHit};
@@ -35,10 +35,6 @@ impl<'a> ProjectCx<'a> {
 
     pub(crate) fn route(self, calls: Vec<Place>) -> Route<'a> {
         Route::of_calls(self.run, calls)
-    }
-
-    pub(crate) fn includes_tests(self) -> bool {
-        self.rule.include_tests()
     }
 
     /// For something that reads the whole project, which is far too slow once for each file.
@@ -245,130 +241,19 @@ impl<'a> ProjectCx<'a> {
         circles.map(|uses| Route::of_uses(self.run, uses)).collect()
     }
 
-    /// Every call that surely goes to this function, also if it is only named, as in
-    /// `list.map(f)`. This is [`Code::sure_targets`] the other way around, so it can miss some,
-    /// such as a `store.save()` with a `store: &dyn Store`.
-    ///
-    /// Calls in tests are left out, unless the function is test code too or the rule has
-    /// [`include_tests`](crate::Plugin::include_tests).
-    ///
-    /// # Panics
-    ///
-    /// If `function` is not a function.
-    pub fn sure_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        self.callers_with(function, Certainty::Sure)
+    pub(crate) fn sure_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
+        function.sure_callers()
     }
 
-    /// Every call that can go to this function. Use it if a rule must not miss one, for
-    /// example because everybody who calls a function has to check something first:
-    ///
-    /// ```
-    /// use zeroday_sdk::{Code, ProjectCx};
-    ///
-    /// /// Whether a function checks the permission, or everybody who calls it.
-    /// fn is_checked<'a>(cx: &ProjectCx<'a>, function: Code<'a>) -> bool {
-    ///     let checks = |function: Code| function.always_calls("crate::check_permission");
-    ///     let callers = cx.possible_callers(function);
-    ///     let mut callers = callers.iter().map(|call| call.function());
-    ///     checks(function) || callers.len() > 0 && callers.all(|caller| caller.is_some_and(checks))
-    /// }
-    /// ```
-    ///
-    /// This also has every `x.save()` where nobody wrote down what `x` is, or where it is a
-    /// trait that several types have. So some can go to another `save`, and
-    /// [`Code::goes_to`] says how sure each one is. Calls in tests are left out as in
-    /// [`ProjectCx::sure_callers`].
-    ///
-    /// It also has the calls in the body of a `macro_rules` and in an attribute, where
-    /// [`Code::function`] is `None`. It has none that a library makes. If more than 16 methods have the same name, it only has the calls
-    /// where the type is clear, and `problems` in the manifest says so. It is empty for a
-    /// function without a body.
-    ///
-    /// # Panics
-    ///
-    /// If `function` is not a function.
-    pub fn possible_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        let callers = self.callers_with(function, Certainty::SameName);
-        let name = function.name();
-        if self
-            .project()
-            .calls()
-            .is_too_common(name, Certainty::SameName)
-        {
-            self.run.note_missed(&[name.to_owned()]);
-        }
-        callers
-    }
-
-    pub(crate) fn callers_with(self, function: Code<'a>, least: Certainty) -> Vec<Code<'a>> {
-        assert_function(function);
-        let project = self.project();
-        let callers = project.calls().callers(function.place).iter();
-        let callers = callers.chain(project.calls().callers_outside(project, function.place));
-        let callers = callers.filter(|caller| caller.certainty >= least);
-        let calls = callers.map(|caller| Code::new(self.run, caller.call));
-        let with_tests = self.includes_tests() || function.is_test();
-        calls.filter(|call| with_tests || !call.is_test()).collect()
+    pub(crate) fn possible_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
+        function.possible_callers()
     }
 
     /// Starts a [`Walk`] over the calls, to find out what a function ends up doing or how
-    /// somebody gets to some code. For the name of one function, [`ProjectCx::reaches`] is
+    /// somebody gets to some code. For the name of one function, [`Code::reaches`] is
     /// shorter.
     pub fn walk<'s>(self) -> Walk<'a, 's> {
         Walk::new(self)
-    }
-
-    /// Whether a function can end up calling something with this name, directly or
-    /// through other functions of the project. A `store.save()` with a `store: &dyn Store` leads
-    /// to the `save` of each type with this trait. It does not follow an `x.save()` if nobody
-    /// wrote down what `x` is. With [`ProjectCx::walk`] you can also do that, or stop at some
-    /// calls.
-    ///
-    /// Do not use this to say that code is fine because it calls something. That is what
-    /// [`Code::always_calls`] is for.
-    ///
-    /// Names work like in [`Code::is_call_to`], so a single name such as `save` also matches every
-    /// method called that, whatever its type. A function that is only passed on counts too. Calls
-    /// in tests are left out, unless the function is test code or the rule has
-    /// [`include_tests`](crate::Plugin::include_tests).
-    ///
-    /// # Panics
-    ///
-    /// If `function` is not a function, or if nothing can have this name.
-    pub fn reaches(self, function: Code<'a>, name: &str) -> bool {
-        self.route_to(function, name).is_some()
-    }
-
-    /// The calls that lead from a function to something with this name. Works
-    /// like [`ProjectCx::reaches`].
-    ///
-    /// # Panics
-    ///
-    /// Like [`ProjectCx::reaches`].
-    pub fn route_to(self, function: Code<'a>, name: &str) -> Option<Route<'a>> {
-        assert_function(function);
-        self.run.check_name("reaches", name);
-        let with_tests = self.includes_tests() || function.is_test();
-        let project = self.project();
-        let find = || {
-            let is_wanted = |&place: &Place| {
-                let code = self.code(place);
-                code.is_call_to(name)
-                    || matches!(code.kind(), Kind::Path { .. }) && code.is_named(name)
-            };
-            let calls = project.calls();
-            let walk = zeroday_ast::Walk {
-                stop: None,
-                least: Certainty::OneOfFew,
-                with_tests,
-            };
-            calls.leading_to(project, calls.all_calls(project).filter(is_wanted), walk)
-        };
-        let leads = self.run.sources.leads_to(name, with_tests, find);
-        let leads = leads.get()?;
-        self.run.note_missed(&leads.missed);
-        let calls = leads.shortest_from(project, function.place)?;
-        Some(self.route(calls))
     }
 
     /// Follows untrusted data to where it does harm, through all functions of
@@ -480,14 +365,6 @@ impl<'a> ProjectCx<'a> {
         }
         paths
     }
-}
-
-fn assert_function(code: Code) {
-    assert!(
-        matches!(code.kind(), Kind::Function { .. }),
-        "this is not a function: {}",
-        code.outline()
-    );
 }
 
 /// One Rust file.

@@ -3,7 +3,7 @@ use std::fmt;
 use zeroday_ast::{Kind, Place};
 use zeroday_flow::HttpMethod;
 
-use crate::{Code, RuleRun};
+use crate::{Code, RuleRun, UNKNOWN};
 
 /// Something that answers the requests with one method at one address of a web server. You get
 /// them from [`ProjectCx::endpoints`](crate::ProjectCx::endpoints).
@@ -48,7 +48,7 @@ impl<'a> Endpoint<'a> {
     /// The whole address as it is written in the code, such as `/api/users/{id}`, also if the
     /// parts of it are in different functions.
     ///
-    /// There is a `{?}` for each part that we do not know, and `/*` at the end stands for
+    /// There is an [`UNKNOWN`], which is `{?}`, for each part that we do not know, and `/*` at the end stands for
     /// everything below it. If [`Endpoint::is_served`] is `false`, there can be more in front.
     pub fn path(self) -> &'a str {
         &self.found.path
@@ -58,7 +58,7 @@ impl<'a> Endpoint<'a> {
     /// `/users/<name>`. A server cannot tell two endpoints apart if this is the same.
     pub fn pattern(self) -> String {
         let parts = self.path().split('/').map(|part| {
-            let is_input = part.starts_with([':', '<', '{']) && !part.contains("{?}");
+            let is_input = part.starts_with([':', '<', '{']) && !part.contains(UNKNOWN);
             if is_input { "{}" } else { part }
         });
         parts.collect::<Vec<_>>().join("/")
@@ -92,6 +92,7 @@ impl<'a> Endpoint<'a> {
     /// know what a method of a library does, so `auth.unless("/open")` and `Auth::new().realm("a")`
     /// do not count. If that is fine, ask for the method: `is_behind("lib::Auth::realm")`.
     pub fn is_behind(self, name: &str) -> bool {
+        self.run.check_name("is_behind", name);
         let project = self.run.sources.project();
         let mut layers = self.found.layers.iter();
         layers.any(|&layer| zeroday_flow::is_behind(project, layer, name))
@@ -105,6 +106,7 @@ impl<'a> Endpoint<'a> {
     /// and `State<Repo<User>>` only knows the users. If you have such a type yourself, ask for
     /// it by its own name.
     pub fn has_input(self, ty: &str) -> bool {
+        self.run.check_name("has_input", ty);
         let is_it = |param: Code<'a>| {
             let Kind::Param {
                 ty: Some(whole), ..

@@ -437,3 +437,58 @@ fn a_method_with_another_number_of_inputs_is_no_target() {
     check(&code("x.go(1)"), "go", &["maybe B::go"]);
     check(&code("x.go(1, 2)"), "go", &[]);
 }
+
+/// The type in the brackets can have several names, and then it can still be this one.
+#[test]
+fn a_type_with_two_versions_can_be_each_of_them() {
+    let two = "#[cfg(test)] type Clock = Fake; #[cfg(not(test))] type Clock = Real;";
+    let imported = "mod a { pub use super::Fake as Clock; pub use super::Real; }
+        #[cfg(test)] use a::Clock; #[cfg(not(test))] use a::Real as Clock;";
+    for (clock, ty, expected) in [
+        (two, "Vec<Clock>", "one of Vec::go"),
+        (imported, "Vec<Clock>", "one of Vec::go"),
+        ("type Clock = Real;", "Vec<Clock>", "sure Vec::go"),
+        // The project has only one, so it has to be this.
+        (two, "Svc<Clock>", "sure Svc::go"),
+        (two, "Svc<_>", "sure Svc::go"),
+    ] {
+        let name = ty.split('<').next().unwrap();
+        let code = format!(
+            "struct Real; struct Fake; {clock} struct Svc<C>(C); trait Go {{ fn go(&self); }}
+            impl Go for {name}<Real> {{ fn go(&self) {{}} }} fn f(w: {ty}) {{ w.go(); }}"
+        );
+        check(&code, "go", &[expected]);
+    }
+    let code = "struct Real; struct Fake; type Clock = Fake; trait Go { fn go(&self); }
+        impl Go for Vec<Real> { fn go(&self) {} } fn f(w: Vec<Clock>) { w.go(); }";
+    // Only the name fits.
+    check(code, "go", &["maybe Vec::go"]);
+}
+
+/// For `let b = Builder { s: Ready }`, nobody says what the `S` is.
+#[test]
+fn the_only_method_of_an_own_type_is_sure() {
+    let own = "struct Draft; struct Ready; struct B<S> { s: S } struct Other;
+        impl B<Ready> { fn build(self) {} } fn f() { let b = B { s: Ready }; b.build(); }";
+    let both = &["one of B::build", "one of B::build"][..];
+    for (more, expected) in [
+        ("", &["sure B::build"][..]),
+        ("impl Other { fn build(self) {} }", &["sure B::build"]),
+        ("impl B<Draft> { fn build(self) {} }", both),
+        // These can have the one for a `B<Draft>`.
+        (
+            "trait Make { fn build(&self) {} } impl Make for B<Draft> {}",
+            &["one of B::build"],
+        ),
+        (
+            "impl std::ops::Deref for B<Draft> { type Target = Other; } impl Other { fn build(&self) {} }",
+            &["one of B::build"],
+        ),
+        (
+            "macro_rules! make { () => { impl B<Draft> { fn build(self) {} } } } make!();",
+            both,
+        ),
+    ] {
+        check(&format!("{own} {more}"), "build", expected);
+    }
+}

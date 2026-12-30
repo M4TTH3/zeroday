@@ -183,10 +183,15 @@ fn small_files_cannot_take_all_memory() {
         .file("src/handlers/chain.rs", &chain)
         .file("src/comments.rs", &many("fn f", "/**/", 60_000, "() {}"))
         .file("src/macros.rs", &format!("fn f() {{ {nested} }}"))
-        .file("migrations/one.sql", &many("", "DROP TABLE a;", 30_000, ""));
+        .file("migrations/one.sql", &many("", "DROP TABLE a;", 30_000, ""))
+        .file("src/lib.rs", ONE_UNWRAP);
     // It needs about a minute.
     let scan = test.scan_with_limit(300);
     assert_ne!(scan.exit_code, 2, "{}", scan.stderr);
+    // It still finds what is in the other files.
+    let issues = scan.issues().into_iter();
+    let unwraps = issues.filter(|issue| issue["rule"] == "unwrap");
+    assert_eq!(unwraps.count(), 1);
 }
 
 #[test]

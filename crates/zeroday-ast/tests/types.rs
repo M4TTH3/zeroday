@@ -1058,3 +1058,29 @@ fn a_method_for_other_items_gives_no_type() {
         ],
     );
 }
+
+/// `as_deref` gives what the `Deref` of an own type leads to.
+#[test]
+fn as_deref_knows_an_own_deref() {
+    let start = "use std::ops::Deref; struct A; struct Bad; struct Plain; struct D(A);
+        impl Deref for D { type Target = A; fn deref(&self) -> &A { &self.0 } }
+        struct Two(A); #[cfg(unix)] impl Deref for Two { type Target = A; }
+        #[cfg(windows)] impl Deref for Two { type Target = Bad; }
+        fn f(own: Option<D>, fails: Result<D, Bad>, two: Option<Two>, other: Option<lib::Guard>,
+            conn: Option<&mut lib::Conn>, behind: Option<&D>, all: Option<&Vec<u8>>) {";
+    check(
+        start,
+        &[
+            ("own.as_deref()", "Option<crate::A>"),
+            ("own.as_deref_mut().unwrap()", "crate::A"),
+            ("fails.as_deref()", "Result<crate::A, crate::Bad>"),
+            // Nobody can tell, so its methods still have the name of the type itself.
+            ("two.as_deref()", "Option<crate::Two>"),
+            ("other.as_deref()", "Option<lib::Guard>"),
+            // This only looks behind the `&`.
+            ("conn.as_deref_mut()", "Option<lib::Conn>"),
+            ("behind.as_deref()", "Option<crate::D>"),
+            ("all.as_deref()", "Option<Vec<u8>>"),
+        ],
+    );
+}

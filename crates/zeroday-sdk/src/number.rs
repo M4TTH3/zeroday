@@ -56,7 +56,7 @@ impl<'a> Code<'a> {
     /// fn long_waits<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
     ///     let mut waits = cx.calls("crate::sleep_ms");
     ///     waits.retain(|wait| {
-    ///         let time = wait.args().first().and_then(|time| time.number());
+    ///         let time = wait.arg(0).and_then(Code::number);
     ///         time.is_some_and(|time| time > 60_000)
     ///     });
     ///     waits
@@ -80,12 +80,12 @@ impl<'a> Code<'a> {
     ///
     /// /// Every `new_key(BITS)` that is too short, also if that is only so with one feature.
     /// fn short_keys<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
-    ///     let is_short = |bits: &Code| {
+    ///     let is_short = |bits: Code| {
     ///         let mut bits = bits.possible_numbers().into_iter().flatten();
     ///         bits.any(|bits| bits < 2048)
     ///     };
     ///     let mut keys = cx.calls("crate::new_key");
-    ///     keys.retain(|key| key.args().first().is_some_and(is_short));
+    ///     keys.retain(|key| key.arg(0).is_some_and(is_short));
     ///     keys
     /// }
     /// ```

@@ -126,6 +126,7 @@ A rule does not have to go by names alone:
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | Which `if` or `match` decides whether some code runs | `code.conditions()` |
+| Who calls a function, and what it can end up calling | `function.possible_callers()`, `function.reaches("sqlx::query")` |
 | What a function ends up doing, or everybody who gets to some code | `cx.walk()` |
 | What a value is without `&`, `?`, `.unwrap()` or `.clone()`, and what a variable was made from | `code.unwrapped()`, `code.made_from()` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
@@ -168,7 +169,7 @@ In axum, warp and poem, a layer is only around the routes that come before it, a
 
 If it cannot know something, it says so, and a rule should not count that as good news:
 
-- `path()` has a `{?}` for each part that it does not know, and `/*` for everything below an address.
+- `path()` has a `{?}` for each part that it does not know, and `/*` for everything below an address. The `{?}` is also in the texts of `possible_texts()`, and a rule can compare with it as `UNKNOWN`.
 - `method()` can be `Any`, or `Unknown`. `only_reads()` is `false` for both.
 - `possible_layers()` has what is only sometimes there, such as a layer in an `if`, but at most 100. `is_behind` does not count those.
 - `is_served()` is `false` if it does not see where the server starts. Then there can be more in front of the address, and more layers.

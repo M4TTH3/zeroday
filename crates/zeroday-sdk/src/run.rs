@@ -59,6 +59,11 @@ impl<'a> RuleRun<'a> {
         }
     }
 
+    /// Whether the rule also looks at tests.
+    pub(crate) fn includes_tests(&self) -> bool {
+        self.options.with_tests
+    }
+
     /// How to follow data.
     pub fn options(&self) -> Options {
         self.options

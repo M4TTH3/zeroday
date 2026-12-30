@@ -60,12 +60,13 @@ mod walk;
 mod warp;
 mod ways;
 
+pub use addresses::UNKNOWN;
 pub use behind::is_behind;
 pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
 pub use handlers::HttpMethod;
 pub use route::{Route, Stop};
-pub use run::{Options, Outcome, find_routes};
+pub use run::{Options, Outcome, find_routes, unused_names};
 pub use taint::{
     Argument, Cleaner, Function, Source, Taint, ValueOf, any_of, call, check_name, field,
     input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of, web_request_params,

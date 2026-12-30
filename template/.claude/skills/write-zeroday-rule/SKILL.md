@@ -46,10 +46,10 @@ To ask about a piece of code:
 | The parts of a function or type | `function.params()`, `result()`, `body()`, `signature()`, `is_async()`, `is_unsafe()`, `line_count()`, `constant.value()` |
 | Whether others can use it | `code.is_exported()`, or `is_public()` for only the word `pub` |
 | What it derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.attribute_args("serde")`, `code.attribute_value("serde", "rename")`, `code.docs()`, `code.comments_above()` |
-| Whether it is there on Windows, or with a feature, or is test code | `code.is_built(..)`, `code.is_test()` |
+| Whether it is there on Windows, or with a feature, or is test code | `code.is_built(on_windows)`, or a closure of your own for a feature. `code.is_test()` |
 | A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
-| Every text that it can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{}` for what nobody can know |
+| Every text that it can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{?}` for what nobody can know. A rule can compare with `UNKNOWN` |
 | The number that `4 * 1024` or a constant stands for, or the ends of `..200` | `code.number()`, or `code.possible_numbers()` if a constant has one for each system or feature. `code.range_ends()` |
 | Whether it has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
 | Its type, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())`. `cx.definitions_of_type(&ty)` is where that type is written |
@@ -64,11 +64,11 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 |---|---|
 | Whether some code only runs if a check said yes, such as a permission | `code.is_allowed_by("crate::auth::may_delete")`, also with the check in a helper. For more than a name, `cx.checks(..).allow(code)`. It does not see what the check was asked about |
 | What always runs before some code | `code.is_always_after(is_check)`. `is_check` can be `\|other\| other.is_call_to("crate::check")`, or `always_calls` to also find the call in a helper. It does not matter what the other call says |
-| Whether a function or call always does something | `code.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
-| What a function can end up calling | `cx.project().reaches(function, "sqlx::query")`, or `route_to` for the way there |
+| Whether a function or call always does something | `code.always_calls("crate::audit")`, or `cx.always(..).done_by(code)` for more than a name |
+| What a function can end up calling | `function.reaches("sqlx::query")`, or `route_to` for the way there |
 | Which functions a call goes to | `call.possible_targets()`, `call.sure_targets()`, `call.goes_to(function)` |
-| Who calls a function, and what they give it | `cx.project().possible_callers(function)` or `sure_callers`, then `call.args_for(function)` |
-| The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
+| Who calls a function, and what they give it | `function.possible_callers()` or `sure_callers`, then `call.args_for(function)` |
+| The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..).shortest_from(function)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
 | What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
 | What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it |
 | What can run before or after some code, or while a lock is held | `code.code_before(..)`, `code.code_after(..)`, `lock.code_while_alive()`. `code.is_await()` is for `.await`, `join!` and `select!` |
@@ -80,6 +80,8 @@ To look at the whole project, in `check_project`. They are too slow to ask again
 |---|---|
 | Data that gets from one place to another | `cx.taint(..)`, see below |
 | Every address of a web server, with its method, the function that answers, and the layers around it | `cx.endpoints()`, see "Look at every address" in `SRC/docs/rules.md` |
+| Whether one of those needs a login | `endpoint.is_behind("crate::auth::require_login")` for a layer, and `endpoint.has_input("crate::auth::User")` for an input |
+| More about one of those | `endpoint.method()`, `path()`, `pattern()`, `handlers()`, `layers()`, `server()`. If it is not sure, `possible_layers()` and `is_served()` say so |
 | Where a number has a maximum, as after `if count > MAX { return; }` | `cx.maximums()`, or `cx.limited_numbers()` for `cleaned_by` |
 | Where a value is compared with data of the visitor, such as the owner of an invoice | `cx.compared_with(..)`, for `trusted_check_of_part` |
 | Recursion, and modules that need each other | `cx.call_loops()`, or `call_loops_through` for only some calls, and `cx.module_loops("crate")` |
@@ -95,7 +97,7 @@ Many of these take a name. A single name such as `lock` fits more than a full on
 | | With a single name | Use it for |
 |---|---|---|
 | `cx.calls(name)`, `code.is_named(name)` | Everything whose full name ends with it. For a method, only if the type of `x` in `x.lock()` is known | What may be a problem |
-| `cx.method_calls(name)`, `code.is_call_to(name)` | Every method called that, whatever the type is | What may be a problem, if nobody knows the type |
+| `cx.method_calls(name)`, `code.is_call_to(name)` | Every method called that, whatever the type is. `code.is_call()` is for any call | What may be a problem, if nobody knows the type |
 | `code.is_surely_named(name)` | The same as `is_named`, but never a guess | What makes code fine |
 | `code.always_calls(name)`, `code.is_allowed_by(name)` | Every call and method called that, also in a helper | What makes code fine |
 
@@ -151,7 +153,7 @@ These can only be a source:
 
 - The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
 - Report every route that you get. To leave some out, change the source or the sink.
-- There is one route for each sink. For one from every source, such as a list of all fields that end up in a log, add `.every_source()`, and see `route.source()`.
+- A sink can have several routes, but two sources that meet, as in `format!("{a}{b}")`, can share one. For one from every source, such as a list of all fields that end up in a log, add `.every_source()`, and see `route.source()`.
 - Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.
 - Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`.
 - Read the code of a function before you describe it. A wrong description hides bugs. For a function or method of your project, write `crate::` and its full path, as in `call("crate::db::escape")` or `call("crate::Text::clean")`. A short name, and `method("clean")`, do not make data safe if they are your own. For a method, the type of `x` in `x.clean()` has to be written down in the code.

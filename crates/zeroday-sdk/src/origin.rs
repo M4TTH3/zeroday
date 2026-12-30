@@ -17,7 +17,7 @@ impl<'a> Code<'a> {
     /// /// Every `delete(path)` that gets the home folder, also as `delete(&home_dir()?)` or
     /// /// after `let home = home_dir()?;`.
     /// fn deletes_home<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
-    ///     let is_home = |path: &Code| {
+    ///     let is_home = |path: Code| {
     ///         let mut path = path.unwrapped();
     ///         while let Some(from) = path.made_from() {
     ///             path = from.unwrapped();
@@ -25,7 +25,7 @@ impl<'a> Code<'a> {
     ///         path.is_named("home_dir")
     ///     };
     ///     let mut calls = cx.calls("delete");
-    ///     calls.retain(|call| call.args().first().is_some_and(is_home));
+    ///     calls.retain(|call| call.arg(0).is_some_and(is_home));
     ///     calls
     /// }
     /// ```

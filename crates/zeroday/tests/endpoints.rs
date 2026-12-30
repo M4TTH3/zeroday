@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use zeroday::check;
-use zeroday::sdk::{Findings, Plugin, ProjectCx};
+use zeroday::sdk::{Findings, Plugin, ProjectCx, UNKNOWN};
 
 /// Everything that can change something needs a login: an input with the user, or a layer.
 struct NeedsLogin;
@@ -36,7 +36,7 @@ impl Plugin for UsedTwice {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let mut seen = HashMap::new();
         for endpoint in cx.endpoints() {
-            if endpoint.path().contains("{?}") {
+            if endpoint.path().contains(UNKNOWN) {
                 continue;
             }
             let address = (endpoint.server(), endpoint.method(), endpoint.pattern());
@@ -307,4 +307,30 @@ fn no_address_is_used_twice() {
         let code = format!("{start} async fn main() {{ axum::serve(listener, {code}).await; }}");
         check(UsedTwice).file("src/main.rs", &code).finds(count);
     }
+}
+
+/// A typo finds nothing, and that looks like a bug of the project, or like none.
+#[test]
+fn a_wrong_name_is_a_problem() {
+    let app = "use axum::{Router, routing::post}; pub struct User; fn login() {} async fn save() {}
+        async fn main() { axum::serve(l, Router::new().route(\"/\", post(save))).await; }";
+    let problems = |rule: fn(&ProjectCx) -> bool| {
+        let check = check(Asks(rule)).file("src/main.rs", app);
+        check.problems()
+    };
+    let layer = problems(|cx| cx.endpoints()[0].is_behind("crate::lgoin"));
+    let input = problems(|cx| cx.endpoints()[0].has_input("crate::Usre"));
+    assert!(
+        layer[0].starts_with("is_behind(\"crate::lgoin\")"),
+        "{layer:?}"
+    );
+    assert!(
+        input[0].starts_with("has_input(\"crate::Usre\")"),
+        "{input:?}"
+    );
+    let right = problems(|cx| {
+        let one = cx.endpoints()[0];
+        one.is_behind("crate::login") || one.has_input("crate::User") || one.has_input("lib::Usre")
+    });
+    assert!(right.is_empty(), "{right:?}");
 }

@@ -150,7 +150,7 @@ impl<'a> Checks<'a> {
         for _ in 0..3 {
             let mut next = Vec::new();
             for callee in last {
-                let calls = cx.sure_callers(callee).into_iter().filter_map(function);
+                let calls = callee.sure_callers().into_iter().filter_map(function);
                 for caller in calls.filter(|&caller| caller != callee) {
                     callers.entry(callee).or_insert_with(Vec::new).push(caller);
                     callees.entry(caller).or_insert_with(Vec::new).push(callee);
@@ -278,7 +278,7 @@ impl Plugin for IncompleteAddressCheck {
             // With its full name, because others can have a method called the same.
             let names = function.full_names();
             let name = names.first().map_or(function.name(), String::as_str);
-            let mut routes = top.filter_map(|&f| cx.route_to(f, name));
+            let mut routes = top.filter_map(|&f| f.route_to(name));
             if let Some(route) = routes.next() {
                 finding.route(&route);
             }

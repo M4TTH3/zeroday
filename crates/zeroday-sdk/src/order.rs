@@ -60,6 +60,23 @@ pub struct Condition<'a> {
 /// - Names and types do not run, so they are not in the lists. Look for a call with
 ///   [`Code::is_call_to`].
 impl<'a> Code<'a> {
+    /// Whether this calls a function, method or macro.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Everything that a function calls.
+    /// fn calls_in(function: Code) -> Vec<Code> {
+    ///     function.inside().filter(|code| code.is_call()).collect()
+    /// }
+    /// ```
+    pub fn is_call(self) -> bool {
+        matches!(
+            self.kind(),
+            Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. }
+        )
+    }
+
     /// Whether this is a call, a method call or a macro with this name. Names work like in
     /// [`Code::is_named`]. Only a single name such as `lock` also fits every method called that,
     /// even if nobody knows the type, as in `make().lock()`.
@@ -79,7 +96,7 @@ impl<'a> Code<'a> {
     ///
     /// If nothing can have this name.
     pub fn is_call_to(self, name: &str) -> bool {
-        if !self.is_any_call() {
+        if !self.is_call() {
             return false;
         }
         self.run.check_name("is_call_to", name);
@@ -95,13 +112,6 @@ impl<'a> Code<'a> {
             None => (name, false),
         };
         self.name() == name && (!only_macros || matches!(self.kind(), Kind::Macro { .. }))
-    }
-
-    pub(crate) fn is_any_call(self) -> bool {
-        matches!(
-            self.kind(),
-            Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. }
-        )
     }
 
     /// Everything that can run after this in the same function, until `stop` says yes. That code
@@ -155,7 +165,8 @@ impl<'a> Code<'a> {
     }
 
     /// Everything that decides whether this code runs, up to the function that it is in. It also
-    /// knows an `if x { return; }` above, and an `assert!`, `x?` and `let .. else`.
+    /// knows an `if x { return; }` above, an `assert!`, `x?` and `let .. else`, and
+    /// `x.then(|| ..)`.
     ///
     /// These are only the ones that have to be so each time. In `if a || b { x }`, that is
     /// `a || b`, but not `a`. In `if a && !b { x }`, it is `a`, and `b` with `is: false`. For a
@@ -188,8 +199,20 @@ impl<'a> Code<'a> {
             let answers = answers.answers_for(&self.source().tree, at.place.node);
             todo.extend(answers.into_iter().rev());
             at = self.at(root);
+            // `x.then(|| ..)`
+            if let Some(asked) = at.runs_if() {
+                todo.extend(asked.answers_if(true).into_iter().rev());
+            }
         }
         self.each_condition(todo)
+    }
+
+    /// The `x` in `x.then(|| ..)`, for this closure. The `then` of a future has an input.
+    pub(crate) fn runs_if(self) -> Option<Code<'a>> {
+        let call = self.parent()?;
+        let is_closure = matches!(self.kind(), Kind::Closure { .. });
+        let is_then = is_closure && self.params().is_empty() && call.name() == "then";
+        call.receiver().filter(|_| is_then)
     }
 
     /// The same for the code that runs if this is true, or if it is false.
@@ -256,6 +279,10 @@ impl<'a> Code<'a> {
     /// Where the function can end after this, without a `wanted` in between. For a function or
     /// closure, it starts at the top of it. This finds what somebody forgot on one of the ways
     /// out.
+    ///
+    /// After `make()`, that also is the `return` in `if let Err(e) = make() { return; }`. If you
+    /// only want the ways where it went well, ask the name that got the value, such as the `a` in
+    /// `let a = make()?` or `if let Ok(a) = make()`.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Exit};

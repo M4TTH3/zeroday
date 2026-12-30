@@ -1,7 +1,10 @@
 //! The instructions for AI agents have to name everything that a rule can ask.
 
-use zeroday::check;
+use std::fs;
+use std::path::PathBuf;
+
 use zeroday::sdk::{Code, FileCx, Finding, Findings, Kind, Plugin};
+use zeroday::{Check, check};
 
 const GUIDE: &str = include_str!("../../../template/.claude/skills/write-zeroday-rule/SKILL.md");
 
@@ -16,47 +19,26 @@ const LEFT_OUT: &[&str] = &[
     "text_of",
 ];
 
-const FILES: &[(&str, &str)] = &[
-    (
-        "src/about.rs",
-        include_str!("../../zeroday-sdk/src/about.rs"),
-    ),
-    (
-        "src/always.rs",
-        include_str!("../../zeroday-sdk/src/always.rs"),
-    ),
-    ("src/code.rs", include_str!("../../zeroday-sdk/src/code.rs")),
-    (
-        "src/compared.rs",
-        include_str!("../../zeroday-sdk/src/compared.rs"),
-    ),
-    (
-        "src/context.rs",
-        include_str!("../../zeroday-sdk/src/context.rs"),
-    ),
-    (
-        "src/maximums.rs",
-        include_str!("../../zeroday-sdk/src/maximums.rs"),
-    ),
-    (
-        "src/number.rs",
-        include_str!("../../zeroday-sdk/src/number.rs"),
-    ),
-    (
-        "src/order.rs",
-        include_str!("../../zeroday-sdk/src/order.rs"),
-    ),
-    (
-        "src/parts.rs",
-        include_str!("../../zeroday-sdk/src/parts.rs"),
-    ),
-    (
-        "src/texts.rs",
-        include_str!("../../zeroday-sdk/src/texts.rs"),
-    ),
-];
+/// Every file of the SDK, so that a new one cannot be forgotten here.
+fn files() -> Vec<(String, String)> {
+    let mut todo = vec![PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../zeroday-sdk/src"
+    ))];
+    let mut files = Vec::new();
+    while let Some(path) = todo.pop() {
+        if path.is_dir() {
+            let all = fs::read_dir(path).unwrap();
+            todo.extend(all.map(|entry| entry.unwrap().path()));
+        } else {
+            let name = format!("src/{}.rs", files.len());
+            files.push((name, fs::read_to_string(path).unwrap()));
+        }
+    }
+    files
+}
 
-/// Every public method of `Code`, `FileCx` and `ProjectCx`.
+/// Every public method of `Code`, `FileCx`, `ProjectCx` and `Endpoint`.
 struct Questions;
 
 impl Plugin for Questions {
@@ -69,7 +51,8 @@ impl Plugin for Questions {
             let Some(Kind::Impl { target, .. }) = code.parent().map(Code::kind) else {
                 return false;
             };
-            matches!(code.at(*target).name(), "Code" | "FileCx" | "ProjectCx")
+            let name = code.at(*target).name();
+            matches!(name, "Code" | "FileCx" | "ProjectCx" | "Endpoint")
         };
         for function in cx.functions() {
             if function.is_public() && is_ours(function) {
@@ -81,12 +64,12 @@ impl Plugin for Questions {
 
 #[test]
 fn the_guide_for_agents_names_every_question() {
-    let add = |check: zeroday::Check, (path, text): &(&str, &str)| check.file(path, text);
-    let found = FILES.iter().fold(check(Questions), add).run();
+    let add = |check: Check, (path, text): &(String, String)| check.file(path, text);
+    let found = files().iter().fold(check(Questions), add).run();
     let mut names: Vec<&str> = found.iter().map(Finding::message).collect();
     names.sort_unstable();
     names.dedup();
-    assert!(names.len() > 60, "{names:?}");
+    assert!(names.len() > 90, "{names:?}");
 
     let words: Vec<&str> = GUIDE
         .split(|letter: char| !letter.is_alphanumeric() && letter != '_')

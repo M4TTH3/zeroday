@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{run, run_once};
+use support::{in_time, run, run_once};
 use zeroday::check;
 use zeroday::sdk::{
     Code, FileCx, Findings, Kind, Maximum, Plugin, ProjectCx, Taint, call, method, value_of,
@@ -22,7 +22,7 @@ impl Plugin for EndlessList {
             .source(method("read"))
             .source(web_request_params())
             .sink(call("crate::load").arg(0));
-        let limited = cx.limited_numbers();
+        let limited = in_time(|| cx.limited_numbers());
         if !limited.is_empty() {
             taint = taint.cleaned_by(value_of(limited));
         }
@@ -524,6 +524,13 @@ fn a_change_of_the_whole_value() {
         );
         finds(count, &code);
     }
+    // A variable can be a `&mut` too, and nobody has to write that down.
+    let code = format!(
+        "{page} fn f(r: R, p: &mut Page) -> Result<(), E> {{
+             let q = &mut *p; q.size = r.read(); if q.size > MAX {{ return Err(E); }}
+             fill(q); load(q.size); Ok(()) }}"
+    );
+    finds(1, &code);
 }
 
 /// Another build does not have the check.
@@ -594,12 +601,16 @@ fn a_number_below_zero() {
         ),
         ("load(n.clamp(0, 100) as u64);", 0),
         ("load(n.max(0).min(100) as u64);", 0),
+        (
+            "if n > 100 { return Err(E); } load(other.unwrap_or(n) as u64);",
+            1,
+        ),
         ("if n > 100 { return Err(E); } load(u64::try_from(n)?);", 0),
     ] {
         let code = format!(
             "fn pass(n: i64) {{ load(n as u64); }}
              fn size(r: R) -> Result<i64, E> {{ let n: i64 = r.read(); if n > 100 {{ return Err(E); }} Ok(n) }}
-             fn f(r: R) -> Result<(), E> {{ let n: i64 = r.read(); {body} Ok(()) }}"
+             fn f(r: R, other: Option<i64>) -> Result<(), E> {{ let n: i64 = r.read(); {body} Ok(()) }}"
         );
         finds(count, &code);
     }

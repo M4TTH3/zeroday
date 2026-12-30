@@ -30,7 +30,7 @@ fn only_payments_may_use_stripe() {
 fn rules_of_a_shop() {
     let test = SystemTest::fixture("shop").rules(
         "delete-needs-check,change-needs-login,delete-needs-where,transaction-needs-an-end,\
-         no-await-with-lock,builds-on-windows",
+         no-await-with-lock,builds-on-windows,no-long-wait,commit-needs-a-note",
     );
     test.scan().assert_expected();
 }
@@ -76,6 +76,49 @@ fn a_decision_about_nothing_is_a_problem() {
             r#". strict_layers("crate::sevrices") in rule typo matches nothing it could check. Is it a typo?"#,
         ]
     );
+}
+
+/// A typo would look like good news.
+#[test]
+fn a_question_about_nothing_is_a_problem() {
+    let app = "use axum::{Router, routing::get};
+        fn read(id: u8) -> String { String::new() }
+        async fn show(id: u8) -> String { read(id) }
+        async fn main() { axum::serve(l, Router::new().route(\"/\", get(show))).await; }";
+    let test = SystemTest::new()
+        .rules("asks-wrong-names")
+        .file("src/main.rs", app);
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 0);
+    assert!(scan.issues().is_empty());
+    let mut expected: Vec<String> = [
+        "always_calls",
+        "calls",
+        "definitions_of",
+        "derives",
+        "has_input",
+        "has_type",
+        "has_type_inside",
+        "is_allowed_by",
+        "is_behind",
+        "is_call_to",
+        "is_from",
+        "is_in",
+        "is_named",
+        "is_surely_named",
+        "macros",
+        "reaches",
+        "uses_of",
+    ]
+    .map(|question| format!("{question}(\"crate::{question}\")"))
+    .into();
+    expected.push("source(\"crate::compared_with\")".to_owned());
+    expected.sort();
+    let text = |what| {
+        format!(". {what} in rule asks-wrong-names matches nothing it could check. Is it a typo?")
+    };
+    let expected: Vec<String> = expected.into_iter().map(text).collect();
+    assert_eq!(scan.problems(), expected);
 }
 
 #[test]

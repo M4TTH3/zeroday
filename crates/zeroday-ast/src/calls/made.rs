@@ -240,8 +240,20 @@ fn made_in(project: &Project, id: FileId, makers: &HashMap<Place, Maker>) -> Vec
         let given: Vec<NodeId> = args.iter().filter(is_name).copied().collect();
         let types = given.iter().flat_map(|&arg| file.names.globals(arg));
         let types: Vec<String> = types.cloned().collect();
-        let around = tree.around(node).find(|&id| is_function(tree, id));
+        let named = |names: &[String]| names.iter().cloned().map(Home::Named).collect();
+        let is_home = |&id: &NodeId| {
+            let kind = tree.kind(id);
+            is_function(tree, id) || matches!(kind, Kind::Impl { .. } | Kind::Interface { .. })
+        };
+        let around = tree.around(node).find(is_home);
         let here = match around {
+            // `impl Store { make!(save); }` gives the `Store` a method.
+            Some(node) if !is_function(tree, node) => {
+                named(file.names.globals(match tree.kind(node) {
+                    Kind::Impl { target, .. } => *target,
+                    _ => node,
+                }))
+            }
             Some(node) => vec![Home::Function(Place { file: id, node })],
             None => {
                 let modules = modules_of(file, node).into_iter();
@@ -265,7 +277,6 @@ fn made_in(project: &Project, id: FileId, makers: &HashMap<Place, Maker>) -> Vec
                         .collect(),
                     false => vec![own],
                 };
-                let named = |names: &[String]| names.iter().cloned().map(Home::Named).collect();
                 let homes = match one.ty {
                     None => here.clone(),
                     Some(ty) if other.tree.text(other.tree.node(ty).span).starts_with('$') => {

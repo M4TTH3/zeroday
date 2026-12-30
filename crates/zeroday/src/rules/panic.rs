@@ -176,7 +176,7 @@ impl Plugin for PanicOnInput {
                 .dismiss_if_yes("only_ascii", ONLY_ASCII);
         }
         for code in only_first(cx.find(|code| needed(code).is_some()), needed) {
-            if !needed(code).is_some_and(|data| is_unknown(cx, code, data)) {
+            if !needed(code).is_some_and(|data| is_unknown(code, data)) {
                 continue;
             }
             let message = match copies(code) {
@@ -572,7 +572,7 @@ fn needed(code: Code) -> Option<Code> {
 
 /// Whether some data can have any length, as far as the function around `code` knows, and
 /// whether it can say that something is wrong with it.
-fn is_unknown(cx: &ProjectCx, code: Code, data: Code) -> bool {
+fn is_unknown(code: Code, data: Code) -> bool {
     let data = plain(data);
     let Some((function, by)) = function_of(code).zip(data.created_by()) else {
         return false;
@@ -597,7 +597,7 @@ fn is_unknown(cx: &ProjectCx, code: Code, data: Code) -> bool {
         && can_fail(function)
         && !is_helper
         && !is_looked_at(data, code)
-        && !is_known_to_callers(cx, function, by)
+        && !is_known_to_callers(function, by)
 }
 
 /// Whether some code turns text into bytes, which can be as many as somebody wants.
@@ -651,7 +651,7 @@ fn is_looked_at(data: Code, before: Code) -> bool {
 
 /// Whether all who call a private function look at the length of an input, or give it a part
 /// or a field, which often has a fixed length.
-fn is_known_to_callers(cx: &ProjectCx, function: Code, input: Code) -> bool {
+fn is_known_to_callers(function: Code, input: Code) -> bool {
     let Kind::Function { params, .. } = function.kind() else {
         return false;
     };
@@ -676,7 +676,7 @@ fn is_known_to_callers(cx: &ProjectCx, function: Code, input: Code) -> bool {
     if function.is_public() || is_of_trait {
         return false;
     }
-    let calls = cx.sure_callers(function);
+    let calls = function.sure_callers();
     !calls.is_empty()
         && calls.into_iter().all(|call| {
             let arg = call.args().get(number).copied().map(plain);

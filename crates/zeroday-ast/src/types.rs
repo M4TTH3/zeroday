@@ -960,12 +960,17 @@ impl<'a> Search<'a> {
         if last(&wanted.name) == last(&given.name) {
             return self.fit_of_parts(wanted, given);
         }
-        // The `PgPool` of a library is only another name for its `Pool<Postgres>`. And a `Box<Db>`
-        // can turn into a `Box<dyn Store>`.
+        // The `PgPool` of a library is only another name for its `Pool<Postgres>`. So is an own
+        // `type Clock` that has a `#[cfg]`. And a `Box<Db>` can turn into a `Box<dyn Store>`.
+        let is_type = |place: &Place| {
+            let tree = &self.project.file(place.file).tree;
+            matches!(tree.kind(place.node), Kind::TypeDef { .. })
+        };
         let has_one_name = |ty: &Type| {
             let is_simple = ty.name.starts_with(|c: char| c.is_lowercase() || c == '(');
+            let own = self.project.defined(&ty.name);
             match ty.name.contains("::") {
-                true => !self.is_of_others(ty) && !self.project.is_trait(&ty.name),
+                true => !own.is_empty() && own.iter().all(is_type),
                 false => is_simple || std_types::is_usual(&ty.name, true),
             }
         };
@@ -1009,6 +1014,13 @@ impl<'a> Search<'a> {
         let is_range =
             matches!((method, args), ("get" | "get_mut", &[index]) if self.is_range(arg(index)));
         if let Some(mut ty) = std_types::of_method(on, method, is_range) {
+            // The `Deref` of an own type can lead to another one of yours.
+            if matches!(method, "as_deref" | "as_deref_mut")
+                && let Some(inner) = on.args.first().filter(|ty| ty.is_borrowed() != Some(true))
+                && let Some(target) = self.project.target_of(inner)
+            {
+                ty.args[0] = target.lent();
+            }
             if let (&[node], true) = (args, std_types::gets_the_error(method))
                 && let Some(error) = self.error_from(method, arg(node))
                 && let [_, unclear] = &mut ty.args[..]

@@ -60,7 +60,6 @@ pub use names::{Meaning, Names, VariableId};
 pub use order::{After, Answer, Before, Order};
 pub use project::{File, FileId, Place, Project};
 pub use same::{Gives, gives};
-pub use std_types::keeps_the_value;
 pub(crate) use together::together;
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 pub use ty::{FUTURE, LIST, TUPLE, Type, UNKNOWN_ERROR};

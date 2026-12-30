@@ -160,7 +160,7 @@ impl<'a> Code<'a> {
     /// `list.map(f)`, counts as called. An operator such as `a + b` goes to the `add` of your own
     /// `impl Add`.
     ///
-    /// [`ProjectCx::sure_callers`](crate::ProjectCx::sure_callers) is the other way around, and
+    /// [`Code::sure_callers`] is the other way around, and
     /// [`Code::possible_targets`] also has those that are not sure.
     pub fn sure_targets(self) -> Vec<Code<'a>> {
         // It has the name of a function, but it calls nothing by itself.
@@ -593,14 +593,11 @@ impl<'a> Code<'a> {
     /// reference to a value does not end it. `None` if we cannot tell.
     ///
     /// ```
-    /// use zeroday_sdk::{Code, Kind};
+    /// use zeroday_sdk::Code;
     ///
     /// /// Whether a function gets a transaction and ends it, as `fn commit(tx: Transaction)`.
     /// fn ends_a_transaction(function: Code) -> bool {
-    ///     let Kind::Function { params, .. } = function.kind() else {
-    ///         return false;
-    ///     };
-    ///     let mut inputs = params.iter().map(|&input| function.at(input));
+    ///     let mut inputs = function.params().into_iter();
     ///     inputs.any(|input| input.has_type("Transaction") && input.is_borrowed() == Some(false))
     /// }
     /// ```

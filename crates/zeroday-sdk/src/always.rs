@@ -41,7 +41,7 @@ impl<'a> Code<'a> {
     /// If nothing can have this name.
     pub fn always_calls(self, name: &str) -> bool {
         let is_function = matches!(self.kind(), Kind::Function { .. });
-        if !is_function && !self.is_any_call() {
+        if !is_function && !self.is_call() {
             return false;
         }
         self.run.check_name("always_calls", name);
@@ -58,7 +58,7 @@ impl<'a> Code<'a> {
 
     /// Like [`Code::is_call_to`], for a name that makes code safe.
     fn is_sure_call_to(self, name: &str) -> bool {
-        self.is_any_call()
+        self.is_call()
             && (self.has_single_name(name) || self.is_surely_named(name))
             && !self.is_error_ignored()
     }
@@ -181,7 +181,7 @@ impl<'a> Always<'a, '_> {
     pub fn done_by(&self, code: Code<'a>) -> bool {
         match code.kind() {
             Kind::Function { .. } => self.functions.contains(&code.place),
-            _ => (self.wanted)(code) || code.is_any_call() && code.only_goes_to(&self.functions),
+            _ => (self.wanted)(code) || code.is_call() && code.only_goes_to(&self.functions),
         }
     }
 }
@@ -222,8 +222,7 @@ fn functions_that_always<'a>(
     let mut always = HashSet::new();
     // We already know about the functions that this one calls.
     for function in functions_leading_to(run, &wanted) {
-        let is_it =
-            |code: Code<'a>| wanted(code) || code.is_any_call() && code.only_goes_to(&always);
+        let is_it = |code: Code<'a>| wanted(code) || code.is_call() && code.only_goes_to(&always);
         if !function.exits_without(is_it).iter().any(Exit::ends_well) {
             always.insert(function.place);
         }

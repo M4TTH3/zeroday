@@ -240,9 +240,8 @@ fn calls_lead_to_functions() {
     ];
     let findings = run(&files, |cx, out| {
         for function in cx.functions() {
-            let project = cx.project();
-            if let Some(route) = project.route_to(function, "check_permission") {
-                assert!(project.reaches(function, "check_permission"));
+            if let Some(route) = function.route_to("check_permission") {
+                assert!(function.reaches("check_permission"));
                 out.report(function, "").route(&route);
             }
         }
@@ -278,16 +277,16 @@ fn only_calls_have_targets() {
 
 /// The calls that go to the function `to` for sure, and all that can.
 fn callers(code: &str, to: &'static str) -> [Vec<String>; 2] {
-    let calls = |find: for<'a> fn(ProjectCx<'a>, Code<'a>) -> Vec<Code<'a>>| {
+    let calls = |find: for<'a> fn(Code<'a>) -> Vec<Code<'a>>| {
         found(code, move |cx| {
             let functions = cx.functions().into_iter();
             let functions = functions.filter(|function| function.name() == to);
-            functions.flat_map(|f| find(cx.project(), f)).collect()
+            functions.flat_map(find).collect()
         })
     };
     [
-        calls(|cx, function| cx.sure_callers(function)),
-        calls(|cx, function| cx.possible_callers(function)),
+        calls(|function| function.sure_callers()),
+        calls(|function| function.possible_callers()),
     ]
 }
 
@@ -312,6 +311,24 @@ fn a_function_knows_who_calls_it() {
     assert_eq!(sure, ["a.go()"]);
     assert_eq!(possible, ["a.go()", "t.go()", "x.go()"]);
     assert_eq!(callers("fn lonely() { x(); }", "lonely"), [[""; 0]; 2]);
+}
+
+/// A rule that takes the function around each caller has to know this.
+#[test]
+fn a_caller_can_be_outside_of_all_functions() {
+    let code = r#"macro_rules! keep { () => { save(1) } } fn a() { keep!(); save(2); }
+        #[derive(Error)] #[error("{}", save(3))] struct A { #[serde(default = "save")] a: u8 }
+        static LAST: u8 = save(4); const SIZE: u8 = save(5); fn save(x: u8) -> u8 { x }"#;
+    let outside = |callers: fn(Code) -> Vec<Code>| {
+        let outside = move |call: &Code| call.function().is_none();
+        found(code, move |cx| {
+            let save = cx.functions().into_iter().find(|f| f.name() == "save");
+            callers(save.unwrap()).into_iter().filter(outside).collect()
+        })
+    };
+    let expected = ["save(4)", "save(5)", "save(1)", "save(3)"];
+    assert_eq!(outside(|save| save.sure_callers()), expected);
+    assert_eq!(outside(|save| save.possible_callers()), expected);
 }
 
 /// A rule that reports each possible caller would be wrong about every map and channel.
@@ -371,7 +388,7 @@ fn targets(code: &str) -> Vec<String> {
                 how == Certainty::Sure,
                 call.sure_targets().contains(&function)
             );
-            assert!(cx.project().possible_callers(function).contains(&call));
+            assert!(function.possible_callers().contains(&call));
             out.report(function, format!("{how:?}"));
         }
         let others = cx.functions().into_iter();
@@ -418,10 +435,7 @@ fn goes_to(code: &str, wanted: &'static str) -> Vec<String> {
     let rule = move |cx: FileCx, out: &mut Findings| {
         let first = cx.find(|code| code.text() == wanted)[0];
         for function in first.sure_targets() {
-            assert!(
-                cx.project().sure_callers(function).contains(&first),
-                "{wanted}"
-            );
+            assert!(function.sure_callers().contains(&first), "{wanted}");
             let line = function.line();
             let given = first.args_for(function).into_iter();
             let given: Vec<&str> = given.map(|(_, given)| given.text()).collect();
@@ -511,8 +525,8 @@ impl Plugin for CountCallers {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let functions = cx.functions().into_iter();
         let counts = functions.map(|function| {
-            let sure = cx.sure_callers(function);
-            assert_eq!(sure, cx.possible_callers(function));
+            let sure = function.sure_callers();
+            assert_eq!(sure, function.possible_callers());
             format!("{} {}", function.name(), sure.len())
         });
         let counts: Vec<String> = counts.collect();
@@ -545,7 +559,7 @@ fn a_scan_says_if_callers_are_missing() {
         }
         fn check_project(&self, cx: &ProjectCx, _: &mut Findings) {
             for function in cx.find(|code| matches!(code.kind(), Kind::Function { .. })) {
-                cx.possible_callers(function);
+                function.possible_callers();
             }
         }
     }
@@ -563,7 +577,7 @@ fn a_scan_says_if_callers_are_missing() {
 #[test]
 #[should_panic(expected = "this is not a function")]
 fn only_functions_have_callers() {
-    found("fn f() {}", |cx| cx.project().sure_callers(cx.code()));
+    found("fn f() {}", |cx| cx.code().sure_callers());
 }
 
 /// The way in is often in another function than the problem.
@@ -572,7 +586,7 @@ fn a_rule_can_make_a_route() {
     let code = "fn page() { save(1); } fn save(x: u8) { x.unwrap(); }";
     let findings = run(&[("src/lib.rs", code)], |cx, out| {
         for call in cx.method_calls("unwrap") {
-            for caller in cx.project().sure_callers(call.function().unwrap()) {
+            for caller in call.function().unwrap().sure_callers() {
                 let route = Route::new([caller, call]);
                 assert_eq!((route.first(), route.sink()), (caller, call));
                 out.report_route(&route, "");
@@ -649,7 +663,7 @@ fn the_shortest_way_is_shown() {
     let code = "fn a() { b(); d(); } fn b() { c(); } fn c() { d(); } fn d() { x.save(); }";
     let findings = run(&[("src/lib.rs", code)], |cx, out| {
         let function = cx.functions()[0];
-        let route = cx.project().route_to(function, "save").unwrap();
+        let route = function.route_to("save").unwrap();
         out.report(function, "").route(&route);
     });
     let steps = findings[0].steps().iter();
@@ -797,7 +811,7 @@ fn a_type_can_be_inside_another() {
 #[should_panic(expected = "this is not a function")]
 fn only_functions_lead_somewhere() {
     found("fn f() {}", |cx| {
-        cx.project().reaches(cx.code(), "a");
+        cx.code().reaches("a");
         Vec::new()
     });
 }

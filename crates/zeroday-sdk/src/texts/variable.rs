@@ -15,6 +15,9 @@ enum Change<'a> {
     Longer(Vec<Job<'a>>),
 }
 
+/// For the `b` in `let (a, b) = x;`, its name in the pattern and which part it is.
+type Part<'a> = Option<(Code<'a>, usize)>;
+
 /// Every text that a variable can have here. `created` is where it comes from.
 pub(super) fn read<'a>(used: Code<'a>, created: Code<'a>) -> Vec<Job<'a>> {
     read_known(used, created).unwrap_or_else(unknown)
@@ -26,10 +29,13 @@ fn read_known<'a>(used: Code<'a>, created: Code<'a>) -> Option<Vec<Job<'a>>> {
     let mut changes = HashMap::new();
     let mut can_change = false;
     let mut is_lent = false;
-    for start in all_created(used, created)? {
-        can_change |= is_changeable(start)?;
+    for (start, part) in all_created(used, created)? {
+        can_change |= is_changeable(start, part)?;
         is_lent |= start.value().is_some_and(is_mutable_borrow);
-        let value = start.value().map(|value| vec![Job::Read(value)]);
+        let value = start.value().map(|value| match part {
+            Some((_, number)) => vec![Job::Part(value, number)],
+            None => vec![Job::Read(value)],
+        });
         changes.insert(start.place.node, Change::New(value));
     }
     let starts: Vec<Code> = changes.keys().map(|&node| created.at(node)).collect();
@@ -110,33 +116,59 @@ fn ways_to<'a>(
 
 /// Every `let` that the variable can be from. After `#[cfg(unix)] let a = 1;` and
 /// `#[cfg(windows)] let a = 2;`, both can be it. `None` if it can be from something else.
-fn all_created<'a>(used: Code<'a>, created: Code<'a>) -> Option<Vec<Code<'a>>> {
+fn all_created<'a>(used: Code<'a>, created: Code<'a>) -> Option<Vec<(Code<'a>, Part<'a>)>> {
     let names = &used.source().names;
     let first = names.variable(used.place.node)?;
     let all = std::iter::successors(Some(first), |&one| names.otherwise(one));
-    let mut found = vec![created];
-    for other in all.skip(1) {
-        let pattern = used.at(names.created_at(other));
-        found.push(pattern.parent()?);
+    let mut found = Vec::new();
+    for one in all {
+        let name = used.at(names.created_at(one));
+        let Kind::Binding { inner: None, .. } = name.kind() else {
+            return None;
+        };
+        let around = name.parent()?;
+        let (start, part) = match around.kind() {
+            Kind::Let { .. } => (around, None),
+            Kind::Pattern { path: None, parts } if around.text().starts_with('(') => {
+                let number = parts.iter().position(|&part| part == name.place.node)?;
+                // Nobody knows how many parts a `..` stands for.
+                let mut before = parts[..number].iter();
+                before
+                    .all(|&part| around.at(part).text() != "..")
+                    .then_some(())?;
+                (around.parent()?, Some((name, number)))
+            }
+            _ => return None,
+        };
+        matches!(start.kind(), Kind::Let { .. }).then_some(())?;
+        found.push((start, part));
     }
-    let is_simple = |code: &Code| match *code.kind() {
-        Kind::Let { pattern, .. } => {
-            matches!(code.at(pattern).kind(), Kind::Binding { inner: None, .. })
-        }
-        _ => false,
+    (found.first()?.0 == created).then_some(found)
+}
+
+/// The `x` in `let a = x;`, if nothing can change `a`.
+pub(super) fn only_value(created: Code<'_>) -> Option<Code<'_>> {
+    let Kind::Let { pattern, .. } = *created.kind() else {
+        return None;
     };
-    found.iter().all(is_simple).then_some(found)
+    let is_simple = matches!(
+        created.at(pattern).kind(),
+        Kind::Binding {
+            mutable: false,
+            inner: None,
+            ..
+        }
+    );
+    created.value().filter(|_| is_simple)
 }
 
 /// Whether a method can change the text in this variable. `None` if this is no `let`.
-fn is_changeable(created: Code) -> Option<bool> {
+fn is_changeable(created: Code, part: Part) -> Option<bool> {
     let Kind::Let { pattern, value, .. } = *created.kind() else {
         return None;
     };
-    let is_mutable = matches!(
-        created.at(pattern).kind(),
-        Kind::Binding { mutable: true, .. }
-    );
+    let name = part.map_or(created.at(pattern), |(name, _)| name);
+    let is_mutable = matches!(name.kind(), Kind::Binding { mutable: true, .. });
     // It can also be a `&mut String`, unless the value says what it is.
     let is_lent = value.is_some_and(|value| match created.at(value).kind() {
         Kind::Literal(_) | Kind::Borrow { mutable: false, .. } | Kind::Macro { .. } => false,
@@ -157,9 +189,7 @@ fn is_mutable_borrow(value: Code) -> bool {
 
 /// Whether an input is something like `a: &mut String` or `&mut self`.
 fn is_mutable_input(input: Code) -> bool {
-    let text = input.text();
-    let ty = text.split_once(':').map_or(text, |(_, ty)| ty);
-    matches!(input.kind(), Kind::Param { .. }) && ty.contains('&') && ty.contains("mut ")
+    matches!(input.kind(), Kind::Param { mutable: true, .. })
 }
 
 /// What a use of a variable does with its text, and the code that does it. `None` if it only
@@ -173,6 +203,9 @@ fn change_by(used: Code<'_>, can_change: bool, is_lent: bool) -> Option<(Code<'_
         && used.text_of(*op) == "*"
     {
         (used, by) = (by, by.parent()?);
+    }
+    if let Some(assign) = taken_apart_for(used) {
+        return Some((assign, nobody_knows()));
     }
     let change = match *by.kind() {
         Kind::Assign { target, op, value } if target == used.place.node => {
@@ -204,8 +237,6 @@ fn change_by(used: Code<'_>, can_change: bool, is_lent: bool) -> Option<(Code<'_
         },
         // `add_filter(a)`
         Kind::Call { .. } | Kind::MethodCall { .. } if is_lent => nobody_knows(),
-        // `(a, b) = c`
-        Kind::List { .. } if is_assigned(by) => nobody_knows(),
         // Somebody else can do anything with it.
         Kind::Borrow { mutable: true, .. } => {
             match by.parent().map(|around| (around, around.kind())) {
@@ -223,17 +254,28 @@ fn change_by(used: Code<'_>, can_change: bool, is_lent: bool) -> Option<(Code<'_
     Some((by, change))
 }
 
-/// Whether this is on the left side of a `=`.
-fn is_assigned(list: Code) -> bool {
-    let mut inside = list;
-    for around in list.around() {
-        match *around.kind() {
-            Kind::List { .. } => inside = around,
-            Kind::Assign { target, .. } => return target == inside.place.node,
-            _ => return false,
+/// The `(a, Page { sql: b }) = c` that gives something to `a` and `b`. `None` for `a = c`, and for
+/// the `i` in `list[i] = c`, which stays as it is.
+fn taken_apart_for(variable: Code<'_>) -> Option<Code<'_>> {
+    let mut inside = variable;
+    for around in variable.around() {
+        let is_part = match around.kind() {
+            Kind::Assign { target, .. } => {
+                let is_target = *target == inside.place.node && inside != variable;
+                return is_target.then_some(around);
+            }
+            Kind::List { .. } | Kind::Named { .. } => true,
+            Kind::New { fields, .. } => fields.contains(&inside.place.node),
+            // `Some(a) = c`
+            Kind::Call { args, .. } => args.contains(&inside.place.node),
+            _ => false,
+        };
+        if !is_part {
+            return None;
         }
+        inside = around;
     }
-    false
+    None
 }
 
 /// What `write!(a, "b")` adds to `a`.

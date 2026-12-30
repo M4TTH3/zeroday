@@ -589,3 +589,33 @@ fn tuples_and_wrappers_have_few_methods() {
         ),
     ]);
 }
+
+/// Data goes into a method, whatever the other types in the call are called.
+#[test]
+fn a_method_is_found_through_types_in_brackets_and_macros() {
+    let clock = "#[cfg(test)] type Clock = Fake; #[cfg(not(test))] type Clock = Real;
+        struct Real; struct Fake; struct Svc<C>(C);
+        impl Svc<Real> { fn go(&self, s: String) { sqlx::query(&s); } }
+        fn f(w: Svc<Clock>, Query(p): Query<P>) { w.go(p.name); }";
+    let deref = "struct A; impl A { fn go(&self, s: &str) { sqlx::query(s); } } struct D(A);
+        impl Deref for D { type Target = A; fn deref(&self) -> &A { &self.0 } }
+        struct B; impl B { fn go(&self, s: &str) {} }
+        fn f(o: Option<D>, Query(p): Query<P>) { o.as_deref().unwrap().go(&p.name); }";
+    let own = |make: &str, call: &str| {
+        format!(
+            "macro_rules! make {{ ($name:ident) => {{ fn $name(x: String) {{ sqlx::query(&x); }} }} }}
+            struct S; {make} fn f(Query(p): Query<P>) {{ {call} }}"
+        )
+    };
+    all_are_found(&[
+        clock,
+        deref,
+        &own("impl S { make!(save); }", "S::save(p.name);"),
+        &own("make!(save);", "save(p.name);"),
+    ]);
+    none_are_found(&[
+        // This is the `drop` of Rust.
+        &own("impl S { make!(drop); }", "drop(p.name);"),
+        &own("impl S { make!(save); }", "S::load(p.name);"),
+    ]);
+}

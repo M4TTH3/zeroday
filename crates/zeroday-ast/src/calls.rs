@@ -703,20 +703,7 @@ impl Calls {
         }
         // A type hides what it points to, so the first name that fits is it.
         let kind = project.file(call.file).tree.kind(call.node);
-        let mut targets = names.iter().map(|name| {
-            let mut found = self.named(project, name);
-            // One in an `impl Load for Vec<u8>` is not for every `Vec`.
-            let mut worst = Fit::Yes;
-            found.functions.retain(|&number| {
-                let fit = project.fits_receiver(call, self.functions[number].place);
-                if fit != Fit::No {
-                    worst = worst.min(fit);
-                }
-                fit != Fit::No
-            });
-            found.is_unsure |= worst == Fit::Maybe;
-            found
-        });
+        let mut targets = names.iter().map(|name| self.fitting(project, call, name));
         match *kind {
             Kind::MethodCall { receiver, .. } => {
                 let found = targets.find(|found| !found.is_empty());
@@ -741,6 +728,37 @@ impl Calls {
                 all
             }
         }
+    }
+
+    /// The functions that a name can be, for the type that a call uses it on. The method in an
+    /// `impl Load for Vec<u8>` is not for every `Vec`.
+    fn fitting(&self, project: &Project, call: Place, name: &str) -> Found {
+        let mut found = self.named(project, name);
+        let fit = |number: usize| project.fits_receiver(call, self.functions[number].place);
+        let fits: Vec<Fit> = found.functions.iter().map(|&number| fit(number)).collect();
+        if fits.iter().all(|&fit| fit == Fit::Yes) || self.is_only_one(project, name) {
+            return found;
+        }
+        let mut each = fits.iter();
+        found.functions.retain(|_| each.next() != Some(&Fit::No));
+        found.is_unsure |= fits.contains(&Fit::Maybe);
+        found
+    }
+
+    /// Whether a type of the project has only one method with this name. Then a call can go to
+    /// no other one, and it does not matter that we do not know the `S` of a `Builder<S>`.
+    fn is_only_one(&self, project: &Project, name: &str) -> bool {
+        let Some((owner, method)) = name.rsplit_once("::") else {
+            return false;
+        };
+        let has_none = |of_trait: &String| {
+            let name = format!("{of_trait}::{method}");
+            self.with_name(project, &name, Whose::Itself).is_empty()
+        };
+        project.defined(name).len() == 1
+            && project.is_own(owner)
+            && !has_unknown_methods(project, owner)
+            && self.traits.get(owner).into_iter().flatten().all(has_none)
     }
 
     /// The `into_response` of a library for `(StatusCode::OK, page)` runs that of `page`. Other

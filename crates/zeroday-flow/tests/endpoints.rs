@@ -1,5 +1,8 @@
 //! Which endpoints a web server has, with their addresses and what is around them.
 
+mod support;
+
+use support::work_time;
 use zeroday_ast::{Place, Project};
 use zeroday_flow::{Endpoint, find_endpoints};
 
@@ -217,6 +220,11 @@ fn actix() {
                 r#"#[get("/marked")] async fn marked() {} fn main() { HttpServer::new(|| App::new().service(web::scope("/x").configure(|c| { c.service(marked); }))); }"#,
                 &["GET /x/marked marked"],
             ),
+            // Some macros read the address from a file.
+            (
+                r#"#[get("ROUTES.users")] async fn all() {} fn main() {}"#,
+                &["GET {?} async fn all() {} !"],
+            ),
             (
                 r#"#[get("/marked")] async fn marked() {} fn main() {}"#,
                 &["GET /marked async fn marked() {} !"],
@@ -248,11 +256,18 @@ fn warp() {
     each_has(
         "use warp::Filter; async fn load() {} async fn save(u: User, b: Bytes) {} fn login() -> impl Filter { warp::header(\"a\").and_then(check) } ",
         "",
-        &[(
-            r#"let a = warp::path!("a" / u32).and(warp::get()).and_then(load); let b = warp::path("b").and(warp::post()).and(login()).and(warp::body::bytes()).and_then(save);
-               warp::serve(a.or(b).with(cors)).run(addr).await;"#,
-            &["GET /a/{} load [cors]", "POST /b save [login(), cors]"],
-        )],
+        &[
+            (
+                r#"let a = warp::path!("a" / u32).and(warp::get()).and_then(load); let b = warp::path("b").and(warp::post()).and(login()).and(warp::body::bytes()).and_then(save);
+                   warp::serve(a.or(b).with(cors)).run(addr).await;"#,
+                &["GET /a/{} load [cors]", "POST /b save [login(), cors]"],
+            ),
+            // Only one of the two answers.
+            (
+                r#"let app = warp::path("a").and_then(load).map(save); warp::serve(app).run(addr).await;"#,
+                &["ANY /a save"],
+            ),
+        ],
     );
 }
 
@@ -328,6 +343,11 @@ fn salvo_and_poem() {
             (
                 r#"let router = Router::with_hoop(auth).push(Router::with_path("a").delete(save)).get(load); let service = Service::new(router); Server::new(acceptor).serve(service).await;"#,
                 &["DELETE /a save [auth]", "GET {?} load [auth]"],
+            ),
+            // A constant answers nothing.
+            (
+                r#"const KEY: u8 = 1; let router = Router::new().get(KEY); Server::new(acceptor).serve(router).await;"#,
+                &[],
             ),
         ],
     );
@@ -431,13 +451,42 @@ fn large_routers() {
         let code = format!(
             "use axum::{{Router, routing::*}}; async fn load() {{}} fn main() {{ {code} }}"
         );
-        let start = &code[80..160];
-        assert_eq!(found(&[("src/main.rs", &code)]).len(), count, "{start}");
+        is_fast(&code, count);
     }
     let code = format!(
         "use actix_web::web; async fn load() {{}} fn add(config: &mut web::ServiceConfig) {{ {config} }} fn main() {{ HttpServer::new(|| App::new().configure(add)); }}"
     );
-    assert_eq!(found(&[("src/main.rs", &code)]).len(), 2_000);
+    is_fast(&code, 2_000);
+}
+
+/// Finds this many endpoints in a time that does not grow with the square of the code.
+#[track_caller]
+fn is_fast(code: &str, count: usize) {
+    let time = work_time(|| assert_eq!(found(&[("src/main.rs", code)]).len(), count));
+    assert!(time.as_secs() < 15, "{time:?}: {}", &code[80..160]);
+}
+
+/// Each address could have all layers that come later. If there are very many, we only keep some
+/// of them, and stop to look at which one comes first.
+#[test]
+fn very_many_layers_that_are_not_sure() {
+    let unsure = |count: usize| -> Vec<usize> {
+        let choices = "if x { app = app.route(\"/a\", get(load)).layer(auth); }".repeat(count);
+        let code = format!(
+            "use axum::{{Router, routing::*}}; async fn load() {{}}
+             fn main() {{ let mut app = Router::new(); {choices} axum::serve(l, app); }}"
+        );
+        let found = found(&[("src/main.rs", &code)]);
+        assert!(found.iter().all(|one| one.contains("[auth")), "{found:?}");
+        found
+            .iter()
+            .map(|one| one.matches("?auth").count())
+            .collect()
+    };
+    assert_eq!(unsure(4), [3, 2, 1, 0]);
+    let many = unsure(300);
+    assert_eq!(many.len(), 300);
+    assert!(many.iter().all(|&count| count <= 100), "{many:?}");
 }
 
 /// Each one goes through all functions that a macro can make.
@@ -450,7 +499,7 @@ fn many_functions_of_a_macro() {
         "use actix_web::web; macro_rules! make {{ ($name:ident) => {{ async fn $name() {{}} }} }} {made}
         fn add(config: &mut web::ServiceConfig) {{ {lines} }} fn main() {{ HttpServer::new(|| App::new().configure(add)); }}"
     );
-    assert_eq!(found(&[("src/main.rs", &code)]).len(), 3_000);
+    is_fast(&code, 3_000);
 }
 
 #[test]
@@ -632,6 +681,11 @@ fn addresses_that_we_do_not_know() {
         (
             r#"let app = Router::new().merge(lib::Routes::new().route("/x", get(load)));"#,
             &["GET {?}/x load"],
+        ),
+        // Not a router, so it can be at any address in there.
+        (
+            r#"let app = Router::new().nest("/api", get(load));"#,
+            &["GET /api/{?} load"],
         ),
         // An own type around a router has the address of the router.
         (

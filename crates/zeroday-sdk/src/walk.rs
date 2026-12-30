@@ -121,7 +121,7 @@ impl<'a, 's> Walk<'a, 's> {
         go(zeroday_ast::Walk {
             stop: (!self.stops.is_empty()).then_some(&stop),
             least: self.least,
-            with_tests: self.cx.includes_tests(),
+            with_tests: self.cx.run.includes_tests(),
         })
     }
 }
@@ -154,7 +154,8 @@ impl<'a> Ways<'a> {
         ways.map(|way| self.cx.route(way)).collect()
     }
 
-    /// The shortest of these ways, or `None` if nothing wanted is in this code or below it.
+    /// The shortest of these ways, or `None` if nothing wanted is in this code or below it. It
+    /// always looks into the code that you ask about, also if [`Walk::stop_at`] says yes to it.
     pub fn shortest_from(&self, code: Code<'a>) -> Option<Route<'a>> {
         let way = self.leads.shortest_from(self.cx.project(), code.place)?;
         Some(self.cx.route(way))

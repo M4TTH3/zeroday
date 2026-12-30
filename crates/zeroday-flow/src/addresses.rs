@@ -5,7 +5,7 @@ use zeroday_ast::{FormatPart, Kind, Literal, NodeId, Place, Project, macro_name}
 
 use crate::values::{last_value, value_of};
 
-/// Stands for a part of an address that we do not know.
+/// Stands for a part of an address, or of another text, that we do not know.
 pub const UNKNOWN: &str = "{?}";
 
 /// Every address that some code can give. In rocket and actix, `["/a", "/b"]` are two.

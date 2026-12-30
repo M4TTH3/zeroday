@@ -36,6 +36,7 @@ mod about;
 mod allowed;
 mod always;
 mod any_of;
+mod callers;
 mod code;
 mod compared;
 mod context;
@@ -83,6 +84,7 @@ pub use scope::Scope;
 #[doc(hidden)]
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
+pub use texts::UNKNOWN;
 pub use walk::{Walk, Ways};
 pub use words::words;
 pub use zeroday_ast::{Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type};

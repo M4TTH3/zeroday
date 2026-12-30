@@ -67,7 +67,7 @@ impl Plugin for NoWaitWithLock {
         // Your own function can give a lock too.
         let gives_lock = |code: &Code| code.result().is_some_and(|ty| ty.name() == "MutexGuard");
         let functions = cx.functions().into_iter().filter(gives_lock);
-        locks.extend(functions.flat_map(|function| cx.sure_callers(function)));
+        locks.extend(functions.flat_map(|function| function.sure_callers()));
         for lock in locks {
             for wait in lock
                 .code_while_alive()
