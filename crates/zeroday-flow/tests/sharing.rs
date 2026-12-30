@@ -272,8 +272,45 @@ fn a_shared_object_that_others_get() {
             "s: Arc<State>",
             "let api = s.api.clone(); lib::go(&api, p.name);",
         ),
+        // Only its own methods can write to a `Mutex` in there.
+        (
+            "Mutex<u8>",
+            "s: Arc<State>",
+            "let api = s.api.clone(); api.unknown(p.name);",
+        ),
+        (
+            "Mutex<u8>",
+            "State(s): State<Arc<State>>",
+            "let api = s.api.clone(); api.unknown(p.name);",
+        ),
+        (
+            "Mutex<u8>",
+            "State(State { api: own, .. }): State<State>",
+            "let api = own.clone(); api.unknown(p.name);",
+        ),
+        // It only gets a copy of a number.
+        (
+            "Mutex<u8>",
+            "s: &State",
+            "let api = &s.api; let part: Part = api.load(); lib::go(part.size, p.name);",
+        ),
+        (
+            "Mutex<u8>",
+            "s: &State",
+            "let api = &s.api; let part: Part = api.load(); let n = part.size; lib::go(n, p.name);",
+        ),
     ];
     let found = [
+        (
+            "Mutex<u8>",
+            "s: &State",
+            "let api = &s.api; let part: Count = api.load(); lib::go(part.count, p.name);",
+        ),
+        (
+            "Mutex<u8>",
+            "s: &State",
+            "let api = &s.api; let part: Part = api.load(); lib::go(&part.api, p.name);",
+        ),
         ("u8", "mut api: Api", "lib::go(&mut api, p.name);"),
         ("u8", "api: &mut Api", "api.unknown(p.name);"),
         (
@@ -281,12 +318,58 @@ fn a_shared_object_that_others_get() {
             "api: Arc<Mutex<Api>>",
             "lib::go(&api, p.name); let api = api.lock().unwrap();",
         ),
+        (
+            "Mutex<u8>",
+            "Wrap(mut s): Wrap<State>",
+            "let api = s.api.clone(); api.unknown(p.name);",
+        ),
+        (
+            "Mutex<u8>",
+            "Wrap(s): Wrap<&mut State>",
+            "let api = s.api.clone(); api.unknown(p.name);",
+        ),
+        (
+            "Mutex<u8>",
+            "s: u8",
+            "let Wrap(ref mut api) = new_api(); lib::go(api, p.name);",
+        ),
     ];
     let code = |(ty, input, body): (&str, &str, &str)| {
-        with(ty, input, body) + " struct State { api: Arc<Api> } struct Other;"
+        let more = "struct State { api: Arc<Api> } struct Other;
+            struct Part { size: u64, api: Arc<Api> } struct Count { count: &'static mut u64 }";
+        format!("{} {more}", with(ty, input, body))
     };
     none_are_found(&none.map(code).each_ref().map(String::as_str));
     all_are_found(&found.map(code).each_ref().map(String::as_str));
+}
+
+/// An object can have a `&mut` in it, also where its type only says `W`.
+#[test]
+fn an_object_that_writes_into_another_one() {
+    all_are_found(&[
+        "struct Out<W> { to: W } impl<W: Write> Out<W> { fn new(to: W) -> Self { Out { to } } }
+        f { let mut s = Vec::new(); let out = Out::new(&mut s); lib::write(&p.name, out); sqlx::query(&s); }",
+        "struct Out<W> { to: W } impl<W: Write> Out<W> { fn new(to: W) -> Self { Out { to } } }
+        f { let mut s = Vec::new(); p.name.serialize(Out::new(&mut s)); sqlx::query(&s); }",
+        "struct Out<'a> { to: &'a mut Vec<u8> } impl<'a> Out<'a> { fn new(to: &'a mut Vec<u8>) -> Self { Out { to } } }
+        f { let mut s = Vec::new(); let out = Out::new(&mut s); lib::write(&p.name, out); sqlx::query(&s); }",
+    ]);
+}
+
+/// Code of others can call the methods of a trait that it knows.
+#[test]
+fn an_object_that_others_call() {
+    let with = |of: &str| {
+        format!(
+            "#[derive(Clone)] struct Page {{ q: Arc<Mutex<String>> }}
+            impl Page {{ fn new() -> Self {{ Page {{ q: Default::default() }} }} }}
+            impl {of} for Page {{ fn text(&self, x: &str) {{ self.q.lock().unwrap().push_str(x); }} }}
+            f {{ let page = Page::new(); lib::read(&p.name, page.clone()); sqlx::query(&page.q.lock().unwrap()); }}"
+        )
+    };
+    all_are_found(&[&with("lib::Visitor")]);
+    // Nobody else knows this trait.
+    none_are_found(&[&(with("Visitor") + " trait Visitor { fn text(&self, x: &str); }")]);
 }
 
 #[test]

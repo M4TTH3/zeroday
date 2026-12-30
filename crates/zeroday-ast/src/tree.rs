@@ -284,10 +284,16 @@ impl Tree {
     /// `None` if there is too much to look at.
     pub fn bounds(&self, inside: NodeId, parameter: &str) -> Option<Vec<NodeId>> {
         /// How much code there can be in all the `where` clauses. Real ones are far
-        /// shorter.
-        const MAX_NODES: usize = 2_000;
+        /// shorter, and this is looked at again for each call.
+        const MAX_NODES: usize = 500;
+        /// The same for the names in `<A, B>`.
+        const MAX_GENERICS: usize = 200;
 
         let text = |id: NodeId| self.text(self.node(id).span);
+        let count = self.around(inside).map(|id| self.generics(id).len());
+        if count.sum::<usize>() > MAX_GENERICS {
+            return None;
+        }
         let has_it = |&id: &NodeId| {
             let mut names = self.generics(id).iter();
             names.any(|&name| self.text(name) == parameter)

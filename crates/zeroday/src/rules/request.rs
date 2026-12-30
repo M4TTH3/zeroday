@@ -13,10 +13,13 @@ use zeroday_sdk::{
 pub struct RequestForgery;
 
 const IS_FIXED: &str = "Is every part of the address in `matched` that the user of the program can \
-                        choose either checked against a fixed list of allowed values that stops \
-                        the function, or a value after the `?` that is escaped? It is also fine \
-                        if the function looks up the IP address of the host and stops for a \
-                        private one.";
+                        choose made safe before the request? Each of these is enough: the function \
+                        stops for all but a fixed list of values or hosts, it stops for all but \
+                        harmless letters, the text is a number or a hash, it is added with \
+                        `path_segments_mut` or escaped after the `?`, or the function looks up the \
+                        IP address of the host and stops for a private one. To check only the \
+                        start or the end, to check another variable, or to encode a text that can \
+                        be `..` is not enough.";
 
 impl Plugin for RequestForgery {
     fn id(&self) -> &'static str {

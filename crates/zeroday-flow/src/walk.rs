@@ -169,6 +169,7 @@ mod tests {
                 is_named: false,
                 call: None,
                 is_seen_by_caller: false,
+                is_own_copy: false,
             }],
         }
     }

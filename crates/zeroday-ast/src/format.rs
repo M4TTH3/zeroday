@@ -1,5 +1,6 @@
 //! Takes the text of a `format!` apart, or of another macro that puts values into a text.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::{Kind, Literal, NodeId, Tree};
@@ -36,11 +37,17 @@ impl Tree {
         let others = others.take_while(|&&arg| !span.contains(self.node(arg).span));
         let count = others.count();
         let by_number = |number: usize| (number < count).then(|| text + 1 + number);
+        // A text can have thousands of names, so nobody goes through all of them for each.
+        let (mut named, mut starts) = (HashMap::new(), HashMap::new());
+        for (number, &arg) in args.iter().enumerate() {
+            match self.kind(arg) {
+                Kind::Named { name, .. } => named.entry(self.text(*name)).or_insert(number),
+                _ => starts.entry(self.node(arg).span.start).or_insert(number),
+            };
+        }
         let by_name = |name: &str, at: usize| {
-            args.iter().position(|&arg| match self.kind(arg) {
-                Kind::Named { name: label, .. } => self.text(*label) == name,
-                _ => self.node(arg).span.start as usize == span.start as usize + at,
-            })
+            let start = starts.get(&(span.start + at as u32));
+            named.get(name).or(start).copied()
         };
         let mut parts = Vec::new();
         let mut next = 0;

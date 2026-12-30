@@ -831,8 +831,9 @@ fn a_method_of_an_unknown_type_is_a_guess() {
     };
     let known = "map: HashMap<String, String>) { sqlx::query(map.get(&p.name));";
     assert_eq!(guesses(known), []);
-    let other = "repo: Arc<Repo>) { sqlx::query(repo.get(&p.name));";
-    assert_eq!(guesses(other), [true]);
+    let other = |method: &str| format!("repo: Arc<Repo>) {{ sqlx::query(repo.{method}(&p.name));");
+    assert_eq!(guesses(&other("title_of")), [true]);
+    assert_eq!(guesses(&other("get")), []);
     let no_type = "x: X) { let y = x.y(); sqlx::query(y.get(&p.name));";
     assert_eq!(guesses(no_type), []);
 }

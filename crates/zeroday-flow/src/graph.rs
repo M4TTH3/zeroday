@@ -215,6 +215,9 @@ pub struct Variable {
     /// Whether it is an input, and the caller can see what is written to it. That
     /// is so for `list: &mut Vec<u8>`, and for a `&Store` with a `Mutex` in it.
     pub is_seen_by_caller: bool,
+    /// Whether it is an input such as `mut name: &str`. The function can give it another
+    /// value, and its caller still has the old one.
+    pub is_own_copy: bool,
 }
 
 /// One function.

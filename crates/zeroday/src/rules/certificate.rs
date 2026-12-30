@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx};
+use zeroday_sdk::{Code, Example, Findings, Kind, NodeId, Plugin, ProjectCx, words};
 
 use super::LONG;
 
@@ -613,10 +613,10 @@ fn asks_for_check(mut code: Code) -> Option<bool> {
 }
 
 fn name_asks_for_check(name: &str) -> Option<bool> {
-    let name = name.to_lowercase();
-    let count = |list: &[&str]| name.split('_').filter(|word| list.contains(word)).count();
+    let all: Vec<String> = words(name).collect();
+    let count = |list: &[&str]| all.iter().filter(|word| list.contains(&&***word)).count();
     let (yes, not, none) = (count(ASKS_FOR_IT), count(NOT), count(ASKS_FOR_NONE));
-    if yes + not + none + count(NEUTRAL) < name.split('_').count() {
+    if yes + not + none + count(NEUTRAL) < all.len() {
         return None;
     }
     match (yes > 0, not, none > 0) {
@@ -1027,6 +1027,7 @@ mod tests {
             "b.danger_accept_invalid_certs(!insecure)",
             "b.danger_accept_invalid_certs(c.verify.unwrap_or(true))",
             "config.accept_invalid_certs = c.strict_ssl",
+            "config.accept_invalid_certs = _verify_tls",
             "TlsOptions { allow_invalid_certificates: Some(verify), ..Default::default() }",
         ] {
             finds(&format!("fn f(c: &C) {{ {code}; }}"), 1);

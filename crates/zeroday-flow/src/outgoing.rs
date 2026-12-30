@@ -255,13 +255,17 @@ fn run_by(tree: &Tree, input: NodeId) -> Option<(NodeId, NodeId)> {
 }
 
 /// The arguments of `format!` that are only written after a `?`, by number. In
-/// `"https://{host}/a?name={}"`, that is the one for the last `{}`.
+/// `"https://{host}/a?name={}"`, that is the one for the last `{}`. A text such as `"&page={}"`
+/// goes after the `?` of another one.
 pub fn parameters(tree: &Tree, args: &[NodeId]) -> BTreeSet<usize> {
     let mut is_after = false;
     let mut found: BTreeMap<usize, bool> = BTreeMap::new();
-    for part in tree.format_parts(args, 0) {
+    for (number, part) in tree.format_parts(args, 0).into_iter().enumerate() {
         match part {
-            FormatPart::Text(text) => is_after |= text.contains('?'),
+            FormatPart::Text(text) => {
+                is_after |= text.contains('?');
+                is_after |= number == 0 && text.starts_with('&') && text.contains('=');
+            }
             FormatPart::Value { arg: None, .. } => return BTreeSet::new(),
             FormatPart::Value { arg: Some(arg), .. } => {
                 *found.entry(arg).or_insert(true) &= is_after;
@@ -292,6 +296,9 @@ mod tests {
             ("\"a?{:w$}\", x", &[1]),
             ("\"a?$b={}\", x", &[1]),
             ("\"a?{}{}\", x", &[]),
+            ("\"&page={}\", x", &[1]),
+            ("\"& {}\", x", &[]),
+            ("\"{}&page={}\", x, y", &[]),
             ("TEXT, x", &[]),
         ] {
             let tree = zeroday_rust::read(format!("fn f() {{ format!({code}); }}"));

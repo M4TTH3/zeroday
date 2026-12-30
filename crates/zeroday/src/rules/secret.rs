@@ -23,11 +23,13 @@ use super::LONG;
 /// and `println!`, which often shows one to whoever asked for it.
 pub struct SecretInLog;
 
-const IS_SECRET: &str = "Does `matched` hold a full password, access token, API key or private \
-                         key that somebody could log in, sign or decrypt with? It does not if \
-                         `function` hid, hashed or shortened it before that line, or if its \
-                         name means something else there, such as a word that a parser read, \
-                         the name or ID of a secret, or a number.";
+const IS_SECRET: &str = "Does `matched` hold a full password, access token, API key or private key \
+                         that somebody could log in, sign or decrypt with? The answer is also yes \
+                         if only a few of its letters are hidden, or if it is only encoded, as \
+                         with base64. The answer is no if `function` hid, hashed or shortened it \
+                         to a few letters before that line, or if its name means something else \
+                         there, such as a word that a parser read, the name or ID of a secret, or \
+                         a number.";
 
 /// The last words of a name for something secret. With `password`, that is also
 /// `admin_password`, but not `password_hash`.

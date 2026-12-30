@@ -284,7 +284,7 @@ impl Search<'_> {
             Kind::Call { callee, args } => {
                 let names = file.names.globals(*callee);
                 self.result(names).or_else(|| match args[..] {
-                    [arg] => self.around(names, at(arg)),
+                    [arg] => self.wrapped(names, at(arg)),
                     _ => None,
                 })
             }
@@ -593,17 +593,15 @@ impl Search<'_> {
     }
 
     /// What `Arc::new(store)` or `Arc::clone(&store)` gives.
-    fn around(&self, names: &[String], arg: Place) -> Option<Type> {
+    fn wrapped(&self, names: &[String], arg: Place) -> Option<Type> {
         let name = self.project.only_name(names)?;
         let (owner, function) = name.rsplit_once("::")?;
         if self.project.is_own(name) {
             return None;
         }
-        let is_one_of = |types: &[&str]| types.contains(&owner.rsplit("::").next()?).then_some(());
-        match function {
-            "clone" => is_one_of(&["Arc", "Clone", "Rc"]).and_then(|()| self.value(arg)),
-            "new" => {
-                is_one_of(&["Arc", "Box", "Rc"]).or_else(|| is_one_of(LOCKS))?;
+        match (owner.rsplit("::").next()?, function) {
+            ("Arc" | "Clone" | "Rc", "clone") => self.value(arg),
+            (ty, "new") if matches!(ty, "Arc" | "Box" | "Rc") || LOCKS.contains(&ty) => {
                 Some(Type {
                     name: owner.to_owned(),
                     args: vec![self.value(arg)?],

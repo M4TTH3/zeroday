@@ -31,6 +31,9 @@ pub struct Outcome {
 const MAX_IN_FILE: usize = 1_000;
 const MAX_IN_PROJECT: usize = 10_000;
 
+/// How many rules run side by side. Each needs memory for what it follows.
+const AT_ONCE: usize = 4;
+
 /// Runs work on threads with enough stack for deeply nested code.
 pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     const STACK: usize = 32 * 1024 * 1024;
@@ -46,7 +49,33 @@ pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 /// Each rule says by itself whether it wants to see tests.
 pub fn run_rules(rules: &[Rule], sources: &Sources, options: Options) -> Outcome {
     let mut outcome = Outcome::default();
-    for (number, rule) in rules.iter().enumerate() {
+    for (first, rules) in (0..).step_by(AT_ONCE).zip(rules.chunks(AT_ONCE)) {
+        let runs = rules
+            .par_iter()
+            .map(|rule| Outcome::of(rule, sources, options));
+        for (number, run) in (first..).zip(runs.collect::<Vec<_>>()) {
+            outcome.add(number, run);
+        }
+    }
+    hide_secrets(&mut outcome.findings, sources);
+    outcome
+}
+
+impl Outcome {
+    fn add(&mut self, rule: usize, other: Self) {
+        let findings = other.findings.into_iter();
+        self.findings
+            .extend(findings.map(|(_, finding)| (rule, finding)));
+        self.notes.extend(other.notes);
+        self.crashes.extend(other.crashes);
+        self.problems.extend(other.problems);
+        self.skipped_in_tests += other.skipped_in_tests;
+        self.dropped += other.dropped;
+    }
+
+    /// What one rule found, with 0 as its number.
+    fn of(rule: &Rule, sources: &Sources, options: Options) -> Self {
+        let mut outcome = Self::default();
         let with_tests = rule.plugin.include_tests();
         // A low limit can hide a bug too.
         let least = if options.is_strict {
@@ -113,13 +142,11 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, options: Options) -> Outcome
                 });
             }
             let findings = run.found.findings.into_iter();
-            outcome
-                .findings
-                .extend(findings.map(|finding| (number, finding)));
+            let findings = findings.map(|finding| (0, finding));
+            outcome.findings.extend(findings);
         }
+        outcome
     }
-    hide_secrets(&mut outcome.findings, sources);
-    outcome
 }
 
 /// A message can say anything, so secrets are searched for in all of it. The

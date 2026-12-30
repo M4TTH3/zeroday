@@ -79,8 +79,11 @@ impl Graph {
             same_fields: HashSet::new(),
             inputs_of_closures: HashMap::new(),
             to_answer: answers_of(&file.tree, function),
+            has_answers: false,
             answers: Vec::new(),
+            earlier_tests: 0,
         };
+        builder.has_answers = !builder.to_answer.is_empty();
         let result = builder.new_value();
         if let Kind::Function { params, body, .. } = file.tree.kind(function) {
             // After `#[cfg(unix)] a: A`, an input can have two numbers.
@@ -224,8 +227,12 @@ struct Builder<'a> {
     gives_new: HashSet<NodeId>,
     /// See [`answers_of`]. Those that are done are taken out.
     to_answer: HashSet<NodeId>,
+    /// Whether there were some at the start.
+    has_answers: bool,
     /// See [`Graph::answers`].
     answers: Vec<(usize, bool)>,
+    /// How many times we are in [`Builder::earlier_test`].
+    earlier_tests: usize,
 }
 
 /// Code that a function starts, and that shares a value with what comes after it.
@@ -324,6 +331,7 @@ impl<'a> Builder<'a> {
             is_named,
             call: None,
             is_seen_by_caller: false,
+            is_own_copy: false,
         });
         self.notes.push(Note::default());
         Var(self.vars.len() as u32 - 1)
@@ -678,6 +686,8 @@ impl<'a> Builder<'a> {
         let value = var.map_or(param, |_| pattern);
         self.vars[input.0 as usize].is_seen_by_caller =
             belongs_to_caller || self.can_change_inside(value);
+        self.vars[input.0 as usize].is_own_copy =
+            matches!(self.tree.kind(pattern), Kind::Binding { mutable: true, .. });
         let is_sure = numbers.start() == numbers.end();
         for number in numbers {
             self.step(param, Action::Input(input, number));
@@ -1268,7 +1278,7 @@ impl<'a> Builder<'a> {
             }
             Kind::OrReturn { value } => {
                 let value = self.value(*value);
-                let leave = self.function_end();
+                let leave = self.failed();
                 // An error is not data, so it does not count as a result.
                 self.go(leave, Some(Test::is(value, false)));
                 self.split(Some(Test::is(value, true)));
@@ -1844,7 +1854,7 @@ impl<'a> Builder<'a> {
             }
             // From `anyhow` and `eyre`. It returns an error if the test fails.
             (Some("ensure"), [test, rest @ ..]) => {
-                let leave = self.function_end();
+                let leave = self.failed();
                 self.check(*test, rest, Some(leave));
                 return FIXED;
             }
@@ -1870,6 +1880,11 @@ impl<'a> Builder<'a> {
                 self.go(self.exits[number].leave, None);
             }
             self.split(None);
+            if self.is_outside() {
+                let given = given_by_macro(self.project, self.name_of(node).unwrap_or_default());
+                self.answers
+                    .extend(given.iter().map(|&is_yes| (self.current, is_yes)));
+            }
         }
         // Your own `matches!(a, "b")` looks like a `match` with one arm to us.
         let is_match = self.name_of(node) == Some("matches");
@@ -1883,7 +1898,10 @@ impl<'a> Builder<'a> {
         let value = self.add_call(node, values, None, is_write);
         match name {
             Some("panic" | "unreachable" | "todo" | "unimplemented") => self.leave(None),
-            Some("bail") => self.leave(Some(self.function_end())),
+            Some("bail") => {
+                let leave = self.failed();
+                self.leave(Some(leave));
+            }
             _ => {}
         }
         value
@@ -2029,12 +2047,65 @@ impl<'a> Builder<'a> {
                 self.go(no, not);
                 self.split(yes);
             }
+            Kind::Path { .. } if let Some(test) = self.earlier_test(node) => {
+                self.earlier_tests += 1;
+                self.condition(test, no);
+                self.earlier_tests -= 1;
+            }
             _ => {
                 let value = self.value(node);
                 self.go(no, Some(Test::is(value, false)));
                 self.split(Some(Test::is(value, true)));
             }
         }
+    }
+
+    /// The code of the test in `let ok = is_known(&name); if ok {}`. Gives `None` if the name
+    /// can have changed since then.
+    fn earlier_test(&mut self, node: NodeId) -> Option<NodeId> {
+        /// How many tests can be made of others, as in `let ok = !is_bad`.
+        const MAX_DEPTH: usize = 3;
+
+        if self.earlier_tests == MAX_DEPTH {
+            return None;
+        }
+        let names = &self.file.names;
+        let created = names.created_at(names.variable(node)?);
+        if !matches!(
+            self.tree.kind(created),
+            Kind::Binding { mutable: false, .. }
+        ) {
+            return None;
+        }
+        let around = self.tree.around(created).next()?;
+        let Kind::Let {
+            value: Some(test), ..
+        } = *self.tree.kind(around)
+        else {
+            return None;
+        };
+        let is_test = matches!(
+            self.tree.kind(test),
+            Kind::Binary { .. }
+                | Kind::Call { .. }
+                | Kind::Macro { .. }
+                | Kind::MethodCall { .. }
+                | Kind::Unary { .. }
+        );
+        let mut used = self.tree.inside(test).filter_map(|id| names.variable(id));
+        let is_same = used.all(|used| {
+            let created = names.created_at(used);
+            let is_fixed = matches!(
+                self.tree.kind(created),
+                Kind::Binding { mutable: false, .. }
+            );
+            is_fixed
+                && self.variable(created).is_none_or(|var| {
+                    let note = &self.notes[var.0 as usize];
+                    !note.is_shared && !note.belongs_to_caller && note.targets.is_empty()
+                })
+        });
+        (is_test && is_same).then_some(test)
     }
 
     /// The value, pattern and guard of a `matches!`, which is the same as `if let a = x`.
@@ -2286,6 +2357,27 @@ impl<'a> Builder<'a> {
         exit.map_or(END, |exit| exit.leave)
     }
 
+    /// Whether this is code where a `?` gives the answer of the whole function, so not in a
+    /// closure. See [`answers_of`].
+    fn is_outside(&self) -> bool {
+        let functions = self.exits.iter().filter(|exit| exit.is_function);
+        self.has_answers && functions.count() == 1
+    }
+
+    /// Where a `?` goes. That is a no of the function.
+    fn failed(&mut self) -> usize {
+        let leave = self.function_end();
+        if !self.is_outside() {
+            return leave;
+        }
+        let no = self.new_block();
+        self.answers.push((no, false));
+        let current = std::mem::replace(&mut self.current, no);
+        self.go(leave, None);
+        self.current = current;
+        no
+    }
+
     /// `return` and `break`. Without a label, it leaves the closest one that
     /// `fits`.
     fn jump(
@@ -2458,13 +2550,26 @@ fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
         match *tree.kind(node) {
             Kind::Closure { .. } | Kind::Async { .. } | Kind::Function { .. } => continue,
             Kind::Return { value: Some(value) } => ends.push(value),
+            // In `if_chain! { .. then { return true; } }`, we cannot read when it says that.
+            Kind::Macro { .. } => {
+                let words = tree.tokens(tree.node(node).span).iter();
+                let words = words.filter(|&&word| tree.text(word) == "return");
+                let inside = tree.inside(node).map(|id| tree.kind(id));
+                let known = inside.filter(|kind| matches!(kind, Kind::Return { .. }));
+                if words.count() != known.count() {
+                    return HashSet::new();
+                }
+            }
             _ => {}
         }
         tree.each_child(node, &mut |child| todo.push(child));
     }
     while let Some(node) = ends.pop() {
         match tree.kind(node) {
-            Kind::Block { value, .. } => ends.extend(value),
+            // With a label, a `break` can give the value too.
+            Kind::Block {
+                label: None, value, ..
+            } => ends.extend(value),
             Kind::If {
                 then, otherwise, ..
             } => {
@@ -2479,6 +2584,25 @@ fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
         }
     }
     found
+}
+
+/// What a function can give in the middle of a macro. That is a yes or a no, see
+/// [`Graph::answers`]. One of a library only stops with an error, as `ensure!` does.
+fn given_by_macro(project: &Project, name: &str) -> &'static [bool] {
+    let can_say_yes = project.macros(name).iter().any(|at| {
+        let tree = &project.file(at.file).tree;
+        let words = tree.tokens(tree.node(at.node).span);
+        let mut pairs = words.windows(2);
+        pairs.any(|pair| {
+            let next = tree.text(pair[1]);
+            tree.text(pair[0]) == "return" && !matches!(next, "Err" | "None" | "false")
+        })
+    });
+    if can_say_yes {
+        &[true, false]
+    } else {
+        &[false]
+    }
 }
 
 /// What decides whether a loop goes on.

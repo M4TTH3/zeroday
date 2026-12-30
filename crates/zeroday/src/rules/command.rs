@@ -9,8 +9,13 @@ use zeroday_sdk::{
 /// `Command::new("ping").arg(host)`.
 pub struct CommandInjection;
 
-const IN_SHELL: &str = "Can text chosen by the user of the program become part of a shell command \
-                        line in `matched`?";
+const IN_SHELL: &str = "Can text chosen by the user of the program change what a shell runs in \
+                        `matched`, or which program it starts? Each of these means no: the text is \
+                        an argument of its own, it is given as `$1`, it is quoted for the shell by \
+                        `shlex` or by replacing each `'`, it is a number, a hash or base64, or the \
+                        function stops for all but harmless letters or a few fixed words. A list \
+                        of forbidden letters, a check of another variable, or quotes around a text \
+                        that can have quotes in it means yes.";
 
 impl Plugin for CommandInjection {
     fn id(&self) -> &'static str {

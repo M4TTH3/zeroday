@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ops::Not;
 
-use zeroday_ast::{Kind, Literal, NodeId, Place, Project, Tree, VariableId};
+use zeroday_ast::{File, Kind, Literal, NodeId, Place, Project, Tree, VariableId};
 
 use crate::library;
 
@@ -35,10 +35,21 @@ struct Harmless {
 }
 
 impl Harmless {
-    const YES: Harmless = Harmless {
-        if_yes: true,
-        if_no: false,
-    };
+    /// Says nothing about a character for a no.
+    fn if_yes(if_yes: bool) -> Self {
+        Harmless {
+            if_yes,
+            if_no: false,
+        }
+    }
+
+    /// For `self && other`. After a no, nobody knows which of the two it was.
+    fn and(self, other: Self) -> Self {
+        Harmless {
+            if_yes: self.if_yes || other.if_yes,
+            if_no: self.if_no && other.if_no,
+        }
+    }
 }
 
 impl Not for Harmless {
@@ -66,12 +77,18 @@ impl Letters<'_> {
             return None;
         };
         let method = tree.text(*method);
-        if library::is_a_kind_of_letter(method) {
+        let node = *receiver;
+        if self.says_so(method, Place { node, ..call }) {
             return Some(Filter::Answer(true));
         }
         let (&test, others) = args.split_first()?;
-        let test = || self.tested(Place { node: test, ..call });
-        let is_whole = || is_whole(tree, *receiver);
+        let test = || self.tested(Place { node: test, ..call }, has_numbers(tree, *receiver));
+        let is_whole = || {
+            self.is_whole(Place {
+                node: *receiver,
+                ..call
+            })
+        };
         match (method, others) {
             ("all", []) => (is_whole() && test().if_yes).then_some(Filter::Answer(true)),
             ("any" | "contains" | "find" | "position", []) => {
@@ -130,22 +147,43 @@ impl Letters<'_> {
         letter.is_alphanumeric() || self.others.contains(letter)
     }
 
-    /// What a closure or function says about the character that it gets.
-    fn tested(&self, test: Place) -> Harmless {
+    /// Whether a method such as `is_numeric` tells what kind of letter a value is. Your own
+    /// `column.is_numeric()` is about something else.
+    fn says_so(&self, method: &str, value: Place) -> bool {
+        library::is_a_kind_of_letter(method)
+            && match self.project.type_of(value) {
+                Some(ty) => ty.with_target().last().is_some_and(|ty| {
+                    let last = ty.name.rsplit("::").next();
+                    last.is_some_and(|last| last == "char" || library::is_letter(last))
+                }),
+                None => !self.project.calls().has_own(method),
+            }
+    }
+
+    /// What a closure or function says about the character that it gets. With `has_numbers`,
+    /// it gets pairs such as `(number, letter)`.
+    fn tested(&self, test: Place, has_numbers: bool) -> Harmless {
         let file = self.project.file(test.file);
         let left = Cell::new(MAX_PARTS);
         match file.tree.kind(test.node) {
-            Kind::Closure { params, body, .. } => self.with_input(test, params, *body, &left),
-            Kind::Path { .. } => {
-                let name = file.tree.kind(test.node).name();
-                let name = name.map_or("", |name| file.tree.text(name));
-                let own = self.own(file.names.globals(test.node), &left);
-                match library::is_a_kind_of_letter(name) {
-                    true => Harmless::YES,
-                    false => own.unwrap_or_default(),
-                }
+            Kind::Closure { params, body, .. } => {
+                self.with_input(test, params, *body, has_numbers, &left)
             }
+            Kind::Path { .. } if !has_numbers => self.called(file, test.node, &left),
             _ => Harmless::default(),
+        }
+    }
+
+    /// The same for a function by its name, such as `char::is_alphanumeric` or your own.
+    fn called(&self, file: &File, function: NodeId, left: &Cell<usize>) -> Harmless {
+        let names = file.names.globals(function);
+        if names.iter().any(|name| self.project.is_own(name)) {
+            return self.own(names, left).unwrap_or_default();
+        }
+        let name = file.tree.kind(function).name();
+        match name.is_some_and(|name| library::is_a_kind_of_letter(file.tree.text(name))) {
+            true => Harmless::if_yes(true),
+            false => Harmless::default(),
         }
     }
 
@@ -161,7 +199,7 @@ impl Letters<'_> {
         else {
             return None;
         };
-        Some(self.with_input(at, params, *body, left))
+        Some(self.with_input(at, params, *body, false, left))
     }
 
     fn with_input(
@@ -169,18 +207,16 @@ impl Letters<'_> {
         at: Place,
         inputs: &[NodeId],
         body: NodeId,
+        has_numbers: bool,
         left: &Cell<usize>,
     ) -> Harmless {
         let file = self.project.file(at.file);
         let [input] = inputs[..] else {
             return Harmless::default();
         };
-        // In `|(number, letter)|`, it is the last one.
-        let names = file.tree.inside(input);
-        let names = names.filter(|&id| matches!(file.tree.kind(id), Kind::Binding { .. }));
-        let letter = names.filter_map(|id| file.names.variable(id)).last();
         let body = Place { node: body, ..at };
-        letter.map_or_else(Harmless::default, |letter| self.says(body, letter, left))
+        letter_in(file, input, has_numbers)
+            .map_or_else(Harmless::default, |letter| self.says(body, letter, left))
     }
 
     /// What a test says about the character in a variable. Stops if no parts are `left`.
@@ -194,16 +230,11 @@ impl Letters<'_> {
         let says = |node| self.says(Place { node, ..test }, letter, left);
         let is_it = |node| {
             let behind = std::iter::successors(Some(node), |&node| match tree.kind(node) {
-                Kind::Borrow { value, .. }
-                | Kind::Cast { value, .. }
-                | Kind::Unary { value, .. } => Some(*value),
+                Kind::Borrow { value, .. } | Kind::Cast { value, .. } => Some(*value),
+                Kind::Unary { op, value } if tree.text(*op) == "*" => Some(*value),
                 _ => None,
             });
             behind.last().and_then(|node| file.names.variable(node)) == Some(letter)
-        };
-        let if_harmless = |is_harmless: bool| match is_harmless {
-            true => Harmless::YES,
-            false => Harmless::default(),
         };
         match tree.kind(test.node) {
             Kind::Block {
@@ -213,23 +244,11 @@ impl Letters<'_> {
             } if body.is_empty() => says(*value),
             Kind::Unary { op, value } if tree.text(*op) == "!" => !says(*value),
             Kind::Binary { op, left, right } => match tree.text(*op) {
-                "&&" => {
-                    let (one, two) = (says(*left), says(*right));
-                    Harmless {
-                        if_yes: one.if_yes || two.if_yes,
-                        if_no: one.if_no && two.if_no,
-                    }
-                }
-                "||" => {
-                    let (one, two) = (says(*left), says(*right));
-                    Harmless {
-                        if_yes: one.if_yes && two.if_yes,
-                        if_no: one.if_no || two.if_no,
-                    }
-                }
+                "&&" => says(*left).and(says(*right)),
+                "||" => !(!says(*left)).and(!says(*right)),
                 op @ ("==" | "!=") => {
                     let is_one = |letter, other| is_it(letter) && self.are_harmless(tree, other);
-                    let same = if_harmless(is_one(*left, *right) || is_one(*right, *left));
+                    let same = Harmless::if_yes(is_one(*left, *right) || is_one(*right, *left));
                     if op == "==" { same } else { !same }
                 }
                 _ => Harmless::default(),
@@ -241,17 +260,15 @@ impl Letters<'_> {
                 ..
             } => match (tree.text(*method), &args[..]) {
                 ("contains", &[arg]) => {
-                    if_harmless(is_it(arg) && self.are_harmless(tree, *receiver))
+                    Harmless::if_yes(is_it(arg) && self.are_harmless(tree, *receiver))
                 }
                 (method, _) => {
-                    if_harmless(library::is_a_kind_of_letter(method) && is_it(*receiver))
+                    let node = *receiver;
+                    Harmless::if_yes(is_it(node) && self.says_so(method, Place { node, ..test }))
                 }
             },
             Kind::Call { callee, args } => match args[..] {
-                [arg] if is_it(arg) => {
-                    let own = self.own(file.names.globals(*callee), left);
-                    own.unwrap_or_default()
-                }
+                [arg] if is_it(arg) => self.called(file, *callee, left),
                 _ => Harmless::default(),
             },
             // `matches!(c, 'a'..='z')`
@@ -264,7 +281,7 @@ impl Letters<'_> {
                                 Kind::Arm { pattern, .. } => self.are_harmless(tree, *pattern),
                                 _ => false,
                             };
-                            if_harmless(is_it(*on) && arms.iter().all(fits))
+                            Harmless::if_yes(is_it(*on) && arms.iter().all(fits))
                         }
                         _ => Harmless::default(),
                     },
@@ -274,20 +291,73 @@ impl Letters<'_> {
             _ => Harmless::default(),
         }
     }
+
+    /// Whether all characters of a text are in what a method gets, as in `name.chars()`. After
+    /// `name.chars().skip(1)` the first one can be anything.
+    fn is_whole(&self, code: Place) -> bool {
+        let tree = &self.project.file(code.file).tree;
+        let mut around = std::iter::successors(Some(code.node), |&code| match tree.kind(code) {
+            Kind::MethodCall { receiver, .. } => Some(*receiver),
+            Kind::Borrow { value, .. } => Some(*value),
+            _ => None,
+        });
+        around.all(|node| match tree.kind(node) {
+            Kind::MethodCall { .. } => gives_all_letters(self.project, Place { node, ..code }),
+            _ => true,
+        })
+    }
 }
 
-/// Whether all characters of a text are in what a method gets, as in `name.chars()`. After
-/// `name.chars().skip(1)` the first one can be anything.
-fn is_whole(tree: &Tree, code: NodeId) -> bool {
-    let mut around = std::iter::successors(Some(code), |&code| match tree.kind(code) {
-        Kind::MethodCall { receiver, .. } => Some(*receiver),
-        Kind::Borrow { value, .. } => Some(*value),
-        _ => None,
-    });
-    around.all(|code| match tree.kind(code) {
-        Kind::MethodCall { method, .. } => library::gives_all_letters(tree.text(*method)),
-        _ => true,
-    })
+/// The variable with the character in the input of a test. In `|(number, letter)|`, that is the
+/// second one. For the `(key, value)` of a map, a test of the value says nothing about the key.
+fn letter_in(file: &File, input: NodeId, has_numbers: bool) -> Option<VariableId> {
+    let tree = &file.tree;
+    let pattern = |node| {
+        let mut inside = tree.inside(node);
+        inside.find_map(|id| match tree.kind(id) {
+            Kind::Pattern { parts, .. } => Some(&parts[..]),
+            _ => None,
+        })
+    };
+    let letter = match (pattern(input), has_numbers) {
+        (None, false) => input,
+        (Some(&[_, letter]), true) if pattern(letter).is_none() => letter,
+        _ => return None,
+    };
+    let mut names = tree.inside(letter);
+    let name = names.find(|&id| matches!(tree.kind(id), Kind::Binding { .. }))?;
+    file.names.variable(name)
+}
+
+/// Whether a method gets each character with its number, as after `name.char_indices()`.
+fn has_numbers(tree: &Tree, code: NodeId) -> bool {
+    let mut code = code;
+    while let Kind::MethodCall {
+        receiver, method, ..
+    } = tree.kind(code)
+    {
+        match tree.text(*method) {
+            "char_indices" | "enumerate" => return true,
+            "by_ref" | "filter" | "inspect" | "peekable" | "rev" | "skip" | "skip_while"
+            | "step_by" | "take" | "take_while" => code = *receiver,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a method gives all characters of a text, as `chars` does. Your own `chars` or
+/// `as_str` can give something else.
+pub fn gives_all_letters(project: &Project, call: Place) -> bool {
+    let tree = &project.file(call.file).tree;
+    let Kind::MethodCall { method, .. } = tree.kind(call.node) else {
+        return false;
+    };
+    let method = tree.text(*method);
+    let calls = project.calls();
+    library::gives_all_letters(method)
+        && !calls.is_added(method)
+        && calls.definitions(project, call).is_empty()
 }
 
 /// Whether there are only letters or digits from one character to another.

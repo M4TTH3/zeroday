@@ -18,10 +18,14 @@ use zeroday_sdk::{Code, Example, Findings, Kind, Literal, Plugin, ProjectCx, wor
 /// mentions private addresses.
 pub struct IncompleteAddressCheck;
 
-const LETS_IN: &str = "Does `function` only trust, describe or pick the private addresses that \
-                       `matched` finds, for example those of a visitor from the same network or of \
-                       this computer? The answer is no if anything in `function` refuses to \
-                       connect to them or to send them a request.";
+const LETS_IN: &str = "Is the check in `matched` fine for what `function` uses it for? It is if \
+                       `function` only trusts, describes or picks the private addresses, for \
+                       example to show one, to choose `http`, or to know that a visitor is in the \
+                       same network. It is also fine if other checks in `function` refuse all the \
+                       other addresses that are not public, or if only addresses from a list are \
+                       allowed. It is not fine if `function` wants to refuse private addresses and \
+                       link-local ones, `0.0.0.0` or IPv6 ones that stand for IPv4 can still get \
+                       through.";
 
 /// Addresses that lead into the own network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

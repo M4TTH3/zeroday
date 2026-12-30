@@ -135,7 +135,7 @@ fn an_issue_has_what_the_model_saw() {
     let issue = &test.scan().issues()[0];
     let evidence = &issue["evidence"];
     let question = evidence["questions"]["fixed_list"].as_str().unwrap();
-    assert!(question.ends_with('?'), "{question}");
+    assert!(question.starts_with("Is every value"), "{question}");
     let request = &test.jev_requests()[0];
     for (name, lines) in evidence["code"].as_object().unwrap() {
         let lines = lines.as_array().unwrap().iter();

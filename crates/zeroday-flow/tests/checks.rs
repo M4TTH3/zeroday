@@ -31,6 +31,13 @@ fn harmless_letters() {
             "f { if p.name.chars().any(|c| !c.is_alphanumeric()) { return; } sqlx::query(&p.name); }",
             "f { if p.name.contains(|c: char| !c.is_alphanumeric()) { return; } sqlx::query(&p.name); }",
             "f { let q = p.name.replace(|c: char| !c.is_alphanumeric(), \"_\"); sqlx::query(&q); }",
+            "f { if p.name.find(|c: char| !c.is_alphanumeric()).is_some() { return; } sqlx::query(&p.name); }",
+            "f { if let Some(at) = p.name.chars().position(|c| !c.is_alphanumeric()) { return; } sqlx::query(&p.name); }",
+            "f { let q: String = p.name.chars().take_while(|c| c.is_alphanumeric()).collect(); sqlx::query(&q); }",
+            "f { for q in p.name.split(|c: char| !c.is_alphanumeric()) { sqlx::query(q); } }",
+            "fn is_fine(c: char) -> bool { c.is_alphanumeric() || c == '_' } f { if !p.name.chars().all(is_fine) { return; } sqlx::query(&p.name); }",
+            "fn is_fine(c: char) -> bool { c == '_' || c.is_alphanumeric() } f { if !p.name.chars().all(|c| is_fine(c)) { return; } sqlx::query(&p.name); }",
+            "f { if !p.name.chars().all(|c| \"abc_\".contains(c)) { return; } sqlx::query(&p.name); }",
         ],
     );
     each_has(
@@ -43,6 +50,9 @@ fn harmless_letters() {
             "f { let mut q = String::new(); for c in p.name.chars() { if c.is_alphanumeric() { x(); } else { q.push(c); } } sqlx::query(&q); }",
             "f { if p.name.chars().all(|c| c.is_alphanumeric()) { sqlx::query(&p.other); } }",
             "f { if p.name.chars().skip(1).all(|c| c.is_alphanumeric()) { sqlx::query(&p.name); } }",
+            // Between `Z` and `a` there are others.
+            "f { if p.name.chars().all(|c| matches!(c, 'A'..='z')) { sqlx::query(&p.name); } }",
+            "f { if !p.name.chars().all(|c| \"abc'\".contains(c)) { return; } sqlx::query(&p.name); }",
         ],
     );
     let code = full(
@@ -138,6 +148,21 @@ fn checks_in_your_own_functions() {
             "fn is_ok(name: &str) -> bool { LETTERS }",
             "let mut n = p.name; if !is_ok(&n) { return Ok(()); } n = p.other; sqlx::query(&n);",
         ),
+        // The name at the end is not the one that it got.
+        (
+            "fn is_ok(mut name: &str) -> bool { name = &name[1..]; LETTERS }",
+            "if !is_ok(&p.name) { return Ok(()); } sqlx::query(&p.name);",
+        ),
+        // It can also say no, or yes, because of something else.
+        (
+            "fn check(name: &str) -> Option<()> { name.get(9)?; if LETTERS { return None; } Some(()) }",
+            "if check(&p.name).is_none() { sqlx::query(&p.name); }",
+        ),
+        (
+            "macro_rules! short { ($n:expr) => { if $n.len() < 9 { return true; } } }
+            fn is_ok(name: &str) -> bool { short!(name); LETTERS }",
+            "if !is_ok(&p.name) { return Ok(()); } sqlx::query(&p.name);",
+        ),
     ];
     for (check, body) in safe {
         each_has(0, &[&with(check, body)]);
@@ -145,4 +170,175 @@ fn checks_in_your_own_functions() {
     for (check, body) in bad {
         each_has(1, &[&with(check, body)]);
     }
+}
+
+/// A test only counts if it is about the text itself, and not about something next to it.
+#[test]
+fn letters_of_something_else() {
+    each_has(
+        0,
+        &[
+            "f { let q: String = p.name.char_indices().filter(|(i, c)| *i > 0 && c.is_alphanumeric()).map(|(_, c)| c).collect(); sqlx::query(&q); }",
+            "f { if p.name.chars().enumerate().all(|(i, c)| c.is_alphanumeric() || c == '_' && i > 0) { sqlx::query(&p.name); } }",
+            "f { if p.name.chars().all(char::is_alphanumeric) { sqlx::query(&p.name); } }",
+            "f { if p.name.chars().all(|c| char::is_alphanumeric(c)) { sqlx::query(&p.name); } }",
+            "fn ok(c: &char) -> bool { matches!(c, 'a'..='z') } f { let q: String = p.name.chars().filter(ok).collect(); sqlx::query(&q); }",
+        ],
+    );
+    each_has(
+        1,
+        &[
+            // The value of a map says nothing about its key.
+            "f { let q: String = p.map.iter().filter(|(k, v)| [\"asc\", \"desc\"].contains(v)).map(|(k, v)| format!(\"{k} {v}\")).collect(); sqlx::query(&q); }",
+            "f { let q: Vec<_> = p.sorts.iter().filter(|Sort { col, dir }| [\"asc\", \"desc\"].contains(dir)).map(|s| s.col).collect(); sqlx::query(&q.join(\",\")); }",
+            "f { let q: String = p.name.chars().zip(p.mask.chars()).filter(|(c, m)| m.is_alphanumeric()).map(|(c, m)| c).collect(); sqlx::query(&q); }",
+            "f { let q: String = p.pairs.iter().enumerate().filter(|(i, (a, b))| [\"x\"].contains(b)).map(|(_, (a, b))| a).collect(); sqlx::query(&q); }",
+            // Your own methods with these names are not about letters.
+            "trait Kind { fn is_numeric(&self) -> bool; } impl Kind for str { fn is_numeric(&self) -> bool { self.starts_with('1') } }
+            f { if p.name.is_numeric() { sqlx::query(&p.name); } }",
+            "struct Column { name: String } impl Column { fn is_numeric(&self) -> bool { true } }
+            f { let q: Vec<_> = p.cols.iter().filter(|c| c.is_numeric()).map(|c| c.name).collect(); sqlx::query(&q[0]); }",
+            "struct Column { name: String } impl Column { fn is_numeric(&self) -> bool { true } }
+            f { let q: Vec<_> = p.cols.iter().filter(Column::is_numeric).map(|c| c.name).collect(); sqlx::query(&q[0]); }",
+        ],
+    );
+}
+
+/// A function can look at something else than what its caller still has, or say yes in a way
+/// that is easy to miss.
+#[test]
+fn checks_that_say_less_than_it_seems() {
+    const LETTERS: &str = "n.chars().all(|c| c.is_alphanumeric())";
+    let is_ok = "f { if is_ok(&p.name) { sqlx::query(&p.name); } }";
+    let problem = "f { if problem(&p.name).is_some() { return; } sqlx::query(&p.name); }";
+    let check = "f { if check(&p.name).is_err() { return; } sqlx::query(&p.name); }";
+    let fails = "f { if check(&p.name).is_err() { sqlx::query(&p.name); } }";
+    let bad = [
+        // Only the function has the new text.
+        (
+            "fn is_ok(mut n: &str) -> bool { n = n.trim_start_matches('/'); LETTERS }",
+            is_ok,
+        ),
+        (
+            "fn is_ok(mut n: String) -> bool { n.truncate(3); LETTERS }",
+            "f { if is_ok(p.name.clone()) { sqlx::query(&p.name); } }",
+        ),
+        // The `?` also gives a `None`.
+        (
+            "fn problem(n: &str) -> Option<String> { let (a, b) = n.split_once('.')?; if LETTERS { None } else { Some(text()) } }",
+            problem,
+        ),
+        (
+            "fn check(n: &str) -> Result<(), E> { ensure!(n.len() > 3, \"x\"); if LETTERS { return Err(E); } Ok(()) }",
+            fails,
+        ),
+        (
+            "fn check(n: &str) -> Result<(), E> { if n.len() > 8 { bail!(\"x\"); } if LETTERS { return Err(E); } Ok(()) }",
+            fails,
+        ),
+        (
+            "fn is_ok(n: &str) -> bool { 'a: { if n.len() > 20 { break 'a true; } LETTERS } }",
+            is_ok,
+        ),
+        (
+            "macro_rules! accept { ($e:expr) => { if $e { return true; } } }
+            fn is_ok(n: &str) -> bool { accept!(n.len() > 20); LETTERS }",
+            is_ok,
+        ),
+        (
+            "fn is_ok(n: &str) -> bool { if_chain! { if let Some(x) = n.get(0); if x == 'a'; then { return true; } } LETTERS }",
+            is_ok,
+        ),
+    ];
+    let safe = [
+        // Here, the caller has the new text too.
+        (
+            "fn is_ok(n: &mut String) -> bool { n.retain(|c| c != '/'); LETTERS }",
+            "f { let mut n = p.name; if is_ok(&mut n) { sqlx::query(&n); } }",
+        ),
+        ("fn problem(n: &str) -> Option<String> { if LETTERS { None } else { Some(text()) } }", problem),
+        (
+            "fn problem(n: &str) -> Option<String> { let first = |x: &str| { x.get(0)?; Some(1) }; first(n); if LETTERS { None } else { Some(text()) } }",
+            problem,
+        ),
+        (
+            "fn check(n: &str) -> Result<(), E> { n.get(0).ok_or(E)?; trace_it!(n); if !LETTERS { return Err(E); } Ok(()) }",
+            check,
+        ),
+        (
+            "macro_rules! need { ($e:expr) => { if !$e { return Err(E); } } }
+            fn check(n: &str) -> Result<(), E> { need!(n.len() > 1); if !LETTERS { return Err(E); } Ok(()) }",
+            check,
+        ),
+    ];
+    for (count, cases) in [(1, &bad[..]), (0, &safe[..])] {
+        for (check, body) in cases {
+            let code = format!("{} {body}", check.replace("LETTERS", LETTERS));
+            each_has(count, &[&code]);
+        }
+    }
+}
+
+/// The same with the answer in a variable.
+#[test]
+fn checks_that_are_used_later() {
+    let is_known = "fn is_known(name: &str) -> bool { [\"a\", \"b\"].contains(&name) }";
+    let with = |code: &str| format!("{is_known} f {{ {code} }}");
+    let safe = [
+        "let ok = is_known(&p.name); if !ok { return; } sqlx::query(&p.name);",
+        "let ok = [\"a\", \"b\"].contains(&p.name); if ok { sqlx::query(&p.name); }",
+        "let is_bad = !is_known(&p.name); if is_bad { return; } sqlx::query(&p.name);",
+        "let is_bad = !is_known(&p.name); let stop = is_bad || x(); if stop { return; } sqlx::query(&p.name);",
+        "let ok = p.name == \"a\"; for _ in 0..9 { if ok { sqlx::query(&p.name); } }",
+    ];
+    let bugs = [
+        "let ok = is_known(&p.name); if ok { x(); } sqlx::query(&p.name);",
+        "let ok = is_known(&p.name); if !ok { sqlx::query(&p.name); }",
+        "let ok = is_known(&p.other); if !ok { return; } sqlx::query(&p.name);",
+        "let ok = is_known(&p.name) || x(); if !ok { return; } sqlx::query(&p.name);",
+        "let mut ok = is_known(&p.name); ok = true; if !ok { return; } sqlx::query(&p.name);",
+        // It is another text after the check.
+        "let mut q = \"a\".to_owned(); let ok = is_known(&q); q = p.name; if !ok { return; } sqlx::query(&q);",
+        "let mut n = String::new(); let q = &mut n; let ok = is_known(q); q.push_str(&p.name); if !ok { return; } sqlx::query(q);",
+        "let q = \"a\"; let ok = is_known(&q); let q = p.name; if !ok { return; } sqlx::query(&q);",
+        "let q = RefCell::new(String::new()); let ok = is_known(&q.borrow()); q.borrow_mut().push_str(&p.name); if !ok { return; } sqlx::query(&q.borrow());",
+    ];
+    for code in safe {
+        assert_eq!(look(&sql(), &full(&with(code))).routes.len(), 0, "{code}");
+    }
+    for code in bugs {
+        assert_eq!(look(&sql(), &full(&with(code))).routes.len(), 1, "{code}");
+    }
+    let input = "fn go(q: &mut String, name: String) { let ok = is_known(q); q.push_str(&name); if !ok { return; } sqlx::query(q); }
+        f { go(&mut String::new(), p.name); }";
+    let code = full(&format!("{is_known} {input}"));
+    assert_eq!(look(&sql(), &code).routes.len(), 1);
+}
+
+/// These have the names of well known ones, but they can do anything.
+#[test]
+fn your_own_functions_about_letters() {
+    let own = |code: &str| {
+        let with = format!("struct P {{ name: String, other: String }} {code}");
+        each_has(1, &[&with]);
+    };
+    for name in ["is_digit", "is_ascii_alphanumeric"] {
+        let test = format!("fn {name}(c: char) -> bool {{ c.is_ascii_digit() || c == ';' }}");
+        for given in [name.to_owned(), format!("|c| {name}(c)")] {
+            own(&format!(
+                "{test} f {{ if p.name.chars().all({given}) {{ sqlx::query(&p.name); }} }}"
+            ));
+        }
+    }
+    own("trait Look { fn is_numeric(&self) -> bool; }
+        impl Look for str { fn is_numeric(&self) -> bool { self.len() > 1 } }
+        f { if p.name.is_numeric() { sqlx::query(&p.name); } }");
+    for (name, ty) in [("chars", "Chars"), ("as_str", "&str")] {
+        own(&format!(
+            "impl P {{ fn {name}(&self) -> {ty} {{ self.other.{name}() }} }}
+            f {{ if p.{name}().all(|c| c.is_alphanumeric()) {{ sqlx::query(&p.name); }} }}"
+        ));
+    }
+    // This is about the opposite of each byte.
+    own("f { if p.name.bytes().all(|b| (!b).is_ascii_digit()) { sqlx::query(&p.name); } }");
 }

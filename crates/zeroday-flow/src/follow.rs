@@ -299,8 +299,14 @@ pub fn follow<'a>(
 
 /// See [`Summary::checks`]. `known` is what is known at the start of each block.
 fn checks(graph: &Graph, known: &[Option<Fact>]) -> Checks {
+    /// Who calls this has all of them too. So if each function asks two others, there are
+    /// twice as many at each level. Without the others, there are only more routes.
+    const MAX: usize = 200;
+    /// How long a field such as `.address.city` can be.
+    const MAX_LENGTH: usize = 200;
+
     let inputs = graph.steps().filter_map(|(_, step)| match step.action {
-        Action::Input(var, number) => Some((var, number)),
+        Action::Input(var, number) if !graph.var(var).is_own_copy => Some((var, number)),
         _ => None,
     });
     let inputs: HashMap<Var, usize> = inputs.collect();
@@ -311,16 +317,16 @@ fn checks(graph: &Graph, known: &[Option<Fact>]) -> Checks {
             let safe = fact.safe.iter().filter_map(|(var, path)| {
                 let start = path.find(' ').unwrap_or(path.len());
                 let field = path[start..].trim_start();
-                Some((answer, *inputs.get(var)?, field.to_owned()))
+                let number = *inputs.get(var)?;
+                (field.len() <= MAX_LENGTH).then(|| (answer, number, field.to_owned()))
             });
             safe.collect::<Checks>()
         });
         let all = safe.reduce(|all, other| all.intersection(&other).cloned().collect());
         all.unwrap_or_default()
     };
-    let mut checks = safe_after(true);
-    checks.extend(safe_after(false));
-    checks
+    let all = [true, false].into_iter().flat_map(safe_after);
+    all.take(MAX).collect()
 }
 
 /// See [`Follower::steps_of_calls`].
@@ -1321,7 +1327,10 @@ impl<'a> Follower<'a> {
         let mut value = value;
         while let Value::In(var, ..) = value
             && let Some(step) = self.graph.var(var).call
-            && library::gives_all_letters(self.name_of(step))
+            && letters::gives_all_letters(
+                self.sites.project,
+                self.place(self.graph.step(step).node),
+            )
             && let Action::Call(call) = &self.graph.step(step).action
             && let Some(&text) = call.args.first()
         {

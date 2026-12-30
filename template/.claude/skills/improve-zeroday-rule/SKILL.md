@@ -70,7 +70,7 @@ SqlInjection
 
 To change more, such as the question, copy its file from `SRC/crates/zeroday/src/rules` to `zeroday/src/rules`, add it to `mod.rs` there, and use the copy in `zeroday/src/main.rs`. In the copy, write `zeroday::sdk` instead of `zeroday_sdk` and `zeroday::check` instead of `crate::check`. Keep the ID, so that old issues and comments still fit.
 
-These can hide real bugs, so ask the user before you do one of them: remove an example of a bug, change `limits`, return `Trust::Trusted`, add `.cleaned_by(..)`, `.trusted_check(..)` or `.only_passes(..)`, use `.fast()`, `.unknown_is_clean()` or `.without_library_data()`, take away a source or a sink, or leave out files. Say what the rule no longer finds.
+These can hide real bugs, so ask the user before you do one of them: remove an example of a bug, change `limits`, return `Trust::Trusted`, add `.cleaned_by(..)`, `.trusted_check(..)`, `.only_passes(..)` or `.safe_letters(..)`, use `.fast()`, `.unknown_is_clean()` or `.without_library_data()`, take away a source or a sink, or leave out files. Say what the rule no longer finds.
 
 ## 4. See if it is better
 

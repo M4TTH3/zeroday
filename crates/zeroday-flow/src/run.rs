@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Calls, Guess, Kind, NodeId, Place, Project};
+use zeroday_ast::{Calls, Guess, Kind, NodeId, Place, Project, Tree};
 
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
@@ -111,7 +111,8 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     if sources.is_empty() {
         return outcome;
     }
-    let mut work = Work::new(project, &matcher, &sources, is_wanted);
+    let ends = functions_with_a_sink(project, &matcher);
+    let mut work = Work::new(project, &matcher, &sources, Some(&ends), is_wanted);
     let mut ways = Ways::new(options.every_way, MAX_ROUTES);
     work.read_all(&mut ways, &HashSet::new());
     let mut ways = ways.sorted();
@@ -157,7 +158,9 @@ fn made_from_requests(
     if makers.is_empty() {
         return HashMap::new();
     }
-    let mut work = Work::new(project, matcher, &makers, |place| used.contains(place));
+    let mut work = Work::new(project, matcher, &makers, None, |place| {
+        used.contains(place)
+    });
     work.read_all(&mut Ways::new(false, 0), &makers);
     let made = work.functions.iter().zip(&work.summaries);
     let made = made.filter(|(function, _)| makers.contains(&function.place));
@@ -187,13 +190,29 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
             }
             _ => matcher.is_picked_source(place(*node)),
         };
-        let functions = file.tree.nodes().filter(is_source).filter_map(move |node| {
-            let mut around = file.tree.around(node);
-            around.find(|&id| matches!(file.tree.kind(id), Kind::Function { .. }))
-        });
+        let functions = file.tree.nodes().filter(is_source);
+        let functions = functions.filter_map(move |node| function_around(&file.tree, node));
         functions.map(place)
     });
     found.collect()
+}
+
+/// The functions with something that can be a sink.
+fn functions_with_a_sink(project: &Project, matcher: &Matcher) -> HashSet<Place> {
+    let files: Vec<_> = project.files().collect();
+    let found = files.par_iter().flat_map_iter(|&(id, file)| {
+        let place = move |node| Place { file: id, node };
+        let nodes = file.tree.nodes();
+        let sinks = nodes.filter(move |&node| matcher.may_be_sink(project, place(node)));
+        let functions = sinks.filter_map(move |node| function_around(&file.tree, node));
+        functions.map(place)
+    });
+    found.collect()
+}
+
+fn function_around(tree: &Tree, node: NodeId) -> Option<NodeId> {
+    let mut around = tree.around(node);
+    around.find(|&id| matches!(tree.kind(id), Kind::Function { .. }))
 }
 
 /// See [`Outcome::short_names`].
@@ -363,27 +382,37 @@ impl Known {
 /// The functions that matter, in groups that call each other. A group comes after
 /// those it calls.
 ///
-/// A function matters if it has a source, or can get untrusted data from
-/// something it calls. So does everything that those functions call. The ones that
-/// are not wanted are left out.
+/// A function matters if a source and a sink are in it, or in something it calls. So does
+/// everything that those functions call. The ones that are not wanted are left out.
 fn functions_that_matter(
     calls: &Calls,
     can_guess: &(impl Fn(Place) -> Guess + Copy),
     sources: &HashSet<Place>,
+    sinks: Option<&HashSet<Place>>,
     is_wanted: impl Fn(&Place) -> bool,
 ) -> Vec<Vec<Place>> {
     let mut order = calls.in_order(can_guess);
     order.iter_mut().for_each(|group| group.retain(&is_wanted));
     order.retain(|group| !group.is_empty());
-    let mut needed: HashSet<Place> = sources.clone();
-    for group in &order {
-        let targets = group.iter();
-        let mut targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
-        let gets_data = group.iter().any(|place| sources.contains(place))
-            || targets.any(|call| call.functions.iter().any(|to| needed.contains(to)));
-        if gets_data {
-            needed.extend(group);
+    // Those that lead to one of `ends`.
+    let leads_to = |ends: &HashSet<Place>| {
+        let mut found = ends.clone();
+        for group in &order {
+            let targets = group.iter();
+            let mut targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
+            let is_it = group.iter().any(|place| ends.contains(place))
+                || targets.any(|call| call.functions.iter().any(|to| found.contains(to)));
+            if is_it {
+                found.extend(group);
+            }
         }
+        found
+    };
+    let mut needed = leads_to(sources);
+    // Without a sink in it or below it, a function only matters to those that call it.
+    if let Some(sinks) = sinks {
+        let harmful = leads_to(sinks);
+        needed.retain(|place| harmful.contains(place));
     }
     for group in order.iter().rev() {
         if group.iter().any(|place| needed.contains(place)) {
@@ -402,11 +431,12 @@ impl<'a> Work<'a> {
         project: &'a Project,
         matcher: &'a Matcher<'a>,
         sources: &HashSet<Place>,
+        sinks: Option<&HashSet<Place>>,
         is_wanted: impl Fn(&Place) -> bool,
     ) -> Self {
         let calls = project.calls();
         let can_guess = |call: Place| foreign::guess(project, call);
-        let groups = functions_that_matter(calls, &can_guess, sources, is_wanted);
+        let groups = functions_that_matter(calls, &can_guess, sources, sinks, is_wanted);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();
         let mut functions: Vec<Job> = Vec::new();

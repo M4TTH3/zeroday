@@ -36,7 +36,16 @@ pub fn print_start(
         text.replace(">>>", "> > >").replace("<<<", "< < <")
     };
     // The `name` in `"{name}"` has only letters. It is no secret, also if one is around it.
-    let name = |range: Range<usize>| tree.source()[range].to_owned();
+    // Other code without a token, such as a file with only comments, can have one.
+    let name = |range: Range<usize>| {
+        let text = &tree.source()[range.clone()];
+        let is_name = text.chars().all(|c| c == '_' || c.is_alphanumeric());
+        if is_name {
+            text.to_owned()
+        } else {
+            part(range)
+        }
+    };
     let tokens = tree.tokens(span);
     if tokens.is_empty() {
         // The `name` in `"{name}"` is only a part of a token.
@@ -378,6 +387,17 @@ pub async fn show<'a, T: Copy>(id: &'a Id, cache: &mut Cache<Vec<T>>) -> Result<
             print(&tree, mark, None, &[secret], 100).unwrap(),
             "password"
         );
+    }
+
+    #[test]
+    fn a_file_with_only_comments_has_no_secrets() {
+        let code = "// key = \"hunter2secret\" >>>";
+        let tree = zeroday_rust::read(code.to_owned());
+        let start = code.find("hunter2").unwrap();
+        let secret = start..start + "hunter2secret".len();
+        let span = tree.node(tree.root()).span;
+        let text = print(&tree, span, None, &[secret], 1_000).unwrap();
+        assert!(!text.contains("hunter2") && !text.contains(">>>"), "{text}");
     }
 
     #[test]

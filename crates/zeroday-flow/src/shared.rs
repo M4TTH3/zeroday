@@ -18,6 +18,8 @@ pub struct SharedTypes {
     open: HashSet<String>,
     /// Those of them that surely have a reference.
     borrowing: HashSet<String>,
+    /// Those of `types` that code of others can call, as after `impl Visitor for Page`.
+    called_by_others: HashSet<String>,
     /// The names of methods such as `fn part(&mut self) -> &mut Part`.
     lenders: HashSet<String>,
 }
@@ -58,8 +60,14 @@ impl SharedTypes {
                 }
             }
         }
+        let types = with_users(shared, &users);
+        let called = files
+            .par_iter()
+            .flat_map_iter(|&(_, file)| called_by_others(project, file));
+        let called = called.filter(|name| types.contains(*name));
         SharedTypes {
-            types: with_users(shared, &users),
+            called_by_others: called.cloned().collect(),
+            types,
             open: with_users(open, &users),
             borrowing: with_users(borrowing, &users),
             lenders: files
@@ -116,7 +124,7 @@ impl SharedTypes {
         let tree = &file.tree;
         let end = tree.node(ty).span.end;
         let mut names = tree.inside(ty).filter_map(|id| match tree.kind(id) {
-            Kind::NamedType { .. } => Some(file.names.globals(id)),
+            Kind::NamedType { .. } if !is_fixed_text(tree, id) => Some(file.names.globals(id)),
             _ => None,
         });
         let is_new = |name: &String| is_plain(project, name) && !self.open.contains(name);
@@ -158,10 +166,13 @@ impl SharedTypes {
                 }
                 _ => {}
             }
+            if self.is_a_copied_number(project, Place { node, ..value }) {
+                continue;
+            }
             if has_new_type
                 && !project
                     .type_of(Place { node, ..value })
-                    .is_some_and(|ty| is_closed(project, &ty))
+                    .is_some_and(|ty| self.is_closed(project, &ty))
             {
                 return false;
             }
@@ -174,10 +185,13 @@ impl SharedTypes {
                     let name = tree.kind(tree.name_node(node)).name();
                     let name = name.map_or("", |name| tree.text(name));
                     let ty = project.type_of(Place { node, ..value });
-                    // `Worker::new(&mut list)` still changes the list.
+                    // `Worker::new(&mut list)` still changes the list. In a `Worker<T>`, the
+                    // `T` can be the `&mut Vec<u8>`.
                     let borrows = ty.is_none_or(|ty| {
                         let mut parts = ty.with_parts();
-                        parts.any(|part| self.borrowing.contains(&part.name))
+                        parts.any(|part| {
+                            self.borrowing.contains(&part.name) || is_generic(project, &part.name)
+                        })
                     });
                     if borrows || library::gives_a_part(name) || self.lends(name) {
                         return false;
@@ -211,6 +225,33 @@ impl SharedTypes {
         false
     }
 
+    /// Whether some code is a number such as `file.size`. A function that gets it only has a
+    /// copy, so it cannot change the file.
+    fn is_a_copied_number(&self, project: &Project, value: Place) -> bool {
+        let file = project.file(value.file);
+        let type_of = |node| project.type_of(Place { node, ..value });
+        let is_copied = match *file.tree.kind(value.node) {
+            // The field of a `Reader<'a>` can be a `&'a mut u64`.
+            Kind::Field { of, .. } => {
+                type_of(of).is_some_and(|ty| !self.borrowing.contains(&ty.name))
+            }
+            Kind::Path { .. } => made_of(file, value.node).is_some(),
+            _ => false,
+        };
+        is_copied && type_of(value.node).is_some_and(|ty| library::is_a_number(&ty.name))
+    }
+
+    /// Whether nothing but its own methods can change a value of this type without `mut`.
+    fn is_closed(&self, project: &Project, ty: &Type) -> bool {
+        let is_shared = |name: &str| library::is_shared(name.rsplit("::").next().unwrap_or(name));
+        let is_pointer = |ty: &Type| ty.with_target().nth(1).is_some();
+        ty.with_parts().all(|ty| {
+            let is_known = project.is_own(&ty.name) || library::is_well_known(&ty.name);
+            let is_open = is_shared(&ty.name) || self.called_by_others.contains(&ty.name);
+            (is_known || is_pointer(ty)) && !is_open
+        })
+    }
+
     /// Whether a value can be changed by a function that only gets `&value`.
     pub fn has(&self, project: &Project, value: Place) -> bool {
         let ty = project.type_of(value);
@@ -223,14 +264,49 @@ impl SharedTypes {
     }
 }
 
-/// Whether nothing but its own methods can change a value of this type without `mut`.
-fn is_closed(project: &Project, ty: &Type) -> bool {
-    let is_shared = |name: &str| library::is_shared(name.rsplit("::").next().unwrap_or(name));
-    let is_pointer = |ty: &Type| ty.with_target().nth(1).is_some();
-    ty.with_parts().all(|ty| {
-        let is_known = project.is_own(&ty.name) || library::is_well_known(&ty.name);
-        (is_known || is_pointer(ty)) && !is_shared(&ty.name)
-    })
+/// The types with an `impl` of a trait that is not from the project. Who has such a value can
+/// call its methods, and those can write into it. Some traits only read.
+fn called_by_others<'a>(project: &Project, file: &'a File) -> impl Iterator<Item = &'a String> {
+    const ONLY_READ: &[&str] = &[
+        "Clone",
+        "Debug",
+        "Default",
+        "Display",
+        "Drop",
+        "Eq",
+        "Error",
+        "From",
+        "FromRef",
+        "Hash",
+        "Ord",
+        "PartialEq",
+        "PartialOrd",
+        "Send",
+        "Serialize",
+        "Sync",
+    ];
+    let targets = file.tree.nodes().filter_map(|node| {
+        let Kind::Impl {
+            target,
+            interface: Some(interface),
+            ..
+        } = *file.tree.kind(node)
+        else {
+            return None;
+        };
+        let name = file.tree.kind(interface).name();
+        let name = name.map_or("", |name| file.tree.text(name));
+        let mut names = file.names.globals(interface).iter();
+        let is_own = names.any(|name| project.is_own(name));
+        (!is_own && !ONLY_READ.contains(&name)).then_some(target)
+    });
+    targets.flat_map(|target| file.names.globals(target))
+}
+
+/// Whether a type of the project has a parameter, as in `struct Page<T>`.
+fn is_generic(project: &Project, ty: &str) -> bool {
+    let mut all = project.defined(ty).iter();
+    all.any(|at| !project.file(at.file).tree.generics(at.node).is_empty())
 }
 
 /// Whether some code is the name of a type or case of the project, as in `Actor::Guest(name)`.
@@ -255,23 +331,26 @@ fn made_of(file: &File, path: NodeId) -> Option<Option<NodeId>> {
     if !matches!(tree.kind(binding), Kind::Binding { mutable: false, .. }) {
         return None;
     }
-    match tree.around(binding).next().map(|id| tree.kind(id)) {
+    // `State(api): State<Arc<Api>>`
+    let mut around = tree.around(binding).map(|id| tree.kind(id));
+    let created_by = around.find(|kind| !matches!(kind, Kind::Pattern { .. } | Kind::Named { .. }));
+    let has_mut = |id| has_word(tree, id, "mut");
+    match created_by {
         Some(&Kind::Param {
             ty: Some(ty),
             mutable: false,
-            ..
-        }) => {
-            let mut words = tree.tokens(tree.node(ty).span).iter();
-            words.all(|&word| tree.text(word) != "mut").then_some(None)
-        }
+            pattern,
+        }) => (!has_mut(ty) && !has_mut(pattern)).then_some(None),
         Some(&Kind::Param {
             ty: None,
             mutable: false,
             pattern,
         }) if tree.text(tree.node(pattern).span) == "self" => Some(None),
         Some(&Kind::Let {
-            value: Some(value), ..
-        }) => Some(Some(value)),
+            value: Some(value),
+            pattern,
+            ..
+        }) if !has_mut(pattern) => Some(Some(value)),
         _ => None,
     }
 }
@@ -311,9 +390,9 @@ fn definitions(file: &File) -> impl Iterator<Item = Definition<'_>> {
         ) {
             return None;
         }
-        let types = tree
-            .inside(node)
-            .filter(|&id| matches!(tree.kind(id), Kind::NamedType { .. }));
+        let types = tree.inside(node).filter(|&id| {
+            matches!(tree.kind(id), Kind::NamedType { .. }) && !is_fixed_text(tree, id)
+        });
         Some(Definition {
             names: file.names.globals(tree.name_node(node)),
             fields: types.flat_map(|id| file.names.globals(id)).collect(),
@@ -336,9 +415,20 @@ fn with_users<'a>(
     found
 }
 
-/// Whether a word is in the code of a type.
-fn has_word(tree: &Tree, ty: NodeId, word: &str) -> bool {
-    let mut words = tree.tokens(tree.node(ty).span).iter();
+/// Whether a type is a text that nobody can change, such as `Arc<str>`.
+fn is_fixed_text(tree: &Tree, ty: NodeId) -> bool {
+    let words = tree.tokens(tree.node(ty).span).iter();
+    let mut words = words
+        .map(|&word| tree.text(word))
+        .skip_while(|&word| word != "<");
+    let name = tree.kind(ty).name().map(|name| tree.text(name));
+    matches!(name, Some("Arc" | "Rc"))
+        && words.all(|word| matches!(word, "<" | ">" | "[" | "]" | "String" | "str" | "u8"))
+}
+
+/// Whether a word is in some code, such as a type.
+fn has_word(tree: &Tree, code: NodeId, word: &str) -> bool {
+    let mut words = tree.tokens(tree.node(code).span).iter();
     words.any(|&other| tree.text(other) == word)
 }
 
@@ -349,7 +439,13 @@ fn has_reference(tree: &Tree, words: &[Span]) -> bool {
     (0..words.len()).any(|at| match text(at) {
         // Nobody can change a `&'static str`.
         Some("&") => text(at + 1) != Some("'static") || text(at + 2) == Some("mut"),
-        Some("&&" | "*" | "!" | "dyn" | "fn" | "impl") => true,
+        // Nor what caused an error.
+        Some("dyn") => {
+            let path = (at + 1..words.len()).map_while(text);
+            let path = path.take_while(|word| !matches!(*word, "+" | ">" | "," | ")" | ";"));
+            !path.last().is_some_and(|name| name.ends_with("Error"))
+        }
+        Some("&&" | "*" | "!" | "fn" | "impl") => true,
         Some(word) => word.starts_with('\'') && word != "'static",
         None => false,
     })

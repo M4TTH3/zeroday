@@ -183,7 +183,28 @@ fn a_short_file_cannot_take_forever() {
         let calls = "p.name.chars().all(g0); ".repeat(300);
         format!("{f} {{ {calls} }} {steps} fn g100(c: char) -> bool {{ c == 'a' }}")
     };
+    let checks = {
+        let steps = numbered(100, &|n| {
+            let next = format!("g{}", n + 1);
+            format!("fn g{n}(x: &P) -> bool {{ {next}(&x.a) && {next}(&x.b) }} ")
+        });
+        format!("{f} {{ if g0(&p) {{ x(); }} }} {steps} fn g100(x: &P) -> bool {{ x.n == \"a\" }}")
+    };
+    let generics = {
+        let names = numbered(5000, &|n| format!("T{n}, "));
+        let calls = "u.go(); ".repeat(5000);
+        format!(
+            "fn f<{names}U: W>(Query(p): Query<P>, u: U) {{ {calls} }} trait W {{ fn go(&self); }}"
+        )
+    };
+    let names = format!(
+        "{f} {{ let q = p.name; sqlx::query(&format!(\"{}\")); }}",
+        "{q}".repeat(100_000)
+    );
     for (code, is_noted) in [
+        (checks, false),
+        (generics, false),
+        (names, false),
         (nested, true),
         (chain, true),
         (inputs, false),

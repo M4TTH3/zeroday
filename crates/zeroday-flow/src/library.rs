@@ -279,8 +279,8 @@ pub fn gives_a_number(method: &str) -> bool {
     ty.is_some_and(|ty| cannot_hold_text(ty) && ty.starts_with(|c: char| c.is_ascii_lowercase()))
 }
 
-/// Whether a name in [`function`] is only known from servers and a few libraries. Your own
-/// method can well have the same one.
+/// Whether we only know a name from servers and a few libraries. Your own method can well have
+/// the same one.
 pub fn is_a_name_of_servers(method: &str) -> bool {
     matches!(
         method,
@@ -292,6 +292,99 @@ pub fn is_a_name_of_servers(method: &str) -> bool {
             | "serve_connection_with_upgrades"
             | "service_fn"
     )
+}
+
+/// Words in the names of methods that are in the standard library.
+const COMMON_WORDS: &[&str] = &[
+    "and",
+    "array",
+    "as",
+    "ascii",
+    "at",
+    "back",
+    "borrow",
+    "by",
+    "bytes",
+    "case",
+    "char",
+    "chars",
+    "chunk",
+    "chunks",
+    "default",
+    "else",
+    "end",
+    "eq",
+    "err",
+    "exact",
+    "first",
+    "for",
+    "from",
+    "front",
+    "get",
+    "if",
+    "in",
+    "inclusive",
+    "init",
+    "inner",
+    "insert",
+    "into",
+    "key",
+    "last",
+    "line",
+    "lock",
+    "lossy",
+    "lowercase",
+    "make",
+    "map",
+    "matches",
+    "mut",
+    "next",
+    "of",
+    "ok",
+    "or",
+    "path",
+    "pop",
+    "prefix",
+    "push",
+    "query",
+    "raw",
+    "read",
+    "ref",
+    "remove",
+    "replace",
+    "rsplit",
+    "slice",
+    "split",
+    "start",
+    "str",
+    "string",
+    "strip",
+    "suffix",
+    "swap",
+    "take",
+    "to",
+    "trim",
+    "unchecked",
+    "until",
+    "unwrap",
+    "uppercase",
+    "utf8",
+    "value",
+    "values",
+    "whitespace",
+    "with",
+    "write",
+];
+
+/// Whether a library can well have a method with this long name too. That is so for one that
+/// gives the same value in another form, such as `to_snake_case`, and for one with only common
+/// words, such as `read_to_string`.
+pub fn can_be_of_others(method: &str) -> bool {
+    let is_another_form = ["as_", "from_", "get_or_", "into_", "to_", "try_"];
+    let is_another_form = is_another_form
+        .iter()
+        .any(|start| method.starts_with(start));
+    is_another_form || method.split('_').all(|word| COMMON_WORDS.contains(&word))
 }
 
 /// Whether a function keeps its last argument, and gives back what was there before. That is
@@ -349,6 +442,11 @@ pub fn has_many_meanings(method: &str) -> bool {
     )
 }
 
+/// Whether a method finds something by its key, and does not give back the key.
+pub fn looks_up(method: &str) -> bool {
+    matches!(method, "get" | "get_mut" | "remove")
+}
+
 /// Whether a method is not the one of the standard library, because of what it
 /// gets. There `count` gets nothing and `filter` gets a closure, so
 /// `query.count("id").filter(name)` has other ones.
@@ -379,16 +477,22 @@ fn is_data(file: &File, arg: NodeId) -> bool {
     }
 }
 
+/// Modules with the functions of `std::fs`.
+const FILES: &[&str] = &[
+    "async_fs",
+    "async_std::fs",
+    "fs_err",
+    "fs_err::tokio",
+    "smol::fs",
+    "std::fs",
+    "tokio::fs",
+];
+
 /// Whether a function gets a path and gives back something else, such as `std::fs::read`.
 pub fn only_uses_a_path(function: &str) -> bool {
     let (owner, name) = function.rsplit_once("::").unwrap_or_default();
     let (package, ty) = owner.rsplit_once("::").unwrap_or_default();
-    let is_files = |owner: &str| {
-        matches!(
-            owner,
-            "async_std::fs" | "fs_err" | "fs_err::tokio" | "std::fs" | "tokio::fs"
-        )
-    };
+    let is_files = |owner: &str| FILES.contains(&owner);
     match ty {
         "File" => is_files(package),
         // `read_dir` gives longer paths.
@@ -1278,15 +1382,7 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "path",
-        owners: &[
-            "async_fs",
-            "async_std::fs",
-            "fs_err",
-            "fs_err::tokio",
-            "smol::fs",
-            "std::fs",
-            "tokio::fs",
-        ],
+        owners: FILES,
         names: &[
             "exists",
             "metadata",
@@ -1302,15 +1398,7 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "path-write",
-        owners: &[
-            "async_fs",
-            "async_std::fs",
-            "fs_err",
-            "fs_err::tokio",
-            "smol::fs",
-            "std::fs",
-            "tokio::fs",
-        ],
+        owners: FILES,
         names: &[
             "create_dir",
             "create_dir_all",
@@ -1325,30 +1413,14 @@ pub const SINKS: &[Sinks] = &[
     },
     Sinks {
         kind: "path",
-        owners: &[
-            "async_fs",
-            "async_std::fs",
-            "fs_err",
-            "fs_err::tokio",
-            "smol::fs",
-            "std::fs",
-            "tokio::fs",
-        ],
+        owners: FILES,
         names: &["copy"],
         args: &[0],
         used_by: &[],
     },
     Sinks {
         kind: "path-write",
-        owners: &[
-            "async_fs",
-            "async_std::fs",
-            "fs_err",
-            "fs_err::tokio",
-            "smol::fs",
-            "std::fs",
-            "tokio::fs",
-        ],
+        owners: FILES,
         names: &["copy"],
         args: &[1],
         used_by: &[],
@@ -3191,8 +3263,34 @@ pub fn is_of_a_hash(name: &str) -> bool {
             ("openssl", Some("hash" | "sha")) | ("ring", Some("digest" | "hmac"))
         );
     // `rustc_hash::FxHashMap` holds anything.
-    let is_container = |part: &str| part.ends_with("Map") || part.ends_with("Set");
+    // So does the `GenericArray` that these libraries pass on.
+    let is_container = |part: &str| {
+        part.ends_with("Map") || part.ends_with("Set") || matches!(part, "array" | "generic_array")
+    };
     is_one && !name.split("::").any(is_container)
+}
+
+/// Whether a function writes anything as letters and digits, so that it cannot be a part of a
+/// path or a command. Base64 also has `+`, `/` and `=`.
+pub fn writes_letters(function: &str) -> bool {
+    matches!(
+        function,
+        "base64::encode"
+            | "const_hex::encode"
+            | "const_hex::encode_prefixed"
+            | "const_hex::encode_upper"
+            | "faster_hex::hex_string"
+            | "hex::encode"
+            | "hex::encode_upper"
+    )
+}
+
+/// The same for the `encode` of something such as `BASE64_STANDARD`.
+pub fn is_an_encoding(name: &str) -> bool {
+    let is_constant = |last: &str| !last.contains(|c: char| c.is_ascii_lowercase());
+    let library = name.split("::").next();
+    matches!(library, Some("base64" | "data_encoding"))
+        && name.rsplit("::").next().is_some_and(is_constant)
 }
 
 /// Libraries that make hashes.
@@ -3222,6 +3320,28 @@ const HASHES: &[&str] = &[
     "twox_hash",
     "xxhash_rust",
 ];
+
+/// Whether a type is one of the numbers of the language, or a `bool`.
+pub fn is_a_number(ty: &str) -> bool {
+    matches!(
+        ty,
+        "bool"
+            | "f32"
+            | "f64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
 
 /// Whether this number can also be a letter, so that a list of them is text.
 pub fn is_letter(ty: &str) -> bool {
@@ -3289,7 +3409,14 @@ mod tests {
             assert!(sinks.names.is_sorted(), "{:?}", sinks.names);
             assert!(sinks.owners.is_sorted(), "{:?}", sinks.owners);
         }
-        for list in [FRAMEWORKS, REQUESTS, OFTEN_OWN, ONLY_THERE, BUILDERS] {
+        for list in [
+            FRAMEWORKS,
+            REQUESTS,
+            OFTEN_OWN,
+            ONLY_THERE,
+            BUILDERS,
+            COMMON_WORDS,
+        ] {
             assert!(list.is_sorted(), "{list:?}");
         }
     }

@@ -27,10 +27,11 @@ const MESSAGE: &str = "this parser calls itself while it reads its input, and no
 
 const LIMITED: &str = "Does `function` limit how many levels deep `matched` can go, for example \
                        with a counter that it compares with a maximum before it calls itself \
-                       again? A limit on the length of the input, or on how many items a list \
-                       has, does not count. Neither does a counter that starts again at 0 on \
-                       the way, or one that stands for something else, such as which operator \
-                       comes first.";
+                       again, with a budget that gets smaller, with a flag that only allows one \
+                       level, or with a very short input? A large limit on the length of the \
+                       input, or one on how many items a list has, does not count. Neither does a \
+                       counter that starts again at 0 on the way, or one that stands for something \
+                       else, such as which operator comes first.";
 
 /// The last word in the name of a type that gives its input piece by piece.
 const READERS: &[&str] = &[

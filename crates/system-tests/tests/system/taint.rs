@@ -189,6 +189,35 @@ fn trusted_check_with_question_mark() {
 }
 
 #[test]
+fn checks_in_own_functions() {
+    check("checks_in_own_functions");
+}
+
+#[test]
+fn harmless_letters() {
+    check("harmless_letters");
+    // A strict scan does not believe the rules that letters do no harm.
+    let strict = case("harmless_letters", BUILT_IN);
+    let strict = strict.scan_with(&["--strict"]);
+    assert_eq!(strict.issues().len(), 5);
+}
+
+#[test]
+fn names_from_a_hash() {
+    check("names_from_a_hash");
+}
+
+#[test]
+fn own_object_stays_the_same() {
+    check("own_object_stays_the_same");
+}
+
+#[test]
+fn pairs_keep_their_parts() {
+    check("pairs_keep_their_parts");
+}
+
+#[test]
 fn strict_shows_hidden_reports() {
     let test = case("trusted_check_ends_with_the_if", "sql-check");
     let (usual, strict) = (test.scan().issues(), test.scan_with(&["--strict"]));

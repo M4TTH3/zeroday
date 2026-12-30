@@ -58,6 +58,8 @@ fn own_methods_with_rare_names() {
         // Others can have one of these.
         &with("load", "log(id); S::new()"),
         &with("load_page", "log(id); S::new()"),
+        &with("read_to_string", "log(id); S::new()"),
+        &with("to_snake_case", "log(id); S::new()"),
     ]);
     // Here others can have it too, because the trait is theirs.
     let foreign = "struct Pages; impl other::Load for Pages { fn load_page_by_id(&self, id: &str) -> S { S::new() } }

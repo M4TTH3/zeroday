@@ -9,9 +9,13 @@ use zeroday_sdk::{
 /// column, allow only names from a fixed list.
 pub struct SqlInjection;
 
-const FIXED_LIST: &str = "Is every value that is placed inside the SQL string either a constant \
-                          written in the code or checked against a fixed list of allowed values \
-                          that stops the function when the value is not in the list?";
+const FIXED_LIST: &str = "Is every value that is placed inside the SQL string safe there? Each of \
+                          these is enough: it is a constant written in the code, the function \
+                          stops if it is not in a list of allowed values or of names from the \
+                          database, it is a number, a hash, hex or base64, the function stops for \
+                          all but harmless letters, or it stands in quotes and every such quote in \
+                          it was doubled. To escape a value that stands without quotes, to remove \
+                          a few words, or to check another variable is not enough.";
 
 impl Plugin for SqlInjection {
     fn id(&self) -> &'static str {

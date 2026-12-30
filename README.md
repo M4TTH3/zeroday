@@ -93,7 +93,7 @@ For the small AI model, set a key from [OpenRouter](https://openrouter.ai) as `Z
 zeroday scan path/to/repo --out zeroday-out
 ```
 
-This runs the built in rules. They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives. The next release has [five more](docs/rules.md#the-built-in-rules).
+This runs the built in rules. They look for SQL injection, path traversal, command injection, request forgery and unsafe paths in archives. The next release has [seven more](docs/rules.md#the-built-in-rules).
 
 ## Add your own rules
 

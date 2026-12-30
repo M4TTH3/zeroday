@@ -10,6 +10,18 @@ pub fn can_be_own(project: &Project, call: Place) -> bool {
     guess(project, call) != Guess::Nothing
 }
 
+/// Whether a method is one of another package, and not one that the project added.
+pub fn is_of_others(project: &Project, call: Place) -> bool {
+    let Kind::MethodCall { receiver, .. } = project.file(call.file).tree.kind(call.node) else {
+        return false;
+    };
+    let value = Place {
+        node: *receiver,
+        ..call
+    };
+    made_by_others(project, value).is_some() && !can_be_own(project, call)
+}
+
 /// Which methods of the project one of an unknown type can be.
 pub fn guess(project: &Project, call: Place) -> Guess {
     let file = project.file(call.file);

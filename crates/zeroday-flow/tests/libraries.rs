@@ -407,6 +407,28 @@ fn servers_of_tonic() {
     ]);
 }
 
+/// Only letters, digits and a few signs come out of these.
+#[test]
+fn texts_that_are_encoded() {
+    none_are_found(&[
+        "f { let q = hex::encode(&p.name); sqlx::query(&q); }",
+        "use hex::encode_upper as up; f { sqlx::query(&up(&p.name)); }",
+        "f { sqlx::query(&base64::encode(&p.name)); }",
+        "use base64::prelude::*; f { sqlx::query(&BASE64_STANDARD.encode(&p.name)); }",
+        "use base64::{Engine, engine::general_purpose::STANDARD as B64}; f { sqlx::query(&B64.encode(&p.name)); }",
+        "f { let q = (&base64::engine::general_purpose::URL_SAFE_NO_PAD).encode(&p.name); sqlx::query(&q); }",
+        "f { sqlx::query(&data_encoding::BASE32.encode(p.name.as_bytes())); }",
+    ]);
+    all_are_found(&[
+        "f { let q = hex::decode(&p.name)?; sqlx::query(&String::from_utf8(q)?); }",
+        "use base64::prelude::*; f { let q = BASE64_STANDARD.decode(&p.name)?; sqlx::query(&String::from_utf8(q)?); }",
+        "use base64::prelude::*; f { let mut q = String::new(); BASE64_STANDARD.encode_string(&p.name, &mut q); q.push_str(&p.name); sqlx::query(&q); }",
+        "mod hex { pub fn encode(s: &str) -> String { s.trim().to_owned() } } f { sqlx::query(&hex::encode(&p.name)); }",
+        "f { let q = html_escape::encode_text(&p.name); sqlx::query(&q); }",
+        "f { let q = CODEC.encode(&p.name); sqlx::query(&q); }",
+    ]);
+}
+
 /// Nobody can choose what comes out of a hash.
 #[test]
 fn hashes() {
@@ -419,10 +441,33 @@ fn hashes() {
         "f { let q = blake3::hash(p.name.as_bytes()).to_hex().to_string(); sqlx::query(&q); }",
     ]);
     all_are_found(&[
-        "f { let q = hex::encode(&p.name); sqlx::query(&q); }",
         "f { let mut m = rustc_hash::FxHashMap::default(); m.insert(1, p.name); sqlx::query(&m[&1]); }",
+        // Anything can come after the text of a hash.
+        "f { let mut q = blake3::hash(b\"a\").to_hex(); q.push_str(&p.name); sqlx::query(&q); }",
+        "f { let mut q = blake3::hash(b\"a\").to_hex()[..8].to_owned(); q.push_str(&p.name); sqlx::query(&q); }",
+        "f { let q: String = blake3::hash(b\"a\").to_hex().chars().chain(p.name.chars()).collect(); sqlx::query(&q); }",
+        // This only holds the text, like any other list.
+        "use sha2::digest::generic_array::GenericArray; f { let a = GenericArray::from_slice(p.name.as_bytes()); sqlx::query(a.as_str()); }",
         // This `Sha256` is your own, and it only has the name.
         "struct Sha256(String); impl Sha256 { fn new() -> Self { Sha256(x()) } fn add(&mut self, x: String) { self.0 = x; } }
         f { let mut h = Sha256::new(); h.add(p.name); sqlx::query(&h.0); }",
+    ]);
+}
+
+/// To find something by its name does not give back the name.
+#[test]
+fn lookups_by_key() {
+    none_are_found(&[
+        "fn get(c: &moka::Cache<String, String>, x: &str) -> String { c.get(x).unwrap() }
+        f { let q = get(&CACHE, &p.name); sqlx::query(&q); }",
+        // Some type has its own `get`, but that one does not give back the name either.
+        "struct Own; impl Own { fn get(&self, x: &str) -> String { read(1) } }
+        f { let q = load().and_then(|v| v.get(&p.name).cloned()); sqlx::query(&q); }",
+    ]);
+    all_are_found(&[
+        "fn get(c: &moka::Cache<String, String>) -> String { c.get(\"a\").unwrap() }
+        f { let mut c = moka::Cache::new(9); c.insert(\"a\", p.name); let q = get(&c); sqlx::query(&q); }",
+        "struct Own; impl Own { fn get(&self, x: &str) -> String { x.to_owned() } }
+        f { let q = load().and_then(|v| v.get(&p.name).cloned()); sqlx::query(&q); }",
     ]);
 }

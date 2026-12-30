@@ -402,6 +402,37 @@ impl<'a> Matcher<'a> {
             })
     }
 
+    /// Whether this can be a sink, or a function that is one. Does not check what a method
+    /// is called on.
+    pub fn may_be_sink(&self, project: &Project, code: Place) -> bool {
+        let tree = &project.file(code.file).tree;
+        let by_name = match tree.kind(code.node) {
+            Kind::MethodCall { method, .. } => {
+                let name = tree.text(*method);
+                let mut sinks = self.sinks.get(name).into_iter().flatten();
+                sinks.any(|sink| {
+                    sink.owner
+                        .is_none_or(|owner| !library::is_no_method(owner, name))
+                })
+            }
+            Kind::Macro { .. } => {
+                let name = tree.kind(tree.name_node(code.node)).name();
+                name.is_some_and(|name| self.dangerous_macros.contains(tree.text(name)))
+            }
+            Kind::Call { .. } | Kind::Path { .. } => {
+                !self.sinks.is_empty() && !self.dangers_by_name(project, code).is_empty()
+            }
+            _ => false,
+        };
+        let has_value = |sink: &Argument| {
+            let picked = sink.function.picked();
+            picked.is_some_and(|picked| picked.has_value(project, code))
+        };
+        by_name
+            || self.picked_dangers(code).next().is_some()
+            || self.picked.contains_key(&code) && self.taint.sinks.iter().any(has_value)
+    }
+
     /// Whether the rule found this code by itself, and says that it is untrusted.
     pub fn is_picked_source(&self, code: Place) -> bool {
         let mut picked = self.source_functions().filter_map(Function::picked);
@@ -925,7 +956,11 @@ impl<'a> Sites<'a> {
         let keeps_commands = (library::takes_a_command(name) || name == "read_dir")
             && self.targets.get(&node).is_none_or(Vec::is_empty);
         let mut outputs = self.outputs(node, &call.args);
-        let filter = self.letters().filter(|_| !self.is_own(node));
+        // A guess must not make anything safe, and your trait can add an `is_numeric` to `str`.
+        let can_be_own = self.is_own(node)
+            || !self.own_functions(node).is_empty()
+            || library::is_a_kind_of_letter(name) && self.project.calls().is_added(name);
+        let filter = self.letters().filter(|_| !can_be_own);
         let filter = filter.and_then(|letters| letters.filter(self.place(node)));
         if filter == Some(Filter::Result) {
             outputs = vec![Output::Library(Effect::Clean)];
@@ -1249,6 +1284,7 @@ impl<'a> Sites<'a> {
             return vec![Output::Library(Effect::Clean)];
         }
         match self.own_functions(node) {
+            [] if self.encodes(node) => vec![Output::Library(Effect::Clean)],
             [] if self.sets_up_a_server(node, args) => vec![Output::Library(Effect::First)],
             [] => vec![self.library(node)],
             own if self.is_own(node) || self.has_a_rare_name(node) => {
@@ -1267,7 +1303,12 @@ impl<'a> Sites<'a> {
     /// comes out of that.
     fn makes_a_hash(&self, node: NodeId, args: &[Value]) -> bool {
         let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
-        let Some(&first) = args.first().filter(|_| is_method && !self.is_own(node)) else {
+        // `hash.to_hex().chars()` is a text like others, and `push_str` can add anything to it.
+        let name = self.name(node);
+        let is_of_a_text = library::writes_to_it(name)
+            || matches!(library::function(name), Some(effect) if effect != Effect::Clean);
+        let is_it = is_method && !is_of_a_text && !self.is_own(node);
+        let Some(&first) = args.first().filter(|_| is_it) else {
             return false;
         };
         let origins = self.origins(first, true);
@@ -1283,7 +1324,32 @@ impl<'a> Sites<'a> {
             })
     }
 
-    /// The same for a function by its full name, also with a `type Mac = Hmac<Sha256>`.
+    /// Whether a call writes a text with only letters and digits, such as `hex::encode(name)`
+    /// or `BASE64_STANDARD.encode(name)`.
+    fn encodes(&self, node: NodeId) -> bool {
+        let file = self.file();
+        // After `use base64::prelude::*`, a name can also be one of the same module.
+        let is_one = |name: NodeId, is_known: fn(&str) -> bool| {
+            let names = file.names.globals(name);
+            names.iter().any(|name| is_known(name))
+                && !names.iter().any(|name| self.project.is_own(name))
+        };
+        match file.tree.kind(node) {
+            Kind::Call { callee, .. } => is_one(*callee, library::writes_letters),
+            Kind::MethodCall { receiver, .. } if self.name(node) == "encode" => {
+                let mut engine = *receiver;
+                while let &Kind::Borrow { value, .. } = file.tree.kind(engine) {
+                    engine = value;
+                }
+                matches!(file.tree.kind(engine), Kind::Path { .. })
+                    && is_one(engine, library::is_an_encoding)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a function by its full name is for hashes, also with a
+    /// `type Mac = Hmac<Sha256>`.
     fn is_of_a_hash(&self, function: &str) -> bool {
         let owner = function.rsplit_once("::").map_or("", |(owner, _)| owner);
         let is_alias = |at: &Place| {
@@ -1333,6 +1399,7 @@ impl<'a> Sites<'a> {
         let name = self.name(node);
         name.matches('_').count() >= 2
             && library::function(name).is_none()
+            && !library::can_be_of_others(name)
             && matches!(self.file().tree.kind(node), Kind::MethodCall { .. })
             && self.project.calls().has_only_own(name)
             && foreign::guess(self.project, self.place(node)) == Guess::Any
@@ -1366,10 +1433,11 @@ impl<'a> Sites<'a> {
                     Some(ty) if library::answers(&ty.name, name) => {
                         return Output::Library(Effect::Clean);
                     }
+                    // `cache.get(name)` of any library gives what is in the cache.
+                    Some(ty) if library::looks_up(name) && !self.project.is_own(&ty.name) => false,
                     Some(ty) => has_many && !self.is_well_known(&ty),
                     None => {
-                        self.matcher.lookalikes.contains(name)
-                            && self.project.known_method(self.place(node)).is_none()
+                        self.can_be_a_lookalike(node)
                             || library::is_another(name, self.file(), args)
                     }
                 };
@@ -1411,6 +1479,21 @@ impl<'a> Sites<'a> {
             None if self.matcher.taint.unknown_is_clean => Output::Library(Effect::Clean),
             None => Output::Guess,
         }
+    }
+
+    /// Whether a method can be one of the project that we do not follow, but that has a
+    /// well known name. We look into those that we do follow anyway.
+    fn can_be_a_lookalike(&self, node: NodeId) -> bool {
+        let name = self.name(node);
+        // `row.get(0)` gets no data that can come out again.
+        let is_a_plain_lookup = library::looks_up(name)
+            && matches!(self.file().tree.kind(node), Kind::MethodCall { args, .. }
+                if !library::is_likely_own(name, self.file(), args));
+        self.matcher.lookalikes.contains(name)
+            && !is_a_plain_lookup
+            && self.own_functions(node).is_empty()
+            && self.project.known_method(self.place(node)).is_none()
+            && !foreign::is_of_others(self.project, self.place(node))
     }
 
     /// Whether a call of a function we know surely gives back what was there before.

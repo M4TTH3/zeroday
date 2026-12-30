@@ -19,10 +19,11 @@ use zeroday_sdk::{
 /// `collect` after `repeat(x).take(count)`.
 pub struct HugeAllocation;
 
-const LIMITED: &str = "Does `function` limit the size in `matched` before it reserves the memory, by \
-                       comparing it with a maximum or with how much data is really left, and \
-                       stopping or taking less if it is larger? Another number that was read \
-                       from the same data is not a maximum.";
+const LIMITED: &str = "Before the memory is reserved, is the size in `matched` made sure to be \
+                       small in one of these ways: the function stops if it is above a limit, \
+                       `min`, `clamp` or `take` makes it smaller, or it cannot be more than the \
+                       bytes that are left in the input? Another number that was read from the \
+                       same data is not a limit.";
 
 /// What comes before the type in the name of a method or function that reads a number. The
 /// first two are of `bytes::Buf`, `read_` of `byteorder` and `tokio::io::AsyncReadExt`, and

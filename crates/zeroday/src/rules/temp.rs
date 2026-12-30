@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use zeroday_sdk::{
-    Code, Example, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Route, Taint, any_of,
-    value_of,
+    Code, Example, Findings, FormatPart, Kind, Limits, Literal, Plugin, ProjectCx, Route, Taint,
+    any_of, value_of,
 };
 
 /// Reports a file, folder or socket that gets a name which others can guess, in a folder
@@ -29,11 +29,11 @@ use zeroday_sdk::{
 /// lock. On macOS, `temp_dir` is a folder of the user, so there only `/tmp` counts.
 pub struct FixedTempFile;
 
-const IS_OWN: &str = "Does `function` make sure that nobody else can have made the file or folder \
-                      in `matched` before, for example with a random part in its name, or because \
-                      it stops if the folder belongs to another user? The number of the process, \
-                      the name of a user, calling `exists`, or removing an old file first is not \
-                      enough.";
+const IS_OWN: &str = "Is one of these true for the file or folder in `matched`: its name has a \
+                      random part, it is in a folder that `create_dir` or `mkdir` made just \
+                      before, or the code stops if it belongs to another user? The number of the \
+                      process, the name of a user, `create_dir_all`, calling `exists`, or removing \
+                      an old file first does not count.";
 
 /// Every user can write there.
 const SHARED: &[&str] = &["/dev/shm", "/tmp", "/var/tmp"];
@@ -45,6 +45,8 @@ const MAKES: &[&str] = &[
     "File::create_buffered",
     "UnixDatagram::bind",
     "UnixListener::bind",
+    "async_fs::create_dir_all",
+    "async_fs::write",
     "async_std::fs::create_dir_all",
     "async_std::fs::write",
     "fern::log_file",
@@ -52,6 +54,8 @@ const MAKES: &[&str] = &[
     "fs_err::tokio::create_dir_all",
     "fs_err::tokio::write",
     "fs_err::write",
+    "smol::fs::create_dir_all",
+    "smol::fs::write",
     "std::fs::create_dir_all",
     "std::fs::write",
     "tokio::fs::create_dir_all",
@@ -65,9 +69,11 @@ const MAKES: &[&str] = &[
 
 /// The path that they write to comes second.
 const COPIES: &[&str] = &[
+    "async_fs::copy",
     "async_std::fs::copy",
     "fs_err::copy",
     "fs_err::tokio::copy",
+    "smol::fs::copy",
     "std::fs::copy",
     "tokio::fs::copy",
     "tracing_appender::rolling::RollingFileAppender::new",
@@ -765,56 +771,35 @@ fn joined(call: Code) -> Option<[Piece; 2]> {
 
 /// The pieces of `format!("/tmp/{}-{name}", id)` or `concat!("/tmp/", "a")`.
 fn pieces(code: Code) -> Option<Vec<Piece>> {
-    let Kind::Macro { args, .. } = code.kind() else {
-        return None;
-    };
+    let args = code.args();
     // Nobody writes a path like that.
     if args.len() > MAX_STEPS {
         return None;
     }
-    let args = code.args();
-    if code.name() == "concat" {
-        return Some(args.into_iter().map(as_text).collect());
+    match code.name() {
+        "concat" => Some(args.into_iter().map(as_text).collect()),
+        "format" => {
+            let parts = args.first()?.format_parts().into_iter();
+            let pieces = parts.filter_map(|part| match part {
+                FormatPart::Text(text) => Some(Piece::Text(text)),
+                FormatPart::Value { arg, .. } => arg.map(|arg| as_text(args[arg])),
+            });
+            Some(pieces.take(MAX_STEPS).collect())
+        }
+        _ => None,
     }
-    let (&format, args) = args.split_first()?;
-    let text = content(format).filter(|_| code.name() == "format")?;
-    let mut unnamed = args.iter();
-    let mut pieces = Vec::new();
-    for part in text.split('}').take(MAX_STEPS) {
-        let Some((before, input)) = part.split_once('{') else {
-            pieces.push(Piece::Text(part));
-            continue;
-        };
-        pieces.push(Piece::Text(before));
-        let arg = match input.split(':').next()? {
-            "" => unnamed.next(),
-            // `{name}` in the text is one of the last arguments.
-            name => match name.parse::<usize>() {
-                Ok(number) => args.get(number),
-                Err(_) => args.iter().rfind(|arg| arg.name() == name),
-            },
-        };
-        pieces.extend(arg.map(|&arg| as_text(arg)));
-    }
-    Some(pieces)
 }
 
 fn as_text(code: Code) -> Piece {
     content(code).map_or(Piece::Code(code), Piece::Text)
 }
 
-/// What is between the quotes of a text, if that can be a path. `/tmp/a; ls` is a command.
+/// What is between the quotes of a text, if a path can be that long.
 fn content(code: Code<'_>) -> Option<&str> {
-    let text = code.text();
-    let is_text = matches!(code.kind(), Kind::Literal(Literal::Text));
-    if !is_text || text.len() > MAX_LENGTH {
-        return None;
-    }
-    let text = text.trim_start_matches(['b', 'c', 'r', '#']);
-    Some(text.trim_matches(['"', '#']))
+    code.quoted().filter(|text| text.len() <= MAX_LENGTH)
 }
 
-/// What comes after `/tmp`.
+/// What comes after `/tmp`. `/tmp/a; ls` is a command, and no path.
 fn after_folder(text: &str) -> Option<&str> {
     let mut all = SHARED.iter();
     let rest = all.find_map(|folder| text.strip_prefix(folder))?;
@@ -1038,6 +1023,8 @@ mod tests {
             r#"format!("{dir}/{}.pid", 1, dir = "/tmp")"#,
             r#"concat!("/tmp/", env!("CARGO_PKG_NAME"), ".pid")"#,
             r#"String::from("/tmp/") + name"#,
+            r#"format!("/tmp/{{app}}-{:.*}.pid", 3, name)"#,
+            r#"r"/tmp/app.pid""#,
         ] {
             finds(&format!("fn f(name: &str) {{ fs::write({path}, a); }}"), 1);
             let code =
@@ -1069,6 +1056,8 @@ mod tests {
             r#"tokio::fs::write("/tmp/a", b).await"#,
             r#"fs_err::write("/tmp/a", b)"#,
             r#"fs::copy(from, "/tmp/a")"#,
+            r#"smol::fs::copy(from, "/tmp/a").await"#,
+            r#"async_fs::write("/tmp/a", b).await"#,
             r#"fs::create_dir_all("/tmp/a")"#,
             r#"fs::DirBuilder::new().recursive(true).create("/tmp/a")"#,
             r#"fs::OpenOptions::new().append(true).create(true).open("/tmp/a")"#,

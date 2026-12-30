@@ -9,8 +9,14 @@ use zeroday_sdk::{
 /// with `canonicalize` and check that it is still in the right folder.
 pub struct PathTraversal;
 
-const STAYS_INSIDE: &str = "Does `function` make sure that the file in `matched` cannot be outside \
-                            the intended folder, for example by rejecting `..`?";
+const STAYS_INSIDE: &str = "Is one of these true for the file in `matched`: the code stops for a \
+                            path with `..` in it, it stops for a name with a slash in it or \
+                            replaces the slash, it only keeps harmless letters or the last part of \
+                            the path, it only takes names from a list or a folder, it uses a hash \
+                            or another code of the name, or it compares the start of the path with \
+                            the intended folder after `canonicalize`? A check of only the ending, \
+                            of another variable, after the file is used, or one that only writes a \
+                            log line does not count.";
 
 impl Plugin for PathTraversal {
     fn id(&self) -> &'static str {
@@ -67,6 +73,13 @@ fn get(Query(p): Query<Params>) -> Result<File, Error> {
     let full = Path::new(ROOT).join(&p.file).canonicalize()?;
     info!("serving {}", full.display());
     File::open(full)
+}"#),
+            // `/srv/files/../secret` starts the same.
+            bug(r#"
+fn get(Query(p): Query<Params>) -> Result<File, Error> {
+    let path = Path::new("/srv/files").join(&p.file);
+    if !path.starts_with("/srv/files") { return Err(Error::BadPath); }
+    File::open(path)
 }"#),
             // Only one of the two is checked.
             bug(r#"

@@ -11,10 +11,16 @@ use zeroday_sdk::{
 /// name. If an earlier file is a link to another folder, the path still goes through it.
 pub struct ArchivePath;
 
-const STAYS_INSIDE: &str = "Does `function` make sure that the file in `matched` cannot be outside \
-                            the intended folder, for example by rejecting `..`? If `matched` can \
-                            create a link, such as `unpack` or `symlink`, it also has to check \
-                            where that leads.";
+const STAYS_INSIDE: &str = "Does the code before `matched` make sure that the file cannot be \
+                            outside the intended folder? Each of these is enough: it stops for a \
+                            name with `..` or skips it, it only uses the last part or the normal \
+                            parts of the name, the name comes from `enclosed_name` or a function \
+                            like it, it is a hash or another code of the name, or the start of the \
+                            path is compared with the folder after `canonicalize`. Without \
+                            `canonicalize`, `starts_with` is not enough, and neither is a log line \
+                            or `debug_assert!`. If `matched` can create a link, such as `unpack` \
+                            or `symlink`, links must be skipped or the place where they lead must \
+                            be checked, or the answer is no.";
 
 /// What is in an unpacked file also comes out of the archive.
 const READS: &[&str] = &[

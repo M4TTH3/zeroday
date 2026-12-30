@@ -155,6 +155,7 @@ fn a_connection_does_not_keep_the_data() {
 fn the_text_in_a_file_is_not_its_path() {
     none_are_found(&[
         "f { let text = std::fs::read_to_string(&p.name)?; sqlx::query(&text); }",
+        "f { let text = smol::fs::read_to_string(&p.name).await?; sqlx::query(&text); }",
         "use tokio::fs; f { let text = fs::read(&p.name).await?; sqlx::query(&text); }",
         "f { let file = std::fs::File::open(&p.name)?; sqlx::query(&read(file)); }",
         "f { let mut file = NamedTempFile::new()?; file.write_all(&p.name)?; let path = file.into_temp_path(); sqlx::query(&path); }",
