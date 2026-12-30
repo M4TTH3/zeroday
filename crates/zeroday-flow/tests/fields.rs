@@ -417,4 +417,8 @@ fn adding_to_a_list_changes_only_the_list() {
     };
     none_are_found(&[&code("r.next")]);
     all_are_found(&[&code("r.all")]);
+    // This is no channel, and can write its answer into the second one.
+    all_are_found(&[
+        "f { let out = Arc::new(Mutex::new(String::new())); c.send(&p.name, out.clone()); sqlx::query(&out.lock()?); }",
+    ]);
 }

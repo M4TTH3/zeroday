@@ -736,6 +736,14 @@ mod tests {
         assert_eq!(names(code), ["1 only_name", "2 file_name", "0+ done"]);
     }
 
+    /// Nobody can add a method of your own `Job` to a type of others.
+    #[test]
+    fn methods_that_the_project_adds_to_a_type_of_others() {
+        let code = "trait Send { fn go(&self); } impl Send for Vec<Job> { fn go(&self) {} } struct Job; impl Job { fn go(&self) {} }
+            fn f() { let c = reqwest::Client::builder(); c.go(); }";
+        assert_eq!(names(code), ["1 go"]);
+    }
+
     #[test]
     fn methods_behind_something_else() {
         let code = "trait Policy { fn is_safe(&self); } struct A; impl Policy for A { fn is_safe(&self) {} }

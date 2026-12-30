@@ -30,6 +30,10 @@ pub struct Matcher<'a> {
     pub picked: HashMap<Place, bool>,
     /// Whether a sink is about where a request goes.
     is_about_urls: bool,
+    /// Whether every sink is a path.
+    is_about_paths: bool,
+    /// Whether visitors can send files. See [`library::gets_uploads`].
+    has_uploads: bool,
     /// Whether numbers are safe.
     pub numbers_are_clean: bool,
     /// The project's own macros that pass one of their arguments to a sink.
@@ -143,6 +147,8 @@ impl<'a> Matcher<'a> {
             picked_sinks,
             picked: picked_values(project, taint),
             is_about_urls: kinds.contains("url"),
+            is_about_paths,
+            has_uploads: gets_uploads(project),
             numbers_are_clean: taint.cleaners.iter().any(|c| c.0 == Clean::Numbers),
             dangerous_macros: HashSet::new(),
             has_database: library::databases().any(|name| is_mentioned(project, name)),
@@ -449,6 +455,14 @@ fn is_mentioned(project: &Project, word: &str) -> bool {
     let files: Vec<_> = project.files().collect();
     let files = files.par_iter();
     files.any(|(_, file)| file.tree.source().contains(word))
+}
+
+/// Whether some file that is no test gets files from visitors.
+fn gets_uploads(project: &Project) -> bool {
+    let files: Vec<_> = project.files().collect();
+    files.par_iter().any(|(_, file)| {
+        library::gets_uploads(file.tree.source()) && !file.is_only_a_test(file.tree.root())
+    })
 }
 
 fn is_type_name(name: &str) -> bool {
@@ -1048,7 +1062,7 @@ impl<'a> Sites<'a> {
     fn kept(&self, call: NodeId, args: &[Value], borrowed: &HashSet<usize>) -> Vec<usize> {
         let name = self.name(call);
         let is_method = matches!(self.file().tree.kind(call), Kind::MethodCall { .. });
-        if is_method && library::fills(name) {
+        if is_method && library::fills(name, args.len().saturating_sub(1)) {
             // What was in the list does not get into a new item.
             let items = 1..args.len();
             return items.filter(|number| !borrowed.contains(number)).collect();
@@ -1227,7 +1241,16 @@ impl<'a> Sites<'a> {
                 if self.matcher.numbers_are_clean && library::gives_a_number(name) {
                     return Output::Library(Effect::Clean);
                 }
-                known.filter(|_| !is_other)
+                match name {
+                    // Its path is safe, but not what the visitor put in it.
+                    "into_temp_path" if self.gives_an_upload() => None,
+                    "call" | "oneshot"
+                        if foreign::sends_a_request(self.project, self.place(node)) =>
+                    {
+                        Some(Effect::Clean)
+                    }
+                    _ => known.filter(|_| !is_other),
+                }
             }
             // `Part::Err(x)` of your own can be anything that has an `x`. For other
             // names we only believe that everything comes out, which hides nothing.
@@ -1273,6 +1296,12 @@ impl<'a> Sites<'a> {
         }
     }
 
+    /// Whether the path of a temporary file can lead to what a visitor sent. For a rule about
+    /// paths, only the path itself matters.
+    fn gives_an_upload(&self) -> bool {
+        self.matcher.has_uploads && !self.matcher.is_about_paths
+    }
+
     /// The effect of a function that is not a method and not the project's own.
     fn library_function(&self, node: NodeId, name: &str) -> Option<Effect> {
         let tree = &self.file().tree;
@@ -1284,9 +1313,11 @@ impl<'a> Sites<'a> {
             library::cannot_hold_text(owner)
                 && !(self.matcher.is_about_urls && library::is_an_address(owner))
         };
-        // What is in a file does not come from its path.
+        // What is in a file does not come from its path, but a visitor can send a file.
+        let only_uses_a_path =
+            |name: &str| !self.matcher.has_uploads && library::only_uses_a_path(name);
         let is_clean_by_name =
-            |name: &String| library::only_uses_a_path(name) || library::is_middleware(name);
+            |name: &String| only_uses_a_path(name) || library::is_middleware(name);
         if !names.is_empty() && names.iter().all(is_clean_by_name) {
             return Some(Effect::Clean);
         }

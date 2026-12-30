@@ -1,7 +1,7 @@
 //! Tells which values are made by another package, so that their methods are not
 //! the project's own.
 
-use zeroday_ast::{Guess, Kind, NodeId, Place, Project};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project, is_text_or_list};
 
 use crate::library;
 
@@ -28,11 +28,18 @@ pub fn guess(project: &Project, call: Place) -> Guess {
         ..call
     };
     let calls = project.calls();
+    let ty = project.type_of(value);
+    if let Some(ty) = ty.filter(|ty| is_text_or_list(&ty.name)) {
+        return match calls.is_added_to(name, &ty.name) {
+            true => Guess::Added(Some(ty.name)),
+            false => Guess::Nothing,
+        };
+    }
     // Your `call` is only the one of tower if it is in an `impl Service`, which others call.
-    let can_be = match library::is_likely_own(name, file, args) {
-        true => Guess::Any,
-        false if library::is_a_name_of_servers(name) && calls.has_own(name) => Guess::Own,
-        false => return Guess::Nothing,
+    let can_be = match library::is_a_name_of_servers(name) {
+        true if calls.has_own(name) && !sends_a_request(project, call) => Guess::Own,
+        false if library::is_likely_own(name, file, args) => Guess::Any,
+        _ => return Guess::Nothing,
     };
     // Your trait can add a method to a type of others.
     match made_by_others(project, value) {
@@ -93,14 +100,23 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 let is_list = is_direct && is_a_container(project, at(*callee));
                 // `Data::new(Store::new())` has the methods of your `Store`.
                 // What it builds is yours again.
-                if !is_built && is_a_made_up_builder(project, at(*callee)) {
+                if !is_built && is_a_made_up_builder(project, at(node), at(*callee)) {
                     return Some(Foreign::Builder);
                 }
                 let is_foreign = is_list
                     || is_made_elsewhere(project, at(*callee))
                         && !args.iter().any(|&arg| is_ours(project, at(arg)));
                 let name = file.names.globals(*callee).iter().next();
-                let ty = name.and_then(|name| name.rsplit("::").nth(1));
+                let name = name.and_then(|name| name.rsplit_once("::"));
+                // `File::options()` gives no `File`.
+                let is_plain = |function| {
+                    matches!(
+                        function,
+                        "connect" | "connect_lazy" | "default" | "new" | "with_capacity"
+                    )
+                };
+                let ty = name.filter(|(_, function)| is_list || is_plain(function));
+                let ty = ty.map(|(ty, _)| ty.rsplit("::").next().unwrap_or(ty));
                 return is_foreign.then(|| match ty.filter(|_| is_direct) {
                     Some(ty) => Foreign::Type(ty.to_owned()),
                     None => Foreign::Unknown,
@@ -145,15 +161,17 @@ fn is_channel(project: &Project, value: Place) -> bool {
     })
 }
 
-/// Whether this is `User::builder` or `User::admin_builder` of your own `User`, and a macro
-/// made it. Then it also made the methods of the builder.
-fn is_a_made_up_builder(project: &Project, callee: Place) -> bool {
+/// Whether this calls `User::builder` or `User::admin_builder` of your own `User`, and a macro
+/// for builders made it. Then it also made the methods of the builder.
+fn is_a_made_up_builder(project: &Project, call: Place, callee: Place) -> bool {
     let mut names = project.file(callee.file).names.globals(callee.node).iter();
     names.any(|name| {
         name.rsplit_once("::").is_some_and(|(ty, function)| {
             (function == "builder" || function.ends_with("_builder"))
-                && !project.defined(ty).is_empty()
+                && project.defined(ty).iter().any(|&ty| gets_a_builder(project, ty))
                 && project.defined(name).is_empty()
+                // It can also be in a trait.
+                && project.calls().definitions(project, call).is_empty()
         })
     })
 }
@@ -172,6 +190,80 @@ fn adds_to_a_builder(project: &Project, method: &str) -> bool {
                 _ => false,
             })
         })
+}
+
+/// Whether a type has something like `#[derive(Builder)]`, or one of its functions has
+/// `#[builder]`. Your own macro can give any type.
+fn gets_a_builder(project: &Project, ty: Place) -> bool {
+    let file = project.file(ty.file);
+    let tree = &file.tree;
+    let says_so = |node: NodeId| {
+        let mut extra = tree.extra(node).iter();
+        extra.any(|&extra| {
+            let is_attribute = matches!(tree.kind(extra), Kind::Attribute { .. });
+            is_attribute && tree.text(tree.node(extra).span).contains("uilder")
+        })
+    };
+    let is_of_it = |function: NodeId| {
+        let owner = tree.around(function).next().map(|id| tree.kind(id));
+        let Some(Kind::Impl { target, .. }) = owner else {
+            return false;
+        };
+        let mut names = file.names.globals(*target).iter();
+        names.any(|name| project.defined(name).contains(&ty))
+    };
+    let mut functions = file.names.definitions().iter();
+    says_so(ty.node) || functions.any(|&function| says_so(function) && is_of_it(function))
+}
+
+/// Whether this is how tower gives a request to a client or a server, as in
+/// `service.call(request)`. The answer is not what the visitor sent.
+pub fn sends_a_request(project: &Project, call: Place) -> bool {
+    /// No real chain is longer.
+    const MAX_STEPS: usize = 100;
+
+    let file = project.file(call.file);
+    let Kind::MethodCall { args, types, .. } = file.tree.kind(call.node) else {
+        return false;
+    };
+    let ([arg], []) = (&args[..], &types[..]) else {
+        return false;
+    };
+    // A layer often has a request of any type.
+    let is_tower = file.tree.source().contains("tower");
+    let mut node = *arg;
+    for _ in 0..MAX_STEPS {
+        // The answer to a `ServiceRequest` of actix still has the request in it.
+        if let Some(ty) = project.type_of(Place { node, ..call }) {
+            let is_request = ty.name.rsplit("::").next() == Some("Request");
+            return is_request || is_tower && !is_text_or_list(&ty.name);
+        }
+        node = match file.tree.kind(node) {
+            Kind::OrReturn { value }
+            | Kind::MethodCall {
+                receiver: value, ..
+            } => *value,
+            Kind::Path { .. } => {
+                let Some(variable) = file.names.variable(node) else {
+                    break;
+                };
+                let mut around = file.tree.around(file.names.created_at(variable));
+                match around.next().map(|id| file.tree.kind(id)) {
+                    Some(&Kind::Let {
+                        value: Some(value), ..
+                    }) => value,
+                    _ => break,
+                }
+            }
+            Kind::Call { callee, .. } => {
+                let mut names = file.names.globals(*callee).iter();
+                let is_request = names.any(|name| name.rsplit("::").nth(1) == Some("Request"));
+                return is_request || is_tower;
+            }
+            _ => break,
+        };
+    }
+    is_tower
 }
 
 /// Whether a function makes a standard list, map or text, as `HashMap::new()` does.

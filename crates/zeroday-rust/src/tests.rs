@@ -618,7 +618,8 @@ fn blocks_of_such_a_macro_are_read_by_themselves() {
     assert!(!outline.contains("New"), "{outline}");
     // This one needs what is before it.
     let outline = see("run! { with a fn b(c: D) -> E { f(c) } }");
-    assert!(outline.contains("Param"), "{outline}");
+    let function = "NamedType E, Block(Call(Path f, Path c))";
+    assert!(outline.contains(function), "{outline}");
     // After 1,000 blocks, the others are read together, and not all of that works.
     let outline = see(&format!("run! {{ {} }}", "a { b(); c() } ".repeat(3_000)));
     let found = outline.matches("Call(Path b)").count();

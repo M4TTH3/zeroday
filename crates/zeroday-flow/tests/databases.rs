@@ -102,6 +102,8 @@ fn a_query_of_diesel_is_no_connection() {
             "use diesel::dsl::*;",
         ),
         &with("update(users::table).set(seen)", "use diesel::update;"),
+        // A macro has the import.
+        &with("update(users::table).set(seen)", ""),
     ]);
     all_are_found(&[
         &query("connect(url).open()"),
@@ -155,11 +157,29 @@ fn the_text_in_a_file_is_not_its_path() {
         "f { let text = std::fs::read_to_string(&p.name)?; sqlx::query(&text); }",
         "use tokio::fs; f { let text = fs::read(&p.name).await?; sqlx::query(&text); }",
         "f { let file = std::fs::File::open(&p.name)?; sqlx::query(&read(file)); }",
+        "f { let mut file = NamedTempFile::new()?; file.write_all(&p.name)?; let path = file.into_temp_path(); sqlx::query(&path); }",
     ]);
     all_are_found(&[
         "f { for file in std::fs::read_dir(&p.name)? { sqlx::query(file?.path()); } }",
         "f { let path = std::fs::canonicalize(&p.name)?; sqlx::query(path.x()); }",
         "mod fs { pub fn read(name: &str) -> &str { name } } f { sqlx::query(fs::read(&p.name)); }",
         "fn f(r: actix_web::HttpRequest) { let mut text = String::new(); r.body.read_to_string(&mut text); sqlx::query(&text); }",
+    ]);
+}
+
+/// The program picks the name of an uploaded file, but the visitor what is in it.
+#[test]
+fn the_text_in_an_uploaded_file() {
+    all_are_found(&[
+        "use rocket::fs::TempFile; fn f(file: Form<TempFile<'_>>) {
+            let text = std::fs::read_to_string(file.path()?)?; sqlx::query(&text); }",
+        "use rocket::fs::TempFile; fn f(file: Form<TempFile<'_>>) {
+            let text = std::fs::read_to_string(file.into_temp_path())?; sqlx::query(&text); }",
+        "use actix_multipart::form::{tempfile::TempFile, MultipartForm}; struct Upload { file: TempFile }
+            fn f(MultipartForm(form): MultipartForm<Upload>) { run(form.file.file.path()); }
+            // The path goes to another function.
+            fn run(path: &Path) { let file = std::fs::File::open(path)?; for line in BufReader::new(file).lines() { sqlx::query(&line?); } }",
+        "async fn f(mut form: axum::extract::Multipart) { let part = form.next_field().await?; let path = dir(part.file_name());
+            tokio::fs::write(&path, part.bytes().await?).await?; let text = tokio::fs::read_to_string(&path).await?; sqlx::query(&text); }",
     ]);
 }

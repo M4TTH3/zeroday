@@ -337,7 +337,7 @@ impl Search<'_> {
         let method = file.tree.text(*method);
         // Your own `get::<T>()` can give anything.
         if let [ty] = types[..]
-            && let Some(outside) = opens(method, args.is_empty())
+            && let Some(outside) = opens(&file.tree, call.node, method, args.is_empty())
             && self.called(call).is_none()
         {
             return Some(Type {
@@ -929,12 +929,47 @@ fn in_cell(owner: &Type, method: &str) -> Option<Type> {
 
 /// What a method gives that names the type inside, as in `text.parse::<u8>()`. `?` and
 /// `unwrap` then open it.
-fn opens(method: &str, has_no_args: bool) -> Option<&'static str> {
+fn opens(tree: &Tree, call: NodeId, method: &str, has_no_args: bool) -> Option<&'static str> {
     match method {
         "downcast" | "json" | "parse" => Some("Result"),
         "app_data" | "downcast_mut" | "downcast_ref" => Some("Option"),
         // `request.extensions().get::<User>()`
-        "get" | "get_mut" | "remove" if has_no_args => Some("Option"),
+        "get" | "get_mut" | "remove" if has_no_args && is_opened(tree, call) => Some("Option"),
         _ => None,
+    }
+}
+
+/// Whether the code goes on with something that only an `Option` has. Other lists of types
+/// give the value itself, as in `services.get::<Db>().save()`.
+fn is_opened(tree: &Tree, call: NodeId) -> bool {
+    let around = tree.node(call).parent.map(|parent| tree.kind(parent));
+    match around {
+        Some(Kind::OrReturn { .. }) => true,
+        Some(Kind::MethodCall {
+            receiver, method, ..
+        }) => {
+            *receiver == call
+                && matches!(
+                    tree.text(*method),
+                    "cloned"
+                        | "context"
+                        | "copied"
+                        | "expect"
+                        | "ok_or"
+                        | "ok_or_else"
+                        | "unwrap"
+                        | "unwrap_or"
+                        | "unwrap_or_default"
+                        | "with_context"
+                        | "wrap_err"
+                        | "wrap_err_with"
+                )
+        }
+        // `if let Some(user) = ..` and `let Some(user) = .. else`
+        Some(Kind::LetCondition { pattern, .. } | Kind::Let { pattern, .. }) => {
+            matches!(tree.kind(*pattern), Kind::Pattern { path: Some(_), .. })
+        }
+        Some(Kind::Match { on, .. }) => *on == call,
+        _ => false,
     }
 }

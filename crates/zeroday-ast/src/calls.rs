@@ -177,6 +177,12 @@ fn real_name(last: &str) -> &str {
     }
 }
 
+/// Whether a type is a standard text or list, by its full name. It also has the methods of a
+/// `str` or a `[u8]`.
+pub fn is_text_or_list(ty: &str) -> bool {
+    matches!(ty, "String" | "Vec" | "str")
+}
+
 /// Whether nobody says where the type of a method comes from. A macro may have
 /// made it, or it is from a `use web::*`.
 fn is_of_nobody(method: &str) -> bool {
@@ -537,10 +543,16 @@ impl Calls {
             // A type of yours can also lead to another one with `Deref`.
             let is_unknown = || {
                 let names = project.method_names(place);
+                // `impl Run for str` also adds a method to each `String`.
+                let is_added = |name: &String| {
+                    let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
+                    is_text_or_list(owner) && self.is_added_to(method, owner)
+                };
                 names
                     .last()
                     .is_none_or(|name| project.is_own(name) || is_of_nobody(name))
                     || methods.of_any_type.contains(method)
+                    || names.iter().any(is_added)
             };
             let is_guessed = methods.by_name.contains_key(method)
                 && project.known_method(place).is_none()

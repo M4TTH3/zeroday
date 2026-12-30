@@ -944,9 +944,22 @@ fn written_types_are_found() {
         ),
         ("fn f(t: X) { t.get::<User>().cloned()?.id; }", "i64"),
         ("fn f(t: X) { t.get::<str>(a).unwrap(); }", "unknown"),
+        (
+            "fn f(t: X) { if let Some(u) = t.get::<User>() { u.id; } }",
+            "i64",
+        ),
+        ("fn f(t: X) { t.remove::<User>()?.id; }", "i64"),
+        ("fn f(t: X) { t.app_data::<User>().unwrap().id; }", "i64"),
+        ("fn f(t: X) { t.downcast_ref::<User>()?.id; }", "i64"),
+        ("fn f(t: X) { t.json::<User>()?.id; }", "i64"),
+        // Some give the value itself.
+        ("fn f(t: X) { t.get::<User>().id; }", "unknown"),
+        ("fn f(t: X) { let u = t.get::<User>(); u; }", "unknown"),
         ("fn f(t: X) { t.as_str(); }", "str"),
         ("fn f(t: X) { t.to_string(); }", "String"),
+        ("fn f(t: X) { t.to_lowercase(); }", "String"),
         ("fn f(t: X) { t.as_bytes(); }", "Vec"),
+        ("fn f(t: X) { t.into_bytes(); }", "Vec"),
         // All ways through some code have the same type.
         (
             "fn f(t: X) { let u = match t { 1 => return, 2 => load(), _ => x() }; u.id; }",

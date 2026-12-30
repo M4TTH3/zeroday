@@ -370,12 +370,43 @@ fn addresses_that_nobody_sent() {
         "impl tower::Service<http::Uri> for Tunnel { fn call(&mut self, to: http::Uri) { sqlx::query(to.path()); } }",
     ]);
     // axum only calls functions that are `async`.
-    none_are_found(&["fn new(to: http::Uri) { sqlx::query(to.path()); }"]);
+    none_are_found(&[
+        "fn new(to: http::Uri) { sqlx::query(to.path()); }",
+        "impl Client { async fn ask(&self, to: http::Uri) { sqlx::query(to.path()); } }",
+    ]);
     all_are_found(&[
         "async fn list(to: axum::http::Uri) { sqlx::query(to.path()); }",
         "fn list(to: http::Uri) -> impl Future<Output = S> { sqlx::query(to.path()); x() }",
         "type Answer = Pin<Box<dyn Future<Output = S>>>; fn list(to: http::Uri) -> Answer { sqlx::query(to.path()); x() }",
         "#[get(\"/\")] fn list(to: http::Uri) { sqlx::query(to.path()); }",
+        "type Page = BoxFuture<'static, S>; fn list(to: http::Uri) -> Page { sqlx::query(to.path()); x() }",
+    ]);
+    // Your own router can call it, but a list has no requests.
+    let show = "fn show(to: http::Uri) -> S { sqlx::query(to.path()); x() }";
+    all_are_found(&[&format!("{show} fn main() {{ router.add(\"/\", show); }}")]);
+    none_are_found(&[&format!(
+        "{show} fn main() {{ read_config().into_iter().map(show); }}"
+    )]);
+}
+
+/// In tower, `call` gives a request to somebody. Other things have a `call` too.
+#[test]
+fn only_a_request_gets_an_answer() {
+    none_are_found(&[
+        "async fn f(s: S, r: Request<Body>) { let r = Request::from_parts(r.parts, x()); let a = s.call(r).await?; sqlx::query(&a.text()); }",
+        "use tower::Service; async fn f(s: S, r: Request<Body>) { let r = change(r); let a = s.call(r).await?; sqlx::query(&a.text()); }",
+        // It can be any service, not only yours.
+        "use tower::Service; impl Service<R> for Mine { fn call(&mut self, r: R) -> R { r } }
+            async fn f(s: S, r: Request<Body>) { let r = change(r); let a = s.call(r).await?; sqlx::query(&a.text()); }",
+    ]);
+    all_are_found(&[
+        "f { let text = script.call(p.name)?; sqlx::query(&text); }",
+        "async fn f(s: S, r: Request<Body>) { let r = change(r); let a = s.call(r).await?; sqlx::query(&a.text()); }",
+        "use tower::Service; fn f(Path(p): Path<String>) { let text = script.call(p)?; sqlx::query(&text); }",
+        "f { let text = script.call::<_, String>(p.name)?; sqlx::query(&text); }",
+        "f { let text = page.call(&mut store, p.name)?; sqlx::query(&text); }",
+        // The answer of actix still has the request.
+        "async fn f(r: ServiceRequest, next: Next) { let a = next.call(r).await?; sqlx::query(a.request().path()); }",
     ]);
 }
 
@@ -408,6 +439,9 @@ fn answers_do_not_come_out_of_a_server() {
         &code("axum::Router::new().fallback(load)"),
         &code("axum::Router::new().route(\"/\", get(load)).fallback(load).with_state(s)"),
         &code("service_fn(load)"),
+        &code("make_service_fn(load)"),
+        &code("http.serve_connection(io, load)"),
+        &code("http.serve_connection_with_upgrades(io, load)"),
     ]);
     all_are_found(&[&code("run(load)"), &code("x.then(load)")]);
 }

@@ -39,9 +39,6 @@ pub fn function(name: &str) -> Option<Effect> {
         "app_data" | "extensions" | "extensions_mut" => Effect::Clean,
         // The program picks the name of a temporary file.
         "into_temp_path" => Effect::Clean,
-        // In tower, these give a request to a client or a server. The answer is not what the
-        // visitor sent.
-        "call" | "oneshot" => Effect::Clean,
         // These answer requests later. No request comes out of them.
         "make_service_fn"
         | "serve_connection"
@@ -374,6 +371,15 @@ pub fn only_uses_a_path(function: &str) -> bool {
         // `read_dir` gives longer paths.
         _ => is_files(owner) && !matches!(name, "canonicalize" | "read_dir" | "read_link"),
     }
+}
+
+/// Whether visitors can send files that this code writes down, or gets as a path as with the
+/// `TempFile` of rocket and actix. Then what is in a file can be from them too.
+pub fn gets_uploads(code: &str) -> bool {
+    let has = |word: &str| code.contains(word);
+    // The one of a client is `reqwest::multipart`.
+    let is_saved = || has("TempFile") || has("File::create") || has("fs::write");
+    has("Multipart") && is_saved() || has("rocket") && has("TempFile")
 }
 
 /// Whether these methods do what they do in the standard library, by the full
@@ -744,13 +750,14 @@ pub fn writes_to_it(method: &str) -> bool {
     )
 }
 
-/// Methods that put something into a list or a channel, and do not change it.
-pub fn fills(method: &str) -> bool {
+/// Methods that put something into a list or a channel, and do not change it. A channel only
+/// gets one thing at a time, so `client.send(name, answer)` can write into the second one.
+pub fn fills(method: &str, args: usize) -> bool {
     let sends = matches!(
         method,
         "blocking_send" | "send" | "try_send" | "unbounded_send"
     );
-    sends || writes_to_it(method)
+    sends && args == 1 || writes_to_it(method)
 }
 
 /// Methods that give the same value in another form.

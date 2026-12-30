@@ -112,6 +112,9 @@ fn methods_that_a_trait_adds() {
         &with(" Flush for Job", writer),
         // It adds one, but `Job` has the one with the query.
         &(with(" Job", writer) + " impl<W> Flush for BufWriter<W> { fn flush(&self) {} }"),
+        // Nobody knows the type, but it is none of yours.
+        &(with(" Job", "reqwest::Client::builder()")
+            + " struct Job; impl Flush for Vec<Job> { fn flush(&self) {} }"),
         // Text and bytes are never a `Job`.
         "impl Job { fn at(&self, q: &str) { sqlx::query(q); } } f { x().as_bytes().at(&p.name); }",
         "impl Job { fn at(&self, q: &str) { sqlx::query(q); } } f { x().to_string().at(&p.name); }",
@@ -123,6 +126,54 @@ fn methods_that_a_trait_adds() {
         // Nobody knows the type.
         &with(" Flush for Vec<Job>", "x()"),
     ]);
+}
+
+/// Every `String` also has the methods of `str`, and a list those of `[u8]`.
+#[test]
+fn methods_that_a_trait_adds_to_text() {
+    let with = |to: &str, value: &str| {
+        format!(
+            "trait Run {{ fn run(&self, q: &str); }} impl Run for {to} {{ fn run(&self, q: &str) {{ sqlx::query(q); }} }}
+            impl Job {{ fn run(&self, q: &str) {{}} }} f {{ {value}.run(&p.name); }}"
+        )
+    };
+    all_are_found(&[
+        &with("str", "x().to_string()"),
+        &with("str", "x().as_str()"),
+        &with("[u8]", "x().as_bytes()"),
+        &with("&[u8]", "x().as_bytes()"),
+    ]);
+    none_are_found(&[
+        &with("Path", "x().to_string()"),
+        &with("Path", "x().as_bytes()"),
+    ]);
+}
+
+/// Only a function such as `new` gives the type that it is in.
+#[test]
+fn functions_that_give_another_type() {
+    let with = |to: &str, value: &str| {
+        format!(
+            "trait Run {{ fn run(&self, q: &str); }} impl Run for {to} {{ fn run(&self, q: &str) {{ sqlx::query(q); }} }}
+            impl Job {{ fn run(&self, q: &str) {{}} }} f {{ let v = {value}; v.run(&p.name); }}"
+        )
+    };
+    all_are_found(&[
+        &with("sqlx::Pool<Postgres>", "sqlx::PgPool::connect_lazy(U)?"),
+        &with("reqwest::ClientBuilder", "reqwest::Client::builder()"),
+        &with("std::fs::OpenOptions", "std::fs::File::options()"),
+    ]);
+    none_are_found(&[&with("reqwest::Client", "std::io::BufWriter::new(x())")]);
+}
+
+/// These are the names of a few libraries, but your own type can have them too.
+#[test]
+fn methods_with_the_name_of_a_known_one() {
+    for name in ["call", "oneshot", "serve_connection", "service_fn"] {
+        all_are_found(&[&format!(
+            "impl Rpc {{ fn {name}(&self, q: &str) {{ sqlx::query(q); }} }} f {{ let rpc = x(); rpc.{name}(&p.name); }}"
+        )]);
+    }
 }
 
 /// A macro that writes `User::builder` also writes the methods of the builder.
@@ -138,6 +189,26 @@ fn builders_that_a_macro_makes() {
         &format!("{build} impl User {{ fn builder() -> Job {{ Job::new() }} }} {run}"),
         &format!("{build} f {{ x().q(p.name).build(); }}"),
     ]);
+    // What comes out of it is a `User` again.
+    let user = "#[derive(Builder)] struct User { q: S } impl User { fn save(&self) { sqlx::query(&self.q); } }";
+    all_are_found(&[
+        &format!("{user} f {{ User::builder().q(p.name).build().save(); }}"),
+        &format!("{user} f {{ let u = User::builder().q(p.name).build()?; u.save(); }}"),
+        &format!("{user} f {{ let u = User::builder().q(p.name).build().unwrap(); u.save(); }}"),
+    ]);
+    // Your own macro or trait can give one of your types.
+    let find = "struct Find { q: S } impl Find { fn raw(self, q: &str) { sqlx::query(q); } }";
+    let run = "f { User::find_builder().raw(&p.name); }";
+    all_are_found(&[
+        &format!("{find} #[derive(Table)] struct User {{ q: S }} {run}"),
+        &format!(
+            "{find} struct User {{ q: S }} impl Table for User {{}}
+            trait Table {{ fn find_builder() -> Find {{ Find::new() }} }} {run}"
+        ),
+    ]);
+    none_are_found(&[&format!(
+        "{find} struct User {{ q: S }} #[bon] impl User {{ #[builder(start_fn = find_builder)] fn new(q: S) -> Self {{ x() }} }} {run}"
+    )]);
 }
 
 /// `build` gives a `User` again, and its methods are not from the macro.

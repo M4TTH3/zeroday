@@ -24,7 +24,7 @@ mod types;
 mod unseen;
 mod uses;
 
-pub use calls::{Calls, Guess, Leads, MAX_TARGETS, Targets};
+pub use calls::{Calls, Guess, Leads, MAX_TARGETS, Targets, is_text_or_list};
 pub use circles::{Circles, Use};
 pub use format::{FormatPart, holes};
 pub use hidden::Hidden;

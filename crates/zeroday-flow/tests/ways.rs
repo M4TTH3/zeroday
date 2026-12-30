@@ -466,6 +466,9 @@ fn select_runs_one_of_its_branches() {
         &format!(
             "f {{ let mut a = 1; select! {{ _ = b => {{ a = p.name; }} _ = c => {{ {run}(a) }} }} }}"
         ),
+        &format!(
+            "f {{ let mut a = 1; select_biased! {{ _ = b => {{ a = p.name; }} _ = c => {{ {run}(a) }} }} }}"
+        ),
         &format!("f {{ let a = select! {{ a = go(&p.name) => 1, b = c => b }}; {run}(a) }}"),
         &format!("f {{ select! {{ a = go(&p.id) => {{ let n: i64 = a; {run}(n) }} }} }}"),
         &format!(

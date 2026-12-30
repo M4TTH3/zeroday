@@ -10,13 +10,18 @@ const QUERY: &str = "pub fn run(name: &str) { sqlx::query(name); }";
 
 /// How many routes there are, without and with those through tests.
 fn count(files: &[(&str, &str)]) -> (usize, usize) {
+    count_with(files, Vec::new())
+}
+
+/// The same with more packages than `app`.
+fn count_with(files: &[(&str, &str)], mut packages: Vec<Package>) -> (usize, usize) {
     let read =
         |(path, code): &(&str, &str)| ((*path).to_owned(), zeroday_rust::read((*code).to_owned()));
-    let app = Package {
+    packages.push(Package {
         name: "app".to_owned(),
         ..Package::default()
-    };
-    let project = Project::new(files.iter().map(read).collect(), vec![app]);
+    });
+    let project = Project::new(files.iter().map(read).collect(), packages);
     let with = |with_tests| {
         let options = Options {
             with_tests,
@@ -64,4 +69,21 @@ fn an_example_is_real_code() {
     assert_eq!(count(&files), (1, 1));
     let test = format!("#[cfg(test)] mod tests {{ {example} }}");
     assert_eq!(count(&[files[0], ("examples/a.rs", &test)]), (0, 1));
+}
+
+/// Both are only for tests, but an example shows how others use the library.
+#[test]
+fn a_whole_package_can_be_a_test() {
+    let code = format!("{QUERY} fn f(Query(p): Query<P>) {{ run(&p.name); }}");
+    let count = |folder: &str| {
+        let package = Package {
+            folder: folder.to_owned(),
+            name: "shop".to_owned(),
+            is_test: true,
+            ..Package::default()
+        };
+        count_with(&[(&format!("{folder}/src/lib.rs"), &code)], vec![package])
+    };
+    assert_eq!(count("crates/bench"), (0, 1));
+    assert_eq!(count("examples/shop"), (1, 1));
 }

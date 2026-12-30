@@ -206,8 +206,17 @@ impl<'a> Manifests<'a> {
         let is_test = |folder: &str| folder.split('/').any(|part| TEST_FOLDERS.contains(&part));
         let by_folder: HashMap<&str, &Manifest> =
             self.all.iter().map(|one| (&*one.folder, one)).collect();
-        let folders = self.all.iter().map(|one| one.folder.clone());
-        let mut todo: Vec<String> = folders.filter(|folder| !is_test(folder)).collect();
+        // One without a name only lists others.
+        let packages = self
+            .all
+            .iter()
+            .filter(|one| self.names.contains_key(&*one.folder));
+        let folders = packages.map(|one| one.folder.clone());
+        let mut todo: Vec<String> = folders.clone().filter(|folder| !is_test(folder)).collect();
+        // If there is nothing else, these are what the project is about.
+        if todo.is_empty() {
+            todo = folders.collect();
+        }
         let mut real = HashSet::new();
         while let Some(folder) = todo.pop() {
             if !real.insert(folder.clone()) {
@@ -402,6 +411,16 @@ mod tests {
             let tests = found.packages.iter().filter(|package| package.is_test);
             assert_eq!(tests.count(), 0, "{line}");
         }
+    }
+
+    #[test]
+    fn a_project_can_be_only_examples() {
+        let found = found(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"examples/*\"]"),
+            ("examples/shop/Cargo.toml", "[package]\nname = \"shop\""),
+        ]);
+        assert_eq!(found.packages.len(), 1);
+        assert!(!found.packages[0].is_test);
     }
 
     #[test]

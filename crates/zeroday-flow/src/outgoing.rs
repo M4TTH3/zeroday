@@ -40,7 +40,8 @@ impl Outgoing {
             HeldBy::Both => self.is_made_by_callers(project, param),
             // Such as `call(&mut self, to: Uri)` of a client that opens a connection.
             HeldBy::Function => {
-                cannot_answer(project, param) || self.is_made_by_callers(project, param)
+                let is_ours = cannot_answer(project, param) && !is_passed_on(project, param);
+                is_ours || self.is_made_by_callers(project, param)
             }
         }
     }
@@ -121,23 +122,50 @@ fn has_route(tree: &Tree, function: NodeId) -> bool {
 /// has no `self`, and has to be `async`.
 fn cannot_answer(project: &Project, param: Place) -> bool {
     let tree = &project.file(param.file).tree;
+    let at = |node| Place { node, ..param };
     let function = tree.around(param.node).next();
     function.is_some_and(|node| {
         let Kind::Function { result, .. } = *tree.kind(node) else {
             return false;
         };
-        let written = result.map_or("", |ty| tree.text(tree.node(ty).span));
-        // `type Answer = Pin<Box<dyn Future<Output = Response>>>` can be anything.
-        let is_alias = || {
-            let names = result.map_or(&[][..], |ty| project.file(param.file).names.globals(ty));
-            let mut places = names.iter().flat_map(|name| project.defined(name));
-            places.any(|at| {
+        let is_async =
+            tree.marks(node).asynchronous || result.is_some_and(|ty| is_a_future(project, at(ty)));
+        (project.is_method(at(node)) || !is_async) && !has_route(tree, node)
+    })
+}
+
+/// Whether a type is a future, such as `impl Future<Output = Page>`, or your own name for one.
+fn is_a_future(project: &Project, ty: Place) -> bool {
+    let file = project.file(ty.file);
+    let says_so = |place: Place| {
+        let tree = &project.file(place.file).tree;
+        tree.text(tree.node(place.node).span).contains("Future")
+    };
+    let mut names = file.names.globals(ty.node).iter();
+    says_so(ty)
+        || names.any(|name| {
+            let mut aliases = project.defined(name).iter();
+            aliases.any(|&at| {
                 let kind = project.file(at.file).tree.kind(at.node);
-                matches!(kind, Kind::TypeAlias { .. })
+                matches!(kind, Kind::TypeAlias { .. }) && says_so(at)
             })
-        };
-        let is_async = tree.marks(node).asynchronous || written.contains("Future") || is_alias();
-        (project.is_method(Place { node, ..param }) || !is_async) && !has_route(tree, node)
+        })
+}
+
+/// Whether the function with this input is given to another one, as in `router.add("/", page)`.
+/// Your own router can call it for a request. `list.map(page)` gets no request.
+fn is_passed_on(project: &Project, param: Place) -> bool {
+    let tree = &project.file(param.file).tree;
+    let Some(node) = tree.around(param.node).next() else {
+        return false;
+    };
+    let mut callers = project.calls().callers(Place { node, ..param }).iter();
+    callers.any(|&at| {
+        let tree = &project.file(at.file).tree;
+        let to = tree.around(at.node).next().map(|id| tree.name_node(id));
+        let to = to.and_then(|id| tree.kind(id).name());
+        matches!(tree.kind(at.node), Kind::Path { .. })
+            && to.is_none_or(|name| library::function(tree.text(name)).is_none())
     })
 }
 
