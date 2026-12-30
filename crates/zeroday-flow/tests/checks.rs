@@ -246,6 +246,17 @@ fn checks_that_say_less_than_it_seems() {
             is_ok,
         ),
         (
+            "macro_rules! yes { () => { return true } }
+            macro_rules! accept { ($e:expr) => { if $e { yes!() } } }
+            fn is_ok(n: &str) -> bool { accept!(n.len() > 20); LETTERS }",
+            is_ok,
+        ),
+        (
+            "macro_rules! accept { ($e:expr) => { if $e { return false == STRICT; } } }
+            fn is_ok(n: &str) -> bool { accept!(n.len() > 20); LETTERS }",
+            is_ok,
+        ),
+        (
             "fn is_ok(n: &str) -> bool { if_chain! { if let Some(x) = n.get(0); if x == 'a'; then { return true; } } LETTERS }",
             is_ok,
         ),
@@ -282,7 +293,8 @@ fn checks_that_say_less_than_it_seems() {
 /// The same with the answer in a variable.
 #[test]
 fn checks_that_are_used_later() {
-    let is_known = "fn is_known(name: &str) -> bool { [\"a\", \"b\"].contains(&name) }";
+    let is_known = "fn is_known(name: &str) -> bool { [\"a\", \"b\"].contains(&name) }
+        fn put(user: &mut User, name: &str) { user.name = name.to_owned(); }";
     let with = |code: &str| format!("{is_known} f {{ {code} }}");
     let safe = [
         "let ok = is_known(&p.name); if !ok { return; } sqlx::query(&p.name);",
@@ -302,6 +314,12 @@ fn checks_that_are_used_later() {
         "let mut n = String::new(); let q = &mut n; let ok = is_known(q); q.push_str(&p.name); if !ok { return; } sqlx::query(q);",
         "let q = \"a\"; let ok = is_known(&q); let q = p.name; if !ok { return; } sqlx::query(&q);",
         "let q = RefCell::new(String::new()); let ok = is_known(&q.borrow()); q.borrow_mut().push_str(&p.name); if !ok { return; } sqlx::query(&q.borrow());",
+        // These can change without a `mut`.
+        "for user in load().iter_mut() { let ok = is_known(&user.name); user.name = p.name.clone(); if ok { sqlx::query(&user.name); } }",
+        "let user = x.as_mut(); let ok = is_known(&user.name); user.name = p.name; if !ok { return; } sqlx::query(&user.name);",
+        "for user in load().iter_mut() { let ok = is_known(&user.name); put(user, &p.name); if ok { sqlx::query(&user.name); } }",
+        "load().iter_mut().for_each(|user| { let ok = is_known(&user.name); put(user, &p.name); if ok { sqlx::query(&user.name); } });",
+        "if let Some(user) = x.get_mut(0) { let ok = is_known(&user.name); put(user, &p.name); if ok { sqlx::query(&user.name); } }",
     ];
     for code in safe {
         assert_eq!(look(&sql(), &full(&with(code))).routes.len(), 0, "{code}");

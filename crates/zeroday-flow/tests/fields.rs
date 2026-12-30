@@ -402,9 +402,11 @@ fn many_types_can_have_almost_the_same_fields() {
     let start = std::time::Instant::now();
     all_are_found(&[&code("f1")]);
     none_are_found(&[&code("f2")]);
-    // Without the type, nobody knows if these two are apart.
+    // Without the type, these two are only apart if no type turns into another one.
     let unknown = "f { let mut s = load(); s.f1 = p.name; sqlx::query(&s.f2); }";
-    all_are_found(&[&format!("{types} {unknown}")]);
+    let turns = "impl std::ops::Deref for S1 {} impl std::ops::Deref for S2 {}";
+    none_are_found(&[&format!("{types} {unknown}")]);
+    all_are_found(&[&format!("{types} {turns} {unknown}")]);
     // Without a limit, this takes many minutes.
     assert!(start.elapsed().as_secs() < 90, "{:?}", start.elapsed());
 }

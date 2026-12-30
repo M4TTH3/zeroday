@@ -54,7 +54,7 @@ const MAX_ROUNDS: usize = 50;
 
 /// How many parts of summaries to look at for functions that call each other.
 /// If hundreds of them do, each round takes seconds.
-const MAX_LOOKUPS: usize = 10_000_000;
+const MAX_LOOKUPS: usize = 50_000_000;
 
 /// How to look for routes.
 #[derive(Clone, Copy, Debug)]
@@ -395,23 +395,27 @@ fn functions_that_matter(
     order.iter_mut().for_each(|group| group.retain(&is_wanted));
     order.retain(|group| !group.is_empty());
     // Those that lead to one of `ends`.
-    let leads_to = |ends: &HashSet<Place>| {
+    let leads_to = |ends: &HashSet<Place>, with_unknown: bool| {
         let mut found = ends.clone();
         for group in &order {
             let targets = group.iter();
             let mut targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
             let is_it = group.iter().any(|place| ends.contains(place))
-                || targets.any(|call| call.functions.iter().any(|to| found.contains(to)));
+                || targets.any(|call| {
+                    let is_known = call.functions.iter().any(|to| found.contains(to));
+                    is_known || with_unknown && call.is_cut
+                });
             if is_it {
                 found.extend(group);
             }
         }
         found
     };
-    let mut needed = leads_to(sources);
-    // Without a sink in it or below it, a function only matters to those that call it.
+    let mut needed = leads_to(sources, false);
+    // Without a sink in it or below it, a function only matters to those that call it. If too
+    // many functions share a name, nobody knows what is below it.
     if let Some(sinks) = sinks {
-        let harmful = leads_to(sinks);
+        let harmful = leads_to(sinks, true);
         needed.retain(|place| harmful.contains(place));
     }
     for group in order.iter().rev() {
@@ -452,7 +456,13 @@ impl<'a> Work<'a> {
                         let name = tree.kind(tree.name_node(call.node)).name();
                         common_names.extend(name.map(|name| tree.text(name).to_owned()));
                     }
-                    let to = call.functions.iter();
+                    let at = Place {
+                        node: call.node,
+                        ..place
+                    };
+                    // Without the type of `x` in `x.save(y)`, that of `y` can still say more.
+                    let fits = |to: &&Place| call.is_sure || matcher.fields.fits(project, at, **to);
+                    let to = call.functions.iter().filter(fits);
                     let to = to.filter_map(|to| numbers.get(to).copied());
                     (call.node, to.collect::<Vec<usize>>())
                 });
@@ -499,6 +509,13 @@ impl<'a> Work<'a> {
         )
     }
 
+    /// The calls in a function.
+    fn sites<'b>(&'b self, number: usize, graph: &'b Graph) -> Sites<'b> {
+        let function = &self.functions[number];
+        let file = function.place.file;
+        Sites::new(self.project, self.matcher, graph, file, &function.targets)
+    }
+
     /// Finds the sets of `true` and `false` each function is called with. A
     /// function comes after all that call it, because they can pass on what they
     /// got.
@@ -512,17 +529,10 @@ impl<'a> Work<'a> {
                 }
             }
             let found = functions.par_iter().flat_map_iter(|&number| {
-                let reading = &self.functions[number];
                 let graph = self.graph(number);
                 let mut found = HashMap::new();
                 for graph in graph.iter() {
-                    let sites = Sites::new(
-                        self.project,
-                        self.matcher,
-                        graph,
-                        reading.place.file,
-                        &reading.targets,
-                    );
+                    let sites = self.sites(number, graph);
                     for inputs in &self.inputs[number] {
                         let mut finder = InputFinder {
                             sites: &sites,
@@ -533,7 +543,7 @@ impl<'a> Work<'a> {
                         walk(graph, &mut finder);
                     }
                 }
-                let group = reading.group;
+                let group = self.functions[number].group;
                 found.retain(|&to, _| self.functions[to].group != group);
                 found
             });
@@ -617,6 +627,9 @@ impl<'a> Work<'a> {
             }
         };
         let mut known: Vec<Known> = graphs.iter().map(start).collect();
+        let sites = group.iter().zip(&graphs);
+        let sites = sites.map(|(&number, graph)| Some(self.sites(number, graph.as_ref()?)));
+        let sites: Vec<Option<Sites>> = sites.collect();
         let mut todo: BTreeSet<usize> = (0..group.len()).collect();
         let lookups = AtomicUsize::new(0);
         'rounds: for _ in 0..MAX_ROUNDS {
@@ -625,10 +638,10 @@ impl<'a> Work<'a> {
                 if lookups.load(Ordering::Relaxed) > MAX_LOOKUPS {
                     break 'rounds;
                 }
-                let Some(graph) = &graphs[index] else {
+                let Some(sites) = &sites[index] else {
                     continue;
                 };
-                let mut read = self.read(group[index], graph, &members, &known, &lookups);
+                let mut read = self.read(group[index], sites, &members, &known, &lookups);
                 let earlier = std::mem::take(&mut known[index]);
                 read.add_earlier(earlier.clone(), &self.matcher.fields);
                 let is_new = !read.is_like(&earlier);
@@ -659,12 +672,11 @@ impl<'a> Work<'a> {
     fn read(
         &self,
         number: usize,
-        graph: &Graph,
+        sites: &Sites,
         members: &HashMap<usize, usize>,
         known: &[Known],
         lookups: &AtomicUsize,
     ) -> Known {
-        let reading = &self.functions[number];
         let nothing = FixedInputs::new();
         let lookup = |number: usize, inputs: &FixedInputs| {
             let summaries = match members.get(&number) {
@@ -675,16 +687,9 @@ impl<'a> Work<'a> {
             lookups.fetch_add(found.map_or(0, Summary::len), Ordering::Relaxed);
             found
         };
-        let sites = Sites::new(
-            self.project,
-            self.matcher,
-            graph,
-            reading.place.file,
-            &reading.targets,
-        );
         let mut read = Known::default();
         for inputs in &self.inputs[number] {
-            if let Some((summary, found)) = follow(&sites, inputs, &lookup) {
+            if let Some((summary, found)) = follow(sites, inputs, &lookup) {
                 read.summaries.insert(inputs.clone(), summary);
                 // Nothing is known in the first set, so it has the hits of all
                 // others.

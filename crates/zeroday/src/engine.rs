@@ -49,12 +49,12 @@ pub fn with_big_stacks<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 /// Each rule says by itself whether it wants to see tests.
 pub fn run_rules(rules: &[Rule], sources: &Sources, options: Options) -> Outcome {
     let mut outcome = Outcome::default();
-    for (first, rules) in (0..).step_by(AT_ONCE).zip(rules.chunks(AT_ONCE)) {
-        let runs = rules
-            .par_iter()
-            .map(|rule| Outcome::of(rule, sources, options));
-        for (number, run) in (first..).zip(runs.collect::<Vec<_>>()) {
-            outcome.add(number, run);
+    let numbered: Vec<(usize, &Rule)> = rules.iter().enumerate().collect();
+    for some in numbered.chunks(AT_ONCE) {
+        let runs = some.par_iter();
+        let runs = runs.map(|&(number, rule)| Outcome::of(number, rule, sources, options));
+        for run in runs.collect::<Vec<_>>() {
+            outcome.add(run);
         }
     }
     hide_secrets(&mut outcome.findings, sources);
@@ -62,10 +62,8 @@ pub fn run_rules(rules: &[Rule], sources: &Sources, options: Options) -> Outcome
 }
 
 impl Outcome {
-    fn add(&mut self, rule: usize, other: Self) {
-        let findings = other.findings.into_iter();
-        self.findings
-            .extend(findings.map(|(_, finding)| (rule, finding)));
+    fn add(&mut self, other: Self) {
+        self.findings.extend(other.findings);
         self.notes.extend(other.notes);
         self.crashes.extend(other.crashes);
         self.problems.extend(other.problems);
@@ -73,8 +71,8 @@ impl Outcome {
         self.dropped += other.dropped;
     }
 
-    /// What one rule found, with 0 as its number.
-    fn of(rule: &Rule, sources: &Sources, options: Options) -> Self {
+    /// What one rule found.
+    fn of(number: usize, rule: &Rule, sources: &Sources, options: Options) -> Self {
         let mut outcome = Self::default();
         let with_tests = rule.plugin.include_tests();
         // A low limit can hide a bug too.
@@ -142,7 +140,7 @@ impl Outcome {
                 });
             }
             let findings = run.found.findings.into_iter();
-            let findings = findings.map(|finding| (0, finding));
+            let findings = findings.map(|finding| (number, finding));
             outcome.findings.extend(findings);
         }
         outcome

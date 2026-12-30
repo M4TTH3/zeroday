@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, none_are_found};
+use support::{all_are_found, look, none_are_found};
 
 #[test]
 fn connections_with_a_type() {
@@ -182,5 +182,162 @@ fn the_text_in_an_uploaded_file() {
             fn run(path: &Path) { let file = std::fs::File::open(path)?; for line in BufReader::new(file).lines() { sqlx::query(&line?); } }",
         "async fn f(mut form: axum::extract::Multipart) { let part = form.next_field().await?; let path = dir(part.file_name());
             tokio::fs::write(&path, part.bytes().await?).await?; let text = tokio::fs::read_to_string(&path).await?; sqlx::query(&text); }",
+    ]);
+}
+
+/// What you search for is not what you find.
+#[test]
+fn a_row_is_not_what_you_searched_for() {
+    let read = |code: &str| {
+        let files = zeroday_flow::Taint::new()
+            .source(zeroday_flow::web_request_params())
+            .sink(zeroday_flow::call("std::fs::read").arg(0));
+        look(&files, code).routes.len()
+    };
+    for (code, count) in [
+        (
+            "fn f(Path(id): Path<String>, c: rusqlite::Connection) {
+                let row = c.query_row(SQL, [&id], |row| row.get(0)).unwrap(); std::fs::read(row); }",
+            0,
+        ),
+        // With a function of your own, and one that is in the library.
+        (
+            "fn f(Path(id): Path<String>, c: rusqlite::Connection) {
+                let row = c.query_row(SQL, [&id], bot).optional()?; std::fs::read(row.path); }
+            fn bot(row: &rusqlite::Row) -> rusqlite::Result<Bot> { Ok(Bot { path: row.get(0)? }) }",
+            0,
+        ),
+        (
+            "fn f(Path(id): Path<String>, c: rusqlite::Connection) {
+                let mut all = c.prepare(SQL)?; let all = all.query_map([&id], |row| row.get(0))?;
+                for path in all { std::fs::read(path?); } }",
+            0,
+        ),
+        // The closure can also give what you searched for.
+        (
+            "fn f(Path(id): Path<String>, c: rusqlite::Connection) {
+                let row = c.query_row(SQL, [&id], |row| Ok(format!(\"{id}{}\", row.get(0)?))).unwrap();
+                std::fs::read(row); }",
+            1,
+        ),
+        // Nobody knows what this does.
+        (
+            "fn f(Path(id): Path<String>, c: Db) { std::fs::read(c.query_row(SQL, &id)); }
+            struct Db; impl Db { fn query_row(&self, sql: &str, id: &str) -> String { id.to_owned() } }",
+            1,
+        ),
+        (
+            "fn f(Path(id): Path<String>, c: Db) { std::fs::read(c.query_row(&id, |row| row.to_owned())); }
+            struct Db; impl Db { fn query_row(&self, id: &str, f: impl Fn(&str) -> String) -> String { f(id) } }",
+            1,
+        ),
+        (
+            "async fn f(Path(id): Path<String>, c: tokio_postgres::Client) {
+                let row = c.query_one(SQL, &[&id]).await?; let path: String = row.get(0); std::fs::read(path); }",
+            0,
+        ),
+        (
+            "async fn f(Path(id): Path<String>, c: mongodb::Collection<Bot>) {
+                let row = c.find_one(doc! { \"id\": id }).await??; std::fs::read(row.path); }",
+            0,
+        ),
+        (
+            "async fn f(Path(id): Path<String>, mut c: Conn) {
+                let path: String = redis::cmd(\"GET\").arg(&id).query_async(&mut c).await?; std::fs::read(path); }",
+            0,
+        ),
+        // These give what they have just written.
+        (
+            "const SQL: &str = \"insert into bots (path) values (?1) returning path\";
+            fn f(Path(id): Path<String>, c: rusqlite::Connection) {
+                let row = c.query_row(SQL, [&id], |row| row.get(0)).unwrap(); std::fs::read(row); }",
+            1,
+        ),
+        (
+            "async fn f(Path(id): Path<String>, c: tokio_postgres::Client) {
+                let row = c.query_one(\"UPDATE bots SET path = $1 RETURNING path\", &[&id]).await?;
+                let path: String = row.get(0); std::fs::read(path); }",
+            1,
+        ),
+        (
+            "async fn f(Path(id): Path<String>, c: tokio_postgres::Client) {
+                let add = c.prepare(\"INSERT INTO bots (path) VALUES ($1) RETURNING path\").await?;
+                let row = c.query_one(&add, &[&id]).await?; let path: String = row.get(0); std::fs::read(path); }",
+            1,
+        ),
+        (
+            "use rusqlite::params; fn f(Path(id): Path<String>, all: Store) {
+                let mut add = all.prepare(\"INSERT INTO bots (path) VALUES (?1) RETURNING path\")?;
+                let mut rows = add.query(params![id])?; std::fs::read(rows.next()??.get(0)?); }",
+            1,
+        ),
+        (
+            "async fn f(Path(id): Path<String>, c: mongodb::Collection<Bot>) {
+                let new = doc! { \"$set\": { \"path\": id } };
+                let row = c.find_one_and_update(FIRST, new).return_document(After).await??; std::fs::read(row.path); }",
+            1,
+        ),
+        // Nobody knows what `all` is, but `params!` is only for databases.
+        (
+            "use rusqlite::params; fn f(Path(id): Path<String>, all: Store) {
+                let mut rows = all.query(params![id])?; std::fs::read(rows.next()??.get(0)?); }",
+            0,
+        ),
+        (
+            "macro_rules! params { ($a:expr) => { $a } }
+            fn f(Path(id): Path<String>, all: Store) { std::fs::read(all.query(params![id])?); }",
+            1,
+        ),
+        // A client for something else.
+        (
+            "async fn f(Path(id): Path<String>, c: other::Client) { std::fs::read(c.query(&id).await?); }",
+            1,
+        ),
+    ] {
+        assert_eq!(read(code), count, "{code}");
+    }
+}
+
+/// The same query without a method. It does not change the connection.
+#[test]
+fn a_query_that_a_function_runs() {
+    let run = "trait Run { fn execute(self, conn: &mut Conn) -> Row; }
+        impl<Q> Run for Q { fn execute(self, conn: &mut Conn) -> Row { diesel_async::RunQueryDsl::get_result(self, conn.pg()) } }";
+    none_are_found(&[
+        &format!(
+            "{run} f {{ let mut conn = open(); diesel::update(users).filter(p.id).execute(&mut conn); sqlx::query(conn); }}"
+        ),
+        "f { let mut conn = open(); diesel::RunQueryDsl::execute(diesel::update(users).filter(p.id), &mut conn); sqlx::query(conn); }",
+    ]);
+    all_are_found(&[
+        // This gives back what it wrote.
+        "f { let mut conn = open(); let row = diesel::RunQueryDsl::get_result(diesel::insert_into(users).values(p.id), &mut conn); sqlx::query(row); }",
+        // It is your own, or of somebody else.
+        "f { let mut conn = open(); other::RunQueryDsl::execute(p.id, &mut conn); sqlx::query(conn); }",
+        "mod own { pub struct RunQueryDsl; impl RunQueryDsl { pub fn execute(q: String, conn: &mut String) { conn.push_str(&q); } } }
+        f { let mut conn = open(); own::RunQueryDsl::execute(p.id, &mut conn); sqlx::query(conn); }",
+    ]);
+}
+
+/// A connection has no SQL in it, whatever it was made from.
+#[test]
+fn a_connection_from_a_pool() {
+    let code = |ty: &str| {
+        format!(
+            "use diesel_async::pooled_connection::deadpool::Object; type Conn = Object<AsyncPgConnection>;
+            fn save(conn: {ty}) {{ sqlx::query(conn); }}
+            f {{ let mut conn = open(p.id); save(conn); }}"
+        )
+    };
+    none_are_found(&[&code("&mut Conn"), &code("Object<AsyncPgConnection>")]);
+    all_are_found(&[
+        &code("&mut Other"),
+        // It is your own.
+        "mod deadpool { pub struct Object(pub String); } fn save(conn: deadpool::Object) { sqlx::query(conn.0); }
+        f { save(open(p.id)); }",
+        // The pool lends out your own `Worker`, which can hold anything.
+        "use deadpool::managed::Object; struct Manager; struct Worker { sql: String }
+        fn save(worker: &Object<Manager>) { sqlx::query(&worker.sql); }
+        f { let mut worker = open(); worker.sql = p.id; save(&worker); }",
     ]);
 }

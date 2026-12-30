@@ -441,3 +441,105 @@ fn methods_of_a_trait_are_read() {
         f { go(A { b: p.name, n: 1 }); }",
     ]);
 }
+
+/// After `let (sink, stream) = socket.split()`, a `send` is not the one of your own `Node`.
+#[test]
+fn the_ends_of_a_connection_are_of_others() {
+    let node = "struct Node { db: String }
+        impl Node { fn send(&self, text: &str) { sqlx::query(&self.db); sqlx::query(text); } }";
+    none_are_found(&[
+        &format!(
+            "{node} async fn f(socket: axum::extract::ws::WebSocket) {{
+            let (mut sink, stream) = socket.split(); sink.send(PING).await; }}"
+        ),
+        &format!(
+            "{node} async fn f(socket: axum::extract::ws::WebSocket) {{
+            let (mut sink, mut stream) = socket.split(); sink.send(stream.next().await).await; }}"
+        ),
+    ]);
+    all_are_found(&[
+        &format!(
+            "{node} async fn f(socket: axum::extract::ws::WebSocket, node: Node) {{
+            let (sink, mut stream) = socket.split(); node.send(stream.next().await); }}"
+        ),
+        // Your own can give a `Node`.
+        &format!(
+            "{node} struct Both; impl Both {{ fn split(self) -> (Node, u8) {{ x() }} }}
+            f {{ let (node, _) = Both.split(); node.send(&p.name); }}"
+        ),
+        &format!("{node} f {{ let (node, _) = both().split(); node.send(&p.name); }}"),
+        // And so can one of others.
+        &format!(
+            "{node} fn f(name: axum::extract::Path<String>, both: other::Pair<Node, u8>) {{
+            let (node, _) = both.split(); node.send(&name); }}"
+        ),
+    ]);
+}
+
+/// Nobody says what `tool` is, but only one of the two can go into its `unpack`.
+#[test]
+fn the_arguments_have_to_fit() {
+    let code = |more: &str, unpack: &str, body: &str| {
+        format!(
+            "struct Job {{ name: String }} struct Headers {{ name: String }} struct Tar; {more}
+            impl Tar {{ fn unpack(&self, {unpack}) {{ sqlx::query(job.name); }} }}
+            f {{ let tool = make(); {body} }}"
+        )
+    };
+    let headers = "tool.unpack(&Headers { name: p.id });";
+    none_are_found(&[
+        &code("", "job: &Job", headers),
+        &code("", "job: Box<Job>", headers),
+        &code(
+            "",
+            "job: &Job",
+            "let h = Headers { name: p.id }; tool.unpack(&h);",
+        ),
+        // It can turn into something, but not by itself.
+        &code("impl From<Headers> for Job {}", "job: &Job", headers),
+    ]);
+    all_are_found(&[
+        &code("", "job: &Job", "tool.unpack(&Job { name: p.id });"),
+        &code("", "job: &Job", "tool.unpack(&load(p.id));"),
+        &code("", "job: &Headers", headers),
+        &code("", "job: impl Named", headers),
+        &code("", "job: &dyn Named", headers),
+        &code(
+            "impl std::ops::Deref for Headers { type Target = Job; }",
+            "job: &Job",
+            headers,
+        ),
+        &code(
+            "#[derive(Deref)] struct Headers { name: String }",
+            "job: &Job",
+            headers,
+        ),
+        &code("make_deref!(Headers, Job);", "job: &Job", headers),
+        &code("type Same = Headers;", "job: &Same", headers),
+        // With a `#[cfg]`, the first one can be missing.
+        &code("", "#[cfg(unix)] a: &Job, job: &Headers", headers),
+    ]);
+}
+
+/// A `rollback` of a database is not yours.
+#[test]
+fn what_begins_a_transaction() {
+    let code = |pool: &str| {
+        format!(
+            "struct Files(String); impl Files {{ fn rollback(&self, id: String) {{ sqlx::query(id); }} }}
+            fn f(pool: {pool}, Query(p): Query<P>) {{ let t = pool.begin().await?; t.rollback(p.id); }}"
+        )
+    };
+    none_are_found(&[
+        &code("&sqlx::PgPool"),
+        &code("Arc<sqlx::PgPool>"),
+        &format!("struct Db {{ pool: sqlx::PgPool }} {}", code("Db")),
+    ]);
+    all_are_found(&[
+        &code("store::Db<Files>"),
+        &format!(
+            "struct Db; {} impl Db {{ fn begin(&self) -> Files {{ x() }} }}",
+            code("Db")
+        ),
+    ]);
+}

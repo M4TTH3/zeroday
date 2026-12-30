@@ -149,7 +149,7 @@ fn a_short_file_cannot_take_forever() {
             .rev()
             .map(|n| format!("}}; c{n}(1); c{n}(1); c{n}(1); "))
             .collect();
-        format!("{f} {{ {start} x {end} }}")
+        format!("{f} {{ {start} x {end} sqlx::query(p); }}")
     };
     let chain = {
         let copies = numbered(1500, &|n| format!("let a{} = a{n}; ", n + 1));
@@ -163,7 +163,8 @@ fn a_short_file_cannot_take_forever() {
     );
     let blocks = {
         let marked = numbered(3000, &|n| format!("let a{n} = p.x; "));
-        format!("{f} {{ {marked} {} }}", "if c {} ".repeat(3000))
+        let read = numbered(3000, &|n| format!("sqlx::query(a{n}); "));
+        format!("{f} {{ {marked} {} {read} }}", "if c {} ".repeat(3000))
     };
     let circle = {
         let steps = numbered(200, &|n| format!("fn f{n}(s: &str) {{ f{}(s); }} ", n + 1));

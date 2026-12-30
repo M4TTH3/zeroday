@@ -15,3 +15,9 @@ pub fn cached_by_name(Query(p): Query<Params>) -> Result<File, Error> {
     let name = hex::decode(name)?;
     File::open(format!("cache/{name:?}")) // expect: path-traversal
 }
+
+pub fn cached_with_ending(Query(p): Query<Params>) -> Result<File, Error> {
+    let mut name = blake3::hash(p.url.as_bytes()).to_hex();
+    name.push_str(&p.ending);
+    File::open(format!("cache/{name}")) // expect: path-traversal
+}

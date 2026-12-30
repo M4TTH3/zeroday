@@ -62,6 +62,7 @@ impl Graph {
             file_id,
             file,
             tree: &file.tree,
+            function,
             steps: Vec::new(),
             vars: Vec::new(),
             notes: Vec::new(),
@@ -82,6 +83,7 @@ impl Graph {
             has_answers: false,
             answers: Vec::new(),
             earlier_tests: 0,
+            changed_inside: None,
         };
         builder.has_answers = !builder.to_answer.is_empty();
         let result = builder.new_value();
@@ -196,6 +198,8 @@ struct Builder<'a> {
     file_id: FileId,
     file: &'a File,
     tree: &'a Tree,
+    /// The function itself.
+    function: NodeId,
     steps: Vec<Step>,
     vars: Vec<Variable>,
     notes: Vec<Note>,
@@ -233,6 +237,8 @@ struct Builder<'a> {
     answers: Vec<(usize, bool)>,
     /// How many times we are in [`Builder::earlier_test`].
     earlier_tests: usize,
+    /// See [`changed_inside`]. Most functions do not need it.
+    changed_inside: Option<HashSet<VariableId>>,
 }
 
 /// Code that a function starts, and that shares a value with what comes after it.
@@ -241,8 +247,8 @@ struct Builder<'a> {
 enum Late<'a> {
     /// The block, and what is in it.
     Async(NodeId, &'a [NodeId]),
-    /// A closure, and what it gets.
-    Closure(NodeId, Value),
+    /// A closure, what it gets, and the call that gets it, with the number of the argument.
+    Closure(NodeId, Value, (NodeId, usize)),
     /// The call of an `async` function, as in `spawn(work(rx))`.
     Call(NodeId),
 }
@@ -1503,6 +1509,16 @@ impl<'a> Builder<'a> {
         }
         let mut closures = Vec::new();
         let mut given: Vec<Value> = values.iter().copied().chain(extra).collect();
+        // After `handlers.add(|request| ..)`, nobody gives the other handlers to this one. But
+        // the `retain` of a library gives it the names of the handlers.
+        let calls = self.project.calls();
+        let is_own = || !calls.definitions(self.project, self.place(node)).is_empty();
+        if has_receiver && !passed.is_empty() && is_own() {
+            let ty = self.project.type_of(self.place(args[0].0));
+            if ty.is_some_and(|ty| self.fields.only_holds_functions(&ty.name)) {
+                given[0] = FIXED;
+            }
+        }
         // `pipe(|| read(), |x| run(x))` can give the result of one to another, so
         // those without an input come first.
         let has_input = |&code: &NodeId| match self.tree.kind(code) {
@@ -1548,15 +1564,15 @@ impl<'a> Builder<'a> {
                 0 | 1 => Some(any),
                 _ => Some(any.read_at(param)),
             };
-            let by = Some((node, number));
-            let results = self.run_closures(&passed.of, &passed.closures, by, input);
+            let by = (node, number);
+            let results = self.run_closures(&passed.of, &passed.closures, Some(by), input);
             let may_run_later = self.name_of(node).is_some_and(library::may_run_later);
             if may_run_later && self.late.is_some() {
                 let used = passed
                     .closures
                     .iter()
                     .filter(|&&code| self.uses_shared(code));
-                let used: Vec<_> = used.map(|&code| Late::Closure(code, any)).collect();
+                let used: Vec<_> = used.map(|&code| Late::Closure(code, any, by)).collect();
                 if let Some(late) = &mut self.late {
                     late.extend(used);
                 }
@@ -1812,8 +1828,8 @@ impl<'a> Builder<'a> {
             }
             match code {
                 Late::Async(node, bodies) => self.run_later(node, bodies),
-                Late::Closure(node, given) => {
-                    self.closure(node, None, |param, _| Some(given.read_at(param)))
+                Late::Closure(node, given, by) => {
+                    self.closure(node, Some(by), |param, _| Some(given.read_at(param)))
                 }
                 Late::Call(node) => self.value(node),
             };
@@ -2093,18 +2109,24 @@ impl<'a> Builder<'a> {
                 | Kind::Unary { .. }
         );
         let mut used = self.tree.inside(test).filter_map(|id| names.variable(id));
+        let changed = self.changed_inside.take();
+        let changed = changed.unwrap_or_else(|| changed_inside(self.file, self.function));
         let is_same = used.all(|used| {
             let created = names.created_at(used);
             let is_fixed = matches!(
                 self.tree.kind(created),
                 Kind::Binding { mutable: false, .. }
             );
+            // `for user in users.iter_mut()` needs no `mut` to change the `user`.
             is_fixed
+                && !is_a_way_to_change(self.tree, created)
+                && !changed.contains(&used)
                 && self.variable(created).is_none_or(|var| {
                     let note = &self.notes[var.0 as usize];
                     !note.is_shared && !note.belongs_to_caller && note.targets.is_empty()
                 })
         });
+        self.changed_inside = Some(changed);
         (is_test && is_same).then_some(test)
     }
 
@@ -2586,23 +2608,79 @@ fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
     found
 }
 
+/// Whether a new name can change what it is about, as `user` in `for user in users.iter_mut()`
+/// or in `let user = list.get_mut(0)?`.
+fn is_a_way_to_change(tree: &Tree, created: NodeId) -> bool {
+    let sources = tree.around(created).map(|id| match *tree.kind(id) {
+        Kind::Let { value, .. } => value,
+        Kind::LetCondition { value, .. } => Some(value),
+        Kind::For { over, .. } => Some(over),
+        Kind::Match { on, .. } => Some(on),
+        // `users.iter_mut().for_each(|user| ..)`
+        Kind::MethodCall { receiver, .. } => Some(receiver),
+        _ => None,
+    });
+    let source = sources.flatten().next();
+    source.is_some_and(|id| tree.text(tree.node(id).span).contains("mut"))
+}
+
+/// The variables with a part that the function changes, as in `user.name = name` and
+/// `user.name.push('a')`.
+fn changed_inside(file: &File, function: NodeId) -> HashSet<VariableId> {
+    let tree = &file.tree;
+    let changed = tree.inside(function).filter_map(|id| match tree.kind(id) {
+        Kind::Assign { target, .. } => Some(*target),
+        Kind::Borrow {
+            value,
+            mutable: true,
+            ..
+        } => Some(*value),
+        Kind::MethodCall {
+            receiver, method, ..
+        } if library::writes_to_it(tree.text(*method)) => Some(*receiver),
+        _ => None,
+    });
+    let of = changed.filter_map(|mut node| {
+        loop {
+            node = match *tree.kind(node) {
+                Kind::Field { of, .. } | Kind::Index { of, .. } => of,
+                Kind::Unary { value, .. } => value,
+                Kind::MethodCall { receiver, .. } => receiver,
+                _ => return file.names.variable(node),
+            }
+        }
+    });
+    of.collect()
+}
+
 /// What a function can give in the middle of a macro. That is a yes or a no, see
 /// [`Graph::answers`]. One of a library only stops with an error, as `ensure!` does.
 fn given_by_macro(project: &Project, name: &str) -> &'static [bool] {
-    let can_say_yes = project.macros(name).iter().any(|at| {
-        let tree = &project.file(at.file).tree;
-        let words = tree.tokens(tree.node(at.node).span);
-        let mut pairs = words.windows(2);
-        pairs.any(|pair| {
-            let next = tree.text(pair[1]);
-            tree.text(pair[0]) == "return" && !matches!(next, "Err" | "None" | "false")
-        })
-    });
-    if can_say_yes {
-        &[true, false]
-    } else {
-        &[false]
+    let mut seen = HashSet::from([name]);
+    let mut todo = vec![name];
+    while let Some(name) = todo.pop() {
+        for at in project.macros(name) {
+            let tree = &project.file(at.file).tree;
+            let mut words = tree.tokens(tree.node(at.node).span).iter();
+            while let Some(&word) = words.next() {
+                let mut rest = words.clone().map(|&word| tree.text(word));
+                match (tree.text(word), rest.next()) {
+                    ("return", Some("false" | "None"))
+                        if matches!(rest.next(), None | Some("}" | ";" | ",")) => {}
+                    ("return", Some("Err")) => {}
+                    ("return", _) => return &[true, false],
+                    // `macro_rules! stop { () => { yes!() } }`
+                    (other, Some("!"))
+                        if !project.macros(other).is_empty() && seen.insert(other) =>
+                    {
+                        todo.push(other);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
+    &[false]
 }
 
 /// What decides whether a loop goes on.

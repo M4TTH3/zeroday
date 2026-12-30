@@ -918,6 +918,7 @@ fn written_types_are_found() {
         struct Pair(u8, String);
         struct Page<T> { items: Vec<T>, first: T }
         struct One<T>(Option<T>);
+        struct Cut<'a, T> { text: &'a str, first: T }
         type Result<T> = std::result::Result<T, Error>;
         fn open() -> Result<User> { todo!() }
         fn any<T>() -> T { todo!() }
@@ -935,6 +936,9 @@ fn written_types_are_found() {
         ("fn f(User { id: n, .. }: User) { n; }", "i64"),
         ("fn f(u: User) { if let Some(n) = u.name { n; } }", "String"),
         ("fn f(u: User) { let Tag(n) = u.tag; n; }", "u8"),
+        // Nobody has to write the `'a`.
+        ("fn f(c: Cut<User>) { c.first.id; }", "i64"),
+        ("fn f(c: Cut<'_, User>) { c.first.id; }", "i64"),
         ("fn f() { let u = load(); u.id; }", "i64"),
         ("fn f() { let u = User { id: 1 }; u.id; }", "i64"),
         ("fn f(t: X) { t.parse::<i64>()?; }", "i64"),

@@ -1,6 +1,8 @@
 //! Finds lists that always have the same values, such as `["name", "date"]`. A value
 //! that is in one is as safe as if it was written in the code.
 
+use std::collections::HashSet;
+
 use zeroday_ast::{Kind, NodeId, Place, Project};
 
 use crate::fields::Fields;
@@ -161,6 +163,49 @@ fn items(project: &Project, list: Place) -> Option<Vec<Place>> {
         };
     }
     None
+}
+
+/// Whether a word is in some code, in any case, or in the constants and variables that it uses.
+pub fn mentions(project: &Project, code: Place, word: &str) -> bool {
+    /// How often a name can be for another one, as in `query(&statement)` after
+    /// `let statement = db.prepare(SQL)`.
+    const MAX_STEPS: usize = 3;
+
+    let mut todo = vec![(code, 0)];
+    let mut seen = HashSet::new();
+    while let Some((code, steps)) = todo.pop() {
+        let tree = &project.file(code.file).tree;
+        let text = tree.text(tree.node(code.node).span).as_bytes();
+        let mut parts = text.windows(word.len());
+        if parts.any(|part| part.eq_ignore_ascii_case(word.as_bytes())) {
+            return true;
+        }
+        if steps == MAX_STEPS || seen.len() > MAX_NODES || !seen.insert(code) {
+            continue;
+        }
+        let paths = tree
+            .inside(code.node)
+            .filter(|&id| matches!(tree.kind(id), Kind::Path { .. }));
+        let values = paths.filter_map(|node| first_value(project, Place { node, ..code }));
+        todo.extend(values.map(|value| (value, steps + 1)));
+    }
+    false
+}
+
+/// What a constant is, or a variable at the start.
+fn first_value(project: &Project, name: Place) -> Option<Place> {
+    let file = project.file(name.file);
+    let Some(variable) = file.names.variable(name.node) else {
+        return set_to(project, name);
+    };
+    let parent = file.tree.node(file.names.created_at(variable)).parent?;
+    match *file.tree.kind(parent) {
+        Kind::Let { value, .. } => Some(Place {
+            node: value?,
+            ..name
+        }),
+        _ => None,
+    }
 }
 
 /// What a constant or a variable is, if that can never change.

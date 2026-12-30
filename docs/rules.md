@@ -135,9 +135,10 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 
 The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
-- **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
+- **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The answer can also be in a variable first, as in `let ok = is_known(&x)`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
-- **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it.
+- **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
+- **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
 - **Each field of a struct or tuple counts by itself.** A list or map counts as a whole.
 - **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 

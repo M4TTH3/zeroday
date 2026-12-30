@@ -83,27 +83,6 @@ pub struct Handed {
 }
 
 impl Action {
-    /// Calls `visit` with every variable that it reads or changes.
-    fn each_var(&self, visit: &mut impl FnMut(Var)) {
-        match self {
-            Action::Input(var, _)
-            | Action::Given(var, _)
-            | Action::Set(var, _)
-            | Action::Make(var, _)
-            | Action::Add(var, ..) => visit(*var),
-            Action::Call(call) => {
-                let changed = call.changes.iter().chain(&call.shared);
-                changed.for_each(|change| visit(change.var));
-                visit(call.to);
-            }
-        }
-        for value in self.values() {
-            if let Value::In(var, ..) = value {
-                visit(var);
-            }
-        }
-    }
-
     /// What it reads.
     pub fn values(&self) -> Vec<Value> {
         match self {
@@ -263,6 +242,53 @@ impl Step {
     }
 }
 
+/// For each block, the variables with a value that somebody can still read when it starts.
+#[derive(Debug, Default)]
+pub struct Needed {
+    /// The place of each variable in the sets. Most are only read by the block that sets them,
+    /// so nobody needs them at the start of a block, and they have none.
+    places: Vec<Option<usize>>,
+    /// Empty if there is too much. Then each variable with a place counts as needed.
+    blocks: Vec<VarSet>,
+}
+
+impl Needed {
+    pub fn has(&self, block: usize, var: Var) -> bool {
+        let place = self.places[var.0 as usize];
+        place.is_some_and(|place| self.blocks.get(block).is_none_or(|set| set.has(place)))
+    }
+}
+
+/// A set of places, see [`Needed`].
+#[derive(Clone, Debug, Default)]
+struct VarSet(Vec<u64>);
+
+impl VarSet {
+    /// An empty one, with room for so many variables.
+    fn new(vars: usize) -> Self {
+        VarSet(vec![0; vars.div_ceil(64)])
+    }
+
+    fn add(&mut self, place: usize) {
+        self.0[place / 64] |= 1 << (place % 64);
+    }
+
+    fn has(&self, place: usize) -> bool {
+        self.0[place / 64] & 1 << (place % 64) != 0
+    }
+
+    /// Adds the others that are not in `except`, and says whether one is new.
+    fn add_all(&mut self, others: &Self, except: &Self) -> bool {
+        let mut is_new = false;
+        for ((own, other), except) in self.0.iter_mut().zip(&others.0).zip(&except.0) {
+            let more = other & !except & !*own;
+            is_new |= more != 0;
+            *own |= more;
+        }
+        is_new
+    }
+}
+
 impl Graph {
     /// A step by its number.
     pub fn step(&self, id: StepId) -> &Step {
@@ -274,31 +300,179 @@ impl Graph {
         &self.vars[var.0 as usize]
     }
 
-    /// Values without a name that are only used in one block, by its number. Not
-    /// the result, because callers look at that.
-    pub fn short_lived(&self) -> HashMap<usize, Vec<Var>> {
-        // The first block that uses a value, and whether that is the only one.
-        let mut homes: HashMap<Var, (usize, bool)> = HashMap::new();
+    /// See [`Needed`].
+    pub fn needed(&self) -> Needed {
+        /// How large all sets together can be, in numbers of 64 bits. A few lines with closures
+        /// in closures can have 100,000 blocks and as many variables.
+        const MAX_SIZE: usize = 2_000_000;
+
+        let calls = self.steps().filter(|(_, step)| step.runs());
+        let calls: HashMap<NodeId, Vec<Value>> = calls
+            .map(|(_, step)| (step.node, step.action.values()))
+            .collect();
+        // What each block reads before it gives it a new value.
+        let mut read: Vec<(usize, Var)> = Vec::new();
+        // The variables that a block gives a new value.
+        let mut replaced: Vec<(usize, Var)> = Vec::new();
+        // The last block that did that.
+        let mut replaced_in: Vec<Option<usize>> = vec![None; self.vars.len()];
         for (number, block) in self.blocks.iter().enumerate() {
-            let mut using = |var: Var| {
-                let home = homes.entry(var).or_insert((number, true));
-                home.1 &= home.0 == number;
-            };
-            for &step in &block.steps {
-                self.step(step).action.each_var(&mut using);
+            for &id in &block.steps {
+                let action = &self.step(id).action;
+                // A closure can get another argument of the call that runs it.
+                let handed = self.inputs_of_closures.get(&id);
+                let handed = handed.and_then(|handed| calls.get(&handed.call));
+                let values = action.values();
+                for value in values.iter().chain(handed.into_iter().flatten()) {
+                    if let Value::In(var, ..) = *value
+                        && replaced_in[var.0 as usize] != Some(number)
+                    {
+                        read.push((number, var));
+                    }
+                }
+                let new = match action {
+                    Action::Set(var, _) | Action::Make(var, _) => *var,
+                    Action::Call(call) => call.to,
+                    _ => continue,
+                };
+                if replaced_in[new.0 as usize].replace(number) != Some(number) {
+                    replaced.push((number, new));
+                }
+            }
+            for test in block.next.iter().filter_map(|arrow| arrow.test) {
+                if let Value::In(var, ..) = test.value
+                    && replaced_in[var.0 as usize] != Some(number)
+                {
+                    read.push((number, var));
+                }
             }
         }
-        let mut found: HashMap<usize, Vec<Var>> = HashMap::new();
-        for (var, (block, is_only)) in homes {
-            if is_only && !self.var(var).is_named && var != self.result {
-                found.entry(block).or_default().push(var);
+        // Callers look at these.
+        if let Some(end) = self.end {
+            read.push((end, self.result));
+            for (_, step) in self.steps() {
+                if let Action::Input(var, _) = step.action {
+                    read.push((end, var));
+                }
             }
         }
-        found
+        let mut places = vec![None; self.vars.len()];
+        let mut count: usize = 0;
+        for &(_, var) in &read {
+            places[var.0 as usize].get_or_insert_with(|| {
+                count += 1;
+                count - 1
+            });
+        }
+        if self.blocks.len() * count.div_ceil(64) > MAX_SIZE {
+            let blocks = Vec::new();
+            return Needed { places, blocks };
+        }
+        let sets = |all: Vec<(usize, Var)>| {
+            let mut sets = vec![VarSet::new(count); self.blocks.len()];
+            for (block, var) in all {
+                if let Some(place) = places[var.0 as usize] {
+                    sets[block].add(place);
+                }
+            }
+            sets
+        };
+        let (mut blocks, replaced) = (sets(read), sets(replaced));
+        let mut is_done = false;
+        while !is_done {
+            is_done = true;
+            // Most arrows lead down, so this order finishes in two or three rounds.
+            for (number, block) in self.blocks.iter().enumerate().rev() {
+                for arrow in &block.next {
+                    if arrow.to != number {
+                        let after = std::mem::take(&mut blocks[arrow.to]);
+                        is_done &= !blocks[number].add_all(&after, &replaced[number]);
+                        blocks[arrow.to] = after;
+                    }
+                }
+            }
+        }
+        Needed { places, blocks }
     }
 
     /// Every step, in the order they were made.
     pub fn steps(&self) -> impl Iterator<Item = (StepId, &Step)> {
         (0..).map(StepId).zip(&self.steps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each block sets two variables. It reads the first one, and the last block reads the
+    /// second ones of all.
+    fn needed(count: usize) -> Needed {
+        let node = zeroday_rust::read(String::new()).root();
+        let var = |number: usize| Value::In(Var(number as u32), node, Path::WHOLE);
+        let set = |number: usize, from| Step {
+            node,
+            action: Action::Set(Var(number as u32), from),
+        };
+        let mut steps = Vec::new();
+        for number in 0..count {
+            steps.push(set(2 * number, Vec::new()));
+            steps.push(set(2 * number + 1, vec![var(2 * number)]));
+        }
+        let all = (0..count).map(|number| var(2 * number + 1)).collect();
+        steps.push(set(2 * count, all));
+        let ids = |from: usize, to: usize| (from as u32..to as u32).map(StepId).collect();
+        let mut blocks: Vec<Block> = (0..count)
+            .map(|number| Block {
+                steps: ids(2 * number, 2 * number + 2),
+                next: vec![Arrow {
+                    to: number + 1,
+                    test: None,
+                }],
+            })
+            .collect();
+        blocks.push(Block {
+            steps: ids(2 * count, 2 * count + 1),
+            next: Vec::new(),
+        });
+        let variable = Variable {
+            is_named: false,
+            call: None,
+            is_seen_by_caller: false,
+            is_own_copy: false,
+        };
+        let graph = Graph {
+            blocks,
+            result: Var(2 * count as u32),
+            end: Some(count),
+            is_cut: false,
+            keeps_fields: Default::default(),
+            inputs_of_closures: Default::default(),
+            answers: Default::default(),
+            steps,
+            vars: vec![variable; 2 * count + 1],
+        };
+        graph.needed()
+    }
+
+    #[test]
+    fn a_variable_is_needed_until_the_last_one_reads_it() {
+        let needed = needed(3);
+        // The second one of the first block.
+        let blocks = (0..4).map(|block| needed.has(block, Var(1)));
+        assert_eq!(blocks.collect::<Vec<_>>(), [false, true, true, true]);
+        assert!((0..4).all(|block| !needed.has(block, Var(0))));
+    }
+
+    /// With all variables of all blocks, this took gigabytes.
+    #[test]
+    fn very_many_variables_need_little_memory() {
+        for count in [5_000, 40_000] {
+            let needed = needed(count);
+            let size: usize = needed.blocks.iter().map(|set| set.0.len()).sum();
+            assert!(size <= 2_000_000, "{size}");
+            assert!(needed.has(count, Var(1)));
+            assert!(!needed.has(count, Var(0)));
+        }
     }
 }

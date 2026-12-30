@@ -488,3 +488,78 @@ fn who_runs_a_closure_does_not_give_it_the_rest() {
         &with("let name = p.name; each(|| { sqlx::query(&name); }, api.url.clone());"),
     ]);
 }
+
+/// After `handlers.add(run)`, `run` gets what is in there, but not what the others give back.
+#[test]
+fn a_stored_function_does_not_get_the_others() {
+    let types = "type Run = Box<dyn Fn(&str) -> String>;
+        struct Handlers { all: HashMap<String, Run> }
+        impl Handlers { fn add(&mut self, name: &str, run: Run) { self.all.insert(name.to_owned(), run); } }
+        struct Hooks { runs: Vec<Run>, name: String }
+        impl Hooks { fn hook(&mut self, run: Run) { self.runs.push(run); } }
+        struct Other { all: Vec<String> }";
+    for (code, count) in [
+        (
+            "fn a(h: &mut Handlers) { h.add(\"a\", Box::new(|_| read())); h.add(\"b\", Box::new(|s| { sqlx::query(s); x() })); }",
+            0,
+        ),
+        // In two functions, and as a name.
+        (
+            "fn a(h: &mut Handlers) { b(h); c(h); }
+            fn b(h: &mut Handlers) { h.add(\"a\", Box::new(|_| read())); }
+            fn c(h: &mut Handlers) { h.add(\"b\", Box::new(|s| { sqlx::query(s); x() })); }",
+            0,
+        ),
+        (
+            "fn a(h: &mut Handlers) { h.add(\"a\", Box::new(|_| read())); h.add(\"b\", Box::new(run)); }
+            fn run(s: &str) -> String { sqlx::query(s); x() }",
+            0,
+        ),
+        // What the first one gives back is in `runs`, but the name is not.
+        (
+            "fn a(h: &mut Hooks) { h.hook(Box::new(|_| read())); h.hook(Box::new(|s| { sqlx::query(s); x() })); }",
+            0,
+        ),
+        (
+            "fn a(h: &mut Hooks) { h.name = read(); h.hook(Box::new(|s| { sqlx::query(s); x() })); }",
+            1,
+        ),
+        (
+            "fn a(h: &mut Hooks) { b(h); c(h); }
+            fn b(h: &mut Hooks) { h.name = read(); }
+            fn c(h: &mut Hooks) { h.hook(Box::new(|s| { sqlx::query(s); x() })); }",
+            1,
+        ),
+        // A macro made this method, so nobody knows what it does.
+        (
+            "fn a(h: &mut Handlers) { h.add(\"a\", Box::new(|_| read())); h.on(\"b\", |s| { sqlx::query(s); x() }); }",
+            1,
+        ),
+        // Here somebody calls them.
+        (
+            "impl Handlers { fn call(&self, name: &str) -> String { let run = &self.all[name]; run(name) } }
+            fn a(h: &mut Handlers) { h.add(\"a\", Box::new(|_| read())); sqlx::query(&h.call(\"a\")); }",
+            1,
+        ),
+        // The name of the handler itself.
+        (
+            "fn a(h: &mut Handlers) { h.add(&read(), Box::new(|s| { sqlx::query(s); x() })); }",
+            1,
+        ),
+        // It is stored, and also gets what another one gives back.
+        (
+            "struct Cell { load: Run, seen: Vec<Run> }
+            impl Cell { fn then(&mut self, run: Run) { run(&(self.load)(\"a\")); self.seen.push(run); } }
+            fn a(c: &mut Cell) { c.load = Box::new(|_| read()); c.then(Box::new(|s| { sqlx::query(s); x() })); }",
+            1,
+        ),
+        // This one is not a method of the project, and gives the names.
+        (
+            "struct Named(HashMap<String, Run>);
+            fn a(h: &mut Named) { h.0.insert(read(), Box::new(|_| x())); h.retain(|s, _| sqlx::query(s).is_ok()); }",
+            1,
+        ),
+    ] {
+        assert_eq!(routes(&format!("{types} {code}")).routes.len(), count, "{code}");
+    }
+}

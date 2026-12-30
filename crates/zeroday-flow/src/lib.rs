@@ -3,7 +3,8 @@
 //! 1. `taint` is what a rule asks for. `picked` finds the code for everything else
 //!    that a rule can name, such as a field.
 //! 2. `build` cuts each function into a `graph` of simple steps. `fields` knows which
-//!    parts of a value are apart, such as `user.name` and `user.id`.
+//!    parts of a value are apart, such as `user.name` and `user.id`, and `functions`
+//!    which of them only hold functions.
 //! 3. `site` works out what each call means for the rule. `library` knows
 //!    common libraries, and `foreign` tells which values they made. `visitors`
 //!    finds the inputs that a web framework fills in. `shared` finds the types
@@ -26,6 +27,7 @@ mod fields;
 mod fixed;
 mod follow;
 mod foreign;
+mod functions;
 mod graph;
 mod letters;
 mod library;

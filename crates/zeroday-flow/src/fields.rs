@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rayon::prelude::*;
 use zeroday_ast::{File, Kind, NodeId, Place, Project, Tree, is_text_or_list};
 
-use crate::library;
+use crate::{functions, library};
 
 /// How many names a path can have. After that, it is about everything below.
 const MAX_PARTS: usize = 3;
@@ -28,6 +28,8 @@ pub struct Path {
     is_vague: bool,
     /// Whether it is about what comes out if somebody calls the value, as in `run(name)`.
     is_answer: bool,
+    /// Whether it leaves out the functions in there, as nobody calls them.
+    is_uncalled: bool,
 }
 
 impl Path {
@@ -37,6 +39,7 @@ impl Path {
         len: 0,
         is_vague: false,
         is_answer: false,
+        is_uncalled: false,
     };
 
     /// Comes after all others when they are sorted.
@@ -45,12 +48,19 @@ impl Path {
         len: u8::MAX,
         is_vague: true,
         is_answer: true,
+        is_uncalled: true,
     };
 
     /// Something in a value.
     pub const VAGUE: Path = Path {
         is_vague: true,
         ..Path::WHOLE
+    };
+
+    /// Something in a value, but not in the functions that it holds.
+    pub const UNCALLED: Path = Path {
+        is_uncalled: true,
+        ..Path::VAGUE
     };
 
     /// What comes out of a function.
@@ -84,6 +94,7 @@ impl Path {
         Path {
             is_vague: true,
             is_answer: self.is_answer,
+            is_uncalled: self.is_uncalled,
             ..first
         }
     }
@@ -104,6 +115,7 @@ impl Path {
     /// Goes further into the value.
     pub fn then(mut self, next: Path) -> Path {
         self.is_answer |= next.is_answer;
+        self.is_uncalled |= next.is_uncalled;
         for &part in next.parts() {
             if self.is_vague {
                 return self;
@@ -136,6 +148,7 @@ impl Path {
         }
         rest.is_vague = self.is_vague;
         rest.is_answer = self.is_answer;
+        rest.is_uncalled = self.is_uncalled;
         rest
     }
 }
@@ -166,8 +179,17 @@ pub struct Fields {
     siblings: Vec<HashSet<u32>>,
     /// The part for a name if we do not know the type, by the number of the name.
     plain: Vec<Part>,
+    /// The parts that only hold functions.
+    functions: HashSet<Part>,
+    /// The structs that only hold functions, by their full names.
+    of_functions: HashSet<String>,
     /// The names that only some types have next to each other.
     unsure: HashSet<u32>,
+    /// The parts of your own structs, without those that can turn into something else. A
+    /// value with one of them never has a part of another struct.
+    fixed: HashSet<Part>,
+    /// The full names of your own types that cannot turn into something else.
+    fixed_types: HashSet<String>,
     /// The parts of each type, by its full name. That can also be a case of an enum.
     types: HashMap<String, HashMap<u32, Part>>,
     /// The full names of all cases of enums.
@@ -200,8 +222,17 @@ const CHANGING: &[&str] = &[
     "Stream",
 ];
 
-/// Traits that do the same with a method. Somebody can derive them with a library.
-const DERIVED: &[&str] = &["AsMut", "AsRef", "Borrow", "BorrowMut", "Into"];
+/// Traits that do the same with a method. Somebody can derive them with a library. The last two
+/// give a type the methods of one of its fields.
+const DERIVED: &[&str] = &[
+    "AsMut",
+    "AsRef",
+    "Borrow",
+    "BorrowMut",
+    "Into",
+    "Delegate",
+    "Shrinkwrap",
+];
 
 impl Fields {
     pub fn of(project: &Project) -> Self {
@@ -225,11 +256,9 @@ impl Fields {
             fields.tuples.push(parts.into_values().collect());
         }
         let mut types: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        let mut unions: HashSet<&str> = HashSet::new();
         for file in &found {
             fields.changing.extend(file.changing.iter().cloned());
             fields.comparing.extend(file.comparing.iter().cloned());
-            unions.extend(file.unions.iter().map(String::as_str));
             for name in &file.used {
                 fields.name(name);
             }
@@ -265,24 +294,159 @@ impl Fields {
             file.compares_unknown
                 || types.any(|ty| !project.is_own(ty) && !library::cannot_hold_text(ty))
         });
+        follow_aliases(project, &mut fields.changing);
+        follow_aliases(project, &mut fields.comparing);
+        fields.comparing.retain(|ty| !is_plain(ty));
+        fields.add_structs(project, types, &found);
+        fields.add_functions(project);
+        fields.add_cases(cases);
+        fields
+    }
+
+    /// Adds the parts of each struct, and finds out which are fixed.
+    fn add_structs(
+        &mut self,
+        project: &Project,
+        types: Vec<(&str, BTreeSet<&str>)>,
+        found: &[Found],
+    ) {
+        let unions = found.iter().flat_map(|file| &file.unions);
+        let unions: HashSet<&str> = unions.map(String::as_str).collect();
+        let given_away = found.iter().flat_map(|file| &file.given_away);
+        let given_away: HashSet<&str> = given_away.map(String::as_str).collect();
+        let turning = found.iter().flat_map(|file| &file.turning);
+        let mut turning: HashSet<String> = turning.cloned().collect();
+        follow_aliases(project, &mut turning);
+        // Names in a type that is fixed, and in one that is not.
+        let mut fixed: HashSet<u32> = HashSet::new();
+        let mut loose: HashSet<u32> = HashSet::new();
         for (ty, names) in types {
-            let names: BTreeSet<u32> = names.into_iter().map(|name| fields.name(name)).collect();
+            // `Data(state)` has a `0`, but a library reads the `state` without it.
+            let is_number = |name: &&str| name.starts_with(|c: char| c.is_ascii_digit());
+            let can_turn = unions.contains(ty)
+                || turning.contains(ty)
+                || given_away.contains(ty.rsplit("::").next().unwrap_or(ty))
+                || self.changing.contains(ty)
+                || !project.is_own(ty);
+            let is_loose = can_turn || names.iter().any(is_number);
+            if !can_turn {
+                self.fixed_types.insert(ty.to_owned());
+            }
+            let names: BTreeSet<u32> = names.into_iter().map(|name| self.name(name)).collect();
             let parts = match unions.contains(ty) {
                 // All fields are at the same place, so none is next to another.
                 true => {
                     let alone = names.into_iter();
-                    let alone = alone.map(|name| fields.new_type(&BTreeSet::from([name])));
+                    let alone = alone.map(|name| self.new_type(&BTreeSet::from([name])));
                     alone.flatten().collect()
                 }
-                false => fields.new_type(&names),
+                false => self.new_type(&names),
             };
-            fields.types.insert(ty.to_owned(), parts);
+            if is_loose {
+                loose.extend(parts.keys());
+            } else {
+                fixed.extend(parts.keys());
+                self.fixed.extend(parts.values());
+            }
+            self.types.insert(ty.to_owned(), parts);
         }
-        fields.follow_aliases(project);
-        fields.comparing.retain(|ty| !is_plain(ty));
-        fields.find_plain_ones();
-        fields.add_cases(cases);
-        fields
+        self.find_plain_ones();
+        // Without the type, a name can be in any of them.
+        for &name in fixed.difference(&loose) {
+            self.fixed.insert(self.plain[name as usize]);
+        }
+    }
+
+    /// Whether a function can take the arguments of a method call. It cannot if it wants
+    /// one of your own types, and gets another one.
+    pub fn fits(&self, project: &Project, call: Place, function: Place) -> bool {
+        let file = project.file(call.file);
+        let tree = &project.file(function.file).tree;
+        let (Kind::MethodCall { args, .. }, Kind::Function { params, .. }) =
+            (file.tree.kind(call.node), tree.kind(function.node))
+        else {
+            return true;
+        };
+        let inputs = params
+            .iter()
+            .skip(usize::from(tree.is_method(function.node)));
+        // With a `#[cfg]`, nobody knows which is which.
+        let is_plain = |&id: &NodeId| !tree.is_conditional(id);
+        if args.len() != inputs.len() || !params.iter().all(is_plain) {
+            return true;
+        }
+        let known = |place: Place| {
+            let ty = project.type_of(place)?;
+            let name = ty.with_target().last()?.name.clone();
+            let is_one = |at: &Place| {
+                let kind = project.file(at.file).tree.kind(at.node);
+                matches!(kind, Kind::TypeDef { .. })
+            };
+            let defined = project.defined(&name);
+            let is_it = self.fixed_types.contains(&name) && defined.iter().all(is_one);
+            is_it.then_some((name, defined))
+        };
+        args.iter().zip(inputs).all(|(&arg, &input)| {
+            let wanted = known(Place {
+                node: input,
+                ..function
+            });
+            let given =
+                wanted.and_then(|wanted| Some((wanted, known(Place { node: arg, ..call })?)));
+            given.is_none_or(|((wanted, places), (given, others))| {
+                let last = |name: &str| name.rsplit("::").next().map(str::to_owned);
+                last(&wanted) == last(&given) || places.iter().any(|at| others.contains(at))
+            })
+        })
+    }
+
+    /// Finds the fields and structs that only hold functions. For a value of an unknown type,
+    /// all fields with that name have to be like that.
+    fn add_functions(&mut self, project: &Project) {
+        let files: Vec<_> = project.files().collect();
+        let found = files.par_iter().flat_map_iter(|&(id, file)| {
+            let tree = &file.tree;
+            tree.nodes().filter_map(move |node| match *tree.kind(node) {
+                Kind::FieldDef { name, ty } => {
+                    let ty = Place { file: id, node: ty };
+                    let owner = tree.name_node(tree.node(node).parent?);
+                    let is_one = functions::is_all_that_is_in(project, ty);
+                    let name = name.map(|name| tree.text(name));
+                    Some((name, is_one, file.names.globals(owner)))
+                }
+                _ => None,
+            })
+        });
+        let found: Vec<_> = found.collect();
+        // Whether some fields with a name are like that, and whether all are.
+        let mut plain: HashMap<u32, (bool, bool)> = HashMap::new();
+        let mut types: HashMap<&String, bool> = HashMap::new();
+        for (name, is_one, owners) in found {
+            for owner in owners {
+                *types.entry(owner).or_insert(true) &= is_one;
+            }
+            let Some(&name) = name.and_then(|name| self.names.get(name)) else {
+                continue;
+            };
+            let (some, all) = plain.entry(name).or_insert((false, true));
+            *some |= is_one;
+            *all &= is_one;
+            if is_one {
+                let parts = owners
+                    .iter()
+                    .filter_map(|ty| self.types.get(ty)?.get(&name));
+                self.functions.extend(parts);
+            }
+        }
+        for (name, (some, all)) in plain {
+            if all {
+                self.functions.insert(self.plain[name as usize]);
+            } else if some {
+                self.unsure.insert(name);
+            }
+        }
+        let types = types.into_iter().filter(|&(_, is_one)| is_one);
+        self.of_functions = types.map(|(ty, _)| ty.clone()).collect();
     }
 
     /// Adds the parts of each case, sorted by its full name. A value is only one case at a
@@ -414,23 +578,6 @@ impl Fields {
         part.map_or_else(|| self.part(name), |&part| Path::of(part))
     }
 
-    /// After `type A = B`, an `impl` for `A` is one for `B`.
-    fn follow_aliases(&mut self, project: &Project) {
-        for types in [&mut self.changing, &mut self.comparing] {
-            let mut todo: Vec<String> = types.iter().cloned().collect();
-            while let Some(name) = todo.pop() {
-                for place in project.defined(&name) {
-                    let file = project.file(place.file);
-                    if let Kind::TypeAlias { ty, .. } = file.tree.kind(place.node) {
-                        let real = file.names.globals(*ty).iter();
-                        let new = real.filter(|&real| types.insert(real.clone()));
-                        todo.extend(new.cloned().collect::<Vec<_>>());
-                    }
-                }
-            }
-        }
-    }
-
     /// One part of a tuple with this many. That can also be a `struct Pair(A, B)`.
     pub fn in_tuple(&self, number: usize, length: usize) -> Path {
         // There is no difference between `(a,)` and the first one of more.
@@ -448,6 +595,11 @@ impl Fields {
     /// Whether a type turns into something else, as in `(*guard).name`.
     pub fn is_changing(&self, ty: &str) -> bool {
         self.changing.contains(ty)
+    }
+
+    /// Whether nothing but functions is in a struct, by its full name.
+    pub fn only_holds_functions(&self, ty: &str) -> bool {
+        self.of_functions.contains(ty)
     }
 
     /// Whether somebody wrote down what `==` means for a value. Then two different ones
@@ -491,6 +643,7 @@ impl Fields {
         pairs.all(|(a, b)| name(a) == name(b))
             // A function can do more than what comes out of it.
             && (inner.is_answer || !outer.is_answer)
+            && (inner.is_uncalled || !outer.is_uncalled)
             && match outer.is_vague {
                 true => length <= longer,
                 false => length == longer && !inner.is_vague,
@@ -499,14 +652,25 @@ impl Fields {
 
     /// Compares the part `held` with the part `read` of the same value.
     pub fn meet(&self, held: Path, read: Path) -> Meeting {
+        if read.is_uncalled
+            && held
+                .parts()
+                .iter()
+                .any(|part| self.functions.contains(part))
+        {
+            return Meeting::Apart;
+        }
         for (&one, &two) in held.parts().iter().zip(read.parts()) {
+            let are_fixed = self.fixed.contains(&one) && self.fixed.contains(&two);
             let (one, two) = (&self.parts[one.0 as usize], &self.parts[two.0 as usize]);
             if one.name == two.name && one.name != 0 {
                 continue;
             }
             // `guard.name` can also be the `name` of what is in the `guard`. So it is only
-            // another part if the type that has the first one has it too.
-            return match self.siblings[one.siblings as usize].contains(&two.name) {
+            // another part if the type that has the first one has it too, or if none of those
+            // types can be a guard.
+            let has_both = self.siblings[one.siblings as usize].contains(&two.name);
+            return match are_fixed || has_both {
                 true => Meeting::Apart,
                 false => Meeting::Together(Path::VAGUE, Path::VAGUE),
             };
@@ -530,6 +694,11 @@ struct Found {
     cases: Vec<String>,
     unions: Vec<String>,
     changing: Vec<String>,
+    /// Types with an `impl` that gives a part of them as another type.
+    turning: Vec<String>,
+    /// Words in macro calls between other items, such as `Guard` in `forward!(Guard, inner)`.
+    /// Those can write any `impl`.
+    given_away: Vec<String>,
     comparing: Vec<String>,
     /// The same for a type that only a macro knows, as in `impl Deref for $ty`.
     changes_any: bool,
@@ -581,9 +750,25 @@ impl Found {
                     path: Some(_),
                     parts,
                 } => found.used.extend(names_of(tree, parts)),
+                Kind::Macro { .. } if is_an_item(tree, node) => {
+                    let words = tree.tokens(tree.node(node).span).iter();
+                    let words = words.map(|&word| tree.text(word));
+                    let names = words.filter(|word| word.starts_with(char::is_uppercase));
+                    found.given_away.extend(names.map(str::to_owned));
+                }
                 Kind::Impl {
-                    interface, target, ..
+                    interface,
+                    target,
+                    items,
                 } => {
+                    // `delegate! { to self.inner { fn save(&self); } }`
+                    if items
+                        .iter()
+                        .any(|&item| matches!(tree.kind(item), Kind::Macro { .. }))
+                    {
+                        let types = file.names.globals(tree.name_node(*target)).iter();
+                        found.turning.extend(types.cloned());
+                    }
                     let Some(interface) = *interface else {
                         continue;
                     };
@@ -608,6 +793,9 @@ impl Found {
                         found.compares_any |= is_any;
                         found.compares_unknown |= types.is_empty() || can_be_any;
                         found.comparing.extend(types.into_iter().cloned());
+                    }
+                    if names.iter().any(|name| DERIVED.contains(name)) {
+                        found.turning.extend(types.clone().cloned());
                     }
                     if can_be_any || names.iter().any(|name| CHANGING.contains(name)) {
                         found.changing.extend(types.cloned());
@@ -642,6 +830,27 @@ impl Found {
             let case = format!("{ty}::{name}");
             self.types.push((case.clone(), names.clone()));
             self.cases.push(case);
+        }
+    }
+}
+
+/// Whether something is next to functions and types, and not in the code of one.
+fn is_an_item(tree: &Tree, node: NodeId) -> bool {
+    let parent = tree.node(node).parent.map(|parent| tree.kind(parent));
+    matches!(parent, None | Some(Kind::File { .. } | Kind::Module { .. }))
+}
+
+/// After `type A = B`, an `impl` for `A` is one for `B`.
+fn follow_aliases(project: &Project, types: &mut HashSet<String>) {
+    let mut todo: Vec<String> = types.iter().cloned().collect();
+    while let Some(name) = todo.pop() {
+        for place in project.defined(&name) {
+            let file = project.file(place.file);
+            if let Kind::TypeAlias { ty, .. } = file.tree.kind(place.node) {
+                let real = file.names.globals(*ty).iter();
+                let new = real.filter(|&real| types.insert(real.clone()));
+                todo.extend(new.cloned().collect::<Vec<_>>());
+            }
         }
     }
 }
@@ -722,19 +931,51 @@ mod tests {
         let meet = |a: &str, b: &str| fields.meet(fields.part(a), fields.part(b));
         let unknown = Meeting::Together(Path::VAGUE, Path::VAGUE);
         assert_eq!(meet("id", "team"), Meeting::Apart);
-        // Not every type with a `name` has an `id`, so it needs the type.
+        // Not every type with a `name` has an `id`, but no type turns into another one.
         assert!(fields.is_unsure("name") && !fields.is_unsure("id"));
-        assert_eq!(meet("name", "id"), unknown);
+        assert_eq!(meet("name", "id"), Meeting::Apart);
         let user = fields.types.keys().find(|name| name.ends_with("User"));
         let user = fields.part_of(user.into_iter(), "name");
         assert_eq!(fields.meet(user, fields.part("id")), Meeting::Apart);
-        assert_eq!(fields.meet(user, fields.part("size")), unknown);
+        assert_eq!(fields.meet(user, fields.part("size")), Meeting::Apart);
         // Nobody defines this one.
         assert_eq!(meet("id", "other"), unknown);
         assert_eq!(
             meet("id", "id"),
             Meeting::Together(Path::WHOLE, Path::WHOLE)
         );
+    }
+
+    /// A `Guard` can be a `User` too if something turns it into one.
+    #[test]
+    fn a_value_is_only_one_type() {
+        let types = "struct Guard { inner: User } struct User { size: B }";
+        let is_apart = |more: &str| {
+            let fields = fields(&format!("{types} {more}"));
+            fields.meet(fields.part("inner"), fields.part("size")) == Meeting::Apart
+        };
+        assert!(is_apart("impl Guard { fn new() {} }"));
+        assert!(is_apart("impl Clone for Guard {}"));
+        assert!(!is_apart("impl std::ops::Deref for Guard {}"));
+        assert!(!is_apart("impl AsRef<User> for Guard {}"));
+        assert!(!is_apart("type Lock = Guard; impl AsRef<User> for Lock {}"));
+        assert!(!is_apart(
+            "impl Guard { delegate! { to self.inner { fn save(&self); } } }"
+        ));
+        assert!(!is_apart("forward!(Guard, inner);"));
+        assert!(!is_apart(
+            "#[derive(Shrinkwrap)] struct Other { inner: User }"
+        ));
+        assert!(!is_apart("union Both { size: B, id: B }"));
+        // The type of a value says more than the names of its fields.
+        let fields = fields(&format!(
+            "{types} struct Other {{ size: C, id: C }} impl Deref for Other {{}}"
+        ));
+        let user = fields.types.keys().find(|name| name.ends_with("User"));
+        let size = fields.part_of(user.into_iter(), "size");
+        let meet = |size| fields.meet(fields.part("inner"), size);
+        assert_eq!(meet(size), Meeting::Apart);
+        assert_ne!(meet(fields.part("size")), Meeting::Apart);
     }
 
     #[test]
@@ -752,6 +993,28 @@ mod tests {
         );
         let unknown = Meeting::Together(Path::VAGUE, Path::VAGUE);
         assert_eq!(meet(name, Path::VAGUE), unknown);
+    }
+
+    /// Who only gets what is in a value cannot get what comes out of a function in there.
+    #[test]
+    fn functions_that_nobody_calls() {
+        let fields = fields(
+            "struct Hooks { runs: Vec<Box<dyn Fn(&str)>>, all: Vec<fn(u8)>, name: String }
+             struct Names { all: Vec<String> }",
+        );
+        let get = |held: Path| fields.meet(held, Path::UNCALLED);
+        assert_eq!(get(fields.part("runs")), Meeting::Apart);
+        assert_ne!(get(fields.part("name")), Meeting::Apart);
+        // This name can also be the one of a list of texts.
+        assert_ne!(get(fields.part("all")), Meeting::Apart);
+        let of = |ty: &str, name: &str| {
+            let ty = fields.types.keys().find(|full| full.ends_with(ty));
+            fields.part_of(ty.into_iter(), name)
+        };
+        assert_eq!(get(of("Hooks", "all")), Meeting::Apart);
+        assert_ne!(get(of("Names", "all")), Meeting::Apart);
+        assert!(fields.is_in(Path::UNCALLED, Path::VAGUE));
+        assert!(!fields.is_in(Path::VAGUE, Path::UNCALLED));
     }
 
     #[test]

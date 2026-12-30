@@ -69,7 +69,7 @@ fn main() -> std::process::ExitCode {
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, picked, follow, constants, site, foreign, outgoing, visitors, build, shared, fixed, walk, letters, ways, route, taint, marks, graph, fields, library",
+            "a module may only use those after it: run, picked, follow, constants, site, foreign, outgoing, visitors, build, shared, fixed, walk, letters, ways, route, taint, marks, graph, fields, functions, library",
         )
         .layers([
             "zeroday_flow::run",
@@ -91,6 +91,7 @@ fn main() -> std::process::ExitCode {
             "zeroday_flow::marks",
             "zeroday_flow::graph",
             "zeroday_flow::fields",
+            "zeroday_flow::functions",
             "zeroday_flow::library",
         ]),
         Decision::new(
@@ -166,7 +167,7 @@ fn main() -> std::process::ExitCode {
         )
         .no_use("rayon")
         .in_files(SDK)
-        .in_files("crates/zeroday-ast/src/calls/leads.rs"),
+        .in_files("crates/zeroday-ast/src/{calls/leads,hidden,passed_on}.rs"),
         Decision::new("no-exit", "return an error, so that files are cleaned up")
             .no_call("std::process::exit")
             .no_call("std::process::abort")

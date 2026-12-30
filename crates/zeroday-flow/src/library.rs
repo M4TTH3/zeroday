@@ -39,6 +39,8 @@ pub fn function(name: &str) -> Option<Effect> {
         "app_data" | "extensions" | "extensions_mut" => Effect::Clean,
         // The program picks the name of a temporary file.
         "into_temp_path" => Effect::Clean,
+        // What a database finds is not what you searched for. This one is from `redis`.
+        "query_async" => Effect::Clean,
         // These answer requests later. No request comes out of them.
         "make_service_fn"
         | "serve_connection"
@@ -90,6 +92,7 @@ pub fn function(name: &str) -> Option<Effect> {
         | "scan" | "fold" | "try_fold" | "spawn" | "spawn_blocking" | "from_fn" | "call_once" => {
             Effect::Closure
         }
+        name if reads_rows(name) => Effect::Closure,
         "map_or" => Effect::ClosureOrOther,
         // From `sql_builder`, which escapes the value, but not the name of the column.
         "and_where_in_quoted"
@@ -267,10 +270,22 @@ pub fn is_middleware(function: &str) -> bool {
     }
 }
 
-/// Whether a method of a type gives a request to the code that answers it. The answer is
-/// not what the visitor sent.
+/// Whether a method of a type gives a request to the code that answers it, or a question to a
+/// database. The answer is not what the visitor sent.
 pub fn answers(ty: &str, method: &str) -> bool {
-    ty.ends_with("::Next") && matches!(method, "call" | "run")
+    match ty.split("::").next() {
+        Some("deadpool_postgres" | "postgres" | "tokio_postgres") => matches!(
+            method,
+            "query" | "query_one" | "query_opt" | "query_typed" | "simple_query"
+        ),
+        // `find_one_and_update` can give what it has just written.
+        Some("mongodb") => {
+            let writes = ["_and_replace", "_and_update"];
+            method.starts_with("find") && !writes.iter().any(|end| method.contains(end))
+                || method == "aggregate"
+        }
+        _ => ty.ends_with("::Next") && matches!(method, "call" | "run"),
+    }
 }
 
 /// Whether a method gives a number, by its name, as `value.as_u64()` does for JSON.
@@ -714,6 +729,15 @@ pub fn opens(method: &str) -> bool {
             | "try_write"
             | "write"
             | "write_owned"
+    )
+}
+
+/// Whether a method of `rusqlite` gives each row of a table to its closure. What you search
+/// for, as in `query_row(sql, [name], |row| row.get(0))`, is not in the row.
+pub fn reads_rows(method: &str) -> bool {
+    matches!(
+        method,
+        "query_and_then" | "query_map" | "query_row" | "query_row_and_then"
     )
 }
 
@@ -2559,9 +2583,18 @@ pub fn is_from(name: &str, packages: &[&str]) -> bool {
         || packages.iter().any(|package| first.contains(package))
 }
 
-/// Whether a type is a database connection, by its full name.
+/// Whether a type is a database connection, by its full name. deadpool calls it an `Object`.
 fn is_a_connection(ty: &str) -> bool {
-    let mut ends = ["Client", "Conn", "Connection", "Pool", "Transaction"].iter();
+    let mut ends = [
+        "Client",
+        "Conn",
+        "Connection",
+        "Pool",
+        "Transaction",
+        "deadpool::Object",
+        "managed::Object",
+    ]
+    .iter();
     ends.any(|end| ty.ends_with(end)) && is_from(ty, &databases().collect::<Vec<_>>())
 }
 
@@ -2637,6 +2670,13 @@ pub fn starts_a_query(name: &str) -> bool {
     );
     // Without an owner, it is from `use diesel::dsl::*`.
     is_it && (owner.is_empty() || owner.split("::").next() == Some("diesel"))
+}
+
+/// Whether a function runs a query that diesel built, by its full name. What comes out can have
+/// what the query inserted, but the connection stays the same.
+pub fn runs_a_query(name: &str) -> bool {
+    let is_diesels = matches!(name.split("::").next(), Some("diesel" | "diesel_async"));
+    is_diesels && name.contains("::RunQueryDsl::")
 }
 
 /// Whether a type is a statement and not a connection, by its full name.
@@ -2991,6 +3031,27 @@ pub const PARTS_OF_A_SERVER: &[&str] = &[
     "tower_http::trace::TraceLayer",
 ];
 
+/// Whether a function by its full name takes the code for one address, as in `get(load)`. What
+/// that answers goes to the visitor, and not to the `save` in `get(load).post(save)`.
+pub fn takes_a_handler(function: &str) -> bool {
+    let (module, name) = function.rsplit_once("::").unwrap_or(("", function));
+    let is_method = matches!(
+        name,
+        "any"
+            | "connect"
+            | "delete"
+            | "get"
+            | "head"
+            | "on"
+            | "options"
+            | "patch"
+            | "post"
+            | "put"
+            | "trace"
+    );
+    is_method && matches!(module, "actix_web::web" | "axum::routing")
+}
+
 /// `None` if the type is only for servers. `body` is the `T` of a `Request<T>`.
 pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
     let ends = |full: &str| {
@@ -3219,6 +3280,8 @@ impl Look<'_> {
             };
             return cannot_hold_text(&ty.name) && !(is_in_list && is_letter(last))
                 || is_a_connection(&ty.name)
+                    // A pool can also lend out a type of yours, which its manager makes.
+                    && !ty.args.iter().any(|arg| self.project.is_own(&arg.name))
                 || HOLDERS.contains(&last)
                     && ty.args.first().is_some_and(is_harmless)
                     && !ty.args.get(1).is_some_and(has_text);
@@ -3270,8 +3333,8 @@ pub fn is_of_a_hash(name: &str) -> bool {
     is_one && !name.split("::").any(is_container)
 }
 
-/// Whether a function writes anything as letters and digits, so that it cannot be a part of a
-/// path or a command. Base64 also has `+`, `/` and `=`.
+/// Whether a function writes anything as letters and digits, so nobody can put a `..`, a quote
+/// or a space in there. Base64 also has `+`, `/` and `=`.
 pub fn writes_letters(function: &str) -> bool {
     matches!(
         function,

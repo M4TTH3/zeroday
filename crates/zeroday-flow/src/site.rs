@@ -10,7 +10,7 @@ use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type};
 use crate::fields::{Fields, Path};
 use crate::fixed;
 use crate::foreign;
-use crate::graph::{self, About, Action, Call, Graph, StepId, Value, Var};
+use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
 use crate::letters::{Filter, Letters};
 use crate::library::{self, Effect, SINKS};
 use crate::outgoing::{self, Outgoing};
@@ -646,6 +646,10 @@ pub struct Sites<'a> {
     origins: RefCell<HashMap<(Var, bool), Origins>>,
     /// See [`Sites::bounds_of`].
     bounds: RefCell<HashMap<String, Rc<Option<Vec<String>>>>>,
+    /// See [`Sites::all`].
+    all: OnceCell<HashMap<StepId, Site>>,
+    /// See [`Graph::needed`].
+    needed: OnceCell<Needed>,
     /// Whether something was left out, because there was too much.
     pub is_cut: Cell<bool>,
 }
@@ -684,6 +688,8 @@ impl<'a> Sites<'a> {
             types: RefCell::default(),
             origins: RefCell::default(),
             bounds: RefCell::default(),
+            all: OnceCell::new(),
+            needed: OnceCell::new(),
             is_cut: Cell::new(graph.is_cut),
         }
     }
@@ -854,14 +860,21 @@ impl<'a> Sites<'a> {
         }
     }
 
-    /// Looks at every call.
-    pub fn all(&self) -> HashMap<StepId, Rc<Site>> {
-        let steps = self.graph.steps();
-        let calls = steps.filter_map(|(id, step)| match &step.action {
-            Action::Call(call) => Some((id, Rc::new(self.site(step.node, call)))),
-            _ => None,
-        });
-        calls.collect()
+    /// Looks at every call. A function can be read many times, but this only happens once.
+    pub fn all(&self) -> &HashMap<StepId, Site> {
+        self.all.get_or_init(|| {
+            let steps = self.graph.steps();
+            let calls = steps.filter_map(|(id, step)| match &step.action {
+                Action::Call(call) => Some((id, self.site(step.node, call))),
+                _ => None,
+            });
+            calls.collect()
+        })
+    }
+
+    /// See [`Graph::needed`].
+    pub fn needed(&self) -> &Needed {
+        self.needed.get_or_init(|| self.graph.needed())
     }
 
     /// The arguments of a call that do harm in there, by number.
@@ -1152,7 +1165,7 @@ impl<'a> Sites<'a> {
     /// The arguments that stay as they are, unless one of your own functions says that it
     /// changes them.
     fn kept(&self, node: NodeId, call: &Call, borrowed: &HashSet<usize>) -> Vec<usize> {
-        if self.makes_a_hash(node, &call.args) {
+        if self.makes_a_hash(node, &call.args) || self.runs_a_query(node) {
             return (0..call.args.len()).collect();
         }
         let mut kept = self.kept_by_a_method(node, &call.args, borrowed);
@@ -1280,7 +1293,7 @@ impl<'a> Sites<'a> {
         if let Some(output) = self.outcome_by_rule(node, args) {
             return vec![output];
         }
-        if self.makes_a_hash(node, args) {
+        if self.makes_a_hash(node, args) || self.takes_a_handler(node) {
             return vec![Output::Library(Effect::Clean)];
         }
         match self.own_functions(node) {
@@ -1307,7 +1320,9 @@ impl<'a> Sites<'a> {
         let name = self.name(node);
         let is_of_a_text = library::writes_to_it(name)
             || matches!(library::function(name), Some(effect) if effect != Effect::Clean);
-        let is_it = is_method && !is_of_a_text && !self.is_own(node);
+        // With a trait, `hash.with(name)` can be your own, and give the name.
+        let is_added = self.project.calls().is_added(name);
+        let is_it = is_method && !is_of_a_text && !is_added && !self.is_own(node);
         let Some(&first) = args.first().filter(|_| is_it) else {
             return false;
         };
@@ -1383,6 +1398,39 @@ impl<'a> Sites<'a> {
             })
     }
 
+    /// Whether this is `RunQueryDsl::execute(query, connection)` of diesel.
+    fn runs_a_query(&self, node: NodeId) -> bool {
+        let file = self.file();
+        let Kind::Call { callee, .. } = *file.tree.kind(node) else {
+            return false;
+        };
+        let names = file.names.globals(callee);
+        !names.is_empty() && names.iter().all(|name| library::runs_a_query(name))
+    }
+
+    /// Whether this is something like `get(load)`, or a method of it.
+    fn takes_a_handler(&self, node: NodeId) -> bool {
+        /// No real chain is longer.
+        const MAX_STEPS: usize = 100;
+
+        let file = self.file();
+        let mut start = node;
+        for _ in 0..MAX_STEPS {
+            match *file.tree.kind(start) {
+                Kind::MethodCall { receiver, .. } => start = receiver,
+                Kind::Call { callee, .. } => {
+                    let names = file.names.globals(callee);
+                    let mut all = names.iter();
+                    return !names.is_empty()
+                        && all.all(|name| library::takes_a_handler(name))
+                        && !self.is_own(node);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether a function or macro is one of the project's, by its full name.
     fn is_own(&self, node: NodeId) -> bool {
         let names = self.project.full_names(self.place(node));
@@ -1430,7 +1478,7 @@ impl<'a> Sites<'a> {
                 let is_other = match self.type_of(receiver) {
                     // Also if only an index knows whose method it is.
                     _ if self.is_own(node) => has_many || known != Some(Effect::Passes),
-                    Some(ty) if library::answers(&ty.name, name) => {
+                    Some(ty) if library::answers(&ty.name, name) && !self.gives_back(node) => {
                         return Output::Library(Effect::Clean);
                     }
                     // `cache.get(name)` of any library gives what is in the cache.
@@ -1443,6 +1491,9 @@ impl<'a> Sites<'a> {
                 };
                 if self.matcher.numbers_are_clean && library::gives_a_number(name) {
                     return Output::Library(Effect::Clean);
+                }
+                if self.gets_params(args) && !self.gives_back(node) {
+                    return Output::Library(Effect::First);
                 }
                 match name {
                     // Its path is safe, but not what the visitor put in it.
@@ -1479,6 +1530,23 @@ impl<'a> Sites<'a> {
             None if self.matcher.taint.unknown_is_clean => Output::Library(Effect::Clean),
             None => Output::Guess,
         }
+    }
+
+    /// Whether the last argument is a `params![id]` of a library for databases. The rows that
+    /// it finds do not have the `id`.
+    fn gets_params(&self, args: &[NodeId]) -> bool {
+        let last = args.last().map(|&arg| self.file().tree.kind(arg));
+        let Some(&Kind::Macro { path, .. }) = last else {
+            return false;
+        };
+        let name = library::macro_name(self.project, self.file(), path);
+        matches!(name, Some("named_params" | "params"))
+    }
+
+    /// Whether a call to a database can give what it has just written there, as after
+    /// `INSERT INTO files (name) VALUES ($1) RETURNING name`.
+    pub fn gives_back(&self, node: NodeId) -> bool {
+        fixed::mentions(self.project, self.place(node), "RETURNING")
     }
 
     /// Whether a method can be one of the project that we do not follow, but that has a
@@ -1542,6 +1610,9 @@ impl<'a> Sites<'a> {
             |name: &String| only_uses_a_path(name) || library::is_middleware(name);
         if !names.is_empty() && names.iter().all(is_clean_by_name) {
             return Some(Effect::Clean);
+        }
+        if self.runs_a_query(node) {
+            return Some(Effect::First);
         }
         // `Uuid::parse_str(text)` gives a `Uuid`.
         if self.matcher.numbers_are_clean && !owners.is_empty() && owners.iter().all(is_clean) {

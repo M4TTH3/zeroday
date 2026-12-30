@@ -426,6 +426,8 @@ fn texts_that_are_encoded() {
         "mod hex { pub fn encode(s: &str) -> String { s.trim().to_owned() } } f { sqlx::query(&hex::encode(&p.name)); }",
         "f { let q = html_escape::encode_text(&p.name); sqlx::query(&q); }",
         "f { let q = CODEC.encode(&p.name); sqlx::query(&q); }",
+        // One of the project, and not of the `*`.
+        "use base64::prelude::*; static CODEC: other::Codec = other::new(); f { sqlx::query(&CODEC.encode(&p.name)); }",
     ]);
 }
 
@@ -448,6 +450,9 @@ fn hashes() {
         "f { let q: String = blake3::hash(b\"a\").to_hex().chars().chain(p.name.chars()).collect(); sqlx::query(&q); }",
         // This only holds the text, like any other list.
         "use sha2::digest::generic_array::GenericArray; f { let a = GenericArray::from_slice(p.name.as_bytes()); sqlx::query(a.as_str()); }",
+        // Your own method gives the text that it gets.
+        "trait With { fn with(&self, x: &str) -> String; } impl<T> With for T { fn with(&self, x: &str) -> String { x.to_owned() } }
+        f { let q = sha2::Sha256::digest(b\"a\").with(&p.name); sqlx::query(&q); }",
         // This `Sha256` is your own, and it only has the name.
         "struct Sha256(String); impl Sha256 { fn new() -> Self { Sha256(x()) } fn add(&mut self, x: String) { self.0 = x; } }
         f { let mut h = Sha256::new(); h.add(p.name); sqlx::query(&h.0); }",

@@ -349,6 +349,8 @@ impl<'s> Translator<'s> {
         let rest: Vec<Node> = children(node).into_iter().filter(is_rest).collect();
         let generics = rest.iter().filter(|n| n.kind() == "type_parameters");
         let generics = generics.flat_map(|&list| children(list));
+        // `Page<'a, T>` is used as `Page<User>`, so an `'a` does not count.
+        let generics = generics.filter(|one| one.kind() != "lifetime_parameter");
         let names = generics.filter_map(|one| one.child_by_field_name("name"));
         self.out
             .generics(id, names.map(|name| self.name(name)).collect());

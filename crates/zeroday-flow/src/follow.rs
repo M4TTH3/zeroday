@@ -18,7 +18,7 @@ use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Path};
-use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
+use crate::graph::{Action, Call, Graph, Handed, Needed, StepId, Test, Value, Var};
 use crate::letters;
 use crate::library::{self, Effect};
 use crate::marks::{Label, Mark, Marked};
@@ -163,7 +163,7 @@ pub type Lookup<'a> = dyn Fn(usize, &FixedInputs) -> Option<&'a Summary> + Sync 
 pub struct Follower<'a> {
     sites: &'a Sites<'a>,
     graph: &'a Graph,
-    calls: HashMap<StepId, Rc<Site>>,
+    calls: &'a HashMap<StepId, Site>,
     inputs: &'a FixedInputs,
     lookup: &'a Lookup<'a>,
     traces: Vec<Trace>,
@@ -174,8 +174,8 @@ pub struct Follower<'a> {
     /// The same for what a function gives to one of its arguments, by the number
     /// of the argument and of its input.
     handed: HashMap<(StepId, usize, Option<usize>), TraceId>,
-    /// Values that are only used in one block, by its number.
-    short_lived: HashMap<usize, Vec<Var>>,
+    /// See [`Graph::needed`].
+    needed: &'a Needed,
     harmless: HashMap<NodeId, Harmless>,
     hits: BTreeMap<(StepId, Place), Reached>,
     /// The same by the code, with the hash of the way there. A closure that is
@@ -239,7 +239,7 @@ pub fn follow<'a>(
         traces: Vec::new(),
         first: HashMap::new(),
         handed: HashMap::new(),
-        short_lived: graph.short_lived(),
+        needed: sites.needed(),
         harmless: HashMap::new(),
         hits: BTreeMap::new(),
         seen: HashMap::new(),
@@ -715,7 +715,7 @@ impl<'a> Follower<'a> {
     // Calls
 
     fn call(&mut self, fact: &mut Fact, id: StepId, node: NodeId, call: &Call) {
-        let Some(site) = self.calls.get(&id).cloned() else {
+        let Some(site) = self.calls.get(&id) else {
             return;
         };
         // Somebody checked `user.name` before, and reads it again.
@@ -755,7 +755,7 @@ impl<'a> Follower<'a> {
             }
         }
         let mut came = CallOutput::new(self.fields());
-        self.come_out(&mut came, &given, &site);
+        self.come_out(&mut came, &given, site);
         self.hand_on(fact, id, node, call, &given);
         let before = (came.result.len(), came.sources.len());
         for passed in &site.passed {
@@ -791,7 +791,7 @@ impl<'a> Follower<'a> {
             let mark = Mark::new(Label::Source).inside(*at);
             self.mark_new(fact, id, call.to, mark, *stop, inside.as_ref());
         }
-        self.change_inputs(fact, id, call, &came, given.stop, &site);
+        self.change_inputs(fact, id, call, &came, given.stop, site);
     }
 
     /// Marks what a call writes into its inputs, as in `read(&mut name)`.
@@ -1072,6 +1072,15 @@ impl<'a> Follower<'a> {
         (!known.is_empty()).then_some(known)
     }
 
+    /// Whether a call gives the rows of a table to a closure, and is not your own function.
+    fn reads_rows(&self, id: StepId) -> bool {
+        let is_own = |output: &Output| matches!(output, Output::Own(_) | Output::Maybe(_));
+        let outputs = self.calls.get(&id).map(|site| &site.outputs);
+        library::reads_rows(self.name_of(id))
+            && outputs.is_some_and(|all| !all.iter().any(is_own))
+            && !self.sites.gives_back(self.graph.step(id).node)
+    }
+
     /// The marks that a call gives to an input of a function that it gets. `None` if we do
     /// not know that. Then it can be anything that the call gets.
     ///
@@ -1079,20 +1088,39 @@ impl<'a> Follower<'a> {
     /// [`Follower::handed`].
     fn given_by(&mut self, fact: &Fact, step: StepId, handed: Handed) -> Option<Marks> {
         let id = (*self.steps_of_calls.get(&handed.call)?)?;
-        let known = self.known_functions(id)?;
+        let known = match self.known_functions(id) {
+            None if self.reads_rows(id) => return Some(Marks::new()),
+            known => known?,
+        };
         let graph = self.graph;
         let Action::Call(call) = &graph.step(id).action else {
             return None;
         };
-        let keeps_it = |summary: &&Summary| summary.kept.contains(&handed.argument);
-        if call.is_unclear || known.iter().any(keeps_it) {
+        if call.is_unclear {
             return None;
         }
         let stop = Stop::at(self.place(handed.call));
         let mut found = Marks::new();
+        // Somebody calls it later with anything that is there. After
+        // `handlers.insert(name, run)`, that is not what the other handlers give back.
+        let is_kept = known
+            .iter()
+            .any(|summary| summary.kept.contains(&handed.argument));
+        if is_kept {
+            for &value in &call.args {
+                let marks = self.read(fact, value, false).into_iter();
+                let marks =
+                    marks.filter_map(|(m, trace)| Some((m.uncalled(self.fields())?, trace)));
+                let marks = marks.collect();
+                self.merge(&mut found, &marks);
+            }
+        }
         for summary in known {
             let keys = [handed.input, None].map(|input| (handed.argument, input));
-            let keys = &keys[usize::from(handed.input.is_none())..];
+            // For one that is kept, `None` is only a guess that a list calls what is put in it.
+            // But after `run(load()); handlers.push(run)`, it surely gets what `load` gives.
+            let last = if is_kept { 1 } else { 2 };
+            let keys = &keys[usize::from(handed.input.is_none())..last];
             for (mark, trail) in keys.iter().flat_map(|&key| summary.given.of(key)) {
                 let Label::Input(from) = mark.label else {
                     continue;
@@ -1658,10 +1686,8 @@ impl Analysis for Follower<'_> {
         is_new || known || into.safe.len() != before
     }
 
-    fn leave(&mut self, fact: &mut Fact, block: usize) {
-        for &var in self.short_lived.get(&block).into_iter().flatten() {
-            self.clear(fact, var);
-        }
+    fn enter(&mut self, fact: &mut Fact, block: usize) {
+        fact.marks.keep(|var| self.needed.has(block, var));
     }
 
     fn size(&self, fact: &Fact) -> usize {

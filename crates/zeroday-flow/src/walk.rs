@@ -25,8 +25,8 @@ pub trait Analysis {
     /// only added, and passed checks are only removed.
     fn join(&mut self, into: &mut Self::Fact, other: Self::Fact) -> bool;
 
-    /// A block ends here. Can forget what only that block needs.
-    fn leave(&mut self, _fact: &mut Self::Fact, _block: usize) {}
+    /// A block starts here. Can forget what nobody needs from now on.
+    fn enter(&mut self, _fact: &mut Self::Fact, _block: usize) {}
 
     /// How much is known. Decides when to give up.
     fn size(&self, fact: &Self::Fact) -> usize;
@@ -70,7 +70,6 @@ pub fn walk<A: Analysis>(graph: &Graph, analysis: &mut A) -> Option<Vec<Option<A
         for &step in &block.steps {
             analysis.step(&mut fact, step);
         }
-        analysis.leave(&mut fact, number);
         rounds_left = rounds_left.checked_sub(1)?;
         copies_left = copies_left.checked_sub(analysis.size(&fact) * (1 + block.next.len()))?;
         // The last one is not a copy.
@@ -81,6 +80,7 @@ pub fn walk<A: Analysis>(graph: &Graph, analysis: &mut A) -> Option<Vec<Option<A
             {
                 continue;
             }
+            analysis.enter(&mut fact, arrow.to);
             let is_new = match &mut known[arrow.to] {
                 Some(into) => {
                     size -= analysis.size(into);

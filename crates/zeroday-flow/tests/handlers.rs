@@ -446,6 +446,29 @@ fn answers_do_not_come_out_of_a_server() {
     all_are_found(&[&code("run(load)"), &code("x.then(load)")]);
 }
 
+/// What `load` answers goes to the visitor, and not into `save`.
+#[test]
+fn handlers_for_the_same_address() {
+    let code = |router: &str| {
+        format!(
+            "use axum::routing::get; mod own {{ pub fn get(f: fn() -> String) -> Own {{ Own(f()) }} }}
+            struct Own(String); impl Own {{ fn post(self, f: fn(State<App>)) {{ f(self.0) }} }}
+            fn load(Path(name): Path<String>) -> String {{ name }}
+            fn save(State(app): State<App>) {{ sqlx::query(&app.name); }}
+            fn app() {{ {router}; }}"
+        )
+    };
+    none_are_found(&[
+        &code("get(load).post(save)"),
+        &code("Router::new().route(\"/\", get(load).put(load).post(save).layer(x()))"),
+        &code("axum::routing::post(load).post(save)"),
+    ]);
+    all_are_found(&[
+        &code("own::get(load).post(save)"),
+        &code("get(load).post(|Path(name): Path<String>| sqlx::query(&name))"),
+    ]);
+}
+
 /// Real programs have a few hundred routes in one go.
 #[test]
 fn a_router_with_many_routes() {

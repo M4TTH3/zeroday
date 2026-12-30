@@ -24,3 +24,10 @@ pub async fn escaped(State(app): State<App>, Query(p): Query<Params>) -> Result<
     let url = format!("http://images.internal/a?{}", serde_urlencoded::to_string(&p)?);
     Ok(app.client.get(url).query(&[("size", &p.size)]).send().await?.bytes().await?)
 }
+
+/// Text that starts with `&` belongs to the parameters too.
+pub async fn page(State(app): State<App>, Query(p): Query<Params>) -> Result<Bytes, Error> {
+    let mut url = "http://images.internal/all?size=9".to_owned();
+    url.push_str(&format!("&page={}", urlencoding::encode(&p.page)));
+    Ok(app.client.get(url).send().await?.bytes().await?)
+}

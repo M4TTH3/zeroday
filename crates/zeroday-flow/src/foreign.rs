@@ -1,7 +1,7 @@
 //! Tells which values are made by another package, so that their methods are not
 //! the project's own.
 
-use zeroday_ast::{Guess, Kind, NodeId, Place, Project, is_text_or_list};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project, Type, is_text_or_list};
 
 use crate::library;
 
@@ -90,6 +90,17 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
             } => *value,
             // What comes out of a request can be anything.
             Kind::Await { value } if matches!(file.tree.kind(*value), Kind::Call { .. }) => *value,
+            Kind::Await { value: call }
+                if is_a_transaction(
+                    project,
+                    Place {
+                        node: *call,
+                        ..value
+                    },
+                ) =>
+            {
+                return Some(Foreign::Unknown);
+            }
             Kind::MethodCall {
                 receiver,
                 method,
@@ -149,8 +160,9 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                         else {
                             return None;
                         };
-                        let channel = Place { node, ..value };
-                        return is_channel(project, channel).then_some(Foreign::Unknown);
+                        let both = Place { node, ..value };
+                        let is_one = is_channel(project, both) || is_connection(project, both);
+                        return is_one.then_some(Foreign::Unknown);
                     }
                     _ => return None,
                 }
@@ -170,6 +182,65 @@ fn is_channel(project: &Project, value: Place) -> bool {
     names.any(|name| {
         let last = name.rsplit("::").next().unwrap_or(name);
         !project.is_own(name) && library::is_shared(last)
+    })
+}
+
+/// Whether this is `pool.begin()` of a library for databases. It gives something with a
+/// `commit` and a `rollback`.
+fn is_a_transaction(project: &Project, value: Place) -> bool {
+    let file = project.file(value.file);
+    let Kind::MethodCall {
+        receiver,
+        method,
+        args,
+        ..
+    } = file.tree.kind(value.node)
+    else {
+        return false;
+    };
+    let name = file.tree.text(*method);
+    let calls = project.calls();
+    let packages = ["sea_orm", "sqlx"];
+    let pool = project.type_of(Place {
+        node: *receiver,
+        ..value
+    });
+    let is_from_there = |ty: &Type| {
+        // Your own one has no `begin`, so it turns into one of theirs.
+        project.is_own(&ty.name) || library::is_from(&ty.name, &packages)
+    };
+    // Another library can give you a type of yours.
+    let has_one = match pool {
+        Some(ty) => ty.with_target().any(is_from_there),
+        None => packages.iter().any(|name| project.can_use(name)),
+    };
+    let is_own = calls.has_own(name) || calls.is_added(name) || calls.is_declared(name);
+    name == "begin" && args.is_empty() && has_one && !is_own
+}
+
+/// Whether this gives the two ends of a connection, as `socket.split()` does.
+fn is_connection(project: &Project, value: Place) -> bool {
+    let file = project.file(value.file);
+    let Kind::MethodCall {
+        receiver,
+        method,
+        args,
+        ..
+    } = file.tree.kind(value.node)
+    else {
+        return false;
+    };
+    // The `split` of a text gets an argument.
+    let is_split = matches!(file.tree.text(*method), "into_split" | "split") && args.is_empty();
+    let socket = Place {
+        node: *receiver,
+        ..value
+    };
+    let ty = project.type_of(socket).filter(|_| is_split);
+    ty.is_some_and(|ty| {
+        let is_known = ty.with_target().all(|ty| ty.is_known());
+        // The ends of a `Pair<Node, Node>` can be your own.
+        is_known && !ty.with_parts().any(|ty| project.is_own(&ty.name))
     })
 }
 

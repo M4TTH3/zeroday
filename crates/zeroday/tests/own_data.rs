@@ -171,9 +171,13 @@ fn a_field_can_be_safe() {
             1,
             "struct Input { id: Id, text: String } fn f(i: Input) { log(i.text) }",
         ),
-        // Nobody knows if a `Deref` leads to the input.
+        // A `Deref` can lead to the input, but without one, `Open` has no `id`.
         (
             1,
+            "struct Input { id: Id } struct Open { input: Input } impl std::ops::Deref for Open {} fn f(o: Open, i: Input) { let o = Open { input: i }; log(o.id) }",
+        ),
+        (
+            0,
             "struct Input { id: Id } struct Open { input: Input } fn f(o: Open, i: Input) { let o = Open { input: i }; log(o.id) }",
         ),
         // It can be the `id` of something else.

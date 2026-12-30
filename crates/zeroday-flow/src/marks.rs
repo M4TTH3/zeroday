@@ -70,6 +70,12 @@ impl Mark {
         }
     }
 
+    /// The same for a function that only gets what is in this, and cannot call anything that
+    /// it holds.
+    pub fn uncalled(self, fields: &Fields) -> Option<Mark> {
+        self.read(Path::UNCALLED, fields)
+    }
+
     /// The same for what comes out if somebody calls this.
     pub fn answered(self) -> Mark {
         self.beyond(Path::ANSWER)
@@ -136,6 +142,11 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
     pub fn of(&self, of: K) -> impl Iterator<Item = (Mark, &T)> {
         let marks = self.0.range((of, Mark::default())..=(of, Mark::LAST));
         marks.map(|(&(_, mark), value)| (mark, value))
+    }
+
+    /// Leaves out the marks of all other things.
+    pub fn keep(&mut self, is_wanted: impl Fn(K) -> bool) {
+        self.0.retain(|&(of, _), _| is_wanted(of));
     }
 
     pub fn clear(&mut self, of: K) {
@@ -310,6 +321,16 @@ mod tests {
         // One part in the whole value is something else.
         assert_eq!(marks.put(1, mark(part, Path::WHOLE), 'd', &fields), None);
         assert_eq!(marks.len(), 2);
+    }
+
+    /// What is left without the functions says less than the whole value.
+    #[test]
+    fn a_mark_without_the_functions_is_new() {
+        let fields = fields(1);
+        let all = Mark::new(Label::Source);
+        let uncalled = all.inside(Path::UNCALLED);
+        assert!(all.covers(uncalled, &fields));
+        assert!(!uncalled.covers(all, &fields));
     }
 
     #[test]

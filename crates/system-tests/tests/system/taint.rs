@@ -199,12 +199,22 @@ fn harmless_letters() {
     // A strict scan does not believe the rules that letters do no harm.
     let strict = case("harmless_letters", BUILT_IN);
     let strict = strict.scan_with(&["--strict"]);
-    assert_eq!(strict.issues().len(), 5);
+    assert_eq!(strict.issues().len(), 6);
 }
 
 #[test]
 fn names_from_a_hash() {
     check("names_from_a_hash");
+}
+
+#[test]
+fn encoded_names() {
+    check("encoded_names");
+}
+
+#[test]
+fn rows_of_a_database() {
+    check("rows_of_a_database");
 }
 
 #[test]
@@ -467,4 +477,44 @@ fn a_program_is_not_called_by_its_library() {
     };
     assert_eq!(scan(handler, method), 0);
     assert_eq!(scan(method, handler), 1);
+}
+
+#[test]
+fn handlers_in_a_registry() {
+    check("handlers_in_a_registry");
+}
+
+#[test]
+fn arguments_have_to_fit() {
+    check("arguments_have_to_fit");
+}
+
+#[test]
+fn handlers_for_one_address() {
+    check("handlers_for_one_address");
+}
+
+#[test]
+fn connection_stays_the_same() {
+    check("connection_stays_the_same");
+}
+
+#[test]
+fn shared_state_stays_the_same() {
+    check("shared_state_stays_the_same");
+}
+
+#[test]
+fn the_type_picks_the_method() {
+    check("the_type_picks_the_method");
+}
+
+#[test]
+fn the_type_has_the_field() {
+    check("the_type_has_the_field");
+}
+
+#[test]
+fn both_ends_of_a_socket() {
+    check("both_ends_of_a_socket");
 }

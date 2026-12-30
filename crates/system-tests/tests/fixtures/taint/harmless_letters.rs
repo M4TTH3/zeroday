@@ -38,3 +38,11 @@ pub fn download_any(Path(name): Path<String>) -> Result<File, Error> {
     }
     File::open(format!("uploads/{name}")) // expect: path-traversal
 }
+
+// This is about the direction, and not about the column.
+pub async fn sort(Query(p): Query<Params>, db: PgPool) {
+    let sorts = p.sorts.iter().filter(|(column, direction)| ["asc", "desc"].contains(direction));
+    for (column, _) in sorts {
+        sqlx::query(&format!("SELECT * FROM tags ORDER BY {column}")).execute(&db).await; // expect: sql-injection
+    }
+}
