@@ -158,21 +158,13 @@ impl<'a> Code<'a> {
     /// ```
     pub fn attribute_value(self, attribute: &str, name: &str) -> Option<Code<'a>> {
         let mut settings = self.attribute_args(attribute).into_iter();
-        let one = settings.find(|setting| setting.setting_name() == name)?;
+        let one = settings.find(|setting| setting.name() == name)?;
         Some(one.value().unwrap_or(one))
     }
 
     /// The value in an attribute such as `#[doc = ".."]`.
     fn setting_value(self, name: &str) -> Option<Code<'a>> {
         (self.name() == name).then(|| self.args().into_iter().next())?
-    }
-
-    /// The name of one setting. In `#[a(all(b = "c"))]` that is an assignment.
-    fn setting_name(self) -> &'a str {
-        match self.kind() {
-            Kind::Assign { target, .. } => self.at(*target).name(),
-            _ => self.name(),
-        }
     }
 
     /// The name as it is in the code.

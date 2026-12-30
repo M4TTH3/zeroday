@@ -2,6 +2,9 @@
 //! fix of a bug taught us, so that nobody makes the same mistake again. Its name is the
 //! one of the project in `bugs.json`.
 
+mod team;
+
+pub use team::team;
 use zeroday::plugins;
 use zeroday::rules::{Adjust, Decision};
 use zeroday::sdk::{

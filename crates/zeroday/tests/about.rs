@@ -44,6 +44,10 @@ fn docs() {
             "Loads.\nAll of it.",
         ),
         ("#[doc = \"Loads.\"]\nfn it() {}", "Loads."),
+        (
+            "mod it {\n    #![doc = \"Inside.\"]\n    mod b {}\n}",
+            "Inside.",
+        ),
         ("#[doc = \"A.\\nB.\"]\nfn it() {}", "A.\nB."),
         ("/// A.\n#[doc = \"B.\"]\n/// C.\nfn it() {}", "A.\nB.\nC."),
         ("struct A {\n    /// The id.\n    it: u8,\n}", "The id."),
@@ -922,6 +926,19 @@ fn a_call_is_written_in_a_library() {
         ("use std::fs::*; fn f(p: P) { read(p); }", ""),
         ("fn f(p: P) { std::fs::log!(p); }", "std::fs::log!(p)"),
         ("mod fs { pub fn read() {} } fn f() { fs::read(); }", ""),
+        (
+            "use std::fs; mod b { use super::*; fn f(p: P) { fs::read(p); } }",
+            "fs::read(p)",
+        ),
+        // One module only passes it on, and in the other there are two.
+        (
+            "mod a { pub use std::fs; } mod b { use crate::a::*; fn f(p: P) { fs::read(p); } }",
+            "",
+        ),
+        (
+            "use other::*; mod b { use super::*; fn f(p: P) { fs::read(p); } }",
+            "",
+        ),
         ("fn f(p: P) { p.read(); std::fsx::read(p); }", ""),
         // Only the name counts, and not what goes into it.
         ("fn f() { save(std::fs::A); }", ""),
@@ -944,8 +961,9 @@ fn a_field_has_the_name_of_its_type() {
         struct App { user: Arc<User>, own: Holder, other: Other, more: Mutex<User> }
         struct Holder(User); impl Deref for Holder { type Target = User; fn deref(&self) -> &User { &self.0 } }";
     let names = |body: &str| {
-        let code =
-            format!("{types} fn f(app: &App, user: &User, pair: Pair, t: (u8, u8)) {{ {body}; }}");
+        let code = format!(
+            "{types} fn f(app: &App, user: &User, pair: Pair, x: X<u8>, t: (u8, u8)) {{ {body}; }}"
+        );
         let found = found(&code, |cx| {
             // Not the one in the `Deref` above.
             let mut fields = cx.find(|code| matches!(code.kind(), Kind::Field { .. }));
@@ -976,6 +994,7 @@ fn a_field_has_the_name_of_its_type() {
         ("pair.1", "pair.1"),
         ("app.other.it", "app.other.it"),
         ("lib::make().it", ""),
+        ("x.it", ""),
         ("t.0", ""),
         ("user.no", ""),
     ] {
@@ -983,4 +1002,202 @@ fn a_field_has_the_name_of_its_type() {
     }
     let defined = found(types, |cx| cx.find(|code| code.is_named("crate::User::it")));
     assert_eq!(defined, ["it: u8"]);
+}
+
+/// Also where somebody sets the field, or takes it out.
+#[test]
+fn a_field_in_braces_has_a_name() {
+    let types = "struct User { it: u8, id: u8 } enum Way { One { it: u8 } } type Person = User;
+        impl User { fn new(it: u8) -> Self { Self { it, id: 0 } } }";
+    let has = |body: &str, name: &'static str| {
+        let code = format!("{types} fn f(user: User, way: Way, it: u8) {{ {body}; }}");
+        let all = found(&code, move |cx| {
+            let is_it = |code: Code| code.is_named(name) && code.is_surely_named(name);
+            let is_in_f = |code: &Code| code.function().is_some_and(|f| f.name() == "f");
+            let mut all = cx.find(is_it);
+            all.retain(is_in_f);
+            all
+        });
+        all.join(" ")
+    };
+    for (body, user, way) in [
+        ("User { it: 3, id: 1 }", "it: 3", ""),
+        ("User { it, id: 1 }", "it", ""),
+        ("User { it: 3, ..user }", "it: 3", ""),
+        ("Person { it: 3, id: 1 }", "it: 3", ""),
+        ("let User { it, .. } = user", "it", ""),
+        ("let User { it: other, .. } = user", "it: other", ""),
+        ("if let Way::One { it } = way {}", "", "it"),
+        ("Way::One { it: 3 }", "", "it: 3"),
+        ("let it = 3", "", ""),
+        ("println!(\"{it}\", it = 3)", "", ""),
+        ("lib::User { it: 3 }", "", ""),
+    ] {
+        assert_eq!(has(body, "crate::User::it"), user, "{body}");
+        assert_eq!(has(body, "crate::Way::One::it"), way, "{body}");
+    }
+    let sets = found(types, |cx| {
+        cx.find(|code| {
+            matches!(code.kind(), Kind::Named { .. }) && code.is_named("crate::User::it")
+        })
+    });
+    assert_eq!(sets, ["it"]);
+}
+
+/// `#![a]` is about the code around it, and everything else is about what is below it.
+#[test]
+fn attributes_can_be_inside() {
+    // What has attributes, and which ones.
+    let see = |code: &str| {
+        let has_some = |code: &Code| !code.attributes().is_empty();
+        let rule = move |cx: FileCx, out: &mut Findings| {
+            for code in cx.find(|code| has_some(&code)) {
+                let names: Vec<&str> = code.attributes().iter().map(|a| a.name()).collect();
+                let kind = code.outline();
+                let kind = kind.split([' ', '(']).next().unwrap_or_default();
+                out.report(code, format!("{kind} {}: {}", code.name(), names.join(" ")));
+            }
+        };
+        support::messages(&[("src/lib.rs", code)], rule).join(", ")
+    };
+    for (code, expected) in [
+        ("#![a] #![b] #[c] fn f() {}", "File : a b, Function f: c"),
+        ("#[a] mod m { #![b] fn f() {} }", "Module m: a b"),
+        ("mod m { #[a] fn f() {} }", "Function f: a"),
+        ("struct S; impl S { #![a] fn f() {} }", "Impl : a"),
+        ("trait T { #![a] fn f(); }", "Interface T: a"),
+        ("extern \"C\" { #![a] fn f(); }", "extern : a"),
+        // The block of a function is no other place.
+        ("#[a] fn f() { #![b] g(); }", "Function f: a b"),
+        ("fn f() { let c = || { #![a] g() }; }", "Closure : a"),
+        ("fn f() { { #![a] g(); } }", "Block : a"),
+        ("fn f() { #[a] g(); }", "Call g: a"),
+        ("fn f() { #[a] }", ""),
+    ] {
+        assert_eq!(see(code), expected, "{code}");
+    }
+}
+
+/// The reader has already noted what they say about tests and builds. The call in `a` is not
+/// listed, because it is only there for tests.
+#[test]
+fn attributes_inside_count_once() {
+    let code =
+        "mod a { #![cfg(test)] fn f() { it(); } } mod b { #![cfg(not(unix))] fn f() { it(); } }
+        mod c { fn f() { it(); } }";
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let is_call = |code: Code| matches!(code.kind(), Kind::Call { .. }) && code.name() == "it";
+        for call in cx.find(is_call) {
+            let is_unix = |name: &str, _: Option<&str>| (name == "unix").then_some(true);
+            let modules = call
+                .around()
+                .filter(|code| matches!(code.kind(), Kind::Module { .. }));
+            let count: usize = modules.map(|module| module.attributes().len()).sum();
+            out.report(
+                call,
+                format!("{count} {} {:?}", call.is_test(), call.is_built(is_unix)),
+            );
+        }
+    };
+    let expected = ["1 false Some(false)", "0 false Some(true)"];
+    assert_eq!(support::messages(&[("src/lib.rs", code)], rule), expected);
+}
+
+/// Many methods of a library give the same type again, and nobody says so.
+#[test]
+fn a_library_may_give_the_same_type_again() {
+    let start = "use axum::Router; use lib::{Client, ClientBuilder, Other}; struct Own;
+        impl Own { fn new() -> Own { Own } fn part(&self) -> Own { Own } }";
+    let has = |body: &str, name: &'static str| {
+        let code = format!("{start} async fn f(x: X, app: Router<S>) -> R {{ {body} }}");
+        let named = found(&code, move |cx| {
+            let is_it = |code: Code| matches!(code.kind(), Kind::MethodCall { .. });
+            cx.find(|code| is_it(code) && code.is_named(name))
+        });
+        let surely = found(&code, move |cx| {
+            let is_it = |code: Code| matches!(code.kind(), Kind::MethodCall { .. });
+            let found = cx.find(|code| is_it(code) && code.is_surely_named(name));
+            // A rule can use this one for a check.
+            assert_eq!(found, cx.find(|code| is_it(code) && code.is_call_to(name)));
+            found
+        });
+        (named.len(), surely.len())
+    };
+    for (body, name) in [
+        ("Router::new().route(1).nest(x)", "axum::Router::nest"),
+        ("app.layer(1).nest(x)", "axum::Router::nest"),
+        (
+            "let a = app.route(1); let b = a.route(2); b.nest(x)",
+            "axum::Router::nest",
+        ),
+        (
+            "Client::builder().timeout(1).build()?.get(x)",
+            "lib::Client::get",
+        ),
+        (
+            "let c = Client::builder().build().unwrap(); c.get(x)",
+            "lib::Client::get",
+        ),
+        (
+            "ClientBuilder::new().timeout(1).build().map_err(e)?.get(x)",
+            "lib::Client::get",
+        ),
+        (
+            "ClientBuilder::new().timeout(1).pool(x)",
+            "lib::ClientBuilder::pool",
+        ),
+        ("Client::connect(1).await?.get(x)", "lib::Client::get"),
+    ] {
+        assert_eq!(has(body, name), (1, 0), "{body}");
+    }
+    // The first method is no guess.
+    assert_eq!(has("app.nest(x)", "axum::Router::nest"), (1, 1));
+    for (body, name) in [
+        ("Other::new().route(1).nest(x)", "axum::Router::nest"),
+        ("make().route(1).nest(x)", "axum::Router::nest"),
+        ("Own::new().part().nest(x)", "axum::Router::nest"),
+        ("app.name().to_string().len()", "axum::Router::len"),
+        (
+            "Client::builder().build()?.get(x)",
+            "lib::ClientBuilder::get",
+        ),
+        ("vec![app].split(1).nest(x)", "axum::Router::nest"),
+        // These give a part, or something else.
+        ("Client::new().headers().get(x)", "lib::Client::get"),
+        ("Client::new().get_part(1).get(x)", "lib::Client::get"),
+        ("Client::new().into_pool(1).get(x)", "lib::Client::get"),
+    ] {
+        assert_eq!(has(body, name), (0, 0), "{body}");
+    }
+}
+
+/// So a type that is only a guess says nothing about where a call goes.
+#[test]
+fn a_guess_gives_no_type_and_no_sure_target() {
+    let code =
+        "use lib::Client; struct Own; impl Own { fn send(&self) {} } trait More { fn more(&self); }
+        impl More for Client { fn more(&self) {} }
+        fn f() { Client::new().part(1).send(); Client::new().part(1).more(); Client::new().more(); }";
+    let rule = |cx: ProjectCx, out: &mut Findings| {
+        let calls = cx.find(|code| ["send", "more"].contains(&code.name()));
+        for call in calls
+            .into_iter()
+            .filter(|code| matches!(code.kind(), Kind::MethodCall { .. }))
+        {
+            let sure = call.sure_targets().len();
+            let possible = call.possible_targets().len();
+            let ty = call
+                .receiver()
+                .and_then(|on| on.type_of())
+                .map(|ty| ty.name);
+            out.report(call, format!("{sure} {possible} {ty:?}"));
+        }
+    };
+    let found = support::run_once(&[("src/lib.rs", code)], rule).into_iter();
+    assert_eq!(
+        found
+            .map(|one| one.message().to_owned())
+            .collect::<Vec<_>>(),
+        ["0 1 None", "0 1 None", "1 1 Some(\"lib::Client\")"]
+    );
 }

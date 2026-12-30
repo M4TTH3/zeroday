@@ -11,6 +11,7 @@
 - What only is near the data does not count, such as the other parts of a tuple, or a field that your own `Debug` leaves out.
 - Data in a constant or a `static` is followed.
 - Functions that your own `macro_rules!` makes are followed like all others.
+- More code can be read: attributes on the fields of a pattern and on parameters, `dyn 'a + Load`, and pairs in a macro such as `"name" => user.name`.
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.
 - A scan gives the same result on a busy computer. Before, it could skip a large file there.
 - Places that get the same data one after another are one issue.
@@ -38,6 +39,11 @@
 - `sure_targets` also knows your own operators, such as `a + b` with an `impl Add`.
 - `outline` shows how a rule sees some code.
 - `type_of` knows many more types: lists such as `[u8]`, constructors such as `PathBuf::from(..)`, guards such as `std::sync::MutexGuard`, errors, `Self::Item` and own operators. A call of an `async fn` gives a `std::future::Future` now. `has_type` still finds what it gives.
+- `attributes` also gives the `#![cfg(unix)]` at the top of a file, module or function.
+- `is_named` and `call("reqwest::Client::get")` also find the last call in `Client::builder().timeout(x).build()?.get(url)`. They take for granted that a method of a library with an input gives the same type again. `is_surely_named` does not, and such a call is never a sure target.
+- The `email` in `User { email: text }` and `let User { email, .. } = user` has the full name of the field, so a rule finds everybody who sets it.
+- `is_from("std::fs")` also works in a module with `use super::*`.
+- An `impl Load for Vec<u8>` does not count for a `Vec<User>`, and a variable of `select!` has the type after the `.await`.
 - `is_borrowed` tells `&Db` from `Db`, and `outer_type_of` gives the `Arc` of `Arc::new(unknown())`.
 - `has_type("crate::Amount")` also finds `type Amount = i64;`.
 - `without_library_data` is now called `only_named_sinks`.

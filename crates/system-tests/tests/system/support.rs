@@ -179,16 +179,33 @@ impl SystemTest {
         self.zeroday("scan")
     }
 
+    /// Like `scan`, but the system stops the program after it worked for so many seconds, in all
+    /// of its threads together. It does not count how long it waits if the computer is busy.
+    pub fn scan_with_limit(&self, seconds: u32) -> Scan<'_> {
+        let mut shell = Command::new("sh");
+        shell
+            .arg("-c")
+            .arg(format!("ulimit -t {seconds} && exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_system-tests"));
+        let command = self.set_up(&mut shell, "scan");
+        command.arg(self.repo()).arg("--out").arg(self.out());
+        self.run(command)
+    }
+
     /// Any command, such as `check-rule`.
     pub fn zeroday(&self, name: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_system-tests"));
-        self.clean(&mut command)
+        self.set_up(&mut command, name);
+        command
+    }
+
+    fn set_up<'c>(&self, command: &'c mut Command, name: &str) -> &'c mut Command {
+        self.clean(command)
             .env("RULES", self.rules)
             .env("XDG_CACHE_HOME", self.home())
             .env("ZERODAY_API_KEY", KEY)
             .env("ZERODAY_API_URL", self.jev.url())
-            .arg(name);
-        command
+            .arg(name)
     }
 
     /// Saves everything in the repo as a commit, with a tag of this name.

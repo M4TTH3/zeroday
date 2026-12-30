@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, none_are_found};
+use support::{all_are_found, none_are_found, work_time};
 
 const TYPES: &str = "
     struct P { name: String, sort: String }
@@ -399,16 +399,17 @@ fn many_types_can_have_almost_the_same_fields() {
     let code = |read| {
         format!("{types} f {{ let s = S9 {{ f1: p.name, f2: x() }}; sqlx::query(&s.{read}); }}")
     };
-    let start = std::time::Instant::now();
-    all_are_found(&[&code("f1")]);
-    none_are_found(&[&code("f2")]);
-    // Without the type, these two are only apart if no type turns into another one.
-    let unknown = "f { let mut s = load(); s.f1 = p.name; sqlx::query(&s.f2); }";
-    let turns = "impl std::ops::Deref for S1 {} impl std::ops::Deref for S2 {}";
-    none_are_found(&[&format!("{types} {unknown}")]);
-    all_are_found(&[&format!("{types} {turns} {unknown}")]);
+    let time = work_time(|| {
+        all_are_found(&[&code("f1")]);
+        none_are_found(&[&code("f2")]);
+        // Without the type, these two are only apart if no type turns into another one.
+        let unknown = "f { let mut s = load(); s.f1 = p.name; sqlx::query(&s.f2); }";
+        let turns = "impl std::ops::Deref for S1 {} impl std::ops::Deref for S2 {}";
+        none_are_found(&[&format!("{types} {unknown}")]);
+        all_are_found(&[&format!("{types} {turns} {unknown}")]);
+    });
     // Without a limit, this takes many minutes.
-    assert!(start.elapsed().as_secs() < 90, "{:?}", start.elapsed());
+    assert!(time.as_secs() < 90, "{time:?}");
 }
 
 /// What a list already has does not get into the next thing that is added.

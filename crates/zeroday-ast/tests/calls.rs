@@ -387,3 +387,53 @@ fn thousands_of_files_with_one_method_name_are_no_problem() {
     let targets = project.calls().targets_of_call(&project, call);
     assert_eq!(targets.functions, []);
 }
+
+/// `impl Ext for Vec<u8>` is not for every `Vec`.
+#[test]
+fn a_trait_for_a_list_of_something_is_not_for_all_lists() {
+    let code = |ty: &str| {
+        format!(
+            "struct Db; trait Ext {{ fn first(&self) -> u8; }}
+            impl Ext for Vec<u8> {{ fn first(&self) -> u8 {{ 1 }} }}
+            fn f<T>(all: {ty}) {{ all.first(); }}"
+        )
+    };
+    let ours: &[&str] = &["sure Vec::first"];
+    let unsure: &[&str] = &["one of Vec::first"];
+    for (ty, expected) in [
+        ("Vec<u8>", ours),
+        ("&Vec<u8>", ours),
+        ("std::sync::Arc<Vec<u8>>", ours),
+        ("Vec<Db>", &[]),
+        ("Vec<String>", &[]),
+        ("Vec<Vec<u8>>", &[]),
+        // These can be another name for `u8`.
+        ("Vec<_>", unsure),
+        ("Vec<lib::Byte>", unsure),
+    ] {
+        check(&code(ty), "first", expected);
+    }
+    // This one is for all of them.
+    for ty in ["Vec<u8>", "Vec<Db>", "Vec<_>"] {
+        let code = code(ty).replace("impl Ext for Vec<u8>", "impl<T> Ext for Vec<T>");
+        check(&code, "first", ours);
+    }
+    // A `Box<Db>` can turn into the other one.
+    let code = "trait Store {} struct Db; trait Ext { fn go(&self); }
+        impl Ext for Vec<Box<dyn Store>> { fn go(&self) {} } fn f(all: Vec<Box<Db>>) { all.go(); }";
+    check(code, "go", &["one of Vec::go"]);
+}
+
+/// If nobody knows the type, the number of inputs still says something.
+#[test]
+fn a_method_with_another_number_of_inputs_is_no_target() {
+    let code = |call: &str| {
+        format!(
+            "struct A; impl A {{ fn go(&self) {{}} }} struct B; impl B {{ fn go(&self, n: u8) {{}} }}
+            fn f() {{ let x = make(); {call}; }}"
+        )
+    };
+    check(&code("x.go()"), "go", &["maybe A::go"]);
+    check(&code("x.go(1)"), "go", &["maybe B::go"]);
+    check(&code("x.go(1, 2)"), "go", &[]);
+}

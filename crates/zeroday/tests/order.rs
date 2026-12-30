@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use zeroday::sdk::{Code, FileCx, Findings, Kind};
 
 /// The names of the calls that `find` gives for the first `a()` in a function.
@@ -666,17 +668,25 @@ fn a_branch_of_select_can_get_something_else() {
     assert_eq!(found, ["a", "c", "d"]);
 }
 
-/// One rule that asks about each call has to stay fast in a very long function.
+/// A rule can ask about each call in a very long function, because we do not go through all of
+/// it again for each.
 #[test]
-fn many_calls_in_one_function_are_fast() {
-    let count = 20_000;
+fn many_calls_in_one_function_are_looked_at_once() {
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+
+    let count = 5_000;
     let code = format!("fn f() {{ {} z(); a(); }}", "a(); ".repeat(count));
     let found = messages(&code, |cx, out| {
         let calls = cx.find(|code| code.is_call_to("a"));
-        let left = Code::without_before(calls, |code| code.is_call_to("z"));
+        let left = Code::without_before(calls, |code| {
+            LOOKS.fetch_add(1, Ordering::Relaxed);
+            code.is_call_to("z")
+        });
         out.report(left[0], left.len().to_string());
     });
     assert_eq!(found, [count.to_string()]);
+    let looks = LOOKS.load(Ordering::Relaxed);
+    assert!((count..10 * count).contains(&looks), "{looks}");
 }
 
 /// Whether the calls of `delete` always come after a `check`, also in a helper.

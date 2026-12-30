@@ -146,7 +146,8 @@ impl<'a> Code<'a> {
     /// `my_app::db::save` for a function of your own.
     ///
     /// There can be several after an import such as `use sqlx::*`. Empty for a
-    /// variable, and for `x.method()` if the type of `x` is not known.
+    /// variable, and for `x.method()` if the type of `x` is not known. A field has the name
+    /// `my_app::User::email`, as in `user.email`, `User { email: text }` and the definition.
     ///
     /// Your own names start with the package, or with `my_app` in a test. Do not compare
     /// them with a text such as `crate::db::save`. [`Code::is_named`] knows both.
@@ -433,11 +434,64 @@ impl<'a> Code<'a> {
         self.project().is_exported(self.place)
     }
 
-    /// The attributes above a definition, such as `#[derive(Debug)]`.
+    /// The attributes above a definition, such as `#[derive(Debug)]`. Also those that are inside
+    /// of it, such as the `#![cfg(unix)]` at the top of a file, module or function.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// The files that start with `#![no_std]`.
+    /// fn files_without_std<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let is_it = |attribute: &Code| attribute.name() == "no_std";
+    ///     cx.find(|code| code.parent().is_none() && code.attributes().iter().any(is_it))
+    /// }
+    /// ```
     pub fn attributes(self) -> Vec<Code<'a>> {
-        let extra = self.source().tree.extra(self.place.node).iter();
         let is_attribute = |code: &Code| matches!(code.kind(), Kind::Attribute { .. });
-        extra.map(|&id| self.at(id)).filter(is_attribute).collect()
+        let extra = self.source().tree.extra(self.place.node).iter();
+        let above = extra.map(|&id| self.at(id)).filter(is_attribute);
+        // They come before everything else in there.
+        let inside = self.items_inside().iter().map(|&id| self.at(id));
+        let inside = inside.take_while(is_attribute);
+        // One without anything below it is also there, but says nothing about what is around it.
+        above
+            .chain(inside.filter(|one| one.text().starts_with("#!")))
+            .collect()
+    }
+
+    /// What is in the brackets of a definition or block. For the body of a function, the
+    /// function has it.
+    fn items_inside(self) -> &'a [NodeId] {
+        let tree = &self.source().tree;
+        match self.kind() {
+            Kind::File { items }
+            | Kind::Module {
+                items: Some(items), ..
+            }
+            | Kind::Impl { items, .. }
+            | Kind::Interface { items, .. }
+            | Kind::Other {
+                name: "extern",
+                children: items,
+            } => items,
+            Kind::Block { body, .. } if !self.is_body_of_function() => body,
+            Kind::Function {
+                body: Some(body), ..
+            }
+            | Kind::Closure { body, .. } => match tree.kind(*body) {
+                Kind::Block { body, .. } => body,
+                _ => &[],
+            },
+            _ => &[],
+        }
+    }
+
+    fn is_body_of_function(self) -> bool {
+        self.parent().is_some_and(|parent| match parent.kind() {
+            Kind::Function { body, .. } => *body == Some(self.place.node),
+            Kind::Closure { body, .. } => *body == self.place.node,
+            _ => false,
+        })
     }
 
     /// Whether a definition is `pub`. No for `pub(crate)`.
@@ -625,6 +679,10 @@ impl<'a> Code<'a> {
     ///
     /// For the method in `x.save()`, that needs the type of `x`. If nobody wrote it down, this
     /// says no to every name. [`Code::name`] and [`Code::is_call_to`] also work then.
+    ///
+    /// Most methods of a library are not known. Then this takes for granted that one with an
+    /// input gives the same type again, so the last call in `Router::new().route(..).nest(..)` fits
+    /// `axum::Router::nest`, but has no full names. [`Code::is_surely_named`] says no.
     pub fn is_named(self, wanted: &str) -> bool {
         self.run.check_own_name("is_named", wanted);
         let Some(name) = self.name_to_find(wanted) else {

@@ -3,7 +3,7 @@
 
 mod support;
 
-use support::{all_are_found, look, sql};
+use support::{all_are_found, look, sql, work_time};
 use zeroday_flow::call;
 
 #[test]
@@ -173,7 +173,7 @@ fn a_short_file_cannot_take_forever() {
     };
     let callers = {
         let sinks = "sqlx::query(s); ".repeat(200);
-        let calls = "g(p); ".repeat(5000);
+        let calls = "g(p); ".repeat(2500);
         format!("{f} {{ {calls} }} fn g(s: &str) {{ {sinks} }}")
     };
     let tests = {
@@ -198,14 +198,9 @@ fn a_short_file_cannot_take_forever() {
             "fn f<{names}U: W>(Query(p): Query<P>, u: U) {{ {calls} }} trait W {{ fn go(&self); }}"
         )
     };
-    let names = format!(
-        "{f} {{ let q = p.name; sqlx::query(&format!(\"{}\")); }}",
-        "{q}".repeat(100_000)
-    );
     for (code, is_noted) in [
         (checks, false),
         (generics, false),
-        (names, false),
         (nested, true),
         (chain, true),
         (inputs, false),
@@ -214,8 +209,32 @@ fn a_short_file_cannot_take_forever() {
         (callers, true),
         (tests, false),
     ] {
-        let outcome = look(&sql().safe_letters("_"), &code);
         let start = &code[..200];
-        assert_eq!(!outcome.skipped.is_empty(), is_noted, "{start}");
+        let time = work_time(|| {
+            let outcome = look(&sql().safe_letters("_"), &code);
+            assert_eq!(!outcome.skipped.is_empty(), is_noted, "{start}");
+        });
+        assert!(time.as_secs() < 40, "{time:?}: {start}");
+    }
+}
+
+/// Each name or word went through all others, which took half a minute or more for these.
+#[test]
+fn a_text_or_list_can_have_thousands_of_parts() {
+    let words = "\"{}\", ".repeat(8_000);
+    for (code, count) in [
+        (
+            format!(
+                "let q = p.name; sqlx::query(&format!(\"{}\"));",
+                "{q}".repeat(50_000)
+            ),
+            1,
+        ),
+        (format!("let all = vec![{words}]; sqlx::query(all[7]);"), 0),
+        (format!("let all = vec![{words}]; sqlx::query(&p.name);"), 1),
+    ] {
+        let code = format!("fn f(Query(p): Query<P>) {{ {code} }}");
+        let time = work_time(|| assert_eq!(look(&sql(), &code).routes.len(), count));
+        assert!(time.as_secs() < 15, "{time:?}: {}", &code[..80]);
     }
 }

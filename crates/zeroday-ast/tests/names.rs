@@ -43,6 +43,17 @@ fn called_in(code: &str) -> Vec<String> {
     called(&[("src/lib.rs", code)])
 }
 
+/// How long a processor works on this, no matter what else the computer is busy with. It all
+/// runs on one thread, so that we see the work of every part.
+fn work_time(work: impl FnOnce() + Send) -> std::time::Duration {
+    let one = rayon::ThreadPoolBuilder::new().num_threads(1);
+    one.build().unwrap().install(|| {
+        let start = zeroday_rust::thread_time();
+        work();
+        zeroday_rust::thread_time() - start
+    })
+}
+
 #[test]
 fn imports_give_the_full_name() {
     for (code, expected) in [
@@ -729,12 +740,13 @@ fn thousands_of_modules_can_pass_on_everything() {
         root += &format!("pub mod m{number} {{ pub use super::*; }} pub use m{number}::*;");
     }
     let files = [("src/lib.rs", &*root), ("src/db.rs", "pub fn run() {}")];
-    let start = std::time::Instant::now();
-    let project = project(&files);
-    for wanted in ["crate::run", "crate::m2999::run", "crate::m7::run"] {
-        assert_eq!(project.named(wanted).len(), 1, "{wanted}");
-    }
-    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    let time = work_time(|| {
+        let project = project(&files);
+        for wanted in ["crate::run", "crate::m2999::run", "crate::m7::run"] {
+            assert_eq!(project.named(wanted).len(), 1, "{wanted}");
+        }
+    });
+    assert!(time.as_secs() < 60, "{time:?}");
 }
 
 #[test]
@@ -1823,7 +1835,8 @@ fn closures_in_closures_do_not_hang() {
     let start = "s.each(|s| ".repeat(60);
     let end = ")".repeat(60);
     let code = format!("{method} fn test(s: S) {{ {start} {{ s; }} {end}; }}");
-    let started = std::time::Instant::now();
-    last_value(&project(&[("src/lib.rs", &code)]));
-    assert!(started.elapsed().as_secs() < 5);
+    let time = work_time(|| {
+        last_value(&project(&[("src/lib.rs", &code)]));
+    });
+    assert!(time.as_secs() < 5, "{time:?}");
 }

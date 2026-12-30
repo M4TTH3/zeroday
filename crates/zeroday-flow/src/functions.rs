@@ -107,13 +107,14 @@ mod tests {
         let tree = zeroday_rust::read(format!("{types} struct All {{ {fields} }}"));
         let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
         let (file, found) = project.files().next().unwrap();
-        let start = std::time::Instant::now();
+        let start = zeroday_rust::thread_time();
         for node in found.tree.nodes() {
             if let Kind::FieldDef { ty, .. } = *found.tree.kind(node) {
                 assert!(!is_all_that_is_in(&project, Place { file, node: ty }));
             }
         }
-        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
+        let time = zeroday_rust::thread_time() - start;
+        assert!(time.as_secs() < 2, "{time:?}");
     }
 
     #[test]

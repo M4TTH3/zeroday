@@ -29,6 +29,8 @@ pub struct Type {
     /// Whether it can stand for another type that we do not know, as something with a `Deref`
     /// does.
     is_open: bool,
+    /// Whether it is a type of the project. An own `State<T>` does not stand for the `T` in it.
+    is_own: bool,
     /// Whether it is behind a `&`, if we know that.
     is_borrowed: Option<bool>,
     /// The full names of `type Amount = i64;` and such that somebody used for it.
@@ -64,6 +66,7 @@ impl Type {
             name: name.into(),
             args,
             is_open: false,
+            is_own: false,
             is_borrowed: Some(false),
             aliases: Vec::new(),
         }
@@ -85,6 +88,12 @@ impl Type {
 
     pub(crate) fn is_open(&self) -> bool {
         self.is_open
+    }
+
+    /// The same type, for one that the project defines.
+    pub(crate) fn of_project(mut self) -> Self {
+        self.is_own = true;
+        self
     }
 
     /// The same type behind a `&`.
@@ -178,7 +187,9 @@ impl Type {
     pub fn with_target(&self) -> impl Iterator<Item = &Type> {
         std::iter::successors(Some(self), |ty| {
             let is_pointer = std_types::is_pointer(ty) || std_types::is_wrapper(ty);
-            is_pointer.then(|| ty.args.first()).flatten()
+            (is_pointer && !ty.is_own)
+                .then(|| ty.args.first())
+                .flatten()
         })
     }
 

@@ -649,6 +649,9 @@ impl Project {
         match file.tree.kind(at.node) {
             Kind::MethodCall { .. } => self.method_names(at),
             Kind::Field { .. } | Kind::FieldDef { .. } => self.field_name(at).into_iter().collect(),
+            Kind::Named { .. } if self.is_named_field(at) => {
+                self.field_name(at).into_iter().collect()
+            }
             _ => {
                 let names = file.names.globals(file.tree.name_node(at.node));
                 match self.of_parameter(at, names) {
@@ -657,6 +660,17 @@ impl Project {
                 }
             }
         }
+    }
+
+    /// Whether this is the `id` in `User { id: 1 }` or `User { id, .. }`, and not the one of an
+    /// attribute or a macro.
+    fn is_named_field(&self, at: Place) -> bool {
+        let tree = &self.file(at.file).tree;
+        let around = tree.node(at.node).parent.map(|id| tree.kind(id));
+        matches!(
+            around,
+            Some(Kind::New { .. } | Kind::Pattern { path: Some(_), .. })
+        )
     }
 
     /// For `T::save(x)` in `fn f<T: Store>()`, the name `crate::Store::save`.
@@ -670,8 +684,24 @@ impl Project {
 
     /// Whether one of the full names ends with `wanted`. The name in the code
     /// counts too, if a `pub use` leads from there to the real one.
+    ///
+    /// For a method on something that a library made, this can be a guess, as with the `nest` in
+    /// `Router::new().route(..).nest(..)`. [`Project::is_surely_named`] never guesses.
     pub fn is_named(&self, at: Place, wanted: &str) -> bool {
-        self.has_name(at, wanted, |name| self.name_ends_with(name, wanted))
+        let fits = |name: &str| self.name_ends_with(name, wanted);
+        self.has_name(at, wanted, fits) || self.may_have_name(at, wanted, fits)
+    }
+
+    fn may_have_name(&self, at: Place, wanted: &str, fits: impl Fn(&str) -> bool) -> bool {
+        let tree = &self.file(at.file).tree;
+        let Kind::MethodCall { method, .. } = *tree.kind(at.node) else {
+            return false;
+        };
+        // The name is the fastest to check. Without a `::`, it says nothing about the type.
+        wanted.contains("::")
+            && wanted.ends_with(tree.text(method))
+            && self.method_names(at).is_empty()
+            && self.guessed_names(at).iter().any(|name| fits(name))
     }
 
     /// The same for [`Project::is_surely`].
@@ -687,7 +717,9 @@ impl Project {
                 wanted.ends_with(file.tree.text(*method))
                     && self.method_names(at).iter().any(|name| fits(name))
             }
-            kind @ (Kind::Field { .. } | Kind::FieldDef { .. }) => {
+            kind @ (Kind::Field { .. } | Kind::FieldDef { .. } | Kind::Named { .. })
+                if !matches!(kind, Kind::Named { .. }) || self.is_named_field(at) =>
+            {
                 let name = kind.name().map(|name| file.tree.text(name));
                 name.is_some_and(|name| wanted.ends_with(name))
                     && self.field_name(at).is_some_and(|name| fits(&name))

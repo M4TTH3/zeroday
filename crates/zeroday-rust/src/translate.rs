@@ -51,6 +51,7 @@ pub fn translate(text: String, limit: Duration) -> Tree {
         window: 0..text.len(),
         macro_level: 0,
         open: 0,
+        is_in_settings: false,
         depth: 0,
         other_names: HashSet::new(),
     };
@@ -66,7 +67,7 @@ pub fn translate(text: String, limit: Duration) -> Tree {
 fn parse(parser: &mut Parser, text: &str) -> Option<(tree_sitter::Tree, tree_sitter::Tree)> {
     let code = join_first_attribute(text);
     let written = parser.parse_as_written(&code)?;
-    let parsed = parser.with_values(written.clone(), &code);
+    let parsed = parser.corrected(written.clone(), &code);
     Some((written, parsed))
 }
 
@@ -149,6 +150,8 @@ pub struct Translator<'s> {
     pub macro_level: usize,
     /// How much code is parsed at the moment because of macros.
     pub open: usize,
+    /// Whether we are in the brackets of an attribute, where `a = b` is a setting.
+    pub is_in_settings: bool,
     /// How many levels deep we are.
     depth: usize,
     /// Names such as `test` that are not the usual ones in this file.
@@ -316,12 +319,52 @@ impl<'s> Translator<'s> {
     /// In some places, attributes are part of what they belong to.
     fn add_with_attributes(&mut self, node: Node, kind: Kind) -> NodeId {
         let id = self.add(node, kind);
+        self.attach_attributes(id, node, self.out.span(id));
+        id
+    }
+
+    /// Attaches the attributes that are directly in a node. `code` is what they are about.
+    fn attach_attributes(&mut self, id: NodeId, node: Node, code: Span) {
         let all = children(node).into_iter();
         let nodes: Vec<Node> = all.filter(|n| n.kind() == "attribute_item").collect();
-        self.note_attributes(&nodes, self.out.span(id));
+        self.note_attributes(&nodes, code);
         let attributes = self.all(nodes);
         self.out.attach(id, attributes);
-        id
+    }
+
+    /// Attaches the attributes in a list that the grammar does not know. They are not in the
+    /// parsed code (see [`crate::plain`]), so they can only be where nothing is.
+    fn attach_unknown_attributes(&mut self, list: Node, parts: &[NodeId]) {
+        let mut parts = parts.iter().copied().peekable();
+        let mut end = self.span(list).start;
+        let mut cursor = list.walk();
+        for node in list.children(&mut cursor).filter(|node| !is_comment(*node)) {
+            let span = self.span(node);
+            let gap = Span {
+                start: end.min(span.start),
+                end: span.start,
+            };
+            end = span.end;
+            while parts
+                .next_if(|&part| self.out.span(part).start < span.start)
+                .is_some()
+            {}
+            let attributes = skip_space_and_comments(self.source(gap));
+            if !attributes.starts_with('#') {
+                continue;
+            }
+            let code = Span {
+                start: gap.end - attributes.len() as u32,
+                end: span.end,
+            };
+            if let Some(&part) = parts.peek()
+                && let Some(parsed) = self.parser.parse_as_written(attributes)
+            {
+                let shift = std::mem::replace(&mut self.shift, i64::from(code.start));
+                self.attach_attributes(part, parsed.root_node(), code);
+                self.shift = shift;
+            }
+        }
     }
 
     /// Translates everything the caller did not, such as type parameters.
@@ -535,11 +578,7 @@ impl<'s> Translator<'s> {
                 value: self.field(node, "value"),
                 otherwise: self.field(node, "alternative"),
             },
-            "assignment_expression" => Kind::Assign {
-                target: self.needed(node, "left"),
-                op: None,
-                value: self.needed(node, "right"),
-            },
+            "assignment_expression" => self.assignment(node),
             "compound_assignment_expr" => Kind::Assign {
                 target: self.needed(node, "left"),
                 op: Some(self.name_field(node, "operator")),
@@ -655,11 +694,7 @@ impl<'s> Translator<'s> {
                 },
                 _ => return self.missing(node),
             },
-            "binary_expression" => Kind::Binary {
-                left: self.needed(node, "left"),
-                op: self.name_field(node, "operator"),
-                right: self.needed(node, "right"),
-            },
+            "binary_expression" => self.binary(node),
             "reference_expression" => Kind::Borrow {
                 mutable: child(node, "mutable_specifier").is_some(),
                 value: self.needed(node, "value"),
@@ -705,10 +740,7 @@ impl<'s> Translator<'s> {
                 None => return self.missing(node),
             },
 
-            _ => {
-                let children = self.list(children(node));
-                other(node, children)
-            }
+            _ => self.other_code(node),
         };
         self.add(node, kind)
     }
@@ -774,7 +806,9 @@ impl<'s> Translator<'s> {
             "closure_parameters" => Self::closure_param,
             _ => Self::param,
         };
-        self.list_with(patterns_in(node), translate)
+        let params = self.list_with(patterns_in(node), translate);
+        self.attach_unknown_attributes(node, &params);
+        params
     }
 
     fn param(&mut self, node: Node) -> NodeId {
@@ -1028,13 +1062,52 @@ impl<'s> Translator<'s> {
             "macro_definition" => false,
             kind => !kind.ends_with("_item") && !kind.ends_with("_declaration"),
         });
+        // The code in `#[case({ a = 1; a })]` is normal code.
+        let is_in_settings = std::mem::replace(&mut self.is_in_settings, false);
         let mut body = self.list(nodes);
+        self.is_in_settings = is_in_settings;
         let value = if has_value { body.pop() } else { None };
         Kind::Block {
             label: self.label(node),
             body,
             value,
         }
+    }
+
+    fn assignment(&mut self, node: Node) -> Kind {
+        let target = node.child_by_field_name("left");
+        // The `target_os = "linux"` in `#[cfg(any(target_os = "linux", unix))]`.
+        if self.is_in_settings && target.is_some_and(|target| target.kind() == "identifier") {
+            return Kind::Named {
+                name: self.name_field(node, "left"),
+                value: self.needed(node, "right"),
+            };
+        }
+        Kind::Assign {
+            target: self.needed(node, "left"),
+            op: None,
+            value: self.needed(node, "right"),
+        }
+    }
+
+    fn binary(&mut self, node: Node) -> Kind {
+        let left = self.needed(node, "left");
+        let right = self.needed(node, "right");
+        // The arrow in `m!(fn a() -> b)` is no minus.
+        if node.has_error() && child(node, "ERROR").is_some() {
+            return other(node, vec![left, right]);
+        }
+        let op = self.name_field(node, "operator");
+        Kind::Binary { left, op, right }
+    }
+
+    fn other_code(&mut self, node: Node) -> Kind {
+        let children = self.list(children(node));
+        // Those of a type such as `fn(u8)`.
+        if node.kind() == "parameters" {
+            self.attach_unknown_attributes(node, &children);
+        }
+        other(node, children)
     }
 
     /// `a && let b = c && d`, read from left to right.
@@ -1184,15 +1257,7 @@ impl<'s> Translator<'s> {
                 path: None,
                 parts: self.patterns(patterns_in(node)),
             },
-            "tuple_struct_pattern" | "struct_pattern" => {
-                let ty = node.child_by_field_name("type");
-                let parts = patterns_in(node).into_iter();
-                let parts = parts.filter(|&part| Some(part) != ty).collect();
-                Kind::Pattern {
-                    path: ty.map(|ty| self.any(ty)),
-                    parts: self.patterns(parts),
-                }
-            }
+            "tuple_struct_pattern" | "struct_pattern" => self.pattern_with_path(node),
             "field_pattern" => {
                 let Some(inner) = node.child_by_field_name("pattern") else {
                     let name = node.child_by_field_name("name").unwrap_or(node);
@@ -1213,6 +1278,17 @@ impl<'s> Translator<'s> {
             _ => return self.any(node),
         };
         self.add(node, kind)
+    }
+
+    /// `Some(x)` or `User { id, .. }`.
+    fn pattern_with_path(&mut self, node: Node) -> Kind {
+        let ty = node.child_by_field_name("type");
+        let parts = patterns_in(node).into_iter();
+        let parts = parts.filter(|&part| Some(part) != ty).collect();
+        let path = ty.map(|ty| self.any(ty));
+        let parts = self.patterns(parts);
+        self.attach_unknown_attributes(node, &parts);
+        Kind::Pattern { path, parts }
     }
 
     fn patterns(&mut self, nodes: Vec<Node>) -> Vec<NodeId> {

@@ -423,9 +423,10 @@ mod tests {
             .iter()
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
-        let start = std::time::Instant::now();
+        let start = zeroday_rust::thread_time();
         assert_eq!(found(&files).packages.len(), 300);
-        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+        let time = zeroday_rust::thread_time() - start;
+        assert!(time.as_secs() < 30, "{time:?}");
     }
 
     /// cargo then uses this one in place of the real one.

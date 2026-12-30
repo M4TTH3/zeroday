@@ -2,12 +2,20 @@
 
 use std::collections::BTreeSet;
 
-use zeroday_ast::{FormatPart, Kind, LIST, NodeId, Place, Project, Tree, Type};
+use zeroday_ast::{FormatPart, Kind, LIST, Literal, NodeId, Place, Project, Tree, Type};
 
 /// The trait that puts an argument into a text, for each one that is in there.
 pub fn in_macro(tree: &Tree, args: &[NodeId]) -> Vec<(usize, &'static str)> {
+    /// Each needs a look at all others, and a `vec!` can be a list of thousands of words.
+    const MAX_TEXTS: usize = 10;
+
+    let has_parts = |&number: &usize| {
+        let arg = args[number];
+        *tree.kind(arg) == Kind::Literal(Literal::Text)
+            && tree.text(tree.node(arg).span).contains('{')
+    };
     let mut all = Vec::new();
-    for number in 0..args.len() {
+    for number in (0..args.len()).filter(has_parts).take(MAX_TEXTS) {
         for part in tree.format_parts(args, number) {
             if let FormatPart::Value {
                 arg: Some(arg),

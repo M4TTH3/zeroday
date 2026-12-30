@@ -1338,3 +1338,50 @@ fn a_function_without_code_makes_nothing_safe() {
         fn f(c: &dyn Clean, u: &User) { log(&c.clean(&u.email)); }";
     finds(taint, &[(1, &format!("{USER} {code}"))]);
 }
+
+/// What a library gives is often the same type again. That finds more, but nothing is safe
+/// because of it.
+#[test]
+fn a_type_that_is_a_guess_only_finds_more() {
+    fn taint(_: &ProjectCx) -> Taint {
+        Taint::new()
+            .source(input_of_type("Input"))
+            .source(call("lib::Client::read"))
+            .sink(call("lib::Client::send").arg(0))
+            .cleaned_by(call("lib::Client::clean"))
+    }
+    finds(
+        taint,
+        &[
+            (
+                1,
+                "use lib::Client; fn f(c: Client, i: Input) { c.send(i.text); }",
+            ),
+            (
+                0,
+                "use lib::Client; fn f(c: Client, i: Input) { c.send(c.clean(i.text)); }",
+            ),
+            (
+                1,
+                "use lib::Client; fn f(i: Input) { Client::new().part(1).send(i.text); }",
+            ),
+            (
+                1,
+                "use lib::Client; fn f(i: Input) -> R { let c = Client::builder().time(1).build()?; c.send(i.text) }",
+            ),
+            (
+                1,
+                "use lib::Client; fn f(c: Client) { c.send(Client::new().part(1).read()); }",
+            ),
+            // Nobody knows if this is the `clean` of a `Client`.
+            (
+                1,
+                "use lib::Client; fn f(c: Client, i: Input) { c.send(Client::new().part(1).clean(i.text)); }",
+            ),
+            (
+                0,
+                "use lib::Other; fn f(i: Input) { Other::new().part(1).send(i.text); }",
+            ),
+        ],
+    );
+}

@@ -54,6 +54,9 @@ impl<'a> Code<'a> {
     /// [`Code::is_named`]. Only a single name such as `lock` also fits every method called that,
     /// even if nobody knows the type, as in `make().lock()`.
     ///
+    /// Most rules look for a check with this. So unlike [`Code::is_named`], it does not take for
+    /// granted that a method of a library gives the same type again.
+    ///
     /// ```
     /// use zeroday_sdk::Code;
     ///
@@ -70,7 +73,9 @@ impl<'a> Code<'a> {
             return false;
         }
         self.run.check_name("is_call_to", name);
-        self.has_single_name(name) || self.is_named(name)
+        let is_guess =
+            || matches!(self.kind(), Kind::MethodCall { .. }) && self.full_names().is_empty();
+        self.has_single_name(name) || self.is_named(name) && !is_guess()
     }
 
     /// Whether `name` is only one word, and what this calls is called that.

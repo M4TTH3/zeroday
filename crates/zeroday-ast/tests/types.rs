@@ -837,3 +837,224 @@ fn a_list_has_a_type() {
         ],
     );
 }
+
+/// `select!` waits for the value of each branch.
+#[test]
+fn a_branch_of_select_has_waited() {
+    let start = "use tokio::select; struct Db; struct Bad;
+        async fn load() -> Db { Db } async fn may() -> Result<Db, Bad> { todo!() }
+        async fn f(on: bool, jobs: Jobs) { let mut task = load();";
+    check(
+        start,
+        &[
+            ("tokio::select! { x = load() => { see(x); } }", "crate::Db"),
+            (
+                "select! { _ = stop() => {}, x = load() => see(x), else => {} }",
+                "crate::Db",
+            ),
+            ("futures::select! { x = task => see(x), }", "crate::Db"),
+            (
+                "select! { biased; x = &mut task, if on => see(x) }",
+                "crate::Db",
+            ),
+            ("select! { Ok(x) = may() => see(x) }", "crate::Db"),
+            (
+                "select! { x = may() => see(x) }",
+                "Result<crate::Db, crate::Bad>",
+            ),
+            // Nobody waits in the code of a branch.
+            (
+                "select! { _ = stop() => { let x = load(); see(x) } }",
+                "std::future::Future<crate::Db>",
+            ),
+            (
+                "select! { _ = stop() => { if let x = load() { see(x) } } }",
+                "std::future::Future<crate::Db>",
+            ),
+            (
+                "if let x = load() { see(x) }",
+                "std::future::Future<crate::Db>",
+            ),
+            ("select! { x = jobs.next() => see(x) }", "-"),
+        ],
+    );
+}
+
+/// `Default::default()` can give anything, so the code around it says what it is.
+#[test]
+fn a_trait_is_not_what_it_makes() {
+    let start =
+        "use std::str::FromStr; struct Conf; impl Conf { fn load() -> Option<Conf> { None } }
+        fn f(on: bool, text: String) {";
+    check(
+        start,
+        &[
+            ("Default::default()", "-"),
+            ("From::from(text)", "-"),
+            ("std::convert::TryFrom::try_from(text)", "-"),
+            ("FromStr::from_str(&text)", "-"),
+            (
+                "let c = match Conf::load() { None => Default::default(), Some(c) => c }; c",
+                "crate::Conf",
+            ),
+            (
+                "let c = if on { Default::default() } else { Conf }; c",
+                "crate::Conf",
+            ),
+            ("let c: Conf = Default::default(); c", "crate::Conf"),
+            // These are types.
+            ("lib::Conf::default()", "lib::Conf"),
+            ("lib::From::from(text)", "lib::From"),
+            ("String::from(text)", "String"),
+        ],
+    );
+}
+
+#[test]
+fn some_methods_of_libraries_give_another_type() {
+    let start = "use std::path::Path; use serde_json::Value;
+        fn f(json: Value, config: &toml::Value, own: lib::Value, name: Option<String>, list: Option<Vec<u8>>,
+            bad: Result<String, Bad>, path: Option<std::path::PathBuf>, size: u64, letter: char) {";
+    check(
+        start,
+        &[
+            // This is not the `Path` of a web framework.
+            ("Path::new(\"a\")", "std::path::Path"),
+            (
+                "Path::new(\"a\").strip_prefix(\"/a\").unwrap()",
+                "std::path::Path",
+            ),
+            ("Path::new(\"a\").to_owned()", "std::path::PathBuf"),
+            ("axum::extract::Path::new(size)", "axum::extract::Path<u64>"),
+            // It is only a text if it is one.
+            ("json.as_str()", "Option<str>"),
+            ("json.get(\"a\")?.as_str().unwrap()", "str"),
+            ("config.as_str()", "Option<str>"),
+            ("config.as_integer()", "Option<i64>"),
+            ("json.to_string()", "String"),
+            ("own.as_str()", "str"),
+            ("letter.to_uppercase()", "Iterator<char>"),
+            ("letter.to_ascii_uppercase()", "char"),
+            ("letter.to_string()", "String"),
+            ("name.as_deref()", "Option<str>"),
+            ("list.as_deref()", "Option<(list)<u8>>"),
+            ("path.as_deref()", "Option<std::path::Path>"),
+            ("bad.as_deref()", "Result<str, Bad>"),
+            ("name.as_ref()", "Option<String>"),
+            ("size.checked_ilog2()", "Option<u32>"),
+            ("size.leading_zeros()", "u32"),
+            ("size.checked_add(1)", "Option<u64>"),
+        ],
+    );
+}
+
+/// Taking a value out of something borrowed gives the value itself.
+#[test]
+fn what_is_taken_out_is_not_borrowed() {
+    let start = "use std::mem; struct Tx;
+        struct Jobs { all: Vec<Tx>, one: Option<Tx>, more: std::sync::Mutex<Vec<Tx>> }
+        fn f(jobs: &mut Jobs, one: &mut Option<Tx>, all: &mut Vec<Tx>, text: &mut String) {";
+    for (code, expected, is_borrowed) in [
+        (
+            "for tx in mem::take(&mut jobs.all) { see(tx); }",
+            "crate::Tx",
+            Some(false),
+        ),
+        (
+            "let all = mem::take(&mut *jobs.more.lock().unwrap()); for tx in all { see(tx); }",
+            "crate::Tx",
+            Some(false),
+        ),
+        (
+            "for tx in std::mem::take(all) { see(tx); }",
+            "crate::Tx",
+            Some(false),
+        ),
+        (
+            "for tx in all.split_off(1) { see(tx); }",
+            "crate::Tx",
+            Some(false),
+        ),
+        ("for tx in all.iter() { see(tx); }", "crate::Tx", Some(true)),
+        (
+            "mem::replace(&mut jobs.one, None)",
+            "Option<crate::Tx>",
+            Some(false),
+        ),
+        (
+            "if let Some(tx) = one.take() { see(tx); }",
+            "crate::Tx",
+            Some(false),
+        ),
+        (
+            "if let Some(tx) = one.replace(Tx) { see(tx); }",
+            "crate::Tx",
+            Some(false),
+        ),
+        (
+            "if let Some(tx) = one { see(tx); }",
+            "crate::Tx",
+            Some(true),
+        ),
+        ("text.split_off(3)", "String", Some(false)),
+        (
+            "clap::Command::new(\"x\").arg(\"a\")",
+            "clap::Command",
+            Some(false),
+        ),
+        (
+            "std::process::Command::new(\"x\").arg(\"a\")",
+            "std::process::Command",
+            Some(true),
+        ),
+    ] {
+        let project = project(&format!("{start} {code} }}"));
+        let ty = project.outer_type_of(wanted(&project)).unwrap();
+        let found = (shown(&ty), ty.is_borrowed());
+        assert_eq!(found, (expected.to_owned(), is_borrowed), "{code}");
+    }
+    check(start, &[("lib::mem::take(all)", "-")]);
+}
+
+/// An own `State<T>` can be something else than the one of a web framework, which gives the `T`.
+#[test]
+fn an_own_wrapper_does_not_stand_for_what_is_in_it() {
+    let targets = |start: &str, ty: &str| {
+        let project = project(&format!("{start} struct Db; fn f(x: {ty}) {{ x }}"));
+        let ty = project.outer_type_of(wanted(&project)).unwrap();
+        let all = ty.with_target().map(|ty| ty.name.clone());
+        all.collect::<Vec<_>>().join(" ")
+    };
+    let own = "struct State<T> { items: Vec<T> }";
+    assert_eq!(targets(own, "State<Db>"), "crate::State");
+    assert_eq!(
+        targets(own, "std::sync::Arc<State<Db>>"),
+        "std::sync::Arc crate::State"
+    );
+    let library = "use axum::extract::State;";
+    assert_eq!(
+        targets(library, "State<Db>"),
+        "axum::extract::State crate::Db"
+    );
+}
+
+/// The method in `impl Ext for Vec<u8>` says nothing about a `Vec<Db>`.
+#[test]
+fn a_method_for_other_items_gives_no_type() {
+    let start = "struct Db; trait Ext { fn first(&self) -> Option<u8>; fn both(&self) -> u8; }
+        impl Ext for Vec<u8> { fn first(&self) -> Option<u8> { None } fn both(&self) -> u8 { 1 } }
+        impl Ext for Vec<String> { fn first(&self) -> Option<u8> { None } fn both(&self) -> u16 { 1 } }
+        fn f(all: Vec<Db>, bytes: Vec<u8>, names: Vec<String>, some: Vec<lib::Alias>) {";
+    check(
+        start,
+        &[
+            ("all.first()", "Option<crate::Db>"),
+            ("bytes.first()", "Option<u8>"),
+            ("names.both()", "u16"),
+            ("bytes.both()", "u8"),
+            ("all.both()", "-"),
+            // It can be another name for `u8`.
+            ("some.both()", "-"),
+        ],
+    );
+}

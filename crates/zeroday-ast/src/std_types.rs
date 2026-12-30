@@ -133,7 +133,8 @@ pub fn is_unclear_guard(ty: &Type) -> bool {
 
 /// Whether a type is one such as `Json(user)`, which gives its value away with `x.0`.
 pub fn is_wrapper(ty: &Type) -> bool {
-    ty.is_one_of(WRAPPERS)
+    // `std::path::Path` is no `Path` of a web framework.
+    ty.is_one_of(WRAPPERS) && !ty.name.starts_with("std::")
 }
 
 /// Whether we know what a type or a case is by its last name, wherever it comes from. `is_alone` is set
@@ -143,10 +144,20 @@ pub fn is_usual(last: &str, is_alone: bool) -> bool {
 }
 
 /// Whether the `new` of a type gets the value that is in it later, as `Arc::new(store)` does.
-pub fn holds_its_input(last: &str) -> bool {
-    matches!(last, "Arc" | "Box" | "Pin" | "Rc")
-        || LOCKS.contains(&last)
-        || WRAPPERS.contains(&last)
+pub fn holds_its_input(ty: &Type) -> bool {
+    ty.is_one_of(&["Arc", "Box", "Pin", "Rc"]) || ty.is_one_of(LOCKS) || is_wrapper(ty)
+}
+
+/// Whether this is a trait that everybody can use to make a value, as with `Default::default()`.
+/// Then only the code around it knows the type.
+pub fn is_trait_that_makes(owner: &str) -> bool {
+    let name = owner
+        .strip_prefix("std::")
+        .map_or(owner, |inner| inner.rsplit("::").next().unwrap_or(inner));
+    matches!(
+        name,
+        "Default" | "From" | "FromIterator" | "FromStr" | "TryFrom"
+    )
 }
 
 pub fn is_number(ty: &Type) -> bool {
@@ -272,7 +283,7 @@ pub fn made(owner: &str, function: &str) -> Option<Type> {
     let is_type = is_number(&ty)
         || owner == "char"
         || owner.rsplit("::").next()?.starts_with(char::is_uppercase);
-    if !is_type {
+    if !is_type || is_trait_that_makes(owner) {
         return None;
     }
     match function {
@@ -289,6 +300,7 @@ pub fn made(owner: &str, function: &str) -> Option<Type> {
             Some(if is_async { future(made) } else { made })
         }
         "now" if is_std => Some(ty),
+        "new" if matches!(owner, "std::ffi::OsStr" | "std::path::Path") => Some(ty.lent()),
         "new" if ty.is_one_of(TRIED) => Some(can_fail(ty)),
         "new" if owner.starts_with("std::num::NonZero") => Some(option(ty)),
         // The methods of `FromStr` and `TryFrom`.
@@ -468,7 +480,12 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         .iter()
         .any(|(name, methods)| owner.is_one_of(&[name]) && methods.contains(&method));
     if is_same {
-        return Some(owner.clone().lent());
+        // The one of `clap` gives itself away, and all others lend themselves.
+        let owner = owner.clone();
+        return Some(match owner.name.starts_with("clap::") {
+            true => owner.owned(),
+            false => owner.lent(),
+        });
     }
     let first = || owner.args.first().cloned();
     let first_lent = || first().map(Type::lent);
@@ -534,18 +551,21 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     if owner.is_one_of(TEXTS) {
         return of_text(method);
     }
-    if is_number(owner) {
-        let is_checked = method.starts_with("checked_");
-        let is_same = matches!(
-            method,
-            "abs" | "clamp" | "max" | "min" | "pow" | "rem_euclid"
-        ) || method.starts_with("saturating_")
-            || method.starts_with("wrapping_");
-        return match (is_checked, is_same) {
-            (true, _) => Some(option(owner.clone().owned())),
-            (_, true) => Some(owner.clone().owned()),
+    if owner.name == "char" {
+        return of_letter(method);
+    }
+    if owner.name == "std::path::Path" {
+        return match method {
+            "strip_prefix" => Some(can_fail(owner.clone().lent())),
+            "to_owned" | "to_path_buf" => Some(Type::plain("std::path::PathBuf")),
             _ => None,
         };
+    }
+    if is_any_value(owner) {
+        return of_any_value(owner, method);
+    }
+    if is_number(owner) {
+        return of_number(owner, method);
     }
     None
 }
@@ -556,6 +576,7 @@ fn of_collection(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     let first_lent = || first().map(Type::lent);
     match method {
         "drain" => return item_of(&owner.clone().owned()).map(iterator),
+        "split_off" => return Some(owner.clone().owned()),
         "into_iter" => return item_of(owner).map(iterator),
         "iter" | "iter_mut" => return item_of(&owner.clone().lent()).map(iterator),
         "to_vec" => return Some(Type::new("Vec", owner.args.clone())),
@@ -647,7 +668,7 @@ fn of_text(method: &str) -> Option<Type> {
         "eq_ignore_ascii_case" | "is_ascii" | "is_char_boundary" => Some(Type::plain("bool")),
         "trim" | "trim_end" | "trim_end_matches" | "trim_matches" | "trim_start"
         | "trim_start_matches" => Some(text()),
-        "into_owned" | "repeat" | "replace" | "replacen" | "to_ascii_lowercase"
+        "into_owned" | "repeat" | "replace" | "replacen" | "split_off" | "to_ascii_lowercase"
         | "to_ascii_uppercase" | "to_owned" => Some(Type::plain("String")),
         "strip_prefix" | "strip_suffix" => Some(option(text())),
         "rsplit_once" | "split_once" => Some(option(Type::new(TUPLE, vec![text(), text()]))),
@@ -671,6 +692,87 @@ fn of_text(method: &str) -> Option<Type> {
     }
 }
 
+/// The same for a number.
+fn of_number(owner: &Type, method: &str) -> Option<Type> {
+    // These say something about its digits.
+    let digits = method.strip_prefix("checked_").unwrap_or(method);
+    if matches!(
+        digits,
+        "count_ones"
+            | "count_zeros"
+            | "ilog"
+            | "ilog10"
+            | "ilog2"
+            | "leading_ones"
+            | "leading_zeros"
+            | "trailing_ones"
+            | "trailing_zeros"
+    ) {
+        let count = Type::plain("u32");
+        return Some(if digits == method {
+            count
+        } else {
+            option(count)
+        });
+    }
+    let is_checked = method.starts_with("checked_");
+    let is_same = matches!(
+        method,
+        "abs" | "clamp" | "max" | "min" | "pow" | "rem_euclid"
+    ) || method.starts_with("saturating_")
+        || method.starts_with("wrapping_");
+    match (is_checked, is_same) {
+        (true, _) => Some(option(owner.clone().owned())),
+        (_, true) => Some(owner.clone().owned()),
+        _ => None,
+    }
+}
+
+/// The same for a `char`.
+fn of_letter(method: &str) -> Option<Type> {
+    let letter = Type::plain("char");
+    match method {
+        // One letter can turn into several, as `ß` does.
+        "to_lowercase" | "to_uppercase" => Some(iterator(letter)),
+        "to_ascii_lowercase" | "to_ascii_uppercase" => Some(letter),
+        "to_digit" => Some(option(Type::plain("u32"))),
+        "len_utf16" | "len_utf8" => Some(Type::plain("usize")),
+        _ => None,
+    }
+}
+
+/// Whether this is a `serde_json::Value` or the like, which can be a text, a number or more.
+fn is_any_value(ty: &Type) -> bool {
+    let package = ty.name.split("::").next().unwrap_or_default();
+    ty.is_one_of(&["Value"]) && matches!(package, "serde_json" | "serde_yaml" | "toml")
+}
+
+/// So `value.as_str()` only gives something if it is a text.
+fn of_any_value(owner: &Type, method: &str) -> Option<Type> {
+    let given = match method {
+        "as_str" => Type::plain("str").lent(),
+        "as_array" => Type::new("Vec", vec![owner.clone().owned()]).lent(),
+        "as_bool" => Type::plain("bool"),
+        "as_f64" | "as_float" => Type::plain("f64"),
+        "as_i64" | "as_integer" => Type::plain("i64"),
+        "as_u64" => Type::plain("u64"),
+        "get" | "get_mut" | "pointer" => owner.clone().lent(),
+        _ => return None,
+    };
+    Some(option(given))
+}
+
+/// What the `Deref` of a type gives.
+fn deref_of(ty: Type) -> Type {
+    match ty {
+        _ if ty.is_one_of(&["Vec"]) => Type::new(LIST, ty.args),
+        _ if ty.is_one_of(&["String"]) => Type::plain("str"),
+        _ if ty.is_one_of(&["PathBuf"]) => Type::plain("std::path::Path"),
+        _ if is_pointer(&ty) => ty.args.into_iter().next().unwrap_or_else(Type::unknown),
+        _ => Type::unknown(),
+    }
+}
+
 fn of_maybe(owner: &Type, method: &str) -> Option<Type> {
     let is_option = owner.is_one_of(&["Option"]);
     match method {
@@ -678,13 +780,24 @@ fn of_maybe(owner: &Type, method: &str) -> Option<Type> {
         _ if changes_the_error(method) => Some(can_fail(owner.args.first()?.clone())),
         "ok" => owner.args.first().cloned().map(option),
         "inspect" | "inspect_err" => Some(owner.clone()),
-        "as_deref" | "as_deref_mut" | "as_mut" | "as_ref" => {
+        "as_deref" | "as_deref_mut" => {
+            let mut args = owner.args.iter().cloned();
+            let value = deref_of(args.next()?).lent();
+            let error = args.map(Type::lent);
+            Some(Type::new(
+                &owner.name,
+                std::iter::once(value).chain(error).collect(),
+            ))
+        }
+        "as_mut" | "as_ref" => {
             let args = owner.args.iter().map(|ty| ty.clone().lent());
             Some(Type::new(&owner.name, args.collect()))
         }
         "is_err" | "is_err_and" | "is_none" | "is_none_or" | "is_ok" | "is_ok_and" | "is_some"
         | "is_some_and" => Some(Type::plain("bool")),
-        "filter" | "or" | "or_else" | "take" if is_option => Some(owner.clone()),
+        "filter" | "or" | "or_else" | "replace" | "take" if is_option => {
+            Some(owner.clone().owned())
+        }
         "flatten" if is_option => owner.args.first().cloned(),
         "into_iter" => owner.args.first().cloned().map(iterator),
         "iter" | "iter_mut" => Some(iterator(owner.args.first()?.clone().lent())),

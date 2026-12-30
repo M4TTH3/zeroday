@@ -762,6 +762,216 @@ fn test_code_is_marked() {
     }
 }
 
+/// Compares the outlines of definitions. All of them can be fully read.
+#[track_caller]
+fn check_items(pairs: &[(&str, &str)]) {
+    for (code, expected) in pairs {
+        assert_eq!(item(code), *expected, "{code}");
+    }
+}
+
+/// The grammar only knows one attribute in front of a parameter, and none in a closure.
+#[test]
+fn parameters_can_have_many_attributes() {
+    let two = "Param(Attribute(Path a), Attribute(Path b, Path c), Binding x, NamedType u8)";
+    check_items(&[
+        (
+            "fn f(#[a] #[b(c)] x: u8) {}",
+            &format!("Function f({two}, Block)"),
+        ),
+        (
+            "fn f(#[z] me: u8, #[a] /* why */ #[b(c)] x: u8) {}",
+            &format!(
+                "Function f(Param(Attribute(Path z), Binding me, NamedType u8), {two}, Block)"
+            ),
+        ),
+        (
+            "trait T { fn f(#[a] #[b] &self, #[c] x: u8); }",
+            "Interface T(Function f(Param(Attribute(Path a), Attribute(Path b), Binding self), Param(Attribute(Path c), Binding x, NamedType u8)))",
+        ),
+        // The brackets in a text are no brackets.
+        (
+            "fn f(#[a = \"]\"] #[b(r#\"\"]\"#, ']', r#type)] (x, y): P) {}",
+            "Function f(Param(Attribute(Path a, \"]\"), Attribute(Path b, r#\"\"]\"#, ']', Path type), Pattern(Binding x, Binding y), NamedType P), Block)",
+        ),
+        (
+            "fn f(#[a(default @ 0)] #[b] x: u8) {}",
+            "Function f(Param(Attribute(Path a, Path default), Attribute(Path b), Binding x, NamedType u8), Block)",
+        ),
+        (
+            "type F = fn(#[a] #[b] u8);",
+            "TypeAlias F(function_type(parameters(NamedType u8(Attribute(Path a), Attribute(Path b)))))",
+        ),
+    ]);
+    check(&[(
+        "|#[a] #[b] x, #[c] y: u8| x;",
+        "Closure(Param(Attribute(Path a), Attribute(Path b), Binding x), Param(Attribute(Path c), Binding y, NamedType u8), Path x)",
+    )]);
+}
+
+#[test]
+fn fields_in_a_pattern_can_have_attributes() {
+    check(&[
+        (
+            "let User { #[cfg(unix)] id, #[a] #[b] name: n, #[c] .. } = u;",
+            "Let(Pattern(NamedType User, Named id(Attribute(Path cfg, Path unix), Binding id), Named name(Attribute(Path a), Attribute(Path b), Binding n), Pattern(Attribute(Path c))), Path u)",
+        ),
+        // Those in front of the whole pattern are about the arm.
+        (
+            "match x { #[a] User { #[b] ref id } => 1, #[c] _ => 2 }",
+            "Match(Path x, Arm(Attribute(Path a), Pattern(NamedType User, Named id(Attribute(Path b), Binding id)), 1), Arm(Attribute(Path c), Pattern, 2))",
+        ),
+        // Here the grammar knows them.
+        (
+            "User { #[a] #[b] id: 1, #[c] name };",
+            "New(NamedType User, Named id(Attribute(Path a), Attribute(Path b), 1), Named name(Attribute(Path c), Path name))",
+        ),
+    ]);
+    check_items(&[(
+        "fn f(User { #[a] id, .. }: User) {}",
+        "Function f(Param(Pattern(NamedType User, Named id(Attribute(Path a), Binding id), Pattern), NamedType User), Block)",
+    )]);
+}
+
+/// Other attributes in the same file are read by the grammar, and have to stay.
+#[test]
+fn unknown_attributes_change_no_others() {
+    let around = "#[a] struct S { #[b] #[c] x: u8 } #[d] enum E { #[e] A(#[f] u8) } #![g]";
+    let tree = tree(&format!("fn f(#[y] #[z] x: u8) {{}} {around}"));
+    assert_eq!(tree.unread(), []);
+    let all = tree.outline(tree.root());
+    let expected = self::tree(around);
+    let expected = expected.outline(expected.root());
+    assert!(all.ends_with(&expected["File(".len()..]), "{all}");
+}
+
+/// What `#[cfg(..)]` says has to be known for these too.
+#[test]
+fn unknown_attributes_say_when_code_is_there() {
+    let code = "fn f(#[a] #[cfg(unix)] x: u8, y: u8) { let U { #[cfg(test)] v, w } = u; }";
+    let tree = tree(code);
+    let is_built = |name: &str| {
+        let is_it = |id: &NodeId| tree.outline(*id) == format!("Binding {name}");
+        let node = tree.nodes().find(is_it).expect("every name is there");
+        let ask = |option: &str, _: Option<&str>| (option == "unix").then_some(false);
+        (tree.is_built(node, &ask), tree.is_test(node))
+    };
+    assert_eq!(is_built("x"), (Some(false), false));
+    assert_eq!(is_built("y"), (Some(true), false));
+    assert_eq!(is_built("v"), (None, true));
+    assert_eq!(is_built("w"), (Some(true), false));
+}
+
+#[test]
+fn a_trait_object_can_start_with_a_lifetime() {
+    let object = "bounded_type(dyn(NamedType A), NamedType Send)";
+    check_items(&[
+        (
+            "type T<'a> = Box<dyn 'a + A + Send>;",
+            &format!("TypeAlias T(type_parameters(lifetime_parameter), NamedType Box({object}))"),
+        ),
+        (
+            "fn f(x: &(dyn 'a + /* b */ 'static + A + Send));",
+            &format!("Function f(Param(Binding x, {object}))"),
+        ),
+        (
+            "type T = Box<dyn 'static + Fn(u8) -> u8>;",
+            "TypeAlias T(NamedType Box(dyn(function_type(NamedType Fn, parameters(NamedType u8), NamedType u8))))",
+        ),
+        (
+            "fn f(x: Box<dyn A + 'a>);",
+            "Function f(Param(Binding x, NamedType Box(bounded_type(dyn(NamedType A)))))",
+        ),
+    ]);
+}
+
+#[test]
+fn names_that_mean_something_else_can_be_bound() {
+    check(&[(
+        "match n { default @ 0 => default, bool @ 1 => bool, n @ 3 => n }",
+        "Match(Path n, Arm(Binding default(0), Path default), Arm(Binding bool(1), Path bool), Arm(Binding n(3), Path n))",
+    )]);
+}
+
+/// Looking for attributes must not read the rest of the file for each one.
+#[test]
+fn unknown_attributes_are_found_fast() {
+    for code in [
+        "#[".repeat(30_000),
+        "#[a(r#\"".repeat(20_000),
+        format!("fn f({}x: u8) {{}}", "#[a] ".repeat(10_000)),
+        format!("fn f({}) {{}}", "#[a] #[b] x: u8, ".repeat(5_000)),
+        format!("fn f(x: Box<dyn {} A>) {{}}", "'a + ".repeat(30_000)),
+        format!("struct S {{ {} }} +", "#[a] x: u8, ".repeat(10_000)),
+    ] {
+        let start = crate::thread_time();
+        tree(&code);
+        let time = crate::thread_time() - start;
+        assert!(time.as_secs() < 5, "{time:?} for {}", &code[..20]);
+    }
+}
+
+/// The arrow is no minus and no "greater than".
+#[test]
+fn arrows_in_macros_are_between_two_values() {
+    check(&[
+        (
+            "map! { \"a\" => x.go(), 'b' => y, };",
+            "Macro(Path map, \"a\", MethodCall go(Path x), 'b', Path y)",
+        ),
+        (
+            "m!(\"text\", K::A => 1, x.name() => 2, NAME => |a| a > b);",
+            "Macro(Path m, \"text\", Path K::A, 1, MethodCall name(Path x), 2, Path NAME, Closure(Param(Binding a), Binary(Path a, Path b)))",
+        ),
+        (
+            "m!(a > b, c - d);",
+            "Macro(Path m, Binary(Path a, Path b), Binary(Path c, Path d))",
+        ),
+        (
+            "m!(|a| -> u8 { a });",
+            "Macro(Path m, Closure(Param(Binding a), NamedType u8, Block(Path a)))",
+        ),
+    ]);
+    // Only the macro knows if these are values, or names for something new.
+    for (code, expected) in [
+        ("row => row.len()", "Path row, MethodCall len(Path row)"),
+        ("Some(x) => x", "Call(Path Some, Path x), Path x"),
+        ("x if x.a => x", "Binary"),
+        ("id -> Integer", "Path id, Path Integer"),
+    ] {
+        let tree = tree(&format!("fn f() {{ m!({code}); }}"));
+        assert_eq!(tree.unread().len(), 1, "{code}");
+        let all = tree.outline(tree.root());
+        let is_right = match expected {
+            "Binary" => !all.contains("Binary"),
+            _ => all.contains(&format!("(Path m, {expected})")),
+        };
+        assert!(is_right, "{all}");
+    }
+}
+
+/// A setting looks the same at each level.
+#[test]
+fn settings_in_attributes_are_no_assignments() {
+    check_items(&[
+        (
+            "#[cfg(any(target_os = \"a\", not(b = \"c\")))] fn f();",
+            "Function f(Attribute(Path cfg, Call(Path any, Named target_os(\"a\"), Call(Path not, Named b(\"c\")))))",
+        ),
+        (
+            "#[case({ n = 1; n })] fn f();",
+            "Function f(Attribute(Path case, Block(Assign(Path n, 1), Path n)))",
+        ),
+    ]);
+    check(&[
+        (
+            "cfg!(all(a = \"b\"));",
+            "Macro(Path cfg, Call(Path all, Named a(\"b\")))",
+        ),
+        ("go(a = b);", "Call(Path go, Assign(Path a, Path b))"),
+    ]);
+}
+
 #[test]
 fn broken_code_is_listed_and_the_rest_is_read() {
     let tree = tree("fn a() { x.unwrap(); }\nfn b( {\n");

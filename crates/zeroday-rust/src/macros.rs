@@ -30,7 +30,10 @@ impl Translator<'_> {
         if let Some(body) = child(node, "token_tree") {
             self.note_choices(self.text(name), body);
             let was_read;
-            (args, was_read) = self.macro_body(self.span(name), body);
+            (args, was_read) = match self.text(name) {
+                "cfg" => self.settings(self.span(name), body),
+                _ => self.macro_body(self.span(name), body),
+            };
             self.add_names_in_text(self.text(name), &mut args);
             if !was_read {
                 self.out.mark_unread(Unread {
@@ -56,7 +59,7 @@ impl Translator<'_> {
             return self.missing(item);
         };
         if let Some(body) = attribute.child_by_field_name("arguments") {
-            args.extend(self.macro_body(self.span(path), body).0);
+            args.extend(self.settings(self.span(path), body).0);
         }
         let paths: Vec<NodeId> = match self.text(path) {
             // For `mod a { .. }` it is the folder for the modules in it.
@@ -73,6 +76,14 @@ impl Translator<'_> {
         }
         let path = self.any(path);
         self.add(item, Kind::Attribute { path, args })
+    }
+
+    /// Reads what is in the brackets of an attribute, or of `cfg!(..)`.
+    fn settings(&mut self, name: Span, body: Node) -> (Vec<NodeId>, bool) {
+        let outer = std::mem::replace(&mut self.is_in_settings, true);
+        let read = self.macro_body(name, body);
+        self.is_in_settings = outer;
+        read
     }
 
     /// The `"a.rs"` in `path = "a.rs"`.
@@ -197,6 +208,17 @@ impl Translator<'_> {
         {
             best = Some((parsed, i64::from(start) - 2));
         }
+        let mut is_whole = true;
+        if best
+            .as_ref()
+            .is_some_and(|(p, _)| p.root_node().has_error())
+            && let Some((lists, is_sure)) = self.pairs_as_list(group, body)
+            && let Some(parsed) = self.parser.parse(&format!("m({lists});"))
+            && !parsed.root_node().has_error()
+        {
+            best = Some((parsed, i64::from(start) - 2));
+            is_whole = is_sure;
+        }
         let place = start as usize..start as usize + body.len();
         let is_broken = |(parsed, _): &(Parsed, i64)| parsed.root_node().has_error();
         if best.as_ref().is_none_or(is_broken)
@@ -209,7 +231,7 @@ impl Translator<'_> {
         };
         let is_log = writes_a_log(self.source(name));
         let args = self.macro_part(parsed.root_node(), shift, place, is_log);
-        (args, !parsed.root_node().has_error())
+        (args, is_whole && !parsed.root_node().has_error())
     }
 
     /// Reads each block in `run! { db: sqlite { a() } mysql { b() } }` by itself, because the
@@ -410,6 +432,52 @@ impl Translator<'_> {
             }
         }
         String::from_utf8(lists).ok().filter(|_| found)
+    }
+
+    /// Turns `"a" => x, "b" => y` into a list, `"a" , x, "b" , y`, and `id -> Integer` as well.
+    /// Every letter keeps its place. Gives `None` if there are no arrows between the parts.
+    ///
+    /// Also says if both sides are values. `row => row.len()` can give a name to something else,
+    /// and only the macro knows that.
+    fn pairs_as_list(&self, group: Node, body: &str) -> Option<(String, bool)> {
+        let start = self.span(group).start as usize + 1;
+        let mut cursor = group.walk();
+        let all: Vec<Node> = group.children(&mut cursor).collect();
+        let parts = all.get(1..)?.iter().copied();
+        let parts: Vec<Node> = parts.filter(|part| !is_comment(*part)).collect();
+        let mut list = body.as_bytes().to_vec();
+        let mut are_values = true;
+        for entry in entries(&parts) {
+            let Some(arrow) = entry.iter().position(|p| matches!(p.kind(), "=>" | "->")) else {
+                continue;
+            };
+            are_values &= entry[arrow].kind() == "=>" && self.is_surely_value(&entry[..arrow]);
+            let place = (self.span(entry[arrow]).start as usize).checked_sub(start)?;
+            list.get_mut(place..place + 2)?.copy_from_slice(b", ");
+        }
+        let list = String::from_utf8(list).ok().filter(|new| new != body)?;
+        Some((list, are_values))
+    }
+
+    /// Whether some loose words are a value or a constant, and no pattern with a new name.
+    fn is_surely_value(&self, words: &[Node]) -> bool {
+        let is_literal = |word: &Node| word.kind().ends_with("_literal");
+        // In `x if x.is_new()`, the first one is a new name.
+        let is_in_path = |word: &Node| match word.kind() {
+            "identifier" => self.text(*word) != "if",
+            kind => matches!(kind, "::" | "crate" | "self"),
+        };
+        let is_in_chain =
+            |word: &Node| is_in_path(word) || matches!(word.kind(), "." | "token_tree");
+        let is_constant = |word: &Node| self.text(*word).starts_with(char::is_uppercase);
+        // No pattern has a `.` in it.
+        let is_chain = words.iter().any(|word| word.kind() == ".");
+        matches!(words, [only] if is_literal(only))
+            || is_chain
+                && words
+                    .iter()
+                    .all(|word| is_in_chain(word) || is_literal(word))
+            || words.iter().all(is_in_path) && words.last().is_some_and(is_constant)
     }
 
     /// Splits an entry such as `"a": x` into its colon and its value. `None` for

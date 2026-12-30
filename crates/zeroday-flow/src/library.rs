@@ -3811,6 +3811,8 @@ mod tests {
             let taint = Taint::new()
                 .source(web_request_params())
                 .sink(call(function).arg(0));
+            // One function for each, all in one file.
+            let (mut file, mut wanted) = (String::new(), Vec::new());
             for owner in sinks.owners {
                 let is_type = owner
                     .rsplit("::")
@@ -3828,17 +3830,25 @@ mod tests {
                         }
                         for code in calls {
                             let is_real = !(code.starts_with("x.") && is_no_method(owner, name));
-                            let code =
-                                format!("fn f(Query(p): Query<P>, x: {owner}) {{ {code}; }}");
-                            let file = ("src/lib.rs".to_owned(), zeroday_rust::read(code.clone()));
-                            let project = Project::new(vec![file], Vec::new());
-                            let found = find_routes(&project, &taint, Options::default())
-                                .routes
-                                .len();
-                            assert_eq!(found, usize::from(is_real), "{owner}: {code}");
+                            let number = wanted.len();
+                            file += &format!(
+                                "fn f{number}(Query(p): Query<P>, x: {owner}) {{ {code}; }}\n"
+                            );
+                            wanted.push(usize::from(is_real));
                         }
                     }
                 }
+            }
+            let tree = zeroday_rust::read(file.clone());
+            let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+            let mut found = vec![0; wanted.len()];
+            for route in find_routes(&project, &taint, Options::default()).routes {
+                let sink = route.stops.last().unwrap().place;
+                let start = project.file(sink.file).tree.node(sink.node).span.start as usize;
+                found[file[..start].matches('\n').count()] += 1;
+            }
+            for (number, code) in file.lines().enumerate() {
+                assert_eq!(found[number], wanted[number], "{code}");
             }
         }
     }

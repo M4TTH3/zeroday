@@ -125,6 +125,20 @@ impl Check {
         problems
     }
 
+    /// How long a processor works on this, no matter what else the computer is busy with. It
+    /// all runs on one thread, so that we see the work of every part.
+    #[cfg(test)]
+    pub(crate) fn work_time(&self, count: usize) -> std::time::Duration {
+        let work = || {
+            let start = zeroday_rust::thread_time();
+            let found = try_rule(self.settings(), &self.files, |_, _, found, _| found.len());
+            assert_eq!(found, Ok(count));
+            zeroday_rust::thread_time() - start
+        };
+        let one = rayon::ThreadPoolBuilder::new().num_threads(1);
+        one.build().unwrap().install(work)
+    }
+
     /// What the rule finds, and what there is to say about how it is written.
     #[track_caller]
     fn look(&self) -> (Vec<Finding>, Vec<String>) {

@@ -1080,12 +1080,9 @@ mod tests {
         let parts: Vec<String> = (0..700).map(|number| format!("p.a{number}")).collect();
         let cuts = "&t[..end];".repeat(300);
         let sum = parts.join(", ");
-        let start = std::time::Instant::now();
-        finds(
-            &format!("fn f(t: &str) {{ let end = g({sum}); if t.len() > 9 {{}} {cuts} }}"),
-            0,
-        );
-        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        let code = format!("fn f(t: &str) {{ let end = g({sum}); if t.len() > 9 {{}} {cuts} }}");
+        let time = check(PanicOnInput).file("src/lib.rs", &code).work_time(0);
+        assert!(time.as_secs() < 20, "{time:?}");
     }
 
     #[test]

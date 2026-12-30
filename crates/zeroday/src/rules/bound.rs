@@ -704,12 +704,14 @@ mod tests {
             "unsafe impl<T> Send for Holder<T> {}".repeat(400)
         );
         let functions = "pub fn a(x: u8) -> Holder<u8> {}".repeat(400);
-        let start = std::time::Instant::now();
         finds(&holder(&ty, &functions), 0);
         let bug = "pub fn new(value: T) -> Self { todo!() }";
-        finds(&holder(&ty, &(functions + bug)), 401);
+        let with_bug = holder(&ty, &(functions + bug));
+        let time = check(SendWithoutBound)
+            .file("src/lib.rs", &with_bug)
+            .work_time(401);
         // It looked through all functions again for each function, which took minutes.
-        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        assert!(time.as_secs() < 20, "{time:?}");
     }
 
     #[test]

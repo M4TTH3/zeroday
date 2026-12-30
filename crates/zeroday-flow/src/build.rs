@@ -2250,11 +2250,16 @@ impl<'a> Builder<'a> {
             Some(_) => shown::in_macro(self.tree, args),
             None => Vec::new(),
         };
+        // `None` for what is there in several ways, as in `format!("{0} {0:?}", x)`.
+        let mut ways = HashMap::new();
+        for (number, interface) in shown {
+            let way = ways.entry(number);
+            way.and_modify(|way| *way = None).or_insert(Some(interface));
+        }
         let values = args.iter().enumerate().map(|(number, &arg)| {
-            let mut ways = shown.iter().filter(|(shown, _)| *shown == number);
-            let value = match (ways.next(), ways.next()) {
+            let value = match ways.get(&number) {
                 _ if is_match => Some(self.maybe(arg)),
-                (Some(&(_, interface)), None) => self.as_text(arg, None, interface),
+                Some(&Some(interface)) => self.as_text(arg, None, interface),
                 _ => None,
             };
             (arg, value)

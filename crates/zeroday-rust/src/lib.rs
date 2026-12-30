@@ -4,6 +4,7 @@ mod clock;
 mod condition;
 mod macros;
 mod parser;
+mod plain;
 mod select;
 mod symbols;
 mod translate;

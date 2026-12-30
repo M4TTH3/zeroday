@@ -26,6 +26,7 @@ use rayon::prelude::*;
 use crate::circles::groups;
 use crate::project::{File, Place, Project};
 use crate::ty::{LIST, TUPLE};
+use crate::types::Fit;
 use crate::{Kind, NodeId, Tree, std_methods};
 
 use macros::Macros;
@@ -702,7 +703,20 @@ impl Calls {
         }
         // A type hides what it points to, so the first name that fits is it.
         let kind = project.file(call.file).tree.kind(call.node);
-        let mut targets = names.iter().map(|name| self.named(project, name));
+        let mut targets = names.iter().map(|name| {
+            let mut found = self.named(project, name);
+            // One in an `impl Load for Vec<u8>` is not for every `Vec`.
+            let mut worst = Fit::Yes;
+            found.functions.retain(|&number| {
+                let fit = project.fits_receiver(call, self.functions[number].place);
+                if fit != Fit::No {
+                    worst = worst.min(fit);
+                }
+                fit != Fit::No
+            });
+            found.is_unsure |= worst == Fit::Maybe;
+            found
+        });
         match *kind {
             Kind::MethodCall { receiver, .. } => {
                 let found = targets.find(|found| !found.is_empty());

@@ -368,6 +368,9 @@ mod tests {
     #[test]
     fn many_comments_are_fast() {
         let text = "// zeroday: allow(a) x\n".repeat(200_000);
+        let start = zeroday_rust::thread_time();
         assert_eq!(in_text(&text).all.len(), 200_000);
+        let time = zeroday_rust::thread_time() - start;
+        assert!(time.as_secs() < 20, "{time:?}");
     }
 }

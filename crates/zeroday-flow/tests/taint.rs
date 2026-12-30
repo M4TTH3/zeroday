@@ -73,6 +73,8 @@ fn untrusted_text_is_followed() {
         "let q = p.name; sqlx::query(&q);",
         "let q = format!(\"a {}\", p.name); sqlx::query(&q);",
         "let n = p.name; let q = format!(\"a {n}\"); sqlx::query(&q);",
+        "let q = text!(\"a\", \"name\" => p.name); sqlx::query(&q);",
+        "let P { #[cfg(unix)] name, .. } = p; sqlx::query(&name);",
         "sqlx::query(&(\"a\".to_owned() + &p.name));",
         "let q = [\"a\", &p.name].concat(); sqlx::query(&q);",
         "let q = P { name: p.name, ..x }; sqlx::query(&q.name);",
@@ -160,6 +162,8 @@ fn safe_code_is_left_alone() {
         "let mut v = vec![]; v.contains(&p.name); sqlx::query(&v);",
         // Numbers cannot hold text.
         "let q = format!(\"a {}\", p.page); sqlx::query(&q);",
+        "let q = text!(\"a\", \"page\" => p.page); sqlx::query(&q);",
+        "let P { #[cfg(unix)] page, #[cfg(unix)] name, .. } = p; sqlx::query(&page);",
         "let id = p.name.parse::<i64>()?; sqlx::query(&format!(\"{id}\"));",
         "let id: i64 = p.name.parse()?; sqlx::query(&format!(\"{id}\"));",
         "let id = p.name.parse::<i64>().map_err(|e| x)?; sqlx::query(&format!(\"{id}\"));",

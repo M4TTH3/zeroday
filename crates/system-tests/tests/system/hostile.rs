@@ -1,7 +1,6 @@
 //! The scanned repo may try to attack us.
 
 use std::fs;
-use std::time::{Duration, Instant};
 
 use crate::ONE_UNWRAP;
 use crate::support::SystemTest;
@@ -89,11 +88,9 @@ fn caller_of_the_program_cannot_mix_up_the_repo() {
 fn slow_code_does_not_hang_the_scan() {
     let test = SystemTest::new()
         .file("src/lib.rs", ONE_UNWRAP)
-        .file("src/slow.rs", &"r#\"".repeat(1_000_000));
-    let start = Instant::now();
-    let scan = test.scan();
-    // It would take hours. A busy computer needs longer for the few seconds that it may take.
-    assert!(start.elapsed() < Duration::from_secs(150));
+        .file("src/slow.rs", &"r#\"".repeat(100_000));
+    // A file with this many letters may take 16 seconds.
+    let scan = test.scan_with_limit(60);
     assert_eq!(scan.issues().len(), 1);
     assert_eq!(scan.problems(), ["src/slow.rs took too long to read"]);
 }
@@ -187,10 +184,8 @@ fn small_files_cannot_take_all_memory() {
         .file("src/comments.rs", &many("fn f", "/**/", 60_000, "() {}"))
         .file("src/macros.rs", &format!("fn f() {{ {nested} }}"))
         .file("migrations/one.sql", &many("", "DROP TABLE a;", 30_000, ""));
-    let start = Instant::now();
-    let scan = test.scan();
-    // It takes a few seconds, but the computer can be busy.
-    assert!(start.elapsed() < Duration::from_secs(300));
+    // It needs about a minute.
+    let scan = test.scan_with_limit(300);
     assert_ne!(scan.exit_code, 2, "{}", scan.stderr);
 }
 

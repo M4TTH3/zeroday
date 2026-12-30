@@ -1,10 +1,24 @@
 //! What the tests share. Not every file uses all of it.
 #![allow(dead_code)]
 
+use std::time::Duration;
+
 use zeroday_ast::Project;
 use zeroday_flow::{
     Options, Outcome, Taint, call, find_routes, parse_to_number, web_request_params,
 };
+use zeroday_rust::thread_time;
+
+/// How long a processor works on this, no matter what else the computer is busy with. It all
+/// runs on one thread, so that we see the work of every part.
+pub fn work_time(work: impl FnOnce() + Send) -> Duration {
+    let one = rayon::ThreadPoolBuilder::new().num_threads(1);
+    one.build().unwrap().install(|| {
+        let start = thread_time();
+        work();
+        thread_time() - start
+    })
+}
 
 pub fn sql() -> Taint {
     Taint::new()

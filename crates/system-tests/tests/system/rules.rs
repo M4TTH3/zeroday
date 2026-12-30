@@ -35,6 +35,16 @@ fn rules_of_a_shop() {
     test.scan().assert_expected();
 }
 
+/// The rules in `bench/rules/src/team.rs`.
+#[test]
+fn rules_of_a_team() {
+    let test = SystemTest::fixture("team").rules(
+        "ask-before-delete,no-wait-with-lock,keep-async-fast,runs-on-windows,needs-login,\
+         only-the-owner,small-pages,explain-the-api",
+    );
+    test.scan().assert_expected();
+}
+
 #[test]
 fn layer_rule() {
     let test = SystemTest::fixture("layers").rules("layers");

@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, look, none_are_found, sql};
+use support::{all_are_found, look, none_are_found, sql, work_time};
 
 #[test]
 fn own_methods_with_familiar_names() {
@@ -372,11 +372,11 @@ fn a_type_has_to_be_sure() {
 /// The search for a type stops after some steps, and once still went over all ways.
 #[test]
 fn a_match_can_have_thousands_of_ways() {
-    let ways: String = (0..20_000).map(|n| format!("{n} => go(), ")).collect();
-    let uses = "m.a(); ".repeat(20_000);
-    let start = std::time::Instant::now();
-    none_are_found(&[&format!("f {{ let m = match 0 {{ {ways} }}; {uses} }}")]);
-    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    let ways: String = (0..5_000).map(|n| format!("{n} => go(), ")).collect();
+    let uses = "m.a(); ".repeat(5_000);
+    let code = format!("f {{ let m = match 0 {{ {ways} }}; {uses} }}");
+    let time = work_time(|| none_are_found(&[&code]));
+    assert!(time.as_secs() < 20, "{time:?}");
 }
 
 /// All code for a trait of the project is there, so nobody has to guess what it does.

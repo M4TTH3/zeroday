@@ -79,8 +79,18 @@ impl Project {
     /// macro, this is about the name of what it calls.
     pub fn is_written_in(&self, at: Place, module: &str) -> bool {
         let File { tree, names, .. } = self.file(at.file);
-        let mut written = names.written(tree.name_node(at.node));
-        written.any(|written| self.name_starts_with(written.name, module))
+        let node = tree.name_node(at.node);
+        // After `use super::*`, the imports around the module count like its own. But something
+        // else can have the same name, so there has to be only one meaning.
+        let is_from_around = |star: &str| {
+            let names = names.globals(node);
+            let is_in = |name: &String| self.name_starts_with(name, module);
+            self.is_in(at, star) && !names.is_empty() && names.iter().all(is_in)
+        };
+        let mut written = names.written(node);
+        written.any(|written| {
+            self.name_starts_with(written.name, module) || written.star.is_some_and(is_from_around)
+        })
     }
 
     /// The part of a written name that comes from an import in the file.
