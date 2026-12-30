@@ -10,6 +10,7 @@ use std::ops::Range;
 use tree_sitter::{Node, Tree as Parsed};
 use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, holes};
 
+use crate::condition::is_cfg_if;
 use crate::parser::{child, children, is_comment};
 use crate::translate::Translator;
 
@@ -35,7 +36,7 @@ impl Translator<'_> {
                 _ => self.macro_body(self.span(name), body),
             };
             self.add_names_in_text(self.text(name), &mut args);
-            if self.text(name).ends_with("cfg_if") {
+            if is_cfg_if(self.text(name)) {
                 args.splice(0..0, self.conditions_in(body));
             }
             if !was_read {
@@ -145,26 +146,25 @@ impl Translator<'_> {
     pub fn macro_rules(&mut self, node: Node) -> NodeId {
         let name = node.child_by_field_name("name").unwrap_or(node);
         let mut bodies = Vec::new();
-        let mut all_read = true;
-        let unread_before = self.out.unread_count();
         for rule in children(node)
             .into_iter()
             .filter(|n| n.kind() == "macro_rule")
         {
-            if let Some(body) = rule.child_by_field_name("right") {
-                all_read &= !calls_an_input(self.source(self.span(body)));
-                let (body, was_read) = self.macro_body(self.span(name), body);
-                bodies.extend(body);
-                all_read &= was_read;
+            let Some(body) = rule.child_by_field_name("right") else {
+                continue;
+            };
+            let unread_before = self.out.unread_count();
+            let calls_an_input = calls_an_input(self.source(self.span(body)));
+            let (body, was_read) = self.macro_body(self.span(name), body);
+            bodies.extend(body);
+            // One note for all of the rule is enough.
+            if !was_read || calls_an_input || self.out.unread_count() > unread_before {
+                self.out.forget_unread(unread_before);
+                self.out.mark_unread(Unread {
+                    span: self.span(rule),
+                    why: Why::Macro(self.span(name)),
+                });
             }
-        }
-        // One note for all of it is enough.
-        if !all_read || self.out.unread_count() > unread_before {
-            self.out.forget_unread(unread_before);
-            self.out.mark_unread(Unread {
-                span: self.span(node),
-                why: Why::Macro(self.span(name)),
-            });
         }
         let kind = crate::translate::other(node, bodies);
         self.add(node, kind)
@@ -195,7 +195,7 @@ impl Translator<'_> {
             return (branches, true);
         }
         let changed = match self.source(name) {
-            name if name.ends_with("cfg_if") => self.without_conditions(group, body),
+            name if is_cfg_if(name) => self.without_conditions(group, body),
             // In `derive_where(Debug; T)`, the types at the end are no Rust.
             name if name.ends_with("derive_where") => body
                 .split_once(';')
@@ -204,6 +204,9 @@ impl Translator<'_> {
         };
         let body = changed.as_deref().unwrap_or(body);
         let with_names = names_for_inputs(body);
+        let with_brackets = with_names
+            .as_deref()
+            .and_then(|names| brackets_for_inputs(body, names));
         let is_matches = self.source(name).ends_with("matches");
         let as_match = if is_matches { pattern_test(body) } else { None };
         // `vec![0; 3]` is a list, and also fine as two lines of code.
@@ -214,7 +217,9 @@ impl Translator<'_> {
             is_list.then(|| ("[", body.to_owned(), "];")),
             Some(("{", body.to_owned(), "}")),
             with_names.clone().map(|body| ("m(", body, ");")),
-            with_names.map(|body| ("{", body, "}")),
+            with_names.clone().map(|body| ("{", body, "}")),
+            with_brackets.clone().map(|body| ("m(", body, ");")),
+            with_brackets.map(|body| ("{", body, "}")),
         ];
         let mut best: Option<(Parsed, i64)> = None;
         for (before, body, after) in attempts.into_iter().flatten() {
@@ -718,6 +723,32 @@ fn names_for_inputs(body: &str) -> Option<String> {
         }
     }
     String::from_utf8(names).ok().filter(|new| new != body)
+}
+
+/// In a `macro_rules`, `$x` can be the brackets with everything in them, as in `Event $x` for
+/// `Event { id: 1 }`. Without the brackets that is no Rust, so this puts empty ones there. What is
+/// in them is read where somebody uses the macro. `names` is the same code from
+/// [`names_for_inputs`]. `None` if there is nothing like that.
+fn brackets_for_inputs(body: &str, names: &str) -> Option<String> {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let mut plain = names.as_bytes().to_vec();
+    let mut found = false;
+    for (dollar, _) in body.match_indices('$') {
+        let input = &body[dollar + 1..];
+        let length = input.find(|c: char| !is_part(c)).unwrap_or(input.len());
+        let before = body[..dollar].trim_end();
+        let word = &before[before.trim_end_matches(is_part).len()..];
+        // Keywords such as `return` have small letters.
+        let is_type = before.len() < dollar && word.starts_with(char::is_uppercase);
+        if is_type && length > 0 && &input[..length] != "crate" {
+            plain[dollar..dollar + length].fill(b' ');
+            plain[dollar] = b'{';
+            plain[dollar + length] = b'}';
+            found = true;
+        }
+    }
+    // A name can have letters that take several bytes. All of them are gone now.
+    String::from_utf8(plain).ok().filter(|_| found)
 }
 
 /// The places of the brackets in each `$( .. ),*`, and where it ends.

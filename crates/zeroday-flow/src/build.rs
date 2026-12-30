@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use zeroday_ast::{
     ExitKind, File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, TUPLE, Tree,
-    VariableId, ends, macro_name,
+    VariableId, ends, macro_name, only_says_that_it_stopped,
 };
 
 use crate::fields::{Fields, Meeting, Path};
@@ -95,6 +95,7 @@ impl Graph {
             same_fields: HashSet::new(),
             inputs_of_closures: HashMap::new(),
             to_answer: answers_of(&file.tree, function),
+            answers_inside: answers_inside(&file.tree, function),
             has_answers: false,
             answers: Vec::new(),
             earlier_tests: 0,
@@ -260,6 +261,8 @@ struct Builder<'a> {
     to_answer: HashSet<NodeId>,
     /// Whether there were some at the start.
     has_answers: bool,
+    /// Whether the yes or no is in an `Ok(..)`.
+    answers_inside: bool,
     /// See [`Graph::answers`].
     answers: Vec<(usize, bool)>,
     /// How many times we are in [`Builder::earlier_test`].
@@ -530,7 +533,7 @@ impl<'a> Builder<'a> {
         }
         let error = ty.and_then(|ty| ty.args.get(1));
         let is_own_error = error.is_some_and(|error| {
-            self.project.is_own(&error.name) || library::only_says_that_it_stopped(&error.name)
+            self.project.is_own(&error.name) || only_says_that_it_stopped(&error.name)
         });
         let mut node = result;
         for _ in 0..MAX_STEPS {
@@ -550,7 +553,7 @@ impl<'a> Builder<'a> {
                 }
                 Kind::Call { .. } | Kind::MethodCall { .. } => {
                     let calls = self.project.calls();
-                    return is_own_error || !calls.sure_targets(self.project, place).is_empty();
+                    return is_own_error || !calls.named_targets(self.project, place).is_empty();
                 }
                 Kind::Path { .. } => match self.only_value_of(node) {
                     Some(value) => value,
@@ -1305,6 +1308,21 @@ impl<'a> Builder<'a> {
     /// See [`answers_of`].
     fn answer(&mut self, node: NodeId) -> Value {
         let name = self.name_of(node);
+        // In a `Result<bool, Error>`, an error is neither a yes nor a no.
+        let node = match self.tree.kind(node) {
+            Kind::Call { args, .. }
+                if self.answers_inside && matches!(name, Some("Ok" | "Some")) =>
+            {
+                args.first().copied().unwrap_or(node)
+            }
+            Kind::Call { .. } | Kind::Path { .. }
+                if self.answers_inside && matches!(name, Some("Err" | "None")) =>
+            {
+                return self.value(node);
+            }
+            _ => node,
+        };
+        let name = self.name_of(node);
         let (value, is_yes) = match self.tree.kind(node) {
             Kind::Literal(Literal::Bool) => {
                 let is_yes = self.text(self.tree.node(node).span) == "true";
@@ -1991,7 +2009,7 @@ impl<'a> Builder<'a> {
         let calls = self.project.calls();
         let is_own = || {
             !calls
-                .sure_targets(self.project, self.place(open.node))
+                .named_targets(self.project, self.place(open.node))
                 .is_empty()
         };
         if let Some(&receiver) = open.receiver()
@@ -2076,7 +2094,7 @@ impl<'a> Builder<'a> {
     /// Whether this calls a method of the project with `&mut self`.
     fn changes_itself(&self, call: NodeId) -> bool {
         let calls = self.project.calls();
-        let targets = calls.sure_targets(self.project, self.place(call));
+        let targets = calls.named_targets(self.project, self.place(call));
         targets.iter().any(|target| {
             let tree = &self.project.file(target.file).tree;
             let Kind::Function { params, .. } = tree.kind(target.node) else {
@@ -2632,6 +2650,7 @@ impl<'a> Builder<'a> {
                 | Kind::Call { .. }
                 | Kind::Macro { .. }
                 | Kind::MethodCall { .. }
+                | Kind::OrReturn { .. }
                 | Kind::Unary { .. }
         );
         let mut used = self.tree.inside(test).filter_map(|id| names.variable(id));
@@ -3089,6 +3108,21 @@ impl<'a> Builder<'a> {
             vars: self.vars,
         }
     }
+}
+
+/// Whether a function gives something like a `Result<bool, Error>`.
+fn answers_inside(tree: &Tree, function: NodeId) -> bool {
+    let Kind::Function {
+        result: Some(result),
+        ..
+    } = *tree.kind(function)
+    else {
+        return false;
+    };
+    let is_named =
+        |node: NodeId, name| tree.kind(node).name().map(|name| tree.text(name)) == Some(name);
+    matches!(tree.kind(result), Kind::NamedType { types, .. }
+        if types.first().is_some_and(|&inside| is_named(inside, "bool")))
 }
 
 /// The code that gives the result of a function, if that is a yes or a no. In

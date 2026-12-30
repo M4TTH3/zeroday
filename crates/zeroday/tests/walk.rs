@@ -187,6 +187,51 @@ fn a_walk_goes_through_calls_without_a_name() {
     }
 }
 
+/// There is no `from` in `x.into()`, so only questions about the function itself find it.
+#[test]
+fn a_question_by_name_misses_calls_without_one() {
+    let own =
+        "struct Id(u8); struct Bad; impl From<u8> for Id { fn from(x: u8) -> Id { end(); Id(x) } }
+        impl From<Id> for Bad { fn from(x: Id) -> Bad { end(); Bad } }
+        impl std::fmt::Display for Id { fn fmt(&self, f: &mut F) -> R { end() } }";
+    for (code, name, line, given) in [
+        (
+            "fn f(x: u8) -> Id { x.into() }",
+            "crate::Id::from",
+            1,
+            "x: u8 = x",
+        ),
+        (
+            "fn f(x: Result<u8, Id>) -> Result<u8, Bad> { x? }",
+            "crate::Bad::from",
+            2,
+            "",
+        ),
+        ("fn f(x: Id) { x.to_string(); }", "crate::Id::fmt", 3, ""),
+        ("fn f(x: Id) { format!(\"{x}\"); }", "crate::Id::fmt", 3, ""),
+    ] {
+        let found = lines(&format!("{own} {code}"), move |cx| {
+            let f = function(cx, "f");
+            assert!(!f.reaches(name) && !f.always_calls(name), "{code}");
+            assert!(cx.calls(name).is_empty(), "{code}");
+            assert!(f.reaches("end"), "{code}");
+            let functions = cx.functions().into_iter();
+            let mut functions = functions.filter(|one| one.line() == line);
+            let to = functions.next().unwrap();
+            assert_eq!(cx.definitions_of(name), [to], "{code}");
+            let walk = cx.walk().down_to(|code| code.goes_to(to).is_some());
+            let [call] = to.possible_callers()[..] else {
+                panic!("{code}");
+            };
+            assert_eq!(walk.shortest_from(f).unwrap().steps(), [call], "{code}");
+            let given = call.args_for(to).into_iter();
+            let given = given.map(|(input, given)| format!("{} = {}", input.text(), given.text()));
+            given.collect()
+        });
+        assert_eq!(found.join(", "), given, "{code}");
+    }
+}
+
 #[test]
 fn a_walk_goes_through_traits() {
     let types = "trait Read { fn read(&self); } trait Store: Read { fn save(&self); fn all(&self) { end(3); } }

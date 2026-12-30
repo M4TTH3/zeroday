@@ -76,6 +76,30 @@ fn some_types_stand_for_an_unknown_one() {
     );
 }
 
+/// A macro such as `db_object!` of a project often has all structs of a table in it.
+#[test]
+fn a_type_in_a_macro_is_known_behind_a_star() {
+    let model = "db_object! { #[derive(Clone)] pub struct Item { pub id: String } }
+        impl Item { pub fn new() -> Self { todo!() } pub fn copy(&self) -> Item { todo!() } }";
+    for import in [
+        "use crate::item::Item;",
+        "use crate::item::*;",
+        "use super::item::*;",
+    ] {
+        let user = format!(
+            "{import} fn f(a: &Item, b: Vec<Item>) {{
+                a.see(); b[0].see(); a.copy().see(); let c = Item::new(); c.see();
+            }}"
+        );
+        let files = [
+            ("src/lib.rs", "mod item; mod web;"),
+            ("src/item.rs", model),
+            ("src/web.rs", &user),
+        ];
+        assert_eq!(seen(&files), ["my_app::item::Item"; 4], "{import}");
+    }
+}
+
 /// The question that made somebody ask for this: which code goes through a list of users?
 #[test]
 fn lists_have_the_type_of_what_is_in_them() {

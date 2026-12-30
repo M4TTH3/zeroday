@@ -83,9 +83,10 @@ impl<'a> Code<'a> {
     /// [`Code::always_calls`] is for.
     ///
     /// Names work like in [`Code::is_call_to`], so a single name such as `save` also matches every
-    /// method called that, whatever its type. A function that is only passed on counts too. Calls
-    /// in tests are left out, unless the function is test code or the rule has
-    /// [`include_tests`](crate::Plugin::include_tests).
+    /// method called that, whatever its type. A function that is only passed on counts too. A call
+    /// without a name has none to ask for, so `crate::Id::from` does not find an `x.into()`, but
+    /// [`Code::possible_callers`] of that function does. Calls in tests are left out, unless the
+    /// function is test code or the rule has [`include_tests`](crate::Plugin::include_tests).
     ///
     /// # Panics
     ///

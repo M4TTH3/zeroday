@@ -50,7 +50,7 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
         let own = pattern.variable_uses().first().copied();
         let own = own.filter(|_| matches!(pattern.kind(), Kind::Binding { .. }));
         for limited in &here {
-            let part = Region::all_of(body);
+            let region = Region::all_of(body);
             let is_on = limited.field.is_empty() && Name::of(limited.number) == Name::of(on);
             let number = own.filter(|_| is_on).into_iter();
             for number in number.chain([limited.number]) {
@@ -61,7 +61,7 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
                 let ways = Vec::from_iter(guard);
                 found.push(Check {
                     limited,
-                    part,
+                    region,
                     ways,
                 });
             }
@@ -79,10 +79,10 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
         }
     }
     let after = after.unwrap_or_default().into_iter();
-    let part = rest(code);
+    let region = rest(code);
     found.extend(after.map(|limited| Check {
         limited,
-        part,
+        region,
         ways: ways.clone(),
     }));
     found

@@ -8,7 +8,7 @@ use zeroday_ast::{Gives, Kind, gives};
 
 use super::names::{Field, Name};
 use super::smaller::smaller_names;
-use super::values::is_value;
+use super::values::{is_signed, is_value};
 use crate::Code;
 
 /// So that a function with thousands of conditions does not take forever, because each question
@@ -33,6 +33,19 @@ pub(super) struct Limited<'a> {
     /// What runs between the comparison and what it decides, as the `count = 9` does in
     /// `if count <= MAX && { count = 9; true }`. After a change in there, nothing is limited.
     pub between: Range<usize>,
+}
+
+/// A `number` that a check compares with something.
+pub(super) fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limited<'a> {
+    Limited {
+        number,
+        field: Field::new(),
+        by,
+        check,
+        is_sure: true,
+        is_signed: is_value(number) && is_signed(number),
+        between: 0..0,
+    }
 }
 
 impl<'a> Limited<'a> {

@@ -532,8 +532,11 @@ fn layers(modules: Vec<&'static str>) -> Vec<&'static str> {
 /// Whether a trait, a library in another language or Rust itself decides what a
 /// function is called.
 fn is_name_given(function: Code) -> bool {
-    match function.around().next().map(|around| around.kind()) {
-        Some(Kind::Impl { interface, .. }) => interface.is_some(),
+    let around = function.parent();
+    if around.and_then(Code::interface).is_some() {
+        return true;
+    }
+    match around.map(Code::kind) {
         Some(Kind::Other { name: "extern", .. }) => true,
         Some(Kind::File { .. }) => function.name() == "main",
         _ => false,

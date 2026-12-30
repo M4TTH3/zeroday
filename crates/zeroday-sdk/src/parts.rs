@@ -46,18 +46,8 @@ impl<'a> Code<'a> {
         }
     }
 
-    /// The type that an `impl` is for, such as `Mail` for `impl Job for Mail` and `impl Mail`.
-    /// In a method, [`Code::self_type`] is the same.
-    ///
-    /// It is the name in the `impl`, and [`Code::definitions`] of that is the `struct`.
-    pub fn target(self) -> Option<Code<'a>> {
-        match self.kind() {
-            Kind::Impl { target, .. } => Some(self.at(*target)),
-            _ => None,
-        }
-    }
-
     /// The trait of an `impl`, such as `Job` for `impl Job for Mail`. `None` for an `impl Mail`.
+    /// [`Code::self_type`] gives the `Mail`.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Kind};

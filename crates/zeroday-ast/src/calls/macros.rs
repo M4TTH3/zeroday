@@ -94,7 +94,7 @@ fn is_constant(tree: &Tree, id: NodeId) -> bool {
 }
 
 /// Whether a `macro_rules` always turns into the same code.
-pub(super) fn has_one_rule(tree: &Tree, definition: NodeId) -> bool {
+pub(crate) fn has_one_rule(tree: &Tree, definition: NodeId) -> bool {
     let mut depth = 0;
     let mut rules = 0;
     for &token in tree.tokens(tree.node(definition).span) {

@@ -2,8 +2,7 @@
 
 use zeroday_ast::{Kind, Literal};
 
-use super::checks::compared;
-use super::helpers::Limited;
+use super::helpers::{Limited, compared};
 use crate::Code;
 
 /// What `1..=100`, `n @ 1..=100` or `0 | 5..=100` says about a value.

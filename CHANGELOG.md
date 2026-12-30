@@ -27,6 +27,7 @@
 | `without_library_data()` | `only_named_sinks()` |
 | `Kind::List` for `[item; length]` | `Kind::Repeat` |
 | A place that is a sink and in `cleaned_by` was reported | It is safe |
+| `name()` of an input was empty | It is the name of its variable, so `find` by a name also gives the inputs that are called so |
 | `call.args()[0]` | `call.arg(0)`. `cx.calls` also gives functions that are passed on, and those have no arguments |
 | `must_call` and `no_call_without` | The same, but the other call has to run on every way that does not end in an error |
 | `public_inputs()` | The same, but no functions in a private module that no `pub use` passes on |
@@ -41,7 +42,7 @@
 A rule can now ask what code does, and not only what it is called. [All questions](docs/rules.md#ask-what-the-code-does)
 
 - What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`, and `walk` gives the ways from one function to another, also through `x.into()` and `x?`. `impls_of` finds every `impl` of a trait.
-- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `limited_numbers` find numbers with a maximum. `type_of` knows many more types, such as those of numbers with a dot, files, programs and pointers.
+- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `limited_numbers` find numbers with a maximum. `type_of` knows many more types, such as those of files, programs, pointers and what tokio gives.
 - What a web server does: `endpoints` lists every address, with the function that answers and the layers around it.
 - Less guessing: `is_surely_named` and `sure_targets` are for what makes code fine, `is_named` and `possible_targets` for what may be a problem. `problems` in the manifest lists every `crate::` name that does not exist.
 

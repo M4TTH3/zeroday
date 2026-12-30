@@ -499,7 +499,7 @@ impl Needed {
 
     /// For a call of one of the project's own functions.
     fn of_function(project: &Project, at: Place, args: &[NodeId]) -> Option<Self> {
-        let [function] = project.calls().sure_targets(project, at)[..] else {
+        let [function] = project.calls().named_targets(project, at)[..] else {
             return None;
         };
         // A `None` is no router.

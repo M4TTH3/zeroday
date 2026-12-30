@@ -20,7 +20,7 @@ fn goes_to(code: &str) -> Vec<String> {
     for node in tree.inside(last).filter(is_code) {
         let call = Place { file: id, node };
         let targets = calls.targets_of_call(&project, call);
-        let mut sure = calls.all_sure_targets(&project, call);
+        let mut sure = calls.sure_targets(&project, call);
         let how = match targets.certainty {
             Certainty::Sure => "sure",
             Certainty::OneOfFew => "one of",

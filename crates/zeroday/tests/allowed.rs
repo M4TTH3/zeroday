@@ -704,3 +704,22 @@ fn a_walk_can_stop_where_a_check_said_yes() {
     assert_eq!(ways(bad), 1);
     assert_eq!(ways(&format!("{good} {bad} {deep}")), 2);
 }
+
+/// The last rule of `err!` is no code before somebody uses it, but the call says which one it is.
+#[test]
+fn a_macro_can_say_no() {
+    let own = "macro_rules! err {
+        ($msg:expr) => {{ return Err(Error::new($msg)); }};
+        ($msg:expr, Event $event:tt) => {{ return Err(Error::new($msg).with(Event $event)); }};
+    }
+    macro_rules! note { ($msg:expr) => { log($msg) }; ($msg:expr, stop) => { return Err($msg) } }";
+    for (no, expected) in [
+        ("err!(\"no\");", true),
+        ("err!(\"no\", Event { kind: 1 });", true),
+        ("note!(\"no\", stop);", true),
+        ("note!(\"no\");", false),
+    ] {
+        let body = format!("{own} if !ok(user) {{ {no} }} delete();");
+        assert_eq!(is_allowed(&body, "crate::ok"), expected, "{no}");
+    }
+}

@@ -105,6 +105,83 @@ fn a_star_import_of_our_own_module_is_exact() {
     assert_eq!(names, ["crate::a::g", "h"]);
 }
 
+/// A struct has the same full name if a macro of the file makes it.
+#[test]
+fn a_type_that_a_macro_makes_has_a_full_name() {
+    // Nobody can read all of a rule with `struct $name`.
+    let called = |files: &[(&str, &str)]| called_from(&project_of(files, Vec::new()));
+    let called_in = |code: &str| called(&[("src/lib.rs", code)]);
+    let own = "impl Conn { fn new() -> Self { Conn::other() } }";
+    for made in [
+        "pub struct Conn(Db);",
+        "macro_rules! make { () => { pub struct Conn(Db); } } make!();",
+        "macro_rules! make { ($ty:ty) => { pub enum Kind { A } pub struct Conn { db: $ty } } } make!(Db);",
+        "make!(); macro_rules! make { () => { pub struct Conn; impl Conn { fn other() {} } } }",
+        "macro_rules! make { ($name:ident, $x:expr) => { pub struct $name(Db); } } make!(Conn, 1);",
+    ] {
+        for user in [
+            "fn f() { Conn::new(); }",
+            "mod a { use super::Conn; fn f() { Conn::new(); } }",
+        ] {
+            let code = format!("{user} {made} {own}");
+            let names = called_in(&code);
+            assert!(
+                names[0].starts_with("crate::Conn::new"),
+                "{names:?} in {code}"
+            );
+        }
+        let user = "use crate::db::Conn; fn f(c: Conn) { Conn::new(); }";
+        let db = format!("{made} {own}");
+        let names = called(&[("src/web.rs", user), ("src/db.rs", &db)]);
+        assert_eq!(names, ["crate::db::Conn::new"], "{made}");
+    }
+    // These make no `Conn` here.
+    for code in [
+        "macro_rules! make { () => { pub struct Conn; } } fn f() { Conn::new(); }",
+        "macro_rules! make { () => { pub struct Conn; } } mod a { make!(); } fn f() { Conn::new(); }",
+        "macro_rules! make { () => { fn g() { struct Conn; } } } make!(); fn f() { Conn::new(); }",
+        "macro_rules! make { () => { pub struct Conn; } } other::make!(); fn f() { Conn::new(); }",
+        "macro_rules! make { ($($x:ident),*) => { $(struct $x;)* } } make!(A, B); fn f() { Conn::new(); }",
+    ] {
+        assert_eq!(called_in(code), ["Conn::new"], "{code}");
+    }
+}
+
+/// The same as with `use crate::a::name`, because the name has to come from somewhere.
+#[test]
+fn a_star_import_of_something_in_a_macro_is_exact() {
+    let made = "own! { pub struct Item { x: u8 } } own! { pub fn go() {} }
+        own! { pub fn drop() {} pub struct Vec; pub mod db { pub fn run() {} } }
+        #[cfg(unix)] pub fn load() {}";
+    for (code, expected) in [
+        ("Item::new()", "crate::a::Item::new"),
+        ("Item { x: 1 }.y(Item::new())", "crate::a::Item::new"),
+        ("go()", "crate::a::go"),
+        ("load()", "crate::a::load"),
+        ("db::run()", "crate::a::db::run"),
+        // These could be the ones of the standard library.
+        ("drop(1)", "drop or crate::a::drop"),
+        ("Vec::new()", "Vec::new or crate::a::Vec::new"),
+        ("other()", "other"),
+    ] {
+        for (star, more) in [
+            ("use crate::a::*;", ""),
+            ("use sqlx::*; use crate::a::*;", "sqlx"),
+        ] {
+            let user = format!("{star} fn f() {{ {code}; }}");
+            let names = called(&[("src/b.rs", &user), ("src/a.rs", made)]);
+            let [names] = &names[..] else {
+                panic!("{names:?} in {code}");
+            };
+            let of_others = |name: &&str| !name.starts_with("sqlx::");
+            let own: Vec<&str> = names.split(" or ").filter(of_others).collect();
+            assert_eq!(own.join(" or "), expected, "{user}");
+            // Somebody else can have everything too.
+            assert_eq!(names.contains("sqlx::"), !more.is_empty(), "{names}");
+        }
+    }
+}
+
 #[test]
 fn a_name_that_is_passed_on_is_followed() {
     let user = "use crate::db::{run, all}; fn f() { run(1); all(1); }";

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Answer, ExitKind, FileId, Kind, NodeId, Order, Place, Project, Tree};
+use zeroday_ast::{Answer, ExitKind, FileId, Kind, NodeId, Order, Place, Project, Tree, Unread};
 
 /// The first call or macro with this name.
 fn find(tree: &Tree, name: &str) -> NodeId {
@@ -265,10 +265,15 @@ fn an_own_macro_can_leave_the_function() {
         (
             "() => {}; ($x:expr) => { return $x }",
             "own!(1); b();",
-            "own b | end return",
+            "own | return",
         ),
         (
             "($x:expr) => { return $x }; () => {}",
+            "own!(); b();",
+            "own b | end",
+        ),
+        (
+            "($x:ty) => { return 1 }; ($($x:tt)*) => {}",
             "own!(1); b();",
             "own b | end return",
         ),
@@ -281,6 +286,11 @@ fn an_own_macro_can_leave_the_function() {
         ("", "own!(); b();", "own b | end"),
         (
             "($f:ident) => { $f!(1); return }",
+            "own!(c); b();",
+            "own | return",
+        ),
+        (
+            "($f:ident) => { $f!(1); if x { return } }",
             "own!(c); b();",
             "own b | end return",
         ),
@@ -332,6 +342,92 @@ fn an_own_macro_can_leave_the_function() {
         let inner = "macro_rules! inner { ($($x:expr),*) => { return Err(1) }; }";
         let body = format!("macro_rules! own {{ {rules} }} {inner} a(); {body}");
         assert_eq!(around_a(&body)[0], expected, "{body}");
+    }
+}
+
+/// Only one rule of a macro runs. `A` leaves, `B` stays, and `C` is no code before
+/// somebody uses it. `D` is no code by itself either, but it surely leaves.
+#[test]
+fn a_call_of_a_macro_uses_one_rule() {
+    for (rules, call, expected) in [
+        ("($x:expr) => A; ($x:expr, $y:expr) => B", "1", "A"),
+        ("($x:expr) => A; ($x:expr, $y:expr) => B", "1, 2", "B"),
+        (
+            "($x:expr) => A; ($x:expr, $y:expr) => B",
+            "g::<X, Y>(1)",
+            "A",
+        ),
+        (
+            "($x:expr) => A; ($x:expr, $y:expr) => B",
+            "|p, q| p + q",
+            "A",
+        ),
+        (
+            "($x:expr) => A; ($x:expr, $y:expr) => B",
+            "|p, q| p, 2",
+            "B",
+        ),
+        ("($x:expr $(,)?) => A; ($x:expr, $y:expr) => B", "1,", "A"),
+        ("($x:expr $(,)?) => A; ($x:expr, $y:expr) => B", "1, 2", "B"),
+        // Which one it is depends on words, and on what kind of code it is.
+        ("(stop $x:expr) => A; (go $x:expr) => B", "stop 1", "A"),
+        ("(stop $x:expr) => A; (go $x:expr) => B", "go 1", "B"),
+        ("(@in $x:expr) => A; ($x:expr) => B", "1", "B"),
+        ("($x:literal) => A; ($x:expr) => B", "\"a\"", "A"),
+        ("($x:literal) => A; ($x:expr) => B", "y", "B"),
+        ("($x:ident) => A; ($x:expr) => B", "y", "A"),
+        ("($x:ident) => A; ($x:expr) => B", "y.z", "B"),
+        ("($x:block) => A; ($x:expr) => B", "{ 1 }", "A"),
+        ("($x:tt) => A; ($x:tt $y:tt) => B", "(1, 2)", "A"),
+        ("($x:tt) => A; ($x:tt $y:tt) => B", "(1, 2) y", "B"),
+        ("($x:expr => $y:expr) => A; ($x:expr) => B", "1", "B"),
+        // The first one that fits counts.
+        ("($x:expr) => A; ($y:expr) => B", "1", "A"),
+        // Nobody knows.
+        ("($x:ty) => A; ($x:expr) => B", "y", "both"),
+        ("($($x:expr),+) => A; ($($x:tt)*) => B", "1, 2", "both"),
+        ("($x:expr) => A; ($($x:tt)*) => B", "y: 1", "both"),
+        ("($x:expr) => A; ($($x:tt)*) => B", "struct Y {}", "both"),
+        // No rule fits, so we do not know enough.
+        ("($x:expr) => A; ($x:expr, $y:expr) => B", "", "both"),
+        // A rule that is no code says nothing about the others.
+        ("($x:expr) => A; ($x:expr, $f:ident) => C", "1", "A"),
+        ("($x:expr) => A; ($x:expr, $f:ident) => C", "1, y", "both"),
+        ("($x:expr, $f:ident) => C; ($x:expr) => A", "1", "A"),
+        ("($x:ty) => A; ($f:ident) => D", "y", "A"),
+        ("($x:ty) => A; ($f:ident) => C", "y", "both"),
+    ] {
+        let rules = rules.replace("=> A", "=> {{ return 1; }}");
+        let rules = rules.replace("=> B", "=> { c() }");
+        let rules = rules.replace("=> C", "=> { $f!(1); if x { return 1; } }");
+        let rules = rules.replace("=> D", "=> {{ if x { $f!(1); } return 1; }}");
+        let is_all_read = !rules.contains("$f!");
+        let code =
+            format!("macro_rules! own {{ {rules} }} fn f(x: X) {{ a(); own!({call}); b(); }}");
+        let (project, file) = project(code.clone());
+        let tree = &project.file(file).tree;
+        let is_rule = |unread: &&Unread| unread.span.end < tree.node(function(tree)).span.start;
+        let unread = tree.unread().iter().filter(is_rule).count();
+        assert_eq!(unread == 0, is_all_read, "{code}");
+        let order = Order::of(
+            &project,
+            Place {
+                file,
+                node: function(tree),
+            },
+        );
+        let after = order.after(tree, find(tree, "a"), &|_| false).unwrap();
+        let goes_on = after.nodes.contains(&find(tree, "b"));
+        let leaves = after
+            .exits
+            .iter()
+            .any(|&(_, kind)| kind == ExitKind::Return);
+        let found = match (leaves, goes_on) {
+            (true, true) => "both",
+            (true, false) => "A",
+            _ => "B",
+        };
+        assert_eq!(found, expected, "{code}");
     }
 }
 

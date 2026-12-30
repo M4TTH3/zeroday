@@ -289,7 +289,7 @@ fn with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Opti
             && project.defined(ty).iter().any(|&ty| gets_a_builder(project, ty))
             && project.defined(name).is_empty()
             // It can also be in a trait.
-            && project.calls().sure_targets(project, call).is_empty();
+            && project.calls().named_targets(project, call).is_empty();
         is_it.then(|| ty.rsplit("::").next().unwrap_or(ty).to_owned())
     })
 }

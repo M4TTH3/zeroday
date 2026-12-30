@@ -26,6 +26,7 @@ impl Plugin for InvoiceNeedsOwner {
 
 #[track_caller]
 fn finds(count: usize, bodies: &[&str]) {
+    let mut wrong = Vec::new();
     for body in bodies {
         let code = format!(
             "pub struct User {{ pub id: u64, pub groups: Vec<u64> }}
@@ -38,6 +39,14 @@ fn finds(count: usize, bodies: &[&str]) {
                  Ok(())
              }}
              fn same(a: u64, b: u64) -> bool {{ a == b }}
+             fn me(user: &User) -> u64 {{ user.id }}
+             impl User {{ fn id(&self) -> u64 {{ self.id }} fn become(&mut self, id: u64) {{ self.id = id; }} }}
+             fn owner_or(id: Option<u64>, user: &User) -> u64 {{ id.unwrap_or(user.id) }}
+             fn pick(id: u64, user: &User) -> u64 {{ if x() {{ return id; }} user.id }}
+             fn number(id: Option<u64>) -> u64 {{ id.unwrap_or(0) + 1 }}
+             fn twice(id: u64) -> u64 {{ once(id) }}
+             fn once(id: u64) -> u64 {{ id }}
+             fn fill(user: &mut User, id: u64) {{ user.id = id; }}
              fn first(a: u64, b: u64) -> bool {{ a == a }}
              fn owns(invoice: &Invoice, user: &User) -> Result<bool, E> {{ Ok(invoice.owner == user.id) }}
              async fn has(invoice: &Invoice, user: &User) -> Result<bool, E> {{ log(); Ok(invoice.owner == user.id && x()) }}
@@ -45,10 +54,12 @@ fn finds(count: usize, bodies: &[&str]) {
              fn early(invoice: &Invoice, user: &User) -> Result<bool, E> {{ if x() {{ return Ok(true); }} Ok(invoice.owner == user.id) }}
              async fn show(user: User, id: u64) -> Result<(), E> {{ let invoice = find(id); {body} Ok(()) }}"
         );
-        check(InvoiceNeedsOwner)
-            .file("src/lib.rs", &code)
-            .finds(count);
+        let found = check(InvoiceNeedsOwner).file("src/lib.rs", &code).run();
+        if found.len() != count {
+            wrong.push(format!("{} and not {count}: {body}", found.len()));
+        }
     }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 #[test]
@@ -70,6 +81,14 @@ fn a_comparison_with_the_visitor_is_a_check() {
             "if !owns(&invoice, &user)? { return Err(E); } send(invoice);",
             "if owns(&invoice, &user)? { send(invoice); }",
             "if !has(&invoice, &user).await? { return Err(E); } send(invoice);",
+            "if !other(&invoice, &user)? { send(invoice); }",
+            "if other(&invoice, &user)? { return Err(E); } send(invoice);",
+            "if other(&invoice, &user).unwrap_or(true) { return Err(E); } send(invoice);",
+            "if owns(&invoice, &user).unwrap_or(false) { send(invoice); }",
+            "if !owns(&invoice, &user).unwrap_or_default() { return Err(E); } send(invoice);",
+            "let ok = owns(&invoice, &user)?; if !ok { return Err(E); } send(invoice);",
+            "let ok = has(&invoice, &user).await?; if ok { send(invoice); }",
+            "let ok = !owns(&invoice, &user)?; if ok { return Err(E); } send(invoice);",
             "if !same(invoice.owner, user.id) { return Err(E); } send(invoice);",
             // The owner is in a variable of its own.
             "let owner = invoice.owner; if owner != user.id { return Err(E); } send(invoice);",
@@ -100,6 +119,14 @@ fn another_comparison_is_none() {
             "if early(&invoice, &user)? { send(invoice); }",
             "if owns(&invoice, &user)? { return Err(E); } send(invoice);",
             "if owns(&invoice, &user).is_ok() { send(invoice); }",
+            "if has(&invoice, &user).await.is_ok() { send(invoice); }",
+            "if owns(&invoice, &user).unwrap_or(true) { send(invoice); }",
+            "if owns(&invoice, &user).unwrap_or(x()) { send(invoice); }",
+            "if other(&invoice, &user).unwrap_or(false) { return Err(E); } send(invoice);",
+            "if !other(&invoice, &user)? { return Err(E); } send(invoice);",
+            "if other(&invoice, &find(3))? { return Err(E); } send(invoice);",
+            "let ok = owns(&invoice, &user)?; if ok { return Err(E); } send(invoice);",
+            "let mut ok = owns(&invoice, &user)?; ok = x(); if !ok { return Err(E); } send(invoice);",
             "owns(&invoice, &user)?; send(invoice);",
             "if let Ok(is_mine) = owns(&invoice, &user) { log(is_mine); send(invoice); }",
             "let is_mine = owns(&invoice, &user)?; send(invoice);",
@@ -134,6 +161,106 @@ fn another_comparison_is_none() {
             "if invoice.is_paid() != user.has_paid { return Err(E); } send(invoice);",
         ],
     );
+}
+
+/// The visitor can choose the `id`, so a value that can also be that one says nothing.
+#[test]
+fn nothing_else_can_be_the_value() {
+    let with = |value: &str| {
+        format!("{value} if invoice.owner != owner {{ return Err(E); }} send(invoice);")
+    };
+    let all = |values: &[&str]| values.iter().map(|value| with(value)).collect::<Vec<_>>();
+    let bad = all(&[
+        "let owner = parse(id).unwrap_or(user.id);",
+        "let owner = parse(id).unwrap_or_else(|| user.id);",
+        "let owner = parse(id).map_or(user.id, |id| id);",
+        "let owner = user.parent.or(parse(id)).unwrap();",
+        "let owner = owner_or(parse(id), &user);",
+        "let owner = pick(id, &user);",
+        "let owner = match parse(id) { Some(o) => o, None => user.id };",
+        "let owner = if x() { id } else { user.id };",
+        "let owner; if x() { owner = id; } else { owner = user.id; }",
+        "let mut owner = user.id; if let Some(o) = parse(id) { owner = o; }",
+        "let mut owner = user.id; change(&mut owner, id);",
+        "let owner = load(user.id, id);",
+        "let owner = user.id + id;",
+        "let owner = user.id.max(id);",
+        "let mut u = user.clone(); u.id = id; let owner = u.id;",
+        "let mut u = user.clone(); u.become(id); let owner = u.id;",
+        "let (_, owner) = (user.id, id);",
+        "let both = Both { a: user.id, b: id }; let owner = both.b;",
+    ]);
+    finds(1, &bad.iter().map(String::as_str).collect::<Vec<_>>());
+    // The same function gets something else each time.
+    for (a, b) in [("id", "user.id"), ("user.id", "id")] {
+        let bad = all(&[
+            &format!("let owner = if x() {{ once({a}) }} else {{ once({b}) }};"),
+            &format!("let owner = if x() {{ twice({a}) }} else {{ twice({b}) }};"),
+            &format!("let owner = Some(once({a})).unwrap_or(once({b}));"),
+        ]);
+        finds(1, &bad.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    finds(
+        1,
+        &[
+            "if ![user.id, id].contains(&invoice.owner) { return Err(E); } send(invoice);",
+            "check(&invoice, parse(id).unwrap_or(user.id))?; send(invoice);",
+            "if !same(invoice.owner, pick(id, &user)) { return Err(E); } send(invoice);",
+            "let mut user = user; user.id = id; if invoice.owner != user.id { return Err(E); } send(invoice);",
+        ],
+    );
+    let good = all(&[
+        "let owner = user.id;",
+        "let owner = if x() { twice(user.id) } else { twice(user.parent) };",
+        "let owner = &user.id;",
+        "let owner = user.id.to_string();",
+        "let owner = user.id();",
+        "let owner = Some(user.id);",
+        "let owner = me(&user);",
+        "let owner = Id(user.id);",
+        "let owner = Uuid::from(user.id);",
+        "let owner = user.id as i64;",
+        "let owner = format!(\"{}\", user.id);",
+        "let owner = { log(); user.id };",
+        "let owner = user.parent.unwrap_or(user.id);",
+        "let owner = if x() { user.id } else { user.parent };",
+        "let owner = match x() { true => user.id, false => return Err(E) };",
+        "let Some(owner) = user.parent else { return Err(E); };",
+        "let owner = user.parent.ok_or(E)?;",
+        "let User { id: owner, .. } = user;",
+        "let (owner, _) = (user.id, id);",
+        "let both = Both { a: user.id, b: id }; let owner = both.a;",
+        "let mut u = user.clone(); u.seen = id; let owner = u.id;",
+        "let owner; if x() { owner = user.id; } else { owner = user.parent; }",
+    ]);
+    finds(0, &good.iter().map(String::as_str).collect::<Vec<_>>());
+    finds(
+        0,
+        &[
+            "if ![user.id, user.parent].contains(&invoice.owner) { return Err(E); } send(invoice);",
+            "for group in &user.groups { if *group == invoice.owner { send(invoice); return Ok(()); } }",
+        ],
+    );
+}
+
+/// A function can change what a `&mut` input stands for.
+#[test]
+fn an_input_that_can_be_changed_is_not_the_visitor_any_more() {
+    let checks = "if invoice.owner != user.id { return Err(E); } send(invoice);";
+    let with = |change: &str| {
+        format!("change(&mut user, id)?; Ok(()) }}
+        fn change(user: &mut User, id: u64) -> Result<(), E> {{ let invoice = find(id); {change} {checks}")
+    };
+    for change in [
+        "fill(user, id);",
+        "std::mem::swap(user, &mut find_user(id));",
+        "user.id = id;",
+    ] {
+        finds(1, &[&with(change)]);
+    }
+    for change in ["", "log(user.id);", "user.groups = groups(id);"] {
+        finds(0, &[&with(change)]);
+    }
 }
 
 /// One caller that gives a helper the visitor says nothing about the others.

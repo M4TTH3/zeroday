@@ -483,6 +483,12 @@ impl Project {
         self.leaving_macros.get_or_init(find)
     }
 
+    /// Whether some code is in a rule of a `macro_rules` that we could not fully read. Then a
+    /// function can do more than what we see.
+    pub fn is_in_unread_macro(&self, code: Place) -> bool {
+        self.leaving_macros().is_in_unread(self, code)
+    }
+
     /// In which order the code of a function, closure or `async` block runs. It remembers the
     /// last ones, so this is fast for one question after another.
     pub fn order_of(&self, root: Place) -> Arc<Order> {

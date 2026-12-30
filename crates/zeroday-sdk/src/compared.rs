@@ -1,3 +1,5 @@
+mod values;
+
 use std::collections::{HashMap, HashSet};
 
 use zeroday_ast::{Certainty, Kind};
@@ -74,6 +76,7 @@ impl<'a> ProjectCx<'a> {
         let mut found: Vec<Code> = compared.map(|(code, _)| code).collect();
         // For `owns(&invoice, &user)`, the comparison in there says whether it is about the data.
         let known: HashSet<Code> = found.iter().copied().collect();
+        found.retain(|&comparison| self.is_about_variables(comparison));
         let helpers = helpers.into_iter().filter(|helper| match helper.has_parts {
             true => known.contains(&helper.comparison),
             false => has_data(&helper.given),
@@ -115,6 +118,27 @@ impl<'a> ProjectCx<'a> {
         asked.collect()
     }
 
+    /// Whether each caller of an `owns(&invoice, &user)?` gives it whole variables. The `user` in
+    /// `owns(&invoice, &load(id))?` is another one than the visitor. Then only the calls count
+    /// that are fine, see [`ProjectCx::asked`].
+    fn is_about_variables(self, comparison: Code<'a>) -> bool {
+        let gives = |function: Code<'a>| function.result()?.type_of();
+        let function = comparison.function().filter(|function| {
+            let ty = gives(*function);
+            ty.is_some_and(|ty| ty.args.first().is_some_and(|inside| inside.name == "bool"))
+        });
+        let (Some(function), Some(sides)) = (function, sides(comparison)) else {
+            return true;
+        };
+        // Those where it only reads a part, as in `user.id`.
+        let sides = sides.into_iter().map(Code::unwrapped);
+        let read = sides.flat_map(|side| side.inside().filter(move |code| *code != side));
+        let read: Vec<Code> = read.filter_map(Code::created_by).collect();
+        let calls = function.sure_callers().into_iter();
+        let mut given = calls.flat_map(|call| call.args_for(function));
+        given.all(|(param, given)| !read.contains(&param) || is_all_of_one(given))
+    }
+
     /// The code that has the data whoever calls the function it is in.
     fn always_reached(self, data: Source, codes: Vec<Code<'a>>) -> HashSet<Code<'a>> {
         /// Through how many functions the data can come. Each needs another look at everything.
@@ -124,6 +148,7 @@ impl<'a> ProjectCx<'a> {
         let mut reached: HashMap<Code, Option<Code>> = HashMap::new();
         // For each such input, what the callers give it. `None` if we cannot tell.
         let mut given: HashMap<Code, Vec<Option<Code>>> = HashMap::new();
+        let mut sources: HashSet<Code> = HashSet::new();
         let mut open = codes.clone();
         for _ in 0..MAX_LEVELS {
             if open.is_empty() {
@@ -132,6 +157,7 @@ impl<'a> ProjectCx<'a> {
             let taint = Taint::new().source(data.clone());
             let ways = self.taint(taint.sink(value_of(open.drain(..))));
             for way in ways.iter().filter(|way| way.guesses() == 0) {
+                sources.insert(way.source());
                 let input = input_of(way);
                 // If there is also a way without a caller, that one is enough.
                 let known = reached.entry(way.sink()).or_insert(input);
@@ -145,12 +171,22 @@ impl<'a> ProjectCx<'a> {
             }
             open.retain(|code| !reached.contains_key(code));
         }
+        // The data gets there, but only counts if nothing else does.
+        let is_data = |code: Code<'a>| sources.contains(&code);
+        let all = codes.iter().chain(given.values().flatten().flatten());
+        let all: HashSet<Code> = all
+            .copied()
+            .filter(|one| reached.contains_key(one))
+            .collect();
+        let inputs = all.into_iter();
+        let inputs = inputs.filter_map(|one| Some((one, values::inputs_of(one, &is_data)?)));
+        let inputs: HashMap<Code, Vec<Code>> = inputs.collect();
         // Without the inputs that somebody gives other data, until none is left. This way,
         // a function that calls itself is no problem.
         loop {
             let has_data = |code: &Option<Code>| {
-                let input = code.and_then(|code| reached.get(&code).copied());
-                input.is_some_and(|input| input.is_none_or(|input| given.contains_key(&input)))
+                let inputs = code.and_then(|code| inputs.get(&code));
+                inputs.is_some_and(|inputs| inputs.iter().all(|input| given.contains_key(input)))
             };
             let wrong = given.iter().filter(|(_, args)| !args.iter().all(has_data));
             let wrong: Vec<Code> = wrong.map(|(input, _)| *input).collect();
@@ -161,8 +197,8 @@ impl<'a> ProjectCx<'a> {
         }
         let mut found: HashSet<Code> = codes.into_iter().collect();
         found.retain(|code| {
-            let input = reached.get(code);
-            input.is_some_and(|input| input.is_none_or(|input| given.contains_key(&input)))
+            let inputs = inputs.get(code);
+            inputs.is_some_and(|inputs| inputs.iter().all(|input| given.contains_key(input)))
         });
         found
     }

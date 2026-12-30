@@ -278,6 +278,7 @@ impl Plugin for AsksWrongNames {
             cx.macros("crate::macros"),
             cx.uses_of("crate::uses_of"),
             cx.definitions_of("crate::definitions_of"),
+            cx.impls_of("crate::impls_of"),
             cx.compared_with(input_of_type("crate::compared_with")),
         ];
         if has_answers.contains(&true) || !found.concat().is_empty() {

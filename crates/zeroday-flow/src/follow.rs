@@ -1564,7 +1564,10 @@ impl<'a> Follower<'a> {
     /// `false` in it, if it gives a `Result<bool, Error>`.
     fn is_about_the_answer(&self, tested: Value, check: StepId) -> bool {
         let answer = self.sites.type_of(self.graph.step(check).node);
-        let has_bool = answer.is_some_and(|ty| ty.args.first().is_some_and(is_bool));
+        let has_bool = answer.is_some_and(|ty| {
+            let ty = ty.awaited().unwrap_or(&ty);
+            ty.args.first().is_some_and(is_bool)
+        });
         let Value::In(_, node, _) = tested else {
             return !has_bool;
         };
@@ -1614,9 +1617,27 @@ impl<'a> Follower<'a> {
         all.unwrap_or_default()
     }
 
+    /// The `false` in `is_allowed(&x).unwrap_or(false)`.
+    fn or_else_bool(&self, call: StepId) -> Option<bool> {
+        let tree = &self.sites.file().tree;
+        let Kind::MethodCall { args, .. } = tree.kind(self.graph.step(call).node) else {
+            return None;
+        };
+        match (self.name_of(call), &args[..]) {
+            ("unwrap_or_default", []) => Some(false),
+            ("unwrap_or", &[other]) => match tree.text(tree.node(other).span) {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The call that a test asks about, and whether a yes there is a yes of that call.
-    /// `is_allowed(&x).is_err()` turns it around.
-    fn check_behind(&self, var: Var) -> Option<(StepId, bool)> {
+    /// `is_allowed(&x).is_err()` turns it around. `says` is the answer to the test. A `false` of
+    /// `is_allowed(&x).unwrap_or(false)` says nothing, as it can be an error.
+    fn check_behind(&self, var: Var, says: bool) -> Option<(StepId, bool)> {
         const MAX_CALLS: usize = 10;
 
         let mut var = var;
@@ -1629,7 +1650,11 @@ impl<'a> Follower<'a> {
                 return Some((step, is_yes));
             }
             if self.graph.step(step).runs() {
-                is_yes = is_yes == library::says_the_same(self.name_of(step))?;
+                match self.or_else_bool(step) {
+                    Some(other) if (says == is_yes) != other => {}
+                    Some(_) => return None,
+                    None => is_yes = is_yes == library::says_the_same(self.name_of(step))?,
+                }
             }
             let Action::Call(call) = &self.graph.step(step).action else {
                 return None;
@@ -1989,8 +2014,9 @@ impl Analysis for Follower<'_> {
             fact.safe.extend(self.path_of(test.value));
         }
         if let Value::In(var, ..) = test.value
-            && let Some((step, is_yes)) = self.check_behind(var)
-            && let Some(answer) = test.yes.map(|yes| yes == is_yes)
+            && let Some(says) = test.yes
+            && let Some((step, is_yes)) = self.check_behind(var, says)
+            && let answer = says == is_yes
             && self.is_about_the_answer(test.value, step)
             && let Action::Call(call) = &self.graph.step(step).action
         {

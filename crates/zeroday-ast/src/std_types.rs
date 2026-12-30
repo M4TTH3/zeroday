@@ -369,10 +369,20 @@ impl Work {
         let or = |error| Type::new("Result", vec![made.clone(), Type::plain(error)]);
         match self {
             Work::Spawn | Work::SpawnBlocking => Type::new(TASK, vec![made]),
-            Work::Timeout => future(or("tokio::time::error::Elapsed")),
-            Work::Block => future(or("actix_web::error::BlockingError")),
+            Work::Timeout => future(or(TOO_SLOW)),
+            Work::Block => future(or(BLOCK_STOPPED)),
         }
     }
+}
+
+const TASK_STOPPED: &str = "tokio::task::JoinError";
+const TOO_SLOW: &str = "tokio::time::error::Elapsed";
+const BLOCK_STOPPED: &str = "actix_web::error::BlockingError";
+
+/// Whether an error only says that some work stopped before it was done, by its full name. It has
+/// nothing that the work gives.
+pub fn only_says_that_it_stopped(error: &str) -> bool {
+    [TASK_STOPPED, TOO_SLOW, BLOCK_STOPPED].contains(&error)
 }
 
 /// What `.await` gives for a task of `tokio`, which can also stop before it is done.
@@ -381,7 +391,7 @@ pub fn joined(task: &Type) -> Option<Type> {
     let made = task.args.first().filter(|_| is_task)?;
     Some(Type::new(
         "Result",
-        vec![made.clone(), Type::plain("tokio::task::JoinError")],
+        vec![made.clone(), Type::plain(TASK_STOPPED)],
     ))
 }
 
@@ -534,6 +544,23 @@ pub fn type_of_number(text: &str) -> Option<Type> {
 /// Whether a plain number such as `0.5` or `1e3` has to be an `f32` or `f64`.
 pub fn is_fraction(text: &str) -> bool {
     !text.starts_with("0x") && text.contains(['.', 'e', 'E'])
+}
+
+/// The trait and the method that a comparison stands for, and what is on both sides. That is
+/// `("PartialEq", "eq", a, b)` for `a != b`.
+pub fn comparison(
+    tree: &Tree,
+    node: NodeId,
+) -> Option<(&'static str, &'static str, NodeId, NodeId)> {
+    let Kind::Binary { op, left, right } = *tree.kind(node) else {
+        return None;
+    };
+    let (interface, method) = match tree.text(op) {
+        "==" | "!=" => ("PartialEq", "eq"),
+        "<" | "<=" | ">" | ">=" => ("PartialOrd", "partial_cmp"),
+        _ => return None,
+    };
+    Some((interface, method, left, right))
 }
 
 /// Whether this is what `1..2` gives, or a type for it that somebody wrote.

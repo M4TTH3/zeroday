@@ -9,16 +9,15 @@ use crate::values::{last_value, value_of, values_of};
 pub const UNKNOWN: &str = "{?}";
 
 /// Every address that some code can give. In rocket and actix, `["/a", "/b"]` are two.
-pub fn read(project: &Project, code: Place) -> Vec<String> {
-    read_in(project, code, None)
+pub fn read(project: &Project, at: Place) -> Vec<String> {
+    read_in(project, at, None)
 }
 
 /// The same in a function that was called by `call`, which can give a part of the address to it.
-pub fn read_in(project: &Project, code: Place, call: Option<Place>) -> Vec<String> {
+pub fn read_in(project: &Project, at: Place, call: Option<Place>) -> Vec<String> {
     /// Nobody writes more for one function.
     const MAX: usize = 20;
 
-    let at = code;
     let file = project.file(at.file);
     let mut starts = values_of(file, at.node);
     if starts.is_empty() {
@@ -149,7 +148,7 @@ fn pieces(project: &Project, at: Place, call: Option<Place>) -> Option<Vec<Piece
             match (name.map_or("", |name| tree.text(name)), &args[..]) {
                 ("from" | "new", &[value]) => Some(vec![code(value)]),
                 _ => {
-                    let [function] = project.calls().sure_targets(project, at)[..] else {
+                    let [function] = project.calls().named_targets(project, at)[..] else {
                         return None;
                     };
                     let node = last_value(project, function)?;
@@ -204,7 +203,7 @@ fn given_by_caller(
     }
     let function = Place { node, ..at };
     let calls = project.calls();
-    let is_it = |call: &Place| calls.sure_targets(project, *call).contains(&function);
+    let is_it = |call: &Place| calls.named_targets(project, *call).contains(&function);
     let call = call.filter(is_it).or_else(|| {
         let callers = calls.callers(function).iter();
         let callers = callers.map(|caller| &caller.call);

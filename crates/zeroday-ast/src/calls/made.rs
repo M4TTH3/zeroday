@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use super::MAX_TARGETS;
 use super::macros::has_one_rule;
 use crate::for_others::modules_of;
+use crate::names::join;
 use crate::project::{File, FileId, Place, Project};
 use crate::{Kind, NodeId, Tree};
 
@@ -279,10 +280,17 @@ fn made_in(project: &Project, id: FileId, makers: &HashMap<Place, Maker>) -> Vec
                 };
                 let homes = match one.ty {
                     None => here.clone(),
-                    Some(ty) if other.tree.text(other.tree.node(ty).span).starts_with('$') => {
-                        named(&types)
+                    Some(ty) => {
+                        let is_type_given =
+                            other.tree.text(other.tree.node(ty).span).starts_with('$');
+                        let types = match is_type_given {
+                            true => &types[..],
+                            false => other.names.globals(ty),
+                        };
+                        let mut homes: Vec<Home> = named(types);
+                        homes.extend(made_here(types, &here));
+                        homes
                     }
-                    Some(ty) => named(other.names.globals(ty)),
                 };
                 let Some(rest) = left.checked_sub(1 + names.len() * homes.len()) else {
                     return found;
@@ -304,6 +312,19 @@ fn made_in(project: &Project, id: FileId, makers: &HashMap<Place, Maker>) -> Vec
         }
     }
     found
+}
+
+/// The full names of types that the macro makes too, where it is used. Before that, they only
+/// have their own name.
+fn made_here(types: &[String], here: &[Home]) -> Vec<Home> {
+    let alone = types.iter().filter(|name| !name.contains("::"));
+    let full = alone.flat_map(|name| {
+        here.iter().filter_map(move |home| match home {
+            Home::Named(module) => Some(Home::Named(join(module, &[name]))),
+            Home::Function(_) => None,
+        })
+    });
+    full.collect()
 }
 
 /// The name of a function, which is something like `$name` if the macro gets it.

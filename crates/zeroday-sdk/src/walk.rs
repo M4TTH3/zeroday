@@ -28,7 +28,7 @@ type Ask<'a, 's> = Box<dyn Fn(Code<'a>) -> bool + 's>;
 /// It does not know when a value ends, so it never goes to a `drop`, and it does not go to the
 /// `deref` in `x.name()` either. It also misses what a library calls, such as the `next` in
 /// `list.map(f)`, the `eq` in `list.contains(&x)`, and the `fmt` for a `Vec<User>`. To find these,
-/// look for the `impl` with [`ProjectCx::find`].
+/// look for the `impl` with [`ProjectCx::impls_of`].
 pub struct Walk<'a, 's> {
     cx: ProjectCx<'a>,
     stops: Vec<Ask<'a, 's>>,

@@ -634,7 +634,7 @@ impl<'a> RouterWalk<'a> {
             all.sort_unstable();
             all.dedup();
             // A method of another type can have the same name.
-            let is_sure = |at: &&Place| calls.sure_targets(project, **at).contains(&function);
+            let is_sure = |at: &&Place| calls.named_targets(project, **at).contains(&function);
             let sure: Rc<[Place]> = all.iter().filter(is_sure).copied().collect();
             if sure.is_empty() { all.into() } else { sure }
         };
@@ -869,7 +869,7 @@ impl<'a> RouterWalk<'a> {
     /// The router is an input of one of the project's own functions.
     fn enter_own(&mut self, spot: RouterSpot, call: Place, input: usize) -> Option<Vec<Arrow>> {
         let calls = self.project.calls();
-        let mut functions = calls.sure_targets(self.project, call);
+        let mut functions = calls.named_targets(self.project, call);
         if functions.is_empty() {
             // `impl Protect for Router` adds a method to the type of a library.
             let tree = &self.project.file(call.file).tree;

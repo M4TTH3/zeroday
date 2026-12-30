@@ -232,14 +232,5 @@ impl Plugin for ExplainTheApi {
 
 /// Whether others can call this, and we decided how. A trait says what its functions do.
 fn is_ours(function: &Code) -> bool {
-    let is_for_trait = |code: Code| {
-        matches!(
-            code.kind(),
-            Kind::Impl {
-                interface: Some(_),
-                ..
-            }
-        )
-    };
-    function.is_exported() && !function.parent().is_some_and(is_for_trait)
+    function.is_exported() && function.parent().and_then(Code::interface).is_none()
 }

@@ -31,6 +31,7 @@ use crate::types::Fit;
 use crate::{Kind, NodeId, Tree, std_methods};
 
 use macros::Macros;
+pub(crate) use macros::has_one_rule;
 use made::Made;
 use same_name::{Homes, Methods, Others, Question, SameName, count};
 
@@ -691,10 +692,37 @@ impl Calls {
                 });
             }
         }
+        if found.is_empty() {
+            found = self.of_macro(project, call, names);
+        }
         match found.is_empty() {
-            true => self.of_macro(project, call, names),
+            true => self.of_extractor(project, call),
             false => found,
         }
+    }
+
+    /// The `from_request` of your own `User` for `request.guard::<User>()`, which is how rocket
+    /// calls it.
+    fn of_extractor(&self, project: &Project, call: Place) -> Found {
+        let File { tree, names, .. } = project.file(call.file);
+        let Kind::MethodCall {
+            method,
+            types,
+            args,
+            ..
+        } = tree.kind(call.node)
+        else {
+            return Found::default();
+        };
+        let (&[ty], true) = (&types[..], args.is_empty()) else {
+            return Found::default();
+        };
+        if tree.text(*method) != "guard" {
+            return Found::default();
+        }
+        let types = names.globals(ty).iter();
+        let mut found = types.map(|ty| self.named(project, &format!("{ty}::from_request")));
+        found.find(|found| !found.is_empty()).unwrap_or_default()
     }
 
     /// The functions that a call can go to if a macro makes them.
@@ -779,7 +807,9 @@ impl Calls {
         let mut found = self.named(project, name);
         let fit = |number: usize| project.fits_receiver(call, self.functions[number].place);
         let fits: Vec<Fit> = found.functions.iter().map(|&number| fit(number)).collect();
-        if fits.iter().all(|&fit| fit == Fit::Yes) || self.is_only_one(project, name) {
+        // An `impl Page<Ready>` has nothing for a `Page<Draft>`, also if there is no other one.
+        let can_fit = !fits.contains(&Fit::No);
+        if fits.iter().all(|&fit| fit == Fit::Yes) || can_fit && self.is_only_one(project, name) {
             return found;
         }
         let mut each = fits.iter();
@@ -855,10 +885,16 @@ impl Calls {
         found.find(|found| !found.is_empty()).unwrap_or_default()
     }
 
-    /// Where the functions are that a call goes to for sure. Only the project's
-    /// own, and no constants.
-    pub fn sure_targets(&self, project: &Project, call: Place) -> Vec<Place> {
-        let found = self.targets(project, call, &project.full_names(call));
+    /// Where the functions are that a call goes to for sure, if the code names them or uses an
+    /// operator such as `a + b`. Only the project's own, and no constants.
+    ///
+    /// This is for whoever follows data and already knows what an `into` gives.
+    /// [`Calls::sure_targets`] also has the `from` that it calls.
+    pub fn named_targets(&self, project: &Project, call: Place) -> Vec<Place> {
+        self.sure_functions(&self.targets(project, call, &project.full_names(call)))
+    }
+
+    fn sure_functions(&self, found: &Found) -> Vec<Place> {
         let functions = found.sure().iter().map(|&number| &self.functions[number]);
         let functions = functions.filter(|function| !function.is_constant);
         functions.map(|function| function.place).collect()

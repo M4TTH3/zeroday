@@ -42,7 +42,7 @@ impl<'a> Checked<'a> {
             for (check, name) in known {
                 if let Some(end) = end_of(check, &name, &changes, Effect::Written) {
                     let parts = not_negative.entry(name).or_default();
-                    parts.push(check.part.start..end);
+                    parts.push(check.region.start..end);
                 }
             }
         }
@@ -102,7 +102,8 @@ impl<'a> Checked<'a> {
                     false => end_of(check, &name, &changes, Effect::Written),
                 };
                 let safe = uses.get(&name).into_iter().flatten().copied();
-                for one in safe.filter(|one| (check.part.start..end).contains(&one.range().start)) {
+                for one in safe.filter(|one| (check.region.start..end).contains(&one.range().start))
+                {
                     let at = one.range().start;
                     let has_same_sign = same_sign.is_some_and(|end| at < end);
                     let is_negative = self.can_be_negative(&check.limited, at)
@@ -210,8 +211,8 @@ fn end_of<'a>(
     if is_changed || changes.len() > MAX_CHANGES {
         return None;
     }
-    let end = first_after(check.part.start).unwrap_or(check.part.end());
-    Some(end.min(check.part.end()))
+    let end = first_after(check.region.start).unwrap_or(check.region.end());
+    Some(end.min(check.region.end()))
 }
 
 /// Where a change counts from, if that is after `start`. In a loop, that is where the loop

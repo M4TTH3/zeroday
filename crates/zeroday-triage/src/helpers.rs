@@ -495,7 +495,7 @@ impl<'a> Uses<'a> {
             // The value of a constant is no call, and it is shown in another way.
             None => {
                 let calls = self.project.calls();
-                (calls.sure_targets(self.project, self.at(call)), false)
+                (calls.named_targets(self.project, self.at(call)), false)
             }
         };
         let missing = is_cut.then_some(Missing::TooMany);

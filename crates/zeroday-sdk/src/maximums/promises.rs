@@ -68,7 +68,7 @@ fn promises<'a>(
     let inputs = Inputs { params, changes };
     let known = checked.checks.iter();
     let known = known.map(|check| {
-        let is_negative = checked.can_be_negative(&check.limited, check.part.end());
+        let is_negative = checked.can_be_negative(&check.limited, check.region.end());
         (check, inputs.promises(&check.limited, is_negative))
     });
     let known: Vec<(&Check, Vec<Promise>)> = known
@@ -86,8 +86,8 @@ fn promises<'a>(
         for exit in exits.iter().filter(|exit| can_be(**exit, outcome)) {
             let value = value(*exit, outcome);
             let before = known.iter().filter(|(check, _)| {
-                let (exit, all) = (exit.code.range(), check.part.code.range());
-                all.start <= exit.start && check.part.start <= exit.end && exit.end <= all.end
+                let (exit, all) = (exit.code.range(), check.region.code.range());
+                all.start <= exit.start && check.region.start <= exit.end && exit.end <= all.end
             });
             let mut here: Vec<Promise> = before.flat_map(|(_, all)| all).cloned().collect();
             let by_value = match outcome {

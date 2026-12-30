@@ -541,7 +541,7 @@ fn picked_values(project: &Project, taint: &Taint) -> HashMap<Place, bool> {
             // `list.map(run)` calls it, and a constant is a value.
             Kind::Path { .. } => {
                 file.names.variable(place.node).is_some()
-                    || project.calls().sure_targets(project, **place).is_empty()
+                    || project.calls().named_targets(project, **place).is_empty()
             }
             Kind::Param { .. } => false,
             code => !graph::runs(code),
@@ -1323,7 +1323,11 @@ impl<'a> Sites<'a> {
     /// The arguments that stay as they are, unless one of your own functions says that it
     /// changes them.
     fn kept(&self, node: NodeId, call: &Call, borrowed: &HashSet<usize>) -> Vec<usize> {
-        if self.makes_a_hash(node, &call.args) || self.runs_a_query(node) {
+        if self.makes_a_hash(node, &call.args)
+            || self.runs_a_query(node)
+            || self.runs_a_query_of_diesel(node)
+            || self.only_runs_blocks(node)
+        {
             return (0..call.args.len()).collect();
         }
         let mut kept = self.kept_by_a_method(node, &call.args, borrowed);
@@ -1340,6 +1344,55 @@ impl<'a> Sites<'a> {
         });
         kept.extend(only_itself);
         kept
+    }
+
+    /// Whether this is `diesel::insert_into(t).values(x).execute(conn)` or
+    /// `users::table.first(conn)`. The `conn` can have a type of your own, but it is still the
+    /// same connection after it.
+    fn runs_a_query_of_diesel(&self, node: NodeId) -> bool {
+        let File { tree, names, .. } = self.file();
+        if !matches!(tree.kind(node), Kind::MethodCall { args, .. } if args.len() == 1)
+            || !library::runs_on(self.name(node))
+        {
+            return false;
+        }
+        let mut start = node;
+        while let &Kind::MethodCall { receiver, .. } = tree.kind(start) {
+            start = receiver;
+        }
+        match tree.kind(start) {
+            Kind::Call { callee, .. } => {
+                let mut names = names.globals(*callee).iter();
+                names.any(|name| name.starts_with("diesel::"))
+            }
+            Kind::Path { segments, .. } => {
+                segments.len() > 1
+                    && segments
+                        .last()
+                        .is_some_and(|&last| tree.text(last) == "table")
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this is something like `with_db! { conn: { conn.load(id) } }`, a macro that gets
+    /// one variable and blocks. We read the blocks right where they are, so we see how they
+    /// change the variable. What they give is not for it.
+    fn only_runs_blocks(&self, node: NodeId) -> bool {
+        let File { tree, names, .. } = self.file();
+        let Kind::Macro { args, .. } = tree.kind(node) else {
+            return false;
+        };
+        let is_block = |&&arg: &&NodeId| matches!(tree.kind(arg), Kind::Block { .. });
+        let (blocks, others): (Vec<&NodeId>, Vec<&NodeId>) = args.iter().partition(is_block);
+        // `sqlite` in `with_db! { conn: sqlite { .. } }` is only a word.
+        let is_word = |arg: NodeId| {
+            matches!(tree.kind(arg), Kind::Path { .. }) && names.variable(arg).is_none()
+        };
+        let mut others = others.into_iter().filter(|&&arg| !is_word(arg));
+        let first = others.next();
+        let is_variable = first.is_none_or(|&arg| names.variable(arg).is_some());
+        !blocks.is_empty() && is_variable && others.next().is_none()
     }
 
     /// See [`Site::emptied`].
@@ -1486,7 +1539,14 @@ impl<'a> Sites<'a> {
                 vec![Output::Library(effect)]
             }
             [] => vec![self.library(node)],
-            own if self.is_own(node) || self.has_a_rare_name(node) => {
+            // We do not see all that these do, so what they get can come out too.
+            own if self.goes_to_unread_code(node) => {
+                vec![Output::Guess, Output::Maybe(own.to_vec())]
+            }
+            own if self.is_own(node)
+                || self.has_a_rare_name(node)
+                || self.asks_for_a_type(node) =>
+            {
                 vec![Output::Own(own.to_vec())]
             }
             own => match self.library(node) {
@@ -1496,6 +1556,24 @@ impl<'a> Sites<'a> {
                 library => vec![library, Output::Own(own.to_vec())],
             },
         }
+    }
+
+    /// Whether this is `request.guard::<User>()` of rocket. That gives what the `from_request` of
+    /// your `User` gives, and nothing else of the request.
+    fn asks_for_a_type(&self, node: NodeId) -> bool {
+        self.name(node) == "guard"
+            && matches!(self.file().tree.kind(node), Kind::MethodCall { types, args, .. }
+                if types.len() == 1 && args.is_empty())
+    }
+
+    /// Whether a call goes to a function in a `macro_rules` that we could not fully read.
+    fn goes_to_unread_code(&self, node: NodeId) -> bool {
+        let targets = self
+            .project
+            .calls()
+            .named_targets(self.project, self.place(node));
+        let mut targets = targets.into_iter();
+        targets.any(|function| self.project.is_in_unread_macro(function))
     }
 
     /// Whether this is a method of something like `Sha256::new()`. A visitor cannot choose what
@@ -1609,7 +1687,7 @@ impl<'a> Sites<'a> {
             _ => return None,
         };
         let calls = self.project.calls();
-        let functions = calls.sure_targets(self.project, self.place(function));
+        let functions = calls.named_targets(self.project, self.place(function));
         let mut found = HashMap::new();
         for function in &functions {
             let tree = &self.project.file(function.file).tree;
@@ -1704,7 +1782,14 @@ impl<'a> Sites<'a> {
                 {
                     return Output::Library(Effect::Clean);
                 }
-                let is_other = match self.type_of(receiver) {
+                let ty = self.type_of(receiver);
+                if args.is_empty()
+                    && library::leads_to_state(ty.as_ref().map(|ty| &*ty.name), name)
+                    && !self.is_own(node)
+                {
+                    return Output::Library(Effect::Clean);
+                }
+                let is_other = match ty {
                     // Also if only an index knows whose method it is.
                     _ if self.is_own(node) => has_many || known != Some(Effect::Passes),
                     Some(ty) if library::answers(&ty.name, name) && !self.gives_back(node) => {

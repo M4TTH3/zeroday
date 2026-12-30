@@ -46,6 +46,100 @@ fn bodies_of_requests() {
     ]);
 }
 
+/// A request also leads to what the server itself keeps.
+#[test]
+fn state_of_the_server_is_not_from_the_visitor() {
+    let conn = |body: &str| {
+        format!(
+            "use rocket::request::{{FromRequest, Outcome, Request}};
+            struct Conn(Db); #[rocket::async_trait] impl<'r> FromRequest<'r> for Conn {{ type Error = ();
+                async fn from_request(request: &'r Request<'_>) -> Outcome<Self, ()> {{ {body} }} }}
+            #[get(\"/\")] async fn f(conn: Conn) {{ sqlx::query(conn.0.name()); }}"
+        )
+    };
+    let depot = |code: &str| {
+        format!(
+            "use salvo::prelude::*; #[handler] async fn f(req: &mut Request, depot: &mut Depot) {{ {code} }}"
+        )
+    };
+    let none = [
+        conn("match request.rocket().state::<Pool>() { Some(pool) => Outcome::Success(Conn(pool.get())), None => Outcome::Forward(S) }"),
+        conn("let pool = request.rocket().state::<Pool>().unwrap(); Outcome::Success(Conn(pool.get().await))"),
+        conn("let all = request.rocket(); let name = all.config().name.clone(); Outcome::Success(Conn(name))"),
+        depot("let c = depot.obtain::<Config>().unwrap(); sqlx::query(&c.name);"),
+        "fn f(req: HttpRequest) { let c = req.app_data::<web::Data<Config>>().unwrap(); sqlx::query(&c.name); }".to_owned(),
+        "async fn f(req: Request<Body>) { let c = req.extensions().get::<Config>().unwrap(); sqlx::query(&c.name); }".to_owned(),
+    ];
+    none_are_found(&none.each_ref().map(String::as_str));
+    // The rest of the request is still from the visitor.
+    let all = [
+        conn("Outcome::Success(Conn(request.uri()))"),
+        conn("let _ = request.rocket().state::<Pool>(); Outcome::Success(Conn(request.headers().get_one(\"a\")))"),
+        depot("let c = depot.obtain::<Config>().unwrap(); c.log(); sqlx::query(req.uri());"),
+        // Your own methods can give what they want.
+        "struct Page { name: S } impl Page { fn rocket(&self) -> &S { &self.name } fn obtain(&self) -> &S { &self.name } }
+            fn f(Json(p): Json<Page>) { sqlx::query(p.rocket()); }".to_owned(),
+        "struct Page { name: S } impl Page { fn obtain(&self) -> &S { &self.name } }
+            fn f(Json(p): Json<Page>) { sqlx::query(p.obtain()); }".to_owned(),
+    ];
+    all_are_found(&all.each_ref().map(String::as_str));
+}
+
+/// One extractor can ask another one, which a macro can make.
+#[test]
+fn what_another_extractor_gives_is_followed() {
+    let made = "macro_rules! made { ($x:ident) => { pub struct Conn { $x: Db } } } made!(db);";
+    for conn in ["struct Conn(Db);", made] {
+        for call in [
+            "match Conn::from_request(request).await { Outcome::Success(c) => c, _ => return Outcome::Forward(S) }",
+            "Conn::from_request(request).await.unwrap()",
+            "request.guard::<Conn>().await.unwrap()",
+        ] {
+            let with = |state: &str| {
+                format!(
+                    "use rocket::request::{{FromRequest, Outcome, Request}}; {conn}
+                    #[rocket::async_trait] impl<'r> FromRequest<'r> for Conn {{ type Error = ();
+                        async fn from_request(request: &'r Request<'_>) -> Outcome<Self, ()> {{
+                            match {state} {{ Some(p) => Outcome::Success(p.get().await), None => Outcome::Forward(S) }} }} }}
+                    struct User {{ name: String }}
+                    #[rocket::async_trait] impl<'r> FromRequest<'r> for User {{ type Error = ();
+                        async fn from_request(request: &'r Request<'_>) -> Outcome<Self, ()> {{
+                            let conn = {call}; Outcome::Success(User {{ name: conn.find() }}) }} }}
+                    #[get(\"/\")] async fn f(user: User) {{ sqlx::query(&user.name); }}"
+                )
+            };
+            none_are_found(&[&with("request.rocket().state::<Pool>()")]);
+            all_are_found(&[&with("request.headers().get_one(\"a\")")]);
+        }
+    }
+}
+
+/// What a macro runs with a connection does not end up in it.
+#[test]
+fn a_macro_does_not_put_everything_into_a_connection() {
+    let own = "macro_rules! with { ($c:ident : $($db:ident $body:block)+) => { $(#[cfg($db)] { let $c = $c.of(); $body })+ } }
+        async fn save(e: &Event, conn: &mut Conn) { with! { conn: { diesel::insert_into(t).values(e).execute(conn).map_err(no) } } }
+        async fn load(conn: &mut Conn) -> S { with! { conn: sqlite { t::table.first::<S>(conn).ok() } other { 1 } } }";
+    let several = own.replace("conn: { diesel", "conn: sqlite { diesel");
+    let several = several.replace("map_err(no) }", "map_err(no) } other { 1 }");
+    none_are_found(&[&format!("{several}
+        async fn f(Json(e): Json<Event>, conn: &mut Conn) {{ save(&e, conn).await; sqlx::query(&load(conn).await); }}")]);
+    none_are_found(&[&format!("{own}
+        async fn f(Json(e): Json<Event>, conn: &mut Conn) {{ save(&e, conn).await; sqlx::query(&load(conn).await); }}")]);
+    all_are_found(&[
+        &format!("{own}
+            async fn f(Json(e): Json<Event>, conn: &mut Conn) {{ let e = with!(conn: sqlite {{ e.name }}); sqlx::query(&e); }}"),
+        "macro_rules! with { ($c:ident : $body:block) => { $body } }
+            fn f(Json(e): Json<Event>) { let mut all = vec![]; with!(all: { all.push(e.name) }); sqlx::query(&all[0]); }",
+        "macro_rules! set { ($to:ident, $from:expr) => { $to = $from } }
+            fn f(Json(e): Json<Event>) { let mut to = S::new(); set!(to, e.name); sqlx::query(&to); }",
+        // Nobody can read all of `merge`, so it can do more than what we see.
+        "macro_rules! made { ($($name:ident),*) => { pub struct Made { $($name: S),* }
+                impl Made { fn merge(&self, o: &Made) -> Made { let mut b = Made::new(); $( if let v @ Some(_) = &o.$name { b.$name = v.clone(); } )* b } } } }
+            made!(a, b); fn f(Json(o): Json<Made>, m: Made) { let all = m.merge(&o); sqlx::query(&all.a); }",
+    ]);
+}
+
 #[test]
 fn types_that_are_made_from_a_request() {
     let page = "struct Page { sort: String }

@@ -37,7 +37,7 @@ impl<'a> Code<'a> {
         code
     }
 
-    fn unwrapped_once(self) -> Option<Code<'a>> {
+    pub(crate) fn unwrapped_once(self) -> Option<Code<'a>> {
         let inside = match *self.kind() {
             Kind::Borrow { value, .. } | Kind::OrReturn { value } | Kind::Await { value } => value,
             Kind::Unary { op, value } if self.text_of(op) == "*" => value,

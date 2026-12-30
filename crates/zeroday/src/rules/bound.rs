@@ -109,7 +109,7 @@ impl Plugin for SendWithoutBound {
 
 /// `Send` or `Sync`, for an `impl` of one of them.
 fn thread_trait<'a>(code: Code<'a>) -> Option<&'a str> {
-    let interface = interface(code)?.name();
+    let interface = code.interface()?.name();
     matches!(interface, "Send" | "Sync").then_some(interface)
 }
 
@@ -203,7 +203,7 @@ impl<'a> Types<'a> {
 
     /// What to say about an `unsafe impl` of `Send` or `Sync`, if a `T` in it needs a bound.
     fn problem(&self, code: Code<'a>) -> Option<String> {
-        let target = target(code)?;
+        let target = code.self_type()?;
         let of = self.definition(target)?;
         if !self.is_seen(of) || of.inside().any(is_about_threads) {
             return None;
@@ -374,7 +374,7 @@ impl<'a> Types<'a> {
             .flatten()
             .flat_map(|block| children(*block));
         let functions = functions.filter_map(|function| {
-            let own = self.name_in(function, target(function.parent()?)?, number)?;
+            let own = self.name_in(function, function.self_type()?, number)?;
             Some((function, own))
         });
         let mut functions = functions.filter(|&one| self.is_open(one, promise));
@@ -399,7 +399,7 @@ impl<'a> Types<'a> {
                 let own = function.self_type();
                 own.and_then(|ty| self.definition(ty)) == Some(of)
             };
-            let mut parts = result(function)?.inside();
+            let mut parts = function.result()?.inside();
             let made = parts.find(|ty| {
                 is_only(*ty, "Self") && is_method()
                     || ty.name() == of.name() && self.definition(*ty) == Some(of)
@@ -421,8 +421,9 @@ impl<'a> Types<'a> {
     /// `None` if it is something else, such as a `u8`.
     fn name_in(&self, function: Code<'a>, ty: Code<'a>, number: usize) -> Option<Generic<'a>> {
         let name = arguments(ty).get(number)?.name();
-        let block = function.parent().filter(|block| target(*block).is_some());
-        let is_seen = function.is_public() || block.and_then(interface).is_some();
+        let is_impl = |block: &Code| matches!(block.kind(), Kind::Impl { .. });
+        let block = function.parent().filter(is_impl);
+        let is_seen = function.is_public() || block.and_then(Code::interface).is_some();
         let mut places = block.into_iter().chain([function]);
         let is_generic = places.any(|code| names_in(&self.start_of(code)).contains(&name));
         (is_seen && is_generic).then_some(Generic { name, block })
@@ -441,7 +442,7 @@ impl<'a> Types<'a> {
     /// Whether a function gives out a `T`, as its result or to a function that it calls.
     fn gives(&self, function: Code<'a>, own: Generic<'a>, of: Code<'a>) -> bool {
         let is_it = |ty: Code<'a>| self.definition(ty) == Some(of) || is_only(ty, "Self");
-        let result = result(function);
+        let result = function.result();
         if result.is_some_and(|ty| !ty.inside().any(is_it) && self.has_value(ty, own)) {
             return true;
         }
@@ -461,7 +462,7 @@ impl<'a> Types<'a> {
     /// Whether the result is a `&T`, also in an `Option`. A guard around it can make sure that
     /// only one thread has it.
     fn lends(&self, function: Code<'a>, own: Generic<'a>) -> bool {
-        let Some(ty) = result(function) else {
+        let Some(ty) = function.result() else {
             return false;
         };
         let is_plain =
@@ -626,38 +627,9 @@ fn is_public_field(of: Code, field: Code) -> bool {
     field.is_public() || ends.any(|end| end.trim_start().starts_with([',', ')']))
 }
 
-/// The type that an `impl` is for.
-fn target(block: Code) -> Option<Code> {
-    match block.kind() {
-        Kind::Impl { target, .. } => Some(block.at(*target)),
-        _ => None,
-    }
-}
-
-/// The trait of an `impl`.
-fn interface(block: Code) -> Option<Code> {
-    match block.kind() {
-        Kind::Impl { interface, .. } => interface.map(|interface| block.at(interface)),
-        _ => None,
-    }
-}
-
-fn result(function: Code) -> Option<Code> {
-    match function.kind() {
-        Kind::Function { result, .. } => result.map(|result| function.at(result)),
-        _ => None,
-    }
-}
-
 fn self_param(function: Code) -> Option<Code> {
-    let Kind::Function { params, .. } = function.kind() else {
-        return None;
-    };
-    let first = function.at(*params.first()?);
-    match first.kind() {
-        Kind::Param { pattern, .. } => (first.at(*pattern).name() == "self").then_some(first),
-        _ => None,
-    }
+    let first = function.params().into_iter().next();
+    first.filter(|param| param.name() == "self")
 }
 
 /// Whether it has a `&self`, which several threads can have at once.

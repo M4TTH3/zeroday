@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
+use crate::made_types::{self, MadeTypes};
 use crate::modules::{Home, Package};
 use crate::{Kind, NodeId, Span, Tree};
 
@@ -266,6 +267,7 @@ impl Names {
             left: Cell::new(MAX_IN_FILE),
             names: Names::default(),
             modules: Modules::new(),
+            made: MadeTypes::of(tree),
             scopes: Vec::new(),
             own_types: Vec::new(),
         };
@@ -479,6 +481,8 @@ struct Resolver<'t> {
     left: Cell<usize>,
     names: Names,
     modules: Modules,
+    /// The types that the macros of this file make.
+    made: MadeTypes<'t>,
     scopes: Vec<Scope<'t>>,
     /// The full names of `Self`, from the outside in.
     own_types: Vec<Vec<String>>,
@@ -750,7 +754,20 @@ impl<'t> Resolver<'t> {
                 found.extend(children.iter().filter(is_name).map(|&id| new(id)));
             }
             // Macros such as `cfg_rt! { mod a; }` pass on what is in them.
-            Kind::Macro { args, .. } => {
+            Kind::Macro { path, args } => {
+                if let Some(made) = self.made.by(self.tree, *path) {
+                    let types = made.types.iter().map(|&id| Item {
+                        id,
+                        access: self.access(id, item, in_macro || !made.is_sure),
+                    });
+                    found.extend(types);
+                    let given = made_types::given_name(self.tree, args);
+                    let given = given.filter(|_| made.takes_a_name);
+                    found.extend(given.map(|id| Item {
+                        id,
+                        access: self.access(id, item, true),
+                    }));
+                }
                 for &arg in args {
                     match self.tree.kind(arg) {
                         Kind::Block { body, .. } => {

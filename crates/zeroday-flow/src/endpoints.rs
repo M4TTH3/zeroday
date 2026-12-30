@@ -243,7 +243,7 @@ impl Finder<'_> {
     /// Whether a call goes to a method of the project. An own type with a router in it can have a
     /// `get(id)` that sends a request.
     fn is_own_method(&self, call: Place) -> bool {
-        let targets = self.project.calls().sure_targets(self.project, call);
+        let targets = self.project.calls().named_targets(self.project, call);
         let is_method = |at: &Place| self.project.file(at.file).tree.is_method(at.node);
         !targets.is_empty() && targets.iter().all(is_method)
     }

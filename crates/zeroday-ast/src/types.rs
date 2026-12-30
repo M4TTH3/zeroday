@@ -5,6 +5,7 @@
 //! [`std_types`](crate::std_types). For the rest the answer is `None`.
 
 mod implicit;
+mod wanted;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

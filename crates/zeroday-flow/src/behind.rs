@@ -102,7 +102,7 @@ fn inside(project: &Project, at: Place, todo: &mut Vec<Place>) {
     match tree.kind(at.node) {
         Kind::Path { .. } => todo.extend(value_of(file, at.node).map(place)),
         _ if library::can_leave_out(name) => {}
-        Kind::Call { callee, args } => match project.calls().sure_targets(project, at)[..] {
+        Kind::Call { callee, args } => match project.calls().named_targets(project, at)[..] {
             [] => {
                 let function = tree.text(tree.node(*callee).span);
                 let args = match library::passes_on(function, args.len()) {

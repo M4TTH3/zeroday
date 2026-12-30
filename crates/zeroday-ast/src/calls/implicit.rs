@@ -43,14 +43,12 @@ impl Calls {
     }
 
     /// Where the functions are that some code goes to for sure, also if it does not name them.
-    /// [`Calls::sure_targets`] only has those with a name.
-    pub fn all_sure_targets(&self, project: &Project, call: Place) -> Vec<Place> {
+    /// Only the project's own, and no constants.
+    pub fn sure_targets(&self, project: &Project, call: Place) -> Vec<Place> {
         let mut found = self.targets(project, call, &project.full_names(call));
         if found.is_empty() {
             found = self.of_implicit(project, call);
         }
-        let functions = found.sure().iter().map(|&number| &self.functions[number]);
-        let functions = functions.filter(|function| !function.is_constant);
-        functions.map(|function| function.place).collect()
+        self.sure_functions(&found)
     }
 }

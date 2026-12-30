@@ -31,7 +31,7 @@ pub fn is_in_a_list(project: &Project, fields: &Fields, call: Place) -> bool {
     let place = |node| Place { node, ..call };
     // A trait of your own can have a `contains` that does something else.
     let is_own = project.calls().is_added(tree.text(*method))
-        || !project.calls().sure_targets(project, call).is_empty();
+        || !project.calls().named_targets(project, call).is_empty();
     // Two different ones can be equal.
     let has_own_equality = |&at: &Place| fields.has_own_equality(project, at);
     // The value has the same type as those in the list, so mostly these are enough.

@@ -883,5 +883,5 @@ fn leaves(project: &Project, call: Place) -> bool {
         |name: &String| !project.defined(name).is_empty() || !project.cases(name).is_empty();
     !library::keeps_fields(name)
         && !names.iter().any(has_code)
-        && project.calls().sure_targets(project, call).is_empty()
+        && project.calls().named_targets(project, call).is_empty()
 }

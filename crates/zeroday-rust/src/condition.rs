@@ -218,7 +218,7 @@ impl<'s> Translator<'s> {
         match name {
             // In `if cfg!(unix) { .. }`, all of the code has to compile.
             "cfg" => {}
-            _ if name.ends_with("cfg_if") => self.note_parts(group),
+            _ if is_cfg_if(name) => self.note_parts(group),
             // Many projects have a macro such as `cfg_net!` for one feature. The standard
             // library has `cfg_select!`.
             _ if name.starts_with("cfg") => {
@@ -264,6 +264,12 @@ impl<'s> Translator<'s> {
             }
         }
     }
+}
+
+/// Whether this macro has an `if #[cfg(..)] { .. } else { .. }` in it. The name can also be a
+/// whole path, or one such as `my_cfg_if` that a project has for its own.
+pub fn is_cfg_if(macro_name: &str) -> bool {
+    macro_name.trim_end().ends_with("cfg_if")
 }
 
 /// What is between the brackets of a macro or attribute, without comments.

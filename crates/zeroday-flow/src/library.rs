@@ -296,6 +296,14 @@ pub fn answers(ty: &str, method: &str) -> bool {
     }
 }
 
+/// Whether a method without arguments gives what the server itself keeps, and nothing of the
+/// visitor. That is `request.rocket()` in rocket, which leads to `.state::<Pool>()`, and
+/// `depot.obtain::<Pool>()` in salvo. `ty` is the type it is called on, if we know it.
+pub fn leads_to_state(ty: Option<&str>, method: &str) -> bool {
+    let is_depot = || ty.is_some_and(|ty| ty.rsplit("::").next() == Some("Depot"));
+    method == "rocket" || matches!(method, "obtain" | "obtain_mut") && is_depot()
+}
+
 /// Whether a method gives a number, by its name, as `value.as_u64()` does for JSON.
 pub fn gives_a_number(method: &str) -> bool {
     let ty = method.strip_prefix("as_");
@@ -793,17 +801,6 @@ pub fn runs(name: &str) -> bool {
             | "spawn_blocking"
             | "spawn_local"
             | "timeout"
-    )
-}
-
-/// Whether an error only says that some work stopped before it was done, by its full name. It has
-/// nothing that the work gives.
-pub fn only_says_that_it_stopped(error: &str) -> bool {
-    matches!(
-        error,
-        "actix_web::error::BlockingError"
-            | "tokio::task::JoinError"
-            | "tokio::time::error::Elapsed"
     )
 }
 

@@ -47,7 +47,11 @@ pub fn describe(tree: &Tree, unread: &[Unread]) -> Vec<String> {
     for unread in unread {
         match unread.why {
             Why::Macro(name) => {
-                macros.push(format!("{} on line {}", tree.text(name), lines(name).0));
+                let text = format!("{} on line {}", tree.text(name), lines(name).0);
+                // Several rules of one `macro_rules` can be unread.
+                if macros.last() != Some(&text) {
+                    macros.push(text);
+                }
             }
             Why::TooDeep => deep.push(format!("line {}", lines(unread.span).0)),
             Why::OtherFile => other.push(format!("line {}", lines(unread.span).0)),
@@ -140,6 +144,10 @@ mod tests {
         assert_eq!(
             unread("fn f() {\n choose! { a = b => c }\n}"),
             ["could not fully read the macro choose on line 2"]
+        );
+        assert_eq!(
+            unread("macro_rules! m {\n (a) => { a => => b };\n (b) => { b => => c };\n}"),
+            ["could not fully read the macro m on line 1"]
         );
         let deep = format!("fn f() {{ {}x{} }}", "(".repeat(300), ")".repeat(300));
         let result = with_big_stacks(|| unread(&deep));

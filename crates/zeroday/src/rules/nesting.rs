@@ -511,22 +511,13 @@ fn nested_visits<'a>(cx: &ProjectCx<'a>, functions: &[Code<'a>], names: &Names) 
 
 /// The types in the project with an `impl Deserializer` of serde that read text or bytes.
 fn formats_of_serde(cx: &ProjectCx) -> HashSet<String> {
-    let is_of_serde = |interface: Code| {
-        let mut names = interface.full_names().into_iter();
-        interface.name() == "Deserializer" && names.any(|name| name.starts_with("serde"))
+    let is_of_serde = |block: &Code| {
+        let names = block.interface().map(Code::full_names);
+        names.is_some_and(|names| names.iter().any(|name| name.starts_with("serde")))
     };
-    let formats = cx.find(|code| match code.kind() {
-        Kind::Impl {
-            interface: Some(interface),
-            ..
-        } => is_of_serde(code.at(*interface)),
-        _ => false,
-    });
-    let targets = formats.iter().filter_map(|format| match format.kind() {
-        Kind::Impl { target, .. } => Some(format.at(*target)),
-        _ => None,
-    });
-    let formats: HashSet<String> = targets.flat_map(Code::full_names).collect();
+    let formats = cx.impls_of("Deserializer").into_iter().filter(is_of_serde);
+    let types = formats.filter_map(Code::self_type);
+    let formats: HashSet<String> = types.flat_map(Code::full_names).collect();
     if formats.is_empty() {
         return formats;
     }
@@ -593,17 +584,17 @@ fn input<'a>(function: Code<'a>, names: &Names) -> Option<Input<'a>> {
     let params = params.iter().take(MAX_PARAMS);
     let params: Vec<Code> = params.map(|&param| function.at(param)).collect();
     if let Some(&reader) = params.iter().find(|&&param| is_reader(param, names)) {
-        return Some(Input::Reader(variable(reader)));
+        return Some(Input::Reader(reader.name()));
     }
     let is_place =
-        |param: Code| param.text().ends_with("&mut usize") && has_word(variable(param), POSITIONS);
+        |param: Code| param.text().ends_with("&mut usize") && has_word(param.name(), POSITIONS);
     if let Some(&place) = params.iter().find(|&&param| is_place(param)) {
-        return Some(Input::Place(variable(place)));
+        return Some(Input::Place(place.name()));
     }
-    let first = params.iter().find(|&&param| variable(param) != "self")?;
+    let first = params.iter().find(|&&param| param.name() != "self")?;
     let is_text =
-        is_text(*first) && has_word(function.name(), PARSES) && !has_word(variable(*first), PLACES);
-    is_text.then(|| Input::Text(variable(*first)))
+        is_text(*first) && has_word(function.name(), PARSES) && !has_word(first.name(), PLACES);
+    is_text.then(|| Input::Text(first.name()))
 }
 
 /// Whether an input of a function gives its data piece by piece.
@@ -616,7 +607,7 @@ fn is_reader(param: Code, names: &Names) -> bool {
     if text.contains('&') && !text.contains("mut ") {
         return false;
     }
-    if variable(param) == "self" {
+    if param.name() == "self" {
         let is_holder = |ty: Code| {
             ty.full_names()
                 .iter()
@@ -631,7 +622,7 @@ fn is_reader(param: Code, names: &Names) -> bool {
     // Others give what to write next.
     let is_input = || {
         let name = param.function().map_or("", |function| function.name());
-        has_word(variable(param), INPUTS) || has_word(name, PARSES)
+        has_word(param.name(), INPUTS) || has_word(name, PARSES)
     };
     let is_name = |name: &str| {
         is_reader_name(name) || text.contains("&mut ") && ITERATORS.contains(&name) && is_input()
@@ -715,14 +706,6 @@ fn has_type_named(ty: Code, is_it: impl Fn(&str) -> bool) -> bool {
         .inside()
         .filter(|part| !part.text().starts_with("Self::"));
     parts.any(|part| matches!(part.kind(), Kind::NamedType { .. }) && is_it(part.name()))
-}
-
-/// The name of the variable that an input makes. Empty if it takes something apart.
-fn variable(param: Code<'_>) -> &str {
-    match param.kind() {
-        Kind::Param { pattern, .. } => param.at(*pattern).name(),
-        _ => "",
-    }
 }
 
 /// Whether some functions that call each other all read the same input, and get further in

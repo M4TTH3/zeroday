@@ -69,7 +69,7 @@ pub fn fits_end(full: &str, end: &str) -> bool {
 
 /// Whether a call goes to a function of your own with `-> !`.
 fn never_comes_back(project: &Project, call: Place) -> bool {
-    let functions = project.calls().sure_targets(project, call);
+    let functions = project.calls().named_targets(project, call);
     let is_it = |function: &Place| {
         let tree = &project.file(function.file).tree;
         let Kind::Function { result, .. } = *tree.kind(function.node) else {

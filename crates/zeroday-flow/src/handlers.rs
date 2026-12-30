@@ -217,7 +217,7 @@ pub fn read(project: &Project, at: Place) -> Option<Handler> {
             },
             // `get(load(settings))`, where `load` gives a closure.
             Kind::Call { .. } => {
-                let functions = project.calls().sure_targets(project, at);
+                let functions = project.calls().named_targets(project, at);
                 let [function] = functions[..] else { break };
                 let Some(value) = last_value(project, function) else {
                     break;
@@ -254,7 +254,7 @@ fn functions(project: &Project, path: Place) -> Vec<Place> {
     let mut found: Vec<Place> = names
         .flat_map(|name| project.defined(name))
         .copied()
-        .chain(project.calls().sure_targets(project, path))
+        .chain(project.calls().named_targets(project, path))
         .filter(is_function)
         .collect();
     found.sort_unstable();

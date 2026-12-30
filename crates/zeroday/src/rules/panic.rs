@@ -655,15 +655,7 @@ fn is_known_to_callers(function: Code, input: Code) -> bool {
     let Some(number) = params.position(|param| param == input) else {
         return false;
     };
-    let is_of_trait = function.parent().is_some_and(|parent| {
-        matches!(
-            parent.kind(),
-            Kind::Impl {
-                interface: Some(_),
-                ..
-            }
-        )
-    });
+    let is_of_trait = function.parent().and_then(Code::interface).is_some();
     if function.is_public() || is_of_trait {
         return false;
     }

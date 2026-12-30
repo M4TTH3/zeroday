@@ -132,6 +132,7 @@ A rule does not have to go by names alone:
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
 | Where a number has a maximum | `cx.maximums()` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
+| Which types have a trait | `cx.impls_of("crate::jobs::Job")`, with `self_type()` for each |
 | What a type derives, and what its attributes and comments say | `ty.derives("Serialize")`, `ty.attribute_args("serde")`, `ty.docs()` |
 
 If zeroday cannot know something, it does not guess in silence. The docs of each say what you get then, such as `None`, or a `no` from `is_always_after`. The [rules of a small shop](../crates/system-tests/src/shop.rs) use most of these.

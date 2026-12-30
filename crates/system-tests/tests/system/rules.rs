@@ -99,6 +99,7 @@ fn a_question_about_nothing_is_a_problem() {
         "has_input",
         "has_type",
         "has_type_inside",
+        "impls_of",
         "is_allowed_by",
         "is_behind",
         "is_call_to",

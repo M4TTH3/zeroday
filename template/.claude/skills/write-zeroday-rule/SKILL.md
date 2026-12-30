@@ -35,7 +35,7 @@ To find code, with `cx` from `check_file` or `check_project`:
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
 | Anything else | `cx.find(..)` with `code.kind()` |
 | A function or type of your own by its name | `cx.definitions_of("crate::db::save")`, or `cx.has_name(..)` to only see if it exists |
-| Every `impl` of a trait | `cx.impls_of("crate::jobs::Job")` in `check_project`. `block.target()` is the type it is for, and `block.interface()` the trait |
+| Every `impl` of a trait | `cx.impls_of("crate::jobs::Job")` in `check_project`. `block.self_type()` is the type it is for, and `block.interface()` the trait |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 
 To ask about a piece of code:
@@ -69,6 +69,7 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 | What a function can end up calling | `function.reaches("sqlx::query")`, or `route_to` for the way there |
 | Which functions a call goes to | `call.possible_targets()`, `call.sure_targets()`, `call.goes_to(function)` |
 | Who calls a function, and what they give it | `function.possible_callers()` or `sure_callers`, then `call.args_for(function)` |
+| Who gets to a function that code can call without its name, such as the `from` in `x.into()` and `x?` | `function.possible_callers()`, or `cx.walk().down_to(\|code\| code.goes_to(function).is_some())`. Questions by name do not find these, such as `reaches`, `always_calls` and `cx.calls("crate::Id::from")` |
 | The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..).shortest_from(function)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
 | What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
 | What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it |

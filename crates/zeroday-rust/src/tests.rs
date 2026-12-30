@@ -588,6 +588,36 @@ fn bodies_of_macro_rules_are_read() {
     assert!(outline.contains("MethodCall go(Path a)"), "{outline}");
 }
 
+/// An input after the name of a type or macro is what is in its brackets.
+#[test]
+fn an_input_of_a_macro_can_have_the_brackets() {
+    for (body, expected) in [
+        ("log(Event $e)", "Call(Path log, New(NamedType Event))"),
+        ("a::Event   $e", "New(NamedType a::Event)"),
+        (
+            "return Err(E::new($x).with(b::Event $e));",
+            "New(NamedType b::Event)",
+        ),
+    ] {
+        let tree = tree(&format!(
+            "macro_rules! m {{ ($x:expr, $e:tt) => {{{{ {body} }}}} }}"
+        ));
+        assert_eq!(tree.unread(), [], "{body}");
+        let outline = tree.outline(tree.root());
+        assert!(outline.contains(expected), "{body}: {outline}");
+    }
+}
+
+/// Each rule that cannot be read has a note of its own, because the others are still fine.
+#[test]
+fn a_rule_that_cannot_be_read_is_noted() {
+    let tree =
+        tree("macro_rules! m { (a) => { a() }; (b) => { b => => c }; ($f:ident) => { $f!() } }");
+    let spans = tree.unread().iter().map(|unread| tree.text(unread.span));
+    let spans: Vec<&str> = spans.collect();
+    assert_eq!(spans, ["(b) => { b => => c }", "($f:ident) => { $f!() }"]);
+}
+
 #[test]
 fn both_sides_of_cfg_if_are_read() {
     let branches = "if #[cfg(all(unix, a))] { a.go(); } else if #[cfg(b)] { b() } else { c() }";

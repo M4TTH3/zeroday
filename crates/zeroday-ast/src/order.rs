@@ -125,16 +125,17 @@ impl Order {
         builder.finish()
     }
 
-    /// How a `macro_rules` can leave the code that uses it. These are its rules, and `macros` are
-    /// the others that we already know.
+    /// How a rule of a `macro_rules` can leave the code that uses it. This is what it turns into,
+    /// and `macros` are the others that we already know.
     pub(crate) fn leaving(
         project: &Project,
         macros: &LeavingMacros,
         definition: Place,
-        rules: &[Vec<NodeId>],
+        rule: &[NodeId],
     ) -> Leaving {
         let mut builder = Builder::new(project, macros, definition);
-        builder.run_one_of(rules);
+        builder.plan(rule.iter().copied().map(Todo::Visit).collect());
+        builder.work();
         let mut exits: Vec<ExitKind> = builder.exits.iter().map(|&(.., kind)| kind).collect();
         exits.sort_unstable();
         exits.dedup();
@@ -481,25 +482,6 @@ impl<'a> Builder<'a> {
             returned: HashSet::new(),
             leaves_loop: false,
         }
-    }
-
-    /// Reads the rules of a macro. Each use of it runs one of them.
-    fn run_one_of(&mut self, rules: &[Vec<NodeId>]) {
-        use Todo::{Back, Meet, Save, Swap};
-
-        let mut plan = Vec::new();
-        for rule in rules {
-            plan.push(Save);
-            plan.extend(self.one_after_another(rule));
-            plan.push(Swap);
-        }
-        // Without a rule that we can read, it stays at the start.
-        if !rules.is_empty() {
-            plan.push(Back);
-        }
-        plan.extend(rules.iter().skip(1).map(|_| Meet));
-        self.plan(plan);
-        self.work();
     }
 
     fn run(&mut self) {

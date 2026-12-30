@@ -13,7 +13,7 @@ use crate::names::{
     Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Origin, STAR, Space,
     UNSURE, join,
 };
-use crate::{Kind, NodeId, Tree};
+use crate::{Kind, NodeId, Tree, std_names, std_types};
 
 /// A file as one of the modules it can be.
 pub struct Part<'a> {
@@ -235,6 +235,23 @@ fn is_named(name: &str) -> bool {
     !name.starts_with(UNSURE) && !name.contains(STAR)
 }
 
+/// Whether this is a name such as `Item` that is written down nowhere in the file, and that not
+/// every file has. Then it is one of a `use a::*`, also if a macro makes it there. In `a::b`, the
+/// `a` could be another package.
+fn has_to_come_from_a_star(name: &str, all: &[String]) -> bool {
+    let first = name.split("::").next().unwrap_or(name);
+    let is_package = first.len() < name.len() && !first.starts_with(char::is_uppercase);
+    let is_from_star = |other: &String| {
+        let start = other.strip_suffix(name);
+        start.is_some_and(|start| start.ends_with(STAR))
+    };
+    !is_package
+        && is_named(name)
+        && !std_names::is_always_there(first)
+        && !std_types::is_usual(first, true)
+        && all.iter().any(is_from_star)
+}
+
 /// The search for names.
 struct Search<'a> {
     modules: &'a Modules,
@@ -256,6 +273,10 @@ impl Search<'_> {
         let mut found = Found::default();
         let mut origin = Origin::default();
         for name in names {
+            let is_known = found.maybe.iter().any(|maybe| !maybe.is_guess);
+            if is_known && space != Space::Macro && has_to_come_from_a_star(name, names) {
+                continue;
+            }
             let one = self.names(std::slice::from_ref(name), space, from);
             if !one.sure.is_empty() || one.maybe.iter().any(|maybe| !maybe.is_guess) {
                 origin.written.push(as_written(name));

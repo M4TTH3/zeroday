@@ -140,6 +140,47 @@ fn a_use_is_reported_where_the_name_is_written() {
     assert_eq!(found, ["crate::db::*", "db::load"]);
 }
 
+/// An input has the name of its variable, if it is a single one.
+#[test]
+fn an_input_has_a_name() {
+    let code =
+        "struct A; impl A { fn f(&mut self, nonce: &[u8], mut key: Key, _: u8, (a, b): (u8, u8),
+        Json(user): Json<User>, User { id }: User, [first, ..]: [u8; 2], _left: u8, &by: &u8) {} }
+        fn g() { list.map(|x, (y, z)| x); }";
+    let names = |cx: FileCx, out: &mut Findings| {
+        for function in cx.find(|code| !code.params().is_empty()) {
+            let params = function.params();
+            let names = params.iter().map(|input| match input.name() {
+                "" => "-",
+                name => name,
+            });
+            out.report(function, names.collect::<Vec<_>>().join(" "));
+        }
+    };
+    let findings = run(&[("src/lib.rs", code)], names);
+    let found: Vec<&str> = findings.iter().map(|f| f.message()).collect();
+    assert_eq!(found, ["self nonce key - - - - - _left by", "x -"]);
+
+    // This is how a rule finds what a call gives for an input.
+    let code = "fn seal(key: &Key, mut nonce: [u8; 12]) {} fn f(k: Key) { seal(&k, [0; 12]); }";
+    let given = found_for(code, "nonce");
+    assert_eq!(given, ["[0; 12]"]);
+    assert_eq!(found_for(code, "other"), [""; 0]);
+}
+
+/// What the calls of `seal` give for one of its inputs.
+fn found_for(code: &str, name: &'static str) -> Vec<String> {
+    found(code, move |cx| {
+        let calls = cx.calls("seal").into_iter();
+        let pairs = calls.flat_map(|call| {
+            let targets = call.sure_targets().into_iter();
+            targets.flat_map(move |function| call.args_for(function))
+        });
+        let wanted = pairs.filter(|(input, _)| input.name() == name);
+        wanted.map(|(_, given)| given).collect()
+    })
+}
+
 #[test]
 fn types_and_functions_are_listed() {
     let code = "struct A; enum B {} trait C { fn c(); } type D = u8; fn d() {}";
@@ -488,15 +529,16 @@ impl Plugin for ListImpls {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         for block in cx.impls_of(self.0) {
-            let target = block.target().unwrap();
+            let target = block.self_type().unwrap();
             let interface = block.interface().unwrap();
             let lines = target.definitions().into_iter().map(Code::line);
             let lines: Vec<usize> = lines.collect();
             let text = format!("{} for {} {lines:?}", interface.text(), target.text());
             out.report(block, text);
         }
-        for block in cx.find(|code| code.target().is_some() && code.interface().is_none()) {
-            assert_eq!(block.target().unwrap().name(), "Bare");
+        let blocks = cx.find(|code| matches!(code.kind(), Kind::Impl { .. }));
+        for block in blocks.iter().filter(|block| block.interface().is_none()) {
+            assert_eq!(block.self_type().unwrap().name(), "Bare");
         }
     }
 }

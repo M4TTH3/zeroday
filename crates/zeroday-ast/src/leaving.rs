@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use crate::{ExitKind, Kind, NodeId, Order, Place, Project, Span, Tree, Why};
+use crate::rule_for::{Fits, Given, is_close, is_open};
+use crate::{ExitKind, FileId, Kind, NodeId, Order, Place, Project, Span, Tree, Why};
 
 /// How a macro can leave the code around it.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,7 +18,7 @@ pub struct Leaving {
 }
 
 /// A macro that never does it, or that we know nothing about.
-static NOT: Leaving = Leaving {
+const NOT: Leaving = Leaving {
     exits: Vec::new(),
     goes_on: true,
     leaves_loop: false,
@@ -33,34 +34,75 @@ impl Leaving {
         self.leaves_loop |= other.leaves_loop;
         self
     }
+
+    /// If we could not read all of the code. `surely` is how it leaves in any case.
+    fn is_not_all(&mut self, surely: Option<ExitKind>) {
+        self.goes_on = surely.is_none();
+        let is_known = |kind: &ExitKind| matches!(kind, ExitKind::Return | ExitKind::Error);
+        if let Some(kind) = surely
+            && !self.exits.iter().any(is_known)
+        {
+            self.exits.push(kind);
+            self.exits.sort_unstable();
+        }
+    }
+}
+
+/// A rule of a `macro_rules`, as in `($x:expr) => { return $x }`.
+struct Rule<'t> {
+    /// What is in its first brackets.
+    input: Span,
+    /// All of it.
+    span: Span,
+    /// What is in its second brackets.
+    text: &'t [Span],
+    /// The same as code. A rule such as `() => {}` has none.
+    code: Vec<NodeId>,
+}
+
+/// How a macro leaves.
+#[derive(Debug, PartialEq)]
+struct Known {
+    /// With any of its rules.
+    any: Leaving,
+    /// With each of them, and what the rule wants as input. Empty if that makes no difference.
+    rules: Vec<(Span, Leaving)>,
 }
 
 /// Every `macro_rules` that can leave the code around it.
 #[derive(Debug, Default)]
-pub struct LeavingMacros(HashMap<Place, Leaving>);
+pub struct LeavingMacros {
+    known: HashMap<Place, Known>,
+    unread: Unread,
+}
 
 impl LeavingMacros {
     pub fn of(project: &Project) -> Self {
         /// One can use another one. With each round, we know one more level.
         const MAX_ROUNDS: usize = 5;
 
-        let all: Vec<Place> = project
-            .all_macros()
-            .flat_map(|(_, places)| places)
-            .copied()
-            .collect();
-        let mut known = LeavingMacros::default();
+        let places = project.all_macros().flat_map(|(_, places)| places);
+        let all = places.map(|&at| (at, rules(&project.file(at.file).tree, at.node)));
+        let all: Vec<(Place, Vec<Rule>)> = all.collect();
+        let mut known = LeavingMacros {
+            known: HashMap::new(),
+            unread: Unread::of(project),
+        };
         for _ in 0..MAX_ROUNDS {
-            let found = all.iter().map(|&at| {
+            let found = all.iter().filter_map(|(at, rules)| {
                 let tree = &project.file(at.file).tree;
-                let mut leaving = Order::leaving(project, &known, at, &rules(tree, at.node));
-                leaving.goes_on |= !is_read(tree, at.node);
-                (at, leaving)
+                let leaving = rules.iter().map(|rule| {
+                    let mut leaving = Order::leaving(project, &known, *at, &rule.code);
+                    if known.unread.has(at.file, rule.span) {
+                        leaving.is_not_all(surely_leaves(tree, rule.text));
+                    }
+                    (rule.input, leaving)
+                });
+                Some((*at, Known::new(leaving.collect())?))
             });
-            let found: HashMap<Place, Leaving> =
-                found.filter(|(_, leaving)| *leaving != NOT).collect();
-            let is_done = found == known.0;
-            known = LeavingMacros(found);
+            let found: HashMap<Place, Known> = found.collect();
+            let is_done = found == known.known;
+            known.known = found;
             if is_done {
                 break;
             }
@@ -71,51 +113,184 @@ impl LeavingMacros {
     /// How a call of a macro can leave the code around it. `None` for one of a library, and for
     /// those that never do it.
     pub fn at(&self, project: &Project, call: Place) -> Option<Leaving> {
-        if self.0.is_empty() {
+        if self.known.is_empty() {
             return None;
         }
-        let Kind::Macro { path, .. } = *project.file(call.file).tree.kind(call.node) else {
+        let tree = &project.file(call.file).tree;
+        let Kind::Macro { path, .. } = *tree.kind(call.node) else {
             return None;
         };
         let all = project.macro_definitions(Place { node: path, ..call });
-        let mut all = all.iter().map(|at| self.0.get(at).unwrap_or(&NOT));
-        let first = all.next()?.clone();
-        Some(all.fold(first, Leaving::or)).filter(|leaving| *leaving != NOT)
+        let all = all.iter().map(|at| match self.known.get(at) {
+            Some(known) => known.with(&project.file(at.file).tree, tree, call.node),
+            None => NOT,
+        });
+        any_of(all).filter(|leaving| *leaving != NOT)
+    }
+
+    /// Whether some code is in a rule of a macro that we could not fully read.
+    pub fn is_in_unread(&self, project: &Project, code: Place) -> bool {
+        let span = project.file(code.file).tree.node(code.node).span;
+        self.unread.is_around(code.file, span)
     }
 }
 
-/// The code of each rule of a `macro_rules`. A rule such as `() => {}` has none.
-fn rules(tree: &Tree, definition: NodeId) -> Vec<Vec<NodeId>> {
+impl Known {
+    /// `None` if it never leaves.
+    fn new(mut rules: Vec<(Span, Leaving)>) -> Option<Self> {
+        /// To look at each of them for each call would take too long.
+        const MAX_RULES: usize = 50;
+
+        let any = any_of(rules.iter().map(|(_, leaving)| leaving.clone()))?;
+        let is_same = rules.iter().all(|(_, leaving)| *leaving == any);
+        if is_same || rules.len() > MAX_RULES {
+            rules.clear();
+        }
+        (any != NOT).then_some(Known { any, rules })
+    }
+
+    /// With the rule that a call uses. If it can be several, that is all of them together.
+    fn with(&self, tree: &Tree, other: &Tree, call: NodeId) -> Leaving {
+        let given = match self.rules.is_empty() {
+            true => None,
+            false => Given::new(other, call),
+        };
+        let Some(given) = given else {
+            return self.any.clone();
+        };
+        let mut found = Vec::new();
+        for (input, leaving) in &self.rules {
+            let fits = given.fits(tree, tree.tokens(*input));
+            if fits != Fits::No {
+                found.push(leaving.clone());
+            }
+            // Rust takes the first one that fits.
+            if fits == Fits::Yes {
+                break;
+            }
+        }
+        // If none does, we are wrong about one of them.
+        any_of(found).unwrap_or_else(|| self.any.clone())
+    }
+}
+
+fn any_of(all: impl IntoIterator<Item = Leaving>) -> Option<Leaving> {
+    all.into_iter().reduce(|all, one| all.or(&one))
+}
+
+/// The parts of macros that nobody could read. For each file, they are in order, with where the
+/// last one up to there ends.
+#[derive(Debug, Default)]
+struct Unread(HashMap<FileId, Vec<Span>>);
+
+impl Unread {
+    fn of(project: &Project) -> Self {
+        let files = project.files().map(|(id, file)| {
+            let unread = file.tree.unread().iter();
+            let macros = unread.filter(|unread| matches!(unread.why, Why::Macro(_)));
+            let mut spans: Vec<Span> = macros.map(|unread| unread.span).collect();
+            spans.sort_unstable_by_key(|span| span.start);
+            let mut last = 0;
+            for span in &mut spans {
+                last = last.max(span.end);
+                span.end = last;
+            }
+            (id, spans)
+        });
+        Unread(files.collect())
+    }
+
+    /// Whether this part of a file is in one.
+    fn is_around(&self, file: FileId, part: Span) -> bool {
+        let spans = self.0.get(&file).map_or(&[][..], Vec::as_slice);
+        let count = spans.partition_point(|span| span.start <= part.start);
+        spans[..count]
+            .last()
+            .is_some_and(|span| part.end <= span.end)
+    }
+
+    /// Whether there is one in this part of a file, or around it.
+    fn has(&self, file: FileId, part: Span) -> bool {
+        let spans = self.0.get(&file).map_or(&[][..], Vec::as_slice);
+        let count = spans.partition_point(|span| span.start < part.end);
+        spans[..count]
+            .last()
+            .is_some_and(|span| part.start < span.end)
+    }
+}
+
+/// The rules of a `macro_rules`.
+fn rules(tree: &Tree, definition: NodeId) -> Vec<Rule<'_>> {
     let Kind::Other { children, .. } = tree.kind(definition) else {
         return Vec::new();
     };
     let mut children = children.iter().copied().peekable();
+    let tokens = tree.tokens(tree.node(definition).span);
     let mut rules = Vec::new();
     let mut depth = 0;
-    let mut is_body = false;
-    for &token in tree.tokens(tree.node(definition).span) {
-        match tree.text(token) {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => {
-                depth -= 1;
-                if depth == 1 && is_body {
-                    is_body = false;
-                    let is_inside = |&id: &NodeId| tree.node(id).span.start < token.start;
-                    rules.push(std::iter::from_fn(|| children.next_if(is_inside)).collect());
-                }
-            }
-            "=>" if depth == 1 => is_body = true,
-            _ => {}
+    // Where the last brackets inside of the outer ones start, and those before a `=>`.
+    let mut open = 0;
+    let mut input: Option<Span> = None;
+    for (number, &token) in tokens.iter().enumerate() {
+        let text = tree.text(token);
+        depth += i32::from(is_open(text)) - i32::from(is_close(text));
+        if depth == 2 && is_open(text) {
+            open = number;
         }
+        if depth != 1 || !is_close(text) {
+            continue;
+        }
+        let brackets = Span {
+            start: tokens[open].start,
+            end: token.end,
+        };
+        let Some(input) = input.take() else {
+            input = Some(brackets);
+            continue;
+        };
+        let is_inside = |&id: &NodeId| tree.node(id).span.start < token.start;
+        rules.push(Rule {
+            input: Span {
+                start: input.start + 1,
+                end: input.end - 1,
+            },
+            span: Span {
+                start: input.start,
+                end: token.end,
+            },
+            text: &tokens[open + 1..number],
+            code: std::iter::from_fn(|| children.next_if(is_inside)).collect(),
+        });
     }
     rules
 }
 
-/// Whether we could read all of it.
-fn is_read(tree: &Tree, definition: NodeId) -> bool {
-    let Span { start, end } = tree.node(definition).span;
-    let mut unread = tree.unread().iter();
-    !unread.any(|unread| {
-        matches!(unread.why, Why::Macro(_)) && unread.span.start < end && start < unread.span.end
-    })
+/// How some code surely leaves the function, if we only look at its words. This is for code that
+/// makes no sense before somebody uses the macro. It has to have a `return` at the start of a
+/// line, and in no brackets but those around all of it.
+fn surely_leaves(tree: &Tree, code: &[Span]) -> Option<ExitKind> {
+    let step = |text: &str| i32::from(is_open(text)) - i32::from(is_close(text));
+    let texts: Vec<&str> = code.iter().map(|&token| tree.text(token)).collect();
+    // In `{{ a(); return }}`, the `return` is as deep as the code between its brackets can be.
+    let opened = texts.iter().take_while(|&&text| text == "{").count();
+    let closed = texts.iter().rev().take_while(|&&text| text == "}").count();
+    let inside = texts.get(opened..texts.len() - closed)?;
+    let depths = inside.iter().scan(0, |depth, text| {
+        *depth += step(text);
+        Some(*depth)
+    });
+    let lowest = depths.min().unwrap_or(0).min(0);
+    let mut depth = 0;
+    let mut before = ";";
+    for (number, &text) in inside.iter().enumerate() {
+        if depth == lowest && text == "return" && matches!(before, ";" | "}") {
+            return Some(match inside.get(number + 1) {
+                Some(&"Err") => ExitKind::Error,
+                _ => ExitKind::Return,
+            });
+        }
+        depth += step(text);
+        before = text;
+    }
+    None
 }

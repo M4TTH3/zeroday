@@ -126,10 +126,25 @@ impl<'a> Code<'a> {
 
     /// Its name without what comes before it, so `b` for `a.b()`, `a::b()` and
     /// `fn b()`. Empty if it has none.
+    ///
+    /// The input `mut id: u64` of a function is called `id`. One that takes its value apart, such
+    /// as `Json(user): Json<User>`, has no name.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// The input of a function with this name.
+    /// fn input<'a>(function: Code<'a>, name: &str) -> Option<Code<'a>> {
+    ///     function.params().into_iter().find(|input| input.name() == name)
+    /// }
+    /// ```
     pub fn name(self) -> &'a str {
         let tree = &self.source().tree;
-        let kind = tree.kind(tree.name_node(self.place.node));
-        kind.name().map_or("", |name| self.text_of(name))
+        let node = match *self.kind() {
+            Kind::Param { pattern, .. } => pattern,
+            _ => tree.name_node(self.place.node),
+        };
+        tree.kind(node).name().map_or("", |name| self.text_of(name))
     }
 
     /// What a macro such as `info!` is called in its library, also after
@@ -171,7 +186,7 @@ impl<'a> Code<'a> {
         let project = self.project();
         let places = project
             .calls()
-            .all_sure_targets(project, self.place)
+            .sure_targets(project, self.place)
             .into_iter();
         places.map(|place| Code { place, ..self }).collect()
     }
@@ -241,6 +256,9 @@ impl<'a> Code<'a> {
     /// Each input of a function or closure, with what this call gives for it. It counts `self`,
     /// so for `x.save(1)` the first one is `self` with `x`. Empty if they do not fit, or if the
     /// function is only passed on, as in `list.map(save)`.
+    ///
+    /// It is also empty if nobody wrote down what the function gets, as for the `from` in `x?`
+    /// and the `fmt` in `x.to_string()` and `format!("{x}")`. For `x.into()` it has the `x`.
     ///
     /// ```
     /// use zeroday_sdk::Code;
@@ -350,9 +368,13 @@ impl<'a> Code<'a> {
             .find(|code| matches!(code.kind(), Kind::Function { .. }))
     }
 
-    /// The type of the `impl` around it, which is `Self` there.
+    /// The type of the `impl` around it, which is `Self` there. For an `impl` itself, that is
+    /// the type it is for, such as `Mail` for `impl Job for Mail` and `impl Mail`.
+    ///
+    /// It is the name in the `impl`, and [`Code::definitions`] of that is the `struct`.
     pub fn self_type(self) -> Option<Code<'a>> {
-        self.around().find_map(|around| match around.kind() {
+        let mut blocks = std::iter::once(self).chain(self.around());
+        blocks.find_map(|block| match block.kind() {
             Kind::Impl { target, .. } => Some(self.at(*target)),
             _ => None,
         })

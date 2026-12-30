@@ -4,6 +4,22 @@ mod support;
 
 use support::{all_are_found, look, none_are_found, sql, work_time};
 
+/// The only `go` of a type is not for a `Page<Draft>` if it is in an `impl Page<Ready>`.
+#[test]
+fn the_only_method_can_be_for_another_state() {
+    let with = |state: &str, quiet: &str, loud: &str| {
+        format!(
+            "struct Page<S>(S); struct Ready; struct Draft; trait Go {{ fn go(&self, x: String); }}
+             impl Page<Ready> {{ fn go(&self, x: String) {{ {quiet} }} }}
+             impl<S: Send> Go for S {{ fn go(&self, x: String) {{ {loud} }} }}
+             fn f(Query(p): Query<P>, page: Page<{state}>) {{ page.go(p.name); }}"
+        )
+    };
+    let query = "sqlx::query(&x);";
+    all_are_found(&[&with("Draft", "", query), &with("Ready", query, "")]);
+    none_are_found(&[&with("Draft", query, ""), &with("Ready", "", query)]);
+}
+
 /// A method with `&mut self` can lend a part of itself to a closure.
 #[test]
 fn a_closure_can_change_what_a_method_lends() {

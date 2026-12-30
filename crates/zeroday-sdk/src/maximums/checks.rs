@@ -8,22 +8,22 @@ use std::collections::HashSet;
 use zeroday_ast::{Answer, Kind, NodeId, Order};
 
 use super::arms::checks_of_match;
-use super::helpers::{CheckHelpers, Limited, Outcome};
-use super::names::{Field, Name, start};
+use super::helpers::{CheckHelpers, Limited, Outcome, compared};
+use super::names::{Name, start};
 use super::ranges::{in_range, is_at_most};
-use super::values::{is_signed, is_value};
+use super::values::is_value;
 use crate::Code;
 
 /// So that strange code does not take forever. What comes after that limits nothing. With
 /// `let b = a && a; let c = b && b;` and so on, the parts double with each line.
 const MAX_PARTS: usize = 1000;
 
-/// Something that limits a number in a part of a function.
+/// Something that limits a number in a region of a function.
 #[derive(Debug)]
 pub(super) struct Check<'a> {
     pub limited: Limited<'a>,
-    pub part: Region<'a>,
-    /// What can run between the check and the part, as the `{ .. }` in
+    pub region: Region<'a>,
+    /// What can run between the check and the region, as the `{ .. }` in
     /// `if count <= MAX { .. } else { return; }`. After a change in there, nothing is limited.
     pub ways: Vec<Code<'a>>,
 }
@@ -51,15 +51,15 @@ impl<'a> Region<'a> {
 /// What some code limits.
 pub(super) fn checks<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Check<'a>> {
     let mut all = Vec::new();
-    let mut add_after = |numbers: Vec<Limited<'a>>, part: Region<'a>, way: Option<Code<'a>>| {
+    let mut add_after = |numbers: Vec<Limited<'a>>, region: Region<'a>, way: Option<Code<'a>>| {
         let way = way.filter(|way| !way.always_leaves());
         all.extend(numbers.into_iter().map(|limited| Check {
             limited,
-            part,
+            region,
             ways: Vec::from_iter(way),
         }));
     };
-    let mut add = |numbers, part| add_after(numbers, part, None);
+    let mut add = |numbers, region| add_after(numbers, region, None);
     let limited_if = |condition, is_true| limited_if(condition, is_true, helpers);
     match *code.kind() {
         Kind::If {
@@ -329,18 +329,6 @@ fn fits_always(pattern: Code) -> bool {
         Kind::Pattern { path: None, parts } => parts.is_empty() && !pattern.text().starts_with('['),
         Kind::Binding { inner: None, .. } => true,
         _ => false,
-    }
-}
-
-pub(super) fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limited<'a> {
-    Limited {
-        number,
-        field: Field::new(),
-        by,
-        check,
-        is_sure: true,
-        is_signed: is_value(number) && is_signed(number),
-        between: 0..0,
     }
 }
 

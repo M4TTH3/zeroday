@@ -354,7 +354,7 @@ impl Life<'_> {
             ..self.place
         };
         let input = args.iter().position(|&arg| arg == value).unwrap_or(0);
-        let functions = self.project.calls().sure_targets(self.project, call);
+        let functions = self.project.calls().named_targets(self.project, call);
         let functions = functions.into_iter();
         let answers: Vec<Option<bool>> = functions
             .map(|function| result_holds(self.project, function, input))
@@ -613,7 +613,7 @@ impl Life<'_> {
             node: call,
             ..self.place
         };
-        let functions = self.project.calls().sure_targets(self.project, call);
+        let functions = self.project.calls().named_targets(self.project, call);
         if functions.is_empty() {
             // Libraries have these for a value that is done.
             return match method {
