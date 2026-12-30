@@ -1,26 +1,43 @@
 //! The rules that come with zeroday.
 //!
-//! Four of them follow what a visitor of a website sends, up to where it does harm.
+//! Five of them follow what a visitor of a website sends, up to where it does harm.
 //! They know axum, actix-web, rocket and other web frameworks. [`ArchivePath`] does
-//! the same with what is in an archive, such as a zip file.
+//! the same with what is in an archive, such as a zip file. [`HugeAllocation`] follows
+//! numbers out of a file or message, up to where they decide how much memory is used.
+//!
+//! [`SecretInLog`], [`IncompleteAddressCheck`], [`NoCertificateCheck`] and
+//! [`EndlessNesting`] do not follow data. They look at names, types and calls.
 //!
 //! [`Decision`] checks something your own team decided. [`Adjust`] changes any
 //! rule for your project, such as which files it is about.
 
+mod address;
 mod adjust;
+mod allocation;
 mod archive;
+mod certificate;
 mod command;
 mod decision;
+mod limit;
+mod nesting;
 mod path;
+mod redirect;
 mod request;
+mod secret;
 mod sql;
 mod unwrap;
 
+pub use address::IncompleteAddressCheck;
 pub use adjust::{Adjust, Adjusted, leave_out, with_limits};
+pub use allocation::HugeAllocation;
 pub use archive::ArchivePath;
+pub use certificate::NoCertificateCheck;
 pub use command::CommandInjection;
 pub use decision::{Decision, Syntax};
+pub use nesting::EndlessNesting;
 pub use path::PathTraversal;
+pub use redirect::OpenRedirect;
 pub use request::RequestForgery;
+pub use secret::SecretInLog;
 pub use sql::SqlInjection;
 pub use unwrap::Unwrap;

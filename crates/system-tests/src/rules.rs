@@ -150,6 +150,12 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
             "long-example",
             format!("fn f() {{ a.unwrap(); {} }}", "b.go();".repeat(8_000))
         ),
+        rules::OpenRedirect,
+        rules::HugeAllocation,
+        rules::SecretInLog,
+        rules::IncompleteAddressCheck,
+        rules::NoCertificateCheck,
+        rules::EndlessNesting,
     ];
     let snippets = Snippets::all().into_iter();
     all.extend(snippets.map(|rule| Box::new(rule) as Box<dyn Plugin>));

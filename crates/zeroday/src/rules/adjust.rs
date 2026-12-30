@@ -75,6 +75,22 @@ pub trait Adjust: Plugin + Sized {
         Adjusted::new(self).with_taint(change)
     }
 
+    /// Changes what every issue of the rule says. Do it if data comes from somewhere else
+    /// after [`Adjust::with_taint`], so that the old message is wrong. The IDs stay the
+    /// same.
+    ///
+    /// ```
+    /// use zeroday::rules::{Adjust, PathTraversal};
+    /// use zeroday::sdk::input_of_type;
+    ///
+    /// let rule = PathTraversal
+    ///     .with_taint(|_, taint| taint.source(input_of_type("crate::Settings")))
+    ///     .with_message("the path of this file comes from a request or from the settings");
+    /// ```
+    fn with_message(self, message: &'static str) -> Adjusted<Self> {
+        Adjusted::new(self).with_message(message)
+    }
+
     /// Changes when an issue is dismissed, `open` or `unlikely`, and how much code the AI
     /// model sees. `change` gets the [`Limits`] of the rule and gives back the new ones.
     /// The manifest lists them.
@@ -146,6 +162,7 @@ pub struct Adjusted<P> {
     limits: Limits,
     scope: Scope,
     changes: Vec<Box<Change>>,
+    message: Option<&'static str>,
 }
 
 type Change = dyn Fn(&ProjectCx, Taint) -> Taint + Send + Sync;
@@ -157,6 +174,13 @@ impl<P: Plugin> Adjusted<P> {
             rule,
             scope: Scope::default(),
             changes: Vec::new(),
+            message: None,
+        }
+    }
+
+    fn say(&self, out: &mut Findings) {
+        if let Some(message) = self.message {
+            out.say(message);
         }
     }
 
@@ -191,6 +215,12 @@ impl<P: Plugin> Adjusted<P> {
         self
     }
 
+    /// See [`Adjust::with_message`].
+    pub fn with_message(mut self, message: &'static str) -> Self {
+        self.message = Some(message);
+        self
+    }
+
     /// See [`Adjust::with_limits`].
     pub fn with_limits(mut self, change: impl FnOnce(Limits) -> Limits) -> Self {
         self.limits = change(self.limits);
@@ -204,10 +234,12 @@ impl<P: Plugin> Plugin for Adjusted<P> {
     }
 
     fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        self.say(out);
         self.rule.check_file(cx, out);
     }
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        self.say(out);
         self.rule.check_project(cx, out);
         self.scope.note_unused(cx, self.include_tests());
         if !self.changes.is_empty() {

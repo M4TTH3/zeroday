@@ -16,6 +16,22 @@ const STAYS_INSIDE: &str = "Does `function` make sure that the file in `matched`
                             create a link, such as `unpack` or `symlink`, it also has to check \
                             where that leads.";
 
+/// What is in an unpacked file also comes out of the archive.
+const READS: &[&str] = &[
+    "fs_err::File::open",
+    "fs_err::read",
+    "fs_err::read_to_string",
+    "fs_err::tokio::File::open",
+    "fs_err::tokio::read",
+    "fs_err::tokio::read_to_string",
+    "std::fs::File::open",
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "tokio::fs::File::open",
+    "tokio::fs::read",
+    "tokio::fs::read_to_string",
+];
+
 /// What gives the files in an archive.
 const ENTRIES: &[&str] = &[
     // Without a package, it can be of any, also your own.
@@ -108,6 +124,9 @@ impl Plugin for ArchivePath {
         }
         for &name in ENTRY_TYPES {
             path = path.source(input_of_type(name));
+        }
+        for &name in READS {
+            path = path.only_passes(call(name).arg(0));
         }
         for route in cx.taint(path.names_so_far_are_from_libraries()) {
             out.report_route(&route, "the path of this file comes out of an archive")
@@ -215,6 +234,18 @@ mod tests {
     fn finds(code: &str, count: usize) {
         let code = format!("use std::fs; {code}");
         check(ArchivePath).file("src/lib.rs", &code).finds(count);
+    }
+
+    #[test]
+    fn an_unpacked_file_is_from_the_archive() {
+        let code = |read: &str| {
+            format!(
+                "fn f(e: zip::read::ZipFile<'_, R>) {{ let text = {read}?; fs::write(text.line(), b); }}"
+            )
+        };
+        finds(&code("fs::read_to_string(to.join(e.name()))"), 2);
+        finds(&code("read(fs::File::open(to.join(e.name()))?)"), 2);
+        finds(&code("fs::read_to_string(to)"), 0);
     }
 
     #[test]

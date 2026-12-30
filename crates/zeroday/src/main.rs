@@ -8,6 +8,12 @@ fn main() -> std::process::ExitCode {
         rules::PathTraversal,
         rules::CommandInjection,
         rules::RequestForgery,
+        rules::OpenRedirect,
         rules::ArchivePath,
+        rules::HugeAllocation,
+        rules::SecretInLog,
+        rules::IncompleteAddressCheck,
+        rules::NoCertificateCheck,
+        rules::EndlessNesting,
     ])
 }

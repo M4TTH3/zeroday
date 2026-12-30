@@ -30,8 +30,14 @@ fn has_all_the_rules() {
             std::fs::read(&p.b);
             std::process::Command::new(&p.c);
             reqwest::get(&p.d);
+            axum::response::Redirect::to(&p.e);
             std::fs::write(z.by_index(0)?.name(), a);
-        }";
+            tracing::info!(\"{}\", p.api_key);
+            reqwest::Client::builder().danger_accept_invalid_certs(true);
+        }
+        fn is_blocked(ip: std::net::Ipv4Addr) -> bool { ip.is_private() || ip.is_loopback() }
+        fn parse_list(parser: &mut Parser) { while parser.next() { parse_list(parser); } }
+        fn read_all(mut data: impl Read) { let count = data.read_u32()?; Vec::with_capacity(count as usize); }";
     fs::write(folder.path().join("a.rs"), code).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_zeroday"))
         .current_dir(&folder)
@@ -48,8 +54,14 @@ fn has_all_the_rules() {
     let expected = [
         "archive-path",
         "command-injection",
+        "endless-nesting",
+        "huge-allocation",
+        "incomplete-address-check",
+        "no-certificate-check",
+        "open-redirect",
         "path-traversal",
         "request-forgery",
+        "secret-in-log",
         "sql-injection",
     ];
     assert_eq!(rules, expected);

@@ -1,0 +1,54 @@
+//! The newer built in rules, each on its own. See `taint.rs` for the others.
+//!
+//! Each file of `tests/fixtures/built_in` has a bug, and code that looks almost the same.
+
+use crate::support::SystemTest;
+
+/// The fake Jev says that it is a real bug.
+fn check(name: &str, rule: &'static str, question: &'static str, answer: f64) {
+    SystemTest::with_case("built_in", name)
+        .rules(rule)
+        .jev_answers(question, answer)
+        .scan()
+        .assert_expected();
+}
+
+#[test]
+fn open_redirect() {
+    check("open_redirect", "open-redirect", "stays_here", 0.02);
+}
+
+#[test]
+fn huge_allocation() {
+    check("huge_allocation", "huge-allocation", "limited", 0.02);
+}
+
+#[test]
+fn secret_in_log() {
+    check("secret_in_log", "secret-in-log", "is_secret", 0.98);
+}
+
+#[test]
+fn incomplete_address_check() {
+    check(
+        "incomplete_address_check",
+        "incomplete-address-check",
+        "lets_in",
+        0.02,
+    );
+}
+
+#[test]
+fn no_certificate_check() {
+    check(
+        "no_certificate_check",
+        "no-certificate-check",
+        "is_wanted",
+        0.02,
+    );
+}
+
+#[test]
+fn endless_nesting() {
+    check("endless_nesting", "endless-nesting", "limited", 0.02);
+}

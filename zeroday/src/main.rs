@@ -31,13 +31,13 @@ fn main() -> std::process::ExitCode {
             "rules-use-the-sdk",
             "of our own crates, only use zeroday_sdk, like the rules of other people",
         )
-        .no_use("zeroday")
-        // The SDK passes on names from these, so only look for the text.
-        .no_text("zeroday_(ast|flow|rust|triage)::")
+        // The SDK passes on names from these, so only look for the text. Rules can share code
+        // with `super::`.
+        .no_text("(use crate|zeroday_(ast|flow|rust|triage))::")
         .in_files("crates/zeroday/src/rules"),
         Decision::new(
             "scan-in-order",
-            "a module may only use those after it: cli, settings, fix, check, questions, output, sarif, compare, sample, scan, group, ignore, issue, engine, load, crash, packages, index, files, git, source, problem, rule, seen",
+            "a module may only use those after it: cli, settings, fix, check, questions, outline, output, sarif, compare, sample, scan, group, ignore, issue, engine, load, crash, packages, index, files, git, source, problem, rule, seen",
         )
         .layers([
             "crate::cli",
@@ -45,6 +45,7 @@ fn main() -> std::process::ExitCode {
             "crate::fix",
             "crate::check",
             "crate::questions",
+            "crate::outline",
             "crate::output",
             "crate::sarif",
             "crate::compare",
