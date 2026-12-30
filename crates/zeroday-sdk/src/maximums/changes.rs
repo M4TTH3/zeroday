@@ -7,6 +7,7 @@ use std::rc::Rc;
 use zeroday_ast::{Gives, Kind, gives};
 
 use super::names::{Field, Name, Owner, inner, start};
+use super::uses::is_used;
 use super::values::can_change_by_name;
 use crate::Code;
 
@@ -16,7 +17,7 @@ const MAX_FUNCTIONS: usize = 50;
 const MAX_FIELDS: usize = 100;
 
 /// What a function changes in one of its inputs, by what comes after the input, such as `.count`.
-type Parts<'a> = Rc<Vec<(Field<'a>, Effect)>>;
+type FieldEffects<'a> = Rc<Vec<(Field<'a>, Effect)>>;
 
 /// What a value is after a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,7 +36,7 @@ pub(super) enum Effect {
 #[derive(Default)]
 pub(super) struct Changes<'a> {
     functions: RefCell<HashMap<Code<'a>, Rc<Vec<Change<'a>>>>>,
-    inputs: RefCell<HashMap<Code<'a>, Parts<'a>>>,
+    inputs: RefCell<HashMap<Code<'a>, FieldEffects<'a>>>,
 }
 
 struct Change<'a> {
@@ -94,7 +95,7 @@ impl<'a> Changes<'a> {
     }
 
     /// What a function changes in one of its inputs, also with the help of others.
-    fn through(&self, input: Code<'a>) -> Parts<'a> {
+    fn through(&self, input: Code<'a>) -> FieldEffects<'a> {
         if let Some(known) = self.inputs.borrow().get(&input) {
             return known.clone();
         }
@@ -254,44 +255,14 @@ fn by_method<'a>(call: Code<'a>, receiver: Code<'a>) -> Vec<How<'a>> {
     };
     if functions.is_empty() {
         let is_change = gives(call.name()) != Some(Gives::Same);
-        let is_change = is_change && (is_ignored(call) || can_change_by_name(call.name()));
+        let is_change = is_change && (!is_used(call) || can_change_by_name(call.name()));
         return Vec::from_iter(is_change.then_some(INSIDE));
     }
     let inputs = functions.into_iter().filter_map(|function| {
         let first = function.params().first().copied()?;
-        is_mutable(first).then_some(How::Through(first))
+        first.is_mutable_input().then_some(How::Through(first))
     });
     inputs.collect()
-}
-
-/// Whether an input is a `&mut`.
-fn is_mutable(input: Code) -> bool {
-    matches!(input.kind(), Kind::Param { mutable: true, .. })
-}
-
-/// Whether nobody uses what a call gives, but maybe if there was an error. Nobody would write
-/// `header.load()?;` or `let _ = header.load();` if that did nothing.
-fn is_ignored(call: Code) -> bool {
-    let mut code = call;
-    while let Some(parent) = code.parent() {
-        let is_it = |node| parent.at(node) == code;
-        match *parent.kind() {
-            Kind::Block { value, .. } => return !value.is_some_and(is_it),
-            Kind::Let { pattern, .. } => return parent.at(pattern).text().starts_with('_'),
-            Kind::LetCondition { pattern, .. } => {
-                return parent.at(pattern).is_for_good() == Some(false);
-            }
-            Kind::MethodCall { receiver, .. } if is_it(receiver) => match parent.name() {
-                "is_err" => return true,
-                name if gives(name).is_some() => {}
-                _ => return false,
-            },
-            Kind::Await { .. } | Kind::OrReturn { .. } => {}
-            _ => return false,
-        }
-        code = parent;
-    }
-    false
 }
 
 /// How a call changes the value behind a `&mut` that it gets.
@@ -304,7 +275,7 @@ fn by_input<'a>(call: Code<'a>, arg: Code<'a>) -> Vec<How<'a>> {
         let inputs = call.args_for(function).into_iter();
         let mut inputs = inputs.filter(|(_, given)| *given == arg);
         match inputs.next() {
-            Some((input, _)) if is_mutable(input) => Some(How::Through(input)),
+            Some((input, _)) if input.is_mutable_input() => Some(How::Through(input)),
             // It only looks at it.
             Some((input, _)) if input.is_borrowed() == Some(true) => None,
             _ => Some(OTHER),

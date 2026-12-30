@@ -119,7 +119,7 @@ fn ways_to<'a>(
 fn all_created<'a>(used: Code<'a>, created: Code<'a>) -> Option<Vec<(Code<'a>, Part<'a>)>> {
     let names = &used.source().names;
     let first = names.variable(used.place.node)?;
-    let all = std::iter::successors(Some(first), |&one| names.otherwise(one));
+    let all = names.each_version(first);
     let mut found = Vec::new();
     for one in all {
         let name = used.at(names.created_at(one));
@@ -133,14 +133,16 @@ fn all_created<'a>(used: Code<'a>, created: Code<'a>) -> Option<Vec<(Code<'a>, P
                 let number = parts.iter().position(|&part| part == name.place.node)?;
                 // Nobody knows how many parts a `..` stands for.
                 let mut before = parts[..number].iter();
-                before
-                    .all(|&part| around.at(part).text() != "..")
-                    .then_some(())?;
+                if before.any(|&part| around.at(part).text() == "..") {
+                    return None;
+                }
                 (around.parent()?, Some((name, number)))
             }
             _ => return None,
         };
-        matches!(start.kind(), Kind::Let { .. }).then_some(())?;
+        if !matches!(start.kind(), Kind::Let { .. }) {
+            return None;
+        }
         found.push((start, part));
     }
     (found.first()?.0 == created).then_some(found)
@@ -182,14 +184,9 @@ fn is_changeable(created: Code, part: Part) -> Option<bool> {
 fn is_mutable_borrow(value: Code) -> bool {
     match value.kind() {
         Kind::Borrow { mutable, .. } => *mutable,
-        Kind::Path { .. } => value.created_by().is_some_and(is_mutable_input),
+        Kind::Path { .. } => value.created_by().is_some_and(Code::is_mutable_input),
         _ => false,
     }
-}
-
-/// Whether an input is something like `a: &mut String` or `&mut self`.
-fn is_mutable_input(input: Code) -> bool {
-    matches!(input.kind(), Kind::Param { mutable: true, .. })
 }
 
 /// What a use of a variable does with its text, and the code that does it. `None` if it only
@@ -292,7 +289,7 @@ fn only_reads(call: Code) -> bool {
     let own = call.possible_bodies();
     if let Some(own) = own.filter(|own| !own.is_empty()) {
         let mut inputs = own.iter().map(|function| function.params());
-        return inputs.all(|inputs| !inputs.first().is_some_and(|&input| is_mutable_input(input)));
+        return inputs.all(|inputs| !inputs.first().is_some_and(|input| input.is_mutable_input()));
     }
     let name = call.name();
     let starts = [

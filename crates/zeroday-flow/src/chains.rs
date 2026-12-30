@@ -13,7 +13,7 @@ use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tre
 use crate::addresses::{self, UNKNOWN, join};
 use crate::handlers::HttpMethod;
 use crate::library::{self, Around, RouterMethod, RouterPart};
-use crate::values::{all_values, is_none, is_nothing, value_of};
+use crate::values::{all_values, first_value, is_none, is_nothing};
 
 /// Something around a router, such as `auth` in `layer(auth)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -305,20 +305,29 @@ impl Chains {
         let Some(variable) = file.names.variable(at.node) else {
             return Rc::new(self.unknown(project, at));
         };
+        // The first version is also there when somebody uses another one.
+        let versions = Vec::from_iter(file.names.each_version(variable));
+        let variable = versions.last().copied().unwrap_or(variable);
         let created = Place {
             node: file.names.created_at(variable),
             ..at
         };
-        let first = match (values, param_of(&file.tree, created.node)) {
-            ([first, ..], _) => Rc::clone(first),
-            ([], Some(node)) => Rc::new(Chain {
+        let mut starts = values.to_vec();
+        starts.extend(param_of(&file.tree, created.node).map(|node| {
+            Rc::new(Chain {
                 branches: vec![Branch {
                     input: Some(Place { node, ..at }),
                     ..Branch::default()
                 }],
                 part: part_of_input(file, node),
-            }),
-            ([], None) => Rc::new(self.unknown(project, at)),
+            })
+        }));
+        if starts.len() < versions.len() {
+            starts.push(Rc::new(self.unknown(project, at)));
+        }
+        let first = match &starts[..] {
+            [only] => Rc::clone(only),
+            all => Rc::new(Chain::one_of(all.iter().map(|chain| &**chain), lists)),
         };
         let layers = match self.variables.get(&created) {
             Some(&layers) => layers,
@@ -474,8 +483,11 @@ impl Needed {
                 here(&values.chain(base).collect::<Vec<_>>())
             }
             Kind::Path { .. } => {
-                let value = value_of(file, at.node).or_else(|| first_value(file, at.node));
-                here(value.as_slice())
+                let variables = file.names.variable(at.node).into_iter();
+                let variables = variables.flat_map(|one| file.names.each_version(one));
+                here(&Vec::from_iter(
+                    variables.filter_map(|one| first_value(file, one)),
+                ))
             }
             Kind::Call { ref args, .. } => match (name, &args[..]) {
                 ("Ok" | "Some", &[value]) => here(&[value]),
@@ -535,15 +547,6 @@ fn from_function(
 fn param_of(tree: &Tree, created: NodeId) -> Option<NodeId> {
     let parent = tree.node(created).parent?;
     matches!(tree.kind(parent), Kind::Param { .. }).then_some(parent)
-}
-
-/// What a variable got with `let`, also if it gets something else later.
-fn first_value(file: &File, path: NodeId) -> Option<NodeId> {
-    let created = file.names.created_at(file.names.variable(path)?);
-    match *file.tree.kind(file.tree.node(created).parent?) {
-        Kind::Let { pattern, value, .. } if pattern == created => value,
-        _ => None,
-    }
 }
 
 /// Reads `one.and(other)` of warp, which needs both. `at` is the other one.
@@ -763,7 +766,11 @@ fn layers_of(project: &Project, lists: &mut Lists, at: Place, variable: Variable
         let is_kept = match parent {
             Some(Kind::Block { value, .. }) => *value != Some(node),
             Some(Kind::Assign { value, target, .. }) => {
-                *value == node && file.names.variable(*target) == Some(variable)
+                let target = file.names.variable(*target);
+                let mut all = target
+                    .into_iter()
+                    .flat_map(|one| file.names.each_version(one));
+                *value == node && all.any(|one| one == variable)
             }
             _ => false,
         };

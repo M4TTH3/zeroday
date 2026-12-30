@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use zeroday_ast::Kind;
 
 use super::names::Name;
+use super::ranges::largest;
 use super::values::{can_overflow, gives_the_number, is_fixed, is_value};
 use crate::Code;
+use crate::number::HUGE;
 
 /// Methods that give a number that is not smaller than any of the two.
 const LARGER: &[&str] = &[
@@ -22,11 +24,63 @@ const LARGER: &[&str] = &[
 /// So that strange code does not take forever.
 const MAX_NAMES: usize = 50;
 
-/// A value, and whether nothing else decides how large it can be. After `a - b <= MAX`, that
-/// depends on `b` too, and after `a * b <= MAX`, one of them can be zero. After `a * 4 <= MAX`,
-/// `a` can still be huge, because a release build starts again at zero if the result is too large
-/// for the type.
-type Smaller<'a> = (Code<'a>, bool);
+/// If nobody knows how large `MAX` is, `count / 1024 <= MAX` still says something about `count`.
+/// With a larger number than this, it does not. It is 1 MB for bytes.
+const SMALL: u128 = 1 << 20;
+
+/// A value that has a maximum because of another one.
+struct Smaller<'a> {
+    code: Code<'a>,
+    /// Whether nothing else decides how large it can be. After `a - b <= MAX`, that depends on
+    /// `b` too, and after `a * b <= MAX`, one of them can be zero. After `a * 4 <= MAX`, `a` can
+    /// still be huge, because a release build starts again at zero if the result is too large for
+    /// the type.
+    is_sure: bool,
+    most: Most,
+}
+
+/// How large a value can be.
+#[derive(Clone, Copy)]
+enum Most {
+    Known(u128),
+    /// So many times as large as something that nobody knows.
+    Times(u128),
+}
+
+impl Most {
+    fn of(by: Option<Code>) -> Self {
+        by.and_then(largest).map_or(Most::Times(1), Most::Known)
+    }
+
+    /// How large `count` can be if this is for `count - 10`, `count / 10` or `count >> 10`.
+    /// `None` if nobody knows.
+    fn before(self, op: &str, other: Code) -> Option<Self> {
+        let other = largest(other)?;
+        let times = match op {
+            "-" => 1,
+            ">>" => {
+                let bits = u32::try_from(other).ok();
+                bits.and_then(|bits| 1_u128.checked_shl(bits))
+                    .unwrap_or(u128::MAX)
+            }
+            _ => other,
+        };
+        let more = if op == "-" { other } else { 0 };
+        match self {
+            // After `count >> 32 == 0`, it can be nearly `1 << 32`.
+            Most::Known(most) if times > 1 => Some(Most::Known(most.max(1).saturating_mul(times))),
+            Most::Known(most) => Some(Most::Known(most.saturating_add(more))),
+            Most::Times(before) => {
+                let times = before.saturating_mul(times);
+                (times.max(more) <= SMALL).then_some(Most::Times(times))
+            }
+        }
+    }
+
+    fn is_huge(self) -> bool {
+        matches!(self, Most::Known(most) if most > HUGE)
+    }
+}
 
 /// What happens to a value before it is compared.
 #[derive(Clone, Copy, Default)]
@@ -38,11 +92,11 @@ struct Math {
 }
 
 /// The values that cannot be larger than some code, such as `a` and `b.c` for
-/// `a as usize + b.c`.
-fn smaller_values(code: Code) -> Vec<Smaller> {
+/// `a as usize + b.c`. `most` is how large the code can be.
+fn smaller_values(code: Code<'_>, most: Most) -> Vec<Smaller<'_>> {
     let mut found = Vec::new();
-    let mut todo = vec![(code, true, Math::default())];
-    while let Some((code, is_sure, math)) = todo.pop() {
+    let mut todo = vec![(code, true, Math::default(), most)];
+    while let Some((code, is_sure, math, most)) = todo.pop() {
         let math = match *code.kind() {
             Kind::Binary { op, .. } if matches!(code.text_of(op), "+" | "*" | "<<") => Math {
                 grows: true,
@@ -54,11 +108,17 @@ fn smaller_values(code: Code) -> Vec<Smaller> {
             },
             _ => math,
         };
-        let mut add = |code, is_still_sure| todo.push((code, is_sure && is_still_sure, math));
+        let mut add = |code, is_still_sure| {
+            todo.push((code, is_sure && is_still_sure, math, most));
+        };
         match *code.kind() {
             _ if is_value(code) => {
                 let is_sure = is_sure && !(math.grows && can_overflow(code, math.is_wider));
-                found.push((code, is_sure));
+                found.push(Smaller {
+                    code,
+                    is_sure,
+                    most,
+                });
             }
             Kind::Binary { op, left, right } => {
                 let [left, right] = [left, right].map(|side| code.at(side));
@@ -72,7 +132,15 @@ fn smaller_values(code: Code) -> Vec<Smaller> {
                         add(right, is_fixed(left));
                     }
                     "<<" => add(left, true),
-                    "-" | "/" | ">>" => add(left, is_fixed(right)),
+                    op @ ("-" | "/" | ">>") => {
+                        let before = most.before(op, right);
+                        let is_sure = is_sure && before.is_some();
+                        let most = before.unwrap_or(most);
+                        // `count / (1 << 30) <= MAX` lets nearly everything through.
+                        if !most.is_huge() {
+                            todo.push((left, is_sure, math, most));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -108,20 +176,21 @@ fn smaller_values(code: Code) -> Vec<Smaller> {
     found
 }
 
-/// The names of all values that cannot be larger than some code, and whether that is sure as in
-/// [`Smaller`]. With `let total = count * 4`, that is also `count` for `total`.
-pub(super) fn smaller_names(code: Code) -> HashMap<Name, bool> {
+/// The names of all values that have a maximum if some code is not larger than `by`, and whether
+/// that is sure as in [`Smaller`]. With `let total = count * 4`, that is also `count` for `total`.
+pub(super) fn smaller_names<'a>(code: Code<'a>, by: Option<Code<'a>>) -> HashMap<Name<'a>, bool> {
     let mut names: HashMap<Name, bool> = HashMap::new();
-    let mut todo = vec![(code, true)];
-    while let Some((code, is_sure)) = todo.pop()
+    let mut todo = vec![(code, true, Most::of(by))];
+    while let Some((code, is_sure, most)) = todo.pop()
         && names.len() < MAX_NAMES
     {
-        for (value, is_still_sure) in smaller_values(code) {
-            let is_sure = is_sure && is_still_sure;
-            let name = Name::of(value);
+        for value in smaller_values(code, most) {
+            let is_sure = is_sure && value.is_sure;
+            let name = Name::of(value.code);
             if names.get(&name).is_none_or(|&before| is_sure && !before) {
                 names.insert(name, is_sure);
-                todo.extend(value.always_made_from().map(|by| (by, is_sure)));
+                let from = value.code.always_made_from();
+                todo.extend(from.map(|from| (from, is_sure, value.most)));
             }
         }
     }

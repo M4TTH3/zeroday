@@ -1,7 +1,9 @@
 //! Tells which values are made by another package, so that their methods are not
 //! the project's own.
 
-use zeroday_ast::{Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, is_text_or_list};
+use zeroday_ast::{
+    Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, VariableId, is_text_or_list,
+};
 
 use crate::library;
 
@@ -131,7 +133,12 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 return made_by_a_call(project, Place { node, ..value }, is_direct, is_built);
             }
             Kind::Path { .. } => {
-                let created = file.names.created_at(file.names.variable(node)?);
+                let variable = file.names.variable(node)?;
+                // In another build, it can be from somewhere else.
+                if file.names.otherwise(variable).is_some() {
+                    return None;
+                }
+                let created = file.names.created_at(variable);
                 let mut around = file.tree.around(created);
                 match around.next().map(|id| file.tree.kind(id)) {
                     Some(&Kind::Let {
@@ -339,7 +346,9 @@ pub fn sends_a_request(project: &Project, call: Place) -> bool {
                 receiver: value, ..
             } => *value,
             Kind::Path { .. } => {
-                let Some(variable) = file.names.variable(node) else {
+                let variable = file.names.variable(node);
+                let is_only = |one: &VariableId| file.names.otherwise(*one).is_none();
+                let Some(variable) = variable.filter(is_only) else {
                     break;
                 };
                 let mut around = file.tree.around(file.names.created_at(variable));

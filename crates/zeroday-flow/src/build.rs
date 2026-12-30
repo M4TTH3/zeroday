@@ -564,7 +564,11 @@ impl<'a> Builder<'a> {
 
     /// The value of a variable that never gets another one.
     fn only_value_of(&self, name: NodeId) -> Option<NodeId> {
-        let binding = self.file.names.created_at(self.file.names.variable(name)?);
+        let variable = self.file.names.variable(name)?;
+        let binding = self.file.names.created_at(variable);
+        if self.file.names.otherwise(variable).is_some() {
+            return None;
+        }
         let is_fixed = matches!(
             self.tree.kind(binding),
             Kind::Binding { mutable: false, .. }
@@ -2039,16 +2043,17 @@ impl<'a> Builder<'a> {
         }
         let (project, state) = (self.project, self.place(open.args[0]));
         let input = |param, _| match given.len() {
-            _ if is_state => library::is_state(self.tree, param).then(|| {
-                let param = Place {
+            _ if is_state => {
+                let place = Place {
                     node: param,
                     ..state
                 };
-                match library::gets_all_of_state(project, state, param) {
+                let part = match library::gets_all_of_state(project, state, place) {
                     true => any,
                     false => any.part(Path::VAGUE),
-                }
-            }),
+                };
+                library::is_state(project, place).then_some(part)
+            }
             0 | 1 => Some(any),
             _ => Some(any.read_at(param)),
         };
@@ -2603,11 +2608,15 @@ impl<'a> Builder<'a> {
             return None;
         }
         let names = &self.file.names;
-        let created = names.created_at(names.variable(node)?);
-        if !matches!(
+        let variable = names.variable(node)?;
+        let created = names.created_at(variable);
+        // After `#[cfg(test)] let ok = true;`, nobody asked anything in that build.
+        let is_only = names.otherwise(variable).is_none();
+        let is_fixed = matches!(
             self.tree.kind(created),
             Kind::Binding { mutable: false, .. }
-        ) {
+        );
+        if !is_only || !is_fixed {
             return None;
         }
         let around = self.tree.around(created).next()?;
@@ -2628,7 +2637,7 @@ impl<'a> Builder<'a> {
         let mut used = self.tree.inside(test).filter_map(|id| names.variable(id));
         let changed = self.changed_inside.take();
         let changed = changed.unwrap_or_else(|| changed_inside(self.file, self.function));
-        let is_same = used.all(|used| {
+        let mut is_same = |used: VariableId| {
             let created = names.created_at(used);
             let is_fixed = matches!(
                 self.tree.kind(created),
@@ -2642,7 +2651,8 @@ impl<'a> Builder<'a> {
                     let note = &self.notes[var.0 as usize];
                     !note.is_shared && !note.belongs_to_caller && note.targets.is_empty()
                 })
-        });
+        };
+        let is_same = used.all(|used| names.each_version(used).all(&mut is_same));
         self.changed_inside = Some(changed);
         (is_test && is_same).then_some(test)
     }

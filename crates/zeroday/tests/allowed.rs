@@ -74,6 +74,10 @@ fn a_bool_has_to_be_true() {
                 "match (ok(user), a) { (true, true) => return Err(Error), _ => delete() }",
                 false,
             ),
+            (
+                "match (ok(user), a) { (true, true) | (false, false) => delete(), _ => {} }",
+                false,
+            ),
             ("ok(user).then_some(()).ok_or(Error)?; delete();", true),
             ("delete(); if ok(user) {}", false),
             ("match ok(user) { true => delete(), false => {} }", true),
@@ -158,6 +162,8 @@ fn an_answer_in_a_variable_is_followed() {
                 true,
             ),
             ("let r = may(user); r?; delete();", true),
+            ("may(user).map_or_else(|e| log(e), |_| delete());", true),
+            ("may(user).map_or_else(|e| delete(), |_| log());", false),
             (
                 "let r = may(user); match r { Ok(()) => delete(), Err(e) => log(e) }",
                 true,
@@ -533,6 +539,10 @@ fn a_check_of_a_library_can_give_anything() {
             // With an input, it is the `then` of a future.
             ("lib::check(user).then(|r| delete());", false),
             ("lib::check(user).then()?; delete();", false),
+            (
+                "if lib::check(user).then(|r| r).await.is_some() { delete(); }",
+                false,
+            ),
         ],
     );
 }
@@ -561,6 +571,27 @@ fn an_answer_can_have_a_no_in_it() {
     for ty in unsure.into_iter().chain(["Vec<bool>", "Option<Session>"]) {
         assert!(!gives(ty, looks), "{ty}");
     }
+    for body in [
+        "check(user)?; delete();",
+        "if let Err(e) = check(user) { return Err(e); } delete();",
+        "if check(user).is_ok() { delete(); }",
+    ] {
+        assert!(!gives("Access", body), "{body}");
+        assert!(!gives("(bool, String)", body), "{body}");
+        assert!(gives("()", body), "{body}");
+    }
+    let items = "fn load<T>(u: &User) -> Result<T, Error> { get(u) }
+        fn deep(u: &User) -> Result<Result<bool, Error>, Error> { get(u) }";
+    for (by, body) in [
+        ("crate::load", "let x: bool = load(user)?; delete();"),
+        // It can still be `Ok(Err(..))`.
+        (
+            "crate::deep",
+            "match deep(user) { Ok(Ok(false)) | Err(_) => return Err(Error), _ => {} } delete();",
+        ),
+    ] {
+        assert!(!is_allowed_with(items, body, by), "{body}");
+    }
     let asks = "match check(user)? { Access::Denied => delete(), _ => {} }";
     assert!(!gives("Access", asks));
 }
@@ -568,7 +599,11 @@ fn an_answer_can_have_a_no_in_it() {
 #[test]
 fn a_result_can_have_another_name() {
     let own = "type Result<T, E = Error> = std::result::Result<T, E>;";
-    for items in ["use anyhow::Result;", own] {
+    for items in [
+        "use anyhow::Result;",
+        "use diesel::QueryResult as Result;",
+        own,
+    ] {
         let items = format!("{items} fn h(u: &User) -> Result<bool> {{ load(u) }}");
         for (body, expected) in [
             ("if h(user)? { delete(); }", true),

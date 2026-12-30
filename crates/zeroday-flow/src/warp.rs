@@ -121,12 +121,14 @@ fn start_of(project: &Project, chain: Place, depth: usize, left: &Cell<usize>) -
     } else if depth > 0 {
         let goes_on = |place: Place| start_of(project, place, depth - 1, left);
         if let Some(variable) = file.names.variable(node) {
-            let around = tree.around(file.names.created_at(variable)).next();
-            if let Some(&Kind::Let {
-                value: Some(node), ..
-            }) = around.map(|id| tree.kind(id))
-            {
-                start = goes_on(Place { node, ..chain });
+            for one in file.names.each_version(variable) {
+                let around = tree.around(file.names.created_at(one)).next();
+                if let Some(&Kind::Let {
+                    value: Some(node), ..
+                }) = around.map(|id| tree.kind(id))
+                {
+                    start = start.max(goes_on(Place { node, ..chain }));
+                }
             }
         } else {
             for &place in names.iter().flat_map(|name| project.defined(name)) {

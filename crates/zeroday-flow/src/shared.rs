@@ -328,7 +328,8 @@ fn made_of(file: &File, path: NodeId) -> Option<Option<NodeId>> {
         return Some(None);
     };
     let binding = file.names.created_at(variable);
-    if !matches!(tree.kind(binding), Kind::Binding { mutable: false, .. }) {
+    let depends_on_the_build = file.names.otherwise(variable).is_some();
+    if depends_on_the_build || !matches!(tree.kind(binding), Kind::Binding { mutable: false, .. }) {
         return None;
     }
     // `State(api): State<Arc<Api>>`

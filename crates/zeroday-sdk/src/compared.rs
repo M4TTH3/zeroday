@@ -93,7 +93,7 @@ impl<'a> ProjectCx<'a> {
         if has_parts && !is_wrapped {
             return Vec::new();
         }
-        let calls = self.sure_callers(function).into_iter();
+        let calls = function.sure_callers().into_iter();
         let asked = calls.filter_map(|call| {
             let pairs = call.args_for(function);
             let given = |input: &Input<'a>| {
@@ -102,7 +102,9 @@ impl<'a> ProjectCx<'a> {
                 (!input.is_part || is_all_of_one(given)).then_some(given)
             };
             // The `ne` of a type says the opposite.
-            (call.name() != "ne").then_some(())?;
+            if call.name() == "ne" {
+                return None;
+            }
             Some(Asked {
                 call,
                 comparison,
@@ -260,10 +262,8 @@ fn input_in<'a>(side: Code<'a>, params: &[Code<'a>]) -> Option<Input<'a>> {
 /// has the `invoice` says nothing about the `order`.
 fn is_all_of_one(given: Code) -> bool {
     let given = given.unwrapped();
-    let by = given
-        .created_by()
-        .filter(|_| matches!(given.kind(), Kind::Path { .. }));
-    by.is_some_and(|by| match *by.kind() {
+    let all = given.each_created_by();
+    let is_whole = |by: Code| match *by.kind() {
         Kind::Param { .. } => true,
         Kind::Let {
             pattern,
@@ -275,7 +275,8 @@ fn is_all_of_one(given: Code) -> bool {
                 && !matches!(value.kind(), Kind::Field { .. })
         }
         _ => false,
-    })
+    };
+    matches!(given.kind(), Kind::Path { .. }) && !all.is_empty() && all.into_iter().all(is_whole)
 }
 
 /// The input that brings the data into the function where a way ends. `None` if the data is from

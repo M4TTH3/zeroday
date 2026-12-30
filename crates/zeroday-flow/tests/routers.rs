@@ -3,7 +3,8 @@
 mod support;
 
 use support::look;
-use zeroday_flow::{Taint, call};
+use zeroday_ast::Project;
+use zeroday_flow::{Options, Taint, call, find_routes};
 
 /// Whether something from `secret()` gets to `sink(..)`.
 #[track_caller]
@@ -65,9 +66,31 @@ fn the_state_of_a_middleware() {
             &renamed("type St = axum::extract::State<App>;"),
             &renamed("type Other = State<App>; type St = Other;"),
             &renamed("use axum::extract::State as St;"),
+            &renamed("use axum::extract::{Request, State as St};"),
+            &renamed("use axum::{Form, extract::State as St};"),
+            &renamed("mod t { pub use axum::extract::State as St; } use t::St;"),
+            &renamed("mod t { pub type St = axum::extract::State<super::App>; } use t::St;"),
         ],
     );
     each_has(0, &[&renamed("type St = Json<App>;")]);
+    // This one has the right name and is something else.
+    let other = code("from_fn_with_state", "sink(app);");
+    let other = format!("mod m {{ use axum::{{Router, middleware, Json as State}}; {other} }}");
+    each_has(0, &[&other]);
+    // The name can be from another file.
+    for (count, alias) in [(1, "State<App>"), (0, "Json<App>")] {
+        let types = format!("use axum::{{Json, extract::State}}; pub type St = {alias};");
+        let code = code("from_fn_with_state", "sink(app);").replace("app): State<App>", "app): St");
+        let code =
+            format!("mod types; use crate::types::St; use axum::{{Router, middleware}}; {code}");
+        let read = |path: &str, code| (path.to_owned(), zeroday_rust::read(code));
+        let files = vec![read("src/lib.rs", code), read("src/types.rs", types)];
+        let taint = Taint::new()
+            .source(call("secret"))
+            .sink(call("sink").arg(0));
+        let found = find_routes(&Project::new(files, Vec::new()), &taint, Options::default());
+        assert_eq!(found.routes.len(), count, "{alias}");
+    }
     each_has(
         0,
         &[

@@ -2,8 +2,8 @@
 
 use zeroday_ast::{Answer, Kind};
 
-use super::checks::{Check, Part, answers_if, limited_by_all, rest};
-use super::helpers::{Helpers, Limited};
+use super::checks::{Check, Region, answers_if, limited_by_all, rest};
+use super::helpers::{CheckHelpers, Limited};
 use super::names::Name;
 use crate::Code;
 
@@ -12,7 +12,7 @@ use crate::Code;
 const MAX_BEFORE: usize = 50;
 
 /// What each arm of a `match` limits, and what is limited after all of it.
-pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Check<'a>> {
+pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Check<'a>> {
     let Kind::Match { on, arms } = code.kind() else {
         return Vec::new();
     };
@@ -28,6 +28,7 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<
     let mut found = Vec::new();
     // What all arms say that go on after the `match`.
     let mut after: Option<Vec<Limited>> = None;
+    let mut ways = Vec::new();
     for arm in arms.iter().map(|&arm| code.at(arm)) {
         let Kind::Arm {
             pattern,
@@ -37,18 +38,19 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<
         else {
             continue;
         };
-        let answers = answers_if(arm.at(guard.unwrap_or(pattern)), true, code, helpers);
+        let guard = guard.map(|guard| arm.at(guard));
+        let answers = answers_if(guard.unwrap_or(arm.at(pattern)), true, code, helpers);
         let answers = answers.into_iter().filter(|answer| !is_missing(answer));
         let is_own = |answer: &Answer| arm.range().contains(&arm.at(answer.question).range().start);
         let (own, mut answers): (Vec<Answer>, Vec<_>) = answers.partition(is_own);
         answers.truncate(MAX_BEFORE);
         answers.extend(own);
-        let here = limited_by_all(answers, code, helpers);
+        let here = limited_by_all(answers, on, helpers);
         let (pattern, body) = (arm.at(pattern), arm.at(body));
         let own = pattern.variable_uses().first().copied();
         let own = own.filter(|_| matches!(pattern.kind(), Kind::Binding { .. }));
         for limited in &here {
-            let part = Part::all_of(body);
+            let part = Region::all_of(body);
             let is_on = limited.field.is_empty() && Name::of(limited.number) == Name::of(on);
             let number = own.filter(|_| is_on).into_iter();
             for number in number.chain([limited.number]) {
@@ -56,10 +58,17 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<
                     number,
                     ..limited.clone()
                 };
-                found.push(Check { limited, part });
+                let ways = Vec::from_iter(guard);
+                found.push(Check {
+                    limited,
+                    part,
+                    ways,
+                });
             }
         }
         if !body.always_leaves() {
+            ways.extend(guard);
+            ways.push(body);
             after = Some(match after {
                 None => here,
                 Some(mut after) => {
@@ -71,7 +80,11 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<
     }
     let after = after.unwrap_or_default().into_iter();
     let part = rest(code);
-    found.extend(after.map(|limited| Check { limited, part }));
+    found.extend(after.map(|limited| Check {
+        limited,
+        part,
+        ways: ways.clone(),
+    }));
     found
 }
 

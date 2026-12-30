@@ -9,8 +9,10 @@ use crate::{Code, Kind, Type};
 enum Yes {
     /// This, such as an `Ok(true)` for a `Result<bool>`.
     Is(Says),
-    /// Maybe more, because what is in there can also say no, or nobody knows what it is.
+    /// Maybe more, because nobody knows what is in there.
     AtLeast(Says),
+    /// Nobody can say, because what is in there can also say no.
+    Unclear,
 }
 
 impl Yes {
@@ -18,10 +20,9 @@ impl Yes {
     fn of(code: Code, ty: &Type) -> Self {
         let mut good = 0;
         let mut ty = ty;
-        // The one of `anyhow` is called `anyhow::Result`.
-        while let (Some("Result" | "Option"), Some(inside)) =
-            (ty.name.rsplit("::").next(), ty.args.first())
-        {
+        // There also are `anyhow::Result` and `diesel::QueryResult`.
+        let has_good = |ty: &Type| ty.name.ends_with("Result") || ty.name.ends_with("Option");
+        while let Some(inside) = ty.args.first().filter(|_| has_good(ty)) {
             good += 1;
             ty = inside;
         }
@@ -31,9 +32,11 @@ impl Yes {
             is,
             ..Says::GOOD
         };
-        match is.is_some() || says.is_good() && ty.is_known() && !can_say_no(code, ty) {
-            true => Yes::Is(says),
-            false => Yes::AtLeast(says),
+        match is {
+            Some(_) => Yes::Is(says),
+            None if can_say_no(code, ty) => Yes::Unclear,
+            None if says.is_good() && ty.is_known() => Yes::Is(says),
+            None => Yes::AtLeast(says),
         }
     }
 }
@@ -57,7 +60,7 @@ pub(super) fn yes_of(function: Code) -> Option<Says> {
     let ty = function.result()?.type_of()?;
     match Yes::of(function, &ty) {
         Yes::Is(says) => Some(says),
-        Yes::AtLeast(_) => None,
+        Yes::AtLeast(_) | Yes::Unclear => None,
     }
 }
 
@@ -76,6 +79,7 @@ pub(super) fn is_a_yes(check: Code, says: Says) -> bool {
     match Yes::of(check, ty) {
         Yes::Is(yes) => says.good == yes.good && says.is == yes.is,
         Yes::AtLeast(yes) => says.good >= yes.good && is_enough(),
+        Yes::Unclear => false,
     }
 }
 

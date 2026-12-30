@@ -7,9 +7,10 @@ use zeroday_ast::Kind;
 
 use super::Maximum;
 use super::changes::{Changes, ChangesIn, Effect};
-use super::checks::{Check, checks, cut_to, limited_if};
-use super::helpers::{Helpers, Limited};
+use super::checks::{Check, checks, limited_if};
+use super::helpers::{CheckHelpers, Limited};
 use super::names::Name;
+use super::ranges::cut_to;
 use super::values::{is_fixed, is_positive, is_signed, is_value};
 use crate::Code;
 
@@ -27,7 +28,7 @@ pub(super) struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
-    pub fn of(function: Code<'a>, helpers: &Helpers<'a>, changes: &Changes<'a>) -> Self {
+    pub fn of(function: Code<'a>, helpers: &CheckHelpers<'a>, changes: &Changes<'a>) -> Self {
         helpers.start_function();
         let checks = own_code(function).flat_map(|code| checks(code, helpers));
         let checks: Vec<Check> = checks.take(MAX_USES).collect();
@@ -150,7 +151,7 @@ impl<'a> Checked<'a> {
 }
 
 /// What `wanted.filter(|&count| count <= MAX)` gives, if some code is that.
-fn filtered<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Maximum<'a>> {
+fn filtered<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Maximum<'a>> {
     let args = code.args();
     let &[closure] = &args[..] else {
         return Vec::new();
@@ -187,7 +188,7 @@ fn filtered<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Maximum<'a>> {
 }
 
 /// Where a check says nothing about a number any more, because of a change after it that can do
-/// harm. `None` if there are too many changes.
+/// harm. `None` if it never says anything, or if there are too many changes.
 fn end_of<'a>(
     check: &Check<'a>,
     name: &Name<'a>,
@@ -196,12 +197,21 @@ fn end_of<'a>(
 ) -> Option<usize> {
     let changes = changes.of(name, harmless);
     let changes: Vec<Code> = changes.take(MAX_CHANGES + 1).collect();
-    let start = check.limited.since.unwrap_or(check.part.start);
-    let places = changes
-        .iter()
-        .filter_map(|&change| starts_after(change, start));
-    let end = places.min().unwrap_or(check.part.end());
-    (changes.len() <= MAX_CHANGES).then(|| end.min(check.part.end()))
+    let first_after = |start| {
+        let places = changes.iter();
+        places
+            .filter_map(|&change| starts_after(change, start))
+            .min()
+    };
+    let between = &check.limited.between;
+    let is_in_a_way = |change: &Code| check.ways.iter().any(|way| way.contains(*change));
+    let is_changed = first_after(between.start).is_some_and(|place| place < between.end)
+        || changes.iter().any(is_in_a_way);
+    if is_changed || changes.len() > MAX_CHANGES {
+        return None;
+    }
+    let end = first_after(check.part.start).unwrap_or(check.part.end());
+    Some(end.min(check.part.end()))
 }
 
 /// Where a change counts from, if that is after `start`. In a loop, that is where the loop

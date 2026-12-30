@@ -291,6 +291,8 @@ fn the_answer_can_be_in_a_variable() {
             "let large = n > MAX; let bad = large || n == 0; if bad { return Err(E); } load(n);",
             "let ok = n <= MAX; ensure!(ok); load(n);",
             "let ok = (1..=MAX).contains(&n); if !ok { return Err(E); } load(n);",
+            "let large = n > MAX; if large { n = MAX; } load(n);",
+            "let ok = { n = other; true } && n <= MAX; if ok { load(n); }",
         ],
     );
     each(
@@ -304,10 +306,48 @@ fn the_answer_can_be_in_a_variable() {
             "let mut ok = n <= MAX; ok = a; if ok { load(n); }",
             "let ok = n <= MAX; let ok = a; if ok { load(n); }",
             "let ok = other <= MAX; if ok { load(n); }",
+            "let ok = n <= MAX && { n = other; true }; if ok { load(n); }",
         ],
     );
     let helper = "fn is_small(n: u64) -> bool { let ok = n <= MAX; ok }";
     each(0, helper, &["if is_small(n) { load(n); }"]);
+}
+
+/// The number is another one before the check decides anything, or on one of the ways after it.
+#[test]
+fn a_change_right_after_the_question() {
+    each(
+        0,
+        "",
+        &[
+            "if { n = other; true } && n <= MAX { load(n); }",
+            "if n <= MAX && { m = 5; true } { load(n); }",
+            "while n <= MAX { load(n); n += 1; }",
+            "match n { x if n <= MAX && { m = 5; true } => load(n), _ => n = 0 }",
+            "if n > MAX { n = 0; return Err(E); } load(n);",
+            "if n > MAX { return Err(E); } else { load(n); } load(n);",
+        ],
+    );
+    each(
+        1,
+        "",
+        &[
+            "if n <= MAX && { n = other; true } { load(n); }",
+            "if n > MAX || { n = other; a } { return Err(E); } load(n);",
+            "while n <= MAX && { n = other; true } { load(n); }",
+            "assert!(n <= MAX && { n = other; true }); load(n);",
+            "match n { x if n <= MAX => { n = other; } _ => return Err(E) } load(n);",
+            "match n { x if n <= MAX && { n = other; true } => load(n), _ => {} }",
+            "let ok = n <= MAX; match m { _ if { n = other; ok } => load(n), _ => {} }",
+            "if n <= MAX { n = other; } else { return Err(E); } load(n);",
+            "if n > MAX { return Err(E); } else { n = other; } load(n);",
+            "if n > MAX { n = MAX; } else { n = other; } load(n);",
+        ],
+    );
+    let page = "if p.size <= MAX && p.decode(data).is_ok() { load(p.size); }";
+    let code =
+        format!("fn f(p: &mut lib::Page, r: R, data: &[u8]) {{ p.size = r.read(); {page} }}");
+    finds(1, &code);
 }
 
 #[test]
@@ -383,6 +423,53 @@ fn a_number_that_can_be_too_large_for_its_type() {
     }
     let names = "fn f(r: R) { let names: Vec<u8> = r.read(); if names.len() + 4 > 100 { return; } load(names.len()); }";
     finds(0, names);
+}
+
+/// `n >> 32 == 0` is true for everything below 4 GB. More than 1 GB is no maximum.
+#[test]
+fn a_check_of_only_the_high_part() {
+    each(
+        0,
+        "",
+        &[
+            "if n / 1024 > MAX { return Err(E); } load(n);",
+            "if n / 1024 / 1024 > MAX { return Err(E); } load(n);",
+            "if n / 1024 / 1024 >= 1024 { return Err(E); } load(n);",
+            "let mb = n / (1024 * 1024); if mb > 100 { return Err(E); } load(n); load(mb);",
+            "if n >> 20 != 0 { return Err(E); } load(n);",
+            "if n >> 10 > MAX { return Err(E); } load(n);",
+            "if n - 5_000 > MAX { return Err(E); } load(n);",
+            // The high part itself is small.
+            "let gb = n >> 30; if gb > MAX { return Err(E); } load(gb);",
+            // Nobody knows how much this is, but it is not much more.
+            "if n / 1024 > lib::MAX { return Err(E); } load(n);",
+            "if n - 16 > lib::MAX { return Err(E); } load(n);",
+        ],
+    );
+    each(
+        1,
+        "const GB: u64 = 1 << 30;",
+        &[
+            "if n >> 32 != 0 { return Err(E); } load(n);",
+            "if n >> 40 > 0 { return Err(E); } load(n);",
+            "if n >> 200 > 0 { return Err(E); } load(n);",
+            "if n >> 30 > MAX { return Err(E); } load(n);",
+            "if (n >> 16) >> 16 != 0 { return Err(E); } load(n);",
+            "if n / GB > MAX { return Err(E); } load(n);",
+            "if n / 1024 / 1024 / 1024 > MAX { return Err(E); } load(n);",
+            "let gb = n / (1024 * 1024 * 1024); if gb > MAX { return Err(E); } load(n);",
+            "if n - 5_000_000_000 > MAX { return Err(E); } load(n);",
+            "match n >> 32 { 0 => load(n), _ => return Err(E) }",
+            // Nobody knows how much this is.
+            "if n / GB > lib::MAX { return Err(E); } load(n);",
+            "if n / lib::GB > MAX { return Err(E); } load(n);",
+            "if n >> lib::BITS > MAX { return Err(E); } load(n);",
+        ],
+    );
+    let helper = "fn is_small(n: u64) -> bool { n >> 32 == 0 }";
+    each(1, helper, &["if is_small(n) { load(n); }"]);
+    let helper = "fn is_small(n: u64) -> bool { n >> 10 == 0 }";
+    each(0, helper, &["if is_small(n) { load(n); }"]);
 }
 
 /// How much data there is does not say much about how many rows somebody can ask for.
@@ -719,12 +806,52 @@ fn a_method_that_can_change_it() {
         (1, "let _done = p.decode(data).await;"),
         (1, "if p.decode(data).is_err() { return Err(E); }"),
         (1, "if let Err(e) = p.decode(data) { return Err(e); }"),
+        (1, "if !p.decode(data).is_ok() { return Err(E); }"),
+        (1, "assert!(p.decode(data).is_ok());"),
+        (1, "assert!(matches!(p.decode(data), Ok(())));"),
+        (
+            1,
+            "match p.decode(data) { Ok(()) => {} Err(e) => return Err(e) }",
+        ),
+        (
+            1,
+            "match p.decode(data) { Err(E::Old) | Ok(_) => {} Err(e) => return Err(e) }",
+        ),
+        (1, "let Ok(()) = p.decode(data) else { return Err(E); };"),
+        (1, "let r = p.decode(data); r?;"),
+        (
+            1,
+            "let r = p.decode(data); debug!(\"{r:?}\"); if r.is_err() { return Err(E); }",
+        ),
+        (1, "drop(p.decode(data));"),
+        (1, "_ = p.decode(data);"),
+        (1, "p.decode(data).map(|_| ())?;"),
+        (1, "timeout(SECOND, p.decode(data)).await??;"),
+        (
+            1,
+            "if data.is_empty() { p.skip()? } else { p.decode(data)? }",
+        ),
+        (1, "match data { [] => {} _ => p.decode(data)? }"),
         // It looks as if they only look at it.
         (0, "let name = p.title();"),
         (0, "let name = p.title()?;"),
         (0, "log(p.title().unwrap());"),
         (0, "if p.is_old() { return Err(E); }"),
         (0, "if let Some(name) = p.title() { log(name); }"),
+        (0, "match p.title() { Some(name) => log(name), None => {} }"),
+        (0, "match p.kind() { Kind::Old => return Err(E), _ => {} }"),
+        (0, "if p.title().is_some() { return Err(E); }"),
+        (0, "if let Some(_) = p.title() { return Err(E); }"),
+        (
+            0,
+            "let name = p.title()?; if name.is_empty() { return Err(E); }",
+        ),
+        (0, "let name = p.title()?; debug!(\"{name}\");"),
+        (
+            0,
+            "let name = if data.is_empty() { p.title() } else { p.name() }; log(name);",
+        ),
+        (0, "log(p.title().map(|name| name.len()));"),
     ];
     let rows = [
         ("let mut p: lib::Page = r.read()?;", ""),
@@ -759,6 +886,15 @@ fn a_method_that_can_change_it() {
             );
         }
     }
+    // The call is the last thing in a function, and what that gives says if it is a value.
+    for (count, result) in [(1, "Result<(), E>"), (0, "Result<String, E>")] {
+        let code = format!(
+            "fn next(p: &mut lib::Page) -> {result} {{ p.part() }}
+             fn f(p: &mut lib::Page, r: R) -> Result<(), E> {{ p.size = r.read()?;
+                 if p.size > MAX {{ return Err(E); }} next(p)?; load(p.size); Ok(()) }}"
+        );
+        finds(count, &code);
+    }
     // A number stays the same if somebody gets a copy of it.
     let copy = "fn f(p: &mut lib::Page, r: R) -> Result<(), E> {
          p.size = r.read()?; let n = p.size; if n > MAX { return Err(E); } show(n); load(n); Ok(()) }";
@@ -768,101 +904,49 @@ fn a_method_that_can_change_it() {
 /// `rows[i].size` is only the same number as before if nothing changed `rows` or `i`.
 #[test]
 fn a_number_in_a_list() {
-    for (count, body) in [
-        (
-            0,
+    let finds_in_each = |count, bodies: &[&str]| {
+        for body in bodies {
+            let code = format!(
+                "pub struct Row {{ size: u64, from: u64, at: usize }}
+                 fn fill(rows: &mut Vec<Row>) {{ rows[0].size = 1 << 60; }}
+                 fn f(r: R, mut p: Row, mut i: usize) -> Result<(), E> {{
+                     let mut rows: Vec<Row> = r.read()?; {body} Ok(()) }}"
+            );
+            finds(count, &code);
+        }
+    };
+    finds_in_each(
+        0,
+        &[
             "if rows[0].size > MAX { return Err(E); } load(rows[0].size);",
-        ),
-        (
-            0,
             "for i in 0..9 { if rows[i].size > MAX { return Err(E); } load(rows[i].size); }",
-        ),
-        (
-            0,
             "if rows[i].size > MAX { return Err(E); } rows[i].from = 5; load(rows[i].size);",
-        ),
-        (
-            0,
             "if rows[p.at].size > MAX { return Err(E); } p.from = 5; load(rows[p.at].size);",
-        ),
-        (
-            0,
             "if rows.first().size > MAX { return Err(E); } load(rows.first().size);",
-        ),
-        (
-            1,
+        ],
+    );
+    finds_in_each(
+        1,
+        &[
             "if rows[0].size > MAX { return Err(E); } load(rows[1].size);",
-        ),
-        (
-            1,
             "if rows[i].size > MAX { return Err(E); } i += 1; load(rows[i].size);",
-        ),
-        (
-            1,
             "if rows[i].size > MAX { return Err(E); } let i = 1; load(rows[i].size);",
-        ),
-        (
-            1,
             "if rows[p.at].size > MAX { return Err(E); } p.at += 1; load(rows[p.at].size);",
-        ),
-        (
-            1,
             "if rows[at(i)].size > MAX { return Err(E); } load(rows[at(i)].size);",
-        ),
-        (
-            1,
             "for i in 0..3 { if rows[i].size > MAX { return Err(E); } } for i in 0..9 { load(rows[i].size); }",
-        ),
-        (
-            1,
             "if rows[0].size > MAX { return Err(E); } rows = r.read()?; load(rows[0].size);",
-        ),
-        (
-            1,
             "if rows[0].size > MAX { return Err(E); } let rows = r.read()?; load(rows[0].size);",
-        ),
-        (
-            1,
             "if rows[0].size > MAX { return Err(E); } rows.clear(); rows.push(r.read()?); load(rows[0].size);",
-        ),
-        (
-            1,
             "if rows[0].size > MAX { return Err(E); } rows[i].size = r.read()?; load(rows[0].size);",
-        ),
-        (
-            1,
             "if rows[0].size > MAX { return Err(E); } rows.iter_mut().max().size = 5; load(rows[0].size);",
-        ),
-        (
-            1,
             "if rows[0].size > MAX { return Err(E); } fill(&mut rows); load(rows[0].size);",
-        ),
-        (
-            1,
             "if (*rows)[0].size > MAX { return Err(E); } rows.push(r.read()?); load((*rows)[0].size);",
-        ),
-        (
-            1,
             "if rows.first().size > MAX { return Err(E); } rows.remove(0); load(rows.first().size);",
-        ),
-        // Each call gives another one.
-        (
-            1,
+            // Each call gives another one.
             "if r.read()?.size > MAX { return Err(E); } load(r.read()?.size);",
-        ),
-        (
-            1,
             "if r.recv() > MAX { return Err(E); } load(r.read()?.size);",
-        ),
-    ] {
-        let code = format!(
-            "pub struct Row {{ size: u64, from: u64, at: usize }}
-             fn fill(rows: &mut Vec<Row>) {{ rows[0].size = 1 << 60; }}
-             fn f(r: R, mut p: Row, mut i: usize) -> Result<(), E> {{
-                 let mut rows: Vec<Row> = r.read()?; {body} Ok(()) }}"
-        );
-        finds(count, &code);
-    }
+        ],
+    );
 }
 
 /// Another build does not have the check.
@@ -950,118 +1034,77 @@ fn a_number_below_zero() {
 
 #[test]
 fn a_filter_can_leave_out_what_is_too_large() {
-    for (count, body) in [
-        (0, "load(Some(n).filter(|&n| n <= 100).unwrap_or(20));"),
-        (
-            0,
+    let finds_in_each = |count, bodies: &[&str]| {
+        for body in bodies {
+            let code = format!(
+                "fn f(r: R, m: i64, a: bool) -> Result<(), E> {{
+                     let n: i64 = r.read()?; let all: Vec<u64> = r.read()?; {body} Ok(()) }}"
+            );
+            finds(count, &code);
+        }
+    };
+    finds_in_each(
+        0,
+        &[
+            "load(Some(n).filter(|&n| n <= 100).unwrap_or(20));",
             "let Some(n) = Some(n).filter(|n| *n <= 100) else { return Err(E); }; load(n);",
-        ),
-        (
-            0,
             "for one in all.into_iter().filter(|one| *one < 100) { load(one); }",
-        ),
-        (
-            0,
             "load(Some(n).filter(|n| (0..=100).contains(n)).unwrap_or(20) as usize);",
-        ),
-        (
-            0,
             "load(Some(n).filter(|&n| n > 0 && n <= 100).unwrap_or(20) as usize);",
-        ),
-        (1, "load(Some(n).filter(|&n| n >= 100).unwrap_or(20));"),
-        (1, "load(Some(n).filter(|&n| a || n <= 100).unwrap_or(20));"),
-        (1, "load(Some(n).filter(|&x| m <= 100).unwrap_or(20));"),
-        (1, "load(Some(n).filter(|&n| n <= 100).unwrap_or(n));"),
-        (
-            1,
+        ],
+    );
+    finds_in_each(
+        1,
+        &[
+            "load(Some(n).filter(|&n| n >= 100).unwrap_or(20));",
+            "load(Some(n).filter(|&n| a || n <= 100).unwrap_or(20));",
+            "load(Some(n).filter(|&x| m <= 100).unwrap_or(20));",
+            "load(Some(n).filter(|&n| n <= 100).unwrap_or(n));",
             "load(Some(n).filter(|&n| n <= 100).unwrap_or(20) as usize);",
-        ),
-        (
-            1,
             "for one in all.into_iter().filter(|one| one.size < 100) { load(one.from); }",
-        ),
-    ] {
-        let code = format!(
-            "fn f(r: R, m: i64, a: bool) -> Result<(), E> {{
-                 let n: i64 = r.read()?; let all: Vec<u64> = r.read()?; {body} Ok(()) }}"
-        );
-        finds(count, &code);
-    }
+        ],
+    );
 }
 
 /// It was not less than zero once, but that is over.
 #[test]
 fn a_number_that_gets_below_zero() {
     let page = "struct Page { size: i64 } impl Page { fn shrink(&mut self) { self.size -= 50; } }";
-    for (count, body) in [
-        (
-            0,
+    let finds_in_each = |count, bodies: &[&str]| {
+        for body in bodies {
+            let code = format!(
+                "{page} fn f(r: R) -> Result<(), E> {{ let mut n: i64 = r.read()?; {body} Ok(()) }}"
+            );
+            finds(count, &code);
+        }
+    };
+    finds_in_each(
+        0,
+        &[
             "if n < 0 || n > 100 { return Err(E); } n = 5; load(n as u64);",
-        ),
-        (
-            0,
             "if n < 0 || n > 100 { return Err(E); } let m = 5 + n; load(m as u64);",
-        ),
-        (
-            0,
             "if n < 0 || n > 100 { return Err(E); } load(n as u64); n -= 50;",
-        ),
-        (
-            0,
             "if n > 100 { return Err(E); } n -= 50; if n < 0 { return Err(E); } load(n as u64);",
-        ),
-        (
-            0,
             "if n < 0 || n > 100 { return Err(E); } n -= 50; load(n);",
-        ),
-        (0, "if n < 0 || n > 100 { return Err(E); } load(n - 50);"),
-        (
-            1,
+            "if n < 0 || n > 100 { return Err(E); } load(n - 50);",
+        ],
+    );
+    finds_in_each(
+        1,
+        &[
             "if n < 0 || n > 100 { return Err(E); } n -= 50; load(n as u64);",
-        ),
-        (
-            1,
             "if n < 0 || n > 100 { return Err(E); } load((n - 50) as u64);",
-        ),
-        (
-            1,
             "if n < 0 || n > 100 { return Err(E); } load((50 - n) as u64);",
-        ),
-        (1, "if n < 0 || n > 100 { return Err(E); } load(-n as u64);"),
-        (
-            1,
+            "if n < 0 || n > 100 { return Err(E); } load(-n as u64);",
             "if n < 0 || n > 100 { return Err(E); } load(n.wrapping_sub(50) as u64);",
-        ),
-        (
-            1,
             "if n < 0 || n > 100 { return Err(E); } let n = n - 50; load(n as u64);",
-        ),
-        (
-            1,
             "if n < 0 || n > 100 { return Err(E); } let mut m = 5; m -= n; load(m as u64);",
-        ),
-        (
-            1,
             "if n < 0 { return Err(E); } n = r.read()?; if n > 100 { return Err(E); } load(n as u64);",
-        ),
-        (
-            1,
             "if n < 0 { return Err(E); } n -= 1; if n > 100 { return Err(E); } load(n as u64);",
-        ),
-        (
-            1,
             "let all = n * 4; if all < 0 || all > 100 { return Err(E); } n -= 9; load(n as u64);",
-        ),
-        (
-            1,
             "let mut p = Page { size: n }; if p.size < 0 || p.size > 100 { return Err(E); } p.shrink(); load(p.size as u64);",
-        ),
-    ] {
-        let code = format!(
-            "{page} fn f(r: R) -> Result<(), E> {{ let mut n: i64 = r.read()?; {body} Ok(()) }}"
-        );
-        finds(count, &code);
-    }
+        ],
+    );
     // In a list, a smaller index is another number.
     let list = "fn f(r: R, mut i: usize) -> Result<(), E> { let rows: Vec<u64> = r.read()?;
          if rows[i].size > MAX { return Err(E); } i -= 1; load(rows[i].size); Ok(()) }";

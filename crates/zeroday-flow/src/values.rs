@@ -1,21 +1,41 @@
-//! What a variable or function gives, if there is only one answer.
+//! What a variable or function gives, as the only answer or as all of them.
 
-use zeroday_ast::{ExitKind, File, Kind, NodeId, Order, Place, Project, Tree, ends};
+use zeroday_ast::{ExitKind, File, Kind, NodeId, Order, Place, Project, Tree, VariableId, ends};
 
-/// What a variable got with `let`, if it never gets something else.
+/// What a variable got with `let`, if it never gets something else. `None` if that depends on the
+/// build, as [`values_of`] says.
 pub fn value_of(file: &File, path: NodeId) -> Option<NodeId> {
-    let variable = file.names.variable(path)?;
-    let tree = &file.tree;
-    let created = file.names.created_at(variable);
-    let Kind::Let { pattern, value, .. } = *tree.kind(tree.node(created).parent?) else {
-        return None;
+    match values_of(file, path)[..] {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// The same with one for each build, as after `#[cfg(unix)] let a = 1; #[cfg(windows)] let a = 2;`.
+/// Empty if it can also be something that we do not know.
+pub fn values_of(file: &File, path: NodeId) -> Vec<NodeId> {
+    let Some(variable) = file.names.variable(path) else {
+        return Vec::new();
     };
+    let tree = &file.tree;
     let changes = |&node: &NodeId| {
         let parent = tree.node(node).parent.map(|parent| tree.kind(parent));
         matches!(parent, Some(Kind::Assign { target, .. }) if *target == node)
     };
-    let is_simple = pattern == created && !file.names.uses_of(variable).iter().any(changes);
-    value.filter(|_| is_simple)
+    let all = file.names.each_version(variable).map(|one| {
+        let value = first_value(file, one)?;
+        (!file.names.uses_of(one).iter().any(changes)).then_some(value)
+    });
+    all.collect::<Option<_>>().unwrap_or_default()
+}
+
+/// What one version of a variable got with `let`, also if it gets something else later.
+pub fn first_value(file: &File, variable: VariableId) -> Option<NodeId> {
+    let created = file.names.created_at(variable);
+    match *file.tree.kind(file.tree.node(created).parent?) {
+        Kind::Let { pattern, value, .. } if pattern == created => value,
+        _ => None,
+    }
 }
 
 /// The only code that gives the result of a function, closure or `async` block, but for errors.

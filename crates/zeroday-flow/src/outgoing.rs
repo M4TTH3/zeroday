@@ -188,12 +188,15 @@ fn is_received(project: &Project, value: Place) -> bool {
         let is_it = |ty: &Type| !project.is_own(&ty.name) && library::is_of_a_server(&ty.name);
         ty.is_some_and(|ty| ty.with_target().any(is_it))
     };
-    let mut node = value.node;
+    let mut todo = vec![value.node];
     for _ in 0..MAX_STEPS {
+        let Some(node) = todo.pop() else {
+            return false;
+        };
         if is_of_a_server(node) {
             return true;
         }
-        node = match tree.kind(node) {
+        let from = match tree.kind(node) {
             Kind::Borrow { value, .. }
             | Kind::Field { of: value, .. }
             | Kind::Await { value }
@@ -202,37 +205,45 @@ fn is_received(project: &Project, value: Place) -> bool {
             | Kind::Cast { value, .. } => *value,
             Kind::MethodCall { receiver, .. } if !library::receives(last_name(node)) => *receiver,
             Kind::MethodCall { .. } => return true,
-            Kind::Call { .. } => return library::receives(last_name(node)),
+            Kind::Call { .. } if library::receives(last_name(node)) => return true,
             Kind::Path { .. } => {
-                let Some(variable) = file.names.variable(node) else {
-                    return false;
-                };
-                let binding = file.names.created_at(variable);
-                let from = tree.around(binding).find_map(|id| match tree.kind(id) {
-                    Kind::Let { value, .. } => Some(*value),
-                    Kind::LetCondition { value, .. } | Kind::For { over: value, .. } => {
-                        Some(Some(*value))
+                let last = file.names.variable(node).into_iter();
+                // It can be from somewhere else in each build.
+                for one in last.flat_map(|last| file.names.each_version(last)) {
+                    let binding = file.names.created_at(one);
+                    match (made_from(tree, binding), run_by(tree, binding)) {
+                        (Some(value), _) => todo.push(value),
+                        // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
+                        (None, Some((call, receiver))) if gives_parts(last_name(call)) => {
+                            todo.push(receiver);
+                        }
+                        // In `serve(|request| log(request.headers()))`, nobody wrote down
+                        // what `request` is.
+                        (None, Some(_)) if project.type_of(Place { node, ..value }).is_none() => {
+                            return true;
+                        }
+                        (None, _) => {}
                     }
-                    Kind::Match { on, .. } => Some(Some(*on)),
-                    Kind::Param { .. } => Some(None),
-                    _ => None,
-                });
-                match (from.flatten(), run_by(tree, binding)) {
-                    (Some(value), _) => value,
-                    // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
-                    (None, Some((call, receiver))) if gives_parts(last_name(call)) => receiver,
-                    // In `serve(|request| log(request.headers()))`, nobody wrote down
-                    // what `request` is.
-                    (None, Some(_)) => {
-                        return project.type_of(Place { node, ..value }).is_none();
-                    }
-                    (None, None) => return false,
                 }
+                continue;
             }
-            _ => return false,
+            _ => continue,
         };
+        todo.push(from);
     }
     false
+}
+
+/// The code that a variable gets its value from. `None` for an input.
+fn made_from(tree: &Tree, binding: NodeId) -> Option<NodeId> {
+    let from = tree.around(binding).find_map(|id| match tree.kind(id) {
+        Kind::Let { value, .. } => Some(*value),
+        Kind::LetCondition { value, .. } | Kind::For { over: value, .. } => Some(Some(*value)),
+        Kind::Match { on, .. } => Some(Some(*on)),
+        Kind::Param { .. } => Some(None),
+        _ => None,
+    });
+    from.flatten()
 }
 
 /// Whether a method such as `map` gives a part of its value to a closure.

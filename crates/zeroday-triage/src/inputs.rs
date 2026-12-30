@@ -268,9 +268,15 @@ fn is_used(project: &Project, code: Place, name: &str, is_method: bool) -> bool 
 /// Whether a variable is a parameter with a type such as `impl Fn(&str) -> bool`.
 pub fn holds_function(project: &Project, variable: Place) -> bool {
     let File { tree, names, .. } = project.file(variable.file);
-    let Some(created) = names.variable(variable.node).map(|id| names.created_at(id)) else {
+    let Some(last) = names.variable(variable.node) else {
         return false;
     };
+    let mut versions = names.each_version(last);
+    versions.any(|one| is_function_input(project, tree, names.created_at(one)))
+}
+
+/// Whether this creates such a parameter.
+fn is_function_input(project: &Project, tree: &Tree, created: NodeId) -> bool {
     let mut around = tree.around(created);
     let ty = around.find_map(|id| match tree.kind(id) {
         Kind::Param { ty, .. } => Some(*ty),

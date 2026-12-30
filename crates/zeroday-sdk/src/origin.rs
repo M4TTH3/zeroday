@@ -106,7 +106,7 @@ impl<'a> Code<'a> {
         let names = &self.source().names;
         let last = names.variable(self.place.node);
         let last = last.filter(|_| matches!(self.kind(), Kind::Path { .. }));
-        let all = std::iter::successors(last, |&one| names.otherwise(one));
+        let all = last.into_iter().flat_map(|last| names.each_version(last));
         let all = all.map(|one| self.at(names.created_at(one)).only_from());
         all.collect::<Option<_>>().unwrap_or_default()
     }

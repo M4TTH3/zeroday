@@ -11,7 +11,7 @@ const MAX_PARTS: usize = 100;
 const MAX_NUMBERS: usize = 20;
 
 /// More than this is no limit. It is 1 GB for bytes.
-const HUGE: u128 = 1 << 30;
+pub(crate) const HUGE: u128 = 1 << 30;
 
 /// The largest number of each type.
 const TYPES: &[(&str, u128)] = &[

@@ -820,8 +820,10 @@ impl<'a> RouterWalk<'a> {
             } => {
                 // After `#[cfg(a)] let app = ..`, it is also the `app` from before.
                 let target = file.names.variable(target);
-                let mut all = std::iter::successors(target, |&one| file.names.otherwise(one));
-                all.any(|one| one == variable)
+                target.is_some_and(|target| {
+                    let mut all = file.names.each_version(target);
+                    all.any(|one| one == variable)
+                })
             }
             _ => false,
         };

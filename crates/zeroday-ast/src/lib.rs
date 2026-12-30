@@ -49,7 +49,7 @@ pub use calls::{
 };
 pub use circles::{Circles, Use};
 pub use condition::{Ask, BuildCondition, Choice, ConditionId};
-pub use ends::{ExitKind, ends, macro_name};
+pub use ends::{ExitKind, ends, fits_end, macro_name};
 pub use format::{FormatPart, holes};
 pub use hidden::Hidden;
 pub use kind::{Kind, Literal};

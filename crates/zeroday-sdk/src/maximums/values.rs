@@ -35,8 +35,7 @@ pub(super) fn is_value(code: Code) -> bool {
 /// Whether a method can give something else each time, as `r.read_u32()` and `rows.next()` do.
 pub(super) fn gives_another(call: Code) -> bool {
     let reads = ["get_", "next", "read", "try_"];
-    let is_mutable = |param: Code| matches!(param.kind(), Kind::Param { mutable: true, .. });
-    let changes_it = |function: Code| function.params().into_iter().any(is_mutable);
+    let changes_it = |function: Code| function.params().into_iter().any(Code::is_mutable_input);
     can_change_by_name(call.name())
         || reads.iter().any(|start| call.name().starts_with(start))
         || call.sure_targets().into_iter().any(changes_it)

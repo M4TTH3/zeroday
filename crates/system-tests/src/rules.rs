@@ -271,6 +271,7 @@ impl Plugin for AsksWrongNames {
             call.is_call_to("crate::is_call_to"),
             call.is_allowed_by("crate::is_allowed_by"),
             function.reaches("crate::reaches"),
+            function.route_to("crate::route_to").is_some(),
         ];
         let found = [
             cx.calls("crate::calls"),

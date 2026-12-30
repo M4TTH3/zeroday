@@ -264,14 +264,6 @@ impl<'a> ProjectCx<'a> {
         circles.map(|uses| Route::of_uses(self.run, uses)).collect()
     }
 
-    pub(crate) fn sure_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        function.sure_callers()
-    }
-
-    pub(crate) fn possible_callers(self, function: Code<'a>) -> Vec<Code<'a>> {
-        function.possible_callers()
-    }
-
     /// Starts a [`Walk`] over the calls, to find out what a function ends up doing or how
     /// somebody gets to some code. For the name of one function, [`Code::reaches`] is
     /// shorter.

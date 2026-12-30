@@ -708,11 +708,27 @@ impl<'a> Code<'a> {
 
     /// Where a variable was created, which is a `Let`, `Param`, `For`, `Arm` or
     /// `LetCondition` in [`Code::kind`]. `None` if it is not a variable.
+    ///
+    /// With `#[cfg(unix)] let a = 1; #[cfg(windows)] let a = 2;` it is only the last one. So do not
+    /// use this alone to say that code is fine.
     pub fn created_by(self) -> Option<Code<'a>> {
+        let mut all = self.each_created_by().into_iter();
+        all.next()
+    }
+
+    /// The same with one for each build, from the last one to the first one. Empty if it is not a
+    /// variable.
+    pub(crate) fn each_created_by(self) -> Vec<Code<'a>> {
         let names = &self.source().names;
-        let binding = names.created_at(names.variable(self.place.node)?);
-        let mut around = self.at(binding).around();
-        around.find(|code| !matches!(code.kind(), Kind::Pattern { .. } | Kind::Named { .. }))
+        let last = names.variable(self.place.node).into_iter();
+        let all = last.flat_map(|last| names.each_version(last));
+        let is_part =
+            |code: &Code| matches!(code.kind(), Kind::Pattern { .. } | Kind::Named { .. });
+        let all = all.map(|one| {
+            let mut around = self.at(names.created_at(one)).around();
+            around.find(|code| !is_part(code))
+        });
+        all.flatten().collect()
     }
 }
 

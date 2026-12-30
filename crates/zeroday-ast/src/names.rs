@@ -371,7 +371,8 @@ impl Names {
         }
     }
 
-    /// The node that creates a variable.
+    /// The node that creates a variable. With `#[cfg(unix)] let a = 1; #[cfg(windows)] let a = 2;`
+    /// that is only the last one, and [`Names::each_version`] has the others.
     pub fn created_at(&self, variable: VariableId) -> NodeId {
         self.variables[variable.0 as usize]
     }
@@ -384,7 +385,7 @@ impl Names {
                 let Meaning::Variable(first) = meaning else {
                     continue;
                 };
-                let all = std::iter::successors(Some(*first), |&one| self.otherwise(one));
+                let all = self.each_version(*first);
                 all.for_each(|one| uses.entry(one).or_default().push(node));
             }
             uses.values_mut().for_each(|nodes| nodes.sort_unstable());
@@ -397,6 +398,13 @@ impl Names {
     /// first one.
     pub fn otherwise(&self, variable: VariableId) -> Option<VariableId> {
         self.otherwise.get(&variable).copied()
+    }
+
+    /// A variable, and all others that it can be in another build, from the last one to the first
+    /// one. For the `a` in `f(a)` after `let a = 1; #[cfg(unix)] let a = 2;`, these are two. Who
+    /// says that some code is fine because of what a variable is has to look at each of them.
+    pub fn each_version(&self, variable: VariableId) -> impl Iterator<Item = VariableId> + '_ {
+        std::iter::successors(Some(variable), |&one| self.otherwise(one))
     }
 
     /// Whether the name is only this short because of an import in the file.

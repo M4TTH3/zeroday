@@ -887,7 +887,7 @@ impl<'a> Follower<'a> {
         }
         self.change_inputs(fact, id, call, &came, given.stop, site);
         // This one asks by itself, so there is no `if` for the answer.
-        if is_macro && !site.checked.is_empty() && self.name_of(id) == "assert_eq" {
+        if is_macro && !site.checked.is_empty() && library::stops_unless_same(self.name_of(id)) {
             let same = call.args.iter().take(2);
             let same = same.flat_map(|&arg| self.paths_of_owners(fact, arg));
             let same: Vec<_> = same.collect();

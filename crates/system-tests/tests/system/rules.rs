@@ -108,6 +108,7 @@ fn a_question_about_nothing_is_a_problem() {
         "is_surely_named",
         "macros",
         "reaches",
+        "route_to",
         "uses_of",
     ]
     .map(|question| format!("{question}(\"crate::{question}\")"))

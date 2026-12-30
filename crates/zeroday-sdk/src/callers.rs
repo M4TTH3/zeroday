@@ -91,7 +91,7 @@ impl<'a> Code<'a> {
     ///
     /// If this is not a function, or if nothing can have this name.
     pub fn reaches(self, name: &str) -> bool {
-        self.route_to(name).is_some()
+        self.way_to("reaches", name).is_some()
     }
 
     /// The calls that lead from this function to something with this name. Works
@@ -101,8 +101,13 @@ impl<'a> Code<'a> {
     ///
     /// Like [`Code::reaches`].
     pub fn route_to(self, name: &str) -> Option<Route<'a>> {
+        self.way_to("route_to", name)
+    }
+
+    /// The same for the question that the rule asked, which is shown if nothing has the name.
+    fn way_to(self, question: &'static str, name: &str) -> Option<Route<'a>> {
         self.assert_function();
-        self.run.check_name("reaches", name);
+        self.run.check_name(question, name);
         let with_tests = self.run.includes_tests() || self.is_test();
         let project = self.project();
         let find = || {

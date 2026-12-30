@@ -7,8 +7,10 @@ mod checks;
 mod helpers;
 mod names;
 mod promises;
+mod ranges;
 mod signs;
 mod smaller;
+mod uses;
 mod values;
 
 use zeroday_ast::Place;
@@ -122,7 +124,8 @@ impl<'a> ProjectCx<'a> {
     /// - `wanted.filter(|&count| count <= MAX)`, for all that this gives
     /// - `&data[..count]`, which stops the program if there is less data
     ///
-    /// More than 1 GB, such as `u32::MAX`, is no maximum. It also does not know a maximum that
+    /// More than 1 GB, such as `u32::MAX`, is no maximum. That is also so for `count` after
+    /// `if count >> 32 != 0 { return; }` or `if count / GB > MAX { return; }`. It also does not know a maximum that
     /// the type has, as for a `u8`, or what is limited after a `match` where several arms go on
     /// and each has another range. A check with a `#[cfg(..)]` of its own only counts for the code
     /// in it.

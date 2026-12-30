@@ -5,11 +5,12 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Answer, Kind, Literal, NodeId, Order};
+use zeroday_ast::{Answer, Kind, NodeId, Order};
 
 use super::arms::checks_of_match;
-use super::helpers::{Helpers, Limited, Outcome};
+use super::helpers::{CheckHelpers, Limited, Outcome};
 use super::names::{Field, Name, start};
+use super::ranges::{in_range, is_at_most};
 use super::values::{is_signed, is_value};
 use crate::Code;
 
@@ -21,19 +22,22 @@ const MAX_PARTS: usize = 1000;
 #[derive(Debug)]
 pub(super) struct Check<'a> {
     pub limited: Limited<'a>,
-    pub part: Part<'a>,
+    pub part: Region<'a>,
+    /// What can run between the check and the part, as the `{ .. }` in
+    /// `if count <= MAX { .. } else { return; }`. After a change in there, nothing is limited.
+    pub ways: Vec<Code<'a>>,
 }
 
 /// Some code from one byte of the file on.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Part<'a> {
+pub(super) struct Region<'a> {
     pub code: Code<'a>,
     pub start: usize,
 }
 
-impl<'a> Part<'a> {
+impl<'a> Region<'a> {
     pub fn all_of(code: Code<'a>) -> Self {
-        Part {
+        Region {
             code,
             start: code.range().start,
         }
@@ -45,12 +49,17 @@ impl<'a> Part<'a> {
 }
 
 /// What some code limits.
-pub(super) fn checks<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Check<'a>> {
+pub(super) fn checks<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Check<'a>> {
     let mut all = Vec::new();
-    let mut add = |numbers: Vec<Limited<'a>>, part: Part<'a>| {
-        let numbers = numbers.into_iter();
-        all.extend(numbers.map(|limited| Check { limited, part }));
+    let mut add_after = |numbers: Vec<Limited<'a>>, part: Region<'a>, way: Option<Code<'a>>| {
+        let way = way.filter(|way| !way.always_leaves());
+        all.extend(numbers.into_iter().map(|limited| Check {
+            limited,
+            part,
+            ways: Vec::from_iter(way),
+        }));
     };
+    let mut add = |numbers, part| add_after(numbers, part, None);
     let limited_if = |condition, is_true| limited_if(condition, is_true, helpers);
     match *code.kind() {
         Kind::If {
@@ -60,24 +69,25 @@ pub(super) fn checks<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Check<'a>
         } => {
             let [condition, then] = [condition, then].map(|part| code.at(part));
             let otherwise = otherwise.map(|part| code.at(part));
-            add(limited_if(condition, true), Part::all_of(then));
+            let if_true = limited_if(condition, true);
+            add_after(if_true.clone(), Region::all_of(then), None);
             let mut others = limited_if(condition, false);
             if let Some(otherwise) = otherwise {
-                add(others.clone(), Part::all_of(otherwise));
+                add_after(others.clone(), Region::all_of(otherwise), None);
             }
             if !then.always_leaves() {
                 others.retain(|limited| cuts(then, limited));
             }
-            add(others, rest(code));
+            add_after(others, rest(code), otherwise);
             if otherwise.is_some_and(Code::always_leaves) {
-                add(limited_if(condition, true), rest(code));
+                add_after(if_true, rest(code), Some(then));
             }
         }
         Kind::While {
             condition, body, ..
         } => {
             let [condition, body] = [condition, body].map(|part| code.at(part));
-            add(limited_if(condition, true), Part::all_of(body));
+            add(limited_if(condition, true), Region::all_of(body));
             // After a `break`, nobody knows what the condition said.
             let is_break = |part: Code| matches!(part.kind(), Kind::Break { .. });
             if !body.inside().any(is_break) {
@@ -132,18 +142,20 @@ pub(super) fn checks<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Check<'a>
 pub(super) fn limited_if<'a>(
     condition: Code<'a>,
     is_true: bool,
-    helpers: &Helpers<'a>,
+    helpers: &CheckHelpers<'a>,
 ) -> Vec<Limited<'a>> {
-    limited_by_all(
-        answers_if(condition, is_true, condition, helpers),
-        condition,
-        helpers,
-    )
+    let answers = answers_if(condition, is_true, condition, helpers);
+    limited_by_all(answers, condition, helpers)
 }
 
 /// The questions in `inside` that already have an answer if some code is `true`, or if it is
 /// `false`. For a pattern, that is whether it fits.
-pub(super) fn answers_if(code: Code, is: bool, inside: Code, helpers: &Helpers) -> Vec<Answer> {
+pub(super) fn answers_if(
+    code: Code,
+    is: bool,
+    inside: Code,
+    helpers: &CheckHelpers,
+) -> Vec<Answer> {
     let has_parts = match *code.kind() {
         Kind::Binary { op, .. } => matches!(code.text_of(op), "&&" | "||"),
         Kind::Unary { .. } | Kind::Macro { .. } => true,
@@ -160,44 +172,47 @@ pub(super) fn answers_if(code: Code, is: bool, inside: Code, helpers: &Helpers) 
     answers
 }
 
-/// What some answers say about numbers. They are all about code in the file of `code`.
+/// What some answers say about numbers, once `decided` has run. They can also be about code
+/// before that, but not in another file.
 pub(super) fn limited_by_all<'a>(
     answers: Vec<Answer>,
-    code: Code<'a>,
-    helpers: &Helpers<'a>,
+    decided: Code<'a>,
+    helpers: &CheckHelpers<'a>,
 ) -> Vec<Limited<'a>> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let mut todo: Vec<_> = answers.into_iter().map(|answer| (answer, None)).collect();
-    while let Some((answer, since)) = todo.pop()
+    let mut todo = answers;
+    while let Some(answer) = todo.pop()
         && seen.len() < MAX_PARTS
     {
         if !seen.insert(answer) {
             continue;
         }
-        let question = code.at(answer.question);
+        let question = decided.at(answer.question);
         let limited = limited_by(question, answer.is, helpers).into_iter();
-        found.extend(limited.map(|limited| Limited {
-            number: value_of_arm(question, limited.number).unwrap_or(limited.number),
-            since: since.or(limited.since),
-            ..limited
+        found.extend(limited.map(|limited| {
+            let since = match limited.between.is_empty() {
+                true => question.range().end,
+                false => limited.between.start,
+            };
+            Limited {
+                number: value_of_arm(question, limited.number).unwrap_or(limited.number),
+                between: since..decided.range().end,
+                ..limited
+            }
         }));
         let new = match question.kind() {
             // `let is_small = count <= MAX; if is_small { .. }`
-            Kind::Path { .. } => question.always_made_from().map(|from| {
-                let since = Some(from.range().end);
-                (from, answer.is, since)
-            }),
+            Kind::Path { .. } => question.always_made_from().map(|from| (from, answer.is)),
             // `match count > MAX { true => return, .. }`
             _ => asked_by(question).and_then(|(pattern, on)| match pattern.text() {
-                "true" => Some((on, answer.is, since)),
-                "false" => Some((on, !answer.is, since)),
+                "true" => Some((on, answer.is)),
+                "false" => Some((on, !answer.is)),
                 _ => None,
             }),
         };
-        if let Some((from, is, since)) = new {
-            let answers = answers_if(from, is, from, helpers).into_iter();
-            todo.extend(answers.map(|answer| (answer, since)));
+        if let Some((from, is)) = new {
+            todo.extend(answers_if(from, is, from, helpers));
         }
     }
     found
@@ -239,7 +254,7 @@ fn value_of_arm<'a>(question: Code<'a>, code: Code<'a>) -> Option<Code<'a>> {
 }
 
 /// What the answer to one question says about numbers.
-fn limited_by<'a>(question: Code<'a>, is: bool, helpers: &Helpers<'a>) -> Vec<Limited<'a>> {
+fn limited_by<'a>(question: Code<'a>, is: bool, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> {
     if let Some((pattern, on)) = asked_by(question) {
         let mut found = Vec::new();
         if is {
@@ -317,59 +332,6 @@ fn fits_always(pattern: Code) -> bool {
     }
 }
 
-/// What `1..=100`, `n @ 1..=100` or `0 | 5..=100` says about a value.
-fn in_range<'a>(pattern: Code<'a>, on: Code<'a>) -> Vec<Limited<'a>> {
-    let Some((min, max)) = ends_of(pattern) else {
-        return Vec::new();
-    };
-    let min = min.map(|min| compared(pattern, min, Some(on)));
-    let max = compared(pattern, on, Some(max));
-    min.into_iter().chain([max]).collect()
-}
-
-/// The smallest and the largest number that fits to a pattern. `None` if nobody knows the largest
-/// one.
-fn ends_of(pattern: Code<'_>) -> Option<(Option<Code<'_>>, Code<'_>)> {
-    let mut found: Option<(Option<Code>, Code)> = None;
-    let mut todo = vec![pattern];
-    while let Some(part) = todo.pop() {
-        let (min, max) = match part.kind() {
-            Kind::Binding {
-                inner: Some(inner), ..
-            } => {
-                todo.push(part.at(*inner));
-                continue;
-            }
-            Kind::AnyOf { options } => {
-                todo.extend(options.iter().map(|&option| part.at(option)));
-                continue;
-            }
-            Kind::Literal(Literal::Number) => (Some(part), part),
-            _ => {
-                let (min, max) = part.range_ends()?;
-                (min, max?)
-            }
-        };
-        found = Some(match found {
-            None => (min, max),
-            Some((least, most)) => {
-                let least = least.zip(min).and_then(|(a, b)| in_order(a, b));
-                (least.map(|[least, _]| least), in_order(most, max)?[1])
-            }
-        });
-    }
-    found
-}
-
-/// Two numbers with the larger one at the end, if we know which one that is.
-fn in_order<'a>(a: Code<'a>, b: Code<'a>) -> Option<[Code<'a>; 2]> {
-    match (is_at_most(a, b), is_at_most(b, a)) {
-        (true, _) => Some([a, b]),
-        (_, true) => Some([b, a]),
-        _ => None,
-    }
-}
-
 pub(super) fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limited<'a> {
     Limited {
         number,
@@ -378,13 +340,13 @@ pub(super) fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a
         check,
         is_sure: true,
         is_signed: is_value(number) && is_signed(number),
-        since: None,
+        between: 0..0,
     }
 }
 
 /// Where the code runs that comes after this one, but only as long as this one always ran
 /// before it.
-pub(super) fn rest(code: Code) -> Part {
+pub(super) fn rest(code: Code) -> Region {
     let start = code.range().end;
     let mut last = code;
     for next in code.around() {
@@ -394,7 +356,7 @@ pub(super) fn rest(code: Code) -> Part {
         }
         let is_last = |node: NodeId| next.at(node) == last;
         match *next.kind() {
-            Kind::Block { .. } => return Part { code: next, start },
+            Kind::Block { .. } => return Region { code: next, start },
             Kind::If {
                 otherwise: Some(otherwise),
                 ..
@@ -409,7 +371,7 @@ pub(super) fn rest(code: Code) -> Part {
             _ => last = next,
         }
     }
-    Part { code: last, start }
+    Region { code: last, start }
 }
 
 /// Whether some code ends with something like `count = MAX`, so that the number is fine after it
@@ -444,42 +406,4 @@ fn cuts(code: Code, limited: &Limited) -> bool {
         }
     }
     false
-}
-
-/// Whether we know that a number is not larger than another one.
-fn is_at_most(number: Code, other: Code) -> bool {
-    let numbers = |code: Code| {
-        code.possible_numbers()
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-    };
-    let is_smaller = || {
-        let largest = numbers(number)?.into_iter().max()?;
-        let smallest = numbers(other)?.into_iter().min()?;
-        Some(largest <= smallest)
-    };
-    number.text() == other.text() || is_smaller() == Some(true)
-}
-
-/// What `count.min(MAX)` cannot be larger than, if some code is that. These are both of its
-/// parts.
-pub(super) fn cut_to(code: Code) -> Option<Vec<Code>> {
-    let args = code.args();
-    let by = match (code.kind(), code.name(), &args[..]) {
-        (Kind::MethodCall { .. }, "min", &[max])
-        | (Kind::MethodCall { .. }, "clamp", &[_, max]) => {
-            vec![code.receiver()?, max]
-        }
-        (Kind::Call { .. }, "min", &[a, b]) => vec![a, b],
-        (&Kind::Binary { op, left, right }, ..) => {
-            let [left, right] = [left, right].map(|side| code.at(side));
-            match code.text_of(op) {
-                "%" => vec![left, right],
-                "&" if matches!(right.kind(), Kind::Literal(_)) => vec![left, right],
-                _ => return None,
-            }
-        }
-        _ => return None,
-    };
-    code.sure_targets().is_empty().then_some(by)
 }

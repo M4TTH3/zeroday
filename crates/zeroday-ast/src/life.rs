@@ -451,8 +451,10 @@ impl Life<'_> {
         let Some(variable) = self.file.names.variable(target) else {
             return self.until(self.root);
         };
-        let created = self.file.names.created_at(variable);
-        let mut around = self.tree.around(created);
+        // In another build, it can be one from further outside, which lives longer.
+        let names = &self.file.names;
+        let variable = names.each_version(variable).last().unwrap_or(variable);
+        let mut around = self.tree.around(names.created_at(variable));
         let block = around.find(|&id| matches!(self.tree.kind(id), Kind::Block { .. }));
         let mut stay = self.until(block.unwrap_or(self.root));
         self.follow(&mut stay, variable);

@@ -5,7 +5,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type, fits_end};
 
 use crate::graph::{Action, Graph, Value, Var};
 use crate::library::{self, Effect};
@@ -277,10 +277,4 @@ impl<'a> Origins<'a> {
         }
         all
     }
-}
-
-/// Whether a full name ends with another one.
-pub fn fits_end(full: &str, end: &str) -> bool {
-    let before = full.strip_suffix(end);
-    before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
 }

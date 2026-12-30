@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type, macro_name};
+use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type, fits_end, macro_name};
 
 use crate::fields::{Fields, Path};
 use crate::fixed;
@@ -13,7 +13,7 @@ use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
 use crate::letters::{Filter, Letters};
 use crate::library::{self, Effect, SINKS};
-use crate::origins::{MadeBy, MadeFrom, Origins, Through, fits_end};
+use crate::origins::{MadeBy, MadeFrom, Origins, Through};
 use crate::outgoing::{self, Outgoing};
 use crate::route::Trail;
 use crate::shared::SharedTypes;
@@ -1616,12 +1616,9 @@ impl<'a> Sites<'a> {
             let Kind::Function { params, .. } = tree.kind(function.node) else {
                 continue;
             };
-            for (number, &param) in params.iter().enumerate() {
-                if library::is_state(tree, param) {
-                    let param = Place {
-                        node: param,
-                        ..*function
-                    };
+            for (number, &node) in params.iter().enumerate() {
+                let param = Place { node, ..*function };
+                if library::is_state(self.project, param) {
                     let is_all = library::gets_all_of_state(self.project, state, param);
                     *found.entry(number).or_insert(true) &= is_all;
                 }

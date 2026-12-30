@@ -94,8 +94,9 @@ fn has_the_same(project: &Project, from: Place, first: Place, second: Place) -> 
         .collect::<HashSet<_>>()
     };
     let is_made_there = |variable| {
-        let made = file.names.created_at(variable);
-        from.file == first.file && tree.inside(from.node).any(|id| id == made)
+        let versions = file.names.each_version(variable);
+        let made: Vec<_> = versions.map(|one| file.names.created_at(one)).collect();
+        from.file == first.file && tree.inside(from.node).any(|id| made.contains(&id))
     };
     let (first_parts, second_parts) = (parts(first), parts(second));
     let mut others = second_parts.difference(&first_parts);

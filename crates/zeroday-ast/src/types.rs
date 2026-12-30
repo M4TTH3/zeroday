@@ -572,8 +572,7 @@ impl<'a> Search<'a> {
             return self.global(place);
         };
         let ty = self.variable(place, variable)?;
-        let mut others =
-            std::iter::successors(Some(variable), |&variable| names.otherwise(variable));
+        let mut others = names.each_version(variable);
         let is_same = |other| self.variable(place, other).as_ref() == Some(&ty);
         others.all(is_same).then_some(ty)
     }

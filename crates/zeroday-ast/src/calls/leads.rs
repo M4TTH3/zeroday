@@ -131,12 +131,15 @@ impl Leads {
 fn closures_named_in(project: &Project, code: Place) -> Vec<(Place, Place)> {
     let file = project.file(code.file);
     let tree = &file.tree;
-    let names = tree.inside(code.node).filter_map(|node| {
-        let variable = file.names.variable(node)?;
-        let created = file.names.created_at(variable);
-        if !matches!(tree.kind(node), Kind::Path { .. }) {
-            return None;
-        }
+    let paths = tree.inside(code.node);
+    let paths = paths.filter(|&node| matches!(tree.kind(node), Kind::Path { .. }));
+    // It can be another one in each build.
+    let each = paths.flat_map(|node| {
+        let variables = file.names.variable(node).into_iter();
+        let variables = variables.flat_map(|variable| file.names.each_version(variable));
+        variables.map(move |variable| (node, file.names.created_at(variable)))
+    });
+    let names = each.filter_map(|(node, created)| {
         let Kind::Let { value, .. } = tree.kind(tree.node(created).parent?) else {
             return None;
         };

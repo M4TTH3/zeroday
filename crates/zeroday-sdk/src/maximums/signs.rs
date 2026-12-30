@@ -222,9 +222,9 @@ fn next<'a>(reads: &Reads<'a>, code: Code<'a>) -> Next<'a> {
             _ => Next::Goes(start(parent.at(target)).variable_uses()),
         },
         Kind::Return { .. } => parent.function().map_or(Next::Ends, |function| {
-            Next::Goes(reads.cx.possible_callers(function))
+            Next::Goes(function.possible_callers())
         }),
-        Kind::Function { .. } => Next::Goes(reads.cx.possible_callers(parent)),
+        Kind::Function { .. } => Next::Goes(parent.possible_callers()),
         Kind::Call { .. } | Kind::MethodCall { .. } => next_after_call(code, parent),
         // `limit.map(|limit| limit.min(100))`
         Kind::Closure { .. } => match parent.parent() {

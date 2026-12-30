@@ -110,14 +110,20 @@ fn cannot_be(value: Code, says: Says) -> bool {
                 value = value.args()[0];
                 says = says.inside();
             }
-            _ => return value.always_leaves(),
+            _ => return gives_nothing(value),
         }
     }
     match value.text() {
         "true" => says.is == Some(false),
         "false" => says.is == Some(true),
-        _ => value.always_leaves(),
+        _ => gives_nothing(value),
     }
+}
+
+/// Whether this never gets to its end, as in `{ return x; }`. The last value of a function does,
+/// although nothing comes after it.
+fn gives_nothing(value: Code) -> bool {
+    value.always_leaves() && value.exits_without(|_| false).is_empty()
 }
 
 /// What has to hold on each way out of a function or closure that says something.
@@ -288,8 +294,14 @@ fn call_needs<'a>(call: Code<'a>, says: Says, helpers: &Helpers) -> Needs<'a> {
         }
         // `check(x).map_or(false, |yes| yes)`
         ("map_or" | "map_or_else", _) => {
-            let other = args.first().map(|other| other.body().unwrap_or(*other));
-            match other.is_some_and(|other| cannot_be(other, says)) {
+            let is_never_so = |other: Code<'a>| match each_way_out(other, says) {
+                Needs::All(ways) if matches!(other.kind(), Kind::Closure { .. }) => {
+                    let mut ways = ways.into_iter();
+                    ways.all(|way| matches!(way, Goal::Exit(value, _) if cannot_be(value, says)))
+                }
+                _ => cannot_be(other, says),
+            };
+            match args.first().is_some_and(|&other| is_never_so(other)) {
                 true => any_of([Some(good), given(1, says)]),
                 false => Needs::NEVER,
             }

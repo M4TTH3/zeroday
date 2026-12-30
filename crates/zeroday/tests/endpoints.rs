@@ -212,7 +212,9 @@ fn layers_with_a_login() {
              macro_rules! open {{ ($r:ident, $n:ident) => {{ if is_open(&$r) {{ return $n.run($r).await; }} }} }} macro_rules! say {{ ($r:ident) => {{ log(&$r) }} }}
              fn made() -> Auth {{ Auth::new() }} fn both() -> Stack {{ Stack::new(from_fn(auth), Auth) }}
              async fn main() {{ let kept = Auth::new(); let layer = from_fn(auth);
-             let guard = from_fn(|r: Request, n: Next| async move {{ match r.uri().path() {{ \"/a\" => return n.run(r).await, _ => {{}} }} auth(r, n).await }}); axum::serve(l, Router::new().route(\"/\", post(save)){layer}).await; }}"
+             #[cfg(debug_assertions)] let by_build = from_fn(log); #[cfg(not(debug_assertions))] let by_build = from_fn(auth);
+             let in_release = from_fn(log); #[cfg(not(debug_assertions))] let in_release = from_fn(auth);
+             let guard = from_fn(|r: Request, n: Next| async move {{ match r.uri().path() {{ \"/a\" => return n.run(r).await, _ => {{}} }} auth(r, n).await }}); let app = Router::new().route(\"/\", post(save)){layer}; axum::serve(l, app).await; }}"
         );
         let is_behind = |cx: &ProjectCx| {
             let endpoint = cx.endpoints()[0];
@@ -265,6 +267,11 @@ fn layers_with_a_login() {
         ".layer(from_fn(|r: Request, n: Next| async move { 'a: { if ok(&r) { break 'a n.run(r).await; } auth(r, n).await } }))",
         ".layer(from_fn(|r: Request, n: Next| { if ok(&r) { return n.run(r); } auth(r, n) }))",
         ".layer(guard)",
+        // One build does not have it.
+        ".layer(by_build)",
+        ".layer(in_release)",
+        ".layer(ServiceBuilder::new().layer(in_release.clone()))",
+        "; #[cfg(unix)] let app = app.layer(from_fn(auth)); let app = app",
         ".layer(from_fn(|r: Request, n: Next| async move { open!(r, n); auth(r, n).await }))",
         // Not always.
         ".layer(lib::Unless::new(\"/x\", from_fn(auth)))",

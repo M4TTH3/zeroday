@@ -1,7 +1,5 @@
 //! What is known about values where some code runs.
 
-use zeroday_ast::VariableId;
-
 use super::goal::{Goal, Needs, Says};
 use crate::order::Condition;
 use crate::{Code, Kind};
@@ -112,8 +110,8 @@ fn is_any_error(pattern: Code) -> bool {
 /// What a variable was made from. If there is one for each system, all of them have to do.
 pub(super) fn about_variable(variable: Code, says: Says) -> Needs {
     let names = &variable.source().names;
-    let last: Option<VariableId> = names.variable(variable.place.node);
-    let all = std::iter::successors(last, |&one| names.otherwise(one));
+    let last = names.variable(variable.place.node).into_iter();
+    let all = last.flat_map(|last| names.each_version(last));
     let all = all.map(|one| made_from(variable.at(names.created_at(one)), says));
     match all.collect::<Option<Vec<_>>>() {
         Some(all) if !all.is_empty() => Needs::All(all),

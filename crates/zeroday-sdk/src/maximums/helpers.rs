@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use zeroday_ast::{Gives, Kind, gives};
 
@@ -29,9 +30,9 @@ pub(super) struct Limited<'a> {
     pub is_sure: bool,
     /// Whether it has a sign, as far as we know.
     pub is_signed: bool,
-    /// Where the number was compared, if that was in `let is_small = count <= MAX;`. It can be
-    /// another one before somebody asks for `is_small`.
-    pub since: Option<usize>,
+    /// What runs between the comparison and what it decides, as the `count = 9` does in
+    /// `if count <= MAX && { count = 9; true }`. After a change in there, nothing is limited.
+    pub between: Range<usize>,
 }
 
 impl<'a> Limited<'a> {
@@ -39,7 +40,7 @@ impl<'a> Limited<'a> {
     /// they can be.
     pub fn names(&self) -> HashMap<Name<'a>, bool> {
         let mut names = match &self.field[..] {
-            [] => smaller_names(self.number),
+            [] => smaller_names(self.number, self.by),
             field => HashMap::from([(
                 Name::of(self.number.without_casts()).with_field(field),
                 true,
@@ -110,7 +111,7 @@ pub(super) enum By<'a> {
 
 /// All functions that check a number for somebody else.
 #[derive(Default)]
-pub(super) struct Helpers<'a> {
+pub(super) struct CheckHelpers<'a> {
     promises: HashMap<Code<'a>, Vec<Promise<'a>>>,
     /// The calls that go to one of them, and to nothing else.
     calls: HashMap<Code<'a>, Code<'a>>,
@@ -118,7 +119,7 @@ pub(super) struct Helpers<'a> {
     questions: Cell<usize>,
 }
 
-impl<'a> Helpers<'a> {
+impl<'a> CheckHelpers<'a> {
     pub fn add(&mut self, function: Code<'a>, promises: Vec<Promise<'a>>, calls: &[Code<'a>]) {
         self.promises.insert(function, promises);
         self.calls
@@ -142,6 +143,7 @@ impl<'a> Helpers<'a> {
 
     /// The numbers that are limited after some code had this outcome.
     pub fn limited_after(&self, code: Code<'a>, outcome: Outcome) -> Vec<Limited<'a>> {
+        let end = code.range().end;
         let (call, since) = match outcome {
             Outcome::Any => (code, None),
             Outcome::Good => with_same_answer(code),
@@ -179,7 +181,7 @@ impl<'a> Helpers<'a> {
                 check: call,
                 is_sure: promise.is_sure,
                 is_signed: promise.is_signed,
-                since,
+                between: since.unwrap_or(end)..end,
             })
         });
         limited.collect()
@@ -217,7 +219,7 @@ fn with_same_answer(mut code: Code) -> (Code, Option<usize>) {
                 code.at(receiver)
             }
             Kind::Path { .. } => {
-                let Some(value) = only_value(code) else {
+                let Some(value) = code.only_value() else {
                     return (code, since);
                 };
                 since = Some(value.range().end);
@@ -226,14 +228,4 @@ fn with_same_answer(mut code: Code) -> (Code, Option<usize>) {
             _ => return (code, since),
         }
     }
-}
-
-/// The `check(x)` of a variable such as `let checked = check(x);`, but not of `let Some(a) = b;`.
-fn only_value(variable: Code) -> Option<Code> {
-    let created_by = variable.created_by()?;
-    let Kind::Let { pattern, .. } = *created_by.kind() else {
-        return None;
-    };
-    let is_all = matches!(created_by.at(pattern).kind(), Kind::Binding { .. });
-    variable.always_made_from().filter(|_| is_all)
 }

@@ -194,9 +194,7 @@ fn values_of(code: Code<'_>) -> Option<Vec<Code<'_>>> {
 /// What to do for one part of a tuple.
 fn read_part(code: Code<'_>, number: usize) -> Vec<Job<'_>> {
     if let Some(values) = values_of(code) {
-        let count = values.len();
-        let parts = values.into_iter().map(|value| Job::Part(value, number));
-        return parts.chain([Job::AnyOf(count)]).collect();
+        return part_of_any(values, number);
     }
     let value = match *code.kind() {
         Kind::List { ref items } if code.text().starts_with('(') => {
@@ -205,10 +203,23 @@ fn read_part(code: Code<'_>, number: usize) -> Vec<Job<'_>> {
         }
         Kind::OrReturn { value } | Kind::Await { value } => Some(code.at(value)),
         Kind::Call { .. } if code.is_for_good() == Some(true) => code.arg(0),
-        Kind::Path { .. } => code.created_by().and_then(variable::only_value),
+        // It can be another one in each build.
+        Kind::Path { .. } => {
+            let all = code.each_created_by().into_iter().map(variable::only_value);
+            return match all.collect::<Option<Vec<_>>>() {
+                Some(all) if !all.is_empty() => part_of_any(all, number),
+                _ => unknown(),
+            };
+        }
         _ => None,
     };
     value.map_or_else(unknown, |value| vec![Job::Part(value, number)])
+}
+
+fn part_of_any(values: Vec<Code<'_>>, number: usize) -> Vec<Job<'_>> {
+    let count = values.len();
+    let parts = values.into_iter().map(|value| Job::Part(value, number));
+    parts.chain([Job::AnyOf(count)]).collect()
 }
 
 /// Whether `left + right` is a text, and not a number.

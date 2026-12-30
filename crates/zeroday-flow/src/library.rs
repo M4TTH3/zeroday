@@ -7,9 +7,7 @@
 
 use std::cell::Cell;
 
-use zeroday_ast::{
-    File, Gives, Kind, LIST, NodeId, Place, Project, TUPLE, Tree, Type, UNKNOWN_ERROR,
-};
+use zeroday_ast::{File, Gives, Kind, LIST, NodeId, Place, Project, TUPLE, Type, UNKNOWN_ERROR};
 
 /// What comes out of a function.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -651,6 +649,12 @@ pub fn says_the_same(method: &str) -> Option<bool> {
         ("err" | "is_err" | "is_none", _) => Some(false),
         _ => None,
     }
+}
+
+/// Whether nothing goes on after a macro if its first two inputs are not the same. The one for
+/// `debug` does nothing in a release build.
+pub fn stops_unless_same(name: &str) -> bool {
+    name == "assert_eq"
 }
 
 /// Whether a method only says something about a value, such as how long it is, and does not
@@ -3192,49 +3196,18 @@ pub fn gives_state(names: &[String]) -> bool {
 }
 
 /// Whether an input can have the state of the server, as in `State(app): State<App>`. The
-/// request has nothing of it. If there is no type, we do not know. It can also be another name
-/// for it, as in `type St = State<App>`, but we only see those of the same file.
-pub fn is_state(tree: &Tree, param: NodeId) -> bool {
-    /// An alias of an alias of an alias is rare.
-    const MAX: usize = 5;
-
-    let Kind::Param { ty: Some(ty), .. } = *tree.kind(param) else {
+/// request has nothing of it. If there is no type, we do not know.
+pub fn is_state(project: &Project, param: Place) -> bool {
+    let tree = &project.file(param.file).tree;
+    let Kind::Param { ty: Some(ty), .. } = *tree.kind(param.node) else {
         return true;
     };
-    let Some(name) = tree.kind(ty).name() else {
-        return true;
-    };
-    let mut name = tree.text(name);
-    for _ in 0..MAX {
-        if name == "State" {
-            return true;
-        }
-        match tree
-            .around(param)
-            .find_map(|item| alias_in(tree, item, name))
-        {
-            Some(other) => name = other,
-            None => return false,
-        }
+    let written = tree.kind(ty).name().map(|name| tree.text(name));
+    // The type is also known after `type St = State<App>`.
+    match project.outer_type_of(param) {
+        Some(ty) => ty.name.rsplit("::").next() == Some("State"),
+        None => written.is_none_or(|name| name == "State"),
     }
-    true
-}
-
-/// What a name stands for, if a `type St = State<App>` or `use axum::extract::State as St` is
-/// right in this module or function.
-fn alias_in<'a>(tree: &'a Tree, item: NodeId, name: &str) -> Option<&'a str> {
-    let mut found = None;
-    tree.each_child(item, &mut |child| {
-        let (own, other) = match tree.kind(child) {
-            Kind::TypeAlias { name, ty } => (Some(*name), tree.kind(*ty).name()),
-            Kind::Import { path, alias, .. } => (*alias, path.last().copied()),
-            _ => return,
-        };
-        if own.is_some_and(|own| tree.text(own) == name) {
-            found = other.map(|other| tree.text(other));
-        }
-    });
-    found
 }
 
 /// Whether an input such as `State(app): State<App>` gets all of the state that a server has. A

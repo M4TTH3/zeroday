@@ -128,6 +128,15 @@ fn a_text_in_a_variable() {
             &["a", "b"],
         ),
         (r#"let (a, b) = ("a", "b"); show(a);"#, &["a"]),
+        // It can be another one in each build.
+        (
+            r#"#[cfg(unix)] let t = ("a", 1); #[cfg(not(unix))] let t = ("b", 1); let (x, y) = t; show(x);"#,
+            &["a", "b"],
+        ),
+        (
+            r#"let t = ("a", 1); #[cfg(unix)] let t = other(); let (x, y) = t; show(x);"#,
+            &["a", "{?}"],
+        ),
         (r#"if let Some(a) = Some("a") { show(a); }"#, &["{?}"]),
     ]);
 }

@@ -701,6 +701,19 @@ fn addresses_that_we_do_not_know() {
                fn third(x: Option<u8>) -> &'static str { if x.is_none() { stop() } else { "/c" } } fn stop() -> ! { loop {} } fn b() {"#,
             &["GET /a load !", "GET /b save !", "GET /c auth !"],
         ),
+        // One for each build.
+        (
+            r#"#[cfg(unix)] let p = "/a"; #[cfg(windows)] let p = "/b"; let app = Router::new().route(p, get(load));"#,
+            &["GET /a load", "GET /b load"],
+        ),
+        (
+            r#"let app = Router::new().route("/a", get(load)); #[cfg(unix)] let app = app.layer(auth); let app = app.route("/b", get(save));"#,
+            &["GET /a load [?auth]", "GET /b save"],
+        ),
+        (
+            r#"let app = Router::new(); #[cfg(unix)] let one = "/a"; #[cfg(unix)] let run = load; #[cfg(windows)] let run = save; #[cfg(windows)] let one = lib::path(); let app = app.route(one, get(run));"#,
+            &["GET /a run", "GET {?} run"],
+        ),
         // One module has the function of a macro, and the other one does not.
         (
             r#"let app = Router::new().route("/a", get(first::open)).route("/b", get(third::open)); }
@@ -724,11 +737,22 @@ fn addresses_that_we_do_not_know() {
                struct Repo { r: Router } impl Repo { fn get(&self, id: &str, f: F) -> u8 { 1 } } fn b() {"#,
             &["GET /x load !"],
         ),
+        // A trait can add such a method to the router of axum.
+        (
+            r#"let app = Router::new().get("/a", load).get("/b", save).layer(auth); }
+               trait Verbs { fn get<H>(self, p: &str, h: H) -> Self; } impl Verbs for Router { fn get<H>(self, p: &str, h: H) -> Self { self.route(p, routing::get(h)) } } fn b() {"#,
+            &["GET /a load [auth] !", "GET /b save [auth] !"],
+        ),
+        (
+            r#"let mut app = Router::new(); app.get("/a", load); app.get(other(), save); app.get("/c", 7); }
+               struct Router { all: Vec<(String, H)> } impl Router { fn new() -> Self { Self { all: vec![] } } fn get<H>(&mut self, p: &str, h: H) { self.all.push((p.to_owned(), h)); } } fn b() {"#,
+            &["GET /a load !"],
+        ),
         // This one adds to it.
         (
             r#"let a = Repo { r: Router::new().route("/x", get(load)) }; let app = a.get("/y", save).r; }
                struct Repo { r: Router } impl Repo { fn get<H>(mut self, n: &str, h: H) -> Self { self.r = self.r.route(n, get(h)); self } } fn b() {"#,
-            &["GET /x load !", "GET /y h? !"],
+            &["GET /x load !", "GET /y save !"],
         ),
         // What is in a fallback looks at the whole address.
         (

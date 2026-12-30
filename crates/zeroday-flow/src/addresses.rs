@@ -3,7 +3,7 @@
 
 use zeroday_ast::{FormatPart, Gives, Kind, Literal, NodeId, Place, Project, gives, macro_name};
 
-use crate::values::{last_value, value_of};
+use crate::values::{last_value, value_of, values_of};
 
 /// Stands for a part of an address, or of another text, that we do not know.
 pub const UNKNOWN: &str = "{?}";
@@ -18,29 +18,37 @@ pub fn read_in(project: &Project, code: Place, call: Option<Place>) -> Vec<Strin
     /// Nobody writes more for one function.
     const MAX: usize = 20;
 
-    let mut at = code;
+    let at = code;
     let file = project.file(at.file);
-    if let Some(value) = value_of(file, at.node) {
-        at.node = value;
+    let mut starts = values_of(file, at.node);
+    if starts.is_empty() {
+        starts.push(at.node);
     }
-    if let Kind::Borrow { value, .. } = *file.tree.kind(at.node) {
-        at.node = value;
+    let mut all = Vec::new();
+    for start in starts {
+        let node = match *file.tree.kind(start) {
+            Kind::Borrow { value, .. } => value,
+            _ => start,
+        };
+        match file.tree.kind(node) {
+            Kind::List { items } if !items.is_empty() => all.extend(items),
+            Kind::Macro { args, .. } if macro_is(project, Place { node, ..at }, "vec") => {
+                all.extend(args);
+            }
+            _ => all.extend(file.tree.last_values(node)),
+        }
     }
-    let mut all = match file.tree.kind(at.node) {
-        Kind::List { items } if !items.is_empty() => items.clone(),
-        Kind::Macro { args, .. } if macro_is(project, at, "vec") => args.clone(),
-        _ => file.tree.last_values(at.node),
-    };
-    if all.len() > MAX {
-        all.truncate(MAX);
-        all.push(at.node);
-    }
+    let is_cut = all.len() > MAX;
+    all.truncate(MAX);
     let mut found: Vec<String> = Vec::new();
     for node in all {
         let text = text_of(project, Place { node, ..at }, call);
         if !found.contains(&text) {
             found.push(text);
         }
+    }
+    if is_cut && !found.iter().any(|text| text == UNKNOWN) {
+        found.push(UNKNOWN.to_owned());
     }
     found
 }

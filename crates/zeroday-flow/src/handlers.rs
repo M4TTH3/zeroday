@@ -8,7 +8,7 @@ use std::fmt;
 use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Tree};
 
 use crate::library;
-use crate::values::{last_value, value_of};
+use crate::values::{last_value, values_of};
 use crate::warp::{self, WarpInputs};
 
 /// A function or closure that is given to a server.
@@ -199,10 +199,19 @@ pub fn read(project: &Project, at: Place) -> Option<Handler> {
                 }
                 _ => break,
             },
-            Kind::Path { .. } => match value_of(file, at.node) {
-                Some(value) => value,
-                None => {
+            Kind::Path { .. } => match values_of(file, at.node)[..] {
+                [value] => value,
+                [] => {
                     handler.code = functions(project, at);
+                    break;
+                }
+                // One for each build. Without one of them, we do not know the code.
+                ref values => {
+                    let places = values.iter().map(|&node| Place { node, ..at });
+                    let all: Vec<_> = places.map(|at| code_of(project, at)).collect();
+                    if all.iter().all(|code| !code.is_empty()) {
+                        handler.code = all.concat();
+                    }
                     break;
                 }
             },
@@ -220,6 +229,15 @@ pub fn read(project: &Project, at: Place) -> Option<Handler> {
         };
     }
     Some(handler)
+}
+
+/// The functions that some code names, or the closure that it is.
+fn code_of(project: &Project, at: Place) -> Vec<Place> {
+    match project.file(at.file).tree.kind(at.node) {
+        Kind::Closure { .. } => vec![at],
+        Kind::Path { .. } => functions(project, at),
+        _ => Vec::new(),
+    }
 }
 
 /// The project's own functions that a path such as `users::load` stands for.

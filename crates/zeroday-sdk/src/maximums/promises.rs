@@ -7,7 +7,7 @@ use zeroday_ast::{ExitKind, Kind, Literal};
 use super::changes::{Changes, ChangesIn, Effect};
 use super::checked::Checked;
 use super::checks::{Check, limited_if};
-use super::helpers::{By, Helpers, Limited, Outcome, Promise};
+use super::helpers::{By, CheckHelpers, Limited, Outcome, Promise};
 use super::names::{Field, Name};
 use crate::{Code, Exit, ProjectCx};
 
@@ -20,7 +20,7 @@ const MAX_CHECKS: usize = 100;
 /// What each function says about its numbers, also with the help of other functions.
 pub(super) fn checked<'a>(cx: &ProjectCx<'a>, changes: &Changes<'a>) -> Vec<Checked<'a>> {
     let mut checked: HashMap<Code, Checked> = HashMap::new();
-    let mut helpers = Helpers::default();
+    let mut helpers = CheckHelpers::default();
     let mut todo = cx.functions();
     for depth in 0.. {
         let new = todo.iter();
@@ -34,7 +34,7 @@ pub(super) fn checked<'a>(cx: &ProjectCx<'a>, changes: &Changes<'a>) -> Vec<Chec
             if promises.is_empty() || helpers.has(function) {
                 continue;
             }
-            let mut calls = cx.sure_callers(function);
+            let mut calls = function.sure_callers();
             // With one function for each system, all of them have to check it.
             calls.retain(|call| call.sure_targets() == [function]);
             callers.extend(calls.iter().filter_map(|call| call.function()));
@@ -51,7 +51,7 @@ pub(super) fn checked<'a>(cx: &ProjectCx<'a>, changes: &Changes<'a>) -> Vec<Chec
 
 fn promises<'a>(
     checked: &Checked<'a>,
-    helpers: &Helpers<'a>,
+    helpers: &CheckHelpers<'a>,
     changes: &Changes<'a>,
     calls_one: bool,
 ) -> Vec<Promise<'a>> {

@@ -186,26 +186,26 @@ pub fn mentions(project: &Project, code: Place, word: &str) -> bool {
         let paths = tree
             .inside(code.node)
             .filter(|&id| matches!(tree.kind(id), Kind::Path { .. }));
-        let values = paths.filter_map(|node| first_value(project, Place { node, ..code }));
+        let values = paths.flat_map(|node| first_values(project, Place { node, ..code }));
         todo.extend(values.map(|value| (value, steps + 1)));
     }
     false
 }
 
-/// What a constant is, or a variable at the start.
-fn first_value(project: &Project, name: Place) -> Option<Place> {
+/// What a constant is, or a variable at the start. That can be another one for each build.
+fn first_values(project: &Project, name: Place) -> Vec<Place> {
     let file = project.file(name.file);
     let Some(variable) = file.names.variable(name.node) else {
-        return set_to(project, name);
+        return set_to(project, name).into_iter().collect();
     };
-    let parent = file.tree.node(file.names.created_at(variable)).parent?;
-    match *file.tree.kind(parent) {
-        Kind::Let { value, .. } => Some(Place {
-            node: value?,
-            ..name
-        }),
-        _ => None,
-    }
+    let values = file.names.each_version(variable).filter_map(|one| {
+        let parent = file.tree.node(file.names.created_at(one)).parent?;
+        match *file.tree.kind(parent) {
+            Kind::Let { value, .. } => value,
+            _ => None,
+        }
+    });
+    values.map(|node| Place { node, ..name }).collect()
 }
 
 /// What a constant or a variable is, if that can never change.

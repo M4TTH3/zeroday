@@ -54,8 +54,10 @@ impl<'a> Code<'a> {
     /// ```
     ///
     /// It says no if it does not know. That is also so for `let x = lib::check(user)?` if nobody
-    /// knows the type of `x`, or if there is an enum or a `bool` in it. It could be a `false`, or a
-    /// `Denied`. But it does not look into the fields of a struct, or into types of a library. So
+    /// knows the type of `x`. It could be a `false`. If there is an enum of yours in the `Ok`, or
+    /// something like `(bool, String)`, there is no yes at all, as it could be a `Denied`.
+    ///
+    /// But it does not look into the fields of a struct, or into types of a library. So
     /// `let verdict = check(user)?` is a yes for a `Result<Verdict, Error>`, also if it has a field
     /// `allowed`.
     ///

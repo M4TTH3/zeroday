@@ -463,6 +463,11 @@ fn a_trusted_check_makes_a_value_safe() {
         ("check(&p.sort).ok().ok_or(x)?; sqlx::query(&p.sort);", 0),
         // We do not know yet that nothing goes on after this.
         ("check(&p.sort).unwrap(); sqlx::query(&p.sort);", 1),
+        // One build does not ask.
+        (
+            "#[cfg(test)] let ok = true; #[cfg(not(test))] let ok = is_allowed(&p.sort); if ok { sqlx::query(&p.sort); }",
+            1,
+        ),
         // It goes on without a yes.
         (
             "check(&p.sort).unwrap_or_default(); sqlx::query(&p.sort);",

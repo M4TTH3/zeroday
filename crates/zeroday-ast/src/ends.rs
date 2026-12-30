@@ -53,16 +53,18 @@ pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
             };
             let end = names.iter().find(is_end);
             // After `use axum::routing::*`, it can also be `axum::routing::std::process::exit`.
-            let is_same = |name: &String, end: &str| {
-                let before = name.strip_suffix(end);
-                before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
-            };
-            let is_sure = end.is_some_and(|end| names.iter().all(|name| is_same(name, end)));
+            let is_sure = end.is_some_and(|end| names.iter().all(|name| fits_end(name, end)));
             (is_sure || never_comes_back(project, at)).then_some((ExitKind::Panic, true))
         }
         Kind::MethodCall { .. } => never_comes_back(project, at).then_some((ExitKind::Panic, true)),
         _ => None,
     }
+}
+
+/// Whether a full name ends with another one.
+pub fn fits_end(full: &str, end: &str) -> bool {
+    let before = full.strip_suffix(end);
+    before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
 }
 
 /// Whether a call goes to a function of your own with `-> !`.

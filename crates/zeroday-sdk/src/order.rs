@@ -60,7 +60,8 @@ pub struct Condition<'a> {
 /// - Names and types do not run, so they are not in the lists. Look for a call with
 ///   [`Code::is_call_to`].
 impl<'a> Code<'a> {
-    /// Whether this calls a function, method or macro.
+    /// Whether this calls a function, method or macro. A value such as `Some(1)` or `Pair(1, 2)`
+    /// looks the same in Rust, so it is also `true` for that, and for `println!(..)`.
     ///
     /// ```
     /// use zeroday_sdk::Code;
@@ -264,7 +265,7 @@ impl<'a> Code<'a> {
     }
 
     /// The value of a variable that never changes. `None` if there is one for each system.
-    fn only_value(self) -> Option<Code<'a>> {
+    pub(crate) fn only_value(self) -> Option<Code<'a>> {
         let [value] = self.each_made_from()[..] else {
             return None;
         };
