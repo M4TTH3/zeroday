@@ -5,9 +5,14 @@
 
 use zeroday_ast::{Kind, NodeId};
 
+use super::arms::checks_of_match;
 use super::helpers::{Answer, Helpers, Limited};
 use super::values::{is_signed, is_value};
 use crate::Code;
+
+/// So that strange code does not take forever. What comes after that limits nothing. With
+/// `let b = a && a; let c = b && b;` and so on, the parts double with each line.
+const MAX_PARTS: usize = 1000;
 
 /// Something that limits a number in a part of a function.
 #[derive(Debug)]
@@ -24,7 +29,7 @@ pub(super) struct Part<'a> {
 }
 
 impl<'a> Part<'a> {
-    fn all_of(code: Code<'a>) -> Self {
+    pub fn all_of(code: Code<'a>) -> Self {
         Part {
             code,
             start: code.range().start,
@@ -80,6 +85,7 @@ pub(super) fn checks<'a>(code: Code<'a>, helpers: &Helpers<'a>) -> Vec<Check<'a>
                 add(limited_if(code.at(first), true), rest(code));
             }
         }
+        Kind::Match { .. } => all.extend(checks_of_match(code, helpers)),
         // `&data[4..4 + count]` stops if there is less data.
         Kind::Index { index, .. } => {
             let (start, end) = code.at(index).range_ends().unwrap_or_default();
@@ -123,18 +129,22 @@ pub(super) fn limited_if<'a>(
     helpers: &Helpers<'a>,
 ) -> Vec<Limited<'a>> {
     let mut found = Vec::new();
-    let mut todo = vec![(condition, is_true)];
-    while let Some((condition, is_true)) = todo.pop() {
+    let mut todo = vec![(condition, is_true, None)];
+    for _ in 0..MAX_PARTS {
+        let Some((condition, is_true, since)) = todo.pop() else {
+            break;
+        };
+        let known = found.len();
         let compared = |number, by| compared(condition, number, Some(by));
         match *condition.kind() {
             Kind::Unary { op, value } if condition.text_of(op) == "!" => {
-                todo.push((condition.at(value), !is_true));
+                todo.push((condition.at(value), !is_true, since));
             }
             Kind::Binary { op, left, right } => {
                 let [left, right] = [left, right].map(|side| condition.at(side));
                 match (condition.text_of(op), is_true) {
                     ("&&", true) | ("||", false) => {
-                        todo.extend([left, right].map(|side| (side, is_true)));
+                        todo.extend([left, right].map(|side| (side, is_true, since)));
                     }
                     ("<" | "<=", true) | (">" | ">=", false) => found.push(compared(left, right)),
                     (">" | ">=", true) | ("<" | "<=", false) => found.push(compared(right, left)),
@@ -143,6 +153,11 @@ pub(super) fn limited_if<'a>(
                     }
                     _ => {}
                 }
+            }
+            // `let is_small = count <= MAX; if is_small { .. }`
+            Kind::Path { .. } => {
+                let from = condition.always_made_from();
+                todo.extend(from.map(|from| (from, is_true, Some(from.range().end))));
             }
             // `(1..=MAX).contains(&count)`
             Kind::MethodCall {
@@ -177,11 +192,13 @@ pub(super) fn limited_if<'a>(
             }
             _ => {}
         }
+        let new = found[known..].iter_mut();
+        new.for_each(|limited| limited.since = since);
     }
     found
 }
 
-fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limited<'a> {
+pub(super) fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limited<'a> {
     Limited {
         number,
         field: String::new(),
@@ -189,15 +206,20 @@ fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limi
         check,
         is_sure: true,
         is_signed: is_value(number) && is_signed(number),
+        since: None,
     }
 }
 
 /// Where the code runs that comes after this one, but only as long as this one always ran
 /// before it.
-fn rest(code: Code) -> Part {
+pub(super) fn rest(code: Code) -> Part {
     let start = code.range().end;
     let mut last = code;
     for next in code.around() {
+        // After `#[cfg(debug_assertions)] if count > MAX { return; }`, a release has no maximum.
+        if last.source().tree.is_conditional(last.place.node) {
+            break;
+        }
         let is_last = |node: NodeId| next.at(node) == last;
         match *next.kind() {
             Kind::Block { .. } => return Part { code: next, start },

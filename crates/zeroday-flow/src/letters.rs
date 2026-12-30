@@ -133,6 +133,7 @@ impl Letters<'_> {
                     _ => return false,
                 },
                 Kind::AnyOf { options: items } | Kind::List { items } => todo.extend(items),
+                Kind::Repeat { item, .. } => todo.push(*item),
                 Kind::Binding {
                     inner: Some(inner), ..
                 } => todo.push(*inner),

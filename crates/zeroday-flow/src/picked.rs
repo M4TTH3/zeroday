@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId, macro_name};
 
 use crate::foreign;
 use crate::library;
+use crate::shown;
 use crate::taint::{Argument, Called, Clean, Function, Origin, Picked, Taint, label};
 
 /// Looks up the code for everything in a rule that is not the name of a function. For one
@@ -511,16 +512,140 @@ impl Wanted<'_> {
             Kind::Call { args, .. } | Kind::Macro { args, .. } => (None, args),
             _ => return,
         };
-        if !leaves(self.project, self.place(node)) {
+        // For `all.get(0)`, the result still has the field in its type. So what counts is where
+        // that goes, which can be only the other half of a tuple.
+        let gives_it = receiver.is_some() && self.has_it(self.place(node));
+        if gives_it || !leaves(self.project, self.place(node)) {
             return;
         }
-        let has_it = |name: &str| self.is_name_of_owner(name) || self.holders.contains(name);
         let all = receiver.into_iter().chain(args.iter().copied());
-        let whole = all.filter(|&arg| {
-            let ty = self.project.type_of(self.place(arg));
-            ty.is_some_and(|ty| ty.with_parts().any(|ty| has_it(&ty.name)))
+        let whole = all.filter(|&arg| self.has_it(self.place(arg)));
+        let mut whole: Vec<NodeId> = whole.collect();
+        if !whole.is_empty() {
+            let hidden = self.hidden_in_text(node, receiver, args);
+            whole.retain(|arg| !hidden.contains(arg));
+        }
+        picked.sure.extend(whole.iter().map(|&arg| self.place(arg)));
+    }
+
+    /// Whether the type of some code has the field in it, or another type that does.
+    fn has_it(&self, code: Place) -> bool {
+        let ty = self.project.type_of(code);
+        ty.is_some_and(|ty| self.is_with_it(&ty))
+    }
+
+    fn is_with_it(&self, ty: &Type) -> bool {
+        let has_it = |name: &str| self.is_name_of_owner(name) || self.holders.contains(name);
+        ty.with_parts().any(|ty| has_it(&ty.name))
+    }
+
+    /// What some code only puts into a text with your own `impl Debug` or `impl Display`, if
+    /// that does not show the field.
+    fn hidden_in_text(
+        &self,
+        node: NodeId,
+        receiver: Option<NodeId>,
+        args: &[NodeId],
+    ) -> HashSet<NodeId> {
+        let tree = &self.file.tree;
+        let shown: Vec<(NodeId, &str)> = match (tree.kind(node), receiver) {
+            (Kind::Macro { path, .. }, _)
+                if macro_name(self.project, self.file, *path).is_some() =>
+            {
+                let shown = shown::in_macro(tree, args).into_iter();
+                shown.map(|(number, how)| (args[number], how)).collect()
+            }
+            (Kind::MethodCall { method, .. }, Some(receiver))
+                if tree.text(*method) == "to_string" && args.is_empty() =>
+            {
+                vec![(receiver, "Display")]
+            }
+            _ => Vec::new(),
+        };
+        let (hidden, open): (Vec<_>, Vec<_>) = shown
+            .into_iter()
+            .partition(|&(code, how)| self.is_hidden(self.place(code), how));
+        let mut hidden: HashSet<NodeId> = hidden.into_iter().map(|(code, _)| code).collect();
+        // `{user:?} {user}` can show it in one of the two.
+        open.iter().for_each(|(code, _)| {
+            hidden.remove(code);
         });
-        picked.sure.extend(whole.map(|arg| self.place(arg)));
+        hidden
+    }
+
+    /// Whether the text of a value surely does not show the field, also not in a part of it.
+    fn is_hidden(&self, code: Place, how: &str) -> bool {
+        let project = self.project;
+        let mut todo = vec![(code, how)];
+        let mut seen = HashSet::new();
+        while let Some((code, how)) = todo.pop() {
+            let Some(ty) = project.type_of(code) else {
+                return false;
+            };
+            let ty = shown::own_type(&ty);
+            // In a `Page<User>`, the type of a field is only `T`.
+            if ty.args.iter().any(|arg| self.is_with_it(arg)) {
+                return false;
+            }
+            if let Some((ty, fields)) = shown::fields_in_text(project, code, how) {
+                if fields.iter().any(|field| self.leads(&ty, field)) {
+                    return false;
+                }
+                continue;
+            }
+            // `#[derive(Debug)]` asks each field.
+            let is_owner = self.is_name_of_owner(&ty.name);
+            if is_owner || !shown::is_derived(project, &ty.name, how) {
+                return false;
+            }
+            for (_, part) in self.parts_of(&ty.name) {
+                if !self.is_known(part) {
+                    return false;
+                }
+                if self.has_it(part) && seen.insert(part) {
+                    todo.push((part, "Debug"));
+                }
+            }
+        }
+        true
+    }
+
+    fn is_known(&self, code: Place) -> bool {
+        let ty = self.project.type_of(code);
+        ty.is_some_and(|ty| ty.with_parts().all(Type::is_known))
+    }
+
+    /// The fields of a struct, each with its name or number, or the cases of an enum.
+    fn parts_of(&self, ty: &str) -> Vec<(String, Place)> {
+        let mut parts = Vec::new();
+        for &ty in self.project.defined(ty) {
+            let tree = &self.project.file(ty.file).tree;
+            let Kind::TypeDef { parts: all, .. } = tree.kind(ty.node) else {
+                continue;
+            };
+            parts.extend(all.iter().enumerate().map(|(number, &node)| {
+                let name = tree
+                    .kind(node)
+                    .name()
+                    .map(|name| tree.text(name).to_owned());
+                (
+                    name.unwrap_or_else(|| number.to_string()),
+                    Place { node, ..ty },
+                )
+            }));
+        }
+        parts
+    }
+
+    /// Whether a field of a type is the one we look for, or can have it inside.
+    fn leads(&self, ty: &str, field: &str) -> bool {
+        if self.is_name_of_owner(ty) && field == self.name {
+            return true;
+        }
+        let parts = self.parts_of(ty);
+        let mut parts = parts.iter().filter(|(name, _)| name == field).peekable();
+        // We do not know a field that is not there, such as one behind a `Deref`.
+        parts.peek().is_none() || parts.any(|&(_, part)| !self.is_known(part) || self.has_it(part))
     }
 
     /// Adds what is written to it.

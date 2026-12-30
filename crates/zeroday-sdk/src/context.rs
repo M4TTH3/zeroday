@@ -300,7 +300,7 @@ impl<'a> ProjectCx<'a> {
         callers
     }
 
-    fn callers_with(self, function: Code<'a>, least: Certainty) -> Vec<Code<'a>> {
+    pub(crate) fn callers_with(self, function: Code<'a>, least: Certainty) -> Vec<Code<'a>> {
         assert_function(function);
         let callers = self.project().calls().callers(function.place).iter();
         let callers = callers.filter(|caller| caller.certainty >= least);

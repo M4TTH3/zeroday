@@ -593,6 +593,35 @@ fn a_rule_can_ask_for_a_type_that_nobody_can_find() {
     }
 }
 
+/// Many servers pass on who the visitor is in an `Extension`. That is no request, but it is
+/// what a rule asks for.
+#[test]
+fn a_type_can_be_in_one_that_the_server_fills_in() {
+    let user = Taint::new()
+        .source(input_of_type("crate::User"))
+        .sink(call("sqlx::query").arg(0));
+    for (input, by_user, by_request) in [
+        ("Extension(u): Extension<User>", 1, 0),
+        ("u: Extension<Arc<User>>", 1, 0),
+        ("State(u): State<User>", 1, 0),
+        ("u: web::Data<User>", 1, 0),
+        ("u: Option<Extension<User>>", 1, 0),
+        ("u: Known", 1, 0),
+        ("u: Json<User>", 1, 1),
+        ("u: Extension<Json<User>>", 1, 0),
+        ("u: Extension<Form<Other>>", 0, 0),
+        ("u: Extension<other::User>", 0, 0),
+        ("u: impl Handler<User>", 0, 0),
+    ] {
+        let code = format!(
+            "struct User {{ name: String }} type Known = Extension<User>;
+             fn f({input}) {{ sqlx::query(&u.name); }}"
+        );
+        assert_eq!(look(&user, &code).1.routes.len(), by_user, "{input}");
+        assert_eq!(look(&sql(), &code).1.routes.len(), by_request, "{input}");
+    }
+}
+
 #[test]
 fn a_rule_can_describe_functions() {
     let unknown = "sqlx::query(&other::clean(&p.name, 1));";

@@ -20,9 +20,13 @@
 
 - A rule can ask who calls a function, and make its own routes.
 - `possible_texts` gives each text that some code can be, such as a query out of `format!`, constants and variables.
+- `unwrapped` gives the `x` in `&x.clone()?`, and `made_from` gives the `b` in `let a = b`.
+- `number` gives what `4 * 1024` or a constant stands for. `possible_numbers` gives all of them if a constant has one for each system or feature.
 - `is_built` says whether some code is there on Windows or with a feature. `derives`, `attribute_args`, `docs`, `signature`, `is_exported` and `definitions` say more about what a function or type is.
 - `compared_with` finds where data is compared with other data, and `trusted_check_of_part` counts such a check for the whole struct.
-- `every_source` gives a route from each source, and `Route::source` says where it starts.
+- `every_source` gives a route from each source, and `Route::source` says where it starts. If a function has too many, each sink keeps one first.
+- `cleaned_by` goes before a sink, so a place that is both is safe.
+- `[item; length]` is a `Kind::Repeat` now, and no longer a `Kind::List` with two items.
 - `endpoints` lists every address of a web server, with the function that answers and the layers around it.
 - `safe_letters` says that a text of letters and digits is safe.
 - `limited_numbers` finds numbers with a maximum, as after `if count > MAX { return; }`, and `maximums` says more about each.

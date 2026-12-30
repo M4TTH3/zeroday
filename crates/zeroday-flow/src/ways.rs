@@ -99,12 +99,16 @@ impl Ways {
         fitting.find(|&max| count(max) <= MAX_SHOWN).unwrap_or(1)
     }
 
-    /// Gives the shortest way of each pair, then all second ones, and so on. So if a
-    /// rule stops early, it still has something for each place.
+    /// Gives the shortest way of each pair, then all second ones, and so on. Of the pairs, one
+    /// for each sink comes first. So if somebody stops early, there is something for each place.
     pub fn sorted(self) -> Vec<Way> {
         let shown = self.shown();
         let mut all = Vec::new();
+        let mut sources_of: BTreeMap<Place, usize> = BTreeMap::new();
         for (ends, pair) in self.found {
+            let number = sources_of.entry(ends.1).or_default();
+            *number += 1;
+            let ends = (*number, ends);
             let count = pair.len();
             let last = pair.kept.len().min(shown) - 1;
             let ways = pair.kept.into_iter().enumerate();
@@ -164,6 +168,10 @@ mod tests {
         // With no room for all of them, the longer ones go.
         let few = sorted(ways(&wanted, true, 3));
         assert_eq!(few, [(3, 1, true), (5, 1, true), (7, 0, true)]);
+        // One for each sink goes before a second source of the same sink.
+        let wanted = [(1, 2, 3), (2, 2, 4), (3, 4, 5)];
+        let all = [3, 5, 4].map(|len| (len, 0, true));
+        assert_eq!(sorted(ways(&wanted, false, 100)), all);
     }
 
     #[test]

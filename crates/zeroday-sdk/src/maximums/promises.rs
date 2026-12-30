@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use zeroday_ast::{ExitKind, Kind, Literal};
 
+use super::changes::{Changes, ChangesIn};
 use super::checked::Checked;
 use super::checks::{Check, limited_if};
 use super::helpers::{Answer, By, Helpers, Limited, Promise, plain};
-use super::names::{Name, changes_in};
+use super::names::Name;
 use crate::{Code, Exit, ProjectCx};
 
 /// How many functions can be between a number and its check.
@@ -17,7 +18,7 @@ const MAX_DEPTH: usize = 3;
 const MAX_CHECKS: usize = 100;
 
 /// What each function says about its numbers, also with the help of other functions.
-pub(super) fn checked<'a>(cx: &ProjectCx<'a>) -> Vec<Checked<'a>> {
+pub(super) fn checked<'a>(cx: &ProjectCx<'a>, changes: &Changes<'a>) -> Vec<Checked<'a>> {
     let mut checked: HashMap<Code, Checked> = HashMap::new();
     let mut helpers = Helpers::default();
     let mut todo = cx.functions();
@@ -29,15 +30,13 @@ pub(super) fn checked<'a>(cx: &ProjectCx<'a>) -> Vec<Checked<'a>> {
         }
         let mut callers = Vec::new();
         for function in todo {
-            let promises = promises(&checked[&function], &helpers, depth > 0);
+            let promises = promises(&checked[&function], &helpers, changes, depth > 0);
             if promises.is_empty() || helpers.has(function) {
                 continue;
             }
             let mut calls = cx.sure_callers(function);
-            calls.retain(|call| {
-                matches!(call.kind(), Kind::Call { .. } | Kind::MethodCall { .. })
-                    && call.sure_targets() == [function]
-            });
+            // With one function for each system, all of them have to check it.
+            calls.retain(|call| call.sure_targets() == [function]);
             callers.extend(calls.iter().filter_map(|call| call.function()));
             helpers.add(function, promises, &calls);
         }
@@ -50,7 +49,12 @@ pub(super) fn checked<'a>(cx: &ProjectCx<'a>) -> Vec<Checked<'a>> {
     checked
 }
 
-fn promises<'a>(checked: &Checked<'a>, helpers: &Helpers<'a>, calls_one: bool) -> Vec<Promise<'a>> {
+fn promises<'a>(
+    checked: &Checked<'a>,
+    helpers: &Helpers<'a>,
+    changes: &Changes<'a>,
+    calls_one: bool,
+) -> Vec<Promise<'a>> {
     let function = checked.function;
     let params = function.params();
     // `count <= MAX` and `check(count)` can be the last value, without an `if`.
@@ -59,7 +63,7 @@ fn promises<'a>(checked: &Checked<'a>, helpers: &Helpers<'a>, calls_one: bool) -
     if params.is_empty() || !can_check {
         return Vec::new();
     }
-    let changes = changes_in(function);
+    let changes = changes.in_function(function);
     let inputs = Inputs { params, changes };
     let known = checked.checks.iter();
     let known = known.map(|check| {
@@ -138,7 +142,7 @@ fn can_be(exit: Exit, answer: Answer) -> bool {
 /// The inputs of a function, and what it changes.
 struct Inputs<'a> {
     params: Vec<Code<'a>>,
-    changes: HashMap<Name<'a>, Vec<Code<'a>>>,
+    changes: ChangesIn<'a>,
 }
 
 impl<'a> Inputs<'a> {
@@ -184,9 +188,7 @@ impl<'a> Inputs<'a> {
             created_by.at(pattern).kind(),
             Kind::Binding { inner: None, .. }
         );
-        let is_changed = name
-            .with_owners()
-            .any(|owner| self.changes.contains_key(&owner));
+        let is_changed = self.changes.of(name).next().is_some();
         let is_same = is_plain && !is_changed && (field.is_empty() || !mutable);
         is_same.then(|| (number, field.to_owned()))
     }

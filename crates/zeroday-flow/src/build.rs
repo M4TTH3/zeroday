@@ -511,20 +511,6 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// For `[a; n]` and `vec![a; n]`, only the `a`, because the `n` says how long it is.
-    fn without_its_length(&self, items: &'a [NodeId]) -> &'a [NodeId] {
-        let [item, length] = items else {
-            return items;
-        };
-        let span = |id: NodeId| self.tree.node(id).span;
-        let between = span(*item).end as usize..span(*length).start as usize;
-        let is_length = self.tree.source().get(between);
-        match is_length.is_some_and(|text| text.contains(';')) {
-            true => &items[..1],
-            false => items,
-        }
-    }
-
     /// Whether the error of a `Result` surely has none of the data that we follow. That is so
     /// for one of your own types, and for what your own function gives. An error is a message
     /// to us, so nothing in there counts as data. If a rule asks for the result itself, the
@@ -1465,9 +1451,14 @@ impl<'a> Builder<'a> {
 
             // A new value made of others.
             Kind::Binary { op, left, right } => self.binary(node, self.text(*op), *left, *right),
+            // The number only says how many there are.
+            &Kind::Repeat { item, count } => {
+                let item = self.value(item);
+                self.value(count);
+                self.made_of(node, vec![item])
+            }
             Kind::List { items } => {
                 let parts = self.values(items);
-                let parts = parts[..self.without_its_length(items).len()].to_vec();
                 if !self.is_tuple(node) {
                     return self.made_of(node, parts);
                 }
@@ -1724,7 +1715,8 @@ impl<'a> Builder<'a> {
             false => value,
         };
         let value = match (name, args) {
-            (Some("to_string"), []) => self
+            // A `to_string` of the type itself goes before the one of `Display`.
+            (Some("to_string"), []) if !self.defines(receiver, "to_string") => self
                 .as_text(receiver, Some(value), "Display")
                 .unwrap_or(value),
             _ => value,
@@ -1769,16 +1761,17 @@ impl<'a> Builder<'a> {
 
     /// Whether a type of the project has a method itself, and not only through a `Deref`.
     fn has_method(&self, receiver: NodeId, method: &str) -> bool {
-        self.about.fields.has_changing_types() && {
-            let ty = self.project.type_of(self.place(receiver));
-            ty.is_some_and(|ty| {
-                let mut all = ty.with_target();
-                all.any(|ty| {
-                    let defined = self.project.defined(&format!("{}::{method}", ty.name));
-                    !defined.is_empty()
-                })
+        self.about.fields.has_changing_types() && self.defines(receiver, method)
+    }
+
+    fn defines(&self, receiver: NodeId, method: &str) -> bool {
+        let ty = self.project.type_of(self.place(receiver));
+        ty.is_some_and(|ty| {
+            ty.with_target().any(|ty| {
+                let defined = self.project.defined(&format!("{}::{method}", ty.name));
+                !defined.is_empty()
             })
-        }
+        })
     }
 
     /// Runs a function. An argument that was already worked out comes with its
@@ -2251,10 +2244,6 @@ impl<'a> Builder<'a> {
                     .extend(given.iter().map(|&is_yes| (self.current, is_yes)));
             }
         }
-        let args = match name {
-            Some("vec") => self.without_its_length(args),
-            _ => args,
-        };
         // Your own `matches!(a, "b")` looks like a `match` with one arm to us.
         let is_match = self.name_of(node) == Some("matches");
         let shown = match name {

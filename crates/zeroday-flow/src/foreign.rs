@@ -121,6 +121,7 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 *receiver
             }
             // A tuple or an array only has the methods that a trait adds to it.
+            Kind::Repeat { .. } if is_direct => return Some(Foreign::Type(LIST.to_owned())),
             Kind::List { .. } if is_direct => {
                 let is_tuple = file.tree.text(file.tree.node(node).span).starts_with('(');
                 let name = if is_tuple { TUPLE } else { LIST };

@@ -404,12 +404,9 @@ const SAME_TEXT: &[&str] = &[
 /// Whether some code starts with a text that has a fixed host or path, such as `"/users/"`.
 fn has_a_host(mut code: Code) -> bool {
     loop {
+        code = code.unwrapped();
         code = match code.kind() {
             Kind::Binary { left, op, .. } if code.text_of(*op) == "+" => code.at(*left),
-            Kind::Borrow { value, .. } => code.at(*value),
-            Kind::MethodCall { receiver, .. } if SAME_TEXT.contains(&code.name()) => {
-                code.at(*receiver)
-            }
             Kind::Call { args, .. } if args.len() == 1 && code.is_named("String::from") => {
                 code.at(args[0])
             }
@@ -550,17 +547,15 @@ fn starts_with_slash(mut code: Code) -> bool {
         };
     }
     loop {
+        code = code.unwrapped();
         code = match code.kind() {
-            Kind::Borrow { value, .. } => code.at(*value),
             Kind::MethodCall { receiver, .. } => match code.name() {
                 "path" | "path_and_query" | "uri" => return code.sure_targets().is_empty(),
-                "map" | "map_or" | "unwrap" | "unwrap_or" | "unwrap_or_default"
-                | "unwrap_or_else"
+                "map" | "map_or" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else"
                     if code.args().into_iter().all(is_same_text) =>
                 {
                     code.at(*receiver)
                 }
-                name if SAME_TEXT.contains(&name) => code.at(*receiver),
                 _ => return false,
             },
             _ => return false,

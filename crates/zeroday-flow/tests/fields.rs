@@ -591,6 +591,12 @@ fn a_text_has_what_its_impl_reads() {
         shown("Debug", r#"f.write_str("Hit")"#, debug),
         shown("Display", id, r#"format!("{hit}")"#),
         shown("Display", id, "hit.to_string()"),
+        shown("Display", id, r#"format!("{hit:>8}")"#),
+        shown("Display", id, r#"format!("{hit:?>8}")"#),
+        shown("Display", id, r#"format!("{hit:x$}")"#),
+        shown("Debug", id, r#"format!("{hit:x?}")"#),
+        shown("LowerHex", id, r#"format!("{hit:x}")"#),
+        shown("UpperHex", id, r#"format!("{hit:#010X}")"#),
     ];
     none_are_found(&hidden.each_ref().map(String::as_str));
     let visible = [
@@ -605,6 +611,13 @@ fn a_text_has_what_its_impl_reads() {
         shown("Debug", "show(self, f)", debug),
         // It is another trait, or another way to use the value.
         shown("Display", id, debug),
+        shown("Display", id, r#"format!("{hit:x}")"#),
+        shown("Display", id, r#"format!("{hit:>8b}")"#),
+        shown("LowerHex", id, r#"format!("{hit}")"#),
+        shown("LowerHex", id, r#"format!("{hit:X}")"#),
+        // Rust calls the one of the type itself.
+        shown("Display", id, "hit.to_string()").replace("fn all(", "fn to_string("),
+        shown("Display", id, "Arc::new(hit).to_string()").replace("fn all(", "fn to_string("),
         shown("Debug", id, r#"format!("{}", hit.name)"#),
         shown("Debug", id, r#"format!("{hit:?} {}", hit.name)"#),
     ];

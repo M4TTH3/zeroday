@@ -144,28 +144,8 @@ const ERRORS: &[&str] = &[
     "wrap_err_with",
 ];
 
-/// Methods that give the same text again.
-const SAME_TEXT: &[&str] = &[
-    "as_bytes",
-    "as_deref",
-    "as_ref",
-    "as_str",
-    "borrow",
-    "clone",
-    "cloned",
-    "expect",
-    "into_inner",
-    "into_string",
-    "ok",
-    "to_owned",
-    "to_string",
-    "to_string_lossy",
-    "trim",
-    "unwrap",
-    "unwrap_or",
-    "unwrap_or_default",
-    "unwrap_or_else",
-];
+/// Methods that mostly give the same text again.
+const SAME_TEXT: &[&str] = &["trim", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
 
 /// Functions that get the path of a file, by the end of their full name.
 const OPENS: &[&str] = &[
@@ -509,6 +489,8 @@ fn fields(owner: Code<'_>) -> Vec<Shown<'_>> {
         _ => false,
     };
     let is_shown = |code: &Code| !code.attributes().into_iter().any(hides);
+    let is_error = owner.name().ends_with("Error")
+        || ["Error", "Snafu"].iter().any(|name| owner.derives(name));
     let mut found = Vec::new();
     let mut todo = vec![owner];
     while let Some(code) = todo.pop() {
@@ -520,6 +502,8 @@ fn fields(owner: Code<'_>) -> Vec<Shown<'_>> {
                         todo.push(part);
                         continue;
                     }
+                    // `Secret(String)` in an error says what went wrong with the secret.
+                    (_, "") if is_error => continue,
                     (_, "") => code.name(),
                     (_, name) => name,
                 };
@@ -582,10 +566,9 @@ fn is_secret<'t>(name: &str, around: impl Fn() -> &'t str) -> bool {
 /// The `x` in `&x.as_str()` and `hex::encode(x)`.
 fn without_calls(mut code: Code) -> Code {
     loop {
+        code = code.unwrapped();
         code = match code.kind() {
-            Kind::Borrow { value, .. } | Kind::Unary { value, .. } | Kind::OrReturn { value } => {
-                code.at(*value)
-            }
+            Kind::Unary { value, .. } => code.at(*value),
             Kind::MethodCall { receiver, .. } if SAME_TEXT.contains(&code.name()) => {
                 code.at(*receiver)
             }
@@ -831,6 +814,7 @@ mod tests {
             r#"#[derive(Debug)] enum Login { None, ApiKey(String) } fn f(l: Login) { info!("{l:?}"); }"#,
             r#"#[derive(Debug)] enum Login { Token { token: String } } fn f(l: Login) { info!("{l:?}"); }"#,
             r#"#[derive(Debug)] struct AccessToken(String); fn f(t: AccessToken) { info!("{t:?}"); }"#,
+            r#"#[derive(Debug)] enum LoginError { Wrong { password: String } } fn f(e: LoginError) { info!("{e:?}"); }"#,
             r#"#[derive(Debug)] struct Keys { private_key: [u8; 32] } fn f(k: Keys) { info!("{k:?}"); }"#,
             r#"#[derive(Derivative)] #[derivative(Debug)] struct S { password: String } fn f(s: S) { info!("{s:?}"); }"#,
             r#"#[cfg_attr(feature = "a", derive(Debug))] struct S { password: String } fn f(s: S) { info!("{s:?}"); }"#,
@@ -919,6 +903,13 @@ mod tests {
             // What a parser calls a word.
             r#"fn f(token: &str) -> anyhow::Result<()> { bail!("did not expect {token}") }"#,
             r#"#[derive(Debug)] struct Word { token: String, line: u32 } fn f(w: Word) { info!("{w:?}"); }"#,
+            // What went wrong with it.
+            r#"#[derive(Debug)] enum KeyError { Secret(String), MissingApiKey(String) } fn f(e: KeyError) { warn!("{e:?}"); }"#,
+            r#"use thiserror::Error; #[derive(Error, Debug)] enum Failed { #[error("Secret store: {0}")] Secret(String) }
+                fn f(e: Failed) { warn!("{e:?}"); }"#,
+            r#"#[derive(Debug, thiserror::Error)] enum Failed { Secret(String) } fn f(e: Failed) { warn!("{e:?}"); }"#,
+            r#"#[derive(Debug)] enum Error { Secret(String) } #[derive(Debug)] struct S { last: Option<Error> }
+                fn f(s: S) { warn!("{s:?}"); }"#,
         ] {
             finds(code, 0);
         }

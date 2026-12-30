@@ -501,6 +501,9 @@ impl Taint {
     /// `method("fill_bytes").arg(0)` is for a function that replaces what was in this argument.
     /// That only works for a whole variable, as in `random.fill_bytes(&mut key)`, and not for
     /// `&mut key[..4]`.
+    ///
+    /// A place that is both a sink and safe is no sink, such as the `n` in `data[n]` with
+    /// `sink(value_of(indexes)).cleaned_by(value_of(cx.limited_numbers()))`.
     pub fn cleaned_by(mut self, cleaner: impl Into<Cleaner>) -> Self {
         self.cleaners.push(cleaner.into());
         self

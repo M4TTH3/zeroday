@@ -127,6 +127,7 @@ A rule does not have to go by names alone:
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | Which `if` or `match` decides whether some code runs | `code.conditions()` |
 | What a function ends up doing, or everybody who gets to some code | `cx.walk()` |
+| What a value is without `&`, `?`, `.unwrap()` or `.clone()`, and what a variable was made from | `code.unwrapped()`, `code.made_from()` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
 | Where a number has a maximum | `cx.maximums()` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
@@ -206,6 +207,7 @@ It still misses
 
 - data that goes through the text of an error, another server, or a function that is stored in a table
 - a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
+- data that a handler sends to a worker through a channel in the state of the server, as in `state.jobs.send(Job::Run { query })`
 - a variable that your own `macro_rules` makes, as in `keep!(name, input)`
 - sources and cleaners in your own `macro_rules`, and calls in there to your own functions that lead to a sink. Name such a macro in the rule, as in `.sink(call("crate::save!"))`. `problems` lists macros where the called function is an input
 

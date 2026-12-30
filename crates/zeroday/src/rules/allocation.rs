@@ -243,8 +243,8 @@ fn safe_ones() -> Vec<Example> {
             r#"
 fn read_body(input: &mut impl Read) -> Result<Vec<u8>, Error> {
     let length = input.read_u64::<BigEndian>()?;
-    let is_too_large = length > MAX_LENGTH;
-    if is_too_large { return Err(Error::TooLarge); }
+    let is_allowed = match length { 1..=1_048_576 => true, _ => false };
+    if !is_allowed { return Err(Error::TooLarge); }
     let mut body = vec![0; length as usize];
     input.read_exact(&mut body)?;
     Ok(body)
@@ -416,16 +416,13 @@ pub(super) fn puts_bytes_together(code: Code) -> bool {
         _ => false,
     };
     // `let byte = r.read_u8()? as u64;`
-    let made_from = || match *left.created_by()?.kind() {
-        Kind::Let { value, .. } => value.map(|value| left.at(value)),
-        _ => None,
-    };
+    let is_made_wide = || left.made_from().is_some_and(is_wide);
     // Two bytes are not a lot.
     let is_far = match right.kind() {
         Kind::Literal(_) => right.text().parse().is_ok_and(|bits: u32| bits >= 16),
         _ => true,
     };
-    code.text_of(op) == "<<" && is_far && (is_wide(left) || made_from().is_some_and(is_wide))
+    code.text_of(op) == "<<" && is_far && (is_wide(left) || is_made_wide())
 }
 
 /// Whether a number becomes one of many in a list. After that, we no longer know which one
@@ -466,10 +463,7 @@ fn size(code: Code) -> Option<Code> {
         Kind::Macro { .. } if code.is_named("vec") => match args[..] {
             // `vec![0; count]`
             [list] => match list.kind() {
-                Kind::List { items } if items.len() == 2 => {
-                    let [item, count] = [items[0], items[1]].map(|part| list.at(part));
-                    is_repeated(code, item, count).then_some(count)
-                }
+                Kind::Repeat { count, .. } => Some(list.at(*count)),
                 _ => None,
             },
             _ => None,
@@ -495,15 +489,6 @@ fn size(code: Code) -> Option<Code> {
         }
         _ => None,
     }
-}
-
-/// Whether it is `vec![item; count]`, and not `vec![item, count]`.
-fn is_repeated(list: Code, item: Code, count: Code) -> bool {
-    let text = list.text();
-    let start = |part: Code| part.text().as_ptr() as usize - text.as_ptr() as usize;
-    let between = start(item) + item.text().len()..start(count);
-    text.get(between)
-        .is_some_and(|between| between.contains(';'))
 }
 
 /// Whether `x.resize(count, item)` is the one of a list. An image has one too.
@@ -679,6 +664,7 @@ mod tests {
             "if r.len() < n as usize { return Err(E); }",
             "if r.len() != n as usize { return Err(E); }",
             "if n > MAX { Err(E)? }",
+            "match n { _ if n > MAX => return Err(E), _ => {} }",
             "if n > MAX { n = MAX; }",
             "if !(1..=MAX).contains(&n) { return Err(E); }",
             "ensure!(n <= MAX, \"large\");",
@@ -725,7 +711,6 @@ mod tests {
         for check in [
             "if let Some(max) = max && n > max { return Err(E); }",
             "let data = data.get(..n as usize)?;",
-            "match n { _ if n > MAX => return Err(E), _ => {} }",
             "check(n)?;",
         ] {
             let code = format!(
@@ -744,6 +729,8 @@ mod tests {
             "fn f(i: &[u8]) { let (i, a) = be_u32(i)?; let (i, n) = be_u16(i)?; let v = vec![0; n as usize]; }",
             "fn f(r: R) { let n = r.read_u32()?; let v = vec![0, n]; let v = vec![(0, n)]; }",
             "fn f(r: R) { let n = r.read_u32()?; let v = vec![n; 4]; }",
+            "fn f(r: R) { let n = r.read_u32()?; let v = vec![(0, n)]; }",
+            "fn f(r: R) { let n = r.read_u32()?; let v = vec![0, /* ; */ n]; }",
             "fn f(r: R) { let n = r.read_u32()?; image.resize(n, height); }",
             "fn f(r: R) { let n = r.read_u32()?; let mut v = Vec::new(); for _ in 0..n { v.push(r.read_u8()?); } }",
             "fn f(r: R) { let n = r.read_u32()?; let mut v = Vec::new(); r.take(n as u64).read_to_end(&mut v)?; }",

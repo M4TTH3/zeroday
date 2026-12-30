@@ -1,5 +1,7 @@
 //! Finds numbers that have a maximum, as after `if count > MAX { return Err(..) }`.
 
+mod arms;
+mod changes;
 mod checked;
 mod checks;
 mod helpers;
@@ -12,6 +14,7 @@ mod values;
 use zeroday_ast::Place;
 
 use crate::{Code, ProjectCx};
+use changes::Changes;
 use signs::can_become_huge;
 use values::is_fixed;
 
@@ -82,7 +85,14 @@ impl<'a> Maximum<'a> {
     }
 
     /// Whether the maximum is written in the code, such as `100`, `MAX` or `2 * MAX`. If not, it
-    /// can be another number that somebody sent, as in `if count > header.total`.
+    /// can be another number that somebody sent, as in `if count > header.total`. The `N` of
+    /// `fn read<const N: usize>()` counts as written, since nobody can send it.
+    ///
+    /// It is also `false` for `count` after `if count * 4 > MAX`, or with a `+` or a `<<`, if we
+    /// know that this can be too large for the type of `count`. A release build starts again at
+    /// zero then, and a huge `count` gets through. That does not happen with
+    /// `count.checked_mul(4)` or `count.saturating_mul(4)`, or for a `u32` with
+    /// `u64::from(count) * 4`.
     pub fn is_constant(&self) -> bool {
         self.is_sure && self.by.iter().any(|&by| is_fixed(by))
     }
@@ -97,8 +107,9 @@ impl<'a> Maximum<'a> {
 impl<'a> ProjectCx<'a> {
     /// Every place where the code makes sure that a number is not larger than something else:
     ///
-    /// - `if count > MAX { return Err(..) }`, also with `assert!`, `ensure!`, `match` with an
-    ///   `if`, or `(1..=MAX).contains(&count)`
+    /// - `if count > MAX { return Err(..) }`, also with `assert!`, `ensure!`,
+    ///   `(1..=MAX).contains(&count)`, or `let is_small = count <= MAX;` before it
+    /// - `match count { 0..=100 => .., _ => return }`, and `match` with `n if n > MAX => return`
     /// - `if count > MAX { count = MAX }`, `count.min(MAX)`, `count.clamp(1, MAX)` and
     ///   `count % MAX`
     /// - `check(count)?`, `if !is_small(count) { return }` and the like, for a function of the
@@ -106,8 +117,9 @@ impl<'a> ProjectCx<'a> {
     /// - `&data[..count]`, which stops the program if there is less data
     ///
     /// More than 1 GB, such as `u32::MAX`, is no maximum. It also does not know a maximum that
-    /// the type has, as for a `u8`, one in the pattern of a `match`, or an answer that is in a
-    /// variable first.
+    /// the type has, as for a `u8`, or what is limited after a `match` where several arms go on
+    /// and each has another range. A check with a `#[cfg(..)]` of its own only counts for the code
+    /// in it.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Maximum, ProjectCx};
@@ -151,7 +163,9 @@ impl<'a> ProjectCx<'a> {
     /// ```
     ///
     /// A maximum that is a variable or a field does not count, because somebody could have sent
-    /// that too. [`ProjectCx::maximums`] has these, and says what counts at all.
+    /// that too. Neither does `if count * 4 > MAX`, if that can be too large for the type of
+    /// `count`, as [`Maximum::is_constant`] says. [`ProjectCx::maximums`] has these, and says what
+    /// counts at all.
     ///
     /// A number such as an `i32` that can be less than zero is left out where it can get to
     /// something like `count as usize`, because `-1` is huge after that.
@@ -173,9 +187,10 @@ impl<'a> ProjectCx<'a> {
 }
 
 fn find_all<'a>(cx: &ProjectCx<'a>) -> Vec<Maximum<'a>> {
-    let mut all: Vec<Maximum> = promises::checked(cx)
+    let changes = Changes::default();
+    let mut all: Vec<Maximum> = promises::checked(cx, &changes)
         .iter()
-        .flat_map(|function| function.maximums())
+        .flat_map(|function| function.maximums(&changes))
         .collect();
     all.retain_mut(|maximum| {
         let is_data = maximum.by.is_empty();

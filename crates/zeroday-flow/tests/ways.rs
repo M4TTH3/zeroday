@@ -629,3 +629,21 @@ fn each_source_can_have_its_own_route() {
     let once = "fn f() { let a = one(); let b = a + a; sink(b); }";
     assert_eq!(count(taint().every_source(), once), 1);
 }
+
+/// There is a limit for each function, and the first sinks must not use up all of it.
+#[test]
+fn every_sink_has_a_route_before_one_has_all() {
+    let sources: Vec<String> = (0..60).map(|n| format!("let a{n} = one();")).collect();
+    let all: Vec<String> = (0..60).map(|n| format!("a{n}")).collect();
+    let sinks = format!("sink(({}));", all.join(", ")).repeat(60);
+    let code = format!("fn f() {{ {} {sinks} }}", sources.concat());
+    let taint = Taint::new().source(call("one")).sink(call("sink"));
+    let few = look(&taint, &code);
+    assert_eq!((few.routes.len(), few.skipped.len()), (60, 0));
+    let outcome = look(&taint.every_source(), &code);
+    let ends = outcome.routes.iter().filter_map(|route| route.stops.last());
+    let ends: std::collections::HashSet<_> = ends.map(|stop| stop.place).collect();
+    assert_eq!((ends.len(), outcome.routes.len()), (60, 1_000));
+    // The manifest says that something was left out.
+    assert_eq!(outcome.skipped.len(), 1);
+}

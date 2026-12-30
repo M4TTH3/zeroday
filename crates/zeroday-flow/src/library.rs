@@ -638,6 +638,14 @@ pub fn says_the_same(method: &str) -> Option<bool> {
     }
 }
 
+/// Whether a method only says something about a value, such as how long it is, and does not
+/// give a part of it.
+pub fn only_describes(method: &str) -> bool {
+    matches!(method, "capacity" | "count" | "len" | "size_hint")
+        || method.starts_with("is_")
+        || method.starts_with("has_")
+}
+
 /// Whether a method tells if a character is a letter or a digit.
 pub fn is_a_kind_of_letter(method: &str) -> bool {
     matches!(
@@ -3758,6 +3766,34 @@ mod tests {
 
     use super::*;
     use crate::{Options, Taint, call, find_routes, web_request_params};
+
+    /// The table of `zeroday-ast` says what a method gives, and this has to fit to it.
+    #[test]
+    fn an_answer_is_the_same_as_in_the_table() {
+        use zeroday_ast::{Gives, gives};
+
+        for method in [
+            "context",
+            "expect",
+            "inspect_err",
+            "map_err",
+            "ok",
+            "ok_or",
+            "ok_or_else",
+            "unwrap",
+            "with_context",
+            "wrap_err",
+        ] {
+            let is_same = Some(Gives::Inside) == gives(method)
+                || matches!(gives(method), Some(Gives::OtherError | Gives::Itself));
+            assert!(is_same, "{method}");
+            assert_eq!(says_the_same(method), Some(true), "{method}");
+        }
+        for method in ["unwrap_or", "unwrap_or_default", "unwrap_or_else"] {
+            assert_eq!(gives(method), Some(Gives::InsideOr), "{method}");
+            assert_eq!(says_the_same(method), None, "{method}");
+        }
+    }
 
     /// Calls every dangerous function we know, with untrusted data in the
     /// argument that matters.

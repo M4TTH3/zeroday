@@ -314,9 +314,10 @@ impl<'a> Matcher<'a> {
         let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
             return None;
         };
-        let is_source = |name: &String, is_file: bool| {
+        // `is_other` is for what cannot be a request, whatever its name is.
+        let is_source = |name: &String, is_other: bool| {
             self.taint.sources.iter().any(|source| match source.0 {
-                Origin::WebRequest => !is_file && library::is_from_a_visitor(name),
+                Origin::WebRequest => !is_other && library::is_from_a_visitor(name),
                 Origin::InputOfType(ty) => project.name_ends_with(name, ty),
                 _ => false,
             })
@@ -324,15 +325,18 @@ impl<'a> Matcher<'a> {
         // It can also be in another type, such as `Option<Query<Params>>` or
         // `impl Into<Query<Params>>`.
         let mut seen = HashSet::new();
-        let mut todo = vec![Place { node: ty, ..param }];
+        // Each with whether it is in something like `Extension<..>`, which the server fills in.
+        // That is no request, but a rule can ask for the type in it.
+        let mut todo = vec![(Place { node: ty, ..param }, false)];
         let name = file.tree.text(file.tree.node(ty).span);
         let Some(bounds) = file.tree.bounds(ty, name) else {
             return Some(Untrusted::All);
         };
-        todo.extend(bounds.into_iter().map(|node| Place { node, ..param }));
+        let bounds = bounds.into_iter();
+        todo.extend(bounds.map(|node| (Place { node, ..param }, false)));
         let is_owned = visitors::is_owned(file, param.node);
-        while let Some(place) = todo.pop() {
-            if !seen.insert(place) {
+        while let Some((place, is_from_the_server)) = todo.pop() {
+            if !seen.insert((place, is_from_the_server)) {
                 continue;
             }
             let file = project.file(place.file);
@@ -352,10 +356,11 @@ impl<'a> Matcher<'a> {
             // web framework always has a type in it.
             let is_bare = matches!(file.tree.kind(place.node), Kind::NamedType { types, .. } if types.is_empty());
             let is_file = |name: &String| is_bare && name == "Path";
-            if names.iter().any(|name| is_source(name, is_file(name))) {
+            let is_other = |name: &String| is_from_the_server || is_file(name);
+            if names.iter().any(|name| is_source(name, is_other(name))) {
                 return Some(Untrusted::All);
             }
-            let mut makers = names.iter();
+            let mut makers = names.iter().filter(|_| !is_from_the_server);
             if let Some(maker) = makers.find_map(|name| self.visitors.maker(name, is_owned)) {
                 let made = self.made.as_ref();
                 match (made, maker.and_then(|maker| made?.get(&maker))) {
@@ -370,17 +375,20 @@ impl<'a> Matcher<'a> {
             }
             for &alias in names.iter().flat_map(|name| project.defined(name)) {
                 if let Kind::TypeAlias { ty, .. } = project.file(alias.file).tree.kind(alias.node) {
-                    todo.push(Place { node: *ty, ..alias });
+                    todo.push((Place { node: *ty, ..alias }, is_from_the_server));
                 }
             }
             let is_own = names.iter().any(|name| project.is_own(name));
             let last = file.tree.kind(place.node).name();
             let last = last.map_or("", |name| file.tree.text(name));
-            let has_none = library::is_from_the_server(last) || library::gets_requests(last);
-            if is_own || !has_none {
-                file.tree
-                    .each_child(place.node, &mut |node| todo.push(Place { node, ..place }));
+            if !is_own && library::gets_requests(last) {
+                continue;
             }
+            let is_from_the_server =
+                is_from_the_server || !is_own && library::is_from_the_server(last);
+            file.tree.each_child(place.node, &mut |node| {
+                todo.push((Place { node, ..place }, is_from_the_server));
+            });
         }
         None
     }
@@ -612,18 +620,23 @@ pub struct PassedFunction {
     pub gets: Option<HashSet<usize>>,
 }
 
-/// An argument that is safe if the answer of a call is a yes.
+/// An argument that is safe after some answer of a call.
 #[derive(Clone, Copy, Debug)]
 pub struct Checked {
     pub number: usize,
+    /// The answer. That is a yes, but not for `a.ne(&b)`.
+    pub answer: bool,
     /// Whether it is about all of the `file` in `file.owner`.
     pub is_part: bool,
 }
 
 impl Checked {
     fn all(number: usize) -> Self {
-        let is_part = false;
-        Checked { number, is_part }
+        Checked {
+            number,
+            answer: true,
+            is_part: false,
+        }
     }
 }
 
@@ -986,7 +999,7 @@ impl<'a> Sites<'a> {
                     Kind::Borrow { value, .. } => value,
                     _ => node,
                 };
-                matches!(tree.kind(node), Kind::List { .. })
+                matches!(tree.kind(node), Kind::List { .. } | Kind::Repeat { .. })
             }
             _ => false,
         };
@@ -1010,8 +1023,17 @@ impl<'a> Sites<'a> {
         let checked = |checks: &'a [Argument], is_part: bool| {
             let fits = |check: &&Argument| self.fits_for_sure(node, first, &check.function);
             let checks = checks.iter().filter(fits);
-            let numbers = checks.flat_map(|check| self.numbers(node, &call.args, check.which));
-            numbers.map(move |number| Checked { number, is_part })
+            checks.flat_map(move |check| {
+                // A rule that finds `a.ne(&b)` means the same as with `a != b`.
+                let is_ne = self.is_method(node).0 && self.name(node) == "ne";
+                let answer = !is_ne || check.function.picked().is_none();
+                let numbers = self.numbers(node, &call.args, check.which).into_iter();
+                numbers.map(move |number| Checked {
+                    number,
+                    answer,
+                    is_part,
+                })
+            })
         };
         let whole = checked(&taint.checks, false);
         let mut all: Vec<Checked> = whole.chain(checked(&taint.part_checks, true)).collect();
@@ -1127,10 +1149,13 @@ impl<'a> Sites<'a> {
         let taint = self.matcher.taint;
         let is_value = about == About::Value;
         let is_checked = is_value && taint.checks.iter().any(|check| has_it(&check.function));
-        let is_sink = is_value && taint.sinks.iter().any(|sink| has_it(&sink.function));
         // What comes out of a call is already decided.
         let runs = graph::runs(self.file().tree.kind(node));
         let outcome = self.outcome_by_rule(node, &[]).filter(|_| !runs);
+        // The `n` in `d[n]` can be a sink, and also be safe because somebody limited it.
+        let is_clean = outcome == Some(Output::Library(Effect::Clean));
+        let is_sink = is_value && taint.sinks.iter().any(|sink| has_it(&sink.function));
+        let is_sink = is_sink && !is_clean;
         let is_known = |output: &Output| {
             // The step before this one was the source.
             let is_source = self.matcher.picked.get(&place) == Some(&true);
@@ -1158,7 +1183,10 @@ impl<'a> Sites<'a> {
             };
             let checks = checks.iter().filter(has_it);
             let numbers = checks.flat_map(|check| self.numbers(node, &call.args, check.which));
-            let checked = numbers.map(|number| Checked { number, is_part });
+            let checked = numbers.map(|number| Checked {
+                is_part,
+                ..Checked::all(number)
+            });
             checked.collect::<Vec<_>>()
         };
         Site {

@@ -194,6 +194,8 @@ pub struct Follower<'a> {
     /// called twice.
     steps_of_calls: HashMap<NodeId, Option<StepId>>,
     is_cut: bool,
+    /// Whether there are [`MAX_HITS`] sinks with one hit each, so that no other one fits.
+    is_full: bool,
 }
 
 /// Which input gets a mark, the way to it, and how that goes on in the function that is
@@ -250,6 +252,7 @@ pub fn follow<'a>(
         kept: BTreeSet::new(),
         steps_of_calls: steps_of_calls(graph),
         is_cut: false,
+        is_full: false,
     };
     let known = walk(graph, &mut follower)?;
     let fields = &sites.matcher.fields;
@@ -563,9 +566,15 @@ impl<'a> Follower<'a> {
         let Value::In(var, ..) = value else {
             return None;
         };
-        // What a method without other inputs gives is also a part.
-        match &self.graph.step(self.graph.var(var).call?).action {
-            Action::Call(call) if call.args.len() == 1 => self.path_of(call.args[0]),
+        // What a method without other inputs gives is also a part. But who has a list does not
+        // depend on how long it is.
+        let step = self.graph.var(var).call?;
+        match &self.graph.step(step).action {
+            Action::Call(call)
+                if call.args.len() == 1 && !library::only_describes(self.name_of(step)) =>
+            {
+                self.path_of(call.args[0])
+            }
             _ => None,
         }
     }
@@ -1402,9 +1411,7 @@ impl<'a> Follower<'a> {
                         if self.is_better_way(&way, &known) {
                             self.hits.insert((at, sink, label), way);
                         }
-                    } else if self.hits.len() == MAX_HITS {
-                        self.is_cut = true;
-                    } else {
+                    } else if self.has_room(id, sink) {
                         self.hits.insert((id, sink, label), way);
                         self.seen.insert(key, id);
                     }
@@ -1429,6 +1436,32 @@ impl<'a> Follower<'a> {
                 }
             }
         }
+    }
+
+    /// Whether there can be one more hit for a sink. If there are too many already, one for a
+    /// new sink takes the place of a second one for another sink.
+    fn has_room(&mut self, id: StepId, sink: Place) -> bool {
+        if self.hits.len() < MAX_HITS {
+            return true;
+        }
+        self.is_cut = true;
+        let (first, last) = (Label::Source(None), Label::Input(u32::MAX));
+        let mut same = self.hits.range((id, sink, first)..=(id, sink, last));
+        if self.is_full || same.next().is_some() {
+            return false;
+        }
+        let mut counts: BTreeMap<(StepId, Place), usize> = BTreeMap::new();
+        for &(id, sink, _) in self.hits.keys() {
+            *counts.entry((id, sink)).or_default() += 1;
+        }
+        let most = counts.into_iter().max_by_key(|&(_, count)| count);
+        let most = most.filter(|&(_, count)| count > 1);
+        let extra = most.and_then(|((id, sink), _)| {
+            let mut all = self.hits.range((id, sink, first)..=(id, sink, last));
+            all.next_back().map(|(&key, _)| key)
+        });
+        self.is_full = extra.is_none();
+        extra.is_some_and(|extra| self.hits.remove(&extra).is_some())
     }
 
     /// Like [`Follower::better`], for two ways to a sink. Says whether to keep the new one.
@@ -1868,7 +1901,8 @@ impl Analysis for Follower<'_> {
             && let Action::Call(call) = &self.graph.step(step).action
         {
             let site = &self.calls[&step];
-            let checked = site.checked.iter().filter(|_| answer);
+            let checked = site.checked.iter();
+            let checked = checked.filter(|checked| checked.answer == answer);
             let checked = checked.filter_map(|checked| {
                 let arg = *call.args.get(checked.number)?;
                 match checked.is_part {

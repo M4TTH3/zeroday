@@ -794,6 +794,12 @@ fn a_list_has_a_type() {
             ("let all: Option<&mut [u8]>; all", "Option<(list)<u8>>"),
             ("let all: [[u8; 2]; 3]; all", "(list)<(list)<u8>>"),
             ("let all: [_; 3]; all", "(list)<unknown>"),
+            ("vec![0_u8, // one; two\n 1]", "Vec<u8>"),
+            ("vec![(0_u8, true); 3]", "Vec<(tuple)<u8, bool>>"),
+            ("vec![[0_u8; 4]; 3]", "Vec<(list)<u8>>"),
+            ("vec![[0_u8; 4]]", "Vec<(list)<u8>>"),
+            ("vec![[[0_u8; 4]; 2]]", "Vec<(list)<(list)<u8>>>"),
+            ("vec![ /* a */ 0_u8; 3]", "Vec<u8>"),
             // As a value.
             ("[1_u8, 2]", "(list)<u8>"),
             ("[1, 2, 3_i64]", "(list)<i64>"),

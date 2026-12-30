@@ -3,6 +3,7 @@
 //! This only knows common ones. For the rest the answer is `None`. The search for the type of a
 //! value is in [`types`](crate::types).
 
+use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, TUPLE, Type, UNKNOWN_ERROR};
 use crate::{Kind, NodeId, Tree};
 
@@ -181,20 +182,12 @@ pub fn opened(ty: &Type) -> Option<Type> {
 /// Whether what a method of an `Option` or a `Result` gives still has the value that was in
 /// there, as after `unwrap` or `map_err`.
 pub fn keeps_the_value(method: &str) -> bool {
-    changes_the_error(method) || opens(method) || matches!(method, "inspect_err" | "ok")
+    // An iterator has an `inspect` too.
+    opens(method) || gives(method) == Some(Gives::OtherError) || method == "inspect_err"
 }
 
 fn changes_the_error(method: &str) -> bool {
-    matches!(
-        method,
-        "context"
-            | "map_err"
-            | "ok_or"
-            | "ok_or_else"
-            | "with_context"
-            | "wrap_err"
-            | "wrap_err_with"
-    )
+    gives(method) == Some(Gives::OtherError) && method != "ok"
 }
 
 /// Whether a method is told which error to give, and does not only add something to it.
@@ -212,10 +205,7 @@ pub fn error_of(ty: &Type) -> Option<Type> {
 
 /// Whether a method takes the value out of an `Option` or a `Result`.
 fn opens(method: &str) -> bool {
-    matches!(
-        method,
-        "expect" | "unwrap" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else"
-    )
+    matches!(gives(method), Some(Gives::Inside | Gives::InsideOr))
 }
 
 /// What a method gives if somebody has to say the type in it, as in `text.parse::<u8>()`.

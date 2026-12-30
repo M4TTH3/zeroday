@@ -96,7 +96,11 @@ fn expressions() {
         ("x as u64", "Cast(Path x, NamedType u64)"),
         ("a[1]", "Index(Path a, 1)"),
         ("(a, 1)", "List(Path a, 1)"),
-        ("[0; n]", "List(0, Path n)"),
+        ("[0; n]", "Repeat(0, Path n)"),
+        ("[a, /* ; */ n]", "List(Path a, Path n)"),
+        ("[(0, n)]", "List(List(0, Path n))"),
+        ("[[0; 4]; n]", "Repeat(Repeat(0, 4), Path n)"),
+        ("[0; n /* a, b */]", "Repeat(0, Path n)"),
         ("!a", "Unary(Path a)"),
         ("a + b", "Binary(Path a, Path b)"),
         ("(a)", "Path a"),
@@ -298,6 +302,10 @@ fn macros_are_read_like_calls() {
         ),
         (
             "vec![a.unwrap(); 3]",
+            "Macro(Path vec, Repeat(MethodCall unwrap(Path a), 3))",
+        ),
+        (
+            "vec![(a.unwrap(), 3)]",
             "Macro(Path vec, List(MethodCall unwrap(Path a), 3))",
         ),
         (

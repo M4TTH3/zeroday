@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Tree, Type};
+use zeroday_ast::{FormatPart, Kind, LIST, NodeId, Place, Project, Tree, Type};
 
 /// The trait that puts an argument into a text, for each one that is in there.
 pub fn in_macro(tree: &Tree, args: &[NodeId]) -> Vec<(usize, &'static str)> {
@@ -14,18 +14,28 @@ pub fn in_macro(tree: &Tree, args: &[NodeId]) -> Vec<(usize, &'static str)> {
                 style,
             } = part
             {
-                all.push((
-                    arg,
-                    if style.contains('?') {
-                        "Debug"
-                    } else {
-                        "Display"
-                    },
-                ));
+                all.extend(shown_with(style).map(|interface| (arg, interface)));
             }
         }
     }
     all
+}
+
+/// The trait for what comes after the `:`, such as `>8x`. `None` for something new.
+fn shown_with(style: &str) -> Option<&'static str> {
+    Some(match style.trim_end().chars().last() {
+        Some('?') => "Debug",
+        Some('x') => "LowerHex",
+        Some('X') => "UpperHex",
+        Some('o') => "Octal",
+        Some('b') => "Binary",
+        Some('e') => "LowerExp",
+        Some('E') => "UpperExp",
+        Some('p') => "Pointer",
+        Some(other) if other.is_alphabetic() => return None,
+        // A width, a precision or nothing.
+        _ => "Display",
+    })
 }
 
 /// For a value of your own type, the full name of that and the fields that its own `impl Debug`
@@ -37,7 +47,22 @@ pub fn fields_in_text(
 ) -> Option<(String, BTreeSet<String>)> {
     let ty = project.type_of(value)?;
     let ty = own_type(&ty);
-    let name = format!("{}::fmt", ty.name);
+    let [function] = own_impls(project, &ty.name, interface)[..] else {
+        return None;
+    };
+    let tree = &project.file(function.file).tree;
+    Some((ty.name.clone(), read_from_self(tree, function.node)?))
+}
+
+/// Whether `{:?}` shows each field of one of your own types with the `Debug` of the field, as
+/// after `#[derive(Debug)]`.
+pub fn is_derived(project: &Project, ty: &str, interface: &str) -> bool {
+    interface == "Debug" && project.is_own(ty) && own_impls(project, ty, interface).is_empty()
+}
+
+/// The `fmt` of each `impl Debug` or `impl Display` that you wrote for a type.
+fn own_impls(project: &Project, ty: &str, interface: &str) -> Vec<Place> {
+    let name = format!("{ty}::fmt");
     let functions = project.defined(&name).iter().filter(|function| {
         let tree = &project.file(function.file).tree;
         let around = tree.node(function.node).parent;
@@ -51,20 +76,16 @@ pub fn fields_in_text(
         let of = tree.kind(of).name().map(|name| tree.text(name));
         of == Some(interface)
     });
-    let [function] = functions.collect::<Vec<_>>()[..] else {
-        return None;
-    };
-    let tree = &project.file(function.file).tree;
-    Some((ty.name.clone(), read_from_self(tree, function.node)?))
+    functions.copied().collect()
 }
 
 /// The `User` in `Arc<Option<User>>`.
-fn own_type(ty: &Type) -> &Type {
+pub fn own_type(ty: &Type) -> &Type {
     let mut found = ty;
     loop {
         let target = found.with_target().last().unwrap_or(found);
         found = match (&*target.name, target.args.first()) {
-            ("Option" | "Vec", Some(item)) => item,
+            ("Option" | "Vec" | LIST, Some(item)) => item,
             _ => return target,
         };
     }

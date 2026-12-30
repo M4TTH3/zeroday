@@ -634,9 +634,9 @@ impl<'s> Translator<'s> {
                     _ => other(node, parts),
                 }
             }
-            "tuple_expression" | "array_expression" | "unit_expression" => Kind::List {
-                items: self.list(children(node)),
-            },
+            "tuple_expression" | "array_expression" | "unit_expression" => {
+                list_or_repeat(node, self.list(children(node)))
+            }
             "unary_expression" if self.text(node).starts_with('&') => {
                 // It was changed for the parser, see `with_plain_signs`.
                 let after = skip_space_and_comments(&self.text(node)[1..]);
@@ -1260,5 +1260,16 @@ fn nothing() -> Kind {
     Kind::Pattern {
         path: None,
         parts: Vec::new(),
+    }
+}
+
+/// Tells `[a, b]` and `[a; b]` apart. This is not in the function that needs it, because that
+/// one calls itself, and each variable in there takes up space on the stack.
+fn list_or_repeat(node: Node, items: Vec<NodeId>) -> Kind {
+    match items[..] {
+        [item, count] if node.child_by_field_name("length").is_some() => {
+            Kind::Repeat { item, count }
+        }
+        _ => Kind::List { items },
     }
 }

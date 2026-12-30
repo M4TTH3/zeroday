@@ -368,6 +368,16 @@ impl Tree {
         &self.tokens[first..first + count]
     }
 
+    /// The `item` in `vec![item; count]`, if this is all that is in the macro. There, it has no
+    /// brackets of its own.
+    pub fn repeated_in_macro(&self, code: NodeId) -> Option<NodeId> {
+        let &Kind::Repeat { item, .. } = self.kind(code) else {
+            return None;
+        };
+        let start = |id| self.tokens(self.node(id).span).first();
+        (start(code) == start(item)).then_some(item)
+    }
+
     /// The code in a form that stays the same when only its formatting, its
     /// comments or the inside of a body changes. Used to recognise a finding.
     pub fn signature(&self, span: Span) -> String {

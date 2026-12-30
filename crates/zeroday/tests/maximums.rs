@@ -52,7 +52,8 @@ fn finds(count: usize, code: &str) {
     assert_eq!(found.len(), count, "{code}");
 }
 
-/// Runs each piece of code after a number `n` was read.
+/// Runs each piece of code after a number `n` was read. `count` is how often it can still be too
+/// large in `load(n)`.
 #[track_caller]
 fn each(count: usize, helpers: &str, bodies: &[&str]) {
     for body in bodies {
@@ -89,7 +90,8 @@ fn a_number_with_a_maximum_is_safe() {
             "load(n.clamp(1, MAX));",
             "load(n % MAX);",
             "let all = n * 4; if all > MAX { return Err(E); } load(all);",
-            "let all = n * 4; if all > MAX { return Err(E); } load(n);",
+            "let all = n.checked_mul(4)?; if all > MAX { return Err(E); } load(n);",
+            "if n.saturating_add(4) > MAX { return Err(E); } load(n);",
             "let h = Page { size: n }; if h.size > MAX { return Err(E); } load(h.size);",
         ],
     );
@@ -131,8 +133,163 @@ fn these_are_no_maximum() {
             "if n > MAX { return Err(E); } let n = other; load(n);",
             "if n > MAX { return Err(E); } loop { load(n); n += other; }",
             "load(n); if n > MAX { return Err(E); }",
+            "if n > MAX { return Err(E); } n *= other; load(n);",
+            "if n > MAX { return Err(E); } change(&mut n); load(n);",
+            "if n > MAX { n = other; } load(n);",
+            "if r.read() > 100 { return Err(E); } load(r.read());",
+            // The check is not always asked.
+            "if a { log(); } else if n > MAX { return Err(E); } load(n);",
+            // It has to be larger here.
+            "if (0..MAX).contains(&n) { return Err(E); } load(n);",
+            // Only a part of the number is small.
+            "if n as u32 > 100 { return Err(E); } load(n);",
         ],
     );
+    let other_min = "fn min(a: u64, b: u64) -> u64 { a }";
+    each(1, other_min, &["let n = min(n, MAX); load(n);"]);
+    // What this gives can change, although it looks like a constant.
+    let limit = "struct Limit; const LIMIT: Limit = Limit;
+         impl Limit { fn get(&self) -> u64 { read_file() } }";
+    each(
+        1,
+        limit,
+        &["if n > LIMIT.get() { return Err(E); } load(n);"],
+    );
+}
+
+#[test]
+fn a_match_can_check_it() {
+    each(
+        0,
+        "",
+        &[
+            "match n { n if n > MAX => return Err(E), _ => {} } load(n);",
+            "match n { _ if n > MAX => return Err(E), _ => {} } load(n);",
+            "match n { 0 => return Err(E), x if x > MAX => return Err(E), x => load(x) }",
+            "let n = match n { n if n > MAX => return Err(E), n => n }; load(n);",
+            "match n { 0..=100 => load(n), _ => {} }",
+            "match n { x @ 1..=100 => load(x), _ => {} }",
+            "match n { ..=100 => {} _ => return Err(E) } load(n);",
+            "match n { 0..=100 => {} _ => panic!() } load(n);",
+            "match n { 0..=MAX => {} _ => return Err(E) } load(n);",
+            "match n { x if x > MAX => return Err(E), 0 => log(), _ => {} } load(n);",
+        ],
+    );
+    each(
+        1,
+        "",
+        &[
+            "match n { n if n < MAX => return Err(E), _ => {} } load(n);",
+            "match n { n if n > MAX => log(n), _ => {} } load(n);",
+            "match n { x if x > MAX => load(x), _ => {} }",
+            "match n { 0..=100 => {} _ => load(n) }",
+            "match n { 0..=100 => {} _ => log(n) } load(n);",
+            "match n { 0..=HUGE => {} _ => return Err(E) } load(n);",
+            "match n { 100.. => {} _ => return Err(E) } load(n);",
+            "match other { x if x > MAX => return Err(E), _ => {} } load(n);",
+            "match other { 0..=100 => load(n), _ => {} }",
+            // The first arm is not always asked.
+            "match n { 0 => {} x if a && x > MAX => return Err(E), _ => {} } load(n);",
+            "match data { [] if n > MAX => return Err(E), _ => {} } load(n);",
+            "match n { 0..=100 => {} _ => return Err(E) } n = other; load(n);",
+            "#[cfg(unix)] match n { 0..=100 => {} _ => return Err(E) } load(n);",
+        ],
+    );
+}
+
+#[test]
+fn the_answer_can_be_in_a_variable() {
+    each(
+        0,
+        "",
+        &[
+            "let ok = n <= MAX; if ok { load(n); }",
+            "let ok = n <= MAX; if !ok { return Err(E); } load(n);",
+            "let large = n > MAX; if a || large { return Err(E); } load(n);",
+            "let large = n > MAX; let bad = large || n == 0; if bad { return Err(E); } load(n);",
+            "let ok = n <= MAX; ensure!(ok); load(n);",
+            "let ok = (1..=MAX).contains(&n); if !ok { return Err(E); } load(n);",
+        ],
+    );
+    each(
+        1,
+        "",
+        &[
+            "let ok = n <= MAX; load(n);",
+            "let ok = n > MAX; if ok { load(n); }",
+            "let ok = n <= MAX; n = other; if ok { load(n); }",
+            "let ok = n <= MAX; loop { if ok { load(n); } n = other; }",
+            "let mut ok = n <= MAX; ok = a; if ok { load(n); }",
+            "let ok = n <= MAX; let ok = a; if ok { load(n); }",
+            "let ok = other <= MAX; if ok { load(n); }",
+        ],
+    );
+    let helper = "fn is_small(n: u64) -> bool { let ok = n <= MAX; ok }";
+    each(0, helper, &["if is_small(n) { load(n); }"]);
+}
+
+#[test]
+fn strange_code_does_not_take_forever() {
+    let answers: String = (1..200)
+        .map(|n| format!("let a{n} = a{} && a{};", n - 1, n - 1))
+        .collect();
+    let arms: String = (0..2000)
+        .map(|n| format!("x if x > {n} + MAX => return Err(E),"))
+        .collect();
+    let fields: String = (0..2000).map(|n| format!("self.a{n} = 1;")).collect();
+    let all = "p.all();".repeat(2000);
+    let code = format!(
+        "impl P {{ fn all(&mut self) {{ {fields} }} }}
+         fn f(r: R, p: &mut P) -> Result<(), E> {{
+             let n: u64 = r.read(); let a0 = n <= MAX; {answers}
+             if a199 {{ load(n); }} match n {{ {arms} _ => {{}} }}
+             if p.size > MAX {{ return Err(E); }} {all} Ok(()) }}"
+    );
+    finds(0, &code);
+}
+
+/// In a release build, `184467440737095517 * 100` is 84.
+#[test]
+fn a_number_that_can_be_too_large_for_its_type() {
+    for (check, count) in [
+        ("let n: u64 = r.read(); if n * 100 > MAX { return; }", 1),
+        ("let n: u64 = r.read(); if n + 4 > MAX { return; }", 1),
+        ("let n: u64 = r.read(); if n << 2 > MAX { return; }", 1),
+        (
+            "let n: u64 = r.read(); let all = 4 * n; if all > MAX { return; }",
+            1,
+        ),
+        ("let n: u32 = r.read(); if n * 4 > 100 { return; }", 1),
+        (
+            "let n: u32 = r.read(); if (n * 4) as u64 > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); if n as u64 * 4 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); if u64::from(n) * 4 > MAX { return; }",
+            0,
+        ),
+        ("let n: u16 = r.read(); if n * 4 > 100 { return; }", 0),
+        ("let n: u64 = r.read(); if n / 4 > MAX { return; }", 0),
+        ("let n: u64 = r.read(); if n - 4 > MAX { return; }", 0),
+        (
+            "let n: u64 = r.read(); if n.checked_mul(4)? > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u64 = r.read(); if n > MAX || n * 100 > MAX { return; }",
+            0,
+        ),
+        // Nobody wrote the type down.
+        ("let n = r.read(); if n * 4 > MAX { return; }", 0),
+    ] {
+        finds(count, &format!("fn f(r: R) {{ {check} load(n as u64); }}"));
+    }
+    let names = "fn f(r: R) { let names: Vec<u8> = r.read(); if names.len() + 4 > 100 { return; } load(names.len()); }";
+    finds(0, names);
 }
 
 /// How much data there is does not say much about how many rows somebody can ask for.
@@ -146,12 +303,6 @@ fn the_length_of_data_is_not_written_in_the_code() {
             "if n > data.len() { return Err(E); } load(n);",
         ],
     );
-}
-
-/// `count` is the number of ways that are left.
-#[track_caller]
-fn with_check(count: usize, helper: &str, bodies: &[&str]) {
-    each(count, helper, bodies);
 }
 
 #[test]
@@ -168,26 +319,28 @@ fn a_function_can_check_it() {
         "let Ok(()) = check(n) else { return Err(E); }; load(n);",
         "let size = n as usize; check(size as u64)?; load(n);",
     ];
-    with_check(0, check, &calls);
+    each(0, check, &calls);
     for helper in [
         "fn check(n: u64) -> Result<(), E> { if n <= MAX { Ok(()) } else { Err(E) } }",
         "fn check(n: u64) -> Result<(), E> { ensure!(n <= MAX); Ok(()) }",
         "fn check(n: u64) -> Option<()> { if n > MAX { return None; } Some(()) }",
         "fn check(n: u64) -> Result<(), E> { let n = n as usize; if n > 100 { bail!(E) } log(n)?; Ok(()) }",
-        "fn check(n: u64) { if n > MAX { panic!(); } }",
-        "fn check(n: u64) { assert!(n <= MAX); }",
         // One that asks another one.
         "fn check(n: u64) -> Result<(), E> { inner(n, MAX) }
          fn inner(n: u64, max: u64) -> Result<(), E> { if n > max { return Err(E); } Ok(()) }",
         "fn check(n: u64) -> Result<(), E> { inner(n)?; Ok(()) }
          fn inner(n: u64) -> Result<(), E> { if n > MAX { return Err(E); } Ok(()) }",
     ] {
-        with_check(0, helper, &["check(n)?; load(n);"]);
+        each(0, helper, &["check(n)?; load(n);"]);
     }
-    let any = "fn check(n: u64) { assert!(n <= MAX); }";
-    with_check(0, any, &["check(n); load(n);"]);
+    for helper in [
+        "fn check(n: u64) { if n > MAX { panic!(); } }",
+        "fn check(n: u64) { assert!(n <= MAX); }",
+    ] {
+        each(0, helper, &["check(n); load(n);"]);
+    }
     let later = "async fn check(n: u64) -> Result<(), E> { if n > MAX { return Err(E); } Ok(()) }";
-    with_check(0, later, &["check(n).await?; load(n);"]);
+    each(0, later, &["check(n).await?; load(n);"]);
 }
 
 #[test]
@@ -198,7 +351,7 @@ fn a_function_can_answer_whether_it_is_small() {
         "fn is_small(n: u64) -> bool { if n > MAX { return false; } true }",
         "fn is_small(n: u64) -> bool { !is_large(n) } fn is_large(n: u64) -> bool { n > MAX }",
     ] {
-        with_check(
+        each(
             0,
             helper,
             &[
@@ -207,7 +360,7 @@ fn a_function_can_answer_whether_it_is_small() {
                 "ensure!(is_small(n)); load(n);",
             ],
         );
-        with_check(
+        each(
             1,
             helper,
             &[
@@ -222,7 +375,7 @@ fn a_function_can_answer_whether_it_is_small() {
 #[test]
 fn a_function_that_checks_something_else() {
     let check = "fn check(n: u64) -> Result<(), E> { if n > MAX { return Err(E); } Ok(()) }";
-    with_check(
+    each(
         1,
         check,
         &[
@@ -248,19 +401,34 @@ fn a_function_that_checks_something_else() {
         // It checks another number than the one that the caller has.
         "fn check(mut n: u64) -> Result<(), E> { n -= 1; n = b(); if n > MAX { return Err(E); } Ok(()) }",
         "fn check(n: u64) -> Result<(), E> { let n = b(); if n > MAX { return Err(E); } Ok(()) }",
+        // Only on one system.
+        "#[cfg(unix)] fn check(n: u64) -> Result<(), E> { if n > MAX { return Err(E); } Ok(()) }
+         #[cfg(windows)] fn check(n: u64) -> Result<(), E> { Ok(()) }",
         // We cannot know which one it is.
         "trait Check { fn check(n: u64) -> Result<(), E>; }",
     ] {
-        with_check(1, helper, &["check(n)?; load(n);"]);
+        each(1, helper, &["check(n)?; load(n);"]);
     }
     let two =
         "fn check(n: u64, max: u64) -> Result<(), E> { if n > max { return Err(E); } Ok(()) }";
-    with_check(0, two, &["check(n, MAX)?; load(n);"]);
-    with_check(
+    each(0, two, &["check(n, MAX)?; load(n);"]);
+    each(
         1,
         two,
         &["check(n, other)?; load(n);", "check(n, HUGE)?; load(n);"],
     );
+}
+
+#[test]
+fn an_answer_that_nobody_waits_for() {
+    // The own `ok` is always fine.
+    let answer = "enum Answer { Good, None } impl Answer { fn ok(self) -> Option<()> { Some(()) } }
+         fn check(n: u64) -> Answer { if n > MAX { return Answer::None; } Answer::Good }";
+    each(1, answer, &["check(n).ok()?; load(n);"]);
+    // It can end before the check.
+    let answer = "fn check(n: u64) -> Result<bool, E> { if n > MAX { return Err(E); } Ok(true) }";
+    each(1, answer, &["if a && check(n)? { log(); } load(n);"]);
+    each(0, answer, &["if check(n)? && a { log(); } load(n);"]);
 }
 
 #[test]
@@ -280,6 +448,111 @@ fn a_method_can_check_a_part_of_it() {
         );
         finds(count, &code);
     }
+    // It is larger again before the method ends.
+    finds(
+        1,
+        "struct Page { size: u64 }
+         impl Page {
+             fn check(&mut self) -> Result<(), E> { if self.size > MAX { return Err(E); } self.grow(); Ok(()) }
+             fn grow(&mut self) { self.size *= 1000; }
+         }
+         fn f(r: R) -> Result<(), E> { let mut p = Page { size: r.read() }; p.check()?; load(p.size); Ok(()) }",
+    );
+    // Each call can give another number.
+    finds(
+        1,
+        "struct D { r: R }
+         impl D {
+             fn size(&mut self) -> u64 { self.r.read() }
+             fn f(&mut self) -> Result<(), E> { if self.size() > MAX { return Err(E); } load(self.size()); Ok(()) }
+         }",
+    );
+}
+
+/// Something changes all of `p` between the check and `load(p.size)`, or only a part of it.
+#[test]
+fn a_change_of_the_whole_value() {
+    let page = "struct Page { size: u64, from: u64, names: Vec<String> }
+         impl Page {
+             fn grow(&mut self) { self.size *= 1000; }
+             fn grow_later(&mut self) { self.names.clear(); self.grow(); }
+             fn move_on(&mut self) { self.from += 1; }
+             fn move_on_later(&mut self) { log(self.size); self.move_on(); }
+             fn look(&self) -> u64 { self.size }
+         }
+         fn fill(p: &mut Page) { p.size = u64::MAX; }
+         fn fill_later(p: &mut Page) { fill(p); }
+         fn fill_names(p: &mut Page) { p.names.push(name()); }
+         fn show(p: &Page) {}";
+    let changes = [
+        "p.grow();",
+        "p.grow_later();",
+        "*p = other;",
+        "fill(p);",
+        "fill(&mut *p);",
+        "fill_later(p);",
+        "unknown::fill(p);",
+        "p.frobnicate();",
+        "p.read_from(file)?;",
+        "std::mem::swap(p, &mut other);",
+        "let q = &mut *p; q.grow();",
+    ];
+    let others = [
+        "",
+        "p.move_on();",
+        "p.move_on_later();",
+        "fill_names(p);",
+        "p.names.push(name());",
+        "p.names.sort();",
+        "p.look();",
+        "show(p);",
+        "log(p.look());",
+        "log(p.frobnicate());",
+        "log(p.to_string());",
+        "p.size -= 1;",
+        "p.from = 5;",
+        "other.grow();",
+    ];
+    let all = [(&changes[..], 1), (&others[..], 0)];
+    for (count, change) in all
+        .iter()
+        .flat_map(|(all, count)| all.iter().map(move |one| (*count, one)))
+    {
+        let code = format!(
+            "{page} fn f(r: R, p: &mut Page, mut other: Page) -> Result<(), E> {{
+                 p.size = r.read(); if p.size > MAX {{ return Err(E); }} {change} load(p.size); Ok(()) }}"
+        );
+        finds(count, &code);
+    }
+}
+
+/// Another build does not have the check.
+#[test]
+fn a_check_with_a_condition_of_its_own() {
+    each(
+        1,
+        "",
+        &[
+            "#[cfg(debug_assertions)] if n > MAX { return Err(E); } load(n);",
+            "#[cfg(debug_assertions)] assert!(n <= MAX); load(n);",
+            "#[cfg(test)] { if n > MAX { return Err(E); } } load(n);",
+            "#[cfg(feature = \"strict\")] check(n)?; load(n);",
+            "debug_assert!(n <= MAX); load(n);",
+            "if cfg!(debug_assertions) { if n > MAX { return Err(E); } } load(n);",
+        ],
+    );
+    each(
+        0,
+        "",
+        &[
+            "#[cfg(unix)] { if n > MAX { return Err(E); } load(n); }",
+            "#[cfg(unix)] if n <= MAX { load(n); }",
+            "#[allow(unused)] if n > MAX { return Err(E); } load(n);",
+        ],
+    );
+    let all = "#[cfg(unix)] fn f(r: R) -> Result<(), E> {
+         let n: u64 = r.read()?; if n > MAX { return Err(E); } load(n); Ok(()) }";
+    finds(0, all);
 }
 
 /// Somebody can send `-1`, which has a maximum. It is only huge as another type.
@@ -303,6 +576,10 @@ fn a_number_below_zero() {
             "if n > 100 { return Err(E); } let p = Page { size: n }; load(p.size as u64);",
             1,
         ),
+        (
+            "if n > 100 { return Err(E); } let mut p = Page { size: 0 }; p.size = n; load(p.size as u64);",
+            1,
+        ),
         ("load(size(r)? as u64);", 1),
         ("load(size(r)?);", 0),
         (
@@ -323,6 +600,54 @@ fn a_number_below_zero() {
             "fn pass(n: i64) {{ load(n as u64); }}
              fn size(r: R) -> Result<i64, E> {{ let n: i64 = r.read(); if n > 100 {{ return Err(E); }} Ok(n) }}
              fn f(r: R) -> Result<(), E> {{ let n: i64 = r.read(); {body} Ok(()) }}"
+        );
+        finds(count, &code);
+    }
+}
+
+/// Each of these gets a number that is at most 100, but that can be `-1`.
+#[test]
+fn a_method_on_a_number_below_zero() {
+    for (body, count) in [
+        // What we know keeps the sign.
+        ("let n = Some(n).context(\"x\")?; load(n as usize);", 1),
+        (
+            "let n = Some(n).with_context(|| \"x\")?; load(n as usize);",
+            1,
+        ),
+        ("let n = Some(n).wrap_err(\"x\")?; load(n as usize);", 1),
+        (
+            "let n = Some(n).filter(|n| *n != 3).unwrap(); load(n as usize);",
+            1,
+        ),
+        ("load(n.pow(3) as usize);", 1),
+        ("load(n.max(m) as usize);", 1),
+        ("load(n.clamp(-5, 5) as usize);", 1),
+        ("load(std::cmp::min(n, 5) as usize);", 1),
+        ("load(i128::from(n) as usize);", 1),
+        ("load(Some(n).map(|n| n as usize).unwrap());", 1),
+        ("load(Some(n).map(|n| n + 1).unwrap() as usize);", 1),
+        ("load(n.abs_diff(1));", 1),
+        // Nobody knows these.
+        ("let n = Some(n).frobnicate()?; load(n as usize);", 1),
+        ("let n = n.frobnicate(); load(n);", 1),
+        ("load(n.frobnicate(1).unwrap());", 1),
+        ("load(Some(n).map(frobnicate).unwrap());", 1),
+        // These do no harm, also with a name that nobody knows after them.
+        ("load(n); show(n.to_string().frobnicate());", 0),
+        ("load(n); if n.is_frobnicated() { return Err(E); }", 0),
+        ("load(n); if n.cmp(&3).is_lt() { return Err(E); }", 0),
+        ("load(n.try_into().unwrap());", 0),
+        ("load(Some(n).map(|n| n + 1).unwrap());", 0),
+        ("load(Some(n).context(\"x\")?);", 0),
+        ("load(n.max(0).frobnicate());", 0),
+        // A library gets it, and there is no wall of findings for each query.
+        ("load(n); items().limit(n).frobnicate();", 0),
+        ("load(n); frobnicate(n);", 0),
+    ] {
+        let code = format!(
+            "fn f(r: R, m: i64) -> Result<(), E> {{
+                 let n: i64 = r.read(); if n > 100 {{ return Err(E); }} {body} Ok(()) }}"
         );
         finds(count, &code);
     }
@@ -400,18 +725,30 @@ fn a_maximum_says_where_it_comes_from() {
     }
 }
 
-/// The number of what is in `it(..)`.
-fn number(code: &str, others: &str) -> Option<u128> {
+/// What the input of `it(..)` can be, and whether `number()` fits to that.
+#[track_caller]
+fn numbers(code: &str, others: &str) -> Vec<Option<u128>> {
     let code = format!("{LIB} {others} fn f(x: u32) {{ {code}; }}");
     let files = [("src/limits.rs", LIMITS), ("src/lib.rs", &code)];
-    let rule = |cx: FileCx, out: &mut Findings| {
+    let (send, receive) = std::sync::mpsc::channel();
+    run(&files, move |cx: FileCx, _: &mut Findings| {
         let calls = cx.find(|code| matches!(code.kind(), Kind::Call { .. }) && code.name() == "it");
-        let number = calls[0].args()[0].number();
-        out.report(calls[0], format!("{number:?}"));
-    };
-    let message = run(&files, rule)[0].message().to_owned();
-    let number = message.strip_prefix("Some(")?;
-    number.strip_suffix(')')?.parse().ok()
+        let input = calls[0].args()[0];
+        send.send((input.number(), input.possible_numbers()))
+            .expect("the test waits for it");
+    });
+    let (number, all) = receive.recv().expect("the rule ran");
+    let only = (all.len() == 1).then_some(all[0]).flatten();
+    assert_eq!(number, only, "{code}");
+    all
+}
+
+/// The only number of what is in `it(..)`.
+#[track_caller]
+fn number(code: &str, others: &str) -> Option<u128> {
+    let all = numbers(code, others);
+    assert_eq!(all.len(), 1, "{code}");
+    all[0]
 }
 
 #[test]
@@ -459,23 +796,102 @@ fn the_number_in_some_code() {
 
 #[test]
 fn a_constant_with_several_values() {
-    for (others, expected) in [
+    let bits = "#[cfg(feature = \"old\")] pub const BITS: usize = 1024;
+         #[cfg(not(feature = \"old\"))] pub const BITS: usize = 2048;";
+    for (code, others, expected) in [
+        ("it(BITS)", bits, vec![Some(1024), Some(2048)]),
+        ("it(BITS / 8)", bits, vec![Some(128), Some(256)]),
+        // The largest one gives the smallest answer here.
+        ("it(4096 - BITS)", bits, vec![Some(2048), Some(3072)]),
+        ("let y = BITS; it(&y)", bits, vec![Some(1024), Some(2048)]),
+        ("it(BITS as u8)", bits, vec![None]),
+        ("it(BITS * x)", bits, vec![None]),
         (
-            "#[cfg(unix)] pub const SIZE: u8 = 1; #[cfg(windows)] pub const SIZE: u8 = 2;",
-            Some(2),
+            "it(PATH_MAX)",
+            "#[cfg(unix)] pub const PATH_MAX: usize = libc::PATH_MAX;
+             #[cfg(windows)] pub const PATH_MAX: usize = 260;",
+            vec![None, Some(260)],
         ),
-        ("pub static SIZE: u8 = 3;", Some(3)),
-        ("pub static mut SIZE: u8 = 3;", None),
-        // Broken code does not run forever.
-        ("pub const SIZE: u8 = SIZE;", None),
+        // It is the same everywhere.
         (
+            "it(SIZE)",
+            "#[cfg(unix)] pub const SIZE: u8 = 2; #[cfg(windows)] pub const SIZE: u8 = 1 + 1;",
+            vec![Some(2)],
+        ),
+        ("it(SIZE)", "pub static SIZE: u8 = 3;", vec![Some(3)]),
+        ("it(SIZE)", "pub static mut SIZE: u8 = 3;", vec![None]),
+        // Broken code does not run forever.
+        ("it(SIZE)", "pub const SIZE: u8 = SIZE;", vec![None]),
+        (
+            "it(SIZE)",
             "pub const SIZE: u8 = B + B; pub const B: u8 = SIZE + SIZE;",
-            None,
+            vec![None],
         ),
     ] {
-        assert_eq!(number("it(SIZE)", others), expected, "{others}");
+        assert_eq!(numbers(code, others), expected, "{code} {others}");
     }
+    // A variable can have several too.
+    let variables = "#[cfg(unix)] let y = 1; #[cfg(windows)] let y = 2; it(y + 1)";
+    assert_eq!(numbers(variables, ""), [Some(2), Some(3)]);
+    let one_is_read = "let y = x; #[cfg(windows)] let y = 2; it(y)";
+    assert_eq!(numbers(one_is_read, ""), [None, Some(2)]);
+    let one_can_change = "#[cfg(unix)] let mut y = 1; #[cfg(windows)] let y = 2; it(y)";
+    assert_eq!(numbers(one_can_change, ""), [None]);
     let of_trait = "trait Sized { const SIZE: u8 = 4; }
          impl Sized for A { const SIZE: u8 = 5; } impl Sized for B {}";
     assert_eq!(number("it(A::SIZE)", of_trait), Some(5));
+
+    // Whoever calls these decides.
+    for others in [
+        "trait Sized { const SIZE: u8 = 4; } fn g<X: Sized>() { it(X::SIZE); }",
+        "fn g<const MAX: usize>() { it(MAX); }",
+        "struct S; impl<const MAX: usize> S { fn g() { it(2 * MAX); } }",
+    ] {
+        assert_eq!(number("", others), None, "{others}");
+    }
+    let other_function = "fn g<const MAX: usize>() {} fn h() { it(MAX); }";
+    assert_eq!(number("", other_function), Some(100));
+
+    // With more than a few, we do not know all of them.
+    let many: String = (0..50)
+        .map(|size| format!("#[cfg(size = \"{size}\")] pub const SIZE: u32 = {size};"))
+        .collect();
+    let all = numbers("it(SIZE + SIZE)", &many);
+    assert_eq!((all[0], all.len()), (None, 20));
+}
+
+/// Nobody can send that, so it is a maximum. Its size has nothing to do with a constant that has
+/// the same name.
+#[test]
+fn a_generic_with_the_name_of_a_constant() {
+    let body = "{ let n: u64 = r.read()?; if n > HUGE { return Err(E); } load(n); Ok(()) }";
+    finds(
+        0,
+        &format!("fn f<const HUGE: u64>(r: R) -> Result<(), E> {body}"),
+    );
+    finds(
+        1,
+        &format!("fn f<const MAX: u64>(r: R) -> Result<(), E> {body}"),
+    );
+}
+
+/// Each value of a constant has to be a maximum.
+#[test]
+fn a_maximum_with_several_values() {
+    let small = "#[cfg(unix)] const MOST: u64 = 10; #[cfg(windows)] const MOST: u64 = 20;";
+    let huge = "#[cfg(unix)] const MOST: u64 = 10; #[cfg(windows)] const MOST: u64 = u64::MAX;";
+    let bodies = [
+        "if n > MOST { return Err(E); } load(n);",
+        "load(n.min(MOST));",
+        "let most = MOST; if n > most * 2 { return Err(E); } load(n);",
+    ];
+    each(0, small, &bodies);
+    each(1, huge, &bodies);
+    finds(
+        0,
+        &format!(
+            "{small} fn f(r: R) -> Result<(), E> {{
+                 let n: i64 = r.read(); load(n.clamp(MOST, 100) as u64); Ok(()) }}"
+        ),
+    );
 }

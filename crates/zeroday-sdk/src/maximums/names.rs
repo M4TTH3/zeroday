@@ -1,7 +1,6 @@
 //! Numbers that have a name, such as `count` or `header.count`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use zeroday_ast::Kind;
 
@@ -50,28 +49,5 @@ impl<'a> Name<'a> {
     pub fn parts(&self) -> (Option<Code<'a>>, &str) {
         let field = self.text.find('.').map_or("", |start| &self.text[start..]);
         (self.created_by, field)
-    }
-}
-
-/// Every place where a function changes a value, if it can be larger after that.
-pub(super) fn changes_in(function: Code) -> HashMap<Name, Vec<Code>> {
-    let mut changes: HashMap<Name, Vec<Code>> = HashMap::new();
-    for value in function.inside().filter_map(changed) {
-        changes.entry(Name::of(value)).or_default().push(value);
-    }
-    changes
-}
-
-fn changed(code: Code) -> Option<Code> {
-    match *code.kind() {
-        Kind::Assign { target, op, .. } => {
-            let op = op.map(|op| code.text_of(op));
-            (!matches!(op, Some("-=" | "/=" | "%=" | ">>=" | "&="))).then(|| code.at(target))
-        }
-        Kind::Borrow {
-            mutable: true,
-            value,
-        } => Some(code.at(value)),
-        _ => None,
     }
 }

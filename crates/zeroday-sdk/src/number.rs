@@ -7,6 +7,9 @@ use crate::Code;
 /// So that strange code does not take forever.
 const MAX_PARTS: usize = 100;
 
+/// If there are more, one of them is `None`.
+const MAX_NUMBERS: usize = 20;
+
 /// More than this is no limit. It is 1 GB for bytes.
 const HUGE: u128 = 1 << 30;
 
@@ -33,17 +36,18 @@ enum Step<'a> {
     Join(&'a str),
     /// The number has to fit in this type.
     Fit(&'a str),
-    /// Only keeps the largest of the last ones.
-    Largest(usize),
+    /// Each of the last ones is possible.
+    Any(usize),
 }
 
 impl<'a> Code<'a> {
     /// The number that this code stands for, if somebody wrote it down. That is 4096 for
     /// `4 * 1024`, 255 for `0xff_usize` and 65535 for `u16::MAX`. It also looks up a constant of
-    /// the project, and a variable without `mut`. If a constant has one value for each system,
-    /// this is the largest.
+    /// the project, and a variable without `mut`.
     ///
     /// `None` for everything else, such as `count + 1`, a constant of a library, `-1` or `0.5`.
+    /// It is also `None` if a constant has another value for each system or feature.
+    /// [`Code::possible_numbers`] gives all of those.
     ///
     /// ```
     /// use zeroday_sdk::{Code, ProjectCx};
@@ -59,54 +63,96 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn number(self) -> Option<u128> {
+        match self.possible_numbers()[..] {
+            [number] => number,
+            _ => None,
+        }
+    }
+
+    /// Every number that this code can stand for, from small to large. A constant can have
+    /// several, one for each `#[cfg(..)]`. For the rest this works like [`Code::number`].
+    ///
+    /// `None` stands for a value that we cannot know, and comes first. There is always at least
+    /// one, so this is `[None]` for `count + 1`.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// Every `new_key(BITS)` that is too short, also if that is only so with one feature.
+    /// fn short_keys<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     let is_short = |bits: &Code| {
+    ///         let mut bits = bits.possible_numbers().into_iter().flatten();
+    ///         bits.any(|bits| bits < 2048)
+    ///     };
+    ///     let mut keys = cx.calls("crate::new_key");
+    ///     keys.retain(|key| key.args().first().is_some_and(is_short));
+    ///     keys
+    /// }
+    /// ```
+    pub fn possible_numbers(self) -> Vec<Option<u128>> {
         let mut parts = 0;
-        let mut numbers: Vec<u128> = Vec::new();
+        // What each step gave, with all numbers that it can be.
+        let mut done: Vec<Vec<Option<u128>>> = Vec::new();
         let mut todo = vec![Step::Read(self)];
         while let Some(step) = todo.pop() {
-            let number = match step {
+            let mut numbers = match step {
                 Step::Read(code) => {
                     parts += 1;
-                    match simple_number(code) {
-                        Some(number) => number,
-                        None => {
-                            let steps = steps(code).filter(|_| parts <= MAX_PARTS)?;
-                            todo.extend(steps);
-                            continue;
-                        }
+                    let number = simple_number(code);
+                    let steps = || steps(code).filter(|_| parts <= MAX_PARTS);
+                    if number.is_none()
+                        && let Some(steps) = steps()
+                    {
+                        todo.extend(steps);
+                        continue;
                     }
+                    vec![number]
                 }
                 Step::Join(sign) => {
-                    let right = numbers.pop()?;
-                    join(sign, numbers.pop()?, right)?
+                    let right = done.pop().unwrap_or_default();
+                    let left = done.pop().unwrap_or_default().into_iter();
+                    let join = |left: Option<u128>, right: Option<u128>| join(sign, left?, right?);
+                    left.flat_map(|left| right.iter().map(move |&right| join(left, right)))
+                        .collect()
                 }
                 Step::Fit(ty) => {
-                    let number = numbers.pop()?;
-                    let fits = largest(ty).is_none_or(|max| number <= max);
-                    fits.then_some(number)?
+                    let fits = |number: &u128| largest(ty).is_none_or(|max| *number <= max);
+                    let numbers = done.pop().unwrap_or_default().into_iter();
+                    numbers.map(|number| number.filter(fits)).collect()
                 }
-                Step::Largest(count) => {
-                    let start = numbers.len().checked_sub(count)?;
-                    numbers.drain(start..).max()?
+                Step::Any(count) => {
+                    let start = done.len().saturating_sub(count);
+                    done.drain(start..).flatten().collect()
                 }
             };
-            numbers.push(number);
+            numbers.sort_unstable();
+            numbers.dedup();
+            if numbers.len() > MAX_NUMBERS {
+                numbers.truncate(MAX_NUMBERS);
+                numbers[0] = None;
+            }
+            done.push(numbers);
         }
-        numbers.pop()
+        done.pop().unwrap_or_default()
+    }
+
+    /// Whether we know every number that this can be.
+    pub(crate) fn is_known_number(self) -> bool {
+        !self.possible_numbers().contains(&None)
     }
 
     /// Whether it can be such a large number that it limits nothing.
     pub(crate) fn is_huge(self) -> bool {
+        let is_huge = |number: u128| number > HUGE;
         let mut todo = vec![self];
         for _ in 0..MAX_PARTS {
             let Some(code) = todo.pop() else { break };
-            let is_huge = match code.number() {
-                Some(number) => number > HUGE,
-                // In `usize::MAX / size_of::<Item>()`, we do not know all of it.
-                None => code
-                    .inside()
-                    .any(|part| largest_of_type(part).is_some_and(|number| number > HUGE)),
-            };
-            if is_huge {
+            let numbers = code.possible_numbers();
+            // In `usize::MAX / size_of::<Item>()`, we do not know all of it.
+            let has_huge = || code.inside().filter_map(largest_of_type).any(is_huge);
+            if numbers.iter().copied().flatten().any(is_huge)
+                || numbers.contains(&None) && has_huge()
+            {
                 return true;
             }
             match *code.kind() {
@@ -117,6 +163,16 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Whether it is the `N` of `fn read<const N: usize>()`. There can be a constant with the same
+    /// name, but this is not it.
+    fn is_generic(self) -> bool {
+        let tree = &self.source().tree;
+        let mut names = self
+            .around()
+            .flat_map(|code| tree.generics(code.place.node));
+        names.any(|&name| tree.text(name) == self.text())
+    }
+
     /// What a name that never changes stands for: the value of a variable without `mut`, or each
     /// value that a constant can have. Empty for other code.
     fn fixed_values(self) -> Vec<Code<'a>> {
@@ -124,7 +180,10 @@ impl<'a> Code<'a> {
             return Vec::new();
         }
         if self.created_by().is_some() {
-            return self.made_from().into_iter().collect();
+            return self.each_made_from();
+        }
+        if self.is_generic() {
+            return Vec::new();
         }
         let constants = self.definitions().into_iter();
         let constants =
@@ -143,8 +202,6 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
         Kind::Cast { value, ty } => {
             vec![Step::Fit(code.at(ty).name()), Step::Read(code.at(value))]
         }
-        Kind::Borrow { value, .. } => vec![Step::Read(code.at(value))],
-        Kind::Unary { op, value } if code.text_of(op) == "*" => vec![Step::Read(code.at(value))],
         Kind::Path { .. } => {
             let values = code.fixed_values();
             // Each type can have its own value for the constant of a trait.
@@ -155,11 +212,15 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
             if values.is_empty() || values.iter().any(is_of_trait) {
                 return None;
             }
-            let largest = Step::Largest(values.len());
+            let any = Step::Any(values.len());
             let values = values.into_iter().map(Step::Read);
-            std::iter::once(largest).chain(values).collect()
+            std::iter::once(any).chain(values).collect()
         }
-        _ => return None,
+        // `&MAX` and `MAX.into()`
+        _ => {
+            let inside = code.unwrapped();
+            vec![Step::Read(Some(inside).filter(|&inside| inside != code)?)]
+        }
     })
 }
 

@@ -355,6 +355,7 @@ impl<'a> Search<'a> {
                 Some(Type::new(std_types::ITERATOR, vec![item]))
             }
             Kind::List { items } => self.list(place, items),
+            &Kind::Repeat { item, .. } => Some(Type::new(LIST, vec![self.item(place, &[item])])),
             Kind::Await { value } => self.awaited(at(*value)),
             Kind::Async { body } => {
                 let given = self.value(at(*body)).unwrap_or_else(Type::unknown);
@@ -575,7 +576,13 @@ impl<'a> Search<'a> {
     fn made_by_macro(&self, path: Place, args: &[NodeId]) -> Option<Type> {
         match macro_name(self.project, self.project.file(path.file), path.node)? {
             "format" => Some(Type::plain("String")),
-            "vec" => Some(Type::new("Vec", vec![self.item(path, args)])),
+            // `vec![item; 3]`, and not a list in a list as in `vec![[item; 3]]`.
+            "vec" => {
+                let tree = &self.project.file(path.file).tree;
+                let item = args.first().and_then(|&only| tree.repeated_in_macro(only));
+                let items = item.as_ref().map_or(args, std::slice::from_ref);
+                Some(Type::new("Vec", vec![self.item(path, items)]))
+            }
             _ => None,
         }
     }
@@ -604,31 +611,12 @@ impl<'a> Search<'a> {
         /// In a long list of numbers, none of them may say its type.
         const MAX_ITEMS: usize = 8;
 
-        let tree = &self.project.file(place.file).tree;
-        let text = |id: NodeId| tree.text(tree.node(id).span);
-        // In `vec![None; size]`, the reader puts the `None; size` together.
-        let items = match items {
-            &[only] => match tree.kind(only) {
-                Kind::List { items: both } if !text(only).starts_with(['(', '[']) => both,
-                _ => items,
-            },
-            _ => items,
-        };
-        // There, the second one only says how many there are.
-        let is_filled = match items {
-            &[item, count] => {
-                let (start, end) = (tree.node(item).span.end, tree.node(count).span.start);
-                tree.text(Span { start, end }).contains(';')
-            }
-            _ => false,
-        };
-        let count = if is_filled { 1 } else { MAX_ITEMS };
-        let mut items = items.iter().take(count);
+        let mut items = items.iter().take(MAX_ITEMS);
         let ty = items.find_map(|&node| self.value(Place { node, ..place }));
         ty.unwrap_or_else(Type::unknown)
     }
 
-    /// The type of `(a, b)`, `[a, b]` or `[a; 4]`.
+    /// The type of `(a, b)` or `[a, b]`.
     fn list(&self, place: Place, items: &[NodeId]) -> Option<Type> {
         let tree = &self.project.file(place.file).tree;
         if tree.text(tree.node(place.node).span).starts_with('[') {

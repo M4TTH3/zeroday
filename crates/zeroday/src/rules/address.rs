@@ -662,6 +662,7 @@ fn is_compared(address: Code) -> bool {
             // `Ipv4Net::new(..)`
             Kind::Call { callee, .. } => around.at(*callee).text().contains("Net"),
             Kind::List { .. } => around.text().starts_with('['),
+            Kind::Repeat { .. } => true,
             Kind::Macro { .. } => around.name() == "vec",
             Kind::MethodCall { .. } => ["contains", "eq", "starts_with"].contains(&around.name()),
             Kind::Block { .. } | Kind::Closure { .. } | Kind::Global { .. } | Kind::Let { .. } => {

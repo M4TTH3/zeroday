@@ -93,31 +93,7 @@ const WRAPS: &[&str] = &[
 ];
 /// These get a closure that makes it.
 const LAZY: &[&str] = &["Lazy", "LazyCell", "LazyLock"];
-const SAME: &[&str] = &[
-    "Ok",
-    "Some",
-    "as_os_str",
-    "as_path",
-    "as_ref",
-    "as_str",
-    "canonicalize",
-    "clone",
-    "context",
-    "display",
-    "expect",
-    "into",
-    "into_os_string",
-    "into_owned",
-    "into_string",
-    "map_err",
-    "to_owned",
-    "to_path_buf",
-    "to_str",
-    "to_string",
-    "to_string_lossy",
-    "unwrap",
-    "with_context",
-];
+const SAME: &[&str] = &["Ok", "Some", "canonicalize", "display"];
 
 /// Words for something that others cannot guess, or only with a lot of luck.
 const RANDOM: &[&str] = &[
@@ -813,13 +789,14 @@ fn after_folder(text: &str) -> Option<&str> {
 
 /// The path in `&path`, `path.clone()` or `PathBuf::from(path)`.
 fn same(code: Code) -> Option<Code> {
+    let inside = code.unwrapped();
+    if inside != code {
+        return Some(inside);
+    }
     match code.kind() {
-        Kind::Borrow { value, .. }
-        | Kind::Unary { value, .. }
-        | Kind::OrReturn { value }
-        | Kind::Await { value }
-        | Kind::Named { value, .. }
-        | Kind::Cast { value, .. } => Some(code.at(*value)),
+        Kind::Unary { value, .. } | Kind::Named { value, .. } | Kind::Cast { value, .. } => {
+            Some(code.at(*value))
+        }
         Kind::MethodCall { receiver, .. } if SAME.contains(&code.name()) => {
             Some(code.at(*receiver))
         }

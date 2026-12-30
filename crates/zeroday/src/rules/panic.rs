@@ -93,12 +93,6 @@ const TRIMS: &[&str] = &[
     "trim_start_matches",
 ];
 
-/// Methods that give the same data or number, maybe as another type.
-const SAME: &[&str] = &[
-    "as_bytes", "as_mut", "as_ref", "as_slice", "as_str", "borrow", "clone", "deref", "to_owned",
-    "to_vec",
-];
-
 /// Methods that say something about how much data there is, or that do not panic.
 const LOOKS: &[&str] = &[
     "as_array",
@@ -270,17 +264,12 @@ fn function_of(code: Code) -> Option<Code> {
 }
 
 /// The `data` in `&data`, `*data`, `data.as_bytes()` and so on.
-fn plain(mut code: Code) -> Code {
-    loop {
-        code = match *code.kind() {
-            Kind::Borrow { value, .. } | Kind::Cast { value, .. } | Kind::OrReturn { value } => {
-                code.at(value)
-            }
-            Kind::Unary { op, value } if code.text_of(op) == "*" => code.at(value),
-            Kind::MethodCall { receiver, .. } if SAME.contains(&code.name()) => code.at(receiver),
-            _ => return code,
-        }
+fn plain(code: Code) -> Code {
+    let mut code = code.unwrapped();
+    while let Kind::Cast { value, .. } = *code.kind() {
+        code = code.at(value).unwrapped();
     }
+    code
 }
 
 fn is_same(a: Code, b: Code) -> bool {
@@ -337,7 +326,7 @@ fn follow(code: Code, goes_on: fn(Code) -> bool) -> Vec<Code> {
             }
             if !has(&found, part) {
                 found.push(part);
-                todo.extend(made_from(part).filter(|&by| goes_on(by)));
+                todo.extend(part.made_from().filter(|&by| goes_on(by)));
             }
         }
     }
@@ -346,17 +335,6 @@ fn follow(code: Code, goes_on: fn(Code) -> bool) -> Vec<Code> {
 
 fn has(all: &[Code], code: Code) -> bool {
     all.iter().any(|&one| is_same(one, code))
-}
-
-/// The `b` in `let a = b` and in `if let Some(a) = b`.
-fn made_from(variable: Code) -> Option<Code> {
-    match *variable.created_by()?.kind() {
-        Kind::Let {
-            value: Some(value), ..
-        }
-        | Kind::LetCondition { value, .. } => Some(variable.at(value)),
-        _ => None,
-    }
 }
 
 /// The sign and both sides of a comparison.
@@ -416,7 +394,9 @@ fn cuts_text(cut: Code) -> bool {
         return false;
     };
     let is_text = ["String", "str"].iter().any(|ty| text.has_type(ty))
-        || made_from(text).is_some_and(|by| TRIMS.contains(&by.name()));
+        || text
+            .made_from()
+            .is_some_and(|by| TRIMS.contains(&by.name()));
     if !is_text && !(text.type_of().is_none() && is_shown(cut)) {
         return false;
     }
@@ -427,7 +407,7 @@ fn cuts_text(cut: Code) -> bool {
         _ => end,
     };
     // `text.len().min(200)`, but not `end.min(text.len())`
-    let sides = min_of(made_from(limit).unwrap_or(limit));
+    let sides = min_of(limit.made_from().unwrap_or(limit));
     let is_own = |side: &Code| measured(*side).is_some_and(|of| is_same(of, plain(text)));
     let is_shorter = sides.iter().any(is_own) && sides.iter().any(|&side| is_fixed(side));
     // It was found in the text, as in `let end = text.find(':')`.
@@ -744,14 +724,14 @@ fn is_enough(cut: Code, data: Code, end: Code, checks: &[Code]) -> bool {
     let numbers: Vec<Code> = variables(end).filter(is_number).collect();
     // The `start` and `count` in `let end = start + count`.
     let parts = summed(end).into_iter().filter(is_number);
-    let is_part = |one: &Code| !made_from(*one).is_some_and(is_sum);
+    let is_part = |one: &Code| !one.made_from().is_some_and(is_sum);
     let parts: Vec<Code> = parts.filter(is_part).collect();
     let has_all = |known: Vec<Code>| {
         let is_known = |numbers: &[Code]| numbers.iter().all(|&one| has(&known, one));
         !numbers.is_empty() && (is_known(&numbers) || is_known(&parts))
     };
     let is_length = |side: Code| {
-        let by = variables(side).filter_map(made_from);
+        let by = variables(side).filter_map(Code::made_from);
         let mut codes = by.chain([side]).flat_map(Code::inside).filter_map(measured);
         codes.any(|of| has(&all, of))
     };
@@ -773,7 +753,7 @@ fn is_enough(cut: Code, data: Code, end: Code, checks: &[Code]) -> bool {
         };
         is_own && args.into_iter().any(has_number)
     };
-    made_from(plain(data)).is_some_and(has_number)
+    plain(data).made_from().is_some_and(has_number)
         || checks
             .iter()
             .any(|&code| code.is_written_before(cut) && is_check(code))
@@ -833,7 +813,7 @@ fn is_how_much_was_read(code: Code) -> bool {
         .filter(|part| matches!(part.kind(), Kind::Binding { .. }));
     let is_second = names.map(Code::name).skip(1).eq([code.text()]);
     is_second
-        && made_from(code).is_some_and(|by| {
+        && code.made_from().is_some_and(|by| {
             let mut calls = by.inside().map(Code::name);
             calls.any(|name| name.ends_with("_var") || name.contains("_varint"))
         })

@@ -99,6 +99,7 @@ fn items(project: &Project, list: Place) -> Option<Vec<Place>> {
                 return None;
             }
             Kind::List { items } => return Some(items.iter().map(place).collect()),
+            Kind::Repeat { item, .. } => return Some(vec![place(item)]),
             Kind::Macro { path, args } => {
                 let name = macro_name(project, file, *path);
                 let is_list = matches!(name, Some("vec" | "phf_set" | "hashset"));
@@ -260,6 +261,7 @@ fn is_fixed(project: &Project, mut todo: Vec<Place>) -> bool {
         match file.tree.kind(code.node) {
             Kind::Literal(_) => {}
             Kind::List { items } => todo.extend(items.iter().map(place)),
+            Kind::Repeat { item, .. } => todo.push(place(item)),
             Kind::Borrow { value, .. } | Kind::Unary { value, .. } => todo.push(place(value)),
             Kind::Path { .. } => match set_to(project, code) {
                 Some(value) => todo.push(value),

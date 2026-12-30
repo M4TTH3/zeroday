@@ -60,24 +60,6 @@ impl<'a> Code<'a> {
         }
     }
 
-    /// The `b` in `let a = b` or `let Some(a) = b`, for a variable `a` that cannot change after
-    /// that.
-    pub(crate) fn made_from(self) -> Option<Code<'a>> {
-        let by = self.created_by()?;
-        let (Kind::Let { .. } | Kind::LetCondition { .. }) = by.kind() else {
-            return None;
-        };
-        let mut pattern = by.pattern();
-        if let Kind::Pattern { parts, .. } = pattern.kind()
-            && let (Some(true), &[part]) = (pattern.is_for_good(), &parts[..])
-        {
-            pattern = pattern.at(part);
-        }
-        let is_it = matches!(pattern.kind(), Kind::Binding { mutable: false, .. });
-        by.value()
-            .filter(|_| is_it && matches!(self.kind(), Kind::Path { .. }))
-    }
-
     /// Whether a pattern is for a good answer such as `Ok(x)`, or for a bad one such as `Err(x)`.
     pub(crate) fn is_for_good(self) -> Option<bool> {
         let name = match *self.kind() {
@@ -192,7 +174,7 @@ impl<'a> Code<'a> {
     }
 
     /// The part of a `let`, input, loop or arm that creates variables.
-    fn pattern(self) -> Code<'a> {
+    pub(crate) fn pattern(self) -> Code<'a> {
         match self.kind() {
             Kind::Let { pattern, .. }
             | Kind::Param { pattern, .. }

@@ -201,6 +201,11 @@ pub enum Kind {
     List {
         items: Vec<NodeId>,
     },
+    /// `[item; count]`, also as what is in a `vec![item; count]`.
+    Repeat {
+        item: NodeId,
+        count: NodeId,
+    },
     Unary {
         op: Span,
         value: NodeId,
@@ -295,6 +300,7 @@ impl Kind {
             Kind::File { items } | Kind::Interface { items, .. } | Kind::List { items } => {
                 all(&[items]);
             }
+            Kind::Repeat { item, count } => all(&[&[*item, *count]]),
             Kind::Module { items, .. } => all(&[items.as_deref().unwrap_or_default()]),
             Kind::Import { .. } | Kind::Literal(_) | Kind::Continue { .. } => {}
             Kind::Function {

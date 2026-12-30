@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use zeroday_ast::Kind;
 
 use super::Maximum;
+use super::changes::{Changes, ChangesIn};
 use super::checks::{Check, Part, checks, cut_to};
 use super::helpers::{Helpers, Limited};
-use super::names::{Name, changes_in};
+use super::names::Name;
 use super::values::{is_fixed, is_positive, is_signed, is_value};
 use crate::Code;
 
@@ -58,7 +59,7 @@ impl<'a> Checked<'a> {
         parts.any(|part| part.start <= at && at <= part.end())
     }
 
-    pub fn maximums(&self) -> Vec<Maximum<'a>> {
+    pub fn maximums(&self, changes: &Changes<'a>) -> Vec<Maximum<'a>> {
         let mut all: Vec<Maximum> = own_code(self.function)
             .filter_map(|code| self.cut(code))
             .collect();
@@ -69,7 +70,7 @@ impl<'a> Checked<'a> {
         for code in own_code(self.function).filter(|&code| is_value(code)) {
             uses.entry(Name::of(code)).or_default().push(code);
         }
-        let changes = changes_in(self.function);
+        let changes = changes.in_function(self.function);
         let mut left = MAX_USES;
         for check in &self.checks {
             let mut maximum = Maximum {
@@ -130,14 +131,12 @@ impl<'a> Checked<'a> {
 
 /// Where a number can be larger again, because of a change after the check. `None` if there are
 /// too many changes.
-fn end_of(check: &Check, name: &Name, changes: &HashMap<Name, Vec<Code>>) -> Option<usize> {
-    let owners = name.with_owners();
-    let changes = owners.filter_map(|owner| changes.get(&owner)).flatten();
-    let changes: Vec<&Code> = changes.collect();
-    let start = check.part.start;
+fn end_of<'a>(check: &Check<'a>, name: &Name<'a>, changes: &ChangesIn<'a>) -> Option<usize> {
+    let changes: Vec<Code> = changes.of(name).take(MAX_CHANGES + 1).collect();
+    let start = check.limited.since.unwrap_or(check.part.start);
     let places = changes
         .iter()
-        .filter_map(|&&change| starts_after(change, start));
+        .filter_map(|&change| starts_after(change, start));
     let end = places.min().unwrap_or(check.part.end());
     (changes.len() <= MAX_CHANGES).then(|| end.min(check.part.end()))
 }

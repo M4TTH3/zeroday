@@ -280,6 +280,203 @@ fn a_rule_can_look_for_values() {
     finds(taint, &codes);
 }
 
+/// A text only has the field if your own `impl Debug` or `impl Display` shows it.
+#[test]
+fn a_text_can_hide_a_field() {
+    let hides = |interface: &str, shown: &str| {
+        format!(
+            "{USER} struct Session {{ user: User, id: u64 }}
+             impl fmt::{interface} for User {{
+                 fn fmt(&self, f: &mut Formatter) -> Result {{ write!(f, \"{{}}\", self.{shown}) }} }}"
+        )
+    };
+    let session = |shown: &str| {
+        format!(
+            "{USER} struct Session {{ user: User, id: u64 }} impl fmt::Debug for Session {{
+                 fn fmt(&self, f: &mut Formatter) -> Result {{ write!(f, \"{{:?}}\", self.{shown}) }} }}"
+        )
+    };
+    // The type of `items` does not say that there are users in it.
+    let page = |shown: &str| {
+        format!(
+            "{USER} struct Page<T> {{ items: Vec<T>, size: u8 }} impl<T: Debug> fmt::Debug for Page<T> {{
+                 fn fmt(&self, f: &mut Formatter) -> Result {{ write!(f, \"{{:?}}\", self.{shown}) }} }}"
+        )
+    };
+    let debug = "fn f(u: &User) { log::info!(\"{u:?}\") }";
+    let display = "fn f(u: &User) { log::info!(\"{u}\") }";
+    let to_string = "fn f(u: &User) { log::info!(\"{}\", u.to_string()) }";
+    let many = "fn f(u: &[Option<User>]) { log::info!(\"{u:?}\") }";
+    let both = "fn f(u: &User) { log::info!(\"{u:?} {u}\") }";
+    let of_session = "fn f(s: &Session) { log::info!(\"{s:?}\") }";
+    let all = [
+        (0, hides("Debug", "name"), debug),
+        (0, hides("Debug", "name"), many),
+        (0, hides("Display", "name"), display),
+        (0, hides("Display", "name"), to_string),
+        (0, session("id"), of_session),
+        (1, hides("Debug", "email"), debug),
+        (1, hides("Debug", "email"), many),
+        (1, hides("Display", "email"), display),
+        (1, hides("Display", "email"), to_string),
+        (1, session("user"), of_session),
+        // It is the other trait, or can be.
+        (1, hides("Display", "name"), debug),
+        (1, hides("Debug", "name"), display),
+        (1, hides("Debug", "name"), to_string),
+        (1, hides("Debug", "name"), both),
+        // `Session` has no `impl Debug` here, so it is a derive, which asks each field.
+        (0, hides("Debug", "name"), of_session),
+        (1, hides("Debug", "email"), of_session),
+        (1, hides("Display", "name"), of_session),
+        (
+            1,
+            hides("Debug", "name") + "enum Event { Login(User), Other }",
+            "fn f(e: &Event) { log::info!(\"{e:?}\") }",
+        ),
+        (
+            1,
+            page("items"),
+            "fn f(p: &Page<User>) { log::info!(\"{p:?}\") }",
+        ),
+        (
+            1,
+            hides("Debug", "name"),
+            "fn f(u: &User) { log::info!(\"{u:?} {}\", u.email) }",
+        ),
+        (
+            1,
+            hides("Debug", "name"),
+            "fn f(u: &User) { log::info!(\"{}\", other(u)) }",
+        ),
+        (1, USER.to_owned(), debug),
+    ];
+    let taint = |_: &ProjectCx| {
+        let taint = Taint::new().source(field("crate::User::email"));
+        taint.sink(call("log::info!"))
+    };
+    let codes = all.map(|(count, start, code)| (count, format!("{start} {code}")));
+    let codes = codes
+        .each_ref()
+        .map(|(count, code)| (*count, code.as_str()));
+    finds(taint, &codes);
+}
+
+/// A tuple in a list can come out in several ways.
+#[test]
+fn a_part_of_a_tuple_in_a_list_is_not_all_of_it() {
+    let codes = [
+        (
+            0,
+            "fn f(all: Vec<(User, String)>) { log(&all.first().unwrap().1) }",
+        ),
+        (
+            0,
+            "fn f(all: Vec<(User, String)>) { log(&all.get(0).unwrap().1) }",
+        ),
+        (
+            0,
+            "fn f(all: Vec<(User, String)>, n: usize) { log(&all.get(n).unwrap().1) }",
+        ),
+        (
+            0,
+            "fn f(all: &[(User, String)]) { log(&all.get(0).unwrap().1) }",
+        ),
+        (0, "fn f(all: &[(User, String)]) { log(&all[0].1) }"),
+        (
+            0,
+            "fn f(all: &[(User, String)]) { if let Some((_, role)) = all.get(0) { log(role) } }",
+        ),
+        (
+            0,
+            "fn f(all: HashMap<u8, (User, String)>) { log(&all.get(&1).unwrap().1) }",
+        ),
+        (
+            0,
+            "fn f(all: Vec<(User, String)>) { log(&all.iter().nth(2).unwrap().1) }",
+        ),
+        (
+            0,
+            "fn f(all: Vec<(User, String)>) { log(&all.last().unwrap().1) }",
+        ),
+        (
+            1,
+            "fn f(all: Vec<(User, String)>) { log(&all.first().unwrap().0) }",
+        ),
+        (
+            1,
+            "fn f(all: Vec<(User, String)>) { log(&all.get(0).unwrap().0) }",
+        ),
+        (1, "fn f(all: Vec<(User, String)>) { log(all.get(0)) }"),
+        (
+            1,
+            "fn f(all: HashMap<u8, (User, String)>) { log(&all.get(&1).unwrap().0) }",
+        ),
+        (
+            1,
+            "fn f(all: &[(User, String)]) { if let Some((user, _)) = all.get(0) { log(user) } }",
+        ),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{USER} {code}")));
+    let codes = codes
+        .each_ref()
+        .map(|(count, code)| (*count, code.as_str()));
+    finds(|_| to_log().source(field("crate::User::email")), &codes);
+    // Another `get` can do anything with what it is given.
+    fn to_get(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(field("crate::User::email"));
+        taint.sink(method("get").arg(0))
+    }
+    let codes = [
+        (1, "fn f(c: Client, u: User) { c.get(&u); }"),
+        (
+            1,
+            "fn f(c: Client, all: Vec<(User, String)>) { c.get(all.first()); }",
+        ),
+        (0, "fn f(all: Vec<(User, String)>) { all.get(0); }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{USER} {code}")));
+    let codes = codes
+        .each_ref()
+        .map(|(count, code)| (*count, code.as_str()));
+    finds(to_get, &codes);
+}
+
+/// What makes data safe goes before a sink, also if both are about the same place.
+#[test]
+fn a_safe_place_is_no_sink() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let indexes = cx.find(|code| matches!(code.kind(), Kind::Index { .. }));
+        let indexes = indexes.into_iter().map(|code| match code.kind() {
+            Kind::Index { index, .. } => code.at(*index),
+            _ => code,
+        });
+        Taint::new()
+            .source(method("read_u32"))
+            .sink(value_of(indexes))
+            .cleaned_by(value_of(cx.limited_numbers()))
+    }
+    let codes = [
+        (
+            0,
+            "fn f(r: R, d: &[u8]) -> Result<u8, E> { let n = r.read_u32()? as usize; if n > 100 { return Err(E); } Ok(d[n]) }",
+        ),
+        (
+            0,
+            "fn f(r: R, d: &[u8]) -> Result<u8, E> { let n = r.read_u32()?; if n > 100 { return Err(E); } Ok(d[n as usize]) }",
+        ),
+        (
+            1,
+            "fn f(r: R, d: &[u8]) -> Result<u8, E> { let n = r.read_u32()? as usize; Ok(d[n]) }",
+        ),
+        (
+            1,
+            "fn f(r: R, d: &[u8]) -> Result<u8, E> { let n = r.read_u32()? as usize; let x = d[n]; if n > 100 { return Err(E); } Ok(x) }",
+        ),
+    ];
+    finds(taint, &codes);
+}
+
 #[test]
 fn a_check_works_for_what_a_rule_finds() {
     fn taint(_: &ProjectCx) -> Taint {

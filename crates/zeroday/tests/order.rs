@@ -445,13 +445,14 @@ fn a_block_can_always_leave() {
     ] {
         let code = format!("{own} fn f() {{ loop {{ if x {{ {block} }} a(); }} }}");
         let found = messages(&code, |cx, out| {
-            for code in cx.find(|code| matches!(code.kind(), Kind::If { .. })) {
+            // The block can have an `if` too.
+            for code in cx.find(|code| code.text().starts_with("if x ")) {
                 if let Kind::If { then, .. } = *code.kind() {
                     out.report(code, format!("{}", code.at(then).always_leaves()));
                 }
             }
         });
-        assert_eq!(found[0], expected.to_string(), "{block}");
+        assert_eq!(found, [expected.to_string()], "{block}");
     }
 }
 

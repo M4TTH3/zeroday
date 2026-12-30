@@ -56,6 +56,9 @@ fn a_length_is_not_in_the_list() {
         "f { let mut v = Vec::<u8>::with_capacity(p.size); v.push(1); sqlx::query(&v[0]); }",
         "f { let v = vec![0; p.size]; sqlx::query(&v[0]); }",
         "f { let v = [0; p.size]; sqlx::query(&v[0]); }",
+        "f { let v = [0; /* , */ p.size]; sqlx::query(&v[0]); }",
+        "f { let v = vec![(x(), 1); p.size]; sqlx::query(&v[0].0); }",
+        "f { let v = vec![(p.name, x()); 3]; sqlx::query(&v[0].1); }",
         "f { let mut v = Vec::new(); v.reserve(p.size); v.resize(p.size, 0); sqlx::query(&v[0]); }",
     ]);
 }
@@ -69,6 +72,13 @@ fn an_item_is_in_the_list() {
         "f { let v = vec![p.name; 3]; sqlx::query(&v[0]); }",
         "f { let v = [p.name; 3]; sqlx::query(&v[0]); }",
         "f { let v = [\";\", p.name]; sqlx::query(&v[1]); }",
+        // The `;` is in a comment.
+        "f { let v = [x(), // one; two\n p.name]; sqlx::query(&v[1]); }",
+        "f { let v = vec![x(), /* ; */ p.name]; sqlx::query(&v[1]); }",
+        "f { let v = vec![p.name /* , */ ; 3]; sqlx::query(&v[0]); }",
+        "f { let v = vec![[p.name; 3]; 3]; sqlx::query(&v[0][0]); }",
+        "f { let v = vec![(1, p.name)]; sqlx::query(&v[0].1); }",
+        "f { let v = [{ sqlx::query(&p.name); 1 }; 3]; }",
     ]);
 }
 

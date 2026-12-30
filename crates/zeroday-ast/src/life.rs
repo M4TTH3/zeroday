@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::same::{Gives, gives};
 use crate::{File, Kind, NodeId, Order, Span, Tree, VariableId};
 
 /// Everything that can run while the value of some code is still there, as for a lock. `order`
@@ -281,6 +282,7 @@ impl Life<'_> {
             | Kind::For { .. } => end_here(),
             Kind::Binary { op, .. } if matches!(self.tree.text(*op), "&&" | "||") => end_here(),
             Kind::List { .. }
+            | Kind::Repeat { .. }
             | Kind::New { .. }
             | Kind::Named { .. }
             | Kind::Cast { .. }
@@ -552,6 +554,7 @@ impl Life<'_> {
             Kind::Await { .. }
             | Kind::Break { .. }
             | Kind::List { .. }
+            | Kind::Repeat { .. }
             | Kind::OrReturn { .. }
             | Kind::Return { .. } => true,
             _ => false,
@@ -566,30 +569,8 @@ impl Life<'_> {
 /// Whether what a method gives still holds the value it is called on, as `x.lock().unwrap()`
 /// does.
 pub fn keeps_it(method: &str) -> bool {
-    matches!(
-        method,
-        "boxed"
-            | "context"
-            | "expect"
-            | "fuse"
-            | "in_current_span"
-            | "inspect"
-            | "inspect_err"
-            | "instrument"
-            | "into_inner"
-            | "map_err"
-            | "ok"
-            | "ok_or"
-            | "ok_or_else"
-            | "unwrap"
-            | "unwrap_or"
-            | "unwrap_or_default"
-            | "unwrap_or_else"
-            | "unwrap_unchecked"
-            | "with_context"
-            | "wrap_err"
-            | "wrap_err_with"
-    )
+    // A copy lives on its own, and `as_str` only borrows.
+    gives(method).is_some_and(|gives| gives != Gives::Same)
 }
 
 /// Whether a method gives back what it gets, as `condition.wait(guard)` does.
