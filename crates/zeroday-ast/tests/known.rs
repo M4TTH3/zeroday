@@ -1,6 +1,6 @@
 //! Methods that another program explains.
 
-use zeroday_ast::{Kind, KnownMethods, NameAt, Place, Project};
+use zeroday_ast::{Guess, Kind, KnownMethods, NameAt, Place, Project};
 
 const CODE: &str = "
     struct A; impl A { fn go(&self) {} }
@@ -48,7 +48,7 @@ fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
         file,
         node: around.find(is_function).unwrap(),
     };
-    let all = project.calls().targets_of(function, |_| true);
+    let all = project.calls().targets_of(function, |_| Guess::Any);
     let maybe = all.filter(|found| found.node == node);
     let mut maybe: Vec<usize> = maybe
         .flat_map(|found| found.functions)
@@ -237,7 +237,9 @@ fn a_file_for_another_system_has_the_same_method() {
     let (file, found) = project.files().next().unwrap();
     let is_function = |node: &_| matches!(found.tree.kind(*node), Kind::Function { .. });
     let node = found.tree.nodes().find(is_function).unwrap();
-    let all = project.calls().targets_of(Place { file, node }, |_| true);
+    let all = project
+        .calls()
+        .targets_of(Place { file, node }, |_| Guess::Any);
     let all = all.flat_map(|found| found.functions);
     let mut all: Vec<&str> = all.map(|at| &*project.file(at.file).path).collect();
     all.sort_unstable();

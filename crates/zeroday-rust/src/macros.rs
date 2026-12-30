@@ -192,13 +192,79 @@ impl Translator<'_> {
         {
             best = Some((parsed, i64::from(start) - 2));
         }
+        let place = start as usize..start as usize + body.len();
+        let is_broken = |(parsed, _): &(Parsed, i64)| parsed.root_node().has_error();
+        if best.as_ref().is_none_or(is_broken)
+            && let Some(args) = self.blocks_apart(group, body, &place)
+        {
+            return (args, false);
+        }
         let Some((parsed, shift)) = best else {
             return (Vec::new(), false);
         };
-        let place = start as usize..start as usize + body.len();
         let is_log = writes_a_log(self.source(name));
         let args = self.macro_part(parsed.root_node(), shift, place, is_log);
         (args, !parsed.root_node().has_error())
+    }
+
+    /// Reads each block in `run! { db: sqlite { a() } mysql { b() } }` by itself, because the
+    /// words around them are no Rust. Gives `None` if there is no such block.
+    fn blocks_apart(
+        &mut self,
+        group: Node,
+        body: &str,
+        place: &Range<usize>,
+    ) -> Option<Vec<NodeId>> {
+        /// Code after one of these needs what is before it, as in `|name| { run(name) }`.
+        const OPENERS: &[&str] = &[
+            "enum", "fn", "for", "if", "impl", "let", "loop", "match", "mod", "struct", "trait",
+            "union", "unsafe", "while", "|",
+        ];
+
+        let mut cursor = group.walk();
+        let all: Vec<Node> = group.children(&mut cursor).collect();
+        let parts = all.get(1..all.len().checked_sub(1)?)?;
+        let mut around = body.as_bytes().to_vec();
+        let mut blocks = Vec::new();
+        let mut is_apart = true;
+        for part in parts {
+            let text = self.text(*part);
+            if !text.starts_with('{') {
+                is_apart &= !OPENERS.contains(&text);
+                continue;
+            }
+            let span = self.span(*part);
+            let is_after_words = std::mem::replace(&mut is_apart, true);
+            if !is_after_words {
+                continue;
+            }
+            let Some(parsed) = self.parser.parse(text) else {
+                continue;
+            };
+            if parsed.root_node().has_error() {
+                continue;
+            }
+            let from = (span.start as usize).checked_sub(place.start)?;
+            around
+                .get_mut(from..span.end as usize - place.start)?
+                .fill(b' ');
+            blocks.push((parsed, span));
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+        let around = String::from_utf8(around).ok()?;
+        let mut args = Vec::new();
+        if let Some(parsed) = self.parser.parse(&format!("m({around});")) {
+            let shift = place.start as i64 - 2;
+            args = self.macro_part(parsed.root_node(), shift, place.clone(), false);
+        }
+        for (parsed, span) in blocks {
+            let place = span.start as usize..span.end as usize;
+            let shift = i64::from(span.start);
+            args.extend(self.macro_part(parsed.root_node(), shift, place, false));
+        }
+        Some(args)
     }
 
     /// Translates some code of a macro that was parsed again. `place` is where it is in

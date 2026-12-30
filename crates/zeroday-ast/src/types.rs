@@ -253,6 +253,18 @@ impl Search<'_> {
             }
             Kind::Call { callee, .. } => self.result(file.names.globals(*callee)),
             Kind::MethodCall { receiver, .. } => self.method(place, at(*receiver)),
+            // All ways have the same type, so one with a known type is enough. Others may
+            // only leave the function.
+            Kind::Match { arms, .. } => arms.iter().find_map(|&arm| self.value(at(arm))),
+            Kind::Arm { body, .. } => self.value(at(*body)),
+            Kind::If {
+                then,
+                otherwise: Some(otherwise),
+                ..
+            } => self.value(at(*then)).or_else(|| self.value(at(*otherwise))),
+            Kind::Block {
+                value: Some(value), ..
+            } => self.value(at(*value)),
             _ => None,
         }
     }
@@ -274,7 +286,13 @@ impl Search<'_> {
     /// The type that a method gives.
     fn method(&self, call: Place, receiver: Place) -> Option<Type> {
         let file = self.project.file(call.file);
-        let Kind::MethodCall { method, types, .. } = file.tree.kind(call.node) else {
+        let Kind::MethodCall {
+            method,
+            types,
+            args,
+            ..
+        } = file.tree.kind(call.node)
+        else {
             return None;
         };
         // For a method of the project, that is what it says.
@@ -282,83 +300,53 @@ impl Search<'_> {
             let known = self.result(file.names.globals(call.node));
             known.or_else(|| self.result_of(self.called(call)?))
         };
-        match (file.tree.text(*method), &types[..]) {
-            ("into_inner", _) => {
+        let method = file.tree.text(*method);
+        if let [ty] = types[..]
+            && let Some(outside) = opens(method, args.is_empty())
+        {
+            return Some(Type {
+                name: outside.to_owned(),
+                args: vec![self.written(Place { node: ty, ..call })?],
+            });
+        }
+        match method {
+            "into_inner" => {
                 let owner = self.value(receiver)?;
                 let is_it = self.is_wrapper(&owner);
                 is_it.then(|| owner.args.into_iter().next()).flatten()
             }
-            (
-                "blocking_lock" | "blocking_read" | "blocking_write" | "borrow" | "borrow_mut"
-                | "lock" | "lock_owned" | "read" | "read_owned" | "try_lock" | "write"
-                | "write_owned",
-                _,
-            ) => {
-                let owner = self.value(receiver)?;
-                let mut types = owner.with_target();
-                match types.find(|ty| ty.is_one_of(LOCKS)) {
-                    Some(lock) => Some(Type {
-                        name: GUARD.to_owned(),
-                        args: lock.args.clone(),
-                    }),
-                    None => result(),
-                }
-            }
-            ("as_deref" | "as_deref_mut" | "as_mut" | "as_ref", _) => {
-                let owner = self.value(receiver)?;
-                owner.is_one_of(&["Option", "Result"]).then_some(owner)
-            }
-            ("inspect" | "inspect_err", _) => {
+            "blocking_lock" | "blocking_read" | "blocking_write" | "borrow" | "borrow_mut"
+            | "lock" | "lock_owned" | "read" | "read_owned" | "try_lock" | "write"
+            | "write_owned" => guard_of(&self.value(receiver)?).or_else(result),
+            "as_deref" | "as_deref_mut" | "as_mut" | "as_ref" | "inspect" | "inspect_err" => {
                 let owner = self.value(receiver)?;
                 owner.is_one_of(&["Option", "Result"]).then_some(owner)
             }
             // These only change the error.
-            (
-                "context" | "map_err" | "ok" | "ok_or" | "ok_or_else" | "with_context" | "wrap_err"
-                | "wrap_err_with",
-                _,
-            ) => match self.value(receiver) {
-                Some(owner) if owner.is_one_of(&["Option", "Result"]) => {
-                    let error = Type {
-                        name: UNKNOWN_ERROR.to_owned(),
-                        args: Vec::new(),
-                    };
-                    let (name, error) = match file.tree.text(*method) {
-                        "ok" => ("Option", None),
-                        _ => ("Result", Some(error)),
-                    };
-                    let value = owner.args.into_iter().take(1);
-                    Some(Type {
-                        name: name.to_owned(),
-                        args: value.chain(error).collect(),
-                    })
-                }
-                _ => result(),
-            },
-            // `parse` gives a `Result`, which `?` and `unwrap` then open.
-            ("parse", [ty]) => Some(Type {
-                name: "Result".to_owned(),
-                args: vec![self.written(Place { node: *ty, ..call })?],
-            }),
-            // `static CLIENT: OnceLock<Client>`
-            ("get_or_init" | "get_or_try_init" | "get", _) => {
-                let owner = self.value(receiver)?;
-                let mut types = owner.with_target();
-                let cell = types.find(|ty| ty.is_one_of(&["OnceCell", "OnceLock"]));
-                match (cell, file.tree.text(*method)) {
-                    (Some(cell), "get_or_init") => cell.args.first().cloned(),
-                    // Those give an `Option` or a `Result`.
-                    (Some(cell), _) => Some(Type {
-                        name: "Option".to_owned(),
-                        args: cell.args.clone(),
-                    }),
-                    (None, _) => result(),
-                }
+            "context" | "map_err" | "ok" | "ok_or" | "ok_or_else" | "with_context" | "wrap_err"
+            | "wrap_err_with" => {
+                let owner = self.value(receiver);
+                let changed = owner.and_then(|owner| with_other_error(owner, method));
+                changed.or_else(result)
             }
-            ("unwrap" | "expect" | "unwrap_or" | "unwrap_or_default", _) => {
+            "get_or_init" | "get_or_try_init" | "get" => {
+                in_cell(&self.value(receiver)?, method).or_else(result)
+            }
+            "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" => {
                 self.value(receiver)?.inside()
             }
-            ("clone", _) => result().or_else(|| self.value(receiver)),
+            "clone" | "cloned" | "copied" => result().or_else(|| self.value(receiver)),
+            // These give the same for all types that have them.
+            "as_str" => result().or_else(|| Some(Type::plain("str"))),
+            "to_string" | "to_lowercase" | "to_uppercase" => {
+                result().or_else(|| Some(Type::plain("String")))
+            }
+            "as_bytes" | "into_bytes" => result().or_else(|| {
+                Some(Type {
+                    name: "Vec".to_owned(),
+                    args: vec![Type::plain("u8")],
+                })
+            }),
             _ => result(),
         }
     }
@@ -848,5 +836,61 @@ impl Search<'_> {
             let name = self.project.only_name(file.names.globals(*target))?;
             Some(Type::plain(name))
         })
+    }
+}
+
+/// What `lock()` gives, for a `Mutex` and such.
+fn guard_of(owner: &Type) -> Option<Type> {
+    let mut types = owner.with_target();
+    let lock = types.find(|ty| ty.is_one_of(LOCKS))?;
+    Some(Type {
+        name: GUARD.to_owned(),
+        args: lock.args.clone(),
+    })
+}
+
+/// What a method such as `map_err` gives, which keeps the value of a `Result`.
+fn with_other_error(owner: Type, method: &str) -> Option<Type> {
+    if !owner.is_one_of(&["Option", "Result"]) {
+        return None;
+    }
+    let error = Type {
+        name: UNKNOWN_ERROR.to_owned(),
+        args: Vec::new(),
+    };
+    let (name, error) = match method {
+        "ok" => ("Option", None),
+        _ => ("Result", Some(error)),
+    };
+    let value = owner.args.into_iter().take(1);
+    Some(Type {
+        name: name.to_owned(),
+        args: value.chain(error).collect(),
+    })
+}
+
+/// What `get()` gives, for something like `static CLIENT: OnceLock<Client>`.
+fn in_cell(owner: &Type, method: &str) -> Option<Type> {
+    let mut types = owner.with_target();
+    let cell = types.find(|ty| ty.is_one_of(&["OnceCell", "OnceLock"]))?;
+    match method {
+        "get_or_init" => cell.args.first().cloned(),
+        // Those give an `Option` or a `Result`.
+        _ => Some(Type {
+            name: "Option".to_owned(),
+            args: cell.args.clone(),
+        }),
+    }
+}
+
+/// What a method gives that names the type inside, as in `text.parse::<u8>()`. `?` and
+/// `unwrap` then open it.
+fn opens(method: &str, has_no_args: bool) -> Option<&'static str> {
+    match method {
+        "downcast" | "json" | "parse" => Some("Result"),
+        "app_data" | "downcast_mut" | "downcast_ref" => Some("Option"),
+        // `request.extensions().get::<User>()`
+        "get" | "get_mut" | "remove" if has_no_args => Some("Option"),
+        _ => None,
     }
 }

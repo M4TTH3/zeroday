@@ -30,6 +30,8 @@ pub struct Package {
     /// Each has the name of the program, such as `bin::tool`. For the library it
     /// is empty.
     pub starts: Vec<(String, String)>,
+    /// Whether it is only there to test others, or to show how to use them.
+    pub is_test: bool,
 }
 
 /// The name of code that is in no package, such as a single file.
@@ -142,6 +144,9 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
             let package = package.first().copied();
             let (name, folder) = describe(package);
             homes.push(Home::by_path(inside(path, folder), name, package));
+        }
+        for home in &mut homes {
+            home.is_test |= home.package.is_some_and(|number| packages[number].is_test);
         }
         homes.sort_by_key(|home| home.is_test);
         homes

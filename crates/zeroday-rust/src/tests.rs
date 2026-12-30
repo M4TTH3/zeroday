@@ -532,6 +532,30 @@ fn a_macro_with_its_own_grammar_is_listed() {
     assert!(tree.outline(tree.root()).contains("MethodCall unwrap"));
 }
 
+/// The words around the blocks are no Rust.
+#[test]
+fn blocks_of_such_a_macro_are_read_by_themselves() {
+    let see = |code: &str| {
+        let tree = tree(&format!("fn f() {{ {code} }}"));
+        assert_eq!(tree.unread().len(), 1, "{code}");
+        let is_macro = |id: &NodeId| matches!(tree.kind(*id), Kind::Macro { .. });
+        let node = tree.nodes().find(is_macro).unwrap();
+        tree.outline(node)
+    };
+    let outline =
+        see("run! { db: sqlite, mysql { all(a).get(b) } postgresql { let c = d; e(c) } }");
+    for part in [
+        "Block(MethodCall get(Call(Path all, Path a), Path b))",
+        "Call(Path e, Path c)",
+    ] {
+        assert!(outline.contains(part), "{outline}");
+    }
+    assert!(!outline.contains("New"), "{outline}");
+    // This one needs what is before it.
+    let outline = see("run! { with a fn b(c: D) -> E { f(c) } }");
+    assert!(outline.contains("Param"), "{outline}");
+}
+
 #[test]
 fn select_has_branches() {
     let see = |body: &str| {

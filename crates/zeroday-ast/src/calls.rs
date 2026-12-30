@@ -10,6 +10,7 @@
 
 mod leads;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
@@ -204,6 +205,18 @@ fn count(file: &File, items: &[NodeId]) -> Count {
     is_plain.then_some(items.len())
 }
 
+/// Which methods of the project a call can go to if nobody says its type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Guess {
+    /// None of them.
+    Nothing,
+    /// Only those that the project adds to types of others, as with `impl Users for PgPool`.
+    /// Has the type if we know it.
+    Added(Option<String>),
+    /// All with its name.
+    Any,
+}
+
 /// The project's own methods, by number.
 #[derive(Default)]
 struct Methods<'a> {
@@ -231,12 +244,16 @@ pub struct Calls {
     /// The names of the methods that the project adds to types of others, with the last
     /// names of these types. That is `ANY` if it can be all types.
     added: HashMap<String, HashSet<String>>,
+    /// The same for each of these methods, by its number.
+    added_to: HashMap<usize, HashSet<String>>,
     /// All functions and methods by their name.
     by_name: HashMap<String, Vec<Place>>,
     /// The names of those that a trait has without code.
     declared: HashSet<String>,
     /// For each function, every call that can go to it.
     callers: OnceLock<Vec<Vec<Place>>>,
+    /// The names in calls that can go to too many functions.
+    too_common: HashSet<String>,
 }
 
 impl Calls {
@@ -248,9 +265,12 @@ impl Calls {
 
     /// The same for one type, by its full name.
     pub fn is_added_to(&self, method: &str, ty: &str) -> bool {
-        let Some(types) = self.added.get(method) else {
-            return false;
-        };
+        let types = self.added.get(method);
+        types.is_some_and(|types| Self::is_one_of(types, ty))
+    }
+
+    /// Whether a type of others, by its full name, is one of these last names.
+    fn is_one_of(types: &HashSet<String>, ty: &str) -> bool {
         let last = ty.rsplit("::").next().unwrap_or(ty);
         // It has the methods of what is in it too.
         let inner = match last {
@@ -315,6 +335,11 @@ impl Calls {
                         })
                     });
                     call.is_too_common = call.same_name.is_none();
+                }
+                if call.found.is_cut || call.is_too_common && call.found.is_empty() {
+                    let name = file.tree.kind(file.tree.name_node(call.node)).name();
+                    let name = name.map(|name| file.tree.text(name).to_owned());
+                    calls.too_common.extend(name);
                 }
                 all.push(call);
             }
@@ -392,13 +417,13 @@ impl Calls {
                             methods.of_any_type.insert(name);
                         }
                         if let Some(by) = added_by(project, file, node) {
-                            added.push((name, id, by));
+                            added.push((name, number, id, by));
                         }
                     }
                 }
             }
         }
-        for (method, file, by) in added {
+        for (method, number, file, by) in added {
             let File { tree, names, .. } = project.file(file);
             let types = names.globals(by).iter();
             let types: Vec<&String> = match tree.kind(by) {
@@ -413,11 +438,13 @@ impl Calls {
                 true => ANY.to_owned(),
                 false => last_of(ty),
             });
-            let all = calls.added.entry(method.to_owned()).or_default();
-            all.extend(last);
-            if types.is_empty() {
-                all.insert(ANY.to_owned());
+            let mut last: HashSet<String> = last.collect();
+            if last.is_empty() {
+                last.insert(ANY.to_owned());
             }
+            let all = calls.added.entry(method.to_owned()).or_default();
+            all.extend(last.iter().cloned());
+            calls.added_to.insert(number, last);
         }
         methods
     }
@@ -623,7 +650,7 @@ impl Calls {
     /// It starts in the function with the lowest `rank`. A group without any
     /// rank is left out.
     pub fn loops<R: Ord>(&self, rank: impl Fn(Place) -> Option<R>) -> Vec<Vec<Place>> {
-        let mut groups = self.groups(|_, call| call.found.sure());
+        let mut groups = self.groups(|_, call| Cow::Borrowed(call.found.sure()));
         groups.iter_mut().for_each(|group| group.sort_unstable());
         groups.sort();
         let circle = |group: &Vec<usize>| {
@@ -638,7 +665,7 @@ impl Calls {
     /// Every function with a body, in groups that can reach each other. A group
     /// comes after all others it can call. `can_guess` is for
     /// [`Calls::targets_of`].
-    pub fn in_order(&self, can_guess: impl Fn(Place) -> bool) -> Vec<Vec<Place>> {
+    pub fn in_order(&self, can_guess: impl Fn(Place) -> Guess) -> Vec<Vec<Place>> {
         let place = |number: usize| self.functions[number].place;
         let groups = self.groups(|function, call| {
             let node = call.node;
@@ -651,39 +678,73 @@ impl Calls {
     }
 
     /// The functions a call can go to. If the type of a method is unknown and we
-    /// may guess, those are all methods with its name that the caller can use.
-    fn functions_of<'c>(&'c self, call: &'c Call, can_guess: impl Fn() -> bool) -> &'c [usize] {
-        match call.same_name {
-            Some(same) if call.found.is_empty() && can_guess() => &self.same_name[same],
-            _ => &call.found.functions,
+    /// may guess, those are the methods with its name that the caller can use.
+    fn functions_of<'c>(
+        &'c self,
+        call: &'c Call,
+        can_guess: impl Fn() -> Guess,
+    ) -> Cow<'c, [usize]> {
+        let same = call.same_name.filter(|_| call.found.is_empty());
+        let Some(same) = same.map(|same| &self.same_name[same]) else {
+            return Cow::Borrowed(&call.found.functions);
+        };
+        match can_guess() {
+            Guess::Any => Cow::Borrowed(same),
+            Guess::Nothing => Cow::Borrowed(&[]),
+            guess => {
+                let same = same.iter().copied();
+                Cow::Owned(same.filter(|&one| self.can_mean(&guess, one)).collect())
+            }
         }
+    }
+
+    fn can_mean(&self, guess: &Guess, method: usize) -> bool {
+        let types = || self.added_to.get(&method);
+        match guess {
+            Guess::Nothing => false,
+            Guess::Any => true,
+            Guess::Added(None) => types().is_some(),
+            Guess::Added(Some(ty)) => types().is_some_and(|types| Self::is_one_of(types, ty)),
+        }
+    }
+
+    /// Whether one method is among those that a call can go to.
+    pub fn is_among(&self, guess: &Guess, method: Place) -> bool {
+        let number = self.numbers.get(&method);
+        number.is_some_and(|&number| self.can_mean(guess, number))
     }
 
     /// The calls in a function, each with the functions it can go to. A function
     /// that is passed on counts as called.
     ///
-    /// `can_guess` says for which methods of an unknown type to give every method
-    /// with that name. That is wrong for a name like `clone`, which most types
-    /// have. If the caller can use too many of them, there are none, and the call is
+    /// `can_guess` says which methods with its name to give for one of an unknown type.
+    /// That is none for a name like `clone`, which most types have. If the caller can use too many of them, there are none, and the call is
     /// cut.
     pub fn targets_of(
         &self,
         function: Place,
-        can_guess: impl Fn(Place) -> bool,
+        can_guess: impl Fn(Place) -> Guess,
     ) -> impl Iterator<Item = Targets> {
         let number = self.numbers.get(&function);
         let calls = number.into_iter().flat_map(|&n| &self.functions[n].calls);
         calls.map(move |call| {
             let node = call.node;
             let can_guess = || can_guess(Place { node, ..function });
-            let functions = self.functions_of(call, can_guess).iter();
+            let functions = self.functions_of(call, can_guess);
+            let functions = functions.iter();
             Targets {
                 node,
                 functions: functions.map(|&to| self.functions[to].place).collect(),
                 is_cut: call.found.is_cut
-                    || call.is_too_common && call.found.is_empty() && can_guess(),
+                    || call.is_too_common && call.found.is_empty() && can_guess() != Guess::Nothing,
             }
         })
+    }
+
+    /// Whether some calls with this name can go to so many functions that
+    /// [`Calls::callers`] does not have them.
+    pub fn is_too_common(&self, name: &str) -> bool {
+        self.too_common.contains(name)
     }
 
     /// Every call that can go to a function, with all that [`Calls::targets_of`] can guess.
@@ -696,7 +757,7 @@ impl Calls {
                         node: call.node,
                         ..from.place
                     };
-                    for &to in self.functions_of(call, || true) {
+                    for &to in &*self.functions_of(call, || Guess::Any) {
                         callers[to].push(place);
                     }
                 }
@@ -713,7 +774,7 @@ impl Calls {
     pub fn callers_of(
         &self,
         functions: &HashSet<Place>,
-        can_guess: impl Fn(Place) -> bool,
+        can_guess: impl Fn(Place) -> Guess,
     ) -> Vec<(Place, bool)> {
         let is_wanted = |to: &usize| functions.contains(&self.functions[*to].place);
         let mut found = Vec::new();
@@ -725,8 +786,8 @@ impl Calls {
                 };
                 let sure = call.found.sure();
                 let is_sure = !sure.is_empty() && sure.iter().all(is_wanted);
-                let mut all = self.functions_of(call, || can_guess(place)).iter();
-                if is_sure || all.any(is_wanted) {
+                let all = || self.functions_of(call, || can_guess(place));
+                if is_sure || all().iter().any(is_wanted) {
                     found.push((place, is_sure));
                 }
             }
@@ -795,11 +856,17 @@ impl Calls {
     }
 
     /// Puts functions that can reach each other in one group. See [`groups`].
-    fn groups<'c>(&'c self, follow: impl Fn(Place, &'c Call) -> &'c [usize]) -> Vec<Vec<usize>> {
+    fn groups<'c>(
+        &'c self,
+        follow: impl Fn(Place, &'c Call) -> Cow<'c, [usize]>,
+    ) -> Vec<Vec<usize>> {
         let functions = self.functions.iter();
         let targets = functions.map(|f| {
-            let targets = f.calls.iter().flat_map(|call| follow(f.place, call));
-            targets.copied().collect()
+            let mut targets = Vec::new();
+            for call in &f.calls {
+                targets.extend_from_slice(&follow(f.place, call));
+            }
+            targets
         });
         groups(&targets.collect::<Vec<_>>())
     }

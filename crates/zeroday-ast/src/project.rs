@@ -52,6 +52,8 @@ pub struct File {
     pub(crate) packages: Vec<Option<usize>>,
     /// Whether the whole file is only compiled for tests.
     is_test: bool,
+    /// Whether it is an example, which also counts as a test.
+    is_example: bool,
     /// Whether a `#[cfg]` decides if it is compiled.
     pub(crate) is_conditional: bool,
     /// Whether other packages can use what is in it.
@@ -67,9 +69,7 @@ impl File {
     /// The same, but an example counts as real code. It shows how others call a
     /// library.
     pub fn is_only_a_test(&self, id: NodeId) -> bool {
-        let is_example = |root: &String| root.split("::").nth(1) == Some("examples");
-        let is_test = self.is_test && !self.roots.iter().any(is_example);
-        is_test || self.tree.is_test(id)
+        self.is_test && !self.is_example || self.tree.is_test(id)
     }
 
     /// The same as [`File::is_test`] for a piece of the text.
@@ -137,6 +137,13 @@ fn look_up(
     names
 }
 
+/// Whether a module is in a folder called `examples`, or in a package that is.
+fn is_example(home: &Home, packages: &[Package]) -> bool {
+    let package = home.package.map(|number| &packages[number]);
+    package.is_some_and(|package| package.folder.split('/').any(|part| part == "examples"))
+        || home.root.split("::").nth(1) == Some("examples")
+}
+
 impl Project {
     /// Connects the files of a project.
     pub fn new(sources: Vec<(String, Tree)>, packages: Vec<Package>) -> Self {
@@ -162,6 +169,7 @@ impl Project {
             .map(|(((path, tree), names), homes)| File {
                 names: names.unwrap_or_default(),
                 is_test: homes.iter().all(|home| home.is_test),
+                is_example: homes.iter().any(|home| is_example(home, &packages)),
                 is_library: homes.iter().any(|home| home.is_library),
                 is_conditional: homes.iter().any(|home| home.is_conditional),
                 roots: homes.iter().map(|home| home.root.clone()).collect(),

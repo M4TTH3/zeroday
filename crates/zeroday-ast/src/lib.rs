@@ -23,7 +23,7 @@ mod types;
 mod unseen;
 mod uses;
 
-pub use calls::{Calls, Leads, MAX_TARGETS, Targets};
+pub use calls::{Calls, Guess, Leads, MAX_TARGETS, Targets};
 pub use circles::{Circles, Use};
 pub use hidden::Hidden;
 pub use kind::{Kind, Literal};

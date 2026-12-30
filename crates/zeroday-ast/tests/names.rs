@@ -1,6 +1,6 @@
 //! Checks what names refer to. The code comes from the Rust reader.
 
-use zeroday_ast::{FileId, Kind, Meaning, NodeId, Package, Place, Project, Type, Why};
+use zeroday_ast::{FileId, Guess, Kind, Meaning, NodeId, Package, Place, Project, Type, Why};
 
 fn project(files: &[(&str, &str)]) -> Project {
     let read = |(path, code): &(&str, &str)| {
@@ -922,6 +922,21 @@ fn written_types_are_found() {
             "fn f(t: X) { let n = t.parse::<i64>().unwrap(); n; }",
             "i64",
         ),
+        ("fn f(t: X) { t.get::<User>().cloned()?.id; }", "i64"),
+        ("fn f(t: X) { t.get::<str>(a).unwrap(); }", "unknown"),
+        ("fn f(t: X) { t.as_str(); }", "str"),
+        ("fn f(t: X) { t.to_string(); }", "String"),
+        ("fn f(t: X) { t.as_bytes(); }", "Vec"),
+        // All ways through some code have the same type.
+        (
+            "fn f(t: X) { let u = match t { 1 => return, 2 => load(), _ => x() }; u.id; }",
+            "i64",
+        ),
+        (
+            "fn f(t: X) { let u = if t { x() } else { load() }; u.id; }",
+            "i64",
+        ),
+        ("fn f(t: X) { let u = { load() }; u.id; }", "i64"),
         ("fn f(t: X) { t as u64; }", "u64"),
         ("fn f(p: Page<u8>) { p.items; }", "Vec"),
         ("fn f(p: Page<u8>) { p.first; }", "u8"),
@@ -1023,8 +1038,8 @@ fn targets(code: &str) -> Vec<String> {
     let calls = project.calls();
     // `clone` stands for all names that most types have.
     let can_guess = |call: Place| match file.tree.kind(call.node) {
-        Kind::MethodCall { method, .. } => file.tree.text(*method) != "clone",
-        _ => false,
+        Kind::MethodCall { method, .. } if file.tree.text(*method) != "clone" => Guess::Any,
+        _ => Guess::Nothing,
     };
     let call = calls.targets_of(function, can_guess).next();
     let functions = call.map(|call| call.functions).unwrap_or_default();
