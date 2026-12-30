@@ -429,7 +429,7 @@ pub(crate) enum Speed {
 /// 4. A guess that the data comes out unchanged. The route shows each guess.
 ///
 /// These settings hide real bugs if they are wrong: `cleaned_by` with a function,
-/// `trusted_check`, `only_passes`, `fast`, `unknown_is_clean` and
+/// `trusted_check`, `only_passes`, `safe_letters`, `fast`, `unknown_is_clean` and
 /// `without_library_data`. So does taking a source or a sink away from a rule. The
 /// manifest lists all of this, and `scan --strict` ignores it. In these settings, a
 /// function of your own project needs its full name, such as `crate::db::escape`.
@@ -444,6 +444,7 @@ pub struct Taint {
     pub(crate) speed: Speed,
     pub(crate) unknown_is_clean: bool,
     pub(crate) no_library_sinks: bool,
+    pub(crate) safe_letters: Option<String>,
     /// What a rule had, until somebody changed it.
     lost_sources: Vec<Source>,
     lost_sinks: Vec<Argument>,
@@ -524,6 +525,15 @@ impl Taint {
         self
     }
 
+    /// Says that a text is safe if it can only have letters, digits and these characters.
+    /// With `safe_letters("-_")`, `name` is safe after
+    /// `if !name.chars().all(|c| c.is_alphanumeric() || c == '-') { return; }`, and so is
+    /// what comes out of a `filter` with such a test.
+    pub fn safe_letters(mut self, others: &str) -> Self {
+        self.safe_letters = Some(others.to_owned());
+        self
+    }
+
     /// Assumes that a function we cannot read gives a safe result. This hides
     /// the most, so it can also hide real bugs.
     pub fn unknown_is_clean(mut self) -> Self {
@@ -583,6 +593,8 @@ impl Taint {
         let sources = self.lost_sources.iter().map(Source::label);
         all.extend(sources.map(|name| format!("with_taint removes source {name}")));
         all.extend((self.speed == Speed::Fast).then(|| "fast".to_owned()));
+        let letters = self.safe_letters.iter();
+        all.extend(letters.map(|others| format!("safe_letters {others:?}")));
         all.extend(self.unknown_is_clean.then(|| "unknown_is_clean".to_owned()));
         all.extend(
             self.no_library_sinks
@@ -622,6 +634,7 @@ impl Taint {
         self.speed = Speed::Normal;
         self.unknown_is_clean = false;
         self.no_library_sinks = false;
+        self.safe_letters = None;
         self.sources.append(&mut self.lost_sources);
         self.sinks.append(&mut self.lost_sinks);
         self

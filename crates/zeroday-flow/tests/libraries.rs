@@ -341,3 +341,88 @@ fn names_of_libraries_that_nobody_uses() {
     let named = "f { facade::lopdf::Document::load(&p.name); }";
     assert_eq!(count(read, named, "facade"), 1);
 }
+
+/// Methods that put two values next to each other.
+#[test]
+fn pairs() {
+    let with = |body: &str| format!("fn f(Json(names): Json<Vec<String>>) {{ {body} }}");
+    let each =
+        |all: &str, value: &str| with(&format!("for (a, b) in {all} {{ sqlx::query({value}); }}"));
+    let bad = [
+        each("names.iter().enumerate()", "b"),
+        each("fixed().iter().zip(names.iter())", "b"),
+        each("names.iter().zip(fixed().iter())", "a"),
+        with("for pair in names.iter().enumerate() { sqlx::query(pair.1); }"),
+        with("for pair in names.iter().enumerate() { sqlx::query(&format!(\"{pair:?}\")); }"),
+        with(
+            "let q: Vec<_> = names.iter().enumerate().map(|(_, n)| n).collect(); sqlx::query(&q[0]);",
+        ),
+    ];
+    let fine = [
+        each("names.iter().enumerate()", "a"),
+        each("fixed().iter().zip(names.iter())", "a"),
+        with(
+            "let q: Vec<_> = names.iter().enumerate().map(|(i, _)| format!(\"${i}\")).collect(); sqlx::query(&q[0]);",
+        ),
+    ];
+    let [bad, fine] =
+        [&bad[..], &fine[..]].map(|all| all.iter().map(String::as_str).collect::<Vec<_>>());
+    check(&["sqlx::query"], &bad, &fine);
+}
+
+/// What another server says is not what the visitor sent.
+#[test]
+fn answers_of_other_servers() {
+    let with = |field: &str| {
+        format!(
+            "struct Api {{ client: Arc<reqwest::Client> }}
+            impl Api {{ async fn user(&self, code: &str) {{
+                let user: User = self.client.post(\"https://a.com\").form(&[(\"code\", code)])
+                    .send().await?.error_for_status()?.json().await?;
+                sqlx::query({field});
+            }} }}
+            fn f(Query(p): Query<P>, api: Api) {{ api.user(&p.name).await; }}"
+        )
+    };
+    check(&["sqlx::query"], &[&with("code")], &[&with("&user.name")]);
+}
+
+/// These functions only set up a server. We follow the code that answers by itself.
+#[test]
+fn servers_of_tonic() {
+    let with = |body: &str| {
+        format!(
+            "use tonic::{{Request, Status, transport::Server, service::RoutesBuilder}};
+            fn check(r: Request<()>) -> Result<Request<()>, Status> {{ Ok(r) }}
+            async fn main() {{ {body} }}"
+        )
+    };
+    none_are_found(&[
+        &with("let mut routes = RoutesBuilder::default();
+            routes.add_service(tonic::codegen::InterceptedService::new(Svc::new(1), move |r| check(r)));
+            let router = routes.routes().into_axum_router();
+            axum::serve(listener, router).await; sqlx::query(&router);"),
+        &with("let r = Server::builder().add_service(Svc::with_interceptor(svc, check)).serve(addr).await;
+            sqlx::query(&r);"),
+    ]);
+}
+
+/// Nobody can choose what comes out of a hash.
+#[test]
+fn hashes() {
+    none_are_found(&[
+        "use sha2::{Digest, Sha256}; f { let q = hex::encode(Sha256::digest(&p.name)); sqlx::query(&q); }",
+        "use sha2::{Digest, Sha256}; fn add(h: &mut Sha256, x: &[u8]) { h.update(x); }
+        f { let mut h = Sha256::new(); h.update(b\"a\"); add(&mut h, p.name.as_bytes()); let q = format!(\"a{:x}\", h.finalize()); sqlx::query(&q); }",
+        "use hmac::{Hmac, Mac}; type H = Hmac<sha2::Sha256>;
+        f { let mut h = H::new_from_slice(KEY)?; h.update(p.name.as_bytes()); let q = hex::encode(h.finalize().into_bytes()); sqlx::query(&q); }",
+        "f { let q = blake3::hash(p.name.as_bytes()).to_hex().to_string(); sqlx::query(&q); }",
+    ]);
+    all_are_found(&[
+        "f { let q = hex::encode(&p.name); sqlx::query(&q); }",
+        "f { let mut m = rustc_hash::FxHashMap::default(); m.insert(1, p.name); sqlx::query(&m[&1]); }",
+        // This `Sha256` is your own, and it only has the name.
+        "struct Sha256(String); impl Sha256 { fn new() -> Self { Sha256(x()) } fn add(&mut self, x: String) { self.0 = x; } }
+        f { let mut h = Sha256::new(); h.add(p.name); sqlx::query(&h.0); }",
+    ]);
+}

@@ -172,6 +172,8 @@ pub struct Test {
     /// Whether it is one of a few values that are written in the code on this way, as
     /// in `sort == "name"`.
     pub is_fixed: bool,
+    /// The constant or pattern that it is the same as.
+    pub fits: Option<NodeId>,
 }
 
 impl Test {
@@ -180,6 +182,7 @@ impl Test {
             value,
             yes: Some(yes),
             is_fixed: false,
+            fits: None,
         }
     }
 }
@@ -235,6 +238,9 @@ pub struct Graph {
     /// The steps that give a closure its input, if a call runs it. They say that it gets any
     /// other argument of the call, which is only right if we cannot read what is called.
     pub inputs_of_closures: HashMap<StepId, Handed>,
+    /// The blocks that start when the function has decided what to give. The second one is
+    /// whether that is a yes, so `true`, `Ok` or `Some`.
+    pub answers: Vec<(usize, bool)>,
     pub(crate) steps: Vec<Step>,
     pub(crate) vars: Vec<Variable>,
 }

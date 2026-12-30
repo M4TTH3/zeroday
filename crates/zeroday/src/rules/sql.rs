@@ -22,7 +22,15 @@ impl Plugin for SqlInjection {
         let sql = Taint::new()
             .source(web_request_params())
             .sink(call("sqlx::query").arg(0))
-            .cleaned_by(parse_to_number());
+            .cleaned_by(parse_to_number())
+            .cleaned_by(call("sql_builder::quote"))
+            .cleaned_by(call("sql_builder::prelude::quote"))
+            .cleaned_by(call("pg_escape::quote_identifier"))
+            .cleaned_by(call("pg_escape::quote_literal"))
+            .cleaned_by(call("postgres_protocol::escape::escape_identifier"))
+            .cleaned_by(call("postgres_protocol::escape::escape_literal"))
+            // After `--`, the rest is a comment.
+            .safe_letters("_");
         for route in cx.taint(sql.names_so_far_are_from_libraries()) {
             out.report_route(&route, "text from a request becomes part of a SQL command")
                 .dismiss_if_yes("fixed_list", FIXED_LIST);

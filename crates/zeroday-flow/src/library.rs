@@ -112,14 +112,14 @@ pub fn function(name: &str) -> Option<Effect> {
         | "or_where_not_like_right"
         | "set_str" => Effect::FirstTwo,
         // The other arguments choose, but are not in the result.
-        "bind" | "context" | "with_context" | "wrap_err" | "wrap_err_with" | "map_err"
-        | "expect" | "ok_or" | "ok_or_else" | "inspect" | "inspect_err" | "filter" | "find"
-        | "skip" | "take" | "skip_while" | "take_while" | "step_by" | "nth" | "get" | "get_mut"
-        | "split_at" | "truncate" | "remove" | "swap_remove" | "split" | "rsplit" | "splitn"
-        | "rsplitn" | "split_once" | "rsplit_once" | "strip_prefix" | "strip_suffix"
-        | "trim_matches" | "trim_start_matches" | "trim_end_matches" | "sort_by"
-        | "sort_by_key" | "retain" | "max_by_key" | "min_by_key" | "chunks" | "windows"
-        | "with_capacity" => Effect::First,
+        "bind" | "bind_name" | "bind_names" | "bind_nums" | "binds" | "context" | "downgrade"
+        | "with_context" | "wrap_err" | "wrap_err_with" | "map_err" | "expect" | "ok_or"
+        | "ok_or_else" | "inspect" | "inspect_err" | "filter" | "find" | "skip" | "take"
+        | "skip_while" | "take_while" | "step_by" | "nth" | "get" | "get_mut" | "split_at"
+        | "truncate" | "remove" | "swap_remove" | "split" | "rsplit" | "splitn" | "rsplitn"
+        | "split_once" | "rsplit_once" | "strip_prefix" | "strip_suffix" | "trim_matches"
+        | "trim_start_matches" | "trim_end_matches" | "sort_by" | "sort_by_key" | "retain"
+        | "max_by_key" | "min_by_key" | "chunks" | "windows" | "with_capacity" => Effect::First,
         "to_string"
         | "find_position"
         | "then_some"
@@ -258,10 +258,13 @@ pub fn function(name: &str) -> Option<Effect> {
 pub fn is_middleware(function: &str) -> bool {
     let mut parts = function.rsplit("::");
     let name = parts.next().unwrap_or_default();
-    let makes_it = ["from_extractor", "from_fn", "map_request", "map_response"]
-        .iter()
-        .any(|start| name.starts_with(start));
-    makes_it && parts.next() == Some("middleware")
+    match (parts.next().unwrap_or_default(), name) {
+        ("axum", "serve") | ("InterceptedService", "new") | (_, "with_interceptor") => true,
+        ("middleware", name) => ["from_extractor", "from_fn", "map_request", "map_response"]
+            .iter()
+            .any(|start| name.starts_with(start)),
+        _ => false,
+    }
 }
 
 /// Whether a method of a type gives a request to the code that answers it. The answer is
@@ -298,11 +301,31 @@ pub fn gives_the_old_one(name: &str, count: usize) -> bool {
     matches!((name, count), ("replace", 2) | ("insert", 3))
 }
 
+/// For methods such as `enumerate`, which put things next to each other. Gives the place of
+/// each argument in the result, and how many places there are.
+pub fn puts_side_by_side(method: &str, args: usize) -> Option<(&'static [usize], usize)> {
+    match (method, args) {
+        // The other one is a number.
+        ("char_indices" | "enumerate", 1) => Some((&[1], 2)),
+        ("zip", 2) => Some((&[0, 1], 2)),
+        _ => None,
+    }
+}
+
 /// Whether a function moves whole values, by its full name. All fields stay the same.
 pub fn moves_a_value(function: &str) -> bool {
-    let name = function.strip_prefix("std::mem::");
-    let name = name.or_else(|| function.strip_prefix("core::mem::"));
-    matches!(name, Some("replace" | "swap" | "take"))
+    let name = function.strip_prefix("std::");
+    let name = name.or_else(|| function.strip_prefix("core::"));
+    let name = name.or_else(|| function.strip_prefix("alloc::"));
+    let (owner, name) = name
+        .unwrap_or_default()
+        .rsplit_once("::")
+        .unwrap_or_default();
+    match owner {
+        "mem" => matches!(name, "replace" | "swap" | "take"),
+        "rc::Rc" | "sync::Arc" => is_same_place(name),
+        _ => false,
+    }
 }
 
 /// Methods that do something else on other types. `map.get(key)` gives something
@@ -460,6 +483,46 @@ pub fn says_the_same(method: &str) -> Option<bool> {
         "err" | "is_err" | "is_none" => Some(false),
         _ => None,
     }
+}
+
+/// Whether a method tells if a character is a letter or a digit.
+pub fn is_a_kind_of_letter(method: &str) -> bool {
+    matches!(
+        method,
+        "is_alphabetic"
+            | "is_alphanumeric"
+            | "is_ascii_alphabetic"
+            | "is_ascii_alphanumeric"
+            | "is_ascii_digit"
+            | "is_ascii_hexdigit"
+            | "is_ascii_lowercase"
+            | "is_ascii_uppercase"
+            | "is_digit"
+            | "is_lowercase"
+            | "is_numeric"
+            | "is_uppercase"
+    )
+}
+
+/// Whether a method gives all characters of a text, as `chars` does.
+pub fn gives_all_letters(method: &str) -> bool {
+    matches!(
+        method,
+        "as_bytes"
+            | "as_ref"
+            | "as_str"
+            | "borrow"
+            | "bytes"
+            | "char_indices"
+            | "chars"
+            | "cloned"
+            | "copied"
+            | "enumerate"
+            | "into_bytes"
+            | "into_iter"
+            | "iter"
+            | "rev"
+    )
 }
 
 /// The effect of a macro.
@@ -671,6 +734,7 @@ pub fn keeps_fields(method: &str) -> bool {
             | "collect"
             | "context"
             | "copied"
+            | "downgrade"
             | "drain"
             | "expect"
             | "filter"
@@ -721,6 +785,7 @@ pub fn keeps_fields(method: &str) -> bool {
             | "unwrap_or"
             | "unwrap_or_default"
             | "unwrap_or_else"
+            | "upgrade"
             | "with_context"
             | "wrap_err"
             | "wrap_err_with"
@@ -2846,6 +2911,10 @@ pub const PARTS_OF_A_SERVER: &[&str] = &[
     "actix_web::Scope",
     "actix_web::web::ServiceConfig",
     "axum::Router",
+    "tonic::service::Routes",
+    "tonic::service::RoutesBuilder",
+    "tonic::transport::Server",
+    "tonic::transport::server::Router",
     "tower::ServiceBuilder",
     "tower_http::trace::TraceLayer",
 ];
@@ -3107,8 +3176,52 @@ impl Look<'_> {
 pub fn cannot_hold_text(ty: &str) -> bool {
     let name = ty.rsplit("::").next().unwrap_or(ty);
     // The `Id` of a type parameter `T` can be anything.
-    !ty.starts_with('<') && (HARMLESS.contains(&name) || name.starts_with("NonZero"))
+    !ty.starts_with('<')
+        && (HARMLESS.contains(&name) || name.starts_with("NonZero") || is_of_a_hash(ty))
 }
+
+/// Whether a type or module is only for hashes, by its full name. Nobody can choose what comes
+/// out of one, and it is mostly written as hex.
+pub fn is_of_a_hash(name: &str) -> bool {
+    let mut parts = name.split("::");
+    let first = parts.next().unwrap_or_default();
+    let is_one = HASHES.contains(&first)
+        || matches!(
+            (first, parts.next()),
+            ("openssl", Some("hash" | "sha")) | ("ring", Some("digest" | "hmac"))
+        );
+    // `rustc_hash::FxHashMap` holds anything.
+    let is_container = |part: &str| part.ends_with("Map") || part.ends_with("Set");
+    is_one && !name.split("::").any(is_container)
+}
+
+/// Libraries that make hashes.
+const HASHES: &[&str] = &[
+    "ahash",
+    "blake2",
+    "blake2b_simd",
+    "blake3",
+    "crc",
+    "crc32fast",
+    "digest",
+    "fnv",
+    "fxhash",
+    "hmac",
+    "md4",
+    "md5",
+    "md_5",
+    "murmur3",
+    "ripemd",
+    "rustc_hash",
+    "seahash",
+    "sha1",
+    "sha1_smol",
+    "sha2",
+    "sha3",
+    "siphasher",
+    "twox_hash",
+    "xxhash_rust",
+];
 
 /// Whether this number can also be a letter, so that a list of them is text.
 pub fn is_letter(ty: &str) -> bool {

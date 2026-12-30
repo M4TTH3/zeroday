@@ -289,6 +289,10 @@ fn a_type_can_change_in_many_ways() {
             "macro_rules! all {{ ($t:ty) => {{ impl IntoIterator for &$t {{ {next} }} }} }} all!(Guard);"
         )),
     ]);
+    // The macro is only about the types that it gets.
+    none_are_found(&[&code(&format!(
+        "struct Other; macro_rules! all {{ ($t:ty) => {{ impl IntoIterator for &$t {{ {next} }} }} }} all!(Other);"
+    ))]);
 }
 
 /// A future gives what is in it, and these only run it.

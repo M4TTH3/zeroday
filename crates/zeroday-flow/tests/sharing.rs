@@ -253,3 +253,57 @@ fn stores_that_change_without_mut() {
         f { let m = Mutex::new(S::new()); add(&m, &p.name); sqlx::query(&m.lock().unwrap()); }",
     ]);
 }
+
+/// Code that we cannot read can only change what it could change in Rust.
+#[test]
+fn a_shared_object_that_others_get() {
+    let with = |ty: &str, input: &str, body: &str| {
+        format!(
+            "struct Api {{ url: String, more: {ty} }}
+            fn f(Query(p): Query<P>, {input}) {{ {body} sqlx::query(&api.url); }}"
+        )
+    };
+    let none = [
+        ("u8", "api: Arc<Api>", "lib::go(&api, p.name);"),
+        ("u8", "api: Arc<Api>", "lib::go(api.clone(), p.name);"),
+        ("u8", "api: &Api", "api.unknown(p.name);"),
+        (
+            "Arc<Other>",
+            "s: Arc<State>",
+            "let api = s.api.clone(); lib::go(&api, p.name);",
+        ),
+    ];
+    let found = [
+        ("u8", "mut api: Api", "lib::go(&mut api, p.name);"),
+        ("u8", "api: &mut Api", "api.unknown(p.name);"),
+        (
+            "u8",
+            "api: Arc<Mutex<Api>>",
+            "lib::go(&api, p.name); let api = api.lock().unwrap();",
+        ),
+    ];
+    let code = |(ty, input, body): (&str, &str, &str)| {
+        with(ty, input, body) + " struct State { api: Arc<Api> } struct Other;"
+    };
+    none_are_found(&none.map(code).each_ref().map(String::as_str));
+    all_are_found(&found.map(code).each_ref().map(String::as_str));
+}
+
+#[test]
+fn weak_pointers() {
+    let with = |field: &str| {
+        format!(
+            "use std::sync::{{Arc, Mutex}};
+            struct Api {{ name: Mutex<String>, url: String }}
+            impl Api {{ fn set(self: &Arc<Self>, name: String) {{
+                *self.name.lock().unwrap() = name;
+                let weak = Arc::downgrade(self);
+                let Some(api) = weak.upgrade() else {{ return; }};
+                sqlx::query(&api.{field});
+            }} }}
+            fn f(Query(p): Query<P>, api: Arc<Api>) {{ api.set(p.name); }}"
+        )
+    };
+    none_are_found(&[&with("url")]);
+    all_are_found(&[&with("name.lock().unwrap()")]);
+}

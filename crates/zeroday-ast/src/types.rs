@@ -281,7 +281,13 @@ impl Search<'_> {
                     _ => self.field(ty, name),
                 })
             }
-            Kind::Call { callee, .. } => self.result(file.names.globals(*callee)),
+            Kind::Call { callee, args } => {
+                let names = file.names.globals(*callee);
+                self.result(names).or_else(|| match args[..] {
+                    [arg] => self.around(names, at(arg)),
+                    _ => None,
+                })
+            }
             Kind::MethodCall { receiver, .. } => self.method(place, at(*receiver)),
             // All ways have the same type, so one with a known type is enough. Others may
             // only leave the function. One with a `#[cfg]` may not be there at all.
@@ -584,6 +590,27 @@ impl Search<'_> {
             return Some(Type::plain(name));
         }
         self.result_of(place)
+    }
+
+    /// What `Arc::new(store)` or `Arc::clone(&store)` gives.
+    fn around(&self, names: &[String], arg: Place) -> Option<Type> {
+        let name = self.project.only_name(names)?;
+        let (owner, function) = name.rsplit_once("::")?;
+        if self.project.is_own(name) {
+            return None;
+        }
+        let is_one_of = |types: &[&str]| types.contains(&owner.rsplit("::").next()?).then_some(());
+        match function {
+            "clone" => is_one_of(&["Arc", "Clone", "Rc"]).and_then(|()| self.value(arg)),
+            "new" => {
+                is_one_of(&["Arc", "Box", "Rc"]).or_else(|| is_one_of(LOCKS))?;
+                Some(Type {
+                    name: owner.to_owned(),
+                    args: vec![self.value(arg)?],
+                })
+            }
+            _ => None,
+        }
     }
 
     fn result_of(&self, function: Place) -> Option<Type> {

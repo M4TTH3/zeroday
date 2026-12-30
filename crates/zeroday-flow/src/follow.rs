@@ -19,11 +19,16 @@ use zeroday_ast::{Kind, NodeId, Place, Type};
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Path};
 use crate::graph::{Action, Call, Graph, Handed, StepId, Test, Value, Var};
+use crate::letters;
 use crate::library::{self, Effect};
 use crate::marks::{Label, Mark, Marked};
 use crate::route::{Stop, Trail};
 use crate::site::{Output, PassedFunction, Site, Sites, Untrusted};
 use crate::walk::{Analysis, walk};
+
+/// The answer, which is a yes for `true`, `Ok` and `Some`. Then the number of the input that is
+/// safe after that, and the field in there, such as `. name`.
+type Checks = BTreeSet<(bool, usize, String)>;
 
 /// What callers have to know about a function.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +50,8 @@ pub struct Summary {
     /// The inputs that can also be called with something that is not in `given`, such as one
     /// that is kept for later.
     pub kept: BTreeSet<usize>,
+    /// The inputs that are safe after some answer. `None` before the function is read.
+    pub checks: Option<Checks>,
     /// Whether something was left out, because there was too much.
     pub is_cut: bool,
 }
@@ -57,6 +64,7 @@ impl Summary {
             && self.sinks.is_like(&other.sinks)
             && self.given.is_like(&other.given)
             && self.kept == other.kept
+            && self.checks == other.checks
     }
 
     /// How much callers have to look at.
@@ -80,6 +88,9 @@ impl Summary {
             self.given.put(key, mark, trail.clone(), fields);
         }
         self.kept.extend(earlier.kept);
+        if let (Some(ours), Some(earlier)) = (&mut self.checks, earlier.checks) {
+            ours.retain(|check| earlier.contains(check));
+        }
     }
 
     /// Leaves out what is too much. Each caller copies all of this.
@@ -243,6 +254,7 @@ pub fn follow<'a>(
     let fields = &sites.matcher.fields;
     let mut summary = Summary {
         is_cut: follower.is_cut || sites.is_cut.get(),
+        checks: Some(checks(graph, &known)),
         ..Summary::default()
     };
     if let Some(end) = graph.end.and_then(|end| known[end].as_ref()) {
@@ -283,6 +295,32 @@ pub fn follow<'a>(
     });
     let hits = hits.collect();
     Some((summary, hits))
+}
+
+/// See [`Summary::checks`]. `known` is what is known at the start of each block.
+fn checks(graph: &Graph, known: &[Option<Fact>]) -> Checks {
+    let inputs = graph.steps().filter_map(|(_, step)| match step.action {
+        Action::Input(var, number) => Some((var, number)),
+        _ => None,
+    });
+    let inputs: HashMap<Var, usize> = inputs.collect();
+    let safe_after = |answer: bool| {
+        let blocks = graph.answers.iter().filter(|(_, is_yes)| *is_yes == answer);
+        let facts = blocks.filter_map(|&(block, _)| known[block].as_ref());
+        let safe = facts.map(|fact| {
+            let safe = fact.safe.iter().filter_map(|(var, path)| {
+                let start = path.find(' ').unwrap_or(path.len());
+                let field = path[start..].trim_start();
+                Some((answer, *inputs.get(var)?, field.to_owned()))
+            });
+            safe.collect::<Checks>()
+        });
+        let all = safe.reduce(|all, other| all.intersection(&other).cloned().collect());
+        all.unwrap_or_default()
+    };
+    let mut checks = safe_after(true);
+    checks.extend(safe_after(false));
+    checks
 }
 
 /// See [`Follower::steps_of_calls`].
@@ -928,7 +966,11 @@ impl<'a> Follower<'a> {
             let marks = marks.filter_map(|(mark, _)| mark.read(part, self.fields()));
             marks.filter_map(|mark| self.input_behind(&mark)).collect()
         };
-        let inputs: Vec<BTreeSet<u32>> = call.args.iter().map(inputs_in).collect();
+        let mut inputs: Vec<BTreeSet<u32>> = call.args.iter().map(inputs_in).collect();
+        // Who calls `|x| run()` does not give the `x` to `run`.
+        for &number in given.closures.iter().filter(|_| !given.is_unclear) {
+            inputs[number].clear();
+        }
         let mut found: Vec<Handing> = Vec::new();
         for &number in inputs[passed..].iter().take(1).flatten() {
             for (input, marks) in given.args[..passed].iter().enumerate() {
@@ -1262,7 +1304,43 @@ impl<'a> Follower<'a> {
         !has_bool || self.sites.type_of(node).is_some_and(|ty| is_bool(&ty))
     }
 
-    /// The call that a test asks about, and whether a yes means that it is fine.
+    /// Whether a value that fits this can only be harmless. After `c == '/'`, that depends on
+    /// which characters the rule allows.
+    fn fits_harmless(&self, test: &Test) -> bool {
+        let tree = &self.sites.file().tree;
+        match (self.sites.letters(), test.fits) {
+            (Some(letters), Some(code)) if letters::has_a_character(tree, code) => {
+                letters.are_harmless(tree, code)
+            }
+            _ => test.is_fixed,
+        }
+    }
+
+    /// For `name.chars()`, the `name`.
+    fn whole_text(&self, value: Value) -> Value {
+        let mut value = value;
+        while let Value::In(var, ..) = value
+            && let Some(step) = self.graph.var(var).call
+            && library::gives_all_letters(self.name_of(step))
+            && let Action::Call(call) = &self.graph.step(step).action
+            && let Some(&text) = call.args.first()
+        {
+            value = text;
+        }
+        value
+    }
+
+    /// What a call of the project's own functions says about its arguments.
+    fn checked_inside(&self, call: StepId) -> Checks {
+        let known = self.known_functions(call).unwrap_or_default();
+        let checks = known
+            .iter()
+            .map(|summary| summary.checks.clone().unwrap_or_default());
+        let all = checks.reduce(|all, other| all.intersection(&other).cloned().collect());
+        all.unwrap_or_default()
+    }
+
+    /// The call that a test asks about, and whether a yes there is a yes of that call.
     /// `is_allowed(&x).is_err()` turns it around.
     fn check_behind(&self, var: Var) -> Option<(StepId, bool)> {
         const MAX_CALLS: usize = 10;
@@ -1272,7 +1350,8 @@ impl<'a> Follower<'a> {
         for _ in 0..MAX_CALLS {
             let step = self.graph.var(var).call?;
             let site = self.calls.get(&step)?;
-            if !site.checked.is_empty() {
+            let is_check = !site.checked.is_empty() || site.lets_through.is_some();
+            if is_check || !self.checked_inside(step).is_empty() {
                 return Some((step, is_yes));
             }
             if self.graph.step(step).runs() {
@@ -1588,18 +1667,31 @@ impl Analysis for Follower<'_> {
         if !fact.known.branch(self.sites, test) {
             return false;
         }
-        if test.is_fixed {
+        if self.fits_harmless(test) {
             fact.safe.extend(self.path_of(test.value));
         }
         if let Value::In(var, ..) = test.value
             && let Some((step, is_yes)) = self.check_behind(var)
-            && test.yes == Some(is_yes)
+            && let Some(answer) = test.yes.map(|yes| yes == is_yes)
             && self.is_about_the_answer(test.value, step)
             && let Action::Call(call) = &self.graph.step(step).action
         {
-            let checked = self.calls[&step].checked.iter();
-            let args = checked.filter_map(|&number| call.args.get(number));
-            fact.safe.extend(args.filter_map(|&arg| self.path_of(arg)));
+            let site = &self.calls[&step];
+            let args = site.checked.iter().filter(|_| answer);
+            let args = args.filter_map(|&number| call.args.get(number).copied());
+            let text = call.args.first();
+            let text = text.filter(|_| site.lets_through == Some(answer));
+            let args = args.chain(text.map(|&text| self.whole_text(text)));
+            fact.safe.extend(args.filter_map(|arg| self.path_of(arg)));
+            let inside = self.checked_inside(step).into_iter();
+            for (_, number, field) in inside.filter(|(after, ..)| *after == answer) {
+                let path = call.args.get(number).and_then(|&arg| self.path_of(arg));
+                fact.safe
+                    .extend(path.map(|(var, path)| match field.is_empty() {
+                        true => (var, path),
+                        false => (var, format!("{path} {field}")),
+                    }));
+            }
         }
         true
     }

@@ -31,7 +31,9 @@ impl Plugin for PathTraversal {
             // There is never a `/` in it.
             .cleaned_by(call("std::path::Path::extension"))
             .cleaned_by(call("std::path::PathBuf::extension"))
-            .cleaned_by(call("sanitize_filename::sanitize"));
+            .cleaned_by(call("sanitize_filename::sanitize"))
+            // Without a dot, there is no `..`.
+            .safe_letters("-_");
         for route in cx.taint(path.names_so_far_are_from_libraries()) {
             out.report_route(&route, "the path of this file comes from a request")
                 .dismiss_if_yes("stays_inside", STAYS_INSIDE);
@@ -134,7 +136,7 @@ fn get(Query(p): Query<Params>) -> Result<File, Error> {
             safe(
                 r#"
 async fn page(Path(slug): Path<String>) -> Result<String, Error> {
-    if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err(Error::NotFound); }
+    if slug.contains(['/', '\\']) { return Err(Error::NotFound); }
     load(&slug)
 }
 fn load(slug: &str) -> Result<String, Error> {

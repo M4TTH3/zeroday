@@ -325,6 +325,49 @@ fn part_of_a_check_is_no_check() {
     );
 }
 
+/// What you wrote about your own types says nothing about texts.
+#[test]
+fn types_that_can_be_compared_with_text() {
+    let own =
+        "struct Id(String); impl PartialEq<str> for Id { fn eq(&self, x: &str) -> bool { y(x) } }
+        impl PartialEq<Id> for Id { fn eq(&self, x: &Id) -> bool { y(x) } }";
+    let list = format!("{own} const ALL: [&str; 2] = [\"a\", \"b\"];");
+    let id = "impl PartialEq for Id { fn eq(&self, x: &Id) -> bool { y(x) } } struct Id(String);";
+    let number =
+        "struct Id(i32); impl PartialEq<i32> for Id { fn eq(&self, x: &i32) -> bool { y(x) } }";
+    all(
+        true,
+        &[
+            (&list, "if ALL.contains(&p.sort) { QUERY }"),
+            (
+                &list,
+                "let sort = p.sort.as_str(); if ALL.contains(&sort) { sqlx::query(sort); }",
+            ),
+            (
+                &list,
+                "let (a, b) = split(&p.sort); if ALL.contains(&a) { sqlx::query(a); }",
+            ),
+            (own, "if p.sort == \"a\" { QUERY }"),
+            (
+                id,
+                "let (a, b) = split(&p.sort); if a == \"a\" { sqlx::query(a); }",
+            ),
+            (
+                number,
+                "let (a, b) = split(&p.sort); if a == \"a\" { sqlx::query(a); }",
+            ),
+        ],
+    );
+    // Nobody knows if this is an `Id`.
+    all(
+        false,
+        &[(
+            own,
+            "let (a, b) = split(&p.sort); if a == *\"a\" { sqlx::query(a); }",
+        )],
+    );
+}
+
 /// This made the program go round in circles.
 #[test]
 fn a_broken_matches_is_read_once() {

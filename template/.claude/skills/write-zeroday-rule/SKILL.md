@@ -110,7 +110,8 @@ These can only be a source:
 - Read the code of a function before you describe it. A wrong description hides bugs. For a function or method of your project, write `crate::` and its full path, as in `call("crate::db::escape")` or `call("crate::Text::clean")`. A short name, and `method("clean")`, do not make data safe if they are your own. For a method, the type of `x` in `x.clean()` has to be written down in the code.
 - A typo finds nothing, and that looks like good news. So look at `problems` in the manifest, or `check(Rule).file(path, code).problems()` in a test. They list names of this project that do not exist, but not a typo in the name of a library or in `method`. So also test the rule on code that it has to find. One test with code for every name is enough. If it has no code for what makes data safe, use `source_and_sink_problems()`.
 - If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
-- It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. Leave other checks, such as a list from a database, to a question for the AI model.
+- It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. That can also be in a function of the project, such as `if !is_known(&x) { return; }`. Leave other checks, such as a list from a database, to a question for the AI model.
+- If a text is harmless when it only has letters, digits and a few characters, name those with `.safe_letters("_")`. Then `x.chars().all(|c| c.is_alphanumeric() || c == '_')` counts as a check, and so does a `filter` like it.
 - `Z scan . --out zeroday-out/strict --strict` ignores your descriptions. Compare it with the normal results to see what they hide.
 
 ## 3. Try it on the real fix

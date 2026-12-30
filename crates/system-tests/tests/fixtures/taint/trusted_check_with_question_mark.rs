@@ -8,8 +8,8 @@ pub async fn list(Query(p): Query<Params>, db: PgPool) -> Result<(), Error> {
 }
 
 fn is_allowed(column: &str) -> Result<(), Error> {
-    match column {
-        "id" | "name" => Ok(()),
-        _ => Err(Error::BadColumn),
+    match columns_of_the_table().contains(&column) {
+        true => Ok(()),
+        false => Err(Error::BadColumn),
     }
 }

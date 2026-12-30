@@ -152,8 +152,8 @@ fn a_short_file_cannot_take_forever() {
         format!("{f} {{ {start} x {end} }}")
     };
     let chain = {
-        let copies = numbered(700, &|n| format!("let a{} = a{n}; ", n + 1));
-        let uses = "a700.execute(p); ".repeat(700);
+        let copies = numbered(1500, &|n| format!("let a{} = a{n}; ", n + 1));
+        let uses = "a1500.execute(p); ".repeat(700);
         format!("{f} {{ let a0 = x(); {copies} {uses} }}")
     };
     let inputs = format!(
@@ -175,6 +175,14 @@ fn a_short_file_cannot_take_forever() {
         let calls = "g(p); ".repeat(5000);
         format!("{f} {{ {calls} }} fn g(s: &str) {{ {sinks} }}")
     };
+    let tests = {
+        let steps = numbered(100, &|n| {
+            let next = format!("g{}(c)", n + 1);
+            format!("fn g{n}(c: char) -> bool {{ {next} || {next} || {next} }} ")
+        });
+        let calls = "p.name.chars().all(g0); ".repeat(300);
+        format!("{f} {{ {calls} }} {steps} fn g100(c: char) -> bool {{ c == 'a' }}")
+    };
     for (code, is_noted) in [
         (nested, true),
         (chain, true),
@@ -182,8 +190,9 @@ fn a_short_file_cannot_take_forever() {
         (blocks, true),
         (circle, false),
         (callers, true),
+        (tests, false),
     ] {
-        let outcome = look(&sql(), &code);
+        let outcome = look(&sql().safe_letters("_"), &code);
         let start = &code[..200];
         assert_eq!(!outcome.skipped.is_empty(), is_noted, "{start}");
     }

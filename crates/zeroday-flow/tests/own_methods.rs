@@ -43,6 +43,28 @@ fn own_methods_with_familiar_names() {
     ]);
 }
 
+/// Nobody else has a `load_page_by_id`, so what is in there is all that it does.
+#[test]
+fn own_methods_with_rare_names() {
+    let with = |name: &str, inside: &str| {
+        format!(
+            "struct Pages; impl Pages {{ fn {name}(&self, id: &str) -> S {{ {inside} }} }}
+            f {{ let pages = x(); let page = pages.{name}(&p.name); sqlx::query(&page); }}"
+        )
+    };
+    none_are_found(&[&with("load_page_by_id", "log(id); S::new()")]);
+    all_are_found(&[
+        &with("load_page_by_id", "id.to_string()"),
+        // Others can have one of these.
+        &with("load", "log(id); S::new()"),
+        &with("load_page", "log(id); S::new()"),
+    ]);
+    // Here others can have it too, because the trait is theirs.
+    let foreign = "struct Pages; impl other::Load for Pages { fn load_page_by_id(&self, id: &str) -> S { S::new() } }
+        f { let pages = x(); let page = pages.load_page_by_id(&p.name); sqlx::query(&page); }";
+    all_are_found(&[foreign]);
+}
+
 #[test]
 fn methods_of_another_package() {
     let own = "struct Job; impl Job { fn send(&self) { sqlx::query(&self.q); }

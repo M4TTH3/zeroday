@@ -996,6 +996,24 @@ fn written_types_are_found() {
         ("fn f(later: Later) { later.await; }", "unknown"),
         ("fn f(u: Rc<User>) { u.clone().id; }", "i64"),
         ("fn f(u: User) { u.clone().id; }", "i64"),
+        (
+            "fn f(u: &Arc<User>) { let u = Arc::clone(u); u.id; }",
+            "i64",
+        ),
+        (
+            "fn f(u: &Arc<User>) { let u = Clone::clone(u); u.id; }",
+            "i64",
+        ),
+        ("fn f() { let u = std::rc::Rc::new(load()); u.id; }", "i64"),
+        (
+            "fn f() { let u = Arc::new(Mutex::new(load())); u.lock().unwrap().id; }",
+            "i64",
+        ),
+        ("fn f() { let u = Other::new(load()); u.id; }", "unknown"),
+        (
+            "struct Arc; fn f() { let u = Arc::new(load()); u.id; }",
+            "unknown",
+        ),
         ("fn f() { let p = make(1); p.items; }", "Vec"),
         ("fn f() { let p = make(1); p.first; }", "unknown"),
         ("impl User { fn f(&self) { self.id; } }", "i64"),

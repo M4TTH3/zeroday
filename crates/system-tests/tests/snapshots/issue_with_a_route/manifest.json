@@ -30,7 +30,16 @@
       "unlikely_at": 0.7,
       "max_functions": 3,
       "max_characters": 48000,
-      "bugs_tested": 10
+      "bugs_tested": 10,
+      "settings": [
+        "cleaned_by pg_escape::quote_identifier",
+        "cleaned_by pg_escape::quote_literal",
+        "cleaned_by postgres_protocol::escape::escape_identifier",
+        "cleaned_by postgres_protocol::escape::escape_literal",
+        "cleaned_by sql_builder::prelude::quote",
+        "cleaned_by sql_builder::quote",
+        "safe_letters \"_\""
+      ]
     }
   ],
   "groups": [],

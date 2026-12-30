@@ -9,5 +9,5 @@ pub async fn list(Query(p): Query<Params>, db: PgPool) {
 }
 
 fn is_allowed(column: &str) -> bool {
-    ["id", "name"].contains(&column)
+    columns_of_the_table().contains(&column)
 }

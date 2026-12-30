@@ -123,7 +123,8 @@ impl Plugin for ArchivePath {
             // Those of a path. Files in an archive have no such methods.
             .cleaned_by(method("extension"))
             .cleaned_by(method("file_name"))
-            .cleaned_by(call("sanitize_filename::sanitize"));
+            .cleaned_by(call("sanitize_filename::sanitize"))
+            .safe_letters("-_");
         for &name in ENTRIES {
             path = path.source(call(name));
         }

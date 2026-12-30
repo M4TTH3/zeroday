@@ -445,3 +445,15 @@ fn answers_do_not_come_out_of_a_server() {
     ]);
     all_are_found(&[&code("run(load)"), &code("x.then(load)")]);
 }
+
+/// Real programs have a few hundred routes in one go.
+#[test]
+fn a_router_with_many_routes() {
+    let routes = ".route(\"/\", get(load).head(load))".repeat(130);
+    let code = format!(
+        "use axum::{{Router, extract::Path, routing::get}};
+        async fn load(Path(name): Path<String>) -> String {{ name }}
+        fn app(router: Router) {{ let mut r = Router::new(); r = r{routes}.merge(router); sqlx::query(&r.x()); }}"
+    );
+    none_are_found(&[&code]);
+}

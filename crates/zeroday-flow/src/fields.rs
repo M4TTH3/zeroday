@@ -1,9 +1,12 @@
 //! Which part of a value something is about, such as the `name` in `user.name`.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{File, Kind, NodeId, Place, Project, Tree};
+use zeroday_ast::{File, Kind, NodeId, Place, Project, Tree, is_text_or_list};
+
+use crate::library;
 
 /// How many names a path can have. After that, it is about everything below.
 const MAX_PARTS: usize = 3;
@@ -176,7 +179,7 @@ pub struct Fields {
     changing: HashSet<String>,
     /// Types with a `PartialEq` that somebody wrote, by their full names.
     comparing: HashSet<String>,
-    /// Whether one of those is for two different types, as in `name == "a"`.
+    /// Whether one of those is also for a type of others, as in `name == "a"`.
     compares_others: bool,
 }
 
@@ -239,15 +242,29 @@ impl Fields {
         let (cases, types): (Vec<_>, Vec<_>) = types
             .into_iter()
             .partition(|(ty, _)| fields.cases.contains(*ty));
-        // A macro that we do not run can be about any type.
-        let own = || project.own_types().map(str::to_owned);
+        // A macro that we do not run is about the types that somebody gives to it.
+        let given = OnceCell::new();
+        let own = || {
+            let given = given.get_or_init(|| given_to_macros(project));
+            let last = |ty: &str| ty.rsplit("::").next().unwrap_or(ty).to_owned();
+            let own = project.own_types();
+            own.filter(move |ty| given.contains(&last(ty)))
+                .map(str::to_owned)
+        };
         if found.iter().any(|file| file.changes_any) {
             fields.changing.extend(own());
         }
         if found.iter().any(|file| file.compares_any) {
             fields.comparing.extend(own());
         }
-        fields.compares_others = found.iter().any(|file| file.compares_others);
+        // One of the two is always yours, so `impl PartialEq<str> for Name` is not about two
+        // texts.
+        let is_plain = |ty: &str| is_text_or_list(ty) || library::cannot_hold_text(ty);
+        fields.compares_others = found.iter().any(|file| {
+            let mut types = file.comparing.iter();
+            file.compares_unknown
+                || types.any(|ty| !project.is_own(ty) && !library::cannot_hold_text(ty))
+        });
         for (ty, names) in types {
             let names: BTreeSet<u32> = names.into_iter().map(|name| fields.name(name)).collect();
             let parts = match unions.contains(ty) {
@@ -262,6 +279,7 @@ impl Fields {
             fields.types.insert(ty.to_owned(), parts);
         }
         fields.follow_aliases(project);
+        fields.comparing.retain(|ty| !is_plain(ty));
         fields.find_plain_ones();
         fields.add_cases(cases);
         fields
@@ -435,26 +453,33 @@ impl Fields {
     /// Whether somebody wrote down what `==` means for a value. Then two different ones
     /// can be equal. If the type is not known, it can be one of those.
     pub fn has_own_equality(&self, project: &Project, value: Place) -> bool {
-        !self.comparing.is_empty() && {
-            let file = project.file(value.file);
-            let mut code = value.node;
-            while let Kind::Borrow { value, .. } | Kind::Unary { value, .. } = file.tree.kind(code)
-            {
-                code = *value;
-            }
-            // For `Kind::All`, the type is in the name.
-            let names = file.names.globals(file.tree.name_node(code)).iter();
-            let mut owners = names.filter_map(|name| name.rsplit_once("::"));
-            let is_literal = matches!(file.tree.kind(code), Kind::Literal(_));
-            owners.any(|(owner, _)| self.comparing.contains(owner))
-                || match project.type_of(value) {
-                    Some(ty) => {
-                        let mut all = ty.with_parts();
-                        all.any(|ty| self.comparing.contains(&ty.name))
-                    }
-                    None => self.compares_others && !is_literal,
-                }
+        let known = self.known_equality(project, value);
+        known.unwrap_or(self.compares_others)
+    }
+
+    /// The same if we know the type.
+    pub fn known_equality(&self, project: &Project, value: Place) -> Option<bool> {
+        if self.comparing.is_empty() {
+            return Some(false);
         }
+        let file = project.file(value.file);
+        let mut code = value.node;
+        while let Kind::Borrow { value, .. } | Kind::Unary { value, .. } = file.tree.kind(code) {
+            code = *value;
+        }
+        // For `Kind::All`, the type is in the name.
+        let names = file.names.globals(file.tree.name_node(code)).iter();
+        let mut owners = names.filter_map(|name| name.rsplit_once("::"));
+        if owners.any(|(owner, _)| self.comparing.contains(owner)) {
+            return Some(true);
+        }
+        let ty = project.type_of(value);
+        let is_literal = matches!(file.tree.kind(code), Kind::Literal(_));
+        let is_one = ty.map(|ty| {
+            let mut all = ty.with_parts();
+            all.any(|ty| self.comparing.contains(&ty.name))
+        });
+        is_one.or(is_literal.then_some(false))
     }
 
     /// Whether a way says nothing that the other one does not say too. Without an end,
@@ -509,7 +534,8 @@ struct Found {
     /// The same for a type that only a macro knows, as in `impl Deref for $ty`.
     changes_any: bool,
     compares_any: bool,
-    compares_others: bool,
+    /// Whether nobody can tell what such an `impl` is about.
+    compares_unknown: bool,
 }
 
 impl Found {
@@ -578,9 +604,10 @@ impl Found {
                         // `impl PartialEq<Name> for str` is about the `Name`.
                         let others = tree.inside(interface).skip(1);
                         let others = others.flat_map(|id| file.names.globals(id));
-                        found.comparing.extend(types.clone().chain(others).cloned());
+                        let types: Vec<&String> = types.clone().chain(others).collect();
                         found.compares_any |= is_any;
-                        found.compares_others |= written.contains('<') || can_be_any;
+                        found.compares_unknown |= types.is_empty() || can_be_any;
+                        found.comparing.extend(types.into_iter().cloned());
                     }
                     if can_be_any || names.iter().any(|name| CHANGING.contains(name)) {
                         found.changing.extend(types.cloned());
@@ -617,6 +644,24 @@ impl Found {
             self.cases.push(case);
         }
     }
+}
+
+/// All words in calls of the project's own macros, such as `Name` in `wrapper!(Name)`.
+fn given_to_macros(project: &Project) -> HashSet<String> {
+    let files: Vec<_> = project.files().collect();
+    let words = files.par_iter().flat_map_iter(|(_, file)| {
+        let tree = &file.tree;
+        let calls = tree.nodes().filter(|&node| {
+            let Kind::Macro { path, .. } = tree.kind(node) else {
+                return false;
+            };
+            let name = tree.kind(*path).name().map(|name| tree.text(name));
+            name.is_some_and(|name| !project.macros(name).is_empty())
+        });
+        let words = calls.flat_map(|node| tree.tokens(tree.node(node).span));
+        words.map(|&word| tree.text(word).to_owned())
+    });
+    words.collect()
 }
 
 /// The names of fields, where they are defined, filled or matched.

@@ -33,9 +33,10 @@ pub fn is_in_a_list(project: &Project, fields: &Fields, call: Place) -> bool {
         || !project.calls().definitions(project, call).is_empty();
     // Two different ones can be equal.
     let has_own_equality = |&at: &Place| fields.has_own_equality(project, at);
+    // The value has the same type as those in the list, so mostly these are enough.
     args.len() == 1
         && !is_own
-        && !has_own_equality(&place(args[0]))
+        && fields.known_equality(project, place(args[0])) != Some(true)
         && items(project, place(*receiver)).is_some_and(|items| {
             let keys = items.into_iter().map(|item| match is_map {
                 true => first(project, item),

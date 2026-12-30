@@ -13,6 +13,7 @@ use crate::graph::{
     About, Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var,
     Variable,
 };
+use crate::letters;
 use crate::library;
 use crate::shared::SharedTypes;
 
@@ -77,6 +78,8 @@ impl Graph {
             is_cut: false,
             same_fields: HashSet::new(),
             inputs_of_closures: HashMap::new(),
+            to_answer: answers_of(&file.tree, function),
+            answers: Vec::new(),
         };
         let result = builder.new_value();
         if let Kind::Function { params, body, .. } = file.tree.kind(function) {
@@ -219,6 +222,10 @@ struct Builder<'a> {
     inputs_of_closures: HashMap<StepId, Handed>,
     /// The calls that give something that is no part of what they get.
     gives_new: HashSet<NodeId>,
+    /// See [`answers_of`]. Those that are done are taken out.
+    to_answer: HashSet<NodeId>,
+    /// See [`Graph::answers`].
+    answers: Vec<(usize, bool)>,
 }
 
 /// Code that a function starts, and that shares a value with what comes after it.
@@ -1032,6 +1039,7 @@ impl<'a> Builder<'a> {
     fn value(&mut self, node: NodeId) -> Value {
         match self.is_full() {
             true => FIXED,
+            false if self.to_answer.remove(&node) => self.answer(node),
             false => {
                 let value = self.value_of(node);
                 match self.tree.kind(node) {
@@ -1041,6 +1049,52 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// Adds the steps for the result of a function, and remembers where that is a yes or a no.
+    /// See [`answers_of`].
+    fn answer(&mut self, node: NodeId) -> Value {
+        let name = self.name_of(node);
+        let (value, is_yes) = match self.tree.kind(node) {
+            Kind::Literal(Literal::Bool) => {
+                let is_yes = self.text(self.tree.node(node).span) == "true";
+                (self.value(node), is_yes)
+            }
+            Kind::Call { .. } if matches!(name, Some("Ok" | "Some")) => (self.value(node), true),
+            Kind::Call { .. } | Kind::Path { .. } if matches!(name, Some("Err" | "None")) => {
+                (self.value(node), false)
+            }
+            kind => {
+                let (no, after) = (self.new_block(), self.new_block());
+                let is_test = matches!(
+                    kind,
+                    Kind::Binary { .. } | Kind::LetCondition { .. } | Kind::Unary { .. }
+                );
+                let value = match is_test || name == Some("matches") {
+                    // This is only a yes or a no.
+                    true => {
+                        self.condition(node, no);
+                        FIXED
+                    }
+                    false => {
+                        let value = self.value(node);
+                        self.go(no, Some(Test::is(value, false)));
+                        self.split(Some(Test::is(value, true)));
+                        value
+                    }
+                };
+                self.answers.push((self.current, true));
+                self.go(after, None);
+                self.answers.push((no, false));
+                self.current = no;
+                self.go(after, None);
+                self.current = after;
+                return value;
+            }
+        };
+        self.split(None);
+        self.answers.push((self.current, is_yes));
+        value
     }
 
     /// Gives a value a step of its own if a rule asks for this code.
@@ -1960,12 +2014,13 @@ impl<'a> Builder<'a> {
             }
             Kind::Binary { op, left, right }
                 if matches!(self.text(*op), "==" | "!=")
-                    && let Some(value) = self.compared(*left, *right) =>
+                    && let Some((value, constant)) = self.compared(*left, *right) =>
             {
                 let same = Some(Test {
                     value,
                     yes: None,
                     is_fixed: true,
+                    fits: Some(constant),
                 });
                 let (yes, not) = match self.text(*op) {
                     "==" => (same, None),
@@ -2004,20 +2059,19 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The value in `sort == "name"`, if this is one that the code compares with a
-    /// constant. Gives `None` if both can be anything.
-    fn compared(&mut self, left: NodeId, right: NodeId) -> Option<Value> {
+    /// The value and the constant in `sort == "name"`. Gives `None` if both can be anything.
+    fn compared(&mut self, left: NodeId, right: NodeId) -> Option<(Value, NodeId)> {
         let has_own = |node| self.fields.has_own_equality(self.project, self.place(node));
         if has_own(left) || has_own(right) {
             return None;
         }
         let is_constant = |node| fixed::is_a_constant(self.project, self.place(node));
-        let other = match (is_constant(left), is_constant(right)) {
-            (false, true) => left,
-            (true, false) => right,
+        let (other, constant) = match (is_constant(left), is_constant(right)) {
+            (false, true) => (left, right),
+            (true, false) => (right, left),
             _ => return None,
         };
-        Some(self.value(other))
+        Some((self.value(other), constant))
     }
 
     fn place(&self, node: NodeId) -> Place {
@@ -2052,11 +2106,14 @@ impl<'a> Builder<'a> {
     fn fits(&self, pattern: NodeId, value: Value) -> Option<Test> {
         let yes = self.is_yes(pattern);
         let is_fixed = fixed::is_a_fixed_pattern(self.project, self.place(pattern));
-        (yes.is_some() || is_fixed).then_some(Test {
-            value,
-            yes,
-            is_fixed,
-        })
+        (yes.is_some() || is_fixed || letters::has_a_character(self.tree, pattern)).then_some(
+            Test {
+                value,
+                yes,
+                is_fixed,
+                fits: Some(pattern),
+            },
+        )
     }
 
     /// Whether a pattern such as `Err(_)` fits every `Err`.
@@ -2364,11 +2421,64 @@ impl<'a> Builder<'a> {
             end: seen[END].then_some(numbers[END]),
             keeps_fields: self.same_fields,
             inputs_of_closures: self.inputs_of_closures,
+            answers: {
+                let answers = self.answers.into_iter().filter(|&(block, _)| seen[block]);
+                answers
+                    .map(|(block, is_yes)| (numbers[block], is_yes))
+                    .collect()
+            },
             is_cut: self.is_cut,
             steps: self.steps,
             vars: self.vars,
         }
     }
+}
+
+/// The code that gives the result of a function, if that is a yes or a no. In
+/// `if name.is_empty() { return false; } name.len() < 9`, those are the `false` and the
+/// comparison.
+fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
+    let mut found = HashSet::new();
+    let Kind::Function {
+        body: Some(body),
+        result: Some(result),
+        ..
+    } = *tree.kind(function)
+    else {
+        return found;
+    };
+    let result = tree.kind(result).name().map_or("", |name| tree.text(name));
+    if !matches!(result, "bool" | "Option") && !result.ends_with("Result") {
+        return found;
+    }
+    // The ends, and everything where a `return` can be.
+    let mut ends = vec![body];
+    let mut todo = vec![body];
+    while let Some(node) = todo.pop() {
+        match *tree.kind(node) {
+            Kind::Closure { .. } | Kind::Async { .. } | Kind::Function { .. } => continue,
+            Kind::Return { value: Some(value) } => ends.push(value),
+            _ => {}
+        }
+        tree.each_child(node, &mut |child| todo.push(child));
+    }
+    while let Some(node) = ends.pop() {
+        match tree.kind(node) {
+            Kind::Block { value, .. } => ends.extend(value),
+            Kind::If {
+                then, otherwise, ..
+            } => {
+                ends.push(*then);
+                ends.extend(otherwise);
+            }
+            Kind::Match { arms, .. } => ends.extend(arms),
+            Kind::Arm { body, .. } => ends.push(*body),
+            _ => {
+                found.insert(node);
+            }
+        }
+    }
+    found
 }
 
 /// What decides whether a loop goes on.

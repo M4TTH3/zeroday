@@ -19,6 +19,11 @@ fn open_redirect() {
 }
 
 #[test]
+fn quoted_for_sql() {
+    check("quoted_for_sql", "sql-injection", "fixed_list", 0.02);
+}
+
+#[test]
 fn huge_allocation() {
     check("huge_allocation", "huge-allocation", "limited", 0.02);
 }

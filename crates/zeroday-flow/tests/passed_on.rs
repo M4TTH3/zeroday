@@ -467,3 +467,24 @@ fn the_answer_of_a_function_is_not_the_function() {
         );
     }
 }
+
+/// Only the inputs of `|a, b| ..` get something from the function that runs it.
+#[test]
+fn who_runs_a_closure_does_not_give_it_the_rest() {
+    let with = |body: &str| {
+        format!(
+            "struct Api {{ url: String }}
+            fn run(run: impl Fn(String), url: String) {{ run(url); }}
+            fn each(done: impl Fn(), name: String) {{ done(); }}
+            fn f(Query(p): Query<P>, api: Arc<Api>) {{ {body} }}"
+        )
+    };
+    none_are_found(&[
+        &with("run(|url| { sqlx::query(&url); }, api.url.clone());"),
+        &with("each(|| { sqlx::query(&api.url); }, p.name);"),
+    ]);
+    all_are_found(&[
+        &with("run(|url| { sqlx::query(&url); }, p.name);"),
+        &with("let name = p.name; each(|| { sqlx::query(&name); }, api.url.clone());"),
+    ]);
+}

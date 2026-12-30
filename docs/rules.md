@@ -131,7 +131,8 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 
 The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
-- **A check counts if it is in the `if` itself, with values that are written in the code**, such as `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
+- **A check counts if it is in the `if` itself, or in a function of yours that the `if` calls.** The values have to be written in the code, as in `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
+- **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **Each field of a struct or tuple counts by itself.** A list or map counts as a whole.
 - **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 
@@ -179,7 +180,7 @@ fn leaks(cx: &ProjectCx) -> Taint {
 **A mistake here can hide bugs.** Look at `problems` in the manifest, or in a test at `zeroday::check(rule).file("src/lib.rs", code).problems()`. If the test has no code for what makes data safe, use `source_and_sink_problems()`.
 
 - **A typo finds nothing, and that looks like good news.** `problems` lists the names and code that zeroday did not find in your project, but not a typo in the name of a library or in `method`.
-- **If you call something safe that is not, it hides bugs.** The manifest lists `cleaned_by`, `trusted_check`, what `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
+- **If you call something safe that is not, it hides bugs.** The manifest lists `cleaned_by`, `trusted_check`, `safe_letters`, what `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
 - **In `cleaned_by` and `trusted_check`, use the full name of your own functions**, such as `crate::files::safe_join` or `crate::Text::clean`. A short name or `method("clean")` does not work for them. For a method, the code also has to say which type it is called on.
 - **Your own method can be missed as a source or sink**, if the code does not say which type it is called on. zeroday then goes by the name, but not if the standard library has it too, such as `next`, or if more than 16 of your methods fit. `problems` lists the latter.
 - **Report every route that you get.** If there are thousands, a rule only gets the shortest ones, so one that picks some of them can miss a bug. Change the source or the sink instead.

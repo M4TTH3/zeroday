@@ -124,6 +124,7 @@ impl Plugin for OpenRedirect {
         let mut address = Taint::new()
             .source(web_request_params())
             .cleaned_by(parse_to_number())
+            .safe_letters("-_")
             .cleaned_by(call("rocket::uri!"))
             // This only writes what comes after the `?`.
             .cleaned_by(call("serde_urlencoded::to_string"))

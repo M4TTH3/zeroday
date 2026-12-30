@@ -180,7 +180,7 @@ fn main() -> std::process::ExitCode {
         .no_recursion()
         .in_files(OURS)
         .except_in("crates/zeroday-ast/src/{exports,names,tree,types}.rs")
-        .except_in("crates/zeroday-flow/src/{build,foreign,library,visitors}.rs")
+        .except_in("crates/zeroday-flow/src/{build,foreign,letters,library,visitors}.rs")
         .except_in("crates/zeroday-rust/src/{macros,select,translate}.rs"),
         Decision::new("short-functions", "a function can have 100 lines, so split it")
             .max_function_lines(100)

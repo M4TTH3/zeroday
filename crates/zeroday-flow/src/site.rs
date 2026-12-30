@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
+use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type};
 
 use crate::fields::{Fields, Path};
 use crate::fixed;
 use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, StepId, Value, Var};
+use crate::letters::{Filter, Letters};
 use crate::library::{self, Effect, SINKS};
 use crate::outgoing::{self, Outgoing};
 use crate::route::Trail;
@@ -567,18 +568,21 @@ pub struct Site {
     pub sinks: Vec<usize>,
     /// The arguments that it says are safe, by number.
     pub checked: Vec<usize>,
+    /// The answer that says that all characters of its first argument are harmless.
+    pub lets_through: Option<bool>,
     pub passed: Vec<PassedFunction>,
     /// Whether what comes out has the same fields as what goes in, as in
     /// `pair.clone()`.
     pub keeps_fields: bool,
-    /// For `Pair(a, b)` of your own, the place of each argument in the result.
+    /// For `Pair(a, b)` of your own and `a.zip(b)`, the place of each argument in the result.
     pub places: Vec<Path>,
     /// Whether it is worth a stop on a route. `x.to_string()` is not.
     pub is_shown: bool,
     /// The arguments that come as `&mut x`, by number.
     pub borrowed: HashSet<usize>,
     /// Whether what reaches a sink here does not come out again. So
-    /// `db.execute(db.prepare(text))` is one bug, and not two.
+    /// `db.execute(db.prepare(text))` is one bug, and not two. The same goes for the files in
+    /// `read_dir(path)`.
     pub keeps_commands: bool,
     /// The arguments that stay as they are, by number, such as the `db` in
     /// `db.execute(text)`.
@@ -608,7 +612,7 @@ pub struct Sites<'a> {
     /// See [`Sites::all_changed`].
     changed: OnceCell<HashSet<Var>>,
     types: RefCell<HashMap<NodeId, Option<Rc<Type>>>>,
-    origins: RefCell<HashMap<(Var, NodeId, bool), Origins>>,
+    origins: RefCell<HashMap<(Var, bool), Origins>>,
     /// See [`Sites::bounds_of`].
     bounds: RefCell<HashMap<String, Rc<Option<Vec<String>>>>>,
     /// Whether something was left out, because there was too much.
@@ -618,6 +622,7 @@ pub struct Sites<'a> {
 type Origins = Rc<Vec<MadeFrom>>;
 
 /// Where a value comes from.
+#[derive(Clone, PartialEq)]
 enum MadeFrom {
     /// It has this type, or is a part of something with this type.
     Type(Rc<Type>),
@@ -680,6 +685,15 @@ impl<'a> Sites<'a> {
         ty.is_some_and(|ty| {
             let mut all = ty.with_target();
             all.any(|ty| self.project.is_own(&ty.name))
+        })
+    }
+
+    /// The characters that do no harm, if the rule says so.
+    pub fn letters(&self) -> Option<Letters<'a>> {
+        let others = self.matcher.taint.safe_letters.as_deref()?;
+        Some(Letters {
+            project: self.project,
+            others,
         })
     }
 
@@ -768,11 +782,19 @@ impl<'a> Sites<'a> {
                 is_alias && FUNCTIONS.iter().any(|f| text(file, at.node).contains(f))
             })
         };
+        // If a function gives a `T`, nobody here can call that, unless it is a `T: Fn(u8)`.
+        let is_function = |id: NodeId| {
+            let bounds = file.tree.bounds(id, text(file, id));
+            bounds.is_none_or(|all| {
+                let mut all = all.into_iter().map(|id| text(file, id));
+                all.any(|needed| FUNCTIONS.iter().any(|f| needed.contains(f)))
+            })
+        };
         // `node` has the function in it, which starts with `code`.
         let is_one = |node: NodeId, code: &str| {
             let count: usize = FUNCTIONS.iter().map(|f| code.matches(f).count()).sum();
             let can_give_another = file.tree.inside(node).any(|id| {
-                self.is_type_parameter(id) && text(file, id) != parameter
+                self.is_type_parameter(id) && text(file, id) != parameter && is_function(id)
                     || file.names.globals(id).iter().any(is_alias_of_one)
             });
             count == 1 && FUNCTIONS.iter().any(|f| code.starts_with(f)) && !can_give_another
@@ -811,34 +833,9 @@ impl<'a> Sites<'a> {
         calls.collect()
     }
 
-    fn site(&self, node: NodeId, call: &Call) -> Site {
+    /// The arguments of a call that do harm in there, by number.
+    fn sinks(&self, node: NodeId, call: &Call) -> Vec<usize> {
         let tree = &self.file().tree;
-        if call.about != About::Run {
-            return self.picked(node, call.about);
-        }
-        let args: &[NodeId] = match tree.kind(node) {
-            Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
-            _ => &[],
-        };
-        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
-        let is_function = |&(_, arg): &(usize, NodeId)| {
-            let names = self.file().names.globals(arg);
-            matches!(tree.kind(arg), Kind::Path { .. })
-                && self.file().names.variable(arg).is_none()
-                && !names.is_empty()
-                && !library::is_plain_value(self.project, self.name(arg), names)
-        };
-        // The receiver of a method is number 0.
-        let numbered = (usize::from(is_method)..).zip(args.iter().copied());
-        let passed = numbered.filter(is_function);
-        let passed = passed.chain(call.functions.iter().copied());
-        let passed = passed.map(|(number, function)| PassedFunction {
-            node: function,
-            number,
-            is_sink: !self.dangers(function, None).is_empty(),
-            outputs: self.outputs(function, &[]),
-        });
-        let mut passed: Vec<_> = passed.collect();
         let first = call.args.first().copied();
         let mut sinks = Vec::new();
         for danger in self.dangers(node, first) {
@@ -870,6 +867,12 @@ impl<'a> Sites<'a> {
         }
         sinks.sort_unstable();
         sinks.dedup();
+        sinks
+    }
+
+    /// The arguments that a call looks at to say whether they are safe, by number.
+    fn checked(&self, node: NodeId, call: &Call) -> Vec<usize> {
+        let first = call.args.first().copied();
         let checks = self.matcher.taint.checks.iter();
         let checks = checks.filter(|check| self.fits_for_sure(node, first, &check.function));
         let mut checked: Vec<usize> = checks
@@ -878,15 +881,55 @@ impl<'a> Sites<'a> {
         if fixed::is_in_a_list(self.project, &self.matcher.fields, self.place(node)) {
             checked.push(1);
         }
+        checked
+    }
+
+    fn site(&self, node: NodeId, call: &Call) -> Site {
+        let tree = &self.file().tree;
+        if call.about != About::Run {
+            return self.picked(node, call.about);
+        }
+        let args: &[NodeId] = match tree.kind(node) {
+            Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
+            _ => &[],
+        };
+        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
+        let is_function = |&(_, arg): &(usize, NodeId)| {
+            let names = self.file().names.globals(arg);
+            matches!(tree.kind(arg), Kind::Path { .. })
+                && self.file().names.variable(arg).is_none()
+                && !names.is_empty()
+                && !library::is_plain_value(self.project, self.name(arg), names)
+        };
+        // The receiver of a method is number 0.
+        let numbered = (usize::from(is_method)..).zip(args.iter().copied());
+        let passed = numbered.filter(is_function);
+        let passed = passed.chain(call.functions.iter().copied());
+        let passed = passed.map(|(number, function)| PassedFunction {
+            node: function,
+            number,
+            is_sink: !self.dangers(function, None).is_empty(),
+            outputs: self.outputs(function, &[]),
+        });
+        let mut passed: Vec<_> = passed.collect();
+        let sinks = self.sinks(node, call);
+        let checked = self.checked(node, call);
         let borrowed = args.iter().enumerate();
         let borrowed = borrowed
             .filter(|(_, arg)| matches!(tree.kind(**arg), Kind::Borrow { mutable: true, .. }));
         let borrowed = borrowed.map(|(number, _)| number + usize::from(is_method));
         let borrowed: HashSet<usize> = borrowed.collect();
         // Your own function can give the text back.
-        let keeps_commands = library::takes_a_command(self.name(node))
+        // If the folder is reported, its files do not have to be.
+        let name = self.name(node);
+        let keeps_commands = (library::takes_a_command(name) || name == "read_dir")
             && self.targets.get(&node).is_none_or(Vec::is_empty);
         let mut outputs = self.outputs(node, &call.args);
+        let filter = self.letters().filter(|_| !self.is_own(node));
+        let filter = filter.and_then(|letters| letters.filter(self.place(node)));
+        if filter == Some(Filter::Result) {
+            outputs = vec![Output::Library(Effect::Clean)];
+        }
         if self.matcher.is_about_urls && outputs == [Output::Library(Effect::Passes)] {
             let numbers = self.unescaped(node, &call.args);
             outputs = numbers.map_or(outputs, |numbers| vec![Output::Only(numbers)]);
@@ -904,9 +947,13 @@ impl<'a> Sites<'a> {
             keeps_commands,
             sinks,
             checked,
+            lets_through: match filter {
+                Some(Filter::Answer(is_fine)) => Some(is_fine),
+                _ => None,
+            },
             passed,
             is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
-            kept: self.kept(node, &call.args, &borrowed),
+            kept: self.kept(node, call, &borrowed),
             borrowed,
         }
     }
@@ -935,6 +982,7 @@ impl<'a> Sites<'a> {
             outputs: vec![outcome.unwrap_or(Output::Library(Effect::Passes))],
             sinks: is_sink.then_some(0).into_iter().collect(),
             checked: is_checked.then_some(0).into_iter().collect(),
+            lets_through: None,
             passed: Vec::new(),
             keeps_fields: true,
             places: Vec::new(),
@@ -968,8 +1016,17 @@ impl<'a> Sites<'a> {
             let mut places = names.iter().flat_map(places);
             places.next().is_some_and(is_case) && places.all(is_case)
         };
-        let numbers = 0..if is_it { count } else { 0 };
         let fields = &self.matcher.fields;
+        let name = self.name(node);
+        let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
+        if let Some((places, length)) = library::puts_side_by_side(name, count)
+            && is_method
+            && !self.is_own(node)
+        {
+            let places = places.iter().map(|&place| fields.in_tuple(place, length));
+            return places.collect();
+        }
+        let numbers = 0..if is_it { count } else { 0 };
         let is_case = names.iter().any(|name| fields.is_case(name));
         let places = numbers.map(|number| match is_case {
             true => fields.part_of(names.iter(), &number.to_string()),
@@ -1057,9 +1114,36 @@ impl<'a> Sites<'a> {
         all
     }
 
+    /// The arguments that stay as they are, unless one of your own functions says that it
+    /// changes them.
+    fn kept(&self, node: NodeId, call: &Call, borrowed: &HashSet<usize>) -> Vec<usize> {
+        if self.makes_a_hash(node, &call.args) {
+            return (0..call.args.len()).collect();
+        }
+        let mut kept = self.kept_by_a_method(node, &call.args, borrowed);
+        let changed: BTreeSet<usize> = call.changes.iter().map(|change| change.argument).collect();
+        let changed = changed
+            .into_iter()
+            .filter(|number| !borrowed.contains(number));
+        let only_itself = changed.filter(|&number| match call.args.get(number) {
+            Some(&Value::In(_, value, _)) => {
+                let shared_types = &self.matcher.shared_types;
+                shared_types.only_changes_itself(self.project, self.place(value))
+            }
+            _ => false,
+        });
+        kept.extend(only_itself);
+        kept
+    }
+
     /// The arguments that a method leaves as they are, if it is one that fills a list, or
     /// one of a database connection.
-    fn kept(&self, call: NodeId, args: &[Value], borrowed: &HashSet<usize>) -> Vec<usize> {
+    fn kept_by_a_method(
+        &self,
+        call: NodeId,
+        args: &[Value],
+        borrowed: &HashSet<usize>,
+    ) -> Vec<usize> {
         let name = self.name(call);
         let is_method = matches!(self.file().tree.kind(call), Kind::MethodCall { .. });
         if is_method && library::fills(name, args.len().saturating_sub(1)) {
@@ -1161,10 +1245,15 @@ impl<'a> Sites<'a> {
         if let Some(output) = self.outcome_by_rule(node, args) {
             return vec![output];
         }
+        if self.makes_a_hash(node, args) {
+            return vec![Output::Library(Effect::Clean)];
+        }
         match self.own_functions(node) {
             [] if self.sets_up_a_server(node, args) => vec![Output::Library(Effect::First)],
             [] => vec![self.library(node)],
-            own if self.is_own(node) => vec![Output::Own(own.to_vec())],
+            own if self.is_own(node) || self.has_a_rare_name(node) => {
+                vec![Output::Own(own.to_vec())]
+            }
             own => match self.library(node) {
                 library @ (Output::Library(Effect::Passes) | Output::Guess) => {
                     vec![library, Output::Maybe(own.to_vec())]
@@ -1172,6 +1261,41 @@ impl<'a> Sites<'a> {
                 library => vec![library, Output::Own(own.to_vec())],
             },
         }
+    }
+
+    /// Whether this is a method of something like `Sha256::new()`. A visitor cannot choose what
+    /// comes out of that.
+    fn makes_a_hash(&self, node: NodeId, args: &[Value]) -> bool {
+        let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
+        let Some(&first) = args.first().filter(|_| is_method && !self.is_own(node)) else {
+            return false;
+        };
+        let origins = self.origins(first, true);
+        !origins.is_empty()
+            && origins.iter().all(|origin| match origin {
+                MadeFrom::Type(ty) => library::is_of_a_hash(&ty.name),
+                MadeFrom::Call(call) => {
+                    let tree = &self.file().tree;
+                    let names = self.file().names.globals(tree.name_node(*call));
+                    !names.is_empty() && names.iter().all(|name| self.is_of_a_hash(name))
+                }
+                MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
+            })
+    }
+
+    /// The same for a function by its full name, also with a `type Mac = Hmac<Sha256>`.
+    fn is_of_a_hash(&self, function: &str) -> bool {
+        let owner = function.rsplit_once("::").map_or("", |(owner, _)| owner);
+        let is_alias = |at: &Place| {
+            let file = self.project.file(at.file);
+            let Kind::TypeAlias { ty, .. } = file.tree.kind(at.node) else {
+                return false;
+            };
+            let names = file.names.globals(*ty);
+            !names.is_empty() && names.iter().all(|name| library::is_of_a_hash(name))
+        };
+        let own = self.project.defined(owner);
+        library::is_of_a_hash(function) || !own.is_empty() && own.iter().all(is_alias)
     }
 
     /// Whether a function is for later, as in `Router::new().route("/", get(load))`. What it
@@ -1201,6 +1325,17 @@ impl<'a> Sites<'a> {
                 .project
                 .known_method(self.place(node))
                 .is_some_and(|functions| !functions.is_empty())
+    }
+
+    /// Whether a method of an unknown type has a name that only the project uses, such as
+    /// `load_page_by_id`. No library is likely to have the same.
+    fn has_a_rare_name(&self, node: NodeId) -> bool {
+        let name = self.name(node);
+        name.matches('_').count() >= 2
+            && library::function(name).is_none()
+            && matches!(self.file().tree.kind(node), Kind::MethodCall { .. })
+            && self.project.calls().has_only_own(name)
+            && foreign::guess(self.project, self.place(node)) == Guess::Any
     }
 
     /// What comes out of a function that we cannot read.
@@ -1249,6 +1384,10 @@ impl<'a> Sites<'a> {
                     {
                         Some(Effect::Clean)
                     }
+                    // The answer of a server, as in `client.post(url).send()`. For a channel
+                    // there is always something to send.
+                    "send" if args.is_empty() => Some(Effect::Clean),
+                    "upgrade" if args.is_empty() => Some(Effect::First),
                     _ => known.filter(|_| !is_other),
                 }
             }
@@ -1601,18 +1740,22 @@ impl<'a> Sites<'a> {
     /// Goes back to everything a value can come from. With `any_method`, that is
     /// through all methods, and otherwise only those that give the same value.
     fn origins(&self, value: Value, any_method: bool) -> Origins {
-        /// Real code needs about ten steps for a long chain of methods.
-        const MAX_STEPS: usize = 100;
+        /// Real code needs about ten steps. A router with many routes needs one for each.
+        const MAX_STEPS: usize = 1_000;
 
         let Value::In(var, node, _) = value else {
             return Rc::default();
         };
-        if let Some(known) = self.origins.borrow().get(&(var, node, any_method)) {
+        if let Some(ty) = self.type_of(node) {
+            return Rc::new(vec![MadeFrom::Type(ty)]);
+        }
+        if let Some(known) = self.origins.borrow().get(&(var, any_method)) {
             return known.clone();
         }
         let mut found = Vec::new();
-        let mut seen = HashSet::new();
-        let mut todo = vec![value];
+        let mut seen = HashSet::from([var]);
+        let mut todo = Vec::new();
+        self.look_before(var, any_method, &mut found, &mut todo);
         while let Some(value) = todo.pop() {
             let Value::In(var, node, _) = value else {
                 continue;
@@ -1624,57 +1767,77 @@ impl<'a> Sites<'a> {
             if !seen.insert(var) {
                 continue;
             }
-            if seen.len() > MAX_STEPS {
+            if seen.len() > MAX_STEPS || found.len() > MAX_STEPS {
                 self.is_cut.set(true);
                 break;
             }
-            let Some(step) = self.graph.var(var).call else {
-                let values = self.values.get_or_init(|| self.all_values());
-                let values = values.get(&var).into_iter().flatten();
-                todo.extend(values);
-                continue;
-            };
-            let step = self.graph.step(step);
-            let code = self.file().tree.kind(step.node);
-            if !step.runs() {
-                todo.extend(step.action.values());
-                continue;
-            }
-            let is_method = matches!(code, Kind::MethodCall { .. });
-            let is_same = || {
-                let known = library::function(self.name(step.node));
-                matches!(known, Some(Effect::Passes | Effect::First))
-            };
-            let Action::Call(call) = &step.action else {
-                continue;
-            };
-            let first = call.args.first();
-            match is_method {
-                true => match any_method || is_same() {
-                    true => todo.extend(first),
-                    false => {
-                        found.push(MadeFrom::Method(step.node));
-                        if library::builds(self.name(step.node))
-                            && let Some(&builder) = first
-                        {
-                            found.push(MadeFrom::Builder(builder));
+            match self.origins.borrow().get(&(var, any_method)) {
+                Some(known) => {
+                    for origin in known.iter() {
+                        if !found.contains(origin) {
+                            found.push(origin.clone());
                         }
                     }
-                },
-                false => {
-                    found.push(MadeFrom::Call(step.node));
-                    let name = self.file().tree.name_node(step.node);
-                    let mut names = self.file().names.globals(name).iter();
-                    if names.any(|name| library::is_wrapper(name)) {
-                        todo.extend(first);
-                    }
                 }
+                None => self.look_before(var, any_method, &mut found, &mut todo),
             }
         }
         let found = Rc::new(found);
-        let key = (var, node, any_method);
+        let key = (var, any_method);
         self.origins.borrow_mut().insert(key, found.clone());
         found
+    }
+
+    /// Adds what gave its value to a variable, and what is still to do before that.
+    fn look_before(
+        &self,
+        var: Var,
+        any_method: bool,
+        found: &mut Vec<MadeFrom>,
+        todo: &mut Vec<Value>,
+    ) {
+        let Some(step) = self.graph.var(var).call else {
+            let values = self.values.get_or_init(|| self.all_values());
+            let values = values.get(&var).into_iter().flatten();
+            todo.extend(values);
+            return;
+        };
+        let step = self.graph.step(step);
+        let code = self.file().tree.kind(step.node);
+        if !step.runs() {
+            todo.extend(step.action.values());
+            return;
+        }
+        let is_method = matches!(code, Kind::MethodCall { .. });
+        let is_same = || {
+            let known = library::function(self.name(step.node));
+            matches!(known, Some(Effect::Passes | Effect::First))
+        };
+        let Action::Call(call) = &step.action else {
+            return;
+        };
+        let first = call.args.first();
+        match is_method {
+            true => match any_method || is_same() {
+                true => todo.extend(first),
+                false => {
+                    found.push(MadeFrom::Method(step.node));
+                    if library::builds(self.name(step.node))
+                        && let Some(&builder) = first
+                    {
+                        found.push(MadeFrom::Builder(builder));
+                    }
+                }
+            },
+            false => {
+                found.push(MadeFrom::Call(step.node));
+                let name = self.file().tree.name_node(step.node);
+                let mut names = self.file().names.globals(name).iter();
+                if names.any(|name| library::is_wrapper(name)) {
+                    todo.extend(first);
+                }
+            }
+        }
     }
 
     /// Whether a type can be the one that is wanted. Without an import that we can

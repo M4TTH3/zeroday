@@ -329,6 +329,16 @@ impl Calls {
         self.own_names.contains(method)
     }
 
+    /// Whether all functions with this name are methods that are not from a trait of others.
+    pub fn has_only_own(&self, method: &str) -> bool {
+        let is_own = |place: &Place| {
+            let number = self.numbers.get(place);
+            number.is_some_and(|number| self.own.contains(number))
+        };
+        let all = self.by_name.get(method);
+        all.is_some_and(|all| all.iter().all(is_own))
+    }
+
     /// The same as [`Calls::is_added`] for one type, by its full name.
     pub fn is_added_to(&self, method: &str, ty: &str) -> bool {
         let types = self.added.get(method);
