@@ -21,7 +21,7 @@ Use a `Decision` from `zeroday::rules` if the rule bans something, or is about w
 
 Then go to step 3. If no commit broke the decision, scan the repo, and test the decision on bad code with `check(decision).file(path, code).finds(1)`. Look at `problems` in the manifest too. It lists layers, folders in `in_files` and names with `crate::` that do not exist, but not a typo in the name of a library.
 
-For anything else, copy `zeroday/src/rules/no_exit.rs`, then add the new rule to `zeroday/src/rules/mod.rs` and `zeroday/src/main.rs`.
+For anything else, copy `zeroday/src/rules/no_exit.rs`, then add the new rule to `zeroday/src/rules/mod.rs` and `zeroday/src/main.rs`. If somebody deleted that file, it is also in `SRC/template/src/rules`.
 
 It may report too much, but it must not miss anything. Write the tests first, with `check(Rule).file(path, code).finds(count)`.
 
@@ -34,12 +34,19 @@ It may report too much, but it must not miss anything. Write the tests first, wi
 | Recursion | `cx.call_loops()` |
 | Modules that need each other | `cx.module_loops("crate")` |
 | What a function from `cx.functions()` ends up calling | `cx.project().reaches(function, "name")`, or `surely_reaches` if the call is what makes the code fine |
+| Who calls a function, for example because all of them have to check something | `cx.project().possible_callers(function)`, or `callers` for only the sure ones |
+| What comes first in a function | `a.is_before(b)`. It is about the text, so read its docs on branches, closures and loops |
+| To report the calls that lead to a problem | `out.report_route(&Route::new([call, problem]), "message")` |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
 | The function around some code, or its arguments | `code.function()`, `code.args()` |
-| The type of a value, if somebody wrote it down | `code.type_of()` |
+| The type of a value, if somebody wrote it down | `code.type_of()`, `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
 | Where a variable comes from | `code.created_by()` |
-| Anything else | `cx.find(...)` with `code.kind()`. `code.outline()` shows how code looks as a tree |
+| Anything else | `cx.find(...)` with `code.kind()` |
+
+To see how code looks as a tree, run `Z outline 'text[..200]'`, or `Z outline src/main.rs:12` for a line of a file.
+
+Names of your own code start with `crate::` in a rule. `code.full_names()` gives the name of the package instead, or `my_app` in a test. Do not compare them as text. Use `code.is_named("crate::db::save")`.
 
 For more, read `SRC/crates/zeroday-sdk/src/context.rs`, `code.rs` next to it, and `SRC/crates/zeroday-ast/src/kind.rs` for every `Kind`.
 
@@ -71,13 +78,15 @@ If a built-in rule only misses a function of this project, do not write a new on
 SqlInjection.with_taint(|_, taint| taint.sink(call("crate::db::run_raw").arg(0))),
 ```
 
+If its message is wrong then, for example because of another source, add `.with_message("...")`.
+
 A source, a sink or something that makes data safe can be:
 
 | You mean | Use |
 |---|---|
 | A function or macro | `call("crate::db::run")`, `call("tracing::info!")` |
 | A method, whatever the type | `method("execute")` |
-| A field | `field("crate::User::email")` |
+| A field | `field("crate::User::email")`. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read. If that is too much, use `any_of(cx.find(..))` for the places that read it |
 | Code that you find yourself | `any_of(cx.find(..))`, or `value_of(..)` for what a function returns or a call gives back |
 
 In a sink, `call("sqlx::query").arg(0)` means only the first argument. The `x` in `x.execute()` does not count, unless you write `method("execute").receiver()`.
@@ -87,7 +96,7 @@ These can only be a source:
 | You mean | Use |
 |---|---|
 | What a visitor of a website sends | `web_request_params()` |
-| An input with some type | `input_of_type("crate::web::SignedJson")` |
+| An input with some type, also inside of another one such as `Option<&SignedJson>` | `input_of_type("crate::web::SignedJson")` |
 | The inputs of functions that you find yourself | `inputs_of(functions)` |
 | Everything that others can give to your library | `public_inputs()` |
 
@@ -96,7 +105,7 @@ These can only be a source:
 - Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.
 - Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`.
 - Read the code of a function before you describe it. A wrong description hides bugs. For a function or method of your project, write `crate::` and its full path, as in `call("crate::db::escape")` or `call("crate::Text::clean")`. A short name, and `method("clean")`, do not make data safe if they are your own. For a method, the type of `x` in `x.clean()` has to be written down in the code.
-- A typo finds nothing, and that looks like good news. So look at `problems` in the manifest, or `check(Rule).file(path, code).problems()` in a test. They list names of this project that do not exist, but not a typo in the name of a library or in `method`. So also test the rule on code that it has to find.
+- A typo finds nothing, and that looks like good news. So look at `problems` in the manifest, or `check(Rule).file(path, code).problems()` in a test. They list names of this project that do not exist, but not a typo in the name of a library or in `method`. So also test the rule on code that it has to find. One test with code for every name is enough. If it has no code for what makes data safe, use `source_and_sink_problems()`.
 - If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
 - It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. Leave other checks, such as a list from a database, to a question for the AI model.
 - `Z scan . --out zeroday-out/strict --strict` ignores your descriptions. Compare it with the normal results to see what they hide.
@@ -109,9 +118,15 @@ Z check-rule my-rule --before COMMIT_WITH_THE_BUG --after COMMIT_WITH_THE_FIX
 
 If the rule has a question, somebody has to set `ZERODAY_API_KEY` for this. Do not ask for the key in a chat.
 
+If no commit ever fixed such a bug, look for the one that added it. The code before it is as good as a fix, so use `--before COMMIT --after COMMIT~1`. If the code was always like this, your tests and the scan have to be enough.
+
 It should find the bug and be quiet about the fix. Issues that are `unlikely` do not count. If the bug itself is `unlikely`, name a closer `source`, or raise `max_steps` with `with_limits`. If the fix added a check and left the reported line alone, the rule needs a question first.
 
 Then scan the whole repo and read what the rule reports. If it is always right, you are done. Do not add a question.
+
+If a rule that follows data has hundreds of issues, and most of them go through many guesses, first describe the functions that the guesses are about. Then lower `max_steps`, as in `MyRule.with_limits(|limits| limits.max_steps(20))`. Longer ways are then `unlikely`. They are not gone, but a real bug can be one of them.
+
+The scan also reads `zeroday/src`. If a rule reports something there, leave it out with `.except_in("zeroday")`, or with `leave_out("zeroday", plugins![..])` for all rules.
 
 ## 4. Add a question
 
@@ -125,7 +140,7 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, `steps` lists every step on the way, one line each. `function` then has the last three functions of a route from `taint`, or every function that a route of calls goes through, and `entry` is the call that leads into the function with `matched`, or towards it. The model cannot dismiss the issue if data can also get there through other functions. If the answer depends on another function, macro or type of the project, the model gets its code as `called` and answers again. That takes four requests at most, and the strictest answer counts. If that code cannot be shown, the issue is `untriaged`, or `open` if the answers say so, and `helpers` says why under `missing`. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. It sees at most 48,000 characters at first, and gets fewer functions if they do not fit. If even the function with `matched` is too long, nothing is sent, and the issue stays `untriaged`.
+The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, `steps` lists every step on the way, one line each. `function` then has the last three functions of a route from `taint`, or every function that a route of calls goes through, and `entry` is the call that leads into the function with `matched`, or towards it. The model cannot dismiss the issue if data can also get there through other functions. If the answer depends on another function, macro or type of the project, the model gets its code as `called` and answers again. That takes four requests at most, stops once the answers make it `open`, and the strictest answer counts. If that code cannot be shown, the issue is `untriaged`, or `open` if the answers say so, and `helpers` says why under `missing`. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. It sees at most 48,000 characters at first, and gets fewer functions if they do not fit. If even the function with `matched` is too long, nothing is sent, and the issue stays `untriaged`.
 
 For a route from `taint`, zeroday also asks on its own whether the route is wrong. If the model says so, or if the route has more than 50 steps, the issue is `unlikely`. That does not depend on your question, and it also happens while the rule is on trial. `docs/rules.md` in the zeroday repo says how to change these limits.
 

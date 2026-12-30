@@ -13,7 +13,7 @@ Rules for our own code, built on zeroday.
    zeroday = "run --release --manifest-path zeroday/Cargo.toml --"
    ```
 
-4. Delete the rules you do not want from the list in `zeroday/src/main.rs`. `rules::NoExit` is only an example. It reports every `std::process::exit` outside of your own `src/main.rs`.
+4. Take the rules you do not want off the list in `zeroday/src/main.rs`. `rules::NoExit` is only an example. It reports every `std::process::exit` outside of your own `src/main.rs`. Keep its file `no_exit.rs`, because you can copy it for your own rules.
 5. If your own `Cargo.toml` has `members = ["*"]`, add `".cargo"`, `"zeroday"` and `"zeroday-out"` to its `exclude`.
 
 ## Scan
@@ -25,6 +25,8 @@ cargo zeroday scan . --out zeroday-out
 ```
 
 The first time, cargo downloads zeroday and compiles it together with your rules.
+
+An AI agent can go through the list with [these instructions](.claude/skills/judge-zeroday-issues/SKILL.md). It says which issues are real, how to fix them, and can write the comments for a pull request.
 
 ## Add a rule
 
