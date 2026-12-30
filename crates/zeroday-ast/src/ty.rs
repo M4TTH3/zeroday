@@ -14,6 +14,7 @@ use crate::std_types;
 /// |---|---|
 /// | `(tuple)` | `(A, B)`, with the types of all its parts |
 /// | `(list)` | `[T]` or `[T; 4]` |
+/// | `(pointer)` | `*const T` or `*mut T` |
 /// | `<T>` | The type parameter `T` |
 /// | `std::future::Future` | What an `async fn` gives, and any `impl Future`, with the type of the result |
 /// | `Iterator` | Anything that a `for` can go through, as `list.iter()` gives, with the type of one item |
@@ -52,6 +53,9 @@ pub const TUPLE: &str = "(tuple)";
 
 /// The name of `[T]` and `[T; 4]`. Both have the same methods.
 pub const LIST: &str = "(list)";
+
+/// The name of `*const T` and `*mut T`.
+pub const POINTER: &str = "(pointer)";
 
 /// The name of anything that somebody can `.await`.
 pub const FUTURE: &str = "std::future::Future";

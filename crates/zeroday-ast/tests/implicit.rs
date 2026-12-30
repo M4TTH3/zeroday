@@ -1,0 +1,320 @@
+//! Checks where code goes that does not name what it calls, such as `x.into()` and `x?`.
+
+use zeroday_ast::{Certainty, Kind, Place, Project};
+
+/// Every function of the project that the last function of some code goes to without a name for
+/// it, such as `sure from 3` for the one in line 3. Checks that the way back says the same.
+fn goes_to(code: &str) -> Vec<String> {
+    let files = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
+    let project = Project::new(files, Vec::new());
+    let (id, file) = project.files().next().unwrap();
+    let tree = &file.tree;
+    assert!(tree.unread().is_empty(), "{code}");
+    let is_function = |&node: &_| matches!(tree.kind(node), Kind::Function { .. });
+    let last = tree.nodes().filter(is_function);
+    let last = last.max_by_key(|&node| tree.node(node).span.start).unwrap();
+    let calls = project.calls();
+    let mut found = Vec::new();
+    // The name in a call is not one itself.
+    let is_code = |&node: &_| node != last && !matches!(tree.kind(node), Kind::Path { .. });
+    for node in tree.inside(last).filter(is_code) {
+        let call = Place { file: id, node };
+        let targets = calls.targets_of_call(&project, call);
+        let mut sure = calls.all_sure_targets(&project, call);
+        let how = match targets.certainty {
+            Certainty::Sure => "sure",
+            Certainty::OneOfFew => "one of",
+            Certainty::SameName => "maybe",
+        };
+        for function in targets.functions {
+            let callers = calls.callers(function).iter();
+            let back: Vec<Certainty> = callers
+                .filter(|caller| caller.call == call)
+                .map(|caller| caller.certainty)
+                .collect();
+            let name = tree.kind(function.node).name().unwrap();
+            assert_eq!(
+                back,
+                [targets.certainty],
+                "{} {}",
+                tree.text(name),
+                tree.text(tree.node(node).span)
+            );
+            assert_eq!(sure.contains(&function), how == "sure", "{code}");
+            sure.retain(|&other| other != function);
+            let line = tree.line(tree.node(function.node).span.start);
+            found.push(format!("{how} {} {line}", tree.text(name)));
+        }
+        assert!(sure.is_empty(), "{code}");
+    }
+    found
+}
+
+/// Checks each last function together with the code before it.
+fn check(own: &str, all: &[(&str, &[&str])]) {
+    for (code, expected) in all {
+        assert_eq!(goes_to(&format!("{own}\n{code}")), *expected, "{code}");
+    }
+}
+
+const MONEY: &str = "struct Money(u8); struct Page { price: Money, count: u8 } struct Id(Money);
+    impl From<u8> for Money { fn from(x: u8) -> Money { Money(x) } }
+    impl From<&str> for Money { fn from(x: &str) -> Money { todo!() } }
+    impl TryFrom<u8> for Page { type Error = Id; fn try_from(x: u8) -> Result<Page, Id> { todo!() } }
+    impl std::str::FromStr for Money { type Err = Id; fn from_str(x: &str) -> Result<Money, Id> { todo!() } }
+    impl Money { fn pay(self, more: Money) {} } fn pay<T>(a: Money, b: T) {} enum Price { Fixed(Money), Old { was: Money } }";
+
+#[test]
+fn into_goes_to_the_from_of_the_type_that_it_has_to_give() {
+    check(
+        MONEY,
+        &[
+            ("fn f(x: u8) { let y: Money = x.into(); }", &["sure from 2"]),
+            ("fn f(x: &str) -> Money { x.into() }", &["sure from 3"]),
+            (
+                "fn f(x: &str) -> Money { if x == \"\" { return x.into(); } match x { _ => todo!() } }",
+                &["sure from 3"],
+            ),
+            (
+                "fn f(x: u8) -> Money { match x { 1 => todo!(), _ => { x.into() } } }",
+                &["sure from 2"],
+            ),
+            ("async fn f(x: u8) -> Money { x.into() }", &["sure from 2"]),
+            (
+                "fn f(x: u8) -> Result<Money, Id> { Ok(x.into()) }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8) -> Result<u8, Money> { Err(x.into()) }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8) -> Option<Box<Money>> { Some(Box::new(x.into())) }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8) { let g = |y: u8| -> Money { y.into() }; }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8) { Page { price: x.into(), count: 1 }; }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8) { Price::Old { was: x.into() }; }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8, mut page: Page) { page.price = x.into(); }",
+                &["sure from 2"],
+            ),
+            (
+                "fn f(x: u8) { Id(x.into()); Price::Fixed(x.into()); }",
+                &["sure from 2", "sure from 2"],
+            ),
+            // These have a name themselves.
+            (
+                "fn f(x: u8) { pay(x.into(), 1); }",
+                &["sure pay 6", "sure from 2"],
+            ),
+            (
+                "fn f(x: u8, all: Money) { all.pay(x.into()); }",
+                &["sure pay 6", "sure from 2"],
+            ),
+            // Nobody wrote down what `x` is.
+            (
+                "fn f() { let y: Money = make().into(); }",
+                &["one of from 2", "one of from 3"],
+            ),
+            // It stays what it is, or is something else.
+            ("fn f(x: Money) { let y: Money = x.into(); }", &[]),
+            ("fn f(x: u16) { let y: Money = x.into(); }", &[]),
+            ("fn f(x: u8) { let y: u64 = x.into(); }", &[]),
+            ("fn f(x: u8) { let y = x.into(); }", &[]),
+            ("fn f(x: u8) { other(x.into()); }", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_text_goes_to_the_from_str_of_a_type() {
+    check(
+        MONEY,
+        &[
+            (
+                "fn f(x: &str) { x.parse::<Money>(); }",
+                &["sure from_str 5"],
+            ),
+            (
+                "fn f(x: String) { let y: Money = x.trim().parse().unwrap(); }",
+                &["sure from_str 5"],
+            ),
+            (
+                "fn f(x: &str) -> Result<Money, Id> { x.parse() }",
+                &["sure from_str 5"],
+            ),
+            (
+                "fn f(x: &str) -> Option<Money> { Some(x.parse().ok()?) }",
+                &["sure from_str 5"],
+            ),
+            (
+                "fn f(x: &str) { pay(x.parse().map_err(|_| 1).unwrap(), 1); }",
+                &["sure pay 6", "sure from_str 5"],
+            ),
+            (
+                "fn f() { make().parse::<Money>(); }",
+                &["one of from_str 5"],
+            ),
+            (
+                "fn f(x: u8) -> Result<Page, Id> { x.try_into() }",
+                &["sure try_from 4"],
+            ),
+            (
+                "fn f(x: u8) { let y: Page = x.try_into().expect(\"small\"); }",
+                &["sure try_from 4"],
+            ),
+            // Something else has this method.
+            ("fn f(x: Id) { x.parse::<Money>(); }", &[]),
+            ("fn f(x: &str) { x.parse::<u8>(); }", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_question_mark_goes_to_the_from_of_the_error() {
+    let own = "struct Bad; struct Worse; type Result<T> = std::result::Result<T, Worse>;
+        impl From<Bad> for Worse { fn from(x: Bad) -> Worse { Worse } }
+        impl From<std::fmt::Error> for Worse { fn from(x: std::fmt::Error) -> Worse { Worse } }
+        fn bad() -> std::result::Result<u8, Bad> { todo!() } fn worse() -> Result<u8> { todo!() }";
+    check(
+        own,
+        &[
+            (
+                "fn f(x: std::result::Result<u8, Bad>) -> Result<u8> { x? }",
+                &["sure from 2"],
+            ),
+            (
+                "async fn f() -> Result<u8> { bad()?; }",
+                &["sure from 2", "sure bad 4"],
+            ),
+            ("fn f(x: Bad) -> Result<u8> { Err(x)? }", &["sure from 2"]),
+            // It stays what it is.
+            ("fn f() -> Result<u8> { worse()? }", &["sure worse 4"]),
+            (
+                "fn f(x: std::result::Result<u8, Bad>) -> std::result::Result<u8, Bad> { x? }",
+                &[],
+            ),
+            // This one is not for the function.
+            (
+                "fn f(x: std::result::Result<u8, Bad>) -> Result<u8> { let y = || { x?; }; }",
+                &[],
+            ),
+            (
+                "fn f(x: std::result::Result<u8, Bad>) -> Result<u8> { async { x? } }",
+                &[],
+            ),
+            // Any `?` could be one of these.
+            ("fn f() -> Result<u8> { make()? }", &[]),
+            ("fn f(x: Option<u8>) -> Option<u8> { x? }", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_text_goes_to_the_fmt_of_its_values() {
+    let own = "use std::{fmt::{self, *}, sync::Arc}; struct Id; struct Other;
+        impl Display for Id { fn fmt(&self, f: &mut Formatter) -> Result { todo!() } }
+        impl fmt::Debug for Id { fn fmt(&self, f: &mut Formatter) -> Result { todo!() } }
+        impl Other { fn to_string(&self) -> String { todo!() } }";
+    check(
+        own,
+        &[
+            ("fn f(x: Id) { x.to_string(); }", &["sure fmt 2"]),
+            ("fn f(x: &Arc<Id>) { x.to_string(); }", &["sure fmt 2"]),
+            ("fn f(x: Id) { format!(\"{x}\"); }", &["sure fmt 2"]),
+            (
+                "fn f(x: Id) { println!(\"{:?} {}\", x, 1); }",
+                &["sure fmt 3"],
+            ),
+            (
+                "fn f(x: Id) { panic!(\"{} {x:?}\", x); }",
+                &["sure fmt 2", "sure fmt 3"],
+            ),
+            (
+                "fn f(x: Id) { log::info!(\"{y:>8}\", y = &x); }",
+                &["sure fmt 2"],
+            ),
+            ("fn f(x: Id) { vec![\"{}\", x]; }", &[]),
+            (
+                "fn f(x: Id, y: u8) { format!(\"{y}\", ); y.to_string(); }",
+                &[],
+            ),
+            (
+                "fn f(x: Other) { x.to_string(); format!(\"{x}\"); }",
+                &["sure to_string 4"],
+            ),
+            ("fn f<T: Display>(x: T) { format!(\"{x}\"); }", &[]),
+        ],
+    );
+}
+
+#[test]
+fn signs_and_loops_go_to_their_methods() {
+    let own = "struct Id; struct Grid; struct Steps;
+        impl PartialEq for Id { fn eq(&self, other: &Id) -> bool { true } }
+        impl PartialOrd for Id { fn partial_cmp(&self, other: &Id) -> Option<Ordering> { None } }
+        impl Iterator for Steps { type Item = u8; fn next(&mut self) -> Option<u8> { None } }
+        impl IntoIterator for Grid { type Item = u8; type IntoIter = Steps; fn into_iter(self) -> Steps { Steps } }
+        impl IntoIterator for &Grid { type Item = u8; type IntoIter = Steps; fn into_iter(self) -> Steps { Steps } }";
+    check(
+        own,
+        &[
+            ("fn f(x: Id, y: Id) { x == y; }", &["sure eq 2"]),
+            ("fn f(x: &Id, y: &Id) -> bool { x != y }", &["sure eq 2"]),
+            ("fn f(x: Id, y: Id) { x >= y; }", &["sure partial_cmp 3"]),
+            ("fn f(x: Id, y: u8) { x == y; y == 1; }", &[]),
+            ("fn f(x: Steps) { for y in x {} }", &["sure next 4"]),
+            (
+                "fn f(mut x: Steps) { for y in &mut x {} }",
+                &["sure next 4"],
+            ),
+            (
+                "fn f(x: Grid) { for y in x {} }",
+                &["sure next 4", "sure into_iter 5"],
+            ),
+            (
+                "fn f(x: Grid) { for y in &x {} }",
+                &["sure next 4", "sure into_iter 6"],
+            ),
+            ("fn f(x: Vec<Grid>) { for y in x {} for y in 0..3 {} }", &[]),
+        ],
+    );
+}
+
+#[test]
+fn a_derived_default_goes_to_the_one_of_each_field() {
+    let own = "struct Id; #[derive(Default)] struct Page { id: Id, all: Vec<Id>, one: Option<Id> }
+        impl Default for Id { fn default() -> Id { Id } }
+        #[derive(Default)] struct Book { page: std::sync::Arc<Page>, next: Vec<Book> } struct Bare;
+        #[derive(Default)] enum Kind { #[default] Small, Large(Id) }";
+    check(
+        own,
+        &[
+            ("fn f() { Page::default(); }", &["sure default 2"]),
+            ("fn f() { Book::default(); }", &["sure default 2"]),
+            ("fn f() -> Page { Default::default() }", &["sure default 2"]),
+            (
+                "fn f() { let x: Id = Default::default(); }",
+                &["sure default 2"],
+            ),
+            (
+                "fn f() { Page { all: vec![], ..Default::default() }; }",
+                &["sure default 2"],
+            ),
+            (
+                "fn f() { Kind::default(); Bare::default(); u8::default(); }",
+                &[],
+            ),
+        ],
+    );
+}

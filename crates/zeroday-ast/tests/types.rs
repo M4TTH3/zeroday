@@ -1,6 +1,6 @@
 //! Checks which type a value has. The code comes from the Rust reader.
 
-use zeroday_ast::{Kind, Place, Project, Type};
+use zeroday_ast::{Kind, NodeId, Place, Project, Type};
 
 /// A type as somebody would write it, such as `Vec<u8>`.
 fn shown(ty: &Type) -> String {
@@ -780,6 +780,55 @@ fn check(start: &str, table: &[(&str, &str)]) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A server often runs slow code on another thread, and then has two errors to look at.
+#[test]
+fn what_a_task_gives_has_a_type() {
+    let start = "use tokio::{task::{self, spawn_blocking, JoinHandle}, time::timeout};
+        use actix_web::web; use other::spawn;
+        struct User { id: i64 } enum Bad { Gone }
+        fn load() -> Result<User, Bad> { todo!() }
+        async fn later() -> Result<User, Bad> { todo!() }
+        async fn f(old: JoinHandle<User>, twice: Option<Option<u8>>, both: Result<Result<User, Bad>, other::Error>) {";
+    let user = "Result<crate::User, crate::Bad>";
+    let task = "Result<Result<crate::User, crate::Bad>, tokio::task::JoinError>";
+    let slow = "Result<Result<crate::User, crate::Bad>, tokio::time::error::Elapsed>";
+    let block = "Result<Result<crate::User, crate::Bad>, actix_web::error::BlockingError>";
+    check(
+        start,
+        &[
+            ("spawn_blocking(move || load()).await", task),
+            ("spawn_blocking(load).await", task),
+            ("task::spawn_blocking(|| { let a = 1; load() }).await", task),
+            ("rocket::tokio::task::spawn_blocking(load).await", task),
+            ("actix_web::rt::task::spawn_blocking(load).await", task),
+            ("tokio::spawn(later()).await", task),
+            ("task::spawn(async { load() }).await", task),
+            ("let task = tokio::spawn(later()); task.await", task),
+            ("old.await", "Result<crate::User, tokio::task::JoinError>"),
+            ("timeout(wait, later()).await", slow),
+            ("web::block(move || load()).await", block),
+            ("spawn_blocking(load).await?", user),
+            ("spawn_blocking(load).await.unwrap()?.id", "i64"),
+            ("timeout(wait, later()).await??.id", "i64"),
+            // The two in one.
+            (
+                "spawn_blocking(load).await.map_err(|_| Bad::Gone).flatten()",
+                user,
+            ),
+            (
+                "spawn_blocking(|| x()).await.map_err(|_| Bad::Gone).flatten()",
+                "Result<unknown, crate::Bad>",
+            ),
+            ("both.flatten()", user),
+            ("twice.flatten()", "Option<u8>"),
+            // Nobody knows these.
+            ("spawn_blocking(|| x()).await?", "-"),
+            ("spawn(later()).await", "-"),
+            ("other::task::spawn_blocking(load).await", "-"),
+        ],
+    );
+}
+
 #[test]
 fn a_list_has_a_type() {
     let start = "struct User { id: i64 } type Key = [u8; 32];
@@ -1081,6 +1130,255 @@ fn as_deref_knows_an_own_deref() {
             ("conn.as_deref_mut()", "Option<lib::Conn>"),
             ("behind.as_deref()", "Option<crate::D>"),
             ("all.as_deref()", "Option<Vec<u8>>"),
+        ],
+    );
+}
+
+/// The code around a number says what it is, and the methods of a number are well known.
+#[test]
+fn numbers_have_types() {
+    let start = "use std::cmp; struct Money(u32); struct Num;
+        impl Mul<f64> for Money { type Output = Money; fn mul(self, by: f64) -> Money { self } }
+        impl Num { fn round(&self) -> Money { Money(1) } fn pow(&self, n: u32) -> Money { Money(1) } }
+        mod own { pub fn min(a: u64, b: u64) -> super::Money { super::Money(1) } }
+        fn f(a: f64, b: f32, n: u64, i: i16, at: &usize, money: Money, own: Num, x: X) {";
+    check(
+        start,
+        &[
+            ("let half = 0.5; half", "f64"),
+            ("let many = 1e3; many", "f64"),
+            ("let less = -0.5; less", "f64"),
+            ("let half: f32 = 0.5; half", "f32"),
+            ("a == see(0.5)", "-"),
+            ("0.5 * b", "f32"),
+            ("b * 0.5", "f32"),
+            ("-0.5 * a", "f64"),
+            ("let half = 0.5; half * b", "f32"),
+            ("let half = 0.5; b * half", "f32"),
+            ("1 + n", "u64"),
+            (
+                "n + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1",
+                "u64",
+            ),
+            (
+                "money * 0.5 * 0.5 * 0.5 * 0.5 * 0.5 * 0.5 * 0.5 * 0.5 * 0.5 * 0.5",
+                "crate::Money",
+            ),
+            // Nobody says what these are.
+            ("let n = 1; n", "-"),
+            ("0.5 * x", "-"),
+            ("1 << n", "-"),
+            ("let n = 0x1f64; n", "-"),
+            ("let n = 0x1e3; n", "-"),
+            // Methods.
+            ("a.round()", "f64"),
+            ("b.sqrt()", "f32"),
+            ("f64::round(a)", "f64"),
+            ("10_f64.powi(3)", "f64"),
+            ("a.to_bits()", "u64"),
+            ("a.sin_cos().1", "f64"),
+            ("a.is_nan()", "bool"),
+            ("n.pow(2)", "u64"),
+            ("i.abs()", "i16"),
+            ("i.unsigned_abs()", "u16"),
+            ("n.leading_zeros()", "u32"),
+            ("n.checked_add(1)", "Option<u64>"),
+            ("n.overflowing_add(1).1", "bool"),
+            ("n.to_le_bytes()", "(list)<u8>"),
+            ("u32::from_le_bytes(x)", "u32"),
+            ("u32::max(1, 2)", "u32"),
+            ("cmp::min(n, 5)", "u64"),
+            ("std::cmp::max(5, n)", "u64"),
+            ("cmp::max(make(), n)", "u64"),
+            // Not a method of this kind of number.
+            ("n.round()", "-"),
+            ("a.pow(2)", "-"),
+            // These are yours.
+            ("own.round()", "crate::Money"),
+            ("own.pow(2)", "crate::Money"),
+            ("own::min(n, n)", "crate::Money"),
+            ("cmp::min(1, 2)", "-"),
+            ("x.round()", "-"),
+            ("lib::cmp::min(n, n)", "-"),
+        ],
+    );
+    let of_literal = |code: &str| {
+        let project = project(&format!("fn f(a: f64, b: f32, n: u64, x: X) {{ {code}; }}"));
+        let (file, source) = project.files().next().unwrap();
+        let mut all = source.tree.nodes();
+        let is_it = |&id: &NodeId| matches!(source.tree.kind(id), Kind::Literal(_));
+        let node = all.find(is_it).unwrap();
+        let ty = project.outer_type_of(Place { file, node });
+        ty.map_or("-".to_owned(), |ty| shown(&ty))
+    };
+    for (code, expected) in [
+        ("a == 0.5", "f64"),
+        ("b < 0.5", "f32"),
+        ("0.5 + a", "f64"),
+        ("-0.5 + b", "f32"),
+        ("n > 1000", "u64"),
+        ("let y = 0.5", "f64"),
+        ("let y: f32 = 0.5", "f32"),
+        ("let y: u8 = 5", "u8"),
+        ("0.5 as u8", "f64"),
+        // These could be an `f32`.
+        ("x == 0.5", "-"),
+        ("set(0.5)", "-"),
+        ("vec![0.5]", "-"),
+        ("if n == n { 0.5 } else { b }", "-"),
+        ("n << 2", "-"),
+        ("let y = 5", "-"),
+        ("0.5 == 0.25", "-"),
+    ] {
+        assert_eq!(of_literal(code), expected, "{code}");
+    }
+}
+
+/// What `std::fmt` gives has methods with everyday names, such as `finish`.
+#[test]
+fn what_formats_has_types() {
+    let start =
+        "use std::fmt::{self, Formatter}; struct Own; impl Own { fn field(&self) -> u8 { 1 } }
+        fn f(f: &mut fmt::Formatter<'_>, g: &mut Formatter, own: Own, other: lib::Formatter) {";
+    check(
+        start,
+        &[
+            ("f.debug_struct(\"X\")", "std::fmt::DebugStruct"),
+            ("g.debug_list().entry(1).entry(2)", "std::fmt::DebugList"),
+            (
+                "let mut f = f.debug_tuple(\"X\"); f.field(1); f.finish()",
+                "Result<(tuple), (error)>",
+            ),
+            ("f.write_str(\"x\")", "Result<(tuple), (error)>"),
+            ("f.alternate()", "bool"),
+            ("f.width()", "Option<usize>"),
+            ("own.field()", "u8"),
+            ("other.debug_struct(\"X\")", "-"),
+        ],
+    );
+}
+
+/// `Read`, `Write`, `BufRead` and `Seek`, for what has them.
+#[test]
+fn reading_and_writing_have_types() {
+    let start =
+        "use std::{fs::File, io::{self, BufReader, Cursor, Read}, net::TcpStream}; struct Db;
+        trait Load { fn read(&self) -> Db; fn seek(&self) -> Db; } mod own { pub struct File; }
+        impl own::File { pub fn read(&self) -> Db { Db } }
+        async fn f<R: Read, B: io::BufRead, L: Load, S: tokio::io::AsyncReadExt, O: lib::Read>(
+            mut r: R, mut lines: B, mut file: File, net: &mut TcpStream, some: &mut impl Read,
+            any: Box<dyn io::Write>, all: Cursor<Vec<u8>>, mut buffered: BufReader<File>,
+            load: L, own: own::File, other: lib::File, more: O, mut later: S,
+            mut soon: tokio::fs::File, buf: &mut [u8], lock: std::sync::RwLock<Db>,
+        ) -> io::Result<()> {";
+    check(
+        start,
+        &[
+            ("r.read(buf)?", "usize"),
+            ("some.read(buf)?", "usize"),
+            ("file.read(buf)?", "usize"),
+            ("let n = net.read(buf).unwrap(); n", "usize"),
+            ("all.read(buf)?", "usize"),
+            ("buffered.read_to_end(buf)?", "usize"),
+            ("any.write(buf)?", "usize"),
+            ("any.write_all(buf)?", "(tuple)"),
+            ("file.seek(x)?", "u64"),
+            ("file.metadata()?.len()", "u64"),
+            ("r.take(5)", "std::io::Take<<R>>"),
+            ("file.take(5).limit()", "u64"),
+            ("file.take(5).into_inner()", "std::fs::File"),
+            ("io::repeat(0).take(5).read(buf)?", "usize"),
+            ("lines.read_line(x)?", "usize"),
+            ("lines.lines().next().unwrap()?", "String"),
+            ("io::stdin().lock().read_line(x)?", "usize"),
+            ("soon.read(buf).await?", "usize"),
+            ("soon.read_exact(buf).await?", "usize"),
+            ("later.read(buf).await?", "usize"),
+            (
+                "soon.read(buf)",
+                "std::future::Future<Result<usize, (error)>>",
+            ),
+            // These are something else.
+            ("load.read()", "crate::Db"),
+            ("load.seek()", "crate::Db"),
+            ("own.read()", "crate::Db"),
+            ("own.seek(x)", "-"),
+            ("other.read(buf)?", "-"),
+            ("more.read(buf)?", "-"),
+            (
+                "lock.read().unwrap()",
+                "std::sync::RwLockReadGuard<crate::Db>",
+            ),
+            ("vec![1_u8].iter().take(5)", "Iterator<u8>"),
+        ],
+    );
+    let start = "use std::io::prelude::*; struct Db; trait Load { fn read(&self) -> Db; }
+        fn f<R: Read, L: Load>(mut r: R, some: &mut impl BufRead, load: L) -> std::io::Result<()> {";
+    check(
+        start,
+        &[
+            ("r.read(buf)?", "usize"),
+            ("some.read_line(x)?", "usize"),
+            ("load.read()", "crate::Db"),
+        ],
+    );
+}
+
+#[test]
+fn a_program_has_a_type() {
+    let start = "use std::process::{Child, Command}; struct Db; mod own { pub struct Command; }
+        impl own::Command { pub fn new(x: u8) -> Self { x } pub fn spawn(&self) -> Db { Db } }
+        async fn f(mut child: Child, own: own::Command, other: lib::Command) -> std::io::Result<()> {";
+    check(
+        start,
+        &[
+            ("Command::new(\"a\").spawn()?", "std::process::Child"),
+            (
+                "let c = Command::new(\"a\").arg(1).spawn().unwrap(); c",
+                "std::process::Child",
+            ),
+            ("Command::new(\"a\").output()?.stdout", "Vec<u8>"),
+            ("Command::new(\"a\").status()?.success()", "bool"),
+            ("child.wait()?.code()", "Option<i32>"),
+            ("child.try_wait()?", "Option<std::process::ExitStatus>"),
+            ("child.id()", "u32"),
+            ("child.stdin.take().unwrap()", "std::process::ChildStdin"),
+            ("child.stdin.take().unwrap().write(x)?", "usize"),
+            (
+                "tokio::process::Command::new(\"a\").spawn()?",
+                "tokio::process::Child",
+            ),
+            (
+                "tokio::process::Command::new(\"a\").output().await?",
+                "std::process::Output",
+            ),
+            (
+                "tokio::process::Command::new(\"a\").spawn()?.id()",
+                "Option<u32>",
+            ),
+            ("own.spawn()", "crate::Db"),
+            ("own::Command::new(1).spawn()", "crate::Db"),
+            ("other.spawn()?", "-"),
+        ],
+    );
+}
+
+#[test]
+fn a_pointer_has_a_type() {
+    let start = "struct Db; impl Db { fn add(&self) -> u8 { 1 } }
+        fn f(n: &u8, db: &mut Db, at: *mut Db, x: X) {";
+    check(
+        start,
+        &[
+            ("n as *const u8", "(pointer)<u8>"),
+            ("db as *mut Db", "(pointer)<crate::Db>"),
+            ("at", "(pointer)<crate::Db>"),
+            ("*at", "crate::Db"),
+            ("(*at).add()", "u8"),
+            ("at.add(1)", "(pointer)<crate::Db>"),
+            ("at.is_null()", "bool"),
+            ("n as *const u8 as usize", "usize"),
+            ("x as *const _", "(pointer)<unknown>"),
         ],
     );
 }

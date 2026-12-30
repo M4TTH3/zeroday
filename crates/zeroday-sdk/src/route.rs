@@ -33,7 +33,8 @@ pub struct Route<'a> {
 
 impl<'a> Route<'a> {
     /// The calls that lead to a problem, with the code that has it at the end. For example,
-    /// they can come from [`Code::sure_callers`].
+    /// they can come from [`Code::possible_callers`]. A [`Walk`](crate::Walk) already gives whole
+    /// routes.
     ///
     /// The first call is part of the issue ID, so that each way in has its own issue.
     ///

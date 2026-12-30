@@ -240,7 +240,7 @@ impl<'s> Translator<'s> {
         });
     }
 
-    fn all(&mut self, nodes: Vec<Node>) -> Vec<NodeId> {
+    pub fn all(&mut self, nodes: Vec<Node>) -> Vec<NodeId> {
         nodes.into_iter().map(|node| self.any(node)).collect()
     }
 

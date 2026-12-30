@@ -40,8 +40,8 @@
 
 A rule can now ask what code does, and not only what it is called. [All questions](docs/rules.md#ask-what-the-code-does)
 
-- What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`, and `walk` gives the ways from one function to another.
-- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `limited_numbers` find numbers with a maximum. `type_of` knows many more types.
+- What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`, and `walk` gives the ways from one function to another, also through `x.into()` and `x?`. `impls_of` finds every `impl` of a trait.
+- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `limited_numbers` find numbers with a maximum. `type_of` knows many more types, such as those of numbers with a dot, files, programs and pointers.
 - What a web server does: `endpoints` lists every address, with the function that answers and the layers around it.
 - Less guessing: `is_surely_named` and `sure_targets` are for what makes code fine, `is_named` and `possible_targets` for what may be a problem. `problems` in the manifest lists every `crate::` name that does not exist.
 

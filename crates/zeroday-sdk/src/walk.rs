@@ -13,6 +13,22 @@ type Ask<'a, 's> = Box<dyn Fn(Code<'a>) -> bool + 's>;
 /// It goes through calls, functions that are passed on, closures, and the project's own macros.
 /// A call of a trait's method leads to each type with this trait. Tests are left out, unless the
 /// rule has [`include_tests`](crate::Plugin::include_tests).
+///
+/// Where the types are clear, it also goes to your own methods that run without their name:
+///
+/// | Code | Goes to |
+/// |---|---|
+/// | `a + b`, `a[b]`, `a == b`, `a < b` | `add`, `index`, `eq`, `partial_cmp` |
+/// | `x.into()`, `x.try_into()`, `x.parse()` | `from`, `try_from`, `from_str` |
+/// | `x?` | The `from` that makes the error of the function |
+/// | `x.to_string()`, `format!("{x}")`, `info!("{x:?}")` | The `fmt` of `Display` or `Debug` |
+/// | `for x in list` | `into_iter` and `next` |
+/// | `Page::default()` with a `#[derive(Default)]` | The own `default` of each field |
+///
+/// It does not know when a value ends, so it never goes to a `drop`, and it does not go to the
+/// `deref` in `x.name()` either. It also misses what a library calls, such as the `next` in
+/// `list.map(f)`, the `eq` in `list.contains(&x)`, and the `fmt` for a `Vec<User>`. To find these,
+/// look for the `impl` with [`ProjectCx::find`].
 pub struct Walk<'a, 's> {
     cx: ProjectCx<'a>,
     stops: Vec<Ask<'a, 's>>,
@@ -31,8 +47,9 @@ impl<'a, 's> Walk<'a, 's> {
     /// Does not look into this code, and not at what it calls. That can be a call with a closure,
     /// such as `spawn_blocking(|| ..)`, or a whole function. It can be called several times.
     ///
-    /// It asks about every piece of code, also about a block or a variable. So a question that is
-    /// only right for a call has to look at [`Code::kind`] first.
+    /// It asks about every piece of code, also about a block, an `if` or a variable. So a question
+    /// that is only right for a call, such as one about what comes next with
+    /// [`Code::exits_without`], has to ask [`Code::is_call`] first.
     ///
     /// If a function of the project only gives its input to such a call, then what goes into that
     /// function is not looked into either.

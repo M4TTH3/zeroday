@@ -4,14 +4,16 @@
 //! `parse::<i64>()`, and what we know about the standard library, which is in
 //! [`std_types`](crate::std_types). For the rest the answer is `None`.
 
+mod implicit;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use crate::ends::macro_name;
 use crate::names::VariableId;
 use crate::project::{File, Place, Project};
-use crate::ty::{FUTURE, LIST, TUPLE, Type};
-use crate::{Kind, Literal, NodeId, Span, Tree, std_types};
+use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
+use crate::{Kind, Literal, NodeId, Span, Tree, std_io, std_types};
 
 impl Project {
     /// The type of a value, or `None` if we cannot tell.
@@ -103,6 +105,19 @@ impl Project {
         let built = ty.name.strip_suffix(BUILDER);
         let names = std::iter::once(ty.name.as_str()).chain(built);
         names.map(|name| format!("{name}::{method}")).collect()
+    }
+
+    /// Whether a value is surely of a type that is not from the project, also if we cannot tell
+    /// which one it is. That is so for `StatusCode::OK` and `Client::connect(1)`, and not for
+    /// `serde_json::from_str(text)`, which can give one of your types.
+    pub(crate) fn is_from_library(&self, value: Place) -> bool {
+        let mut search = Search::new(self);
+        search.is_library_enough = true;
+        let ty = search.value(value).filter(Type::is_clear);
+        ty.is_some_and(|ty| {
+            let is_of_others = |ty: &Type| ty.is_known() && !self.is_own(&ty.name);
+            search.is_of_library(&ty) && ty.with_parts().all(is_of_others)
+        })
     }
 
     /// Whether a method can be the one of the type that a call uses it on. The one in
@@ -334,12 +349,7 @@ fn literal_type(literal: &Literal, text: &str) -> Option<Type> {
         Literal::Bool => Some(Type::plain("bool")),
         Literal::Char if text.starts_with('b') => Some(Type::plain("u8")),
         Literal::Char => Some(Type::plain("char")),
-        Literal::Number => {
-            // Only `1_u8` says what it is.
-            let is_plain = !text.starts_with("0x");
-            let start = text.rfind(['f', 'i', 'u']).filter(|_| is_plain)?;
-            Some(Type::plain(&text[start..])).filter(std_types::is_number)
-        }
+        Literal::Number => std_types::type_of_number(text),
     }
 }
 
@@ -354,6 +364,9 @@ struct Search<'a> {
     /// Whether a method of a library gives the same type again if we do not know it. See
     /// [`Project::guessed_names`].
     can_guess: bool,
+    /// Whether any type is good for a value that is surely from a library. See
+    /// [`Project::is_from_library`].
+    is_library_enough: bool,
 }
 
 impl<'a> Search<'a> {
@@ -363,6 +376,7 @@ impl<'a> Search<'a> {
             left: Cell::new(MAX_STEPS),
             seen: RefCell::default(),
             can_guess: false,
+            is_library_enough: false,
         }
     }
 
@@ -404,7 +418,8 @@ impl<'a> Search<'a> {
                 ..
             } => self.declared(at(*ty), value.map(at)),
             Kind::Literal(literal) => {
-                literal_type(literal, file.tree.text(file.tree.node(place.node).span))
+                let text = file.tree.text(file.tree.node(place.node).span);
+                literal_type(literal, text).or_else(|| self.plain_number(place, text))
             }
             Kind::Path { .. } | Kind::Binding { .. } => self.named(place),
             Kind::Call { callee, args } => self.call(place, at(*callee), args),
@@ -465,7 +480,7 @@ impl<'a> Search<'a> {
                 owner.with_target().find_map(|ty| match name {
                     "0" if self.is_wrapper(ty) => ty.args.first().cloned(),
                     _ if ty.name == TUPLE => ty.clone().part(name.parse().ok()?),
-                    _ => self.field(ty, name),
+                    _ => std_io::of_field(ty, name).or_else(|| self.field(ty, name)),
                 })
             }
             _ => None,
@@ -536,6 +551,9 @@ impl<'a> Search<'a> {
     /// The type of `value.await`.
     fn awaited(&self, value: Place) -> Option<Type> {
         let ty = self.value(value)?;
+        if let Some(given) = std_types::joined(&ty) {
+            return Some(given);
+        }
         if let Some(given) = ty.awaited() {
             return Some(given.clone()).filter(Type::is_known);
         }
@@ -573,9 +591,43 @@ impl<'a> Search<'a> {
         types.find_map(|ty| std_types::at_index(ty, is_range).filter(Type::is_known))
     }
 
+    /// The type of a number such as `1` or `0.5`, by the code around it.
+    fn plain_number(&self, number: Place, text: &str) -> Option<Type> {
+        let tree = &self.project.file(number.file).tree;
+        let is_fraction = std_types::is_fraction(text);
+        let fraction = || is_fraction.then(|| Type::plain("f64"));
+        let is_sign = |&id: &NodeId| matches!(tree.kind(id), Kind::Unary { .. });
+        let mut inner = number.node;
+        let mut around = tree.around(inner).skip_while(|&id| {
+            let is_it = is_sign(&id);
+            inner = if is_it { id } else { inner };
+            is_it
+        });
+        match *tree.kind(around.next()?) {
+            // It is what the other side is. Without one, it could also be an `f32`.
+            Kind::Binary { op, left, right } if !matches!(tree.text(op), "<<" | ">>") => {
+                let node = if left == inner { right } else { left };
+                if std_types::is_plain_number(tree, node) {
+                    return None;
+                }
+                let other = self.value(Place { node, ..number })?;
+                let is_float = other.is_one_of(&["f32", "f64"]);
+                let fits = std_types::is_number(&other) && (is_float || !is_fraction);
+                fits.then(|| other.owned())
+            }
+            Kind::Let { ty: Some(node), .. } => {
+                let ty = self.written(Place { node, ..number });
+                ty.filter(std_types::is_number)
+            }
+            Kind::Let { ty: None, .. } | Kind::Cast { .. } => fraction(),
+            // The function, list or field that gets it can want an `f32`.
+            _ => None,
+        }
+    }
+
     fn unary(&self, op: &str, value: Place) -> Option<Type> {
         let ty = self.value(value)?;
-        if std_types::is_pointer(&ty) && op == "*" {
+        if (std_types::is_pointer(&ty) || ty.name == POINTER) && op == "*" {
             return ty.args.into_iter().next().filter(Type::is_known);
         }
         let method = std_types::unary_operator(op)?;
@@ -593,13 +645,15 @@ impl<'a> Search<'a> {
             // All others compare something.
             return Some(Type::plain("bool"));
         };
-        let Some(ty) = self.value(left) else {
+        let tree = &self.project.file(right.file).tree;
+        let is_plain = |side: Place| std_types::is_plain_number(tree, side.node);
+        let is_shift = matches!(op, "<<" | ">>" | "<<=" | ">>=");
+        if is_plain(left) {
             // In `2 * size`, only the right side says what it is.
-            let tree = &self.project.file(left.file).tree;
-            let is_number = matches!(tree.kind(left.node), Kind::Literal(Literal::Number));
-            let other = is_number.then(|| self.value(right)).flatten();
-            return other.filter(std_types::is_number);
-        };
+            let other = self.value(right).filter(|_| !is_shift && !is_plain(right));
+            return other.filter(std_types::is_number).map(Type::owned);
+        }
+        let ty = self.value(left)?;
         if let Some(given) = self.own_operator(&ty, method, Some(right)) {
             return given;
         }
@@ -610,12 +664,14 @@ impl<'a> Search<'a> {
         if !std_types::is_number(&ty) {
             return None;
         }
-        // `2_u32 * duration` is no number.
-        let tree = &self.project.file(right.file).tree;
+        if is_plain(right) {
+            return Some(ty);
+        }
         match self.value(right) {
-            Some(other) if std_types::is_number(&other) => Some(ty),
-            Some(_) => None,
-            None if matches!(tree.kind(right.node), Kind::Literal(_)) => Some(ty),
+            // After `let half = 0.5`, an `f32` next to it says that both are one.
+            Some(other) if ty.name == "f64" && other.name == "f32" => Some(other.owned()),
+            // `2_u32 * duration` is no number.
+            Some(other) => std_types::is_number(&other).then_some(ty),
             None => Some(ty.open()),
         }
     }
@@ -639,10 +695,10 @@ impl<'a> Search<'a> {
             return None;
         }
         let is_number = other.is_some_and(|Place { file, node }| {
-            let kind = self.project.file(file).tree.kind(node);
-            matches!(kind, Kind::Literal(Literal::Number))
+            std_types::is_plain_number(&self.project.file(file).tree, node)
         });
-        let known = other.and_then(|other| self.value(other));
+        let known = other.filter(|_| !is_number);
+        let known = known.and_then(|other| self.value(other));
         // For `2_u32 * make()`, it is more likely that nobody added something to the `u32`.
         if other.is_some() && known.is_none() && self.is_of_others(on) {
             return None;
@@ -684,7 +740,10 @@ impl<'a> Search<'a> {
     fn global(&self, used: Place) -> Option<Type> {
         let name = &self.type_name(self.project.file(used.file), used.node)?;
         let place = match self.project.defined(name) {
-            [] => return self.enum_of(name).or_else(|| std_types::of_constant(name)),
+            [] => {
+                let known = self.enum_of(name).or_else(|| std_types::of_constant(name));
+                return known.or_else(|| self.some_of_library(used, name));
+            }
             [place] => *place,
             _ => return None,
         };
@@ -744,6 +803,22 @@ impl<'a> Search<'a> {
         if self.project.is_own(name) {
             return self.guess_made(owner, function);
         }
+        if let Some(work) = std_types::work_of(name) {
+            let made = args.get(work.arg()).and_then(|&node| {
+                let code = Place { node, ..call };
+                match work.is_future() {
+                    true => self.awaited(code),
+                    false => self.given_back(code),
+                }
+            });
+            return Some(work.gives(made.unwrap_or_else(Type::unknown)));
+        }
+        if let ("std::cmp", "max" | "min", &[one, other]) = (owner, function, args) {
+            return self.same_of_two([one, other].map(|node| Place { node, ..call }));
+        }
+        if let Some(ty) = std_io::of_function(name) {
+            return Some(ty);
+        }
         let last = owner.rsplit("::").next()?;
         match (function, arg) {
             ("take" | "replace", _) if owner == "std::mem" => {
@@ -763,7 +838,25 @@ impl<'a> Search<'a> {
                 let made = self.made(owner, function, callee, args);
                 made.or_else(|| std_types::of_path(owner, function))
                     .or_else(|| self.guess_made(owner, function))
+                    .or_else(|| {
+                        let is_type = last.starts_with(char::is_uppercase);
+                        let is_it = is_type && self.are_harmless(callee, args);
+                        self.some_of_library(callee, owner).filter(|_| is_it)
+                    })
             }
+        }
+    }
+
+    /// The type of two values that have to be the same, as in `cmp::min(a, b)`.
+    fn same_of_two(&self, both: [Place; 2]) -> Option<Type> {
+        let known = |side: Place| {
+            let tree = &self.project.file(side.file).tree;
+            let is_plain = std_types::is_plain_number(tree, side.node);
+            self.value(side).filter(|_| !is_plain)
+        };
+        match both.map(known) {
+            [Some(one), Some(other)] if one.name != other.name => None,
+            [one, other] => one.or(other),
         }
     }
 
@@ -781,6 +874,18 @@ impl<'a> Search<'a> {
             _ => Type::plain(owner),
         };
         Some(ty).filter(|ty| self.is_of_library(ty))
+    }
+
+    /// Any type of a library, for a value or a function with this path that the library has. With
+    /// `Shared::<Store>::EMPTY` it can stand for one of yours.
+    fn some_of_library(&self, path: Place, name: &str) -> Option<Type> {
+        let kind = self.project.file(path.file).tree.kind(path.node);
+        let is_plain = matches!(kind, Kind::Path { types, .. } if types.is_empty());
+        if !self.is_library_enough || !is_plain {
+            return None;
+        }
+        Some(Type::plain(name))
+            .filter(|ty| self.is_of_library(ty) && !self.project.can_be_own(name))
     }
 
     /// What a method may give, if nobody knows it.
@@ -809,27 +914,32 @@ impl<'a> Search<'a> {
     /// What a function such as `Client::new` gives, for a type of a library.
     fn made(&self, owner: &str, function: &str, callee: Place, args: &[NodeId]) -> Option<Type> {
         let mut ty = std_types::made(owner, function)?;
-        let arg = |node| Place { node, ..callee };
         if ty.name == owner {
             ty.args = self.given(callee);
             if let (true, "from" | "from_iter", &[one]) = (ty.args.is_empty(), function, args)
-                && let Some(item) = self.each(arg(one))
+                && let Some(item) = self.each(Place {
+                    node: one,
+                    ..callee
+                })
             {
                 ty = std_types::with_items(ty, item);
             }
         }
-        // What `Shared::new(store)` gives can have the methods of your `Store`.
+        let is_clear = std_types::stands_for_itself(&ty)
+            || !std_types::is_pointer(&ty) && self.are_harmless(callee, args);
+        Some(if is_clear { ty } else { ty.open() })
+    }
+
+    /// Whether nothing of the project is in what a function gets. What `Shared::new(store)` gives
+    /// can have the methods of your `Store`.
+    fn are_harmless(&self, callee: Place, args: &[NodeId]) -> bool {
         let is_harmless = |&node: &NodeId| {
-            self.value(arg(node)).is_some_and(|ty| {
+            self.value(Place { node, ..callee }).is_some_and(|ty| {
                 let mut parts = ty.with_parts();
                 parts.all(|ty| ty.is_clear() && !self.project.is_own(&ty.name))
             })
         };
-        let is_clear = std_types::stands_for_itself(&ty)
-            || !std_types::is_pointer(&ty)
-                && args.len() <= self.left.get()
-                && args.iter().all(is_harmless);
-        Some(if is_clear { ty } else { ty.open() })
+        args.len() <= self.left.get() && args.iter().all(is_harmless)
     }
 
     /// The types that somebody gives to a type, as in `Vec::<u8>::new()`.
@@ -892,6 +1002,13 @@ impl<'a> Search<'a> {
             let needed = ty.parameter().map(of_trait).unwrap_or_default();
             if !needed.is_empty() {
                 return self.result_of(self.project.only_place(&needed)?, None);
+            }
+            if let Some(name) = ty.parameter() {
+                let traits = self.project.needed_traits(call, name);
+                let given = |name: &String| std_io::of_trait(name, ty, method);
+                if let Some(ty) = traits.iter().find_map(given) {
+                    return Some(ty);
+                }
             }
             let own = self.project.defined(&format!("{}::{method}", ty.name));
             let mut own = own.iter().filter(|&&way| self.fits(way, ty) != Fit::No);
@@ -1108,6 +1225,14 @@ impl<'a> Search<'a> {
                 return Some(Type::new(LIST, item));
             }
             Kind::Other {
+                name: "pointer_type",
+                children,
+            } => {
+                let node = *children.last()?;
+                let to = self.written(Place { node, ..place });
+                return Some(Type::new(POINTER, vec![to.unwrap_or_else(Type::unknown)]));
+            }
+            Kind::Other {
                 name: "tuple_type",
                 children,
             } => {
@@ -1233,6 +1358,9 @@ impl<'a> Search<'a> {
         }
         // Wherever a `Query<T>` comes from, it holds a `T`.
         let is_own = all.iter().any(|name| self.project.is_own(name));
+        if let Some(name) = all.iter().find_map(|name| std_io::from_prelude(name)) {
+            return (!is_own).then_some(name);
+        }
         let text = |name: &Span| file.tree.text(*name);
         let usual = match &segments[..] {
             [first, function] if std_types::is_usual(text(first), true) => {

@@ -453,6 +453,27 @@ fn a_name_leads_to_its_definition() {
         about_it(&[("src/lib.rs", &code)], tell),
         ["save User Round Empty name  |   User | Round"]
     );
+    // The derive has the name of the enum.
+    let code =
+        "use thiserror::Error; #[derive(Debug, Error)] pub enum Error { #[error(\"a\")] A, B(u8) }
+        use Error::*; fn it(e: Error) { match e { A => 1, B(x) => 2 } }";
+    let cases = |_: FileCx, code: Code| {
+        let arms = code.inside().filter_map(|code| match *code.kind() {
+            Kind::Arm { pattern, .. } => Some(code.at(pattern)),
+            _ => None,
+        });
+        let paths = arms.map(|pattern| match *pattern.kind() {
+            Kind::Pattern {
+                path: Some(path), ..
+            } => pattern.at(path),
+            _ => pattern,
+        });
+        let names = paths
+            .flat_map(Code::definitions)
+            .map(|one| one.name().to_owned());
+        Vec::from_iter(names).join(" ")
+    };
+    assert_eq!(about_it(&[("src/lib.rs", code)], cases), ["A B"]);
 }
 
 #[test]

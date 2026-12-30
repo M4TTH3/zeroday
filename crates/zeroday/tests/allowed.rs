@@ -16,7 +16,13 @@ const PROJECT: &str = "
     pub async fn wait(user: &User) -> Result<(), Error> { load().await?; Ok(()) }";
 
 fn is_allowed(body: &str, by: &'static str) -> bool {
-    let code = format!("{PROJECT} async fn f(user: &User) -> Result<(), Error> {{ {body} }}");
+    is_allowed_with("", body, by)
+}
+
+/// The same with more functions and types.
+fn is_allowed_with(items: &str, body: &str, by: &'static str) -> bool {
+    let code =
+        format!("{PROJECT} {items} async fn f(user: &User) -> Result<(), Error> {{ {body} }}");
     let rule = move |cx: FileCx, out: &mut Findings| {
         let delete = cx.calls("delete")[0];
         out.report(delete, delete.is_allowed_by(by).to_string());
@@ -55,6 +61,19 @@ fn a_bool_has_to_be_true() {
             ("ok(user); delete();", false),
             ("assert!(ok(user)); delete();", true),
             ("ok(user).then(|| delete());", true),
+            ("Some(1).filter(|_| ok(user)).map(|_| delete());", true),
+            (
+                "Some(1).filter(|x| { if x > 1 { return true; } ok(user) }).map(|_| delete());",
+                false,
+            ),
+            (
+                "let x = if a { None } else { Some(ok(user)) }; if x == Some(true) { delete(); }",
+                true,
+            ),
+            (
+                "match (ok(user), a) { (true, true) => return Err(Error), _ => delete() }",
+                false,
+            ),
             ("ok(user).then_some(()).ok_or(Error)?; delete();", true),
             ("delete(); if ok(user) {}", false),
             ("match ok(user) { true => delete(), false => {} }", true),
@@ -312,6 +331,46 @@ fn an_ok_can_have_a_no_in_it() {
             ("if let Some(false) = maybe(user) { delete(); }", false),
             ("if maybe(user).is_some() { delete(); }", false),
             ("if maybe(user) == Some(true) { delete(); }", true),
+            (
+                "match maybe(user) { Some(false) | None => return Err(Error), _ => {} } delete();",
+                true,
+            ),
+            (
+                "match maybe(user) { Some(false) => return Err(Error), _ => {} } delete();",
+                false,
+            ),
+            (
+                "match maybe(user) { Some(true) | None => return Err(Error), _ => {} } delete();",
+                false,
+            ),
+            (
+                "if maybe(user).map_or(false, |yes| yes) { delete(); }",
+                true,
+            ),
+            (
+                "if maybe(user).map_or(false, |yes| !yes) { delete(); }",
+                false,
+            ),
+            (
+                "if maybe(user).map_or(true, |yes| yes) { delete(); }",
+                false,
+            ),
+            (
+                "if maybe(user).map_or_else(|| false, |yes| yes) { delete(); }",
+                true,
+            ),
+            (
+                "if maybe(user).map_or_else(|| true, |yes| yes) { delete(); }",
+                false,
+            ),
+            (
+                "if maybe(user).unwrap_or_else(|| { log(); false }) { delete(); }",
+                true,
+            ),
+            (
+                "if maybe(user).unwrap_or_else(|| { if a { return true; } false }) { delete(); }",
+                false,
+            ),
         ],
     );
     check_all(
@@ -423,8 +482,8 @@ fn a_helper_can_ask() {
             true,
         ),
     ] {
-        let body = format!("{body} }} {helper} fn other() {{");
-        assert_eq!(is_allowed(&body, "crate::may"), expected, "{body}");
+        let found = is_allowed_with(helper, body, "crate::may");
+        assert_eq!(found, expected, "{helper} {body}");
     }
 }
 
@@ -442,8 +501,113 @@ fn a_check_of_a_library_can_give_anything() {
             ("if lib::check(user) { delete(); }", true),
             ("let yes = lib::check(user)?; delete();", false),
             ("let yes = lib::check(user)?; if yes { delete(); }", true),
+            ("let () = lib::check(user)?; delete();", true),
+            (
+                "lib::check(user).await.map_err(|e| log(e))?; delete();",
+                true,
+            ),
+            ("if lib::check(user) == Ok(()) { delete(); }", true),
+            ("if let Ok(()) = lib::check(user) { delete(); }", true),
+            (
+                "if let Err(e) = lib::check(user) { return Err(e); } delete();",
+                true,
+            ),
+            ("lib::check(user).map(|()| delete());", true),
+            (
+                "match lib::check(user) { Ok(_) => delete(), Err(e) => log(e) }",
+                true,
+            ),
+            // It asks for the opposite, or only writes it down.
+            ("if !lib::check(user)? { delete(); }", false),
+            ("if !lib::check((1, 2))? { log(\"no\"); } delete();", false),
+            (
+                "match lib::check(user)? { Decision::Deny => delete(), _ => {} }",
+                false,
+            ),
+            (
+                "if let Ok(yes) = lib::check(user) { log(yes); delete(); }",
+                false,
+            ),
+            ("lib::check(user).map(|yes| delete());", false),
+            ("lib::check(user).map(delete);", false),
+            // With an input, it is the `then` of a future.
+            ("lib::check(user).then(|r| delete());", false),
+            ("lib::check(user).then()?; delete();", false),
         ],
     );
+}
+
+/// An `Ok` is no yes if what is in it can say no.
+#[test]
+fn an_answer_can_have_a_no_in_it() {
+    let gives = |ty: &str, body: &str| {
+        let items = format!(
+            "enum Access {{ Denied, Granted }} struct Session {{ user: User }}
+            fn check(u: &User) -> Result<{ty}, Error> {{ load(u) }}"
+        );
+        is_allowed_with(&items, body, "crate::check")
+    };
+    let looks = "let x = check(user)?; log(x); delete();";
+    for ty in ["()", "Session", "Vec<Session>", "(Session, u8)"] {
+        assert!(gives(ty, looks), "{ty}");
+    }
+    let unsure = [
+        "Access",
+        "Vec<Access>",
+        "Box<Access>",
+        "(Access, u8)",
+        "(bool, String)",
+    ];
+    for ty in unsure.into_iter().chain(["Vec<bool>", "Option<Session>"]) {
+        assert!(!gives(ty, looks), "{ty}");
+    }
+    let asks = "match check(user)? { Access::Denied => delete(), _ => {} }";
+    assert!(!gives("Access", asks));
+}
+
+#[test]
+fn a_result_can_have_another_name() {
+    let own = "type Result<T, E = Error> = std::result::Result<T, E>;";
+    for items in ["use anyhow::Result;", own] {
+        let items = format!("{items} fn h(u: &User) -> Result<bool> {{ load(u) }}");
+        for (body, expected) in [
+            ("if h(user)? { delete(); }", true),
+            ("h(user)?; delete();", false),
+            ("if !h(user)? { log(); } delete();", false),
+            ("if !h(user)? { delete(); }", false),
+        ] {
+            let found = is_allowed_with(&items, body, "crate::h");
+            assert_eq!(found, expected, "{items} {body}");
+        }
+    }
+}
+
+/// All functions that a call can go to have to ask, and each way out of them.
+#[test]
+fn every_function_and_build_has_to_ask() {
+    let auth = "trait Auth { fn may(&self, u: &User) -> bool; } struct A; struct B;
+        impl Auth for A { fn may(&self, u: &User) -> bool { ok(u) } }";
+    let other = |attribute: &str, gives: &str| {
+        format!(
+            "{auth} {attribute} impl Auth for B {{ fn may(&self, u: &User) -> bool {{ {gives} }} }}"
+        )
+    };
+    let ask = "let auth: &dyn Auth = make(); if auth.may(user) { delete(); }";
+    let builds = |windows: &str| {
+        let unix = "#[cfg(unix)] { ok(u) }";
+        format!("fn h(u: &User) -> bool {{ #[cfg(windows)] {{ {windows} }} {unix} }}")
+    };
+    for (items, body, expected) in [
+        (other("", "ok(u)"), ask, true),
+        (other("", "true"), ask, false),
+        // A test can have one that always says yes.
+        (other("#[cfg(test)]", "true"), ask, true),
+        (builds("ok(u)"), "if h(user) { delete(); }", true),
+        (builds("true"), "if h(user) { delete(); }", false),
+    ] {
+        let found = is_allowed_with(&items, body, "crate::ok");
+        assert_eq!(found, expected, "{items} {body}");
+    }
 }
 
 /// For more than a name, such as a field or one of several checks.

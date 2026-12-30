@@ -33,6 +33,7 @@ mod passing_macros;
 mod project;
 mod reach;
 mod same;
+mod std_io;
 mod std_methods;
 mod std_names;
 mod std_types;

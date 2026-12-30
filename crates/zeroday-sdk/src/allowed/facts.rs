@@ -2,26 +2,31 @@
 
 use zeroday_ast::VariableId;
 
-use super::proof::{Goal, Needs, Says};
+use super::goal::{Goal, Needs, Says};
 use crate::order::Condition;
 use crate::{Code, Kind};
 
 /// What the conditions of some code say. Each fact is a goal: if the value says this only after
 /// a check, the code only runs after it too.
 pub(super) fn before(code: Code) -> Vec<Goal> {
-    let conditions = code.conditions();
+    let conditions: Vec<Condition> = code
+        .conditions()
+        .into_iter()
+        .flat_map(each_option)
+        .collect();
     let mut facts: Vec<Goal> = conditions.iter().copied().flat_map(facts_of).collect();
-    // After `Ok(false) => return`, an answer that went well is `Ok(true)`.
+    // After `Ok(false) => return`, an answer that went well is `Ok(true)`. With one more `Ok`
+    // around it, it could also be `Ok(Err(..))`.
     let refused = conditions.iter().filter(|one| !one.is);
     facts.extend(refused.filter_map(|one| {
-        let (says, _) = pattern_says(one.code)?;
+        let (says, _) = Says::of_pattern(one.code)?;
         let is_good = conditions.iter().any(|other| {
             other.about == one.about
                 && other.code != one.code
                 && !other.is
                 && is_any_error(other.code)
         });
-        let says = says.opposite().filter(|says| says.is_good() && is_good)?;
+        let says = says.opposite().filter(|says| says.good == 1 && is_good)?;
         Some(Goal::Value(one.about, says))
     }));
     facts
@@ -32,6 +37,19 @@ pub(super) fn for_a_test<'a>(test: Code<'a>, is: bool) -> Vec<Goal<'a>> {
     let conditions = test.conditions_if(is).into_iter();
     let conditions = conditions.filter(|one| one.code != test);
     conditions.flat_map(facts_of).collect()
+}
+
+/// If `Some(false) | None` does not fit, then none of the two does.
+fn each_option(condition: Condition) -> Vec<Condition> {
+    match condition.code.kind() {
+        Kind::AnyOf { options } if !condition.is => {
+            let options = options.iter().map(|&option| condition.code.at(option));
+            options
+                .map(|code| Condition { code, ..condition })
+                .collect()
+        }
+        _ => vec![condition],
+    }
 }
 
 fn facts_of(condition: Condition) -> Vec<Goal> {
@@ -64,39 +82,15 @@ fn facts_of(condition: Condition) -> Vec<Goal> {
 /// What is known about a value if a pattern fits, or if it does not.
 fn fact<'a>(pattern: Code<'a>, value: Code<'a>, fits: bool) -> Option<Goal<'a>> {
     let says = match fits {
-        true => pattern_says(pattern)?.0,
+        true => Says::of_pattern(pattern)?.0,
         false if is_any_error(pattern) => Says::GOOD,
         // If it is not `Ok(false)`, it can still be an `Err`.
         false => {
-            let (says, _) = pattern_says(pattern)?;
+            let (says, _) = Says::of_pattern(pattern)?;
             says.opposite().filter(|says| !says.is_good())?
         }
     };
     Some(Goal::Value(value, says))
-}
-
-/// What a value is if this pattern fits, and the part inside of each `Ok(..)`. `None` if it does
-/// not say anything, or something bad.
-fn pattern_says(pattern: Code) -> Option<(Says, Code)> {
-    let mut good = 0;
-    let mut at = pattern;
-    while let (Some(true), Kind::Pattern { parts, .. }) = (at.is_for_good(), at.kind()) {
-        good += 1;
-        match parts[..] {
-            [part] => at = at.at(part),
-            _ => break,
-        }
-    }
-    let inside = match at.text() {
-        "true" => Says::is(true),
-        "false" => Says::is(false),
-        _ if at.is_for_good() == Some(false) || good == 0 => return None,
-        _ => {
-            let says = (1..good).fold(Says::GOOD, |says, _| says.in_good());
-            return Some((says, at));
-        }
-    };
-    Some(((0..good).fold(inside, |says, _| says.in_good()), at))
 }
 
 /// Whether a pattern fits every bad answer, such as `Err(_)` and `None`.
@@ -170,10 +164,12 @@ fn made_from(created: Code, says: Says) -> Option<Goal> {
 /// The `x` in `x.map(|y| ..)`, where `y` is what is in the `Ok(..)`.
 fn gives_what_is_inside(closure: Code) -> Option<Code> {
     let call = closure.parent()?;
-    let is_inside = matches!(
-        call.name(),
-        "and_then" | "filter" | "inspect" | "is_ok_and" | "is_some_and" | "map"
-    );
+    let is_inside = match call.name() {
+        "and_then" | "filter" | "inspect" | "is_ok_and" | "is_some_and" | "map" => true,
+        // The first one is for an `Err`.
+        "map_or" | "map_or_else" => call.args().last() == Some(&closure),
+        _ => false,
+    };
     call.receiver().filter(|_| is_inside)
 }
 

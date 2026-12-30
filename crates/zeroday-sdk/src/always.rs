@@ -96,11 +96,13 @@ impl<'a> Code<'a> {
                     target: pattern, ..
                 } => {
                     let name = self.at(pattern);
-                    let is_unused =
-                        || name.text().starts_with('_') && name.variable_uses().is_empty();
                     return match name.text() {
                         "_" => is_sure || is_result(at) != Some(false),
-                        _ => is_unused() && (is_sure || is_result(at) == Some(true)),
+                        _ => {
+                            let is_unused = matches!(name.kind(), Kind::Binding { .. })
+                                && name.variable_uses().is_empty();
+                            is_unused && (is_sure || is_result(at) == Some(true))
+                        }
                     };
                 }
                 _ => return false,

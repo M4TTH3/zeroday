@@ -1,6 +1,6 @@
 //! Checks which functions of the project a call can go to.
 
-use zeroday_ast::{Certainty, Kind, NodeId, Place, Project};
+use zeroday_ast::{Certainty, Kind, NodeId, Package, Place, Project};
 
 fn project(files: &[(&str, &str)]) -> Project {
     let read =
@@ -491,4 +491,181 @@ fn the_only_method_of_an_own_type_is_sure() {
     ] {
         check(&format!("{own} {more}"), "build", expected);
     }
+}
+
+/// Nobody can say what `StatusCode::OK` is, but it is none of our types.
+#[test]
+fn a_value_of_a_library_has_no_methods_of_our_types() {
+    let own = "use axum::{http::{header, StatusCode}, response::IntoResponse}; use other::{Client, Shared};
+        use db::Pool;
+        struct Fault; impl IntoResponse for Fault { fn into_response(self) {} }
+        struct Mine; impl Mine { fn save(&self) {} fn load() -> Mine { Mine } const EMPTY: Mine = Mine; }
+        trait Close { fn close(&self) {} } impl Close for Mine {}
+        trait Tell { fn tell(&self); } impl<T> Tell for T { fn tell(&self) {} }
+        trait Log { fn log(&self); fn note(&self) {} } impl Log for StatusCode { fn log(&self) {} }
+        type Db = Pool<u8>; trait Users { fn find(&self) {} } impl Users for Db {}";
+    let answer = &["maybe Fault::into_response"][..];
+    let save = &["maybe Mine::save"][..];
+    for (code, name, expected) in [
+        (
+            "fn f() { StatusCode::OK.into_response(); }",
+            "into_response",
+            &[][..],
+        ),
+        (
+            "fn f() { axum::http::StatusCode::OK.into_response(); }",
+            "into_response",
+            &[],
+        ),
+        (
+            "fn f() { let code = StatusCode::OK; code.into_response(); }",
+            "into_response",
+            &[],
+        ),
+        (
+            "fn f(a: bool) { let code = if a { StatusCode::OK } else { StatusCode::GONE };
+            code.into_response(); }",
+            "into_response",
+            &[],
+        ),
+        (
+            "fn f() { header::ACCEPT.into_response(); }",
+            "into_response",
+            &[],
+        ),
+        ("fn f() { (&StatusCode::OK).save(); }", "save", &[]),
+        ("fn f() { Client::new().save(); }", "save", &[]),
+        ("fn f() { Client::local().save(); }", "save", &[]),
+        (
+            "fn f(to: &str) { Client::open(to, 1_u8).save(); }",
+            "save",
+            &[],
+        ),
+        ("fn f(to: &str) { Client::open(to)?.save(); }", "save", &[]),
+        (
+            "fn f(to: &str) { Client::open(to).unwrap().save(); }",
+            "save",
+            &[],
+        ),
+        ("fn f() { Client::local().close(); }", "close", &[]),
+        // Those that the project gives to types of others.
+        (
+            "fn f() { StatusCode::OK.tell(); }",
+            "tell",
+            &["maybe <T>::tell"],
+        ),
+        (
+            "fn f() { Client::local().tell(); }",
+            "tell",
+            &["maybe <T>::tell"],
+        ),
+        (
+            "fn f() { StatusCode::OK.log(); }",
+            "log",
+            &["maybe axum::http::StatusCode::log"],
+        ),
+        (
+            "fn f() { StatusCode::OK.note(); }",
+            "note",
+            &["maybe Log::note"],
+        ),
+        (
+            "fn f() { Pool::local().find(); }",
+            "find",
+            &["maybe Users::find"],
+        ),
+        // These can give one of our types.
+        ("fn f(a: &str) { other::from_str(a).save(); }", "save", save),
+        (
+            "fn f(a: &str) { other::from_str(a)?.save(); }",
+            "save",
+            save,
+        ),
+        ("fn f() { Shared::with(Mine).save(); }", "save", save),
+        ("fn f() { Shared::with(make()).save(); }", "save", save),
+        ("fn f() { Shared::with(|| Mine).save(); }", "save", save),
+        ("fn f() { Shared::<Mine>::local().save(); }", "save", save),
+        ("fn f() { Shared::local::<Mine>().save(); }", "save", save),
+        ("fn f() { Shared::<Mine>::EMPTY.save(); }", "save", save),
+        ("fn f() { Client::local().get().save(); }", "save", save),
+        // Nobody says where these are from.
+        ("use other::*; fn f() { Thing::OK.save(); }", "save", save),
+        (
+            "fn f() { Thing::OK.into_response(); }",
+            "into_response",
+            answer,
+        ),
+        ("fn f<T: Load>() { T::EMPTY.save(); }", "save", save),
+        // And these are ours.
+        (
+            "fn f() { Mine::load().save(); }",
+            "save",
+            &["sure Mine::save"],
+        ),
+        (
+            "fn f() { Mine::EMPTY.save(); }",
+            "save",
+            &["sure Mine::save"],
+        ),
+    ] {
+        check(&format!("{own} {code}"), name, expected);
+    }
+    // Another package of the project is no library, also if we do not see where it has this from.
+    let library = "pub struct Page; impl Page { pub fn save(&self) {} } make_pages!();";
+    let app = "use shop::Page; fn f() { Page::START.save(); }";
+    for (package, count) in [("shop", 1), ("other", 0)] {
+        let files = [("shop/src/lib.rs", library), ("app/src/lib.rs", app)];
+        let read =
+            |(path, code): (&str, &str)| (path.to_owned(), zeroday_rust::read(code.to_owned()));
+        let packages = [("shop", package), ("app", "app")].map(|(folder, name)| Package {
+            folder: folder.to_owned(),
+            name: name.to_owned(),
+            published_as: name.to_owned(),
+            dependencies: ["shop".to_owned()].into(),
+            ..Package::default()
+        });
+        let project = Project::new(files.map(read).into(), packages.into());
+        let call = last_call(&project, "save");
+        let targets = project.calls().targets_of_call(&project, call);
+        assert_eq!(targets.functions.len(), count, "{package}");
+    }
+}
+
+/// The `finish` of `f.debug_struct(..)` is not one of yours.
+#[test]
+fn what_formats_never_goes_to_the_project() {
+    let code = |body: &str| {
+        format!(
+            "use std::fmt; struct Writer; impl Writer {{ fn finish(self) {{}} fn field(&self) {{}} }}
+            impl fmt::Debug for Writer {{ fn f(&self, f: &mut fmt::Formatter) -> fmt::Result {{ {body} }} }}"
+        )
+    };
+    for body in [
+        "let mut f = f.debug_struct(\"Writer\"); f.field(\"a\", 1); f.finish()",
+        "f.debug_struct(\"Writer\").field(\"a\", 1).finish()",
+        "f.debug_list().entries(self.all).finish()",
+    ] {
+        check(&code(body), "finish", &[]);
+    }
+    check(&code("self.finish()"), "finish", &["sure Writer::finish"]);
+    check(
+        &code("make().finish()"),
+        "finish",
+        &["maybe Writer::finish"],
+    );
+}
+
+/// A `*const T` has methods of its own, and none of the `T`.
+#[test]
+fn a_pointer_never_goes_to_the_project() {
+    let code = |body: &str| {
+        format!(
+            "struct Db; impl Db {{ fn add(&self, n: usize) {{}} }}
+            fn f(db: &Db, at: *const Db) {{ {body} }}"
+        )
+    };
+    check(&code("at.add(1)"), "add", &[]);
+    check(&code("(db as *const Db).add(1)"), "add", &[]);
+    check(&code("(*at).add(1)"), "add", &["sure Db::add"]);
+    check(&code("db.add(1)"), "add", &["sure Db::add"]);
 }

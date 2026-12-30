@@ -68,3 +68,39 @@ fn a_route_says_how_much_is_a_guess() {
         );
     }
 }
+
+/// Most web servers have one type for errors, with an `into_response` that says what went wrong.
+/// The answer of `StatusCode::OK` has nothing to do with it.
+#[test]
+fn an_answer_of_a_library_is_none_of_our_errors() {
+    let own = "use axum::{http::StatusCode, response::{IntoResponse, Response}};
+        enum Fault { Db, Other } impl IntoResponse for Fault {
+            fn into_response(self) -> Response { (StatusCode::CONFLICT, read()).into_response() } }";
+    let with = |value: &str| format!("{own} fn f(x: X) {{ show({value}.into_response()); }}");
+    routes(&with("StatusCode::OK"), &[]);
+    let found = |value: &str, guesses| {
+        let answer = "(StatusCode::CONFLICT, read()).into_response()";
+        let sink = format!("show({value}.into_response())");
+        routes(&with(value), &[("read()", answer, &sink, guesses)]);
+    };
+    found("Fault::Db", 1);
+    found("x.fault", 2);
+}
+
+/// Slow code often runs on another thread. The good value is still only in the `Ok`.
+#[test]
+fn a_good_value_is_not_in_the_error_of_a_task() {
+    let own = "use tokio::task::spawn_blocking;
+        enum Fault { Client { reason: String }, Server }
+        fn work() -> Result<String, Fault> { serde_json::to_string(&read()).map_err(|_| Fault::Server) }";
+    let with = |good: &str, bad: &str| {
+        format!(
+            "{own} async fn f() {{
+                match spawn_blocking(move || work()).await.map_err(|_| Fault::Server).flatten() {{
+                    Ok(text) => {good}, Err(Fault::Client {{ reason }}) => {bad}, Err(_) => {{}} }} }}"
+        )
+    };
+    routes(&with("{}", "show(reason)"), &[]);
+    let found = check(Routes).file("src/lib.rs", &with("show(text)", "{}"));
+    assert_eq!(found.run().len(), 1);
+}

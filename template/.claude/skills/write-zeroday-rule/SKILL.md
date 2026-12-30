@@ -35,6 +35,7 @@ To find code, with `cx` from `check_file` or `check_project`:
 | Every function, type, macro or comment | `cx.functions()`, `cx.types()`, `cx.macros("println")`, `cx.comments()` |
 | Anything else | `cx.find(..)` with `code.kind()` |
 | A function or type of your own by its name | `cx.definitions_of("crate::db::save")`, or `cx.has_name(..)` to only see if it exists |
+| Every `impl` of a trait | `cx.impls_of("crate::jobs::Job")` in `check_project`. `block.target()` is the type it is for, and `block.interface()` the trait |
 | Text in any kind of file | `cx.find_text("migrations/*.sql", "DROP TABLE")` |
 
 To ask about a piece of code:
@@ -194,7 +195,17 @@ out.report(call, "unwrap can crash while serving a request").dismiss_if_yes(
 );
 ```
 
-The model sees `matched`, which is the reported code, and `function`, which is the function around it with the constants it uses. With `report_route`, `steps` lists every step on the way, one line each. `function` then has the last three functions of a route from `taint`, or every function that a route of calls goes through, and `entry` is the call that leads into the function with `matched`, or towards it. The model cannot dismiss the issue if data can also get there through other functions. If the answer depends on another function, macro or type of the project, the model gets its code as `called` and answers again. That takes four requests at most, stops once the answers make it `open`, and the strictest answer counts. If that code cannot be shown, the issue is `untriaged`, or `open` if the answers say so, and `helpers` says why under `missing`. Comments are left out. For text from `find_text` or `comments` it sees `nearby`, the 20 lines above and below, instead of `function`. It sees at most 48,000 characters at first, and gets fewer functions if they do not fit. If even the function with `matched` is too long, nothing is sent, and the issue stays `untriaged`.
+What the model sees:
+
+| Name | What it is |
+|---|---|
+| `matched` | The reported code |
+| `function` | The function around it, with the constants it uses. For a route from `taint`, its last three functions. For a route of calls, every function on the way |
+| `steps`, `entry` | With `report_route`: every step on the way, and the call that leads to `matched` |
+| `called` | The code of another function, macro or type, if the model asks for it |
+| `nearby` | The 20 lines above and below, instead of `function`, for `find_text` and `comments` |
+
+It sees no comments. If something does not fit or cannot be shown, the issue is not dismissed. `docs/results.md` in the zeroday repo has the details.
 
 For a route from `taint`, zeroday also asks on its own whether the route is wrong. If the model says so, or if the route has more than 50 steps, the issue is `unlikely`. That does not depend on your question, and it also happens while the rule is on trial. `docs/rules.md` in the zeroday repo says how to change these limits.
 

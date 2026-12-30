@@ -553,7 +553,7 @@ impl Wanted<'_> {
             (Kind::Macro { path, .. }, _)
                 if macro_name(self.project, self.file, *path).is_some() =>
             {
-                let shown = shown::in_macro(tree, args).into_iter();
+                let shown = tree.shown_in_macro(args).into_iter();
                 shown.map(|(number, how)| (args[number], how)).collect()
             }
             (Kind::MethodCall { method, .. }, Some(receiver))

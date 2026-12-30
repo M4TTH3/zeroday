@@ -158,7 +158,8 @@ impl<'a> Code<'a> {
     /// The functions of this project that a call goes to. Empty if we do not
     /// know, or if it is in a library. A function that is only named, as in
     /// `list.map(f)`, counts as called. An operator such as `a + b` goes to the `add` of your own
-    /// `impl Add`.
+    /// `impl Add`, and `x.into()` and `x?` go to a `from`. [`Walk`](crate::Walk) has a list of
+    /// these.
     ///
     /// [`Code::sure_callers`] is the other way around, and
     /// [`Code::possible_targets`] also has those that are not sure.
@@ -170,7 +171,7 @@ impl<'a> Code<'a> {
         let project = self.project();
         let places = project
             .calls()
-            .sure_targets(project, self.place)
+            .all_sure_targets(project, self.place)
             .into_iter();
         places.map(|place| Code { place, ..self }).collect()
     }
@@ -221,8 +222,8 @@ impl<'a> Code<'a> {
     }
 
     /// Every function of the project with a body that a call can go to. The one in a trait has
-    /// none, if each type has its own. `None` if we do not know them all, or can only go by the
-    /// name of a method.
+    /// none, if each type has its own. Those in tests only count for calls in tests. `None` if we
+    /// do not know them all, or can only go by the name of a method.
     pub(crate) fn possible_bodies(self) -> Option<Vec<Code<'a>>> {
         let targets = self.all_targets()?;
         let is_guess = targets.certainty == Certainty::SameName && !targets.functions.is_empty();
@@ -230,12 +231,11 @@ impl<'a> Code<'a> {
             return None;
         }
         let functions = targets.functions.into_iter();
-        let functions = functions.map(|place| Code { place, ..self });
-        Some(
-            functions
-                .filter(|function| function.body().is_some())
-                .collect(),
-        )
+        let mut functions: Vec<Code> = functions.map(|place| Code { place, ..self }).collect();
+        let is_in_test = self.is_test();
+        functions
+            .retain(|function| function.body().is_some() && (is_in_test || !function.is_test()));
+        Some(functions)
     }
 
     /// Each input of a function or closure, with what this call gives for it. It counts `self`,

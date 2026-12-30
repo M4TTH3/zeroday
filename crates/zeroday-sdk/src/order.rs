@@ -276,9 +276,11 @@ impl<'a> Code<'a> {
         self.created_by().is_some_and(is_same).then_some(value)
     }
 
-    /// Where the function can end after this, without a `wanted` in between. For a function or
-    /// closure, it starts at the top of it. This finds what somebody forgot on one of the ways
-    /// out.
+    /// Where the function can end after this, without a `wanted` in between. This finds what
+    /// somebody forgot on one of the ways out. For a function, a closure or its whole body, it
+    /// starts at the top.
+    ///
+    /// Empty for code that never gets to its end, such as `return x` or `{ save(); return; }`.
     ///
     /// After `make()`, that also is the `return` in `if let Err(e) = make() { return; }`. If you
     /// only want the ways where it went well, ask the name that got the value, such as the `a` in
@@ -295,7 +297,39 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn exits_without(self, wanted: impl Fn(Code<'a>) -> bool) -> Vec<Exit<'a>> {
-        self.after(&wanted).1
+        let is_block = matches!(self.kind(), Kind::Block { .. });
+        let function = self
+            .parent()
+            .filter(|around| is_block && Order::is_root(around.kind()));
+        let mut exits = function.unwrap_or(self).after(&wanted).1;
+        if function.is_none() {
+            exits.extend(self.exits_with_its_value());
+            exits.sort_by_key(|exit| exit.code.end_in_text());
+        }
+        exits
+    }
+
+    /// Where the function ends because this gives its last value, such as each arm of a `match`
+    /// at the end. The value is a part of this, so nothing comes after it.
+    fn exits_with_its_value(self) -> Vec<Exit<'a>> {
+        let values = self.source().tree.last_values(self.place.node);
+        let is_itself = values == [self.place.node] || Order::is_root(self.kind());
+        let Some((_, root)) = self.order().filter(|_| !is_itself) else {
+            return Vec::new();
+        };
+        let values: HashSet<NodeId> = values.into_iter().collect();
+        let mut exits = self.at(root).after(&|_| false).1;
+        exits.retain(|exit| {
+            // An arm with `return x` or `x?` does not get to the end of the `match`.
+            let is_at_the_end = match exit.kind {
+                ExitKind::End => true,
+                ExitKind::Return => !matches!(exit.code.kind(), Kind::Return { .. }),
+                ExitKind::Error => matches!(exit.code.kind(), Kind::Call { .. }),
+                _ => false,
+            };
+            is_at_the_end && values.contains(&exit.code.place.node)
+        });
+        exits
     }
 
     /// Whether this waits for something, so that others can run until it goes on. That is an

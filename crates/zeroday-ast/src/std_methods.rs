@@ -81,6 +81,13 @@ const TYPES: &[(&str, &str)] = &[
         "f32 f64 i128 i16 i32 i64 i8 isize u128 u16 u32 u64 u8 usize",
         OF_NUMBERS,
     ),
+    (
+        "(pointer)",
+        "add byte_add byte_sub cast cast_const cast_mut copy_from copy_from_nonoverlapping \
+         copy_to copy_to_nonoverlapping is_null offset offset_from read read_unaligned \
+         read_volatile sub wrapping_add wrapping_offset wrapping_sub write write_bytes \
+         write_unaligned write_volatile",
+    ),
     ("bool", "then then_some"),
     (
         "char",
@@ -158,6 +165,15 @@ const TYPES: &[(&str, &str)] = &[
         "Command",
         "arg args current_dir env env_clear env_remove envs exec get_args get_program \
          kill_on_drop output spawn status stderr stdin stdout",
+    ),
+    (
+        "DebugList DebugMap DebugSet DebugStruct DebugTuple",
+        "entries entry field finish finish_non_exhaustive key value",
+    ),
+    (
+        "Formatter",
+        "alternate debug_list debug_map debug_set debug_struct debug_tuple fill pad \
+         pad_integral precision sign_minus sign_plus width write_fmt write_str",
     ),
     ("Child", "id kill start_kill try_wait wait wait_with_output"),
     (

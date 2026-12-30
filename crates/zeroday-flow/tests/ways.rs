@@ -601,7 +601,7 @@ fn a_name_can_be_in_two_patterns() {
     all_are_found(&[
         &code("E::Full(p.name)", both),
         &code("E::Named { inner: p.name, id: x() }", both),
-        "f { if let Ok(v) | Err(v) = list.binary_search(&p.name) { sqlx::query(&v); } }",
+        "f { if let Ok(v) | Err(v) = convert(&p.name) { sqlx::query(&v); } }",
     ]);
     none_are_found(&[
         &code("E::Named { inner: x(), id: p.name }", both),
@@ -676,4 +676,37 @@ fn every_sink_has_a_route_before_one_has_all() {
     assert_eq!((ends.len(), outcome.routes.len()), (60, 1_000));
     // The manifest says that something was left out.
     assert_eq!(outcome.skipped.len(), 1);
+}
+
+/// Where something is in a list is not what the list has, and `limit` gives what `take` got.
+#[test]
+fn a_place_in_a_list_and_a_limit() {
+    let taint = Taint::new().source(call("one")).sink(call("sink"));
+    let found = |code: &str| {
+        let start = "use std::io::{self, Read}; struct Db; struct Part;
+            impl Db { fn take(self, n: u64) -> Part { Part } fn binary_search(&self, n: &u64) -> u64 { *n } }
+            impl Part { fn limit(&self) -> u64 { 5 } }";
+        let code = format!("{start} fn f(mut r: impl Read, buf: &mut [u8], db: Db) {{ {code} }}");
+        look(&taint, &code).routes.len()
+    };
+    for code in [
+        "let all = [one()]; sink(all.partition_point(|n| *n < 4));",
+        "let all = [one()]; sink(all.binary_search(&4).unwrap());",
+        "let all = [one()]; sink(all.binary_search_by(|n| n.cmp(&4)).unwrap_or(0));",
+        "let all = [one()]; if let Err(at) = all.binary_search_by_key(&4, |n| *n) { sink(at); }",
+        "let all = [one()]; sink(all.iter().rposition(|n| *n == 4).unwrap());",
+        "let mut part = r.take(one()); sink(part.read(buf).unwrap());",
+        "sink(db.take(one()).limit());",
+    ] {
+        assert_eq!(found(code), 0, "{code}");
+    }
+    for code in [
+        "let all = [one()]; sink(all[all.partition_point(|n| *n < 4)]);",
+        "sink(db.binary_search(&one()));",
+        "sink(io::repeat(0).take(one()).limit());",
+        "let part = r.take(one()); sink(part.limit());",
+        "let n = one(); let part = r.by_ref().take(n); sink(part.limit() as usize);",
+    ] {
+        assert_eq!(found(code), 1, "{code}");
+    }
 }

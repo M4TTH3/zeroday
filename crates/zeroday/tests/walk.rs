@@ -130,6 +130,63 @@ fn a_walk_goes_through_all_kinds_of_calls() {
     }
 }
 
+/// Each `impl` has the only way to `end`, and nothing in `f` has its name.
+#[test]
+fn a_walk_goes_through_calls_without_a_name() {
+    let start = "use std::fmt::{self, Display, Formatter}; use std::str::FromStr; struct Id(u8); struct Bad;";
+    let from = "impl From<u8> for Id { fn from(x: u8) -> Id { end(); Id(x) } }";
+    let show = "impl Display for Id { fn fmt(&self, f: &mut Formatter) -> fmt::Result { end() } }";
+    let bad = "impl From<Id> for Bad { fn from(x: Id) -> Bad { end(); Bad } }";
+    for (own, code, expected) in [
+        (from, "fn f(x: u8) -> Id { x.into() }", "x.into() > end()"),
+        (
+            "impl FromStr for Id { type Err = Bad; fn from_str(x: &str) -> Result<Id, Bad> { end() } }",
+            "fn f(x: &str) { g(x) } fn g(x: &str) { x.parse::<Id>(); }",
+            "g(x) > x.parse::<Id>() > end()",
+        ),
+        (
+            show,
+            "fn f(x: Id) { x.to_string(); }",
+            "x.to_string() > end()",
+        ),
+        (
+            show,
+            "fn f(x: Id) { info!(\"{x}\"); }",
+            "info!(\"{x}\") > end()",
+        ),
+        (
+            bad,
+            "fn f(x: Result<u8, Id>) -> Result<u8, Bad> { x? }",
+            "x? > end()",
+        ),
+        (
+            "impl PartialEq for Id { fn eq(&self, other: &Id) -> bool { end() } }",
+            "fn f(x: Id, y: Id) { if x == y {} }",
+            "x == y > end()",
+        ),
+        (
+            "impl Default for Id { fn default() -> Id { end() } } #[derive(Default)] struct Page { id: Id }",
+            "fn f() { Page::default(); }",
+            "Page::default() > end()",
+        ),
+        // The types do not say it, or nobody can see it.
+        (from, "fn f(x: u8) { let y = x.into(); }", ""),
+        (show, "fn f(x: Id) { g(x); }", ""),
+        (bad, "fn f() -> Result<u8, Bad> { make()? }", ""),
+        (
+            "impl Drop for Id { fn drop(&mut self) { end() } }",
+            "fn f(x: Id) {}",
+            "",
+        ),
+    ] {
+        assert_eq!(
+            ways(&format!("{start} {own} {code}")).join(", "),
+            expected,
+            "{code}"
+        );
+    }
+}
+
 #[test]
 fn a_walk_goes_through_traits() {
     let types = "trait Read { fn read(&self); } trait Store: Read { fn save(&self); fn all(&self) { end(3); } }
@@ -727,5 +784,42 @@ fn a_scan_says_if_a_walk_misses_calls() {
         (by_trait, Certainty::Sure, 0),
     ] {
         assert_eq!(problems(code, least), expected, "{code} {least:?}");
+    }
+}
+
+/// A rule can stop where nothing is forgotten, and is then also asked about blocks.
+#[test]
+fn a_walk_can_stop_at_code_that_is_always_followed_by_something() {
+    let own = "fn change() {} fn done() {} fn audit() {} fn away() { change(); }";
+    for (code, count) in [
+        ("fn f() { change(); done() }", 1),
+        ("fn f() { change(); done(); }", 1),
+        ("fn f() { away(); done() }", 1),
+        (
+            "fn f(x: bool) { if x { change(); done() } else { done() } }",
+            1,
+        ),
+        (
+            "fn f(x: u8) { match x { 1 => { away(); audit() } _ => change() } }",
+            1,
+        ),
+        ("fn f() { change(); audit(); }", 0),
+        ("fn f() { away(); audit(); done() }", 0),
+        (
+            "fn f(x: bool) { if x { change(); audit() } else { done() } }",
+            0,
+        ),
+    ] {
+        let found = lines(&format!("{own} {code}"), |cx| {
+            let is_audited = |code: Code| {
+                let exits = code.exits_without(|other| other.is_call_to("audit"));
+                exits.is_empty()
+            };
+            let walk = cx.walk().stop_at(is_audited);
+            let changes = walk.down_to(|code| code.is_call_to("change") && !is_audited(code));
+            let ways = changes.from(function(cx, "f"));
+            ways.iter().map(shown).collect()
+        });
+        assert_eq!(found.len(), count, "{code} {found:?}");
     }
 }

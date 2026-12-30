@@ -46,6 +46,35 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// The type that an `impl` is for, such as `Mail` for `impl Job for Mail` and `impl Mail`.
+    /// In a method, [`Code::self_type`] is the same.
+    ///
+    /// It is the name in the `impl`, and [`Code::definitions`] of that is the `struct`.
+    pub fn target(self) -> Option<Code<'a>> {
+        match self.kind() {
+            Kind::Impl { target, .. } => Some(self.at(*target)),
+            _ => None,
+        }
+    }
+
+    /// The trait of an `impl`, such as `Job` for `impl Job for Mail`. `None` for an `impl Mail`.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind};
+    ///
+    /// /// The trait that a method is from, if the type has it from one.
+    /// fn trait_of(method: Code) -> Option<Code> {
+    ///     let mut around = method.around();
+    ///     around.find(|code| matches!(code.kind(), Kind::Impl { .. }))?.interface()
+    /// }
+    /// ```
+    pub fn interface(self) -> Option<Code<'a>> {
+        match self.kind() {
+            Kind::Impl { interface, .. } => interface.map(|interface| self.at(interface)),
+            _ => None,
+        }
+    }
+
     /// What is on the right side of a `let`, a constant or an assignment, or after the name in
     /// `Point { x: 1 }` and `#[path = "a.rs"]`.
     pub fn value(self) -> Option<Code<'a>> {

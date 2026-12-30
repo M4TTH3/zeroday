@@ -1,16 +1,20 @@
 //! Whether some code only runs if a check said yes.
 
 mod facts;
+mod goal;
 mod proof;
+mod yes;
 
 use std::collections::HashSet;
 
-use zeroday_ast::{ExitKind, Place};
+use zeroday_ast::Place;
 
 use crate::always::functions_leading_to;
-use crate::{Code, Kind, ProjectCx, RuleRun};
+use crate::{Code, ProjectCx, RuleRun};
 
-use proof::{Goal, Says, is_proven};
+use goal::{Goal, Says};
+use proof::is_proven;
+use yes::yes_of;
 
 impl<'a> Code<'a> {
     /// Whether this only runs after a call with this name said yes. The code has to look at the
@@ -50,7 +54,10 @@ impl<'a> Code<'a> {
     /// ```
     ///
     /// It says no if it does not know. That is also so for `let x = lib::check(user)?` if nobody
-    /// knows the type of `x`, as it could be a `false`.
+    /// knows the type of `x`, or if there is an enum or a `bool` in it. It could be a `false`, or a
+    /// `Denied`. But it does not look into the fields of a struct, or into types of a library. So
+    /// `let verdict = check(user)?` is a yes for a `Result<Verdict, Error>`, also if it has a field
+    /// `allowed`.
     ///
     /// This does not compare what the check was asked about, so `may_delete(other)` counts too.
     /// For the owner of something, see [`ProjectCx::compared_with`]. To only see whether a call
@@ -133,44 +140,24 @@ pub(crate) struct Helpers {
 
 impl Helpers {
     fn find<'a>(run: &'a RuleRun<'a>, is_check: &dyn Fn(Code<'a>) -> bool) -> Self {
+        let is_only_so = |function: Code<'a>, says: Says, helpers: &Helpers| {
+            is_proven(Goal::Gives(function, says), is_check, helpers)
+        };
         let mut helpers = Helpers::default();
         // A function comes after those that it calls, so we already know about them.
         for function in functions_leading_to(run, is_check) {
-            let Some(yes) = Says::yes_of(function) else {
+            let Some(yes) = yes_of(function) else {
                 continue;
             };
-            if says_only_after(function, yes, is_check, &helpers) {
+            if is_only_so(function, yes, &helpers) {
                 helpers.yes.insert(function.place);
             }
             if let Some(no) = yes.opposite()
-                && says_only_after(function, no, is_check, &helpers)
+                && is_only_so(function, no, &helpers)
             {
                 helpers.no.insert(function.place);
             }
         }
         helpers
     }
-}
-
-/// Whether a function only gives such an answer if a check said yes.
-fn says_only_after<'a>(
-    function: Code<'a>,
-    says: Says,
-    is_check: &dyn Fn(Code<'a>) -> bool,
-    helpers: &Helpers,
-) -> bool {
-    let exits = function.exits_without(|_| false);
-    exits.into_iter().all(|exit| match exit.kind {
-        ExitKind::Panic => true,
-        // This gives an `Err` or a `None`.
-        ExitKind::Error => says.is_good(),
-        ExitKind::End | ExitKind::Return => {
-            let value = match *exit.code.kind() {
-                Kind::Return { value } => value.map(|value| exit.code.at(value)),
-                _ => Some(exit.code),
-            };
-            value.is_some_and(|value| is_proven(Goal::Exit(value, says), is_check, helpers))
-        }
-        _ => false,
-    })
 }

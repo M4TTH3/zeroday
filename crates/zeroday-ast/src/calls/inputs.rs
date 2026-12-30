@@ -14,6 +14,9 @@ impl Project {
             Kind::MethodCall { receiver, args, .. } => {
                 std::iter::once(receiver).chain(args).copied().collect()
             }
+            Kind::Binary { op, left, right } if is_comparison(tree.text(*op)) => {
+                vec![*left, *right]
+            }
             _ => match operator(tree, call.node) {
                 Some((_, on, other)) => std::iter::once(on).chain(other).collect(),
                 None => return Vec::new(),
@@ -37,4 +40,9 @@ impl Project {
         }
         inputs.iter().copied().zip(given).collect()
     }
+}
+
+/// Whether this goes to the `eq` or `partial_cmp` of a type.
+fn is_comparison(op: &str) -> bool {
+    matches!(op, "!=" | "<" | "<=" | "==" | ">" | ">=")
 }

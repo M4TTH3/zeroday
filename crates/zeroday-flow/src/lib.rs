@@ -48,6 +48,7 @@ mod marks;
 mod origins;
 mod outgoing;
 mod outside;
+mod pattern;
 mod picked;
 mod route;
 mod routers;
@@ -67,6 +68,7 @@ pub use behind::{has_input, is_behind};
 pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
 pub use handlers::HttpMethod;
+pub use pattern::pattern_of;
 pub use route::{Route, Stop};
 pub use run::{Options, Outcome, find_routes, unused_names};
 pub use taint::{

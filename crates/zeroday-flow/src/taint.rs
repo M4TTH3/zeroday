@@ -132,7 +132,8 @@ impl Picked {
 }
 
 /// A function such as `sqlx::query`, also if it was imported under another name. With a
-/// `!` at the end it is a macro, such as `tracing::info!`. Its text is argument 0.
+/// `!` at the end it is a macro, such as `tracing::info!`. Its text is argument 0, if there is no
+/// `target: "audit"` or `id = 1` before it.
 ///
 /// The end of the full name has to match. `Store::save` also finds `x.save()` if
 /// we can tell that `x` is a `Store`.

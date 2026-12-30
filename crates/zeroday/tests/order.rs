@@ -753,6 +753,8 @@ fn a_check_in_a_helper_counts() {
         ("simple(x);", true),
         ("let _ = simple(x);", true),
         ("let _y = first(x);", false),
+        ("let y = first(x);", false),
+        ("let y = first(x); log!(\"{y:?}\");", true),
         ("let y = first(x); log(y);", true),
         ("let _y = first(x); log(_y);", true),
         ("let _ = first(x).map_err(|e| log(e));", false),
@@ -948,5 +950,83 @@ fn a_name_only_has_the_ways_out_after_it_got_a_value() {
         let code = format!("fn f(x: bool) -> Result<(), E> {{ {body} }}");
         let found = support::messages(&[("src/lib.rs", &code)], rule);
         assert_eq!(found, expected, "{body}");
+    }
+}
+
+/// The exits after the last code in `f` with this text, without an `audit` in between.
+fn exits_after(body: &str, wanted: &'static str) -> Vec<String> {
+    let rule = move |cx: FileCx, out: &mut Findings| {
+        let mut all = cx.find(|code| code.text() == wanted);
+        all.sort_by_key(|code| code.around().count());
+        for exit in all
+            .last()
+            .unwrap()
+            .exits_without(|code| code.is_call_to("audit"))
+        {
+            out.report(exit.code, format!("{:?} {}", exit.kind, exit.code.text()));
+        }
+    };
+    let code = format!("fn f(x: X) {body}");
+    support::messages(&[("src/lib.rs", &code)], rule)
+}
+
+#[test]
+fn a_block_can_end_the_function_too() {
+    for (body, code, expected) in [
+        // All of the function is the same as the function.
+        (
+            "{ change(); done() }",
+            "{ change(); done() }",
+            &["End done()"][..],
+        ),
+        (
+            "{ change(); audit(); done() }",
+            "{ change(); audit(); done() }",
+            &[],
+        ),
+        (
+            "{ load()?; audit() }",
+            "{ load()?; audit() }",
+            &["Error load()?"],
+        ),
+        (
+            "{ go(|| { a(); b() }); audit() }",
+            "{ a(); b() }",
+            &["End b()"],
+        ),
+        (
+            "{ go(async { a(); audit(); b() }); }",
+            "{ a(); audit(); b() }",
+            &[],
+        ),
+        // The function ends with a value in here.
+        ("{ a(); { b(); c() } }", "{ b(); c() }", &["End c()"]),
+        (
+            "{ a(); if x { b() } else { c() } }",
+            "if x { b() } else { c() }",
+            &["End b()", "End c()"],
+        ),
+        ("{ if x { b() } else { c() } }", "{ b() }", &["End b()"]),
+        (
+            "{ match x { 1 => b(), 2 => Err(1), 3 => load()?, 4 => return, _ => panic!() } }",
+            "match x { 1 => b(), 2 => Err(1), 3 => load()?, 4 => return, _ => panic!() }",
+            &["End b()", "Error Err(1)", "End load()?"],
+        ),
+        (
+            "{ return match x { 1 => b(), _ => c() }; }",
+            "match x { 1 => b(), _ => c() }",
+            &["Return b()", "Return c()"],
+        ),
+        // Something comes after it.
+        (
+            "{ let y = { b(); c() }; d(y) }",
+            "{ b(); c() }",
+            &["End d(y)"],
+        ),
+        ("{ let y = { b(); c() }; audit() }", "{ b(); c() }", &[]),
+        // It never gets to its end.
+        ("{ if x { a(); return; } b() }", "{ a(); return; }", &[]),
+    ] {
+        assert_eq!(exits_after(body, code), expected, "{body}");
     }
 }

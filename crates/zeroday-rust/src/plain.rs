@@ -103,6 +103,13 @@ impl Unknown {
                     let name = end - last_word(before()).len()..end;
                     found.others.push((name, b'_'));
                 }
+                // For the grammar, a `str!["a"]` or `char!('a')` starts with a type, and those
+                // are no macros.
+                "!" if is_basic_type(last_word(before())) => {
+                    let end = before().len();
+                    let name = end - last_word(before()).len()..end;
+                    found.others.push((name, b'_'));
+                }
                 _ => {}
             }
             Next::Children
@@ -177,6 +184,16 @@ fn is_in_word(letter: char) -> bool {
 
 fn last_word(text: &str) -> &str {
     &text[text.trim_end_matches(is_in_word).len()..]
+}
+
+/// Whether the grammar has its own kind for the name of this type.
+fn is_basic_type(word: &str) -> bool {
+    let numbers = ["8", "16", "32", "64", "128", "size"];
+    let is_number = |word: &str| {
+        let bits = word.strip_prefix(['u', 'i', 'f']);
+        bits.is_some_and(|bits| numbers.contains(&bits))
+    };
+    matches!(word, "bool" | "char" | "str") || is_number(word)
 }
 
 /// How long the text in brackets at the start is. `None` if they do not close.

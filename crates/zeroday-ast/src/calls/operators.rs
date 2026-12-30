@@ -25,10 +25,21 @@ impl Calls {
     /// The operators in a function that go to a method of the project. Those in functions and
     /// constants defined inside it are not a part of it.
     pub(super) fn operators_in(&self, project: &Project, function: Place) -> Vec<Call> {
-        let mut found = Vec::new();
-        if self.operators.is_empty() {
-            return found;
+        match self.operators.is_empty() {
+            true => Vec::new(),
+            false => self.found_in(project, function, |at| self.of_operator(project, at)),
         }
+    }
+
+    /// All code in a function where `find` has something, without what is in the functions and
+    /// constants inside it.
+    pub(super) fn found_in(
+        &self,
+        project: &Project,
+        function: Place,
+        find: impl Fn(Place) -> Option<Found>,
+    ) -> Vec<Call> {
+        let mut found = Vec::new();
         let tree = &project.file(function.file).tree;
         let mut todo = vec![function.node];
         while let Some(node) = todo.pop() {
@@ -36,8 +47,8 @@ impl Calls {
             if is_other && node != function.node {
                 continue;
             }
-            let of_operator = self.of_operator(project, Place { node, ..function });
-            if let Some(targets) = of_operator.filter(|found| !found.is_empty()) {
+            let targets = find(Place { node, ..function });
+            if let Some(targets) = targets.filter(|found| !found.is_empty()) {
                 found.push(Call {
                     node,
                     found: targets,

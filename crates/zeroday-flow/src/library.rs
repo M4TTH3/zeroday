@@ -67,6 +67,11 @@ pub fn function(name: &str) -> Option<Effect> {
         | "any"
         | "all"
         | "position"
+        | "rposition"
+        | "partition_point"
+        | "binary_search"
+        | "binary_search_by"
+        | "binary_search_by_key"
         | "is_some"
         | "is_none"
         | "is_ok"
@@ -501,8 +506,10 @@ pub fn looks_up(method: &str) -> bool {
 pub fn is_another(method: &str, file: &File, args: &[NodeId]) -> bool {
     match method {
         "count" | "is_empty" | "len" | "sort" => !args.is_empty(),
-        "all" | "any" | "exists" | "filter" | "find" | "is_match" | "position" | "sort_by"
-        | "sort_by_key" => args.iter().any(|&arg| is_data(file, arg)),
+        "all" | "any" | "exists" | "filter" | "find" | "is_match" | "partition_point"
+        | "position" | "rposition" | "sort_by" | "sort_by_key" => {
+            args.iter().any(|&arg| is_data(file, arg))
+        }
         _ => false,
     }
 }
@@ -782,6 +789,17 @@ pub fn runs(name: &str) -> bool {
             | "spawn_blocking"
             | "spawn_local"
             | "timeout"
+    )
+}
+
+/// Whether an error only says that some work stopped before it was done, by its full name. It has
+/// nothing that the work gives.
+pub fn only_says_that_it_stopped(error: &str) -> bool {
+    matches!(
+        error,
+        "actix_web::error::BlockingError"
+            | "tokio::task::JoinError"
+            | "tokio::time::error::Elapsed"
     )
 }
 

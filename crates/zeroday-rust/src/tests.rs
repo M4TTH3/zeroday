@@ -359,7 +359,7 @@ fn marks_for_printing_are_left_out() {
         ),
         (
             "info!(target: \"a\", %user.id, name = ?x.go(), \"b\")",
-            "Macro(Path info, Path target, \"a\", Field id(Path user), Named name(MethodCall go(Path x)), \"b\")",
+            "Macro(Path info, Named target(\"a\"), Field id(Path user), Named name(MethodCall go(Path x)), \"b\")",
         ),
         (
             "tracing::info!(file.path = %x.name, \"a\")",
@@ -374,6 +374,52 @@ fn marks_for_printing_are_left_out() {
         (
             "m!(a % b, c?, d = e % f)",
             "Macro(Path m, Binary(Path a, Path b), OrReturn(Path c), Named d(Binary(Path e, Path f)))",
+        ),
+    ]);
+}
+
+/// `target: "a"` is one argument, as `id = 1` is.
+#[test]
+fn a_log_can_start_with_where_it_goes() {
+    check(&[
+        (
+            "tracing::info!(target: \"audit\", event = \"a\", \"gone\")",
+            "Macro(Path tracing::info, Named target(\"audit\"), Named event(\"a\"), \"gone\")",
+        ),
+        (
+            "event!(name: \"a\", target: AUDIT, parent: &span, Level::INFO, id)",
+            "Macro(Path event, Named name(\"a\"), Named target(Path AUDIT), Named parent(Borrow(Path span)), Path Level::INFO, Path id)",
+        ),
+        (
+            "debug_span!(parent: None, \"a\", id = x.id)",
+            "Macro(Path debug_span, Named parent(Path None), \"a\", Named id(Field id(Path x)))",
+        ),
+        (
+            "log::log!(target: \"a\", Level::Warn, \"{} {x}\", y)",
+            "Macro(Path log::log, Named target(\"a\"), Path Level::Warn, \"{} {x}\", Path y, Path x)",
+        ),
+        (
+            "log_enabled!(target: \"a\", Level::Warn)",
+            "Macro(Path log_enabled, Named target(\"a\"), Path Level::Warn)",
+        ),
+        (
+            "warn! { target : \"a\" }",
+            "Macro(Path warn, Named target(\"a\"))",
+        ),
+        // These are variables.
+        (
+            "info!(target, name, \"a\")",
+            "Macro(Path info, Path target, Path name, \"a\")",
+        ),
+        (
+            "info!(target = 1, \"{target}\")",
+            "Macro(Path info, Named target(1), \"{target}\", Path target)",
+        ),
+        ("info!(name)", "Macro(Path info, Path name)"),
+        // Nobody knows what this one does.
+        (
+            "send!(target: \"a\", b)",
+            "Macro(Path send, Path target, \"a\", Path b)",
         ),
     ]);
 }
@@ -457,11 +503,11 @@ fn names_in_format_strings_are_arguments() {
         ),
         (
             "error!(target: \"{no}\", \"{yes}\")",
-            "Macro(Path error, Path target, \"{no}\", \"{yes}\", Path yes)",
+            "Macro(Path error, Named target(\"{no}\"), \"{yes}\", Path yes)",
         ),
         (
             "info! { target: \"a\", \"{target}\" }",
-            "Macro(Path info, Path target, \"a\", \"{target}\", Path target)",
+            "Macro(Path info, Named target(\"a\"), \"{target}\", Path target)",
         ),
         (
             "println!(\"{:→w$} {:0n$}\", 1)",
@@ -580,6 +626,9 @@ fn both_sides_of_cfg_if_are_read() {
         }
     }
     let tree = tree(items);
+    let is_condition = |id: &NodeId| matches!(tree.kind(*id), Kind::Attribute { .. });
+    let condition = tree.nodes().find(is_condition).unwrap();
+    assert_eq!(tree.text(tree.node(condition).span), "#[cfg(unix)]");
     let is_unwrap = |&id: &NodeId| tree.outline(id) == "MethodCall unwrap(Path x)";
     let call = tree.nodes().find(is_unwrap).unwrap();
     assert_eq!(tree.text(tree.node(call).span), "x.unwrap()");
@@ -591,6 +640,30 @@ fn both_sides_of_cfg_if_are_read() {
         "cfg_if!{é}",
     ] {
         self::tree(code);
+    }
+}
+
+#[test]
+fn the_conditions_of_cfg_if_are_in_the_tree() {
+    let fast = "if #[cfg(feature = \"é\")]";
+    let both = "Attribute(Path cfg, Named feature(\"é\")), Attribute(Path cfg, Path unix)";
+    for (code, expected) in [
+        (
+            format!("cfg_if! {{ {fast} {{ fn f() {{}} }} else if #[cfg(unix)] {{}} else {{}} }}"),
+            format!("Macro(Path cfg_if, {both}, Block(Function f(Block)))"),
+        ),
+        (
+            format!("fn f() {{ cfg_if! {{ {fast} {{ a() }} else if #[cfg(unix)] {{ b() }} }} }}"),
+            format!("Macro(Path cfg_if, {both}, If("),
+        ),
+    ] {
+        let tree = tree(&code);
+        assert_eq!(tree.unread(), [], "{code}");
+        let outline = tree.outline(tree.root());
+        assert!(
+            outline.contains(&expected),
+            "{expected} is not in {outline}"
+        );
     }
 }
 
@@ -894,6 +967,40 @@ fn names_that_mean_something_else_can_be_bound() {
 }
 
 /// Looking for attributes must not read the rest of the file for each one.
+#[test]
+fn a_macro_can_have_the_name_of_a_type() {
+    check(&[
+        ("str![\"a\"];", "Macro(Path str, \"a\")"),
+        (
+            "check(str![\"a\"], x.y());",
+            "Call(Path check, Macro(Path str, \"a\"), MethodCall y(Path x))",
+        ),
+        (
+            "let a = char ! ('b');",
+            "Let(Binding a, Macro(Path char, 'b'))",
+        ),
+        (
+            "u8!(1) + i128![2];",
+            "Binary(Macro(Path u8, 1), Macro(Path i128, 2))",
+        ),
+        (
+            "vec![str![a], bool!{b}];",
+            "Macro(Path vec, Macro(Path str, Path a), Macro(Path bool, Path b))",
+        ),
+        ("my::str![a];", "Macro(Path my::str, Path a)"),
+        (
+            "print(str![[r#\"a\"#]]);",
+            "Call(Path print, Macro(Path str, List(r#\"a\"#)))",
+        ),
+        // Not every sign after such a name is one of a macro.
+        (
+            "x as u8 != y;",
+            "Binary(Cast(Path x, NamedType u8), Path y)",
+        ),
+        ("str::from(a);", "Call(Path str::from, Path a)"),
+    ]);
+}
+
 #[test]
 fn unknown_attributes_are_found_fast() {
     for code in [

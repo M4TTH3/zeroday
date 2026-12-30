@@ -351,6 +351,18 @@ fn other_ways_to_name_something_are_followed() {
             "std::process::exit",
         ),
         (
+            "use lib::Error; enum Error { Bad(u8) } use Error::*; fn f() { Bad(1); }",
+            "crate::Error::Bad",
+        ),
+        (
+            "use lib::Error; enum Error { Bad(u8) } use Error::Bad as No; fn f() { No(1); }",
+            "crate::Error::Bad",
+        ),
+        (
+            "use lib::Error; use Error::*; fn f() { Bad(1); }",
+            "Bad or lib::Error::Bad",
+        ),
+        (
             "enum Shape { Circle(u8) } use Shape::*; fn f() { Circle(1); }",
             "crate::Shape::Circle",
         ),

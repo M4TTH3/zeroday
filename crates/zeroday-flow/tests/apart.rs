@@ -49,6 +49,49 @@ fn a_result_has_data() {
     all_are_found(&all(&codes));
 }
 
+/// The value and the error stay apart if slow code runs on another thread.
+#[test]
+fn the_error_of_a_task_has_no_data() {
+    let start = "use tokio::{task::spawn_blocking, time::timeout}; use actix_web::web;";
+    let with = |codes: &[&str]| -> Vec<String> {
+        let codes = with_load(codes).into_iter();
+        codes.map(|code| format!("{start} {code}")).collect()
+    };
+    let both = |chain: &str, ok: &str, error: &str| {
+        let code = |ok: &str, error: &str| {
+            format!("f {{ let q = p.name; match {chain} {{ {ok}, {error}, _ => {{}} }} }}")
+        };
+        let ok = code(
+            &format!("{ok} => {{ sqlx::query(&u.email); }}"),
+            &format!("{error} => {{}}"),
+        );
+        let error = code("Ok(_) => {}", &format!("{error} => {{ sqlx::query(&e); }}"));
+        all_are_found(&all(&with(&[&ok])));
+        none_are_found(&all(&with(&[&error])));
+    };
+    let one = |chain: &str| both(chain, "Ok(u)", "Err(E::Text(e))");
+    one("spawn_blocking(move || load(&q)).await.map_err(|_| E::Db).flatten()");
+    one("spawn_blocking(move || load(&q)).await.unwrap()");
+    one("spawn_blocking(move || load(&q)).await?");
+    one("web::block(move || load(&q)).await?");
+    one("timeout(wait, async { load(&q) }).await.map_err(|_| E::Db)?");
+    let two = |chain: &str| {
+        both(chain, "Ok(Ok(u))", "Ok(Err(e))");
+        both(chain, "Ok(Ok(u))", "Err(e)");
+    };
+    two("spawn_blocking(move || load(&q)).await");
+    two("web::block(move || load(&q)).await");
+    two("timeout(wait, async { load(&q) }).await");
+    // Nobody knows what is in the error of the library.
+    let codes = with(&[
+        "f { match spawn_blocking(move || other::load(&p.name)).await { Ok(Err(e)) => { sqlx::query(&e); }, _ => {} } }",
+        "f { match spawn_blocking(move || other::load(&p.name)).await.unwrap() { Err(e) => { sqlx::query(&e); }, _ => {} } }",
+        "f { match spawn_blocking(move || other::load(&p.name)).await.map_err(Into::into).flatten() { Err(e) => { sqlx::query(&e); }, _ => {} } }",
+        "f { match other::load(&p.name).map_err(|_| E::Db) { Ok(Err(e)) => { sqlx::query(&e); }, _ => {} } }",
+    ]);
+    all_are_found(&all(&codes));
+}
+
 #[test]
 fn a_length_is_not_in_the_list() {
     none_are_found(&[

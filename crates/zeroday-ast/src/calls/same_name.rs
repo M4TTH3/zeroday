@@ -33,8 +33,8 @@ pub(super) enum Others {
     /// Nowhere. It is a method of a library.
     Nothing,
     /// To those that the project adds to these types or to all types, if a trait that the file
-    /// knows has them.
-    Added(Vec<String>),
+    /// knows has them. `None` for a type of a library if we cannot tell which one.
+    Added(Option<Vec<String>>),
     /// To all with its name.
     Any,
 }
@@ -91,7 +91,7 @@ impl<'a> SameName<'a> {
             Others::Any => self.all(&key.0).take(MAX_TARGETS + 1).collect(),
             Others::Added(types) => {
                 if !self.by_trait.contains_key(&key.0) {
-                    let by_trait = self.by_trait(calls, &key.0, types);
+                    let by_trait = self.by_trait(calls, &key.0, types.as_deref());
                     self.by_trait.insert(key.0.clone(), by_trait);
                 }
                 let project = self.project;
@@ -124,12 +124,12 @@ impl<'a> SameName<'a> {
         same.flat_map(|(_, same)| same).copied()
     }
 
-    /// Those that are from a trait which one of these types can have.
+    /// Those that are from a trait which one of these types can have, or any type of others.
     fn by_trait(
         &self,
         calls: &Calls,
         question: &Question<'a>,
-        types: &[String],
+        types: Option<&[String]>,
     ) -> BTreeMap<&'a str, Vec<usize>> {
         let mut found: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for method in self.all(question) {
@@ -137,8 +137,10 @@ impl<'a> SameName<'a> {
             let Some(name) = trait_of(self.project.file(place.file), place.node) else {
                 continue;
             };
-            let is_for =
-                |added: &HashSet<String>| types.iter().any(|ty| Calls::is_one_of(added, ty));
+            let is_for = |added: &HashSet<String>| match types {
+                Some(types) => types.iter().any(|ty| Calls::is_one_of(added, ty)),
+                None => !calls.only_for_own.contains(&method),
+            };
             // A macro can write an `impl` that nobody sees.
             if calls.added_to.get(&method).is_some_and(is_for) || self.project.is_in_a_macro(name) {
                 let same = found.entry(name).or_default();

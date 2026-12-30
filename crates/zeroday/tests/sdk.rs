@@ -478,6 +478,65 @@ fn an_operator_goes_to_its_method() {
     }
 }
 
+/// Says which types have a trait, and where these are.
+struct ListImpls(&'static str);
+
+impl Plugin for ListImpls {
+    fn id(&self) -> &'static str {
+        "list-impls"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        for block in cx.impls_of(self.0) {
+            let target = block.target().unwrap();
+            let interface = block.interface().unwrap();
+            let lines = target.definitions().into_iter().map(Code::line);
+            let lines: Vec<usize> = lines.collect();
+            let text = format!("{} for {} {lines:?}", interface.text(), target.text());
+            out.report(block, text);
+        }
+        for block in cx.find(|code| code.target().is_some() && code.interface().is_none()) {
+            assert_eq!(block.target().unwrap().name(), "Bare");
+        }
+    }
+}
+
+#[test]
+fn a_rule_can_find_every_impl_of_a_trait() {
+    let jobs = "pub trait Job {} pub trait Of<T> {} pub struct Mail;
+        pub struct Bare;
+        impl Job for Mail {} impl Bare { fn run() { struct Inner; impl Job for Inner {} } }
+        impl<T: Job> Job for Vec<T> {} impl Of<u8> for Mail {}
+        impl std::fmt::Debug for Mail {}
+        #[cfg(test)] mod tests { struct Fake; impl super::Job for Fake {} }";
+    let other = "use crate::jobs::{Job as Work, Mail}; pub trait Job {}
+        struct Page; impl Work for Page {} impl Job for Page {} impl Work for &Page {}";
+    for (name, expected) in [
+        (
+            "crate::jobs::Job",
+            &[
+                "Job for Mail [1]",
+                "Job for Inner [3]",
+                "Job for Vec<T> []",
+                "Work for Page [2]",
+                "Work for Page [2]",
+            ][..],
+        ),
+        ("crate::other::Job", &["Job for Page [2]"]),
+        ("Of", &["Of<u8> for Mail [1]"]),
+        ("std::fmt::Debug", &["std::fmt::Debug for Mail [1]"]),
+        ("std::fmt::Display", &[]),
+    ] {
+        let findings = check(ListImpls(name))
+            .file("src/lib.rs", "pub mod jobs; mod other;")
+            .file("src/jobs.rs", jobs)
+            .file("src/other.rs", other)
+            .run();
+        let found: Vec<&str> = findings.iter().map(|one| one.message()).collect();
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
 /// Without a `*` or `&`, an operator does not go to the method of the other kind.
 #[test]
 fn an_operator_can_be_for_a_reference() {
@@ -1013,4 +1072,23 @@ fn functions_and_types_can_be_asked_for_again() {
     let code = format!("struct A; {}", (0..count).map(one).collect::<String>());
     let findings = check(AsksAgain).file("src/lib.rs", &code).run();
     assert_eq!(findings[0].message(), (2 * count).to_string());
+}
+
+/// A rule can ask a log for its name and its values in the same way.
+#[test]
+fn a_log_has_named_arguments() {
+    let code = "fn f(id: i64) { tracing::info!(target: \"audit\", parent: &span, event = \"a\", %id, \"gone\"); }";
+    let shown = found(code, |cx| {
+        let args = cx.macros("tracing::info")[0].args().into_iter();
+        args.filter_map(Code::value).collect()
+    });
+    assert_eq!(shown, ["\"audit\"", "&span", "\"a\""]);
+    let named = |cx: FileCx, out: &mut Findings| {
+        for arg in cx.macros("tracing::info")[0].args() {
+            out.report(arg, arg.name());
+        }
+    };
+    let names = run(&[("src/lib.rs", code)], named);
+    let names: Vec<&str> = names.iter().map(|one| one.message()).collect();
+    assert_eq!(names, ["target", "parent", "event", "id", ""]);
 }

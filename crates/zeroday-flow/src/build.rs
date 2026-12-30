@@ -18,6 +18,7 @@ use crate::letters;
 use crate::library;
 use crate::shared::SharedTypes;
 use crate::shown;
+use crate::values;
 
 /// How many steps, and how many blocks, a function can have. The longest ones in
 /// real code have about 20,000 steps, and are written by programs.
@@ -515,14 +516,22 @@ impl<'a> Builder<'a> {
     /// for one of your own types, and for what your own function gives. An error is a message
     /// to us, so nothing in there counts as data. If a rule asks for the result itself, the
     /// error is a part of that.
-    fn has_harmless_error(&self, result: NodeId) -> bool {
+    ///
+    /// `depth` is how many `Ok(..)` are around the error, so 1 for `Ok(Err(error))`.
+    fn has_harmless_error(&self, result: NodeId, depth: usize) -> bool {
         /// Real code needs a few.
         const MAX_STEPS: usize = 20;
 
         let ty = self.project.type_of(self.place(result));
-        let error = ty.as_ref().filter(|ty| ty.name.ends_with("Result"));
-        let error = error.and_then(|ty| ty.args.get(1));
-        let is_own_error = error.is_some_and(|error| self.project.is_own(&error.name));
+        let mut ty = ty.as_ref().filter(|ty| ty.name.ends_with("Result"));
+        for _ in 0..depth {
+            let inner = ty.and_then(|ty| ty.args.first());
+            ty = inner.filter(|ty| ty.name.ends_with("Result"));
+        }
+        let error = ty.and_then(|ty| ty.args.get(1));
+        let is_own_error = error.is_some_and(|error| {
+            self.project.is_own(&error.name) || library::only_says_that_it_stopped(&error.name)
+        });
         let mut node = result;
         for _ in 0..MAX_STEPS {
             let place = self.place(node);
@@ -978,8 +987,16 @@ impl<'a> Builder<'a> {
                 // For `Err(error)`, the data is in the `Ok`.
                 let is_error = path.is_some_and(|path| self.name_of(path) == Some("Err"))
                     && self.is_yes(pattern) == Some(false);
+                let depth = || {
+                    let around = self.tree.around(pattern);
+                    around
+                        .take_while(|&id| self.is_yes(id) == Some(true))
+                        .count()
+                };
                 let value = match value {
-                    Value::In(_, node, _) if is_error && self.has_harmless_error(node) => FIXED,
+                    Value::In(_, node, _) if is_error && self.has_harmless_error(node, depth()) => {
+                        FIXED
+                    }
                     value => value,
                 };
                 let is_apart = self.takes_apart(pattern, *path, parts);
@@ -1726,6 +1743,12 @@ impl<'a> Builder<'a> {
     fn method_call(&mut self, node: NodeId, receiver: NodeId, args: &[NodeId]) -> Value {
         let value = self.value(receiver);
         let name = self.name_of(node);
+        if let (Some("limit"), []) = (name, args)
+            && let Some(limit) = self.limit_of(receiver)
+        {
+            let limit = self.value(limit);
+            return self.made_of(node, vec![limit]);
+        }
         // A method that the type does not have is one of the type inside.
         let value = match name.is_some_and(|name| self.has_method(receiver, name)) {
             true => value,
@@ -1759,10 +1782,22 @@ impl<'a> Builder<'a> {
         }
         self.end(node);
         let is_error = matches!(name, Some("err" | "expect_err" | "unwrap_err"));
-        match is_error && self.has_harmless_error(receiver) {
+        match is_error && self.has_harmless_error(receiver, 0) {
             true => FIXED,
             false => result,
         }
+    }
+
+    /// The `n` in `reader.take(n)`, for what that gives. The rest of it is what the reader has.
+    fn limit_of(&self, part: NodeId) -> Option<NodeId> {
+        let made = values::value_of(self.file, part).unwrap_or(part);
+        let Kind::MethodCall { args, .. } = self.tree.kind(made) else {
+            return None;
+        };
+        let &[limit] = &args[..] else { return None };
+        let ty = self.project.outer_type_of(self.place(made))?;
+        let is_part = matches!(&*ty.name, "std::io::Take" | "tokio::io::Take");
+        (is_part && self.name_of(made) == Some("take")).then_some(limit)
     }
 
     /// What a value has in it as a text, if your own `impl Debug` or `impl Display` only shows
@@ -1973,7 +2008,7 @@ impl<'a> Builder<'a> {
             && name.is_some_and(library::gives_the_error)
             && open
                 .receiver()
-                .is_some_and(|&receiver| self.has_harmless_error(receiver));
+                .is_some_and(|&receiver| self.has_harmless_error(receiver, 0));
         let names = self.file.names.globals(self.tree.name_node(node));
         let is_state = library::gives_state(names);
         let any = match *given {
@@ -2363,7 +2398,7 @@ impl<'a> Builder<'a> {
         // Your own `matches!(a, "b")` looks like a `match` with one arm to us.
         let is_match = self.name_of(node) == Some("matches");
         let shown = match name {
-            Some(_) => shown::in_macro(self.tree, args),
+            Some(_) => self.tree.shown_in_macro(args),
             None => Vec::new(),
         };
         // `None` for what is there in several ways, as in `format!("{0} {0:?}", x)`.

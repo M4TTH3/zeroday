@@ -4,8 +4,8 @@
 //! value is in [`types`](crate::types).
 
 use crate::same::{Gives, gives};
-use crate::ty::{FUTURE, LIST, TUPLE, Type, UNKNOWN_ERROR};
-use crate::{Kind, NodeId, Tree};
+use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
+use crate::{Kind, Literal, NodeId, Tree, std_io};
 
 /// Anything that a `for` can go through, as `list.iter()` gives. It holds the type of one item.
 pub const ITERATOR: &str = "Iterator";
@@ -164,7 +164,7 @@ pub fn is_number(ty: &Type) -> bool {
     NUMBERS.contains(&ty.name.as_str())
 }
 
-fn option(value: Type) -> Type {
+pub fn option(value: Type) -> Type {
     Type::new("Option", vec![value])
 }
 
@@ -310,14 +310,86 @@ pub fn made(owner: &str, function: &str) -> Option<Type> {
     }
 }
 
+/// The type of a task of `tokio`.
+const TASK: &str = "tokio::task::JoinHandle";
+
 /// What an `async fn` gives, if `.await` then gives this.
 pub fn future(given: Type) -> Type {
     Type::new(FUTURE, vec![given])
 }
 
+/// How a function of `tokio` or such runs the closure or the future that it gets.
+#[derive(Clone, Copy)]
+pub enum Work {
+    /// `spawn(future)`.
+    Spawn,
+    /// `spawn_blocking(closure)`.
+    SpawnBlocking,
+    /// `timeout(time, future)`.
+    Timeout,
+    /// `web::block(closure)` of actix.
+    Block,
+}
+
+/// See [`Work`]. Others have the functions of `tokio` too, as in `rocket::tokio::spawn`.
+pub fn work_of(name: &str) -> Option<Work> {
+    let (module, function) = name.rsplit_once("::")?;
+    let is_in = |wanted: &[&str]| {
+        let is_it = |wanted: &&str| {
+            let before = module.strip_suffix(*wanted);
+            before.is_some_and(|before| before.is_empty() || before.ends_with("::"))
+        };
+        wanted.iter().any(is_it)
+    };
+    let is_runtime = || {
+        is_in(&["tokio", "tokio::task", "actix_rt", "actix_rt::task"])
+            || is_in(&["actix_web::rt", "actix_web::rt::task"])
+    };
+    match function {
+        "spawn" | "spawn_local" if is_runtime() => Some(Work::Spawn),
+        "spawn_blocking" if is_runtime() => Some(Work::SpawnBlocking),
+        "timeout" | "timeout_at" if is_in(&["tokio::time"]) => Some(Work::Timeout),
+        "block" if is_in(&["actix_web::web"]) => Some(Work::Block),
+        _ => None,
+    }
+}
+
+impl Work {
+    /// Which argument the closure or the future is.
+    pub fn arg(self) -> usize {
+        usize::from(matches!(self, Work::Timeout))
+    }
+
+    pub fn is_future(self) -> bool {
+        matches!(self, Work::Spawn | Work::Timeout)
+    }
+
+    /// The type of the call, if `made` comes out of the closure or the future.
+    pub fn gives(self, made: Type) -> Type {
+        let or = |error| Type::new("Result", vec![made.clone(), Type::plain(error)]);
+        match self {
+            Work::Spawn | Work::SpawnBlocking => Type::new(TASK, vec![made]),
+            Work::Timeout => future(or("tokio::time::error::Elapsed")),
+            Work::Block => future(or("actix_web::error::BlockingError")),
+        }
+    }
+}
+
+/// What `.await` gives for a task of `tokio`, which can also stop before it is done.
+pub fn joined(task: &Type) -> Option<Type> {
+    let is_task = task.name == TASK || task.name.ends_with("::tokio::task::JoinHandle");
+    let made = task.args.first().filter(|_| is_task)?;
+    Some(Type::new(
+        "Result",
+        vec![made.clone(), Type::plain("tokio::task::JoinError")],
+    ))
+}
+
 /// What a method gives if somebody names it with its type, as in `names.map(str::trim)`.
 pub fn of_path(owner: &str, method: &str) -> Option<Type> {
-    let is_type = owner == "str" || owner.starts_with(char::is_uppercase);
+    let is_type = matches!(owner, "char" | "str")
+        || NUMBERS.contains(&owner)
+        || owner.starts_with(char::is_uppercase);
     let known = || of_method(&Type::plain(owner), method, false).or_else(|| of_any(method));
     is_type.then(known).flatten()
 }
@@ -439,6 +511,29 @@ pub fn operator(tree: &Tree, node: NodeId) -> Option<(&'static str, NodeId, Opti
         Kind::Index { of, index } => Some(("index", of, Some(index))),
         _ => None,
     }
+}
+
+/// Whether this is a number that does not say its type, as `1` and `0.5` do not.
+pub fn is_plain_number(tree: &Tree, node: NodeId) -> bool {
+    let node = match *tree.kind(node) {
+        Kind::Unary { op, value } if tree.text(op) == "-" => value,
+        _ => node,
+    };
+    matches!(tree.kind(node), Kind::Literal(Literal::Number))
+        && type_of_number(tree.text(tree.node(node).span)).is_none()
+}
+
+/// The type that a number says itself, such as the `u8` in `1_u8`.
+pub fn type_of_number(text: &str) -> Option<Type> {
+    let start = text
+        .rfind(['f', 'i', 'u'])
+        .filter(|_| !text.starts_with("0x"))?;
+    Some(Type::plain(&text[start..])).filter(is_number)
+}
+
+/// Whether a plain number such as `0.5` or `1e3` has to be an `f32` or `f64`.
+pub fn is_fraction(text: &str) -> bool {
+    !text.starts_with("0x") && text.contains(['.', 'e', 'E'])
 }
 
 /// Whether this is what `1..2` gives, or a type for it that somebody wrote.
@@ -567,7 +662,10 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     if is_number(owner) {
         return of_number(owner, method);
     }
-    None
+    if owner.name == POINTER {
+        return of_pointer(owner, method);
+    }
+    std_io::of_method(owner, method)
 }
 
 /// The same for a list or a map.
@@ -692,8 +790,46 @@ fn of_text(method: &str) -> Option<Type> {
     }
 }
 
-/// The same for a number.
+/// The same for a number. The whole numbers and the others do not have the same methods.
 fn of_number(owner: &Type, method: &str) -> Option<Type> {
+    let same = || Some(owner.clone().owned());
+    let name = owner.name.as_str();
+    match method {
+        "clamp" | "div_euclid" | "max" | "midpoint" | "min" | "rem_euclid" | "signum" => {
+            return same();
+        }
+        "abs" if !name.starts_with('u') => return same(),
+        "to_be_bytes" | "to_le_bytes" | "to_ne_bytes" => {
+            return Some(Type::new(LIST, vec![Type::plain("u8")]));
+        }
+        "is_negative" | "is_positive" | "is_power_of_two" => return Some(Type::plain("bool")),
+        _ => {}
+    }
+    match name {
+        "f32" | "f64" => of_float(owner, method),
+        _ => of_whole_number(owner, method),
+    }
+}
+
+fn of_float(owner: &Type, method: &str) -> Option<Type> {
+    let same = || owner.clone().owned();
+    match method {
+        "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "cbrt" | "ceil"
+        | "copysign" | "cos" | "cosh" | "exp" | "exp2" | "exp_m1" | "floor" | "fract" | "hypot"
+        | "ln" | "ln_1p" | "log" | "log10" | "log2" | "mul_add" | "powf" | "powi" | "recip"
+        | "round" | "round_ties_even" | "sin" | "sinh" | "sqrt" | "tan" | "tanh" | "to_degrees"
+        | "to_radians" | "trunc" => Some(same()),
+        "sin_cos" => Some(Type::new(TUPLE, vec![same(), same()])),
+        "to_bits" if owner.name == "f32" => Some(Type::plain("u32")),
+        "to_bits" => Some(Type::plain("u64")),
+        "is_finite" | "is_infinite" | "is_nan" | "is_normal" | "is_sign_negative"
+        | "is_sign_positive" => Some(Type::plain("bool")),
+        _ => None,
+    }
+}
+
+fn of_whole_number(owner: &Type, method: &str) -> Option<Type> {
+    let same = || owner.clone().owned();
     // These say something about its digits.
     let digits = method.strip_prefix("checked_").unwrap_or(method);
     if matches!(
@@ -715,15 +851,31 @@ fn of_number(owner: &Type, method: &str) -> Option<Type> {
             option(count)
         });
     }
-    let is_checked = method.starts_with("checked_");
-    let is_same = matches!(
-        method,
-        "abs" | "clamp" | "max" | "min" | "pow" | "rem_euclid"
-    ) || method.starts_with("saturating_")
-        || method.starts_with("wrapping_");
-    match (is_checked, is_same) {
-        (true, _) => Some(option(owner.clone().owned())),
-        (_, true) => Some(owner.clone().owned()),
+    match method {
+        "abs_diff" | "unsigned_abs" => Some(Type::plain(&format!(
+            "u{}",
+            owner.name.trim_start_matches(['i', 'u'])
+        ))),
+        "div_ceil" | "isqrt" | "next_multiple_of" | "next_power_of_two" | "pow"
+        | "reverse_bits" | "rotate_left" | "rotate_right" | "swap_bytes" | "to_be" | "to_le" => {
+            Some(same())
+        }
+        "checked_signed_diff" => None,
+        _ if method.starts_with("checked_") => Some(option(same())),
+        _ if method.starts_with("overflowing_") => {
+            Some(Type::new(TUPLE, vec![same(), Type::plain("bool")]))
+        }
+        _ if method.starts_with("saturating_") || method.starts_with("wrapping_") => Some(same()),
+        _ => None,
+    }
+}
+
+/// The same for a `*const T`.
+fn of_pointer(owner: &Type, method: &str) -> Option<Type> {
+    match method {
+        "add" | "byte_add" | "byte_sub" | "offset" | "sub" | "wrapping_add" | "wrapping_offset"
+        | "wrapping_sub" => Some(owner.clone().owned()),
+        "is_null" => Some(Type::plain("bool")),
         _ => None,
     }
 }
@@ -801,7 +953,21 @@ fn of_maybe(owner: &Type, method: &str) -> Option<Type> {
         "filter" | "or" | "or_else" | "replace" | "take" if is_option => {
             Some(owner.clone().owned())
         }
-        "flatten" if is_option => owner.args.first().cloned(),
+        // Both errors of a `Result` in a `Result` are the same.
+        "flatten" => {
+            let inner = owner.args.first().filter(|ty| ty.is_known()).cloned();
+            match error_of(owner) {
+                Some(error) if inner.as_ref().is_none_or(|ty| error_of(ty).is_none()) => {
+                    let inner = inner.filter(|ty| ty.is_one_of(&["Result"]));
+                    let value = inner.and_then(|ty| ty.args.into_iter().next());
+                    Some(Type::new(
+                        &owner.name,
+                        vec![value.unwrap_or_else(Type::unknown), error],
+                    ))
+                }
+                _ => inner,
+            }
+        }
         "into_iter" => owner.args.first().cloned().map(iterator),
         "iter" | "iter_mut" => Some(iterator(owner.args.first()?.clone().lent())),
         _ => None,

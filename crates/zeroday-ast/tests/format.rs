@@ -4,7 +4,11 @@ use zeroday_ast::{FormatPart, Kind};
 
 /// The parts of the second argument. A value is its number and its style.
 fn parts(args: &str) -> Vec<String> {
-    let tree = zeroday_rust::read(format!("fn f() {{ write!(to, {args}); }}"));
+    parts_in(&format!("write!(to, {args})"))
+}
+
+fn parts_in(code: &str) -> Vec<String> {
+    let tree = zeroday_rust::read(format!("fn f() {{ {code}; }}"));
     let args = tree.nodes().find_map(|id| match tree.kind(id) {
         Kind::Macro { args, .. } => Some(args),
         _ => None,
@@ -41,5 +45,20 @@ fn a_text_has_parts() {
         ("TEXT, x", &[]),
     ] {
         assert_eq!(parts(args), expected, "{args}");
+    }
+}
+
+/// The `target` in the text is a variable, and not the name of the log.
+#[test]
+fn what_is_before_a_text_is_not_for_it() {
+    for (code, expected) in [
+        (
+            "info!(target: \"a\", \"{target} {}\", x)",
+            ["<3>", " ", "<2>"],
+        ),
+        ("info!(id = 1, \"{id} {}\", x)", ["<3>", " ", "<2>"]),
+        ("info!(user, \"{id} {}\", x, id = 1)", ["<3>", " ", "<2>"]),
+    ] {
+        assert_eq!(parts_in(code), expected, "{code}");
     }
 }

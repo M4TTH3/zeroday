@@ -10,6 +10,7 @@
 //! counts as a function without inputs, and each use of it as a call.
 
 mod around;
+mod implicit;
 mod inputs;
 mod leads;
 mod macros;
@@ -141,6 +142,9 @@ impl Targets {
 struct Function {
     place: Place,
     calls: Vec<Call>,
+    /// What it calls without a name for it, see [`Calls::of_implicit`]. Each has the number of
+    /// `calls` that come before it.
+    implicit: Vec<(usize, Call)>,
     is_constant: bool,
 }
 
@@ -154,6 +158,20 @@ impl Function {
             };
             (place, call.found.sure())
         })
+    }
+
+    /// All calls, with and without a name, in the order of the code.
+    fn all_calls(&self) -> Vec<&Call> {
+        let mut implicit = self.implicit.iter().peekable();
+        let mut all = Vec::with_capacity(self.calls.len() + self.implicit.len());
+        for (number, call) in self.calls.iter().enumerate() {
+            while let Some((_, call)) = implicit.next_if(|(before, _)| *before <= number) {
+                all.push(call);
+            }
+            all.push(call);
+        }
+        all.extend(implicit.map(|(_, call)| call));
+        all
     }
 }
 
@@ -331,6 +349,8 @@ pub struct Calls {
     /// The same by the full name of the method in the trait, for types without a name such
     /// as `[u8]`.
     of_unnamed: HashMap<String, Vec<usize>>,
+    /// The last names of all traits in there.
+    interfaces: HashSet<String>,
     /// The methods for operators that the project has, such as `add` for an `impl Add`.
     operators: HashSet<String>,
     /// The methods with the same name that a package can use, for all names that
@@ -341,6 +361,8 @@ pub struct Calls {
     added: HashMap<String, HashSet<String>>,
     /// The same for each of these methods, by its number.
     added_to: HashMap<usize, HashSet<String>>,
+    /// Those of them that a trait has itself, if only types of the project have this trait.
+    only_for_own: HashSet<usize>,
     /// For each method in an `impl UserBuilder`, the name of the builder.
     builders: HashMap<usize, String>,
     /// The methods that are not from a trait of others, by number.
@@ -462,6 +484,13 @@ impl Calls {
             }
             calls.functions[number].calls = all;
         }
+        let functions = calls.functions.par_iter();
+        let implicit: Vec<_> = functions
+            .map(|function| calls.implicit_in(project, function))
+            .collect();
+        for (function, implicit) in calls.functions.iter_mut().zip(implicit) {
+            function.implicit = implicit;
+        }
         calls
     }
 
@@ -521,6 +550,7 @@ impl Calls {
                         for interface in file.names.globals(*interface) {
                             let key = (last_of(interface), name.to_owned());
                             calls.note_operator(&key.0, name);
+                            calls.interfaces.insert(key.0.clone());
                             let same = calls.implemented.entry(key).or_default();
                             same.push(number);
                             if !has_name {
@@ -553,7 +583,7 @@ impl Calls {
                 }
             }
         }
-        calls.read_added(added);
+        calls.read_added(project, added);
         methods
     }
 
@@ -563,13 +593,23 @@ impl Calls {
         self.functions.push(Function {
             place,
             calls: Vec::new(),
+            implicit: Vec::new(),
             is_constant,
         });
         number
     }
 
     /// Remembers which types get which methods, see [`Calls::added`].
-    fn read_added(&mut self, added: Vec<(&str, usize, &Kind, &[String])>) {
+    fn read_added(&mut self, project: &Project, added: Vec<(&str, usize, &Kind, &[String])>) {
+        // A `type Db = Pool<Postgres>` is a type of others.
+        let is_own_type = |name: &str| {
+            let places = project.defined(name);
+            let is_type = |at: &Place| {
+                let kind = project.file(at.file).tree.kind(at.node);
+                matches!(kind, Kind::TypeDef { .. })
+            };
+            !places.is_empty() && places.iter().all(is_type)
+        };
         for (method, number, by, names) in added {
             let types = names.iter();
             let types: Vec<&String> = match by {
@@ -579,6 +619,9 @@ impl Calls {
                 }
                 _ => types.collect(),
             };
+            if !types.is_empty() && types.iter().all(|ty| is_own_type(ty)) {
+                self.only_for_own.insert(number);
+            }
             // A type without a name is something like `[u8]`, and `<T>` can be all types.
             let last = types.iter().map(|ty| match ty.starts_with('<') {
                 true => ANY.to_owned(),
@@ -1052,7 +1095,7 @@ impl Calls {
         let callers = self.callers.get_or_init(|| {
             let mut callers = vec![Vec::new(); self.functions.len()];
             for from in &self.functions {
-                for call in &from.calls {
+                for call in from.all_calls() {
                     let caller = Caller {
                         call: Place {
                             node: call.node,
@@ -1083,19 +1126,21 @@ impl Calls {
         let is_function = |id: &NodeId| matches!(tree.kind(*id), Kind::Function { .. });
         let node = tree.around(call.node).find(is_function);
         let function = node.map(|node| Place { node, ..call });
-        let known = function.and_then(|function| {
-            let calls = &self.functions[*self.numbers.get(&function)?].calls;
-            let span = tree.node(call.node).span;
-            let first = calls.partition_point(|other| tree.node(other.node).span < span);
-            let mut same = calls[first..]
-                .iter()
-                .take_while(|other| tree.node(other.node).span == span);
-            same.find(|other| other.node == call.node)
+        let function = function.and_then(|place| self.numbers.get(&place));
+        let function = function.map(|&number| &self.functions[number]);
+        let known =
+            function.and_then(|function| find_call(tree, &function.calls, |call| call, call.node));
+        let implicit = function.and_then(|function| {
+            let found = find_call(tree, &function.implicit, |(_, call)| call, call.node);
+            found.map(|(_, call)| call)
         });
-        let mut targets = match known {
+        let mut targets = match known.or(implicit) {
             Some(known) => self.all_targets(known, || Guess::Any),
             None => {
-                let found = self.targets(project, call, &project.full_names(call));
+                let mut found = self.targets(project, call, &project.full_names(call));
+                if function.is_none() && found.is_empty() {
+                    found = self.of_implicit(project, call);
+                }
                 self.all_targets(
                     &Call {
                         node: call.node,
@@ -1107,6 +1152,15 @@ impl Calls {
                 )
             }
         };
+        // The name of a method can say less than the types, as for `x.into()`.
+        if let Some(implicit) = implicit.filter(|_| known.is_some()) {
+            let implicit = self.all_targets(implicit, || Guess::Nothing);
+            if targets.functions.is_empty() || implicit.is_sure() {
+                targets = implicit;
+            } else {
+                targets.functions.extend(implicit.functions);
+            }
+        }
         targets
             .functions
             .retain(|&place| !project.is_constant(place));
@@ -1231,7 +1285,13 @@ impl Calls {
 fn others(project: &Project, call: Place, names: &[String]) -> Others {
     let split: Vec<(&str, &str)> = names.iter().filter_map(|n| n.rsplit_once("::")).collect();
     let Some(&(last, method)) = split.last() else {
-        return Others::Any;
+        let kind = project.file(call.file).tree.kind(call.node);
+        let is_from_library = matches!(kind, &Kind::MethodCall { receiver: node, .. }
+            if project.is_from_library(Place { node, ..call }));
+        return match is_from_library {
+            true => Others::Added(None),
+            false => Others::Any,
+        };
     };
     let of_library =
         |ty: &str| !project.is_own(ty) && !is_of_nobody(ty) && std_methods::has(ty, method);
@@ -1251,7 +1311,7 @@ fn others(project: &Project, call: Place, names: &[String]) -> Others {
         }
     }
     let types = split.iter().map(|&(ty, _)| ty.to_owned());
-    Others::Added(types.collect())
+    Others::Added(Some(types.collect()))
 }
 
 /// The functions among those with the same full name that a call means.
@@ -1340,6 +1400,22 @@ fn leads_to_a_list(project: &Project, ty: &str) -> bool {
             }
         )
     })
+}
+
+/// The one with this node, in a list that is in the order of the code.
+fn find_call<'c, T>(
+    tree: &Tree,
+    calls: &'c [T],
+    call: impl Fn(&T) -> &Call,
+    node: NodeId,
+) -> Option<&'c T> {
+    let span = |other: &T| tree.node(call(other).node).span;
+    let wanted = tree.node(node).span;
+    let first = calls.partition_point(|other| span(other) < wanted);
+    let mut same = calls[first..]
+        .iter()
+        .take_while(|&other| span(other) == wanted);
+    same.find(|&other| call(other).node == node)
 }
 
 /// The calls in a function, without those in functions and constants defined inside it.

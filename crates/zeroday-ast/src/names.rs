@@ -783,7 +783,10 @@ impl<'t> Resolver<'t> {
         let path = std::mem::take(&mut imports[index].path);
         // In `use a::a`, the first `a` is something else.
         let is_own_name = imports[index].name == path.first().copied();
-        let is_defined = path.len() > 1
+        // After `use thiserror::Error`, the one in `use Error::*` is still your own `enum Error`.
+        // The other one is only a macro then.
+        let is_outer = path.len() > 1 || imports[index].name.is_none();
+        let is_defined = is_outer
             && path.first().is_some_and(|a| {
                 has(&self.top().types, &HashMap::new(), a, Space::Type).inside == Has::Yes
             });
@@ -806,11 +809,7 @@ impl<'t> Resolver<'t> {
             }
         }
         if !is_sure {
-            let space = if path.len() > 1 {
-                Space::Type
-            } else {
-                Space::Any
-            };
+            let space = if is_outer { Space::Type } else { Space::Any };
             let mut names = self.full_names(&path, space).0;
             // With `use uuid::Uuid`, there cannot be a `use a::*` with another `uuid`.
             // The compiler would ask which one is meant.

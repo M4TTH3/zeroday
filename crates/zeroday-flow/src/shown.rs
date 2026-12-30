@@ -2,49 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use zeroday_ast::{FormatPart, Kind, LIST, Literal, NodeId, Place, Project, Tree, Type};
-
-/// The trait that puts an argument into a text, for each one that is in there.
-pub fn in_macro(tree: &Tree, args: &[NodeId]) -> Vec<(usize, &'static str)> {
-    /// Each needs a look at all others, and a `vec!` can be a list of thousands of words.
-    const MAX_TEXTS: usize = 10;
-
-    let has_parts = |&number: &usize| {
-        let arg = args[number];
-        *tree.kind(arg) == Kind::Literal(Literal::Text)
-            && tree.text(tree.node(arg).span).contains('{')
-    };
-    let mut all = Vec::new();
-    for number in (0..args.len()).filter(has_parts).take(MAX_TEXTS) {
-        for part in tree.format_parts(args, number) {
-            if let FormatPart::Value {
-                arg: Some(arg),
-                style,
-            } = part
-            {
-                all.extend(shown_with(style).map(|interface| (arg, interface)));
-            }
-        }
-    }
-    all
-}
-
-/// The trait for what comes after the `:`, such as `>8x`. `None` for something new.
-fn shown_with(style: &str) -> Option<&'static str> {
-    Some(match style.trim_end().chars().last() {
-        Some('?') => "Debug",
-        Some('x') => "LowerHex",
-        Some('X') => "UpperHex",
-        Some('o') => "Octal",
-        Some('b') => "Binary",
-        Some('e') => "LowerExp",
-        Some('E') => "UpperExp",
-        Some('p') => "Pointer",
-        Some(other) if other.is_alphabetic() => return None,
-        // A width, a precision or nothing.
-        _ => "Display",
-    })
-}
+use zeroday_ast::{Kind, LIST, NodeId, Place, Project, Tree, Type};
 
 /// For a value of your own type, the full name of that and the fields that its own `impl Debug`
 /// or `impl Display` reads. `None` if it can show all of them, as after `#[derive(Debug)]`.

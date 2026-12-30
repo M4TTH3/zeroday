@@ -136,6 +136,29 @@ impl<'a> ProjectCx<'a> {
         self.sorted(self.project().defined(&ty.name).to_vec())
     }
 
+    /// Every `impl` of a trait, such as `crate::jobs::Job` or `std::fmt::Display`.
+    /// [`Code::target`] is the type that it is for.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// The types that are a job of ours, as they are written.
+    /// fn jobs<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     let types = cx.impls_of("crate::jobs::Job").into_iter().filter_map(Code::target);
+    ///     types.flat_map(Code::definitions).collect()
+    /// }
+    /// ```
+    ///
+    /// A `#[derive(Debug)]` has no `impl` in the code, so ask [`Code::derives`] for that. It has
+    /// none that a macro makes either.
+    ///
+    /// This looks at all code of the project, so call it once, and not for each type.
+    pub fn impls_of(self, name: &str) -> Vec<Code<'a>> {
+        self.run.check_name("impls_of", name);
+        let is_it = |code: Code| code.interface().is_some_and(|of| of.is_named(name));
+        self.find(is_it)
+    }
+
     fn sorted(self, mut places: Vec<Place>) -> Vec<Code<'a>> {
         places.sort_unstable();
         places.dedup();

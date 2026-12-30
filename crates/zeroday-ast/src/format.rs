@@ -41,6 +41,8 @@ impl Tree {
         let (mut named, mut starts) = (HashMap::new(), HashMap::new());
         for (number, &arg) in args.iter().enumerate() {
             match self.kind(arg) {
+                // What is before the text is not for it, as in `info!(target: "a", "{target}")`.
+                Kind::Named { .. } if number < text => continue,
                 Kind::Named { name, .. } => named.entry(self.text(*name)).or_insert(number),
                 _ => starts.entry(self.node(arg).span.start).or_insert(number),
             };
@@ -72,6 +74,49 @@ impl Tree {
         add_text(all.get(from..end).unwrap_or_default(), &mut parts);
         parts
     }
+
+    /// The number of each argument that a macro puts into a text, with the trait that does it,
+    /// such as `Display`.
+    pub fn shown_in_macro(&self, args: &[NodeId]) -> Vec<(usize, &'static str)> {
+        /// Each needs a look at all others, and a `vec!` can be a list of thousands of words.
+        const MAX_TEXTS: usize = 10;
+
+        let has_parts = |&number: &usize| {
+            let arg = args[number];
+            *self.kind(arg) == Kind::Literal(Literal::Text)
+                && self.text(self.node(arg).span).contains('{')
+        };
+        let mut all = Vec::new();
+        for number in (0..args.len()).filter(has_parts).take(MAX_TEXTS) {
+            for part in self.format_parts(args, number) {
+                if let FormatPart::Value {
+                    arg: Some(arg),
+                    style,
+                } = part
+                {
+                    all.extend(shown_with(style).map(|interface| (arg, interface)));
+                }
+            }
+        }
+        all
+    }
+}
+
+/// The trait for what comes after the `:`, such as `>8x`. `None` for something new.
+fn shown_with(style: &str) -> Option<&'static str> {
+    Some(match style.trim_end().chars().last() {
+        Some('?') => "Debug",
+        Some('x') => "LowerHex",
+        Some('X') => "UpperHex",
+        Some('o') => "Octal",
+        Some('b') => "Binary",
+        Some('e') => "LowerExp",
+        Some('E') => "UpperExp",
+        Some('p') => "Pointer",
+        Some(other) if other.is_alphabetic() => return None,
+        // A width, a precision or nothing.
+        _ => "Display",
+    })
 }
 
 /// What is in each `{..}` of the text in a `format!`, as places in that text. The quotes

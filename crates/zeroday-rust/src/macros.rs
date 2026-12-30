@@ -35,6 +35,9 @@ impl Translator<'_> {
                 _ => self.macro_body(self.span(name), body),
             };
             self.add_names_in_text(self.text(name), &mut args);
+            if self.text(name).ends_with("cfg_if") {
+                args.splice(0..0, self.conditions_in(body));
+            }
             if !was_read {
                 self.out.mark_unread(Unread {
                     span: self.span(node),
@@ -47,6 +50,33 @@ impl Translator<'_> {
         }
         let path = self.any(name);
         self.add(node, Kind::Macro { path, args })
+    }
+
+    /// Each `#[cfg(..)]` of a `cfg_if!`. They are not above the code that they are about, because
+    /// that can be several definitions, and one after an `else` needs the opposite.
+    fn conditions_in(&mut self, group: Node) -> Vec<NodeId> {
+        let start = self.span(group).start;
+        // Only the conditions are left, at the same place, so all of them are parsed at once.
+        let mut only = vec![b' '; self.text(group).len()];
+        let mut cursor = group.walk();
+        let parts: Vec<Node> = group.children(&mut cursor).collect();
+        for pair in parts.windows(2) {
+            let [sign, list] = [pair[0], pair[1]].map(|part| self.text(part));
+            if sign == "#" && list.starts_with('[') {
+                let from = (self.span(pair[0]).start - start) as usize;
+                let to = (self.span(pair[1]).end - start) as usize;
+                only[from..to].copy_from_slice(&self.text(group).as_bytes()[from..to]);
+            }
+        }
+        let only = String::from_utf8(only).unwrap_or_default();
+        let Some(parsed) = self.parser.parse_as_written(&only) else {
+            return Vec::new();
+        };
+        let shift = std::mem::replace(&mut self.shift, i64::from(start));
+        let all = children(parsed.root_node()).into_iter();
+        let found = self.all(all.filter(|n| n.kind() == "attribute_item").collect());
+        self.shift = shift;
+        found
     }
 
     pub fn attribute(&mut self, item: Node) -> NodeId {
@@ -497,7 +527,8 @@ impl Translator<'_> {
         is_entry.then_some((*colon, value))
     }
 
-    /// With `is_log`, `file.path = x` has a label too, and changes no `file`.
+    /// With `is_log`, `file.path = x` has a label too, and changes no `file`. Then the ones at the
+    /// start can also be written as `target: "audit"`.
     fn macro_args(&mut self, root: Node, is_log: bool) -> Vec<NodeId> {
         let statement = root.named_child(0);
         let whole = match statement {
@@ -516,7 +547,31 @@ impl Translator<'_> {
             return vec![self.any(whole)];
         };
         let mut result = Vec::new();
-        for arg in children(args) {
+        let mut args = children(args).into_iter().peekable();
+        while is_log
+            && let Some(&label) = args.peek()
+            && matches!(self.text(label), "logger" | "name" | "parent" | "target")
+        {
+            args.next();
+            let before = self.span(label);
+            let value = args.next_if(|&value| {
+                let between = before.end as usize..self.span(value).start as usize;
+                let between = self.text.get(between).unwrap_or_default();
+                between.trim_start().starts_with(':')
+            });
+            let Some(value) = value else {
+                result.push(self.any(label));
+                break;
+            };
+            let value = self.any(value);
+            let named = Kind::Named {
+                name: before,
+                value,
+            };
+            let end = self.out.span(value).end;
+            result.push(self.out.add(named, Span { end, ..before }));
+        }
+        for arg in args {
             // In `println!("{x}", x = 5)`, the `x =` is only a label.
             let label = arg.child_by_field_name("left").filter(|left| {
                 let is_label =
@@ -550,12 +605,14 @@ impl Translator<'_> {
             true => 1,
             false => 0,
         };
-        let mut texts = args.iter().skip(compared).filter(is_text);
-        let Some(&format) = texts.find(|text| !is_value(text)) else {
+        let mut texts = args.iter().enumerate().skip(compared);
+        let is_format = |(_, arg): &(usize, &NodeId)| is_text(arg) && !is_value(arg);
+        let Some((number, &format)) = texts.find(is_format) else {
             return;
         };
         let span = self.out.span(format);
-        let labels: Vec<&str> = args
+        // What is before the text is not for it, as in `info!(target: "a", "{target}")`.
+        let labels: Vec<&str> = args[number..]
             .iter()
             .filter_map(|&arg| match self.out.kind(arg) {
                 Kind::Named { name, .. } => Some(self.source(*name)),
@@ -584,9 +641,10 @@ impl Translator<'_> {
 fn writes_a_log(name: &str) -> bool {
     let last = name.rsplit("::").next().unwrap_or(name).trim();
     let level = last.strip_suffix("_span").unwrap_or(last);
+    let level = level.strip_suffix("_enabled").unwrap_or(level);
     matches!(
         level,
-        "debug" | "error" | "event" | "info" | "span" | "trace" | "warn"
+        "debug" | "enabled" | "error" | "event" | "info" | "log" | "span" | "trace" | "warn"
     )
 }
 
