@@ -162,6 +162,7 @@ fn a_key_of_a_map_is_no_value() {
         "m.insert(p.name, x()); sqlx::query(m.get(&1).unwrap());",
         "m.insert(p.name, x()); sqlx::query(&m[&1]);",
         "m.insert(p.name, x()); for (_, v) in &m { sqlx::query(v); }",
+        "m.insert(1, p.name); for k in m.keys() { sqlx::query(k); }",
         "m.insert(p.name, x()); for v in m.values() { sqlx::query(v); }",
         "m.insert(p.name, x()); if let Some(v) = m.remove(&1) { sqlx::query(&v); }",
         "let old = m.insert(p.name, x()); sqlx::query(&old.unwrap());",
@@ -180,6 +181,10 @@ fn a_key_of_a_map_is_no_value() {
          for e in d.iter() { sqlx::query(e.value()); }",
         "let d = dashmap::DashMap::new(); d.insert(p.name, x()); \
          sqlx::query(d.iter().next().unwrap().value());",
+        "let mut c: lru::LruCache<S, S> = load(); c.put(p.name, x()); sqlx::query(c.get(&1).unwrap());",
+        "let mut c: lru::LruCache<S, S> = load(); c.push(p.name, x()); sqlx::query(c.peek(&1).unwrap());",
+        "let mut c: quick_cache::unsync::Cache<S, S> = load(); c.insert(p.name, x()); sqlx::query(&c.get(&1).unwrap());",
+        "let c: moka::sync::Cache<S, S> = load(); sqlx::query(&c.get_with(p.name, || x()));",
     ])));
     all_are_found(&all(&with(&[
         "m.insert(p.name, x()); for k in m.keys() { sqlx::query(k); }",
@@ -201,6 +206,15 @@ fn a_key_of_a_map_is_no_value() {
         "let d = dashmap::DashMap::new(); d.insert(p.name, x()); \
          if let Some((k, _)) = d.remove(&1) { sqlx::query(&k); }",
         "match m.entry(p.name) { Entry::Occupied(e) => sqlx::query(e.key()), _ => x() };",
+        "let mut c: lru::LruCache<S, S> = load(); c.push(p.name, x()); sqlx::query(&c.push(x(), x()).unwrap().0);",
+        "let mut c: lru::LruCache<S, S> = load(); c.push(1, p.name); sqlx::query(c.peek(&1).unwrap());",
+        "let mut c: lru::LruCache<S, User> = load(); c.put(1, User { name: p.name }); sqlx::query(&c.pop(&1).unwrap().name);",
+        "let mut c: quick_cache::unsync::Cache<S, S> = load(); c.insert(1, p.name); sqlx::query(&c.get(&1).unwrap());",
+        "let c: moka::sync::Cache<S, S> = load(); sqlx::query(&c.get_with(1, || p.name));",
+        "let mut c: quick_cache::unsync::Cache<S, S> = load(); c.get_or_insert_with(1, || p.name); sqlx::query(&c.get(&1).unwrap());",
+        "let c: moka::sync::Cache<S, User> = load(); let user = c.get_with(1, || User { name: p.name }); sqlx::query(&user.name);",
+        // This one can have only one value.
+        "let mut c: lib::Cache<S> = load(); c.fill(p.name); sqlx::query(&c.get());",
         "m.insert(1, p.name); sqlx::query(m.get(&1).unwrap());",
         "let d = dashmap::DashMap::new(); d.insert(1, p.name); for e in &d { sqlx::query(e.value()); }",
         "let app: App = load(); app.more.insert(1, User { name: p.name }); \
@@ -227,8 +241,6 @@ fn a_key_of_a_map_is_no_value() {
          for u in app.more.iter() { sqlx::query(u.key()); }",
         "let app: App = load(); app.all.lock().unwrap().insert(p.name, x()); \
          for k in app.all.lock().unwrap().keys() { sqlx::query(k); }",
-        // A value has no place of its own, so this one is wrong.
-        "m.insert(1, p.name); for k in m.keys() { sqlx::query(k); }",
         // We do not know what this one does.
         "let mut m = lib::Map::new(); m.insert(p.name, x()); sqlx::query(m.get(&1).unwrap());",
     ])));

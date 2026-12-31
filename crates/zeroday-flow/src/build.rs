@@ -17,7 +17,7 @@ use crate::graph::{
 };
 use crate::lent::is_lent_to_write;
 use crate::letters;
-use crate::library::{self, Effect};
+use crate::library::{self, Effect, InMap};
 use crate::shared::SharedTypes;
 use crate::shown;
 use crate::values;
@@ -564,29 +564,47 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether a method gives the `App` in a type of a library, as `state.inner()` does for a
-    /// `State<App>`. In `Arc<App>`, it is one of the `App`.
-    fn gives_the_inside(&self, receiver: NodeId, method: &str) -> bool {
-        library::can_give_the_inside(method) && {
-            let ty = self.project.type_of(self.place(receiver));
+    /// Where the value is that a method of a map gives, as in `map.get(&id)`. After an `entry(id)`,
+    /// the `or_default()` gives the same one.
+    fn value_in_a_map(&self, call: NodeId) -> Option<Path> {
+        let Kind::MethodCall {
+            receiver,
+            method,
+            ref args,
+            ..
+        } = *self.tree.kind(call)
+        else {
+            return None;
+        };
+        let (name, of) = (self.text(method), self.place(receiver));
+        if library::only_gives_the_value(name) {
+            let ty = self.project.type_of(of)?;
+            return (ty.name.rsplit("::").next() == Some("Entry")).then_some(Path::WHOLE);
+        }
+        match library::in_map_at(self.project, of, name, args.len())?.0 {
+            InMap::Entry | InMap::Values => Some(self.about.fields.in_tuple(1, 2)),
+            _ => None,
+        }
+    }
+
+    /// Whether a method or a field gives the `App` in a type of a library, as `state.inner()` and
+    /// `state.0` do for a `State<App>`. In `Arc<App>`, it is one of the `App`.
+    fn gives_the_inside(&self, of: NodeId, way: &str) -> bool {
+        library::can_give_the_inside(way) && {
+            let ty = self.project.type_of(self.place(of));
             let is_it = |ty: &Type| {
-                library::gives_the_inside(&ty.name, method) && !self.project.is_own(&ty.name)
+                library::gives_the_inside(&ty.name, way) && !self.project.is_own(&ty.name)
             };
             ty.is_some_and(|ty| ty.with_target().any(is_it))
         }
     }
 
-    /// Whether this is a list, where all items have the same fields. A `Pin` has only one.
+    /// See [`library::is_a_list`].
     fn has_items(&self, node: NodeId) -> bool {
         let ty = self.project.type_of(self.place(node));
         ty.is_some_and(|ty| {
-            let mut all = ty.with_target();
-            all.any(|ty| {
-                matches!(
-                    ty.name.rsplit("::").next(),
-                    Some("LinkedList" | "Pin" | "Vec" | "VecDeque")
-                )
-            })
+            let mut names = ty.with_target().map(|ty| ty.name.rsplit("::").next());
+            names.any(|last| last.is_some_and(library::is_a_list))
         })
     }
 
@@ -684,16 +702,6 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Whether a field is the only one of a type of a library, as in `state.0`.
-    fn is_the_inside(&self, of: NodeId, field: Span) -> bool {
-        self.text(field) == "0" && {
-            let ty = self.project.type_of(self.place(of));
-            let is_it =
-                |ty: &Type| library::only_has_one_field(&ty.name) && !self.project.is_own(&ty.name);
-            ty.is_some_and(|ty| ty.with_target().any(is_it))
-        }
-    }
-
     /// The part that some code writes to. The type can tell which others are apart from
     /// it. `code` is what reads it.
     fn typed(&self, code: NodeId, part: Path) -> Path {
@@ -702,7 +710,7 @@ impl<'a> Builder<'a> {
         loop {
             node = match self.tree.kind(node) {
                 Kind::Field { of, name } => {
-                    if !self.is_the_inside(*of, *name) {
+                    if !self.gives_the_inside(*of, self.text(*name)) {
                         fields.push((*of, self.text(*name)));
                     }
                     *of
@@ -1606,7 +1614,7 @@ impl<'a> Builder<'a> {
             // The same value in another form.
             &Kind::Field { of, name } => {
                 let value = self.same(node, of);
-                match self.is_the_inside(of, name) {
+                match self.gives_the_inside(of, self.text(name)) {
                     true => value,
                     false => value.part(self.about.fields.part(self.text(name))),
                 }
@@ -1799,8 +1807,7 @@ impl<'a> Builder<'a> {
             }
             false => {
                 let ty = self.project.type_of(self.place(of));
-                let is_map =
-                    |ty: &Type| library::is_a_map(&ty.name) && !self.project.is_own(&ty.name);
+                let is_map = |ty: &Type| library::is_a_map(ty) && !self.project.is_own(&ty.name);
                 let is_map = ty.is_some_and(|ty| ty.with_target().any(is_map));
                 // The value of a pair, and not its key.
                 let part = match is_map {
@@ -2102,6 +2109,10 @@ impl<'a> Builder<'a> {
             values,
             passed,
             keeps_fields,
+            part: match keeps_fields {
+                true => Some(Path::WHOLE),
+                false => self.value_in_a_map(node),
+            },
         };
         // A closure can get any of the others as its input, so it comes last.
         let closures = self.run_passed(&mut open);
@@ -3464,7 +3475,7 @@ fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
         return found;
     };
     let result = tree.kind(result).name().map_or("", |name| tree.text(name));
-    if !matches!(result, "bool" | "Option") && !result.ends_with("Result") {
+    if !matches!(result, "bool" | "Option") && !library::can_have_an_error(result) {
         return found;
     }
     // The ends, and everything where a `return` can be.
@@ -3606,6 +3617,8 @@ struct OpenCall {
     passed: Vec<Passed>,
     /// See [`Graph::keeps_fields`].
     keeps_fields: bool,
+    /// Where in its first argument the result is, if it has the same fields as what is there.
+    part: Option<Path>,
 }
 
 impl OpenCall {
@@ -3615,9 +3628,12 @@ impl OpenCall {
 
     /// The same link for the result, which can have other fields.
     fn link(&self, link: Link) -> Link {
-        match self.keeps_fields {
-            true => link,
-            false => link.vague(),
+        match self.part {
+            Some(part) => Link {
+                part: link.part.then(part),
+                ..link
+            },
+            None => link.vague(),
         }
     }
 }

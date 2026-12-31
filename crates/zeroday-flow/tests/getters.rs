@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, none_are_found};
+use support::{all_are_found, full, look, none_are_found, sql};
 
 /// A server with several parts, and functions that give them. `put` runs first, and `show` after it.
 fn app(put: &str, show: &str) -> String {
@@ -147,6 +147,7 @@ fn a_part_in_a_map() {
         "part_with(&self.map.get(&1).unwrap(), s);",
         "for part in self.map.iter() { part.put(s.clone()); }",
         "self.map.iter().find(|part| part.is_it()).unwrap().value().put(s);",
+        "self.map.entry(1).or_default().put(s);",
     ];
     let found = all.map(|put| app(put, "self.map.get(&1).unwrap().show();"));
     all_are_found(&found.each_ref().map(String::as_str));
@@ -157,7 +158,7 @@ fn a_part_in_a_map() {
 /// What `code` does with an `o` and `p.name`. Functions of the project are in between.
 fn through_functions(code: &str) -> String {
     format!(
-        "use std::sync::{{Arc, Mutex}};
+        "use std::{{collections::{{BTreeMap, HashMap}}, sync::{{Arc, Mutex}}}}; use dashmap::DashMap;
          #[derive(Clone)] struct Row {{ id: String, other: String }}
          impl Row {{ fn set(&mut self, s: S) {{ self.id = s; }} }}
          struct Around<T> {{ row: T }}
@@ -212,4 +213,51 @@ fn a_function_that_gives_its_input_back() {
         "let mut o: Arc<Row> = load(); Arc::get_mut(&mut o).unwrap().id = p.name; sqlx::query(&o.other);",
     ];
     none_are_found(&copies.map(through_functions).each_ref().map(String::as_str));
+}
+
+/// Only the field of the value changes, and not the keys.
+#[test]
+fn a_value_in_a_map() {
+    let writes = [
+        "o.get_mut(&1).unwrap().id = p.name;",
+        "if let Some(row) = o.get_mut(&1) { row.set(p.name); }",
+        "let row = o.get_mut(&1).unwrap(); row.id.push_str(&p.name);",
+        "o.entry(load()).or_default().id = p.name;",
+        "o.entry(load()).or_insert_with(make).set(p.name);",
+        "for row in o.values_mut() { row.id = p.name; }",
+        "same(o.get_mut(&1).unwrap()).id = p.name;",
+        "o.get_mut(&1).map(|row| row.set(p.name));",
+    ];
+    let count = |ty: &str, write: &str, shown: &str| {
+        let code = format!("let mut o: {ty} = load(); {write} sqlx::query({shown});");
+        look(&sql(), &full(&through_functions(&code))).routes.len()
+    };
+    for map in ["HashMap<String, Row>", "BTreeMap<String, Row>"] {
+        for write in writes {
+            assert_eq!(count(map, write, "&o.get(&2).unwrap().id"), 1, "{write}");
+            assert_eq!(count(map, write, "&o[&2].id"), 1, "{write}");
+            assert_eq!(count(map, write, "&o.get(&2).unwrap().other"), 0, "{write}");
+            assert_eq!(count(map, write, "o.keys().next().unwrap()"), 0, "{write}");
+        }
+    }
+    for map in [
+        "Mutex<HashMap<u8, Arc<Mutex<Row>>>>",
+        "DashMap<u8, Arc<Mutex<Row>>>",
+    ] {
+        let lock = if map.starts_with("Mutex") {
+            "o.lock().unwrap()"
+        } else {
+            "o"
+        };
+        for write in [
+            "OPEN.get(&1).unwrap().lock().unwrap().id = p.name;",
+            "let row = OPEN.get(&1).unwrap().clone(); write(&row, p.name);",
+            "let row = OPEN.entry(1).or_default().clone(); row.lock().unwrap().set(p.name);",
+        ] {
+            let write = write.replace("OPEN", lock);
+            let shown = |field: &str| format!("&{lock}.get(&2).unwrap().lock().unwrap().{field}");
+            assert_eq!(count(map, &write, &shown("id")), 1, "{write}");
+            assert_eq!(count(map, &write, &shown("other")), 0, "{write}");
+        }
+    }
 }

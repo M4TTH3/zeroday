@@ -740,11 +740,16 @@ impl Taint {
     /// shortest route counts. The search takes several times as long.
     ///
     /// It goes by the type of the inputs. The `Header` can also be in another type of yours, or in
-    /// any type of a library. That is not so for a `Json<Header>`, which a visitor sends, and for
-    /// a `Sender<Header>`, which only takes one. It misses a type parameter `T: HasHeader`, a type
-    /// that a macro makes, a `static`, and data that is more than three fields away from the input.
-    /// If types hold each other, as in a syntax tree, an input can have more than 20 fields with
-    /// data. Then it only tells those apart that the function names, and may find too much.
+    /// any type of a library. That is not so for a `Json<Header>`, which a visitor sends, a
+    /// `Sender<Header>`, which only takes one, and an `Id<Header>`. If types hold each other, as in a
+    /// syntax tree, an input can have more than 20 fields with data. Then it only tells those apart
+    /// that the function names, or a short one that it calls, and may find too much.
+    ///
+    /// It misses a type parameter `T: HasHeader`, a function that makes a `Header`, a type that a
+    /// macro makes, a `static`, and data that is more than three fields away from the input. An item
+    /// of a map or a tuple and the value in a case of an enum count as one more field. If the whole
+    /// `Header` is made out of data, as in `serde_json::from_str(&text)`, nobody knows which field
+    /// has what, so none is filled.
     ///
     /// A client in a field leads to its answer, to the token in there, and then to everything
     /// that has a token. So a field does not count if a library only borrows a client, a pool or a

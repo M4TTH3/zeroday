@@ -31,21 +31,14 @@ const FIELDS_AND_TYPES: &[&str] = &[
 
 const ALL: &[Known] = &[
     Known {
-        why: "a map counts as a whole, because its items are pairs and `get` gives one half",
+        why: "what is in an entry counts as a whole",
         seeds: FIELDS_AND_TYPES,
-        rewrites: &["map", "map entry", "map entry that is set", "map get"],
+        rewrites: &["map entry"],
     },
     Known {
         why: "the same, but we still know the type of an item",
         seeds: FIELDS,
-        rewrites: &[
-            "map entry with a list",
-            "map get_mut",
-            "map in a loop",
-            "map index",
-            "map keys",
-            "map values",
-        ],
+        rewrites: &["map in a loop", "map index", "map keys", "map values"],
     },
     Known {
         why: "a map has an `insert` with two inputs too, and nobody knows the type of the list",

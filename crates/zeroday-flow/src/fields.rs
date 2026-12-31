@@ -239,6 +239,8 @@ pub struct Fields {
     cases: HashSet<String>,
     /// For tuples of each length, the parts.
     tuples: Vec<Vec<Part>>,
+    /// The first name that is no number. All before it are from a tuple, or from an error.
+    first_word: u32,
     /// Types that turn into something else by themselves, by their full names. That is
     /// what `Deref`, `Future` and `Iterator` do.
     changing: HashSet<String>,
@@ -302,6 +304,7 @@ impl Fields {
             let parts: BTreeMap<u32, Part> = fields.new_type(&names).into_iter().collect();
             fields.tuples.push(parts.into_values().collect());
         }
+        fields.first_word = fields.names.len() as u32;
         let mut types: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for file in &found {
             fields.changing.extend(file.changing.iter().cloned());
@@ -690,12 +693,9 @@ impl Fields {
     /// The start of a path with the fields that have one of these names, and `more` after them. If
     /// there is none, it only has the first field.
     pub fn up_to_others(&self, path: Path, names: &HashSet<u32>, more: usize) -> Path {
-        /// See [`Fields::of`], where these are the first ones.
-        const LAST_NUMBER: u32 = 1 + MAX_TUPLE as u32;
-
         // A `pair.0` can also be a pattern or an item of a map.
         let name = |part: &Part| self.parts[part.0 as usize].name;
-        let is_number = |part: &Part| name(part) <= LAST_NUMBER;
+        let is_number = |part: &Part| name(part) < self.first_word;
         let is_it = |part: &&Part| is_number(part) || names.contains(&name(part));
         let parts = path.parts();
         let start = parts.iter().take_while(|part| is_number(part)).count();

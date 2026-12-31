@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use zeroday_ast::{Gives, Kind, gives};
 
 use super::far::{End, Far};
+use super::lists::{length_of, list_behind};
 use super::names::{Field, Name};
 use super::others::{Known, known_names};
 use super::ranges::largest;
@@ -30,6 +31,10 @@ pub(super) struct Limited<'a> {
     /// What it was compared with. `None` if a maximum is how much data there is, or if somebody
     /// asked for a zero without writing one.
     pub by: Option<Code<'a>>,
+    /// The name of the length of a list, if `by` is one in another function, or if there is none.
+    /// For the `names[i]` after `check(i, names)?` and in `for (i, name) in names.iter().enumerate()`,
+    /// that is `names.len()`.
+    pub by_length: Option<Name<'a>>,
     pub end: End,
     /// What makes sure of it, such as `count > MAX` or `check(count)`.
     pub check: Code<'a>,
@@ -66,6 +71,7 @@ pub(super) fn limited<'a>(
         field: Field::new(),
         parts_of_length: 0,
         by,
+        by_length: None,
         end,
         check,
         is_sure: true,
@@ -113,7 +119,10 @@ pub(super) fn in_data<'a>(check: Code<'a>, count: Code<'a>) -> Limited<'a> {
 
 /// The `i` in `for (i, row) in rows.iter().enumerate()`, which is less than how many there are.
 pub(super) fn index_in_data<'a>(check: Code<'a>, index: Code<'a>) -> Limited<'a> {
-    limited(check, index, None, End::Most(Far::LESS))
+    Limited {
+        by_length: list_behind(check).map(length_of),
+        ..limited(check, index, None, End::Most(Far::LESS))
+    }
 }
 
 /// What a check says about the length of a text or list.
@@ -222,12 +231,19 @@ impl Promise<'_> {
 }
 
 /// What a number in a function was compared with.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum By<'a> {
     /// See [`Limited::by`].
     Nothing,
     /// Another input, as in `check(count, MAX)`.
     Input(Code<'a>),
+    /// `length` is how long a list in an input is, as in `check(index, names)`. The field is what
+    /// comes after the input, with the `.len()`.
+    Length {
+        length: Code<'a>,
+        input: Code<'a>,
+        field: Field<'a>,
+    },
     Code(Code<'a>),
 }
 
@@ -296,16 +312,28 @@ impl<'a> CheckHelpers<'a> {
                     let by = given(input)?;
                     (Some(by), promise.end.with(by))
                 }
-                By::Code(code) => (Some(code), promise.end),
+                By::Length { length: by, .. } | By::Code(by) => (Some(by), promise.end),
+            };
+            let by_length = match &promise.by {
+                By::Length { input, field, .. } => {
+                    let name = Name::of(given(*input)?).with_field(field);
+                    name.own.is_some().then_some(name)
+                }
+                _ => None,
             };
             // Nobody knows what the `self.limit` of the other function is here.
-            let is_far_away = |by: &By<'a>| matches!(*by, By::Code(code) if !is_fixed(code));
+            let is_far_away = match promise.by {
+                By::Length { .. } => by_length.is_none(),
+                By::Code(code) => !is_fixed(code),
+                By::Nothing | By::Input(_) => false,
+            };
             Some(Limited {
                 field: promise.field.clone(),
                 parts_of_length: promise.parts_of_length,
                 is_sure: promise.is_sure,
                 is_signed: promise.is_signed,
-                is_by_changed: is_far_away(&promise.by),
+                is_by_changed: is_far_away,
+                by_length,
                 // A function that changes the number after its own check promises nothing.
                 untouched: None,
                 ..limited(call, given(promise.input)?, by, end)

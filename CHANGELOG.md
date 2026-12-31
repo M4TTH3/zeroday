@@ -5,13 +5,15 @@
 **Less to read.** On 20 projects that we had never looked at, the five rules of `v0.0.1` list 553 places instead of 1,085, without the AI model. On the 15 projects of the benchmark, a scan with all 15 rules costs 22 cents instead of 28 with five.
 
 - zeroday goes more by types and imports to find out which function a call means, also for generic types.
-- Each field of a struct, tuple or closure counts by itself.
+- Each field of a struct, tuple or closure counts by itself, also if the value is in a map.
 - More checks count: in a variable, in a function of yours, or with a `?`. So do numbers, hashes, encoded text and the rows of a database.
 - What one web handler answers does not go into the next one.
 - What only is near the data does not count, such as the other parts of a tuple, or a field that your own `Debug` leaves out.
 - Nothing is left of a list that a library fills again, as in `random.fill_bytes(&mut key)`.
 - Data in a constant or a `static` is followed.
 - Data that a method with a `&self` puts into a `DashMap`, a `RefCell` or an `ArcSwap` is followed.
+- A write goes only where it lands. After `app.store().add(name)`, only the `store` has the name, a clone keeps its own texts, and `users.get_mut(&id)?.name = name` changes no other field.
+- Data is followed into the `From` that runs behind `row.into()`.
 - Functions that your own `macro_rules!` makes are followed like all others.
 - More code can be read: attributes on the fields of a pattern and on parameters, `dyn 'a + Load`, and pairs in a macro such as `"name" => user.name`.
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.
@@ -41,19 +43,27 @@
 
 **For your own rules**
 
-A rule can now ask what code does, and not only what it is called. [All questions](docs/rules.md#ask-what-the-code-does)
+A rule can now ask what code does, and not only what it is called. All of these are in [Ask what the code does](docs/rules.md#ask-what-the-code-does).
 
-- What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`. `check.if_it_says(false)` has only the ways after a no, also through your own `ensure(ok)?` or `.or_deny()?`, and `is_known()` is `false` if it cannot follow the answer. `walk` gives the ways from one function to another, also through `x.into()` and `x?`, and `at_least` says how sure each call has to be. `impls_of` finds every `impl` of a trait, and `in_trait` the method in the trait for one in an `impl`. `always_calls` is for a check, so it counts from where somebody looks at its error. With `try_join!(check(user), delete())?`, that is too late. `let _ = check(user);` does not count, and neither does an `async` check that nobody waits for. `always_tries` and `cx.always(..).also_if_it_fails()` are for code that cleans up. They also count a call that fails, but it has to be there before each error too. `is_error` finds the ways that end with an error or a panic, `ends_well` also leaves out the ones where a web handler refuses, and `possible_statuses` has the number, also if the status is in a field of your own error. `exit.value()` is what the function gives there.
-- How code ends: `ways_out` lists every `break`, `return` and `?` that leaves a loop or block. `is_after_success_of` and `failed_before` know if a call went well before some code runs. A `None` is no error there. `arms_for_others` finds the arm of a `match` for all variants that nobody names.
-- What happens to a value: `value_ends` says if it is dropped, returned, given to a call or put in a field. This and `code_while_alive` also follow a value out of a `match` or a `select!`. `made_from` also works for the variable of a closure or an arm, and `made_from_error` says if that is the error.
-- Where data comes from: `numbers_read()` is a source for every number out of a file, a connection or bytes. `through_fields()` also follows data that one function puts into a field and another one reads, as in a library, or with the state of a web server such as `State<App>`. [How it works](docs/rules.md#data-in-fields)
-- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `minimums` find how large or small a number can be, also through a helper such as `check(count)?`. `limited_numbers` and `limited_texts` make data safe that only does harm if there is a lot of it. `count.comparisons()` has what the code around it says, such as `<= MAX`, with the value always on the left and only as long as nothing can change it, and `is_same_variable` compares two names, also after `let a = &b;`. `type_of` knows many more types, such as those of files, programs, pointers, what tokio gives, and the errors of sqlx, rusqlite and tokio_postgres. For diesel, that is only so for a query that starts with `diesel::`, such as `diesel::insert_into(users)`, and not for `users.load::<User>(db)`. `is_same_value` compares two values, and `field_values` finds what a constructor of yours puts in a field.
-- What is around code: `package` gives the package with its features and dependencies, `comments` those beside the code, and `has_attribute` any attribute.
-- What a web server does: `endpoints` lists every address, with the function that answers and the layers around it, also through your own functions around a `get(load)`. [What a visitor can read](docs/rules.md#what-a-visitor-can-read) is `value_of(endpoint.handlers())`, and with `through_errors` that is also what is in an `Err`. The text of your own error only has what its `#[error("..")]` or `Display` shows.
-- Less guessing: `is_surely_named` and `sure_targets` are for what makes code fine, `is_named` and `possible_targets` for what may be a problem. `problems` in the manifest lists every `crate::` name that does not exist. It also says if a `trusted_check` got something like `count > 0`, which makes nothing safe.
-- `scan --rule my-rule` only runs one rule, and the manifest says how many seconds each rule took.
-- A changed variable can be a sink. `left -= 4` reads the old value, and `left = 4` does not.
-- `is_allowed_by` also says yes after `check(user).unwrap()` and `.expect(..)`, because nothing runs after a panic.
+| Question | Ask with |
+|---|---|
+| Does this only run after a check said yes? | `is_allowed_by`, `is_always_after`, `check.if_it_says(false)` |
+| Does this call always happen, also before each error? | `always_calls` for a check, `always_tries` for cleaning up |
+| Which code runs while a lock or a transaction is alive? | `code_while_alive` |
+| How does this function or loop end? | `ways_out`, `is_error`, `ends_well`, `possible_statuses`, `exit.value()` |
+| Did this go well before? | `is_after_success_of`, `failed_before` |
+| What happens to this value? | `value_ends`, `made_from`, `made_from_error`, `field_values` |
+| How large or small can this number be? | `maximums`, `minimums`, `comparisons` |
+| Does this list have an item with this index? | `maximum.fits_in(list)` |
+| What can this text be? | `possible_texts` |
+| Which ways lead from here to there? | `walk`, `impls_of`, `in_trait` |
+| What can a visitor see or send? | `endpoints`, `value_of(endpoint.handlers())`, `through_errors` |
+| Are these two the same? | `is_same_value`, `is_same_variable` |
+| What is around this code? | `package`, `comments`, `has_attribute` |
+
+A changed variable can be a sink too. Data can also come from every number out of a file or a connection with `numbers_read()`, and go through a field that one function fills and another one reads with [`through_fields()`](docs/rules.md#data-in-fields). `limited_numbers` and `limited_texts` make data safe that only does harm if there is a lot of it.
+
+To guess less, use `is_surely_named` and `sure_targets` for what makes code fine, and `is_named` and `possible_targets` for what may be a problem. The manifest lists every `crate::` name that does not exist, and `scan --rule my-rule` runs one rule alone.
 
 **For your AI agent**
 

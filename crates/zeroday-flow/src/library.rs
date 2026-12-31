@@ -44,26 +44,63 @@ pub enum InMap {
     Keys,
     /// `map.entry(key)`, which also has the key.
     Entry,
+    /// `cache.get_or_insert(key, make)` puts both in there if there is none, and gives the value.
+    Fills,
     /// `let (key, value) = map.remove("a")?` of a `DashMap`.
     Pair,
+    /// `cache.push(key, value)` of an `LruCache`. It puts both in there, and gives an old pair.
+    Swaps,
     /// `item.key()` for an `item` of a `DashMap`.
     KeyOfItem,
     /// The same for `item.value()`.
     ValueOfItem,
 }
 
+impl InMap {
+    /// Whether something new can be in the map after it.
+    pub fn puts(self) -> bool {
+        matches!(
+            self,
+            InMap::Puts | InMap::Fills | InMap::Swaps | InMap::Entry
+        )
+    }
+}
+
 /// See [`InMap`]. `ty` is the full name of the map, and `args` is how many arguments the method
 /// gets.
-pub fn in_map(ty: &str, method: &str, args: usize) -> Option<InMap> {
+fn in_map(ty: &str, method: &str, args: usize) -> Option<InMap> {
     match (method, args) {
         ("remove", 1) if ty == "dashmap::DashMap" => Some(InMap::Pair),
-        ("insert", 2) => Some(InMap::Puts),
-        ("get" | "get_mut" | "remove" | "shift_remove" | "swap_remove", 1)
+        ("push", 2) => Some(InMap::Swaps),
+        ("insert" | "put", 2) => Some(InMap::Puts),
+        ("get_or_insert" | "get_or_insert_with" | "get_with" | "try_get_with", 2) => {
+            Some(InMap::Fills)
+        }
+        (
+            "get" | "get_mut" | "peek" | "peek_mut" | "pop" | "remove" | "shift_remove"
+            | "swap_remove",
+            1,
+        )
         | ("into_values" | "values" | "values_mut", 0) => Some(InMap::Values),
         ("into_keys" | "keys", 0) => Some(InMap::Keys),
         ("entry", 1) => Some(InMap::Entry),
         _ => None,
     }
+}
+
+/// The same for a method of some code, if that surely is a map. Also gives the full name of the map.
+pub fn in_map_at(
+    project: &Project,
+    map: Place,
+    method: &str,
+    args: usize,
+) -> Option<(InMap, String)> {
+    // Most methods are none of a map, and it takes time to find a type.
+    in_map("", method, args)?;
+    let ty = project.type_of(map)?;
+    let mut types = ty.with_target();
+    let map = types.find(|ty| is_a_map(ty) && !project.is_own(&ty.name))?;
+    Some((in_map(&map.name, method, args)?, map.name.clone()))
 }
 
 /// See [`InMap::KeyOfItem`]. Nobody writes the type of such an item, and it does no harm for
@@ -76,13 +113,34 @@ pub fn of_an_item(method: &str, args: usize) -> Option<InMap> {
     }
 }
 
-/// Whether a type of a library is a map, by its full name. They all have the same methods.
-pub fn is_a_map(ty: &str) -> bool {
-    let last = ty.rsplit("::").next().unwrap_or(ty);
+/// Whether a name is the one of a type. For a function, that means it makes a value, as in
+/// `Extension(app)`.
+pub fn is_type_name(name: &str) -> bool {
+    let last = name.rsplit("::").next().unwrap_or(name);
+    last.starts_with(char::is_uppercase)
+}
+
+/// Whether a type can also have an error. Many libraries have their own, as a `PyResult<User>`.
+pub fn can_have_an_error(ty: &str) -> bool {
+    ty.ends_with("Result")
+}
+
+/// The same for one that also gives the rest of its input, as in `Ok((rest, header))`. That is the
+/// one of `nom`.
+pub fn is_a_result_with_the_rest(ty: &str) -> bool {
+    ty.rsplit("::").next() == Some("IResult")
+}
+
+/// Whether a type of a library is a map. They all have the same methods.
+pub fn is_a_map(ty: &Type) -> bool {
+    let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
     let ends = [
         "BTreeMap", "DashMap", "HashMap", "IndexMap", "LruCache", "OrdMap",
     ];
-    ends.iter().any(|end| last.ends_with(end)) || ty == "serde_json::Map"
+    // A `Cache<User>` can also be for only one user.
+    ends.iter().any(|end| last.ends_with(end))
+        || last == "Cache" && ty.args.len() > 1
+        || ty.name == "serde_json::Map"
 }
 
 /// Whether what a map gives for a key also has that key, as in `map.get("a")?.key()`.
@@ -641,8 +699,8 @@ pub fn moves_a_value(function: &str) -> bool {
     match owner {
         "Box" | "boxed::Box" => matches!(name, "from_raw" | "into_inner" | "into_raw" | "leak"),
         "borrow::Cow" => matches!(name, "Borrowed" | "Owned"),
-        "cell::Cell" | "cell::LazyCell" | "cell::OnceCell" | "sync::LazyLock"
-        | "sync::OnceLock" => matches!(name, "from" | "new"),
+        "LazyCell" | "LazyLock" | "cell::Cell" | "cell::LazyCell" | "cell::OnceCell"
+        | "sync::LazyLock" | "sync::OnceLock" => matches!(name, "force" | "from" | "new"),
         "iter" => name == "once",
         "mem" => matches!(name, "replace" | "swap" | "take"),
         "Arc" | "Rc" | "rc::Rc" | "sync::Arc" => {
@@ -1172,6 +1230,7 @@ pub fn keeps_fields(method: &str) -> bool {
             | "blocking_read"
             | "blocking_write"
             | "borrow"
+            | "borrow_and_update"
             | "borrow_mut"
             | "buffer_unordered"
             | "buffered"
@@ -1198,6 +1257,7 @@ pub fn keeps_fields(method: &str) -> bool {
             | "get_or_init"
             | "get_or_insert"
             | "get_or_insert_with"
+            | "get_or_try_init"
             | "inspect"
             | "inspect_err"
             | "into_iter"
@@ -1272,33 +1332,50 @@ pub fn gives_an_item(method: &str) -> bool {
     )
 }
 
-/// Whether a type of a library is one such as `State<App>`, where `state.0` is the `App`.
-pub fn only_has_one_field(ty: &str) -> bool {
-    let last = ty.rsplit("::").next().unwrap_or(ty);
-    let is_it = matches!(
-        last,
-        "Form" | "Json" | "Path" | "Query" | "Reverse" | "Saturating" | "Wrapping"
-    );
-    is_it || is_from_the_server(last)
+/// For a method or the number of a field, says which types of a library give the value in them with
+/// it, by their last name. The value is still as it was.
+fn ways_inside(way: &str) -> Option<fn(&str) -> bool> {
+    let has_it: fn(&str) -> bool = match way {
+        "0" => |ty| {
+            EXTRACTORS.contains(&ty)
+                || is_from_the_server(ty)
+                || matches!(ty, "Reverse" | "Saturating" | "Wrapping")
+        },
+        "get_ref" => |ty| {
+            matches!(
+                ty,
+                "BufReader" | "BufWriter" | "Cursor" | "Data" | "Request" | "Response"
+            )
+        },
+        "inner" => |ty| ty == "State",
+        // The `store` of an `ArcSwap` puts one in there.
+        "load" | "load_full" | "rcu" | "store" | "swap" => is_swap,
+        "subscribe" => |ty| ty == "Sender",
+        // What a `DashMap` lends out.
+        "value" | "value_mut" => |ty| matches!(ty, "Ref" | "RefMut"),
+        _ => return None,
+    };
+    Some(has_it)
 }
 
-/// Whether a method of a type such as `State<App>` gives the `App`, by the full name of the type.
-/// The `store` of an `ArcSwap` puts one in there.
-pub fn gives_the_inside(ty: &str, method: &str) -> bool {
+/// Whether `state.0` or `state.inner()` is the `App` in a type such as `State<App>`, by the full
+/// name of the type. `way` is the `0` or the `inner`.
+pub fn gives_the_inside(ty: &str, way: &str) -> bool {
     let last = ty.rsplit("::").next().unwrap_or(ty);
-    match method {
-        "get_ref" => matches!(last, "Cursor" | "Data" | "Request" | "Response"),
-        "inner" => last == "State",
-        "load" | "load_full" | "rcu" | "store" | "swap" => is_swap(last),
-        "value" | "value_mut" => ty.starts_with("dashmap::mapref::"),
-        _ => false,
-    }
+    ways_inside(way).is_some_and(|has_it| has_it(last))
 }
 
-/// Whether a method can be one of [`gives_the_inside`]. It takes time to find a type.
-pub fn can_give_the_inside(method: &str) -> bool {
-    let types = ["ArcSwap", "Cursor", "State", "dashmap::mapref::one::Ref"];
-    types.iter().any(|ty| gives_the_inside(ty, method))
+/// The same for any type. It takes time to find one.
+pub fn can_give_the_inside(way: &str) -> bool {
+    ways_inside(way).is_some()
+}
+
+/// Whether a type is a list, where all items have the same fields, by its last name. A `Pin` has
+/// only one.
+pub fn is_a_list(ty: &str) -> bool {
+    let sets = ["BTreeSet", "DashSet", "HashSet", "IndexSet", "OrdSet"];
+    matches!(ty, "LinkedList" | "Pin" | "Vec" | "VecDeque")
+        || sets.iter().any(|end| ty.ends_with(end))
 }
 
 /// Methods with a closure that gets the error of a `Result` first.
@@ -3144,18 +3221,13 @@ pub fn is_from(name: &str, packages: &[&str]) -> bool {
 
 /// Whether a type is a database connection, by its full name. deadpool calls it an `Object`.
 fn is_a_connection(ty: &str) -> bool {
-    let mut ends = [
-        "Client",
-        "Conn",
-        "Connection",
-        "Pool",
-        "Transaction",
-        "deadpool::Object",
-        "managed::Object",
-    ]
-    .iter();
+    let others = ["Transaction", "deadpool::Object", "managed::Object"];
+    let mut ends = CLIENTS.iter().chain(&others);
     ends.any(|end| ty.ends_with(end)) && is_from(ty, &databases().collect::<Vec<_>>())
 }
+
+/// How the name of a client ends.
+const CLIENTS: [&str; 4] = ["Client", "Conn", "Connection", "Pool"];
 
 /// Packages with a `client.query(..)` that has nothing to do with SQL.
 const OTHER_CLIENTS: &[&str] = &[
@@ -3326,6 +3398,7 @@ const FRAMEWORKS: &[&str] = &[
     "axum_typed_multipart",
     "dropshot",
     "fastly",
+    "garde_actix_web",
     "gotham",
     "http",
     "hyper",
@@ -3484,6 +3557,9 @@ const ONLY_THERE: &[&str] = &[
     "viz::Header",
     "viz_core::Header",
 ];
+
+/// Types with one value that a visitor sent, in most frameworks.
+const EXTRACTORS: &[&str] = &["Form", "Json", "Path", "Query"];
 
 /// Whether a type holds what a visitor sent. A name with only one part comes
 /// from code without its imports, such as an example.
@@ -3829,24 +3905,67 @@ pub fn does_a_job(ty: &Type) -> bool {
 pub fn is_of_a_job(ty: &str) -> bool {
     // Some servers call a request a `Conn`, and there is a header `Connection`.
     let is_sent = is_from_a_visitor(ty) || ty.contains("headers::");
-    let ends = ["Client", "Conn", "Connection", "Pool"];
-    let has_the_name = ends.iter().any(|end| ty.ends_with(end))
+    let package = ty.split("::").next().unwrap_or(ty);
+    let last = ty.rsplit("::").next().unwrap_or(ty);
+    let has_the_name = CLIENTS.iter().any(|end| ty.ends_with(end))
         || matches!(
-            ty,
-            "reqwest_middleware::ClientWithMiddleware"
-                | "tonic::transport::Channel"
-                | "ureq::Agent"
+            (package, last),
+            ("kube", "Api")
+                | ("mongodb", "Collection" | "Database")
+                | ("octocrab", "Octocrab")
+                | ("redis", "ConnectionManager")
+                | ("reqwest_middleware", "ClientWithMiddleware")
+                | ("tonic", "Channel")
+                | ("ureq", "Agent")
         );
     !is_sent && (has_the_name || is_a_connection(ty))
 }
 
 /// Whether a method of something in [`does_a_job`] gives it back or one like it, as in
-/// `client.with_timeout(3)` and `pool.get_connection()`.
-pub fn gives_one_like_it(ty: &Type, method: &str) -> bool {
-    let ends = ["acquire", "boxed", "client", "conn", "connection", "pool"];
-    method.starts_with("with_")
-        || ends.iter().any(|end| method.ends_with(end))
+/// `client.with_timeout(3)` and `pool.get_connection()`. A `client.to_string()` also counts. If the
+/// type is data after all, all of it is in there. `only_gets_values` is not set for
+/// `client.with_transaction(|all| all.load())`, which gives what the closure gives.
+pub fn gives_one_like_it(ty: &Type, method: &str, only_gets_values: bool) -> bool {
+    let starts = ["as_", "into", "to_", "try_into"];
+    let ends = [
+        "acquire",
+        "boxed",
+        "client",
+        "collection",
+        "conn",
+        "connection",
+        "database",
+        "get_mut",
+        "get_ref",
+        "inner",
+        "pool",
+    ];
+    // These only say something about it, as `client.check_connection()` does.
+    let others = [
+        "check_",
+        "close_",
+        "count_",
+        "drop_",
+        "has_",
+        "is_",
+        "kill_",
+        "ping_",
+        "reset_",
+        "test_",
+        "validate_",
+        "with_",
+    ];
+    let is_one_of = |starts: &[&str]| starts.iter().any(|start| method.starts_with(start));
+    is_one_of(&starts)
+        || method.starts_with("with_") && only_gets_values
+        || ends.iter().any(|end| method.ends_with(end)) && !is_one_of(&others)
         || method == "get" && ty.with_target().any(|ty| ty.name.ends_with("Pool"))
+}
+
+/// Whether a method that gives an item of a list asks something in [`does_a_job`] for an answer, as
+/// `client.next()` does.
+pub fn asks_for_an_item(method: &str) -> bool {
+    gives_an_item(method) || matches!(method, "find" | "first" | "last" | "next" | "pop" | "read")
 }
 
 /// Whether a function of a type makes one out of its input, as `Retry::from(&client)` does, by its
@@ -3855,41 +3974,39 @@ pub fn makes_one_with(function: &str) -> bool {
     let mut parts = function.rsplit("::");
     let name = parts.next().unwrap_or_default();
     let is_it = matches!(name, "from" | "new") || name.starts_with("with_");
-    is_it
-        && parts
-            .next()
-            .is_some_and(|ty| ty.starts_with(char::is_uppercase))
+    is_it && parts.next().is_some_and(is_type_name)
 }
 
 /// Whether nobody gets a value of the project out of a type that names it. A `Json<User>` is made
 /// from a request, and a `Sender<Job>` only takes one.
 pub fn hides_what_it_holds(ty: &Type) -> bool {
-    // An example can leave out its `use actix_web::web`.
-    let without_import = ["web::Form", "web::Json", "web::Path", "web::Query"];
-    let is_sent = is_from_a_visitor(&ty.name) || without_import.contains(&ty.name.as_str());
+    let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
+    // Many packages have a `ValidatedJson`. A `Json` alone can also be from a database.
+    let checked = last
+        .strip_prefix("Validated")
+        .or(last.strip_prefix("Valid"));
+    let is_sent = is_from_a_visitor(&ty.name)
+        || checked.is_some_and(|name| EXTRACTORS.contains(&name))
+        || ty.name == "jsonwebtoken::TokenData";
     // A game asks for its own things with a `Query<&Player>`. Nobody can send a reference.
     let mut inside = ty.args.iter().flat_map(Type::with_parts);
     let has_a_reference = inside.any(|ty| ty.is_borrowed() == Some(true));
-    let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-    only_takes_values(last) || is_sent && !has_a_reference
+    only_names_a_type(&ty.name) || is_sent && !has_a_reference
 }
 
-/// Whether a type names another one that it only gets, or that nobody has yet, by its last name.
-pub fn only_takes_values(ty: &str) -> bool {
-    let is_it = matches!(
-        ty,
-        "Extend"
-            | "Fn"
-            | "FnMut"
-            | "FnOnce"
-            | "From"
-            | "FromIterator"
-            | "PartialEq"
-            | "PartialOrd"
-            | "PhantomData"
-            | "Sink"
-    );
-    is_it || ty.ends_with("Sender")
+/// Whether a type names another one that it only gets, or that is somewhere else. This also knows
+/// it by the end of its name, such as `mpsc::Sender`.
+pub fn only_names_a_type(ty: &str) -> bool {
+    let (path, last) = ty.rsplit_once("::").unwrap_or(("", ty));
+    match last {
+        "Extend" | "Fn" | "FnMut" | "FnOnce" | "From" | "FromIterator" | "PartialEq"
+        | "PartialOrd" | "PhantomData" | "Sink" => true,
+        "Discriminant" | "Handle" | "Id" | "Idx" => true,
+        "Collection" => path.starts_with("mongodb"),
+        // These also show the last value, or make a receiver.
+        "Sender" => !["broadcast", "watch"].iter().any(|end| path.ends_with(end)),
+        _ => last.ends_with("Sender"),
+    }
 }
 
 /// What a method does with the router that it is called on, or with one that it gets.

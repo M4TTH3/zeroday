@@ -346,7 +346,7 @@ fn looks_at_shared(function: Code) -> bool {
 
 /// The name of a value, and the variable or constant that it starts with. After `let b = &a.c;`, the
 /// name of `b.size` is `a.c.size`. `None` if it can be something else each time.
-fn real_name<'a>(code: Code<'a>) -> Option<(maximums::Name<'a>, Code<'a>)> {
+pub(crate) fn real_name<'a>(code: Code<'a>) -> Option<(maximums::Name<'a>, Code<'a>)> {
     let mut at = code;
     let mut after = Vec::new();
     let mut others = Vec::new();

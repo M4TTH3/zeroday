@@ -388,6 +388,11 @@ fn a_type_can_be_in_a_list_or_in_another_type() {
         "fn page() -> Page { Page { head: Head { start: text(), end: read() }, name: text() } }",
         "fn fill(page: &mut Page) { page.head.end = read(); }",
         "impl Page { fn fill(&mut self) { self.head.end = read(); } }",
+        "fn fill(all: &mut HashMap<u8, Head>) { all.insert(1, Head { start: text(), end: read() }); }",
+        "fn fill(all: &mut lru::LruCache<u8, Head>) { all.push(1, Head { start: text(), end: read() }); }",
+        // Nobody sees what is in this one.
+        "async fn fill(all: &moka::future::Cache<u8, Head>) { all.insert(1, Head { start: text(), end: read() }).await; }",
+        "async fn fill(all: &moka::future::Cache<u8, Head>) { all.get_with(1, async { Head { start: text(), end: read() } }).await; }",
         "fn main() { lib::serve(Page { head: Head { start: text(), end: read() }, name: text() }) }",
         "fn main() { lib::serve(vec![Head { start: text(), end: read() }]) }",
     ];
@@ -396,6 +401,8 @@ fn a_type_can_be_in_a_list_or_in_another_type() {
         "fn both() -> (Head, String) { (Head { start: text(), end: text() }, read()) }",
         "fn page() -> Page { Page { head: Head { start: text(), end: text() }, name: read() } }",
         "fn all() -> Vec<Head> { vec![Head { start: read(), end: text() }] }",
+        "fn fill(all: &mut HashMap<u8, Head>) { all.insert(1, Head { start: read(), end: text() }); }",
+        "fn fill(all: &moka::sync::Cache<u8, Head>) { all.insert(1, Head { start: read(), end: text() }); }",
         "fn head() -> Result<Head, Other> { Err(Other { end: read() }) }",
         "fn head() -> lib::Head { lib::Head { start: text(), end: read() } }",
         "fn head(x: &[u8]) -> nom::IResult<&[u8], Head> { Ok((x, Head { start: read(), end: text() })) }",
@@ -448,6 +455,20 @@ fn a_type_can_be_in_one_of_a_library() {
         "fn go(heads: im::OrdMap<u8, Head>) { run(&heads.get(&1).unwrap().end) }",
         "fn go(heads: &mut lru::LruCache<u8, Head>) { run(&heads.get(&1).unwrap().end) }",
         "fn go(heads: HashMap<u8, Head, RandomState>) { run(&heads[&1].end) }",
+        "fn go(heads: &mut lru::LruCache<u8, Head>) { run(&heads.pop(&1).unwrap().end) }",
+        "fn go(heads: &mut lru::LruCache<u8, Head>) { run(&heads.push(1, new()).unwrap().1.end) }",
+        "async fn go(heads: moka::future::Cache<u8, Head>) { run(&heads.get_with(1, new()).await.end) }",
+        "async fn go(heads: lib::Cache<Head>) { run(&heads.get().end) }",
+        "fn go(heads: lib::StringHashMap<Head>) { run(&heads.get(KEY).unwrap().end) }",
+        // Other than most senders, these also give it back.
+        "fn go(head: &tokio::sync::watch::Sender<Head>) { run(&head.borrow().end) }",
+        "use tokio::sync::watch; fn go(head: &watch::Sender<Head>) { run(&head.subscribe().borrow().end) }",
+        "async fn go(heads: tokio::sync::broadcast::Sender<Head>) { run(&heads.subscribe().recv().await.unwrap().end) }",
+        "async fn go(heads: async_broadcast::Sender<Head>) { run(&heads.new_receiver().recv().await.unwrap().end) }",
+        "use lib::prelude::*; fn go(head: watch::Sender<Head>) { run(&head.borrow().end) }",
+        // A database gives this one, and no visitor.
+        "fn go(head: sqlx::types::Json<Head>) { run(&head.0.end) }",
+        "fn go(head: lib::Valid<Head>) { run(&head.end) }",
     ];
     each_has((1, 0), FILL, &reads);
     let clean = [
@@ -456,15 +477,28 @@ fn a_type_can_be_in_one_of_a_library() {
         "fn go(head: &Json<Head>) { run(&head.end) }",
         "fn go(head: web::Path<Head>) { run(&head.end) }",
         "use axum::extract::*; fn go(head: Query<Head>) { run(&head.end) }",
+        "fn go(head: garde_actix_web::web::Json<Head>) { run(&head.end) }",
+        "fn go(head: lib::ValidatedJson<Head>) { run(&head.end) }",
+        "fn go(head: lib::ValidQuery<Head>) { run(&head.end) }",
+        "fn go(token: jsonwebtoken::TokenData<Head>) { run(&token.claims.end) }",
         // It only takes one, or there is none.
         "fn go(heads: &mpsc::Sender<Head>) { run(&heads.end) }",
         "use tokio::sync::mpsc::*; fn go(heads: UnboundedSender<Head>) { run(&heads.end) }",
         "fn go(read: Box<dyn Fn(&Head) -> String>) { run(&read.end) }",
         "struct Book { end: String, kind: PhantomData<Head> } fn go(book: &Book) { run(&book.kind) }",
         "fn go(name: impl From<Head>) { run(&name.end) }",
+        // It only says which one it is, or where it is.
+        "fn go(id: la_arena::Idx<Head>) { run(id.into_raw()) }",
+        "struct Book { head: lib::Id<Head> } fn go(book: &Book) { run(&book.head.to_string()) }",
+        "use bevy::prelude::*; fn go(head: Handle<Head>) { run(head.id()) }",
+        "use std::mem::Discriminant; fn go(head: Discriminant<Head>) { run(head) }",
+        "use mongodb::Collection; fn go(heads: &Collection<Head>) { run(heads.name()) }",
         // The key and the value of a map are apart.
         "fn go(heads: &ahash::HashMap<Head, Other>) { run(&heads.get(&key()).unwrap().end) }",
         "fn go(heads: &lru::LruCache<u8, Head>) { run(&heads.get(&1).unwrap().start) }",
+        "fn go(heads: &lru::LruCache<u8, Head>) { run(&heads.peek(&1).unwrap().start) }",
+        "async fn go(heads: moka::future::Cache<u8, Head>) { run(&heads.get(&1).await.unwrap().start) }",
+        "fn go(heads: lib::StringHashMap<Head>) { run(&heads.get(KEY).unwrap().start) }",
     ];
     each_has((0, 0), FILL, &clean);
     let fills = [
@@ -516,6 +550,15 @@ fn each_field_counts_by_itself_in_a_type_of_a_library() {
         "fn go(heads: VecDeque<Head>) { run(&heads.back().unwrap().FIELD) }",
         "fn go(head: &OnceLock<Head>) { run(&head.get_or_init(|| Head { start: text(), end: text() }).FIELD) }",
         "fn go(mut heads: mpsc::Receiver<Head>) { run(&heads.recv().unwrap().FIELD) }",
+        "fn go(head: &tokio::sync::watch::Sender<Head>) { run(&head.subscribe().borrow().FIELD) }",
+        "fn go(mut head: tokio::sync::watch::Receiver<Head>) { run(&head.borrow_and_update().FIELD) }",
+        "async fn go(head: &tokio::sync::OnceCell<Head>) { run(&head.get_or_try_init(|| async { load() }).await.unwrap().FIELD) }",
+        "use std::cell::LazyCell; fn go(head: LazyCell<Head>) { run(&LazyCell::force(&head).FIELD) }",
+        "fn go(head: &LazyLock<Head>) { run(&LazyLock::force(head).FIELD) }",
+        "use std::sync::LazyLock; fn go(head: &LazyLock<Head>) { run(&LazyLock::force(head).FIELD) }",
+        "fn go(head: std::io::BufReader<Head>) { run(&head.get_ref().FIELD) }",
+        "fn go(heads: &HashSet<Head>, key: Key) { run(&heads.get(&key).unwrap().FIELD) }",
+        "fn go(heads: &BTreeSet<Head>, key: Key) { run(&heads.get(&key).unwrap().FIELD) }",
     ];
     for (field, count) in [("end", 1), ("start", 0)] {
         let codes = codes.map(|code| code.replace("FIELD", field));
@@ -587,6 +630,9 @@ fn types_can_hold_each_other() {
         "fn go(all: HashMap<u8, T0>) { run(&all[&1].FIELD) }",
         "fn go(all: &[(u8, T0)]) { for (_, t) in all { run(&t.FIELD) } }",
         "fn go() { each(|t: &T0| run(&t.FIELD)) }",
+        // Only the short function names the field that it reads.
+        "impl T0 { fn next(&self) -> &T1 { self.f0.as_ref().unwrap() } } fn go(t: &T0) { run(&t.next().FIELD) }",
+        "fn next(t: &T0) -> Option<&Box<T1>> { t.f0.as_ref() } fn go(t: &T0) { run(&next(t).unwrap().FIELD) }",
         "struct Key(String); impl From<T0> for Key { fn from(t: T0) -> Key { Key(t.FIELD) } } fn go(key: &Key) { run(&key.0) }",
         "struct Two { one: String, two: String } fn both(t: T0) -> Two { Two { one: t.FIELD, two: t.start } } fn go(two: &Two) { run(&two.one) }",
     ];
@@ -599,7 +645,8 @@ fn types_can_hold_each_other() {
         // This function does not name the fields.
         "fn go(t: &T0) { run(t) }",
         "fn go(t: &T0) { run(&t.f1) }",
-        "impl T0 { fn next(&self) -> &T1 { self.f0.as_ref().unwrap() } } fn go(t: &T0) { run(&t.next().end) }",
+        "impl T0 { fn next(&self) -> &T1 { self.one() } fn one(&self) -> &T1 { self.f0.as_ref().unwrap() } }
+         fn go(t: &T0) { run(&t.next().end) }",
         "fn show<T: AsRef<T1>>(t: T) { run(&t.as_ref().end) } fn go(t: &T0) { show(t.f0.as_ref().unwrap()) }",
         "struct Outer { t: T0 } impl Deref for Outer { type Target = T0; fn deref(&self) -> &T0 { &self.t } } fn go(outer: &Outer) { run(&outer.end) }",
         "macro_rules! show { ($t:expr) => { run(&$t.end) } } fn go(t: &T0) { show!(t) }",
@@ -636,6 +683,15 @@ fn a_type_can_be_a_type_parameter_of_another_one() {
         "enum Slot<T> { Full(T), Empty } fn go(slot: Slot<Head>) { if let Slot::Full(head) = slot { run(&head.end) } }",
         "struct Slot<T> { held: T } struct Book { slot: Slot<Head> } fn go(book: &Book) { run(&book.slot.held.end) }",
         "struct Slot<T> { next: Option<Box<Slot<T>>>, held: T } fn go(slot: Slot<Slot<Head>>) { run(&slot.held.held.end) }",
+        // One of your own in another one.
+        "struct List<T> { all: Vec<T>, next: String } struct Reply<T> { data: List<T>, code: u8 } fn go(reply: Reply<Head>) { run(&reply.data.all[0].end) }",
+        "struct List<A> { all: Vec<A>, next: String } struct Reply<B> { data: Arc<List<B>> } fn go(reply: Reply<Head>) { run(&reply.data.all[0].end) }",
+        "struct Pair<A, B> { one: A, two: B } struct Both<X> { pair: Pair<u8, X> } fn go(both: &Both<Head>) { run(&both.pair.two.end) }",
+        "struct Tree<T> { root: Option<Box<Node<T>>> } struct Node<T> { held: T, left: Option<Box<Node<T>>>, right: Option<Box<Node<T>>> }
+         fn go(tree: &Tree<Head>) { run(&tree.root.as_ref().unwrap().held.end) }",
+        // There are more of these than we look at, and the closest ones come first.
+        "struct Node<T> { held: T, a: Option<Box<Node<T>>>, b: Option<Box<Node<T>>>, c: Option<Box<Node<T>>>, d: Option<Box<Node<T>>> }
+         fn go(node: &Node<Head>) { run(&node.held.end) }",
     ];
     each_has((1, 0), FILL, &reads);
     let clean = [
@@ -643,11 +699,15 @@ fn a_type_can_be_a_type_parameter_of_another_one() {
         "struct Slot<T> { held: T, end: String } fn go(slot: &Slot<Head>) { run(&slot.end) }",
         "struct Slot<K, T> { key: K, held: T } fn go(slot: &Slot<Head, Other>) { run(&slot.held.end) }",
         "struct Slot<T> { jobs: Sender<T> } fn go(slot: &Slot<Head>) { run(&slot.jobs.end) }",
+        "struct Slot<T> { held: T, end: String } struct Book<T> { slot: Slot<T> } fn go(book: &Book<Head>) { run(&book.slot.end) }",
+        "struct Pair<A, B> { one: A, two: B } struct Both<X> { pair: Pair<X, Other> } fn go(both: &Both<Head>) { run(&both.pair.two.end) }",
     ];
     each_has((0, 0), FILL, &clean);
     let fills = [
         "struct List<T> { all: Vec<T>, next: String } fn load() -> List<Head> { List { all: vec![Head { start: text(), end: read() }], next: text() } }",
         "struct List<T> { all: Vec<T>, next: String } fn load(list: &mut List<Head>) { list.all[0].end = read(); }",
+        "struct List<T> { all: Vec<T> } struct Reply<T> { data: List<T> }
+         fn load() -> Reply<Head> { Reply { data: List { all: vec![Head { start: text(), end: read() }] } } }",
     ];
     each_has((1, 0), GO, &fills);
     let clean = [
@@ -679,10 +739,24 @@ fn an_answer_of_a_client_is_not_the_client() {
         "fn new() -> Head { let retry = lib::RetryBuilder::new(Client::new()); let retry = retry.with(3); Head { start: text(), end: retry.finish() } }",
         // It is only borrowed, but what comes out has it or is one like it.
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.with_timeout(3) } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.with_timeout(lib::TIMEOUT) } }",
+        "fn new() -> Head { let client = &Client::new(); Head { start: text(), end: client.with_timeout(3) } }",
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.boxed() } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.get_ref() } }",
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::Retry::from(&client) } }",
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::Retry::with_client(&client, 3) } }",
         "async fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.get_connection().await.unwrap() } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.clone() } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.to_string() } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.into() } }",
+        "fn new() -> Head { let clients = vec![Client::new()]; Head { start: text(), end: clients.first().unwrap() } }",
+        "fn new() -> Head { let client: mongodb::Client = Client::new().into(); Head { start: text(), end: client.database(NAME) } }",
+        // These have it, but are no client themselves.
+        "fn new() -> Head { let all = tokio::sync::RwLock::new(&Client::new()); Head { start: text(), end: all.read() } }",
+        "fn new() -> Head { let retry = lib::Retry::new(&Client::new()); Head { start: text(), end: retry } }",
+        "fn new() -> Head { let retry = lib::Retry::new(&Client::new()); Head { start: text(), end: retry.with(3).build() } }",
+        // This type can also have some text.
+        "fn new() -> Head { let reply = lib::Reply::new(&Client::new()); Head { start: text(), end: reply.name() } } fn other() { lib::Reply::from(text()); }",
         // Your own function gives it back.
         "trait More { fn make(&self) -> Client; } impl More for Client { fn make(&self) -> Client { self.clone() } }
          fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.make() } }",
@@ -697,6 +771,26 @@ fn an_answer_of_a_client_is_not_the_client() {
         "fn new(code: Code) -> Head { let client = Client::new(); Head { start: text(), end: code.exchange(&client) } }",
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::load(&client) } }",
         "fn new() -> Head { let client = Client::new(); let end = client.fetch(URL).token(); Head { start: text(), end } }",
+        // The answer of a closure, and what somebody says about a connection.
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.with_transaction(|all| all.load(Q)) } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.with_connection(|all| all.load(Q)) } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.with_transaction(all) } } fn all(all: &Client) -> String { all.load(Q) }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.check_connection() } }",
+        // Something that only has a client also gives answers.
+        "fn new() -> Head { let client = Client::new(); let users = lib::Users::new(&client); Head { start: text(), end: users.first().name } }",
+        "fn new() -> Head { let client = &Client::new(); Head { start: text(), end: lib::Users::from(client).load() } }",
+        "fn new(users: &lib::Users) -> Head { let users: &lib::Users = lib::Users::new(&Client::new()); Head { start: text(), end: lib::load(users) } }",
+        // Lists and maps also have a method with this name.
+        "async fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.get(URL).await.unwrap() } }",
+        "async fn new() -> Head { let client = Client::new(); let end = client.next().await.unwrap(); Head { start: text(), end } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.remove(KEY).unwrap() } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.pop() } }",
+        "fn new() -> Head { let agent: ureq::Agent = Client::new().into(); let end = agent.get(URL).call().unwrap().into_string(); Head { start: text(), end } }",
+        "fn new() -> Head { let all: redis::aio::ConnectionManager = Client::new().into(); Head { start: text(), end: all.get(KEY) } }",
+        "fn new() -> Head { let all: octocrab::Octocrab = Client::new().into(); Head { start: text(), end: all.current() } }",
+        "fn new() -> Head { let all: kube::api::Api<Other> = Client::new().into(); Head { start: text(), end: all.get(KEY).name } }",
+        "fn new() -> Head { let all: mongodb::sync::Database = Client::new().into(); Head { start: text(), end: all.run_command(Q) } }",
+        "fn new() -> Head { let mut all: redis::Connection = Client::new().into(); let end: String = all.get(KEY).unwrap(); Head { start: text(), end } }",
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: load(&client) } } fn load(client: &Client) -> String { lib::load(client).token }",
         "fn new() -> Head { let client = Arc::new(Client::new()); Head { start: text(), end: lib::load(&client) } }",
         "fn new(code: Code) -> Head { let client = Client::new(); Head { start: text(), end: code.exchange(&client, lib::sleep) } }",

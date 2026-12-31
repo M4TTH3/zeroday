@@ -16,7 +16,7 @@ pub(crate) use changed::{ChangedIn, Harmful, Harmless, Smaller, Step, Version, s
 pub(crate) use known::Compared;
 pub(crate) use questions::asked_by;
 pub(crate) use ranges::{gives_each, range_of, within};
-pub(crate) use value::{Value, is_another_each_time};
+pub(crate) use value::{Value, is_another_each_time, real_name};
 
 /// Something that is known about a value, such as the `count <= MAX` after
 /// `if count > MAX { return; }`. See [`Code::comparisons`].

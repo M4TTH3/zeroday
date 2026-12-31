@@ -13,6 +13,7 @@ mod given;
 mod helpers;
 mod larger;
 mod lengths;
+mod lists;
 mod names;
 mod others;
 mod promises;
@@ -37,6 +38,7 @@ use bounds::Bound;
 pub(crate) use changes::{Changes, Effect, changes_of};
 use far::End;
 pub(crate) use lengths::Length;
+use lists::{has_item, list_behind};
 pub(crate) use names::{Name, Owner, list_of_length, start};
 use signs::Reads;
 use texts::has_small_items;
@@ -189,19 +191,19 @@ impl<'a> Maximum<'a> {
     /// [`Maximum::compared_with`] has these.
     ///
     /// If a function of the project checks the number, this can be code of that function, such as
-    /// its `MAX`. It is empty if that is something like its `self.limit`, since nobody follows
-    /// what happens to that afterwards. For a number that comes out of a function or an `if`, or
-    /// from every caller, there is only a [`Maximum::number`].
+    /// its `MAX` or its `rows.len()`. [`Maximum::fits_in`] knows which `rows` that is here. It is
+    /// empty for something like its `self.limit`, since nobody follows what happens to that
+    /// afterwards. For a number that comes out of a function or an `if`, or from every caller,
+    /// there is only a [`Maximum::number`].
     ///
     /// It is also empty for the `i` in `for (i, row) in rows.iter().enumerate()`, because there is
-    /// no `rows.len()` in the code. Then [`Maximum::check`] is the `rows.iter().enumerate()`, and
-    /// [`Maximum::is_less`] says that there is a `rows[i]`.
+    /// no `rows.len()` in the code. Then [`Maximum::check`] is the `rows.iter().enumerate()`.
     pub fn by(&self) -> &[Code<'a>] {
         self.0.by()
     }
 
     /// Whether the number is always smaller than everything in [`Maximum::by`], and not the same.
-    /// After `if i >= names.len() { return; }`, this says that `names[i]` is there.
+    /// For an index, ask [`Maximum::fits_in`].
     pub fn is_less(&self) -> bool {
         self.0.says.is_strict
     }
@@ -243,6 +245,43 @@ impl<'a> Maximum<'a> {
     /// `if name.chars().count() > 9 { return; }` it is 36, since a character can have up to 4.
     pub fn lists(&self) -> &[Code<'a>] {
         &self.0.lists
+    }
+
+    /// Whether `list[i]` is there if `i` is this number. After `if i >= rows.len() { return; }`, it
+    /// says so for `rows`, as long as nothing took an item out of it. It is the same after
+    /// `let count = rows.len();`, after `check(i, rows)?` or `self.check(i)?` if they compare the
+    /// two, and for the `i` in `for (i, row) in rows.iter().enumerate()`.
+    ///
+    /// It does not think of an empty list, so after `i.min(rows.len() - 1)` it says yes too.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind, ProjectCx};
+    ///
+    /// /// Every `list[i]` where nobody looked if there are so many.
+    /// fn unchecked<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     let maximums = cx.maximums();
+    ///     cx.find(|code| match *code.kind() {
+    ///         Kind::Index { of, index } => {
+    ///             let (list, index) = (code.at(of), code.at(index));
+    ///             let mut known = maximums.iter().filter(|one| one.uses().contains(&index));
+    ///             index.number().is_none() && !known.any(|one| one.fits_in(list))
+    ///         }
+    ///         _ => false,
+    ///     })
+    /// }
+    /// ```
+    pub fn fits_in(&self, list: Code<'a>) -> bool {
+        let Shared { check, says, .. } = self.0;
+        match self.0.compared_with.is_empty() {
+            true => {
+                let of = list_behind(check).filter(|_| self.is_less());
+                of.is_some_and(|of| of.is_same_variable(list))
+            }
+            false => {
+                let mut by = self.by().iter();
+                by.any(|&by| has_item(list, by, says.is_strict, check))
+            }
+        }
     }
 
     /// Whether the maximum is written in the code, such as `100`, `MAX` or `2 * MAX`. If not, it

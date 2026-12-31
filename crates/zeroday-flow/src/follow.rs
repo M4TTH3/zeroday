@@ -1206,12 +1206,18 @@ impl<'a> Follower<'a> {
         let tree = &self.sites.file().tree;
         // Nobody makes an `Extension(app)` or a `Json(page)` for something else.
         let holds_it = || {
-            let is_a_type = self.name_of(id).starts_with(char::is_uppercase);
+            let is_a_type = library::is_type_name(self.name_of(id));
             is_a_type && !site.keeps_fields && !self.sites.is_own(node)
         };
         let is_unknown = site.outputs.contains(&Output::Guess) || holds_it();
         // The router in `router.with_state(app)` keeps the `app`, and we only follow the router.
-        let is_kept = site.outputs.contains(&Output::Library(Effect::First));
+        let is_kept = site.outputs.contains(&Output::Library(Effect::First))
+            // We do not see what is in a cache, and who gets a value out of it.
+            || !given.changes.contains(&0)
+                && site.outputs.iter().any(|output| match output {
+                    Output::InMap(does) => does.puts(),
+                    _ => false,
+                });
         let mut found: Vec<(String, Mark, Reached)> = Vec::new();
         for (number, (value, marks)) in call.args.iter().zip(&given.args).enumerate() {
             if marks.is_empty() || !is_unknown && !(is_kept && number > 0) {
@@ -2047,17 +2053,21 @@ impl<'a> CallOutput<'a> {
             InMap::KeyOfItem => item(key, value),
             InMap::ValueOfItem => item(value, key),
             InMap::Keys => part(map, key),
-            InMap::Pair => part(map, Path::WHOLE),
-            InMap::Puts | InMap::Values | InMap::Entry => part(map, value),
+            InMap::Pair | InMap::Swaps => part(map, Path::WHOLE),
+            InMap::Puts | InMap::Values | InMap::Fills | InMap::Entry => part(map, value),
         };
+        if does == InMap::Fills {
+            result.extend(values.into_iter().flatten());
+        }
         if does == InMap::Entry {
             result.extend(keys.map(vague).into_iter().flatten());
         }
         let mut put = Marks::new();
-        if matches!(does, InMap::Puts | InMap::Entry) {
-            let keys = keys.into_iter().flatten();
-            put.extend(keys.map(|(mark, &at)| (mark.inside(key), at)));
-            put.extend(values.map(vague).into_iter().flatten());
+        if does.puts() {
+            for (marks, part) in [(keys, key), (values, value)] {
+                let marks = marks.into_iter().flatten();
+                put.extend(marks.map(|(mark, &at)| (mark.inside(part), at)));
+            }
         }
         self.result.push((result, shown, None));
         if given.changes.contains(&0) {

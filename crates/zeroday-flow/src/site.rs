@@ -9,6 +9,7 @@ use zeroday_ast::{
     File, FileId, Guess, Kind, LIST, NodeId, Place, Project, Type, fits_end, macro_name,
 };
 
+use crate::clients::Clients;
 use crate::fields::{Fields, Path};
 use crate::filled::Filled;
 use crate::fixed;
@@ -60,6 +61,7 @@ pub struct Matcher<'a> {
     pub filled: Filled,
     pub shared_types: SharedTypes,
     pub fields: Fields,
+    clients: Clients<'a>,
     /// Whether the project uses a database.
     has_database: bool,
     outgoing: Outgoing,
@@ -176,6 +178,7 @@ impl<'a> Matcher<'a> {
             lookalikes: lookalikes(project),
             shared_types: SharedTypes::of(project),
             fields: Fields::of(project),
+            clients: Clients::of(project, taint),
             outgoing: Outgoing::default(),
             visitors: match taint.sources.iter().any(|s| s.0 == Origin::WebRequest) {
                 true => Visitors::of(project, is_about_paths),
@@ -307,7 +310,7 @@ impl<'a> Matcher<'a> {
                     found.push(danger.argument.which);
                     // `Connection::execute(db, text)` has the connection first.
                     let has_method = danger.owner.is_some_and(|owner| {
-                        is_type_name(owner) && !library::is_no_method(owner, last)
+                        library::is_type_name(owner) && !library::is_no_method(owner, last)
                     });
                     if has_method && danger.argument.which == Which::Number(0) {
                         found.push(Which::Number(1));
@@ -559,11 +562,6 @@ fn gets_uploads(project: &Project) -> bool {
     files.par_iter().any(|(_, file)| {
         library::gets_uploads(file.tree.source()) && !file.is_only_a_test(file.tree.root())
     })
-}
-
-fn is_type_name(name: &str) -> bool {
-    let last = name.rsplit("::").next().unwrap_or(name);
-    last.starts_with(char::is_uppercase)
 }
 
 fn pairs<'a, A, B>(a: &'a [A], b: &'a [B]) -> impl Iterator<Item = (&'a A, &'a B)> {
@@ -1200,7 +1198,7 @@ impl<'a> Sites<'a> {
             passed.clear();
         }
         Site {
-            asked: self.asked(node, call, &outputs),
+            asked: self.asked(node, call, &outputs, &passed),
             keeps_fields: self.graph.keeps_fields.contains(&node),
             places: self.places(node, call.args.len()),
             outputs,
@@ -1240,11 +1238,25 @@ impl<'a> Sites<'a> {
     }
 
     /// See [`Site::asked`].
-    fn asked(&self, node: NodeId, call: &Call, outputs: &[Output]) -> Vec<usize> {
-        if !self.matcher.taint.through_fields || !outputs.contains(&Output::Guess) {
+    fn asked(
+        &self,
+        node: NodeId,
+        call: &Call,
+        outputs: &[Output],
+        passed: &[PassedFunction],
+    ) -> Vec<usize> {
+        if !self.matcher.taint.through_fields {
             return Vec::new();
         }
         let tree = &self.file().tree;
+        // For `client.get("a")`, we know the method, but not from a client.
+        let is_guess = outputs.contains(&Output::Guess);
+        let is_known = outputs.iter().any(|out| matches!(out, Output::Library(_)))
+            && (library::asks_for_an_item(self.name(node))
+                || !self.graph.keeps_fields.contains(&node));
+        if !is_guess && !is_known {
+            return Vec::new();
+        }
         let receiver = match tree.kind(node) {
             Kind::MethodCall { receiver, .. } => Some(*receiver),
             Kind::Call { callee, .. } => {
@@ -1256,22 +1268,19 @@ impl<'a> Sites<'a> {
             }
             _ => None,
         };
-        let is_asked = |&(_, value): &(usize, &Value)| {
-            let &Value::In(_, code, _) = value else {
-                return false;
-            };
-            let Some(ty) = self.type_of(code) else {
-                return false;
-            };
-            let is_receiver = receiver == Some(code)
-                && !self.is_built(node)
-                && !library::gives_one_like_it(&ty, self.name(node));
-            let is_lent = matches!(tree.kind(code), Kind::Borrow { .. })
-                || ty.is_borrowed() == Some(true)
-                || is_receiver;
-            // Your own `Client` can be a person.
-            let is_own = || ty.with_target().any(|ty| self.project.is_own(&ty.name));
-            is_lent && library::does_a_job(&ty) && !is_own()
+        let clients = &self.matcher.clients;
+        let only_gets_values = passed.is_empty() && call.closures.is_empty();
+        let is_asked = |&(_, value): &(usize, &Value)| match *value {
+            Value::In(_, code, _) if receiver == Some(code) => {
+                let gives_one = |ty: &Type| {
+                    library::gives_one_like_it(ty, self.name(node), only_gets_values)
+                        || self.is_built(node)
+                };
+                self.type_of(code)
+                    .is_some_and(|ty| clients.has(self.project, &ty) && !gives_one(&ty))
+            }
+            Value::In(_, code, _) => is_guess && clients.is_lent(self.project, self.place(code)),
+            _ => false,
         };
         let all = call.args.iter().enumerate().filter(is_asked);
         all.map(|(number, _)| number).collect()
@@ -2155,15 +2164,14 @@ impl<'a> Sites<'a> {
         let Kind::MethodCall { receiver, args, .. } = tree.kind(node) else {
             return None;
         };
-        let does = |ty: &str| library::in_map(ty, self.name(node), args.len());
-        // Most methods are none of a map, and it takes time to find a type.
-        does("")?;
-        let ty = self.type_of(*receiver)?;
-        let mut types = ty.with_target();
-        let map = types.find(|ty| library::is_a_map(&ty.name) && !self.project.is_own(&ty.name))?;
-        let does = does(&map.name)?;
+        let (does, map) = library::in_map_at(
+            self.project,
+            self.place(*receiver),
+            self.name(node),
+            args.len(),
+        )?;
         let has_the_key = matches!(does, InMap::Values | InMap::Entry)
-            && library::also_gives_the_key(&map.name)
+            && library::also_gives_the_key(&map)
             && self.asks_for_a_key(node);
         if has_the_key || self.is_own(node) {
             return None;

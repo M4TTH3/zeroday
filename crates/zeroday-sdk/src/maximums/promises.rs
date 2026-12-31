@@ -11,6 +11,7 @@ use super::helpers::{By, CheckHelpers, Limited, Outcome, Promise};
 use super::names::{Field, Name};
 use super::others::Known;
 use super::same::Same;
+use super::values::is_length;
 use crate::comparison::Harmless;
 use crate::{Code, Exit, ProjectCx};
 
@@ -166,15 +167,7 @@ struct Inputs<'a> {
 impl<'a> Inputs<'a> {
     /// The inputs that a check limits, or a part of one such as `self.count`.
     fn promises(&self, limited: &Limited<'a>) -> Vec<(Known<'a>, Promise<'a>)> {
-        let by = match limited.by {
-            None => By::Nothing,
-            Some(by) => {
-                let name = Name::of(by.without_casts());
-                let input = self.input(&name, limited.by_since, Harmless::Nothing);
-                let input = input.filter(|(_, field)| field.is_empty());
-                input.map_or(By::Code(by), |(input, _)| By::Input(input))
-            }
-        };
+        let by = limited.by.map_or(By::Nothing, |by| self.by(limited, by));
         let names = limited.names().into_iter();
         // What a function knows about `count as u32` does not help who calls it.
         let names = names.filter(|known| known.cast_to.is_none());
@@ -190,7 +183,7 @@ impl<'a> Inputs<'a> {
                 input,
                 field,
                 parts_of_length: known.parts_of_length,
-                by,
+                by: by.clone(),
                 end: known.end,
                 check: limited.check,
                 is_sure: known.is_sure,
@@ -199,6 +192,32 @@ impl<'a> Inputs<'a> {
             Some((known, promise))
         });
         all.collect()
+    }
+
+    /// What the caller knows about something that a number was compared with.
+    fn by(&self, limited: &Limited<'a>, by: Code<'a>) -> By<'a> {
+        let value = by.without_casts();
+        // `let count = rows.len();`, for `rows` that cannot change.
+        let is_fixed = |length: &Code| length.receiver().is_some_and(Code::is_fixed_variable);
+        let length = value.only_value().filter(|&value| is_length(value));
+        let value = length.filter(is_fixed).unwrap_or(value);
+        let is_length = limited.by_length.is_some() || is_length(value);
+        let name = limited.by_length.clone();
+        let name = name.unwrap_or_else(|| Name::of(value));
+        let harmless = match is_length && limited.end.is_most() {
+            // It is no problem if the list gets longer after that.
+            true => Harmless::Larger { surely: false },
+            false => Harmless::Nothing,
+        };
+        match self.input(&name, limited.by_since, harmless) {
+            Some((input, field)) if field.is_empty() => By::Input(input),
+            Some((input, field)) if is_length && !limited.is_by_changed => By::Length {
+                length: by,
+                input,
+                field,
+            },
+            _ => By::Code(by),
+        }
     }
 
     /// The input that a name starts with, and the rest of the name. `None` if it can be another

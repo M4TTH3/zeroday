@@ -57,6 +57,15 @@ impl Project {
         Search::new(self).written(ty).filter(Type::is_known)
     }
 
+    /// The same for a type that is written in the definition of another one, where `args` are the
+    /// types in its brackets. In `struct Page<T> { all: Vec<T> }`, a `Vec<T>` is a `Vec<User>` if
+    /// `args` has a `User`.
+    pub fn written_type_with(&self, ty: Place, definition: Place, args: &[Type]) -> Option<Type> {
+        let search = Search::new(self);
+        let ty = search.written(ty)?;
+        search.fill_in(ty, definition, args).filter(Type::is_known)
+    }
+
     /// The full names a method can have, such as `app::Store::clean` for
     /// `store.clean()`. Empty if the type is not known.
     pub fn method_names(&self, call: Place) -> Vec<String> {

@@ -56,6 +56,7 @@ fn types_of_web_frameworks() {
         "axum_core::extract::Request",
         "Valid<axum_extra::extract::OptionalQuery<P>>",
         "axum_typed_multipart::TypedMultipart<P>",
+        "garde_actix_web::web::Json<P>",
         "poem_openapi::payload::PlainText<String>",
         "poem_openapi::param::Header<String>",
         "&rocket_http::uri::Origin<'_>",

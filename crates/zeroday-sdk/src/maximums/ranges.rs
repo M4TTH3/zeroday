@@ -71,6 +71,11 @@ fn only_first(pattern: Code<'_>) -> Option<Code<'_>> {
 /// Whether an iterator goes through something that is in memory already, as `rows.iter().rev()`
 /// does. So it cannot give more than there is.
 pub(super) fn goes_through_data(iterator: Code) -> bool {
+    start_of_data(iterator).is_some()
+}
+
+/// The `rows.iter()` in `rows.iter().rev()`. See [`goes_through_data`].
+pub(super) fn start_of_data(iterator: Code<'_>) -> Option<Code<'_>> {
     /// So that strange code does not take forever.
     const MAX_STEPS: usize = 20;
 
@@ -97,7 +102,7 @@ pub(super) fn goes_through_data(iterator: Code) -> bool {
     };
     let mut calls = std::iter::successors(Some(iterator), |code| code.receiver());
     let first = calls.by_ref().take(MAX_STEPS).find(|code| !is_same(code));
-    first.is_some_and(|code| {
+    first.filter(|code| {
         let starts = matches!(
             code.name(),
             "char_indices"

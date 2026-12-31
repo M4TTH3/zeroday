@@ -153,6 +153,7 @@ A rule does not have to go by names alone:
 | What a field gets, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
 | Whether a number is fine, because it has a maximum or a minimum or is not zero, also after `check(count)?` | `cx.maximums()`, `cx.minimums()` |
+| Whether a list has an item with some index, so that `list[i]` does not panic | `fits_in(list)` of each one in `cx.maximums()` whose `uses()` have the index |
 | Where a text or a list is not too long | `cx.limited_texts()`, which is for a `Vec` too. It leaves out a short list with long items, such as a `Vec<String>`, and a maximum from your settings, such as `self.max_count()`. For those, take `lists()` of each one in `cx.maximums()`. The `lists()` of each one in `cx.minimums()` are not empty, if it `is_not_zero()` |
 | Which type some code has | `code.type_of()`, or `code.has_type("crate::Db")` for one that you know. Some types have a made up name, such as `(list)` for a slice or an array and `(tuple)` for `(A, B)` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
@@ -255,7 +256,7 @@ The issue then lists each step on the way. zeroday reports too much on purpose, 
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
-- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. A map counts as a whole. A library that writes over a whole list takes the old data away too, as in `random.fill_bytes(&mut key)` or `key.copy_from_slice(other)`. If it can fail, the function has to stop then, as in `file.read_exact(&mut key)?`. For others, use `cleaned_by(method("refill").arg(0))`.
+- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. That is the same for the values of a map, and its keys count apart from them, if zeroday knows the type of the map. A clone has its own texts and numbers, and shares only what is in an `Arc` or the like. A library that writes over a whole list takes the old data away too, as in `random.fill_bytes(&mut key)` or `key.copy_from_slice(other)`. If it can fail, the function has to stop then, as in `file.read_exact(&mut key)?`. For others, use `cleaned_by(method("refill").arg(0))`.
 - **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 
 It still misses
@@ -285,12 +286,21 @@ fn main() {
 async fn ping(State(app): State<App>) { app.http.get(URL).send().await; }
 ```
 
-- **Who gets an `App`** is every function with one in its inputs. It can be in the state of a web server, such as `State<App>`, `Extension<Arc<App>>` or `web::Data<App>`, in any other type of a library, such as an `Option`, a lock, a list or a cache, or in a field or a case of another type of yours. A `Json<App>` is none of them, because that comes from a visitor, and neither is a `Sender<App>`, which only takes one.
+- **Who gets an `App`** is every function with one in its inputs. It can be in the state of a web server, such as `State<App>`, `Extension<Arc<App>>` or `web::Data<App>`, in any other type of a library, such as an `Option`, a lock, a list or a cache, or in a field or a case of another type of yours. A `Json<App>` is none of them, because that comes from a visitor. Neither is a `Sender<App>`, which only takes one, or an `Id<App>`. Any other type counts if it names an `App`, even a `Box<dyn Store<App>>` that has none.
 - **What fills a field** is the result of a function, an input that it changes, and what it gives to a library, as with the `app` in `main`.
-- **An answer is not what you asked.** A client leads to an answer, to the token in it, and from there to everything that has a token. So a field is left out if a function that zeroday cannot read only borrows a client, a pool or a connection, as in `Token { text: code.exchange(&client).await }`. In `Retry::from(&client)` and `client.with_timeout(3)`, it is still the client. Every other type is data, also one that zeroday does not know, so `response.text().await` fills a field. From one field on to the next, no guess counts at all.
+- **An answer is not what you asked.** A client leads to an answer, to the token in it, and from there to everything that has a token. So a field is left out if a function that zeroday cannot read only borrows a client, a pool or a connection, as in `Token { text: code.exchange(&client).await }`. In `Retry::from(&client)` and `client.with_timeout(3)`, it is still the client. The name decides: a type of a library that ends in `Client`, `Conn`, `Connection` or `Pool` is one, and so are a few others such as a `kube::Api`. That is wrong for data with such a name, for example a `StringPool`. Every other type is data, also one that zeroday does not know, so `response.text().await` fills a field. From one field on to the next, no guess counts at all.
 - **For no guesses at all**, also on the way to the first field, look at `route.guesses()` or add `unknown_is_clean()`.
 
-It does not know which `App` it is, or if somebody looks at the field in between. It misses a type parameter, as in `fn load<A: HasClient>(app: &A)`, a value in a `static`, and one that is more than three fields away from the input, as in `app.settings.db.login.url`. If you have a `Page<T>`, data in a field of a `Page<User>` is also in that field of a `Page<Shop>`. If types hold each other, as in a syntax tree, an input can have more than 20 fields with data. Then zeroday only tells those apart that the function names, and it finds too much rather than too little.
+It does not know which `App` it is, or if somebody looks at the field in between. If several sources fill one field, only the one with the shortest route is reported.
+
+It misses:
+
+- a type parameter, as in `fn load<A: HasClient>(app: &A)`, and a value in a `static`
+- a function that makes the value, as in `make: impl Fn() -> App`
+- a value that is more than three fields away from the input, as in `app.settings.db.login.url`. An item of a map or a tuple and the value in a case of an enum count as one more field, so `app.users[name].login.url` is too far too
+- a whole value that is made out of data, as in `let conf: Conf = serde_json::from_str(&text)?`. Nobody knows which field has what, so none is filled. Use `field("crate::Conf::url")` as the source if you need it
+
+It can also find too much. If you have a `Page<T>`, data in a field of a `Page<User>` is also in that field of a `Page<Shop>`. If types hold each other, as in a syntax tree, an input can have more than 20 fields with data. Then zeroday only tells those apart that the function names, or a short one that it calls, and it finds too much rather than too little.
 
 ### Say what is dangerous in your project
 

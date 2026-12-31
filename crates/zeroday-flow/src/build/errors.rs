@@ -312,5 +312,5 @@ impl Builder<'_> {
 }
 
 fn is_result(ty: &Type) -> bool {
-    ty.name.ends_with("Result")
+    library::is_a_result(&ty.name)
 }

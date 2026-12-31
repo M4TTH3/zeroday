@@ -302,12 +302,23 @@ impl<'a> Search<'_, 'a> {
     /// Everything after that the number is another one that the check compared with. From there on,
     /// `count <= left` says nothing about `left`.
     fn changes_of_by(&self, limited: &Limited<'a>) -> Vec<Arc<Harmful>> {
-        let Some(by) = limited.by.filter(|_| !limited.is_by_changed) else {
-            return Vec::new();
-        };
         let harmless = match limited.end {
             End::Most(_) => Harmless::Larger { surely: false },
             End::Least(_) | End::NotZero => Harmless::Smaller { surely: false },
+        };
+        let never = |changes: &Arc<Harmful>| changes.never();
+        if limited.is_by_changed {
+            return Vec::new();
+        }
+        if let Some(length) = &limited.by_length {
+            let changes = self.same.changes(length, harmless);
+            return Some(changes)
+                .into_iter()
+                .filter(|one| !never(one))
+                .collect();
+        }
+        let Some(by) = limited.by else {
+            return Vec::new();
         };
         // The `names` of a `names.len()` is not a part of its own.
         let mut end = 0;
@@ -324,7 +335,7 @@ impl<'a> Search<'_, 'a> {
             let harmless = if is_all { harmless } else { Harmless::Nothing };
             self.same.changes(&Name::of(part), harmless)
         });
-        changes.filter(|changes| !changes.never()).collect()
+        changes.filter(|one| !never(one)).collect()
     }
 
     /// Whether we know that a number has a sign, and whether we know that it has none.

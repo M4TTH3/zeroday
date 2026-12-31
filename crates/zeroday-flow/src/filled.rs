@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use zeroday_ast::{Kind, NodeId, Place, Project, Span, TUPLE, Tree, Type};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project, TUPLE, Tree, Type};
 
 use crate::fields::{Fields, Path};
 use crate::follow::Summary;
@@ -227,13 +227,32 @@ fn told_apart(
     param: Place,
     ways: Vec<(Path, Trail)>,
 ) -> Vec<(Path, Trail)> {
+    /// How long a function can be that only gives a field. A long one that many others call would
+    /// take time for each of them.
+    const MAX_WORDS: usize = 50;
+
     let file = project.file(param.file);
     let mut around = file.tree.around(param.node);
     let function = around.find(|&id| matches!(file.tree.kind(id), Kind::Function { .. }));
     let Some(function) = function else {
         return ways;
     };
-    let names = fields.names_in(file, function);
+    let mut names = fields.names_in(file, function);
+    // In `file.header().start`, only `header` names the field that it reads.
+    let calls = project.calls();
+    let called = calls.targets_of(
+        Place {
+            node: function,
+            ..param
+        },
+        |_| Guess::Nothing,
+    );
+    for function in called.flat_map(|call| call.functions) {
+        let file = project.file(function.file);
+        if file.tree.tokens(file.tree.node(function.node).span).len() <= MAX_WORDS {
+            names.extend(fields.names_in(file, function.node));
+        }
+    }
     let mut found: BTreeMap<Path, Trail> = BTreeMap::new();
     // It can still give a value to a function that asks for more fields.
     for more in (0..Path::MAX_PARTS).rev() {
@@ -335,11 +354,11 @@ fn written(project: &Project, ty: Place) -> Vec<Type> {
     while let Some(node) = todo.pop() {
         if let Some(ty) = project.written_type(Place { node, ..ty }) {
             found.push(ty);
-        } else if let Kind::NamedType { segments, types } = tree.kind(node)
-            && let Some(last) = segments.last()
-            && !library::only_takes_values(tree.text(*last))
-        {
-            todo.extend(types);
+        } else if let Kind::NamedType { segments, types } = tree.kind(node) {
+            let name: Vec<&str> = segments.iter().map(|&part| tree.text(part)).collect();
+            if !library::only_names_a_type(&name.join("::")) {
+                todo.extend(types);
+            }
         }
     }
     found
@@ -361,8 +380,9 @@ fn types_in(
     hides: impl Fn(&Type) -> bool,
 ) -> Vec<(Path, String)> {
     let mut found = Vec::new();
-    let mut todo = vec![(Path::WHOLE, ty)];
-    while let Some((at, ty)) = todo.pop()
+    // What is closer comes first, because a `Tree<T>` can have more in it than we look at.
+    let mut todo = VecDeque::from([(Path::WHOLE, ty.clone())]);
+    while let Some((at, ty)) = todo.pop_front()
         && found.len() < MAX_TYPES
     {
         if at.is_vague() {
@@ -370,14 +390,16 @@ fn types_in(
             // such a place, so we can stop here.
             continue;
         }
-        if project.is_own(&ty.name) {
-            found.push((at, ty.name.clone()));
-            let inside = own_parts(project, fields, ty).into_iter();
-            todo.extend(inside.map(|(place, arg)| (at.then(place), arg)));
-        } else if !hides(ty) {
-            let inside = parts(fields, ty).into_iter();
-            todo.extend(inside.map(|(place, arg)| (at.then(place), arg)));
-        }
+        let inside = if project.is_own(&ty.name) {
+            let inside = own_parts(project, fields, &ty);
+            found.push((at, ty.name));
+            inside
+        } else if hides(&ty) {
+            continue;
+        } else {
+            parts(fields, ty)
+        };
+        todo.extend(inside.into_iter().map(|(place, ty)| (at.then(place), ty)));
     }
     found
 }
@@ -386,55 +408,43 @@ fn types_in(
 const MAX_TYPES: usize = 20;
 
 /// The types in one of a library, and where a value has them.
-fn parts<'t>(fields: &Fields, ty: &'t Type) -> Vec<(Path, &'t Type)> {
-    let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-    let places = if ty.name == TUPLE || library::is_a_map(&ty.name) {
+fn parts(fields: &Fields, ty: Type) -> Vec<(Path, Type)> {
+    let places = if library::is_a_map(&ty) && ty.args.len() == 1 {
+        // The keys of a `StringHashMap<User>` are texts.
+        vec![fields.in_tuple(1, 2)]
+    } else if ty.name == TUPLE || library::is_a_map(&ty) {
         // A map is the same as a list of pairs. It can also have a type for its hashes.
         let count = if ty.name == TUPLE { ty.args.len() } else { 2 };
         let places = (0..count).map(|number| fields.in_tuple(number, count));
         places.collect()
-    } else if last == "IResult" {
-        // `nom` gives the rest of the input too, as in `Ok((rest, header))`.
+    } else if library::is_a_result_with_the_rest(&ty.name) {
         vec![fields.in_tuple(0, 2), fields.in_tuple(1, 2)]
-    } else if last.ends_with("Result") {
+    } else if library::can_have_an_error(&ty.name) {
         vec![Path::WHOLE, Path::ERROR]
     } else {
         vec![Path::WHOLE; ty.args.len()]
     };
-    places.into_iter().zip(&ty.args).collect()
+    places.into_iter().zip(ty.args).collect()
 }
 
-/// The same for one of your own. A `Page<User>` has the `User` where its definition has a `T`.
-fn own_parts<'t>(project: &Project, fields: &Fields, ty: &'t Type) -> Vec<(Path, &'t Type)> {
+/// The same for one of your own. A `Page<User>` has the `User` where its definition has a `T`, and
+/// a `Reply<User>` can have it in a `Page<T>`. All other fields are the business of [`holders`].
+fn own_parts(project: &Project, fields: &Fields, ty: &Type) -> Vec<(Path, Type)> {
     let mut found = Vec::new();
     if ty.args.is_empty() {
         return found;
     }
-    for &Place { file, node } in project.defined(&ty.name) {
-        let tree = &project.file(file).tree;
-        for (at, field) in fields_of(tree, fields, &ty.name, node) {
-            let &Kind::FieldDef { ty: written, .. } = tree.kind(field) else {
+    for &definition in project.defined(&ty.name) {
+        let tree = &project.file(definition.file).tree;
+        for (at, field) in fields_of(tree, fields, &ty.name, definition.node) {
+            let &Kind::FieldDef { ty: node, .. } = tree.kind(field) else {
                 continue;
             };
-            let written = Place {
-                file,
-                node: written,
-            };
-            let written = project.written_type(written);
-            let mut todo: Vec<_> = written.iter().map(|ty| (at, ty)).collect();
-            while let Some((at, inner)) = todo.pop()
-                && found.len() < MAX_TYPES
-            {
-                let is_it = |name: &Span| Some(tree.text(*name)) == inner.parameter();
-                let index = tree.generics(node).iter().position(is_it);
-                match index.and_then(|index| ty.args.get(index)) {
-                    Some(arg) => found.push((at, arg)),
-                    None if library::hides_what_it_holds(inner) => {}
-                    None => {
-                        let inside = parts(fields, inner).into_iter();
-                        todo.extend(inside.map(|(place, arg)| (at.then(place), arg)));
-                    }
-                }
+            let node = Place { node, ..definition };
+            let has_a_parameter = |ty: Type| ty.with_parts().any(|ty| ty.parameter().is_some());
+            if project.written_type(node).is_some_and(has_a_parameter) {
+                let ty = project.written_type_with(node, definition, &ty.args);
+                found.extend(ty.map(|ty| (at, ty)));
             }
         }
     }

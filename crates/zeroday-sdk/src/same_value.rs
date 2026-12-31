@@ -4,6 +4,7 @@ mod types;
 
 use zeroday_ast::{Gives, Literal};
 
+use crate::maximums::start;
 use crate::{Code, Kind};
 
 /// How many parts to compare. Real values have a few.
@@ -614,6 +615,12 @@ impl<'a> Code<'a> {
             && own == versions(other)
             && own.iter().all(|&node| is_fixed(self.at(node)))
             && !self.is_mutable_reference()
+    }
+
+    /// Whether nothing can change a variable or a part of one.
+    pub(crate) fn is_fixed_variable(self) -> bool {
+        let start = start(self);
+        start.is_same_fixed_variable(start)
     }
 
     /// Each field of a `Point { x: 1, y }` with its value. `None` if there is a `..base`.
