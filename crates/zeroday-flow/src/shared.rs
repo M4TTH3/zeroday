@@ -266,11 +266,19 @@ impl SharedTypes {
         })
     }
 
+    /// Whether a value is something like a `Mutex` or a `DashMap`, and not only a struct with one
+    /// in it. `None` if we do not know its type.
+    pub fn is_one(&self, project: &Project, value: Place) -> Option<bool> {
+        let last = |ty: &Type| library::is_shared(ty.name.rsplit("::").next().unwrap_or(&ty.name));
+        let ty = project.type_of(value)?;
+        Some(ty.with_parts().any(last))
+    }
+
     /// Whether a value can be changed by a function that only gets `&value`.
     pub fn has(&self, project: &Project, value: Place) -> bool {
         let ty = project.type_of(value);
         ty.is_some_and(|ty| {
-            ty.with_target().any(|ty| {
+            ty.with_parts().any(|ty| {
                 let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
                 self.types.contains(&ty.name) || library::is_shared(last)
             })
@@ -464,6 +472,19 @@ fn has_reference(tree: &Tree, words: &[Span]) -> bool {
         Some(word) => word.starts_with('\'') && word != "'static",
         None => false,
     })
+}
+
+/// Whether only one value can have what is in a field, such as a `String`. The others with it
+/// have a copy.
+pub fn is_unshared(project: &Project, file: &File, field: NodeId) -> bool {
+    let tree = &file.tree;
+    let mut inside = tree.inside(field).filter_map(|id| match tree.kind(id) {
+        Kind::NamedType { .. } => Some(file.names.globals(id)),
+        _ => None,
+    });
+    let is_one = |name: &String| !project.is_own(name) && is_plain(project, name);
+    !has_reference(tree, tree.tokens(tree.node(field).span))
+        && inside.all(|names| !names.is_empty() && names.iter().all(is_one))
 }
 
 /// Whether we know what is in a type. It is one of the project, or one that only has what is

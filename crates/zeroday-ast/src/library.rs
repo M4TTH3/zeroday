@@ -3,8 +3,8 @@
 //!
 //! This only knows common ones. For the rest the answer is `None`.
 
-use crate::std_types::{future, option};
-use crate::ty::{TUPLE, Type};
+use crate::std_types::future;
+use crate::ty::{TUPLE, Type, option};
 
 mod databases;
 

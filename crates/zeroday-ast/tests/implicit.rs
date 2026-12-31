@@ -688,12 +688,31 @@ fn an_into_with_many_types_goes_to_the_one_of_the_caller() {
     ] {
         assert_eq!(goes_to(&format!("{own}{callers} {make}")), expected);
     }
+    // The type of the first one is one that we got wrong. The others still know theirs.
+    let code = format!("{own}struct S; fn a(b: Box<S>, k: K30) {{ make(b); make(k) }} {make}");
+    let found = goes_to(&code);
+    assert_eq!(found.len(), 16);
+    assert!(found.contains(&"one of from 30".to_owned()), "{found:?}");
     // Others can call it with any type.
     let code = format!("{own}fn a(k: K30, s: String) {{ make(k); make(s) }} pub {make}");
     let found = goes_to(&code);
     assert_eq!(found.len(), 16);
     for wanted in ["one of from 30", "one of from 41"] {
         assert!(found.contains(&wanted.to_owned()), "{found:?}");
+    }
+}
+
+/// The standard library has more of these than the project.
+#[test]
+fn into_a_type_of_a_library() {
+    let own = "struct Key; impl From<Key> for String { fn from(k: Key) -> String { x() } }";
+    let make = "fn make(id: impl Into<String>) { let id: String = id.into(); }";
+    for (callers, expected) in [
+        ("fn a() { make(\"a\") }", &[][..]),
+        ("fn a(k: Key) { make(k) }", &["sure from 1"]),
+        ("fn a(k: Key) { make(k); make(\"a\") }", &["one of from 1"]),
+    ] {
+        assert_eq!(goes_to(&format!("{own}{callers} {make}")), expected);
     }
 }
 

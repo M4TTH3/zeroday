@@ -254,6 +254,15 @@ fn own_type_inside<'a>(project: &Project, file: &'a File, ty: NodeId) -> Option<
     let ([inside], Some("Arc" | "Box" | "Rc")) = (&types[..], name) else {
         return None;
     };
+    // As in `dyn Shape + Send + Sync`.
+    let mut inside = inside;
+    while let Kind::Other {
+        name: "bounded_type",
+        children,
+    } = file.tree.kind(*inside)
+    {
+        inside = children.first()?;
+    }
     let inside = match file.tree.kind(*inside) {
         Kind::Other {
             name: "dyn",

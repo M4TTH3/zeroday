@@ -646,7 +646,14 @@ pub fn moves_a_value(function: &str) -> bool {
         "iter" => name == "once",
         "mem" => matches!(name, "replace" | "swap" | "take"),
         "Arc" | "Rc" | "rc::Rc" | "sync::Arc" => {
-            is_same_place(name) || matches!(name, "into_inner" | "try_unwrap" | "unwrap_or_clone")
+            const GET_IT: &[&str] = &[
+                "get_mut",
+                "into_inner",
+                "make_mut",
+                "try_unwrap",
+                "unwrap_or_clone",
+            ];
+            is_same_place(name) || GET_IT.contains(&name)
         }
         _ => false,
     }
@@ -1282,17 +1289,16 @@ pub fn gives_the_inside(ty: &str, method: &str) -> bool {
     match method {
         "get_ref" => matches!(last, "Cursor" | "Data" | "Request" | "Response"),
         "inner" => last == "State",
-        "load" | "load_full" | "store" | "swap" => is_swap(last),
+        "load" | "load_full" | "rcu" | "store" | "swap" => is_swap(last),
+        "value" | "value_mut" => ty.starts_with("dashmap::mapref::"),
         _ => false,
     }
 }
 
 /// Whether a method can be one of [`gives_the_inside`]. It takes time to find a type.
 pub fn can_give_the_inside(method: &str) -> bool {
-    matches!(
-        method,
-        "get_ref" | "inner" | "load" | "load_full" | "store" | "swap"
-    )
+    let types = ["ArcSwap", "Cursor", "State", "dashmap::mapref::one::Ref"];
+    types.iter().any(|ty| gives_the_inside(ty, method))
 }
 
 /// Methods with a closure that gets the error of a `Result` first.

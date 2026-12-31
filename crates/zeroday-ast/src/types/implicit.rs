@@ -120,6 +120,11 @@ pub(crate) struct Turned {
 }
 
 impl Turned {
+    /// The full name of the type that it turns into.
+    pub fn name(&self) -> &str {
+        &self.to.name
+    }
+
     /// Whether a value has the right type before. Then no function of the project runs.
     pub fn is_already(&self, ty: &Type) -> bool {
         self.to.name == ty.name

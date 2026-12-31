@@ -12,8 +12,8 @@ use crate::fields::{Fields, Meeting, Path};
 use crate::fixed;
 use crate::foreign;
 use crate::graph::{
-    About, Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var,
-    Variable,
+    About, Action, Arrow, Block, Call, Change, Given, Graph, Handed, Step, StepId, Test, Value,
+    Var, Variable,
 };
 use crate::lent::is_lent_to_write;
 use crate::letters;
@@ -23,6 +23,9 @@ use crate::shown;
 use crate::values;
 
 mod errors;
+mod given;
+
+pub use given::given_back;
 
 /// How many steps, and how many blocks, a function can have. The longest ones in
 /// real code have about 20,000 steps, and are written by programs.
@@ -55,12 +58,27 @@ pub struct Setting<'a> {
     pub errors: Option<&'a HashSet<Place>>,
     /// See [`Taint::through_fields`](crate::Taint::through_fields).
     pub through_fields: bool,
+    /// What the functions give back that we already know.
+    pub given: &'a HashMap<Place, Vec<Given>>,
 }
 
 impl Graph {
     /// Makes the graph of a function or constant. Gives `None` if it is far too long. The uses
     /// of constants in `constants` are like calls, and the others are only fixed values.
     pub fn of(about: Setting, constants: &HashSet<NodeId>, function: Place) -> Option<Graph> {
+        let (builder, result) = Builder::read(about, constants, function, false)?;
+        Some(builder.finish(result))
+    }
+}
+
+impl<'a> Builder<'a> {
+    /// Knows the calls of a function, and nothing about its code yet.
+    fn new(
+        about: Setting<'a>,
+        constants: &'a HashSet<NodeId>,
+        function: Place,
+        finds_given: bool,
+    ) -> Self {
         let Setting {
             project,
             shared_types,
@@ -77,9 +95,24 @@ impl Graph {
             },
             |_| Guess::Nothing,
         );
-        let calls = calls.filter(|call| call.is_sure() && call.functions.iter().all(gives_new));
-        let mut builder = Builder {
-            gives_new: calls.map(|call| call.node).collect(),
+        let mut sure: Vec<_> = calls.filter(|call| call.is_sure()).collect();
+        sure.retain(|call| !call.functions.is_empty());
+        let given = sure.iter().filter_map(|call| {
+            let all = call
+                .functions
+                .iter()
+                .map(|function| about.given.get(function));
+            let all: Option<Vec<_>> = all.collect();
+            Some((call.node, all?.into_iter().flatten().copied().collect()))
+        });
+        let new = sure
+            .iter()
+            .filter(|call| call.functions.iter().all(gives_new));
+        let to_answer = answers_of(&file.tree, function);
+        Builder {
+            finds_given,
+            given: given.collect(),
+            gives_new: new.map(|call| call.node).collect(),
             about,
             project,
             constants,
@@ -103,21 +136,33 @@ impl Graph {
             is_cut: false,
             same_fields: HashSet::new(),
             inputs_of_closures: HashMap::new(),
-            to_answer: answers_of(&file.tree, function),
             answers_inside: answers_inside(&file.tree, function),
-            has_answers: false,
+            has_answers: !to_answer.is_empty(),
+            to_answer,
             answers: Vec::new(),
             earlier_tests: 0,
             changed_inside: None,
-        };
-        builder.has_answers = !builder.to_answer.is_empty();
+        }
+    }
+
+    /// Reads a function, and gives the variable with its result too. `finds_given` is for
+    /// [`given_back`]. Gives `None` if the function is far too long.
+    fn read(
+        about: Setting<'a>,
+        constants: &'a HashSet<NodeId>,
+        function: Place,
+        finds_given: bool,
+    ) -> Option<(Self, Var)> {
+        let tree = &about.project.file(function.file).tree;
+        let mut builder = Builder::new(about, constants, function, finds_given);
+        let function = function.node;
         let result = builder.new_value();
-        if let Kind::Function { params, body, .. } = file.tree.kind(function) {
+        if let Kind::Function { params, body, .. } = tree.kind(function) {
             // After `#[cfg(unix)] a: A`, an input can have two numbers.
             let mut conditional = 0;
             for (number, &param) in params.iter().enumerate() {
                 builder.input(param, number - conditional..=number);
-                conditional += usize::from(file.tree.is_conditional(param));
+                conditional += usize::from(tree.is_conditional(param));
             }
             let last = builder.new_block();
             builder.exits.push(Exit {
@@ -138,13 +183,13 @@ impl Graph {
         }
         if let Kind::Global {
             value: Some(value), ..
-        } = file.tree.kind(function)
+        } = tree.kind(function)
         {
             let value = builder.value(*value);
             builder.set(function, result, vec![value]);
             builder.go(END, None);
         }
-        (!builder.is_full()).then(|| builder.finish(result))
+        (!builder.is_full()).then_some((builder, result))
     }
 }
 
@@ -268,6 +313,10 @@ struct Builder<'a> {
     same_fields: HashSet<NodeId>,
     /// See [`Graph::inputs_of_closures`].
     inputs_of_closures: HashMap<StepId, Handed>,
+    /// Whether this only is to find out what the function gives back.
+    finds_given: bool,
+    /// For each call of the project's own functions, what these give back, if we know it.
+    given: HashMap<NodeId, Vec<Given>>,
     /// The calls that give something that is no part of what they get.
     gives_new: HashSet<NodeId>,
     /// See [`answers_of`]. Those that are done are taken out.
@@ -756,13 +805,7 @@ impl<'a> Builder<'a> {
     /// Notes that a variable now has a value in it, so writing to it can change more.
     /// `at` says which part of it that is.
     fn point(&mut self, var: Var, at: Path, value: Value) {
-        let targets = self.targets(value);
-        let links = targets.iter().map(|link| Link {
-            at: at.then(link.at).all_of_it(),
-            ..*link
-        });
-        let links = links.collect();
-        self.point_to(var, links);
+        let targets = self.link_part(var, at, value);
         let Value::In(from, node, _) = value else {
             return;
         };
@@ -828,6 +871,17 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Links a part of a variable to what its new value can point to, and gives that.
+    fn link_part(&mut self, var: Var, at: Path, value: Value) -> Vec<Link> {
+        let targets = self.targets(value);
+        let links = targets.iter().map(|link| Link {
+            at: at.then(link.at).all_of_it(),
+            ..*link
+        });
+        self.point_to(var, links.collect());
+        targets
+    }
+
     fn point_to(&mut self, var: Var, targets: Vec<Link>) {
         for target in targets {
             let known = &mut self.notes[var.0 as usize].targets;
@@ -889,7 +943,7 @@ impl<'a> Builder<'a> {
             ..Link::whole(var)
         };
         let mut found: Vec<Link> = is_direct.then_some(first).into_iter().collect();
-        let mut seen = BTreeSet::from([(var, part)]);
+        let mut seen = HashSet::from([(first.at, var, part)]);
         let mut todo = vec![first];
         while let Some(before) = todo.pop() {
             let note = &self.notes[before.to.0 as usize];
@@ -899,9 +953,10 @@ impl<'a> Builder<'a> {
                     self.is_cut = true;
                     return found;
                 }
-                if seen.insert((link.to, link.part)) {
+                let at = before.at.then(link.at).all_of_it();
+                if seen.insert((at, link.to, link.part)) {
                     let next = Link {
-                        at: Path::WHOLE,
+                        at,
                         is_an_item: before.is_an_item || link.is_an_item,
                         is_shared: before.is_shared || link.is_shared,
                         ..link
@@ -929,6 +984,7 @@ impl<'a> Builder<'a> {
         let behind = behind.filter(|link| writes || !link.is_shared);
         let changes = behind.map(|link| Change {
             argument,
+            at: link.at,
             var: link.to,
             part: link.part,
             is_everything: link.part == Path::WHOLE && !link.is_an_item,
@@ -949,6 +1005,9 @@ impl<'a> Builder<'a> {
         let input = var.unwrap_or_else(|| self.new_value());
         let belongs_to_caller = self.belongs_to_caller(param);
         self.note(input).belongs_to_caller = belongs_to_caller;
+        if self.finds_given {
+            self.mark_input(input, param);
+        }
         let value = var.map_or(param, |_| pattern);
         self.vars[input.0 as usize].is_seen_by_caller =
             belongs_to_caller || self.can_change_inside(value);
@@ -965,6 +1024,13 @@ impl<'a> Builder<'a> {
         if var.is_none() {
             self.bind(param, pattern, Value::In(input, param, Path::WHOLE));
         }
+    }
+
+    /// Whether a value is something like a map that others have too, and not only a struct with
+    /// one in it.
+    fn is_shared_itself(&self, value: NodeId) -> bool {
+        let shared_types = self.about.shared_types;
+        shared_types.is_one(self.project, self.place(value)) == Some(true)
     }
 
     /// Whether a value has something like a `Mutex` in it.
@@ -2040,7 +2106,10 @@ impl<'a> Builder<'a> {
         // A closure can get any of the others as its input, so it comes last.
         let closures = self.run_passed(&mut open);
         let (mut changes, shared) = self.changes_by(&open);
-        let (owner, targets) = self.links_of_result(&open, &changes);
+        let (owner, targets) = match self.links_through(&open) {
+            Some(targets) => (None, targets),
+            None => self.links_of_result(&open, &changes),
+        };
         self.shift(node, &open.args, &mut open.values, &mut changes);
         let (functions, is_unclear) = self.functions_in(&open);
         let to = self.new_value();
@@ -2303,7 +2372,8 @@ impl<'a> Builder<'a> {
                 changes.extend(self.changes(number, value, is_borrowed, writes));
             }
             let more = self.changes(number, value, true, writes || is_own);
-            let more = more.into_iter();
+            // Nobody knows if `lib::Client::new(&app)` has anything of the `app`.
+            let more = more.into_iter().filter(|change| !change.part.is_vague());
             shared.extend(more.filter(|change| !changes[known..].contains(change)));
         }
         (changes, shared)
@@ -2336,7 +2406,15 @@ impl<'a> Builder<'a> {
             true => &open.values[..1],
             false => &open.values[..],
         };
-        let mut targets: Vec<Link> = values.iter().flat_map(|&v| self.targets(v)).collect();
+        // Many values have an `Arc` somewhere. That says nothing about what `app.run()` gives, but
+        // `Worker::new(app.names.clone())` has that one.
+        let keeps_all = open.keeps_fields || self.takes_in(open.node);
+        let of = |&value: &Value| {
+            let is_one = matches!(value, Value::In(_, node, _) if self.is_shared_itself(node));
+            let targets = self.targets(value).into_iter();
+            targets.filter(move |link| !link.is_shared || keeps_all || is_one)
+        };
+        let mut targets: Vec<Link> = values.iter().flat_map(of).collect();
         // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
         let given = values.iter().skip(usize::from(open.has_receiver));
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
@@ -2346,8 +2424,6 @@ impl<'a> Builder<'a> {
             link.is_shared &= !gives_a_part;
             *link = open.link(*link);
         }
-        // Many values have an `Arc` somewhere. That says nothing about what `app.run()` gives.
-        targets.retain(|link| !link.is_shared || open.keeps_fields);
         (owner.map(|owner| open.link(owner)), targets)
     }
 
@@ -2439,6 +2515,7 @@ impl<'a> Builder<'a> {
             let changed = changed.iter();
             changed.map(move |&(var, part)| Change {
                 argument,
+                at: Path::WHOLE,
                 var,
                 part,
                 is_everything: false,
@@ -3283,6 +3360,7 @@ impl<'a> Builder<'a> {
                 {
                     let (var, part) = (link.to, link.part);
                     let is_all_new = !part.is_vague() && !link.is_an_item;
+                    self.link_part(var, part, from);
                     let action = match replaced == Some(var) && is_all_new {
                         true => Action::Replace(var, target, part, from),
                         false => Action::Add(var, part, from),
@@ -3583,6 +3661,7 @@ mod tests {
             shared_types: &SharedTypes::default(),
             errors: None,
             through_fields: false,
+            given: &HashMap::new(),
             picked: &HashMap::new(),
             compared: &HashSet::new(),
             may_be_source: &|_| false,

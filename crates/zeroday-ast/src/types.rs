@@ -23,7 +23,7 @@ use crate::made::{Functions, Use, Value};
 use crate::names::VariableId;
 use crate::project::{File, Place, Project};
 use crate::same::{Gives, gives};
-use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
+use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, iterator};
 use crate::{Kind, Literal, NodeId, Span, Tree, arc_swap, library, std_io, std_types};
 pub(crate) use implicit::{Implicit, Turned};
 
@@ -549,7 +549,7 @@ impl<'a> Search<'a> {
             } => {
                 let item = children.iter().find_map(|&end| self.value(at(end)));
                 let item = item.unwrap_or_else(Type::unknown);
-                Some(Type::new(std_types::ITERATOR, vec![item]))
+                Some(iterator(item))
             }
             Kind::List { items } => self.list(place, items),
             &Kind::Repeat { item, .. } => Some(Type::new(LIST, vec![self.item(place, &[item])])),
@@ -1449,7 +1449,7 @@ impl<'a> Search<'a> {
         types.find_map(|ty| {
             let next = self.project.defined(&format!("{}::next", ty.name));
             let item = self.own_item(ty).filter(|_| !next.is_empty())?;
-            Some(Type::new(std_types::ITERATOR, vec![item]))
+            Some(iterator(item))
         })
     }
 

@@ -100,16 +100,18 @@ impl Sources {
             .collect()
     }
 
-    /// Where an `id.into()` goes, by where it goes for each of the types. `all` has what fits
-    /// without them. If it is not always the same, this also says for each function which types
-    /// lead there, by their numbers.
-    fn lead_to(&self, ways: Vec<Found>, all: &Found) -> (Found, Vec<(usize, Vec<usize>)>) {
+    /// Where an `id.into()` goes, by where it goes for each of the types. `None` stands for a type
+    /// that we got wrong. `all` has what fits without them. If it is not always the same, this also
+    /// says for each function which types lead there, by their numbers.
+    fn lead_to(&self, ways: &[Option<Found>], all: &Found) -> (Found, Vec<(usize, Vec<usize>)>) {
         let mut found = Found::default();
-        for way in &ways {
+        for way in ways.iter().flatten() {
             found.add(way.clone());
         }
-        found.is_unsure |= ways.iter().any(|way| way.functions != ways[0].functions);
-        if !self.open.is_empty() || !self.unclear.is_empty() {
+        let mut lists = ways.iter().flatten().map(|way| &way.functions);
+        let first = lists.next();
+        found.is_unsure |= lists.any(|list| Some(list) != first);
+        if !self.open.is_empty() || !self.unclear.is_empty() || ways.iter().any(Option::is_none) {
             // If there are too many, those that nobody is known to mean have to go.
             let is_new = |to: &usize| !found.functions.contains(to);
             let others = all.functions.iter().copied().filter(is_new);
@@ -127,7 +129,8 @@ impl Sources {
         }
         let types_to = |&to: &usize| {
             let all = ways.iter().enumerate();
-            let types = all.filter(|(_, way)| way.functions.contains(&to));
+            let leads_there = |way: &Found| way.functions.contains(&to);
+            let types = all.filter(|(_, way)| way.as_ref().is_none_or(leads_there));
             (to, types.map(|(number, _)| number).collect())
         };
         let types = found.functions.iter().map(types_to).collect();
@@ -192,15 +195,16 @@ impl Calls {
                         ways
                     }
                 };
-                // A type that needs a `from` and has none is one that we got wrong.
+                // A type that needs a `from` of the project and has none is one that we got wrong.
+                // For a `String`, the standard library has more of them.
+                let is_own = project.is_own(turned.name());
                 let ways = sources.types.iter().zip(ways.iter()).map(|(ty, ways)| {
                     let found = self.of_ways(project, place, ways);
-                    match found.functions.is_empty() && !turned.is_already(ty) {
-                        true => call.found.clone(),
-                        false => found,
-                    }
+                    let is_wrong = is_own && found.functions.is_empty() && !turned.is_already(ty);
+                    (!is_wrong).then_some(found)
                 });
-                let (targets, types) = sources.lead_to(ways.collect(), &call.found);
+                let ways: Vec<Option<Found>> = ways.collect();
+                let (targets, types) = sources.lead_to(&ways, &call.found);
                 for (to, types) in types {
                     let list = shared
                         .entry((input, types))

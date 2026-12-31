@@ -10,6 +10,7 @@ mod arc_swap;
 mod calls;
 mod circles;
 mod condition;
+mod dash_map;
 mod derefs;
 mod derived;
 mod docs;

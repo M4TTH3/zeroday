@@ -122,14 +122,9 @@ const ALL: &[Known] = &[
         ],
     },
     Known {
-        why: "`into` can go to any `From`, so what comes out is a guess",
+        why: "whoever calls the function says where `into` goes, so what comes out is a guess",
         seeds: FIELDS,
-        rewrites: &[
-            "Into",
-            "TryInto",
-            "impl Into",
-            "generic function with where",
-        ],
+        rewrites: &["impl Into", "generic function with where"],
     },
     Known {
         why: "Rust calls the method of a trait here, and the code does not name it",
@@ -140,11 +135,6 @@ const ALL: &[Known] = &[
             "own FromIterator",
             "own iterator in a loop",
         ],
-    },
-    Known {
-        why: "a value is written through a method, which does not say where it goes",
-        seeds: FIELDS,
-        rewrites: &["method that gives a reference to change"],
     },
     Known {
         why: "nobody follows more than three fields in each other",

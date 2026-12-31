@@ -281,6 +281,39 @@ fn a_guard_says_which_lock_it_is_from() {
     }
 }
 
+/// A `DashMap` lends out each value together with a lock.
+#[test]
+fn a_map_that_many_can_use() {
+    const VALUE: &str = "std::sync::Arc<crate::User>";
+    let start =
+        "use std::sync::Arc; use dashmap::{DashMap, mapref::one::Ref}; struct User { id: i64 }
+        struct S { users: DashMap<String, Arc<User>>, all: Arc<DashMap<u8, User>> }
+        fn f(s: &S, one: Ref<String, User>) {";
+    check(
+        start,
+        &[
+            ("s.users.get(\"a\").unwrap().value()", VALUE),
+            ("s.users.get(\"a\").unwrap().clone()", VALUE),
+            ("s.users.get_mut(\"a\")?.value_mut()", VALUE),
+            (
+                "s.users.get(\"a\").map(|user| user.clone()).unwrap()",
+                VALUE,
+            ),
+            ("s.users.entry(x()).or_insert_with(|| x())", VALUE),
+            ("s.users.iter().next().unwrap().value()", VALUE),
+            ("s.users.insert(x(), x()).unwrap()", VALUE),
+            ("s.users.remove(\"a\").unwrap().0", "String"),
+            ("s.users.remove(\"a\").unwrap().1", VALUE),
+            ("s.users.contains_key(\"a\")", "bool"),
+            ("s.users.len()", "usize"),
+            ("s.all.get(&1).unwrap().id", "i64"),
+            ("one.value().id", "i64"),
+            ("s.all.get_mut(&1).unwrap().id", "i64"),
+            ("for user in s.all.iter() { see(user.id) }", "i64"),
+        ],
+    );
+}
+
 /// An `ArcSwap` lends out the `Arc` that it holds.
 #[test]
 fn an_arc_swap_gives_what_it_holds() {

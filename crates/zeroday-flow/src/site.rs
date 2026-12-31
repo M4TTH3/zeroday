@@ -13,7 +13,7 @@ use crate::fields::{Fields, Path};
 use crate::filled::Filled;
 use crate::fixed;
 use crate::foreign;
-use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
+use crate::graph::{self, About, Action, Call, Change, Graph, Needed, StepId, Value, Var};
 use crate::lent::is_lent_to_write;
 use crate::letters::{Filter, Letters};
 use crate::library::{self, Effect, InMap, OfResult, SINKS};
@@ -1555,6 +1555,27 @@ impl<'a> Sites<'a> {
     fn is_a_result(&self, value: NodeId) -> bool {
         self.type_of(value)
             .is_some_and(|ty| library::is_a_result(&ty.name) && !self.project.is_own(&ty.name))
+    }
+
+    /// Whether an argument has its own fields, so that nothing else changes with a plain one, such
+    /// as a `String`. That is so for a struct, but not for a `&mut Row` or an `Arc<Mutex<Row>>`.
+    /// `is_shared` says that the call only gets to the other one through something like a `Mutex`.
+    pub fn has_own_fields(&self, call: &Call, change: &Change, is_shared: bool) -> bool {
+        let Some(&Value::In(var, node, _)) = call.args.get(change.argument) else {
+            return false;
+        };
+        let project = self.project;
+        let of = match *self.file().tree.kind(node) {
+            Kind::Borrow { value, .. } => value,
+            _ => node,
+        };
+        let is_struct = || {
+            let ty = project.type_of(self.place(of));
+            ty.is_some_and(|ty| project.is_own(&ty.name) && ty.is_borrowed() == Some(false))
+        };
+        let shared_types = &self.matcher.shared_types;
+        (is_shared || change.var != var && is_struct())
+            && shared_types.is_one(project, self.place(of)) == Some(false)
     }
 
     /// The arguments that stay as they are, unless one of your own functions says that it

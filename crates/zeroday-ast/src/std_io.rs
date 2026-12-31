@@ -1,7 +1,7 @@
 //! What the methods of `std::fmt`, `std::io` and `std::process` give, and the same for `tokio`.
 
-use crate::std_types::{future, option};
-use crate::ty::{LIST, TUPLE, Type};
+use crate::std_types::future;
+use crate::ty::{LIST, TUPLE, Type, option};
 
 /// Where something is that somebody can read or write.
 const MODULES: &[&str] = &[

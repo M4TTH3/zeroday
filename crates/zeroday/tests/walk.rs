@@ -303,6 +303,11 @@ fn a_walk_through_an_into_fits_the_call_that_it_comes_from() {
             "impl From<&Key> for Id { fn from(x: &Key) -> Id { end(4) } } fn f(x: &Key) { make(x); }",
             "make(x) > id.into() > end(4)",
         ),
+        // There is no `from` for this one, so we got its type wrong. It can go to each of them.
+        (
+            "fn f(x: Id, y: Box<u8>) { make(x); make(y); }",
+            "make(y) > id.into() > end(1)",
+        ),
         // Nobody knows what these give.
         (
             "fn f(x: Id) { make(x); make(library::load()); }",

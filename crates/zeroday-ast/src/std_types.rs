@@ -4,11 +4,8 @@
 //! value is in [`types`](crate::types).
 
 use crate::same::{Gives, gives};
-use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
-use crate::{Kind, Literal, NodeId, Tree, arc_swap, std_io};
-
-/// Anything that a `for` can go through, as `list.iter()` gives. It holds the type of one item.
-pub const ITERATOR: &str = "Iterator";
+use crate::ty::{FUTURE, ITERATOR, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR, iterator, option};
+use crate::{Kind, Literal, NodeId, Tree, arc_swap, dash_map, std_io};
 
 /// Types that every file can use. A library that has its own `Vec` or `Result` means
 /// something very similar with it, and nobody makes another `u8`.
@@ -125,7 +122,6 @@ pub fn is_guard(ty: &Type) -> bool {
     ty.is_one_of(GUARDS) && ty.args.len() < 2 || arc_swap::is_guard(ty)
 }
 
-/// What an `ArcSwap` lends out. It stands for the `Arc` in there.
 /// Whether this is what `x.lock()` gives if nobody says where the type of `x` comes from. The
 /// standard library gives a `Result` with the guard, and others give the guard itself. So here
 /// `x.lock()` and `x.lock().unwrap()` are the same.
@@ -217,14 +213,6 @@ pub fn makes_its_type(function: &str) -> bool {
 
 pub fn is_number(ty: &Type) -> bool {
     NUMBERS.contains(&ty.name.as_str())
-}
-
-pub fn option(value: Type) -> Type {
-    Type::new("Option", vec![value])
-}
-
-fn iterator(item: Type) -> Type {
-    Type::new(ITERATOR, vec![item])
 }
 
 /// Both parts of a map, as `for (key, value) in map` gets them.
@@ -714,16 +702,8 @@ fn cloned(owner: Type) -> Type {
 
 /// What a method of a standard type gives. `is_range` is set for `list.get(1..2)`.
 pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
-    let is_same = BUILDERS
-        .iter()
-        .any(|(name, methods)| owner.is_one_of(&[name]) && methods.contains(&method));
-    if is_same {
-        // The one of `clap` gives itself away, and all others lend themselves.
-        let owner = owner.clone();
-        return Some(match owner.name.starts_with("clap::") {
-            true => owner.owned(),
-            false => owner.owned().lent(),
-        });
+    if let Some(same) = of_builder(owner, method) {
+        return Some(same);
     }
     let first = || owner.args.first().cloned();
     let first_lent = || first().map(Type::lent);
@@ -758,7 +738,9 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     if owner.is_one_of(&["OnceCell", "OnceLock"]) {
         return of_once(first_lent()?, method);
     }
-    if let Some(given) = arc_swap::of_method(owner, method) {
+    let of_others =
+        || arc_swap::of_method(owner, method).or_else(|| dash_map::of_method(owner, method));
+    if let Some(given) = of_others() {
         return Some(given);
     }
     if owner.name == FUTURE {
@@ -811,6 +793,18 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         return of_pointer(owner, method);
     }
     std_io::of_method(owner, method)
+}
+
+/// The same type again, if the method is a setting of one of the [`BUILDERS`].
+fn of_builder(owner: &Type, method: &str) -> Option<Type> {
+    let mut builders = BUILDERS.iter();
+    builders.find(|(name, methods)| owner.is_one_of(&[name]) && methods.contains(&method))?;
+    let owner = owner.clone().owned();
+    // The one of `clap` gives itself away, and all others lend themselves.
+    Some(match owner.name.starts_with("clap::") {
+        true => owner,
+        false => owner.lent(),
+    })
 }
 
 /// The same for a list or a map.

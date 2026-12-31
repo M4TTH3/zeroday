@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 use zeroday_ast::{Kind, NodeId, Place, Project, Targets, Tree};
 
-use crate::build::Setting;
+use crate::build::{Setting, given_back};
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
 use crate::filled::{self, Filled};
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
-use crate::graph::Graph;
+use crate::graph::{Given, Graph};
 use crate::marks::Label;
 use crate::picked;
 use crate::route::Route;
@@ -257,23 +257,34 @@ fn function_around(tree: &Tree, node: NodeId) -> Option<NodeId> {
     around.find(|&id| matches!(tree.kind(id), Kind::Function { .. } | Kind::Global { .. }))
 }
 
-/// The calls in a function, each with the functions of the project that it can go to. If the rule
-/// follows errors, the `from` that a `?` runs is one too.
+/// The calls in a function, each with the functions of the project that it can go to. The `from`
+/// that a `row.into()` runs is one too.
 fn targets_of(
     project: &Project,
     matcher: &Matcher,
     function: Place,
 ) -> impl Iterator<Item = Targets> {
     let calls = project.calls();
-    let unnamed = matcher.taint.through_errors.then_some(function);
-    let unnamed = unnamed.into_iter();
-    let unnamed = unnamed.flat_map(move |function| calls.unnamed_targets_of(function));
-    let unnamed = unnamed.filter(move |call| {
+    let unnamed = calls.unnamed_targets_of(function).filter(move |call| {
         let node = call.node;
-        returns_an_error(project, Place { node, ..function })
+        let is_error = returns_an_error(project, Place { node, ..function });
+        is_followed(project, matcher, Place { node, ..function }) && (is_error || call.is_sure())
     });
     let guess = |call: Place| foreign::guess(project, call);
     calls.targets_of(function, guess).chain(unnamed)
+}
+
+/// Whether data goes into the function that some code runs without a name for it. For the error of
+/// a `?`, the rule has to ask for it.
+fn is_followed(project: &Project, matcher: &Matcher, code: Place) -> bool {
+    let tree = &project.file(code.file).tree;
+    match tree.kind(code.node) {
+        Kind::OrReturn { .. } => matcher.taint.through_errors,
+        Kind::MethodCall { method, .. } => {
+            matches!(tree.text(*method), "into" | "parse" | "try_into")
+        }
+        _ => false,
+    }
 }
 
 /// Whether this is something like `load()?`.
@@ -412,6 +423,8 @@ struct Work<'a> {
     /// calls those before it, so all groups in a list can be read at the same
     /// time.
     levels: Vec<Vec<Vec<usize>>>,
+    /// What each function gives back, for those that we know.
+    given: HashMap<Place, Vec<Given>>,
     /// For each function, the known inputs it is read for. The first set is
     /// always empty.
     inputs: Vec<BTreeSet<FixedInputs>>,
@@ -465,10 +478,9 @@ fn functions_that_matter(
     sinks: Option<&HashSet<Place>>,
     is_wanted: impl Fn(&Place) -> bool,
 ) -> Vec<Vec<Place>> {
-    let with_errors = matcher.taint.through_errors;
     let mut order = project.calls().in_order_with(
         |call| foreign::guess(project, call),
-        |call| with_errors && returns_an_error(project, call),
+        |call| is_followed(project, matcher, call),
     );
     let targets_of = |&place: &Place| targets_of(project, matcher, place);
     order.iter_mut().for_each(|group| group.retain(&is_wanted));
@@ -572,6 +584,7 @@ impl<'a> Work<'a> {
             matcher,
             functions,
             levels,
+            given: HashMap::new(),
             inputs: vec![BTreeSet::from([FixedInputs::new()]); count],
             summaries: vec![BTreeMap::new(); count],
             skipped: Vec::new(),
@@ -620,6 +633,15 @@ impl<'a> Work<'a> {
     }
 
     fn graph(&self, number: usize) -> Option<Graph> {
+        self.with_setting(number, Graph::of)
+    }
+
+    /// Runs something with what the graph of a function depends on.
+    fn with_setting<T>(
+        &self,
+        number: usize,
+        run: impl Fn(Setting, &HashSet<NodeId>, Place) -> Option<T>,
+    ) -> Option<T> {
         let Job { place, targets, .. } = &self.functions[number];
         let tree = &self.project.file(place.file).tree;
         let is_constant = |to: &usize| self.project.is_constant(self.functions[*to].place);
@@ -636,8 +658,35 @@ impl<'a> Work<'a> {
             may_be_source: &|call| self.matcher.may_be_source(self.project, call),
             errors: self.matcher.errors.as_ref(),
             through_fields: self.matcher.taint.through_fields,
+            given: &self.given,
         };
-        Graph::of(setting, &constants, *place)
+        run(setting, &constants, *place)
+    }
+
+    /// Finds out what each function gives back of its inputs, from the bottom up. See [`Given`].
+    fn find_given(&mut self) {
+        for level in &self.levels {
+            let functions = level.par_iter().flatten().filter_map(|&number| {
+                let place = self.functions[number].place;
+                let tree = &self.project.file(place.file).tree;
+                // One that gives a new value has nothing of its inputs, so that would only take time.
+                let can_give = matches!(
+                    tree.kind(place.node),
+                    Kind::Function {
+                        result: Some(_),
+                        body: Some(_),
+                        ..
+                    }
+                ) && !self
+                    .matcher
+                    .shared_types
+                    .gives_a_new_one(self.project, place);
+                let given = || self.with_setting(number, given_back);
+                Some((place, can_give.then(given)??))
+            });
+            let found: Vec<_> = functions.collect();
+            self.given.extend(found);
+        }
     }
 
     /// The calls in a function.
@@ -690,6 +739,7 @@ impl<'a> Work<'a> {
         /// Each function can have a thousand hits, so not all are kept at once.
         const AT_ONCE: usize = 1_000;
 
+        self.find_given();
         if self.matcher.taint.speed == Speed::Precise {
             self.find_known_inputs();
         }

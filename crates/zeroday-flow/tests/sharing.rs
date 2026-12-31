@@ -2,7 +2,8 @@
 
 mod support;
 
-use support::{all_are_found, look, none_are_found, sql};
+use support::{all_are_found, full, look, none_are_found, sql};
+use zeroday_flow::call;
 
 #[test]
 fn a_worker_that_starts_first() {
@@ -583,6 +584,11 @@ fn a_clone_of_a_shared_field_is_the_same_one() {
         &map("self.all.as_ref().insert(1, s);"),
         &map("let app = self.clone(); app.all.insert(1, s);"),
         &lock("let app = self.clone(); app.all.lock().unwrap().push_str(&s);"),
+        &lock("let all = Clone::clone(&self.all); all.lock().unwrap().push_str(&s);"),
+        &lock(
+            "let mut app: App = x(); app.other = self.all.clone(); app.other.lock().unwrap().push_str(&s);",
+        ),
+        &lock("lib::wrap(self.all.clone()).lock().unwrap().push_str(&s);"),
         // What goes into the field later is in the clone too.
         &map("let all = self.all.clone(); self.all.insert(1, s); show(all);")
             .replace("a.show();", ""),
@@ -617,6 +623,112 @@ fn a_clone_of_a_shared_field_is_the_same_one() {
             "for e in self.all.iter() { sqlx::query(e.value()); }",
         ),
     ]);
+}
+
+/// A clone has its own texts, whoever writes into them.
+#[test]
+fn the_plain_fields_of_a_clone_are_its_own() {
+    let with = |put: &str, shown: &str| {
+        format!(
+            "use std::sync::{{Arc, Mutex}}; #[derive(Clone)] struct Info {{ name: S }}
+             struct Row {{ id: S }} struct Raw {{ id: S }}
+             #[derive(Clone)] struct Ctx {{ db: Arc<Mutex<String>>, row: Arc<Mutex<Row>>, user: String, all: Vec<String>, raw: Arc<Raw> }}
+             impl Ctx {{
+                 fn with(mut self, s: S) -> Self {{ self.user = s; self }}
+                 fn set(&mut self, s: S) {{ self.user = s; }}
+                 fn push(&mut self, s: S) {{ self.all.push(s); }}
+                 fn read(&mut self) {{ self.user = lib::input(); }}
+                 fn add(&self, s: S) {{ self.db.lock().unwrap().push_str(&s); }}
+                 fn rename(&self, s: S) {{ self.row.lock().unwrap().id = s; }}
+             }}
+             fn set(ctx: &mut Ctx, s: S) {{ ctx.user = s; }}
+             fn rename(row: &Mutex<Row>, s: S) {{ row.lock().unwrap().id = s; }}
+             f {{ let c: Ctx = load(); {put} sqlx::query(&{shown}); }}"
+        )
+    };
+    let count = |put, shown| {
+        let sql = sql().source(call("lib::input"));
+        look(&sql, &full(&with(put, shown))).routes.len()
+    };
+    for (put, own, first) in [
+        ("let d = c.clone().with(p.name);", "d.user", "c.user"),
+        ("let mut d = c.clone(); d.set(p.name);", "d.user", "c.user"),
+        (
+            "let mut d = c.clone(); d.push(p.name);",
+            "d.all[0]",
+            "c.all[0]",
+        ),
+        ("let mut d = c.clone(); d.read();", "d.user", "c.user"),
+        (
+            "let mut d = c.clone(); set(&mut d, p.name);",
+            "d.user",
+            "c.user",
+        ),
+    ] {
+        assert_eq!(count(put, own), 1, "{put} {own}");
+        assert_eq!(count(put, first), 0, "{put} {first}");
+    }
+    let (db, id) = ("c.db.lock().unwrap()", "c.row.lock().unwrap().id");
+    for (put, first) in [
+        ("let d = c.clone(); d.add(p.name);", db),
+        ("let d = c.clone(); d.rename(p.name);", id),
+        ("let row = c.row.clone(); rename(&row, p.name);", id),
+        ("rename(&c.row, p.name);", id),
+    ] {
+        assert_eq!(count(put, first), 1, "{put} {first}");
+        assert_eq!(count(put, "c.user"), 0, "{put}");
+    }
+}
+
+/// Something with a lock in it can be in a list, a map or an `Option`.
+#[test]
+fn a_lock_in_a_list() {
+    let with = |ty: &str, put: &str, show: &str| {
+        format!(
+            "use std::sync::{{Arc, Mutex}}; use std::collections::HashMap;
+             struct App {{ all: {ty}, id: String }} impl App {{ fn put(&self, s: S) {{ {put} }} }}
+             f {{ let a: App = load(); a.put(p.name); sqlx::query(&{show}); }}"
+        )
+    };
+    let one = "a.all.get(&1).unwrap().lock().unwrap()";
+    let (map, list) = ("HashMap<u8, Arc<Mutex<String>>>", "Vec<Arc<Mutex<String>>>");
+    let option = "Option<Arc<Mutex<String>>>";
+    let found = [
+        (
+            map,
+            "self.all.get(&1).unwrap().lock().unwrap().push_str(&s);",
+            one,
+        ),
+        (
+            map,
+            "let one = self.all.get(&1).unwrap().clone(); one.lock().unwrap().push_str(&s);",
+            one,
+        ),
+        (
+            list,
+            "for one in &self.all { one.lock().unwrap().push_str(&s); }",
+            one,
+        ),
+        (
+            list,
+            "self.all.first().unwrap().lock().unwrap().push_str(&s);",
+            one,
+        ),
+        (
+            option,
+            "if let Some(one) = &self.all { one.lock().unwrap().push_str(&s); }",
+            "a.all.unwrap().lock().unwrap()",
+        ),
+    ];
+    let of = |all: &[(&str, &str, &str)]| -> Vec<String> {
+        all.iter()
+            .map(|(ty, put, show)| with(ty, put, show))
+            .collect()
+    };
+    let all = of(&found);
+    all_are_found(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    let others = of(&found.map(|(ty, put, _)| (ty, put, "a.id")));
+    none_are_found(&others.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 /// Most types of a server have an `Arc` somewhere. That says nothing about what a method gives.
@@ -654,6 +766,41 @@ fn a_swap_keeps_the_fields_apart() {
                  sqlx::query(&web.app.load().{shown}); }}"
         )
     };
-    all_are_found(&[&with("swap", "dir"), &with("store", "dir")]);
-    none_are_found(&[&with("swap", "id"), &with("store", "id")]);
+    let rcu = |shown: &str| with("rcu", shown).replace("rcu(", "rcu(|old| ");
+    all_are_found(&[&with("swap", "dir"), &with("store", "dir"), &rcu("dir")]);
+    none_are_found(&[&with("swap", "id"), &with("store", "id"), &rcu("id")]);
+}
+
+/// Only what goes into the right field of a value gets to what that field points to.
+#[test]
+fn a_write_goes_where_its_field_points_to() {
+    let with = |make: &str, put: &str, shown: &str| {
+        format!(
+            "struct Out<'a> {{ to: &'a mut String, other: &'a mut String, name: String }}
+             impl<'a> Out<'a> {{
+                 fn new(to: &'a mut String, other: &'a mut String) -> Self {{ Out {{ to, other, name: x() }} }}
+                 fn write(&mut self, s: S) {{ self.to.push_str(&s); }}
+                 fn rename(&mut self, s: S) {{ self.name = s; }}
+             }}
+             f {{ let mut one = x(); let mut two = x();
+                 let mut out = {make}; {put} sqlx::query(&{shown}); }}"
+        )
+    };
+    for make in [
+        "Out { to: &mut one, other: &mut two, name: x() }",
+        "Out::new(&mut one, &mut two)",
+    ] {
+        all_are_found(&[
+            &with(make, "out.write(p.name);", "one"),
+            &with(make, "out.write(p.name);", "out.to"),
+            &with(make, "out.rename(p.name);", "out.name"),
+            &with(make, "lib::fill(&mut out, p.name);", "one"),
+        ]);
+        none_are_found(&[
+            &with(make, "out.write(p.name);", "two"),
+            &with(make, "out.write(p.name);", "out.other"),
+            &with(make, "out.rename(p.name);", "one"),
+            &with(make, "out.rename(p.name);", "two"),
+        ]);
+    }
 }

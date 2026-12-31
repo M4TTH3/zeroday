@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use rayon::prelude::*;
 use zeroday_ast::{File, Kind, NodeId, Place, Project, Tree, is_text_or_list};
 
-use crate::{functions, library};
+use crate::{functions, library, shared};
 
 /// How many names a path can have. After that, it is about everything below.
 const MAX_PARTS: usize = 3;
@@ -222,6 +222,8 @@ pub struct Fields {
     plain: Vec<Part>,
     /// The parts that only hold functions.
     functions: HashSet<Part>,
+    /// The parts that only one value has, such as a `String`. A clone has its own one.
+    unshared: HashSet<Part>,
     /// The structs that only hold functions, by their full names.
     of_functions: HashSet<String>,
     /// The names that only some types have next to each other.
@@ -344,6 +346,7 @@ impl Fields {
         fields.comparing.retain(|ty| !is_plain(ty));
         fields.add_structs(project, types, &found);
         fields.add_functions(project);
+        fields.add_unshared(project);
         fields.add_cases(cases);
         fields
     }
@@ -443,6 +446,42 @@ impl Fields {
                 last(&wanted) == last(&given) || places.iter().any(|at| others.contains(at))
             })
         })
+    }
+
+    /// Whether a clone has its own one of this part. For `row.id` with a `row: Arc<Mutex<Row>>`,
+    /// it is the first field that says so.
+    pub fn is_unshared(&self, at: Path) -> bool {
+        let first = at.parts().first();
+        first.is_some_and(|part| self.unshared.contains(part))
+    }
+
+    /// Finds the fields that only one value has. For a value of an unknown type, all fields with
+    /// that name have to be like that.
+    fn add_unshared(&mut self, project: &Project) {
+        let files: Vec<_> = project.files().collect();
+        let found = files.par_iter().flat_map_iter(|&(_, file)| {
+            let fields = file.tree.nodes().filter_map(|node| {
+                let Kind::FieldDef { name, .. } = *file.tree.kind(node) else {
+                    return None;
+                };
+                let name = *self.names.get(file.tree.text(name?))?;
+                Some((file, node, name, shared::is_unshared(project, file, node)))
+            });
+            fields.collect::<Vec<_>>()
+        });
+        let found: Vec<_> = found.collect();
+        let mut all: HashMap<u32, bool> = HashMap::new();
+        for &(file, field, name, is_one) in &found {
+            *all.entry(name).or_insert(true) &= is_one;
+            let parent = file.tree.node(field).parent.filter(|_| is_one);
+            let owner = parent.map(|owner| file.names.globals(file.tree.name_node(owner)));
+            let parts = owner.into_iter().flatten();
+            let parts = parts.filter_map(|ty| self.types.get(ty)?.get(&name));
+            self.unshared.extend(parts);
+        }
+        let all = all.into_iter().filter(|&(_, is_one)| is_one);
+        let all = all.map(|(name, _)| self.plain[name as usize]);
+        self.unshared.extend(all);
     }
 
     /// Finds the fields and structs that only hold functions. For a value of an unknown type,

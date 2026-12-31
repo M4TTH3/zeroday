@@ -17,7 +17,7 @@ use std::rc::Rc;
 use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
-use crate::fields::{Fields, Path};
+use crate::fields::{Fields, Meeting, Path};
 use crate::filled;
 use crate::graph::{Action, Call, Graph, Handed, Needed, StepId, Test, Value, Var};
 use crate::letters;
@@ -974,25 +974,40 @@ impl<'a> Follower<'a> {
                 self.clear(fact, change.var);
             }
         }
-        let shared = call.shared.iter().map(|change| (change, false));
-        let changes = call.changes.iter().map(|change| (change, came.is_open));
-        for (change, is_open) in changes.chain(shared) {
+        let shared = call.shared.iter().map(|change| (change, false, true));
+        let changes = call.changes.iter();
+        let changes = changes.map(|change| (change, came.is_open, false));
+        for (change, is_open, is_shared) in changes.chain(shared) {
             let (number, var, part) = (change.argument, change.var, change.part);
             fact.parts.remove(&var);
             // Who knows what `mix(&mut name)` does to a name that was checked.
             if is_open || came.writable.contains(&number) || site.borrowed.contains(&number) {
                 no_longer_safe(fact, var);
             }
+            // After `let mut copy = app.clone()`, `copy.set_name(name)` cannot reach the
+            // `app.name`, but `copy.names.insert(name)` can reach the `app.names`.
+            let sites = self.sites;
+            let fields = &sites.matcher.fields;
+            let stays =
+                |at: Path| fields.is_unshared(at) && sites.has_own_fields(call, change, is_shared);
+            // The same mark, as seen from the variable.
+            let there = |mark: Mark| match fields.meet(mark.at, change.at) {
+                Meeting::Together(at, _) if !stays(mark.at) => Some(Mark { at, ..mark }),
+                _ => None,
+            };
             for (marks, from, inside) in came.changes.get(&number).into_iter().flatten() {
+                let there = |(&mark, &trace)| Some((there(mark)?, trace));
+                let marks: Marks = marks.iter().filter_map(there).collect();
                 if !marks.is_empty() {
                     no_longer_safe(fact, var);
-                    self.mark(fact, id, (var, part), marks, Some(*from), inside.as_ref());
+                    self.mark(fact, id, (var, part), &marks, Some(*from), inside.as_ref());
                 }
             }
             for (source, at, inside) in came.source_changes.get(&number).into_iter().flatten() {
-                no_longer_safe(fact, var);
-                let mark = Mark::new(*source).inside(*at).inside(part);
-                self.mark_new(fact, id, var, mark, stop, Some(inside));
+                if let Some(mark) = there(Mark::new(*source).inside(*at)) {
+                    no_longer_safe(fact, var);
+                    self.mark_new(fact, id, var, mark.inside(part), stop, Some(inside));
+                }
             }
         }
     }

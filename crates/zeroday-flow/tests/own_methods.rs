@@ -281,7 +281,12 @@ fn methods_that_a_trait_adds_to_an_arc() {
 fn a_method_that_a_trait_adds_to_another_type() {
     let shape = "trait Shape { fn copy(&self) -> Box<dyn Shape>; }
         impl Clone for Box<dyn Shape> { fn clone(&self) -> Self { self.copy() } }";
+    let sent = shape.replace(
+        "Clone for Box<dyn Shape>",
+        "Clone for Box<dyn Shape + Send + Sync>",
+    );
     let app = |ty: &str, end: &str| {
+        let shape = if ty == "Box<App>" { &sent } else { shape };
         format!(
             "{shape} struct App {{ name: S, id: S }}
              async fn page(State(app): State<{ty}>, Json(p): Json<P>) {{

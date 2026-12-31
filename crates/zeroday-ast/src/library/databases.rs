@@ -5,8 +5,8 @@
 //! `diesel::insert_into(users)`. A table is made by a macro, so nobody knows what `users` is.
 
 use super::{or, unit};
-use crate::std_types::{ITERATOR, future, option};
-use crate::ty::{TUPLE, Type};
+use crate::std_types::future;
+use crate::ty::{TUPLE, Type, iterator, option};
 
 const RUSQLITE: &str = "rusqlite::Error";
 const POSTGRES: &str = "tokio_postgres::Error";
@@ -107,7 +107,7 @@ fn of_rusqlite(last: &str, method: &str) -> Option<Type> {
             "exists" => Some(Type::plain("bool")),
             "insert" => Some(Type::plain("i64")),
             "query" => named("Rows"),
-            "query_map" => Some(Type::new(ITERATOR, vec![or(Type::unknown(), RUSQLITE)])),
+            "query_map" => Some(iterator(or(Type::unknown(), RUSQLITE))),
             "query_row" => Some(Type::unknown()),
             _ => None,
         },

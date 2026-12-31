@@ -59,6 +59,18 @@ pub const LIST: &str = "(list)";
 /// The name of `*const T` and `*mut T`.
 pub const POINTER: &str = "(pointer)";
 
+/// The name of anything that a `for` can go through, as `list.iter()` gives. It holds the type of
+/// one item.
+pub(crate) const ITERATOR: &str = "Iterator";
+
+pub(crate) fn option(value: Type) -> Type {
+    Type::new("Option", vec![value])
+}
+
+pub(crate) fn iterator(item: Type) -> Type {
+    Type::new(ITERATOR, vec![item])
+}
+
 /// The name of anything that somebody can `.await`.
 pub const FUTURE: &str = "std::future::Future";
 
