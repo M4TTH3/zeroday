@@ -241,7 +241,7 @@ impl Decision {
     /// Calls are found like in [`Code::always_calls`], which can miss some, and then a good
     /// function is reported. A call does not count if nobody looks at its error, as in
     /// `let _ = check();`. It does not say when the call comes. For something that has to be
-    /// first, use [`Decision::no_call_without`].
+    /// first, or that cleans up after something else, use [`Decision::no_call_without`].
     ///
     /// # Panics
     ///
@@ -551,7 +551,11 @@ fn is_with(call: Code, other: &str) -> bool {
     // What comes first is often a check, and it is worth nothing if nobody looks at its error.
     let is_before = |code: Code| does(code, |code| code.always_calls(other), other);
     // What comes later cleans up or writes something down, as in `let _ = remove_file(path);`.
-    let is_later = |code: Code| does(code, |code| code.always_tries(other), other);
+    // An error on the way to it can end the function too, as in `finish(path)?;`.
+    let is_later = |code: Code| {
+        let is_it = |code: Code| code.always_tries(other) || code.always_calls(other);
+        does(code, is_it, other)
+    };
     // A function that always ends with an error has no exit without it either.
     let is_after = || {
         let runs = call.code_after(|_| false).into_iter().any(is_later);

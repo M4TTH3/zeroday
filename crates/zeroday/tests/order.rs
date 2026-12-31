@@ -481,6 +481,11 @@ fn the_edition_changes_how_long_a_value_is_there() {
         ),
         ("save({ m.a().len() }, b());", "len b save", "len"),
         // The same in both.
+        (
+            "tokio::select! { Some(y) = m.a().get() => b(), _ = s() => c() } d();",
+            "get b",
+            "get b",
+        ),
         ("if let Ok(g) = m.a() { drop(g); b(); } c();", "", ""),
         (
             "let g = m.a(); spawn(move || { let _ = g; }); c();",
@@ -1001,7 +1006,11 @@ fn removers(code: &str) -> String {
     let rule = |cx: &ProjectCx, out: &mut Findings| {
         let name = "std::fs::remove_file";
         let strict = cx.always(|code| code.is_call_to(name));
-        let any = cx.always(|code| code.is_call_to(name)).also_if_it_fails();
+        let any = cx.always(|code| code.is_call_to(name));
+        // What it found out before is not the answer after that.
+        let calls = cx.functions().into_iter().flat_map(Code::inside);
+        _ = calls.filter(|call| any.done_by(*call)).count();
+        let any = any.also_if_it_fails();
         for function in cx.functions() {
             let is_strict = function.always_calls(name);
             let is_any = function.always_tries(name);
@@ -1010,10 +1019,9 @@ fn removers(code: &str) -> String {
                 assert!(call.always_tries(name), "{}", call.text());
             }
             let mut calls = function.inside().filter(|code| strict.done_by(*code));
-            assert!(calls.all(|call| call.always_calls(name) && any.done_by(call)));
+            assert!(calls.all(|call| call.always_calls(name)));
             assert_eq!(strict.done_by(function), is_strict, "{}", function.name());
             assert_eq!(any.done_by(function), is_any, "{}", function.name());
-            assert!(is_any || !is_strict, "{}", function.name());
             if is_any {
                 let mark = if is_strict { "" } else { "~" };
                 out.report(function, format!("{mark}{}", function.name()));
@@ -1022,12 +1030,14 @@ fn removers(code: &str) -> String {
     };
     let start = "use std::fs; fn go(p: &Path) -> io::Result<()> { fs::remove_file(p) }
         fn try_it(p: &Path) { let _ = go(p); }
-        fn late(p: &Path) -> io::Result<()> { open(p)?; go(p) }";
+        fn late(p: &Path) -> io::Result<()> { open(p)?; go(p) }
+        fn stops(p: &Path) -> io::Result<()> { if old(p) { panic!(); } go(p) }
+        async fn later(p: &Path) -> io::Result<()> { fs::remove_file(p) }";
     let found = zeroday::check(ForProject(rule))
         .file("src/lib.rs", &format!("{start} {code}"))
         .run();
     let found = found.iter().map(|one| one.message().to_owned());
-    let found = found.filter(|name| !matches!(&**name, "go" | "~try_it" | "late"));
+    let found = found.filter(|name| !matches!(&**name, "go" | "~try_it" | "stops" | "later"));
     found.collect::<Vec<_>>().join(" ")
 }
 
@@ -1065,12 +1075,20 @@ fn a_call_can_count_if_it_fails() {
         ),
         ("for p in list { let _ = fs::remove_file(p); }", ""),
         ("let later = || fs::remove_file(p);", ""),
+        // Without an `.await`, this never does anything.
+        ("let _ = later(p);", ""),
+        ("later(p);", ""),
+        ("let _ = later(p).await;", "~f"),
         // In a helper, and in a helper of that.
         ("let _ = go(p);", "~f"),
         ("go(p).unwrap();", "f"),
         ("try_it(p);", "~f"),
-        ("late(p).unwrap();", "f"),
-        // Here it can end before it gets to it, and nobody sees that.
+        // If the program stops, nobody cleans up.
+        ("let _ = stops(p);", "~f"),
+        // The file can still be there after an error, or if the program stops.
+        ("late(p).unwrap();", ""),
+        ("if let Err(e) = late(p) { log(e); }", ""),
+        ("late(p)?;", ""),
         ("let _ = late(p);", ""),
         ("late(p).ok();", ""),
         ("other(p);", ""),
@@ -1084,6 +1102,212 @@ fn a_call_can_count_if_it_fails() {
         fn g(p: &Path) -> io::Result<()> { try_late(p); Ok(()) }
         fn try_late(p: &Path) { let _ = late(p); }";
     assert_eq!(removers(deep), "~c ~b ~a ~d ~e");
+}
+
+/// Whether the `go()` in some code is surely after a check that went well, and after one that ran.
+fn checks_before(body: &str) -> &'static str {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let go = cx.calls("go")[0];
+        let is_checked = go.is_always_after(|code| code.always_calls("crate::check"));
+        let did_run = go.is_always_after(|code| code.always_tries("crate::check"));
+        out.report(go, format!("{is_checked} {did_run}"));
+    };
+    let code = format!(
+        "async fn check(x: &X) -> Result<(), E> {{ x.old() }}
+        fn check_now(x: &X) -> Result<(), E> {{ rt().block_on(check(x)) }}
+        fn maybe(x: &X) -> Option<()> {{ open(x)?; check_now(x).ok() }}
+        fn stops(x: &X) -> Option<()> {{ if x.old {{ panic!() }} check_now(x).unwrap(); Some(()) }}
+        fn boxed(x: &X) -> BoxFuture<Result<(), E>> {{ Box::pin(check(x)) }}
+        trait Log {{ fn log(self) -> Self; fn or_stop(self); }}
+        impl Log for Result<(), E> {{
+            fn log(self) -> Self {{ if self.is_err() {{ warn!(\"no\"); }} self }}
+            fn or_stop(self) {{ if self.is_err() {{ panic!(\"no\") }} }}
+        }}
+        async fn f(x: X, d: Duration) -> Result<(), E> {{ {body} go(); Ok(()) }}"
+    );
+    match &*support::messages(&[("src/lib.rs", &code)], rule).remove(0) {
+        "true true" => "checked",
+        "false true" => "ran",
+        "false false" => "no",
+        _ => "checked if it is good",
+    }
+}
+
+/// Everything that can happen to the future and the error of a check.
+#[test]
+fn a_check_counts_if_somebody_waits_for_it_and_looks_at_its_error() {
+    let mut wrong = String::new();
+    for (body, expected) in [
+        ("check(&x).await?;", "checked"),
+        ("check_now(&x)?;", "checked"),
+        ("boxed(&x).await?;", "checked"),
+        // Nobody waits for it.
+        ("let _ = check(&x);", "no"),
+        ("check(&x);", "no"),
+        ("drop(check(&x));", "no"),
+        ("let later = check(&x);", "no"),
+        ("let _ = check(&x).boxed();", "no"),
+        ("let _ = Box::pin(check(&x));", "no"),
+        ("let _ = boxed(&x);", "no"),
+        ("let _ = timeout(d, check(&x));", "no"),
+        ("let later = check(&x); later.await?;", "checked"),
+        ("let later = check(&x); let _ = later.await;", "ran"),
+        (
+            "let later = check(&x); tokio::pin!(later); later.await?;",
+            "checked",
+        ),
+        // Something else gets the error.
+        ("let _ = timeout(d, check(&x)).await;", "ran"),
+        ("timeout(d, check(&x)).await?;", "ran"),
+        ("timeout(d, check(&x)).await??;", "checked"),
+        ("timeout(d, check(&x)).await.unwrap()?;", "checked"),
+        ("let done = timeout(d, check(&x)).await?; done?;", "checked"),
+        (
+            "match timeout(d, check(&x)).await { Ok(r) => r?, Err(_) => return Err(E) }",
+            "checked",
+        ),
+        ("tokio::spawn(check(&x));", "ran"),
+        ("tokio::spawn(check(&x)).await?;", "ran"),
+        ("tokio::spawn(check(&x)).await??;", "checked"),
+        (
+            "let task = tokio::spawn(check(&x)); task.await??;",
+            "checked",
+        ),
+        ("let task = tokio::spawn(check(&x)); task.abort();", "ran"),
+        ("rt.block_on(check(&x))?;", "checked"),
+        ("rt.block_on(check(&x));", "ran"),
+        ("tasks.push(check(&x));", "ran"),
+        ("join_all(vec![check(&x)]).await;", "ran"),
+        // With others.
+        ("tokio::join!(check(&x), b());", "ran"),
+        (
+            "let (one, two) = tokio::join!(check(&x), b()); one?;",
+            "checked",
+        ),
+        (
+            "let (one, two) = tokio::join!(check(&x), b()); two?;",
+            "ran",
+        ),
+        ("let (_, two) = tokio::join!(check(&x), b()); two?;", "ran"),
+        ("tokio::try_join!(check(&x), b())?;", "checked"),
+        ("let _ = tokio::try_join!(check(&x), b());", "ran"),
+        ("let (one, two) = (check_now(&x), 1); one?;", "checked"),
+        ("let (one, two) = (check_now(&x), 1); two?;", "ran"),
+        ("let (.., two) = tokio::join!(check(&x), b());", "checked"),
+        (
+            "tokio::select! { r = check(&x) => r?, _ = b() => return Err(E) }",
+            "checked",
+        ),
+        (
+            "tokio::select! { _ = check(&x) => {}, _ = b() => return Err(E) }",
+            "ran",
+        ),
+        (
+            "tokio::select! { _ = check(&x) => log(), _ = b() => return Err(E) }",
+            "ran",
+        ),
+        // Nobody looks at what is made of it.
+        ("let _ = check_now(&x).is_ok();", "ran"),
+        ("check_now(&x).is_ok();", "ran"),
+        ("let _ = check_now(&x).map(|_| 1);", "ran"),
+        ("let _ = check_now(&x).log();", "ran"),
+        ("let _ = !check_now(&x).is_ok();", "ran"),
+        ("let _ = { check_now(&x) };", "ran"),
+        (
+            "let _ = if x.y { check_now(&x) } else { check(&x).await };",
+            "ran",
+        ),
+        (
+            "let _ = match x.y { true => check_now(&x), false => check(&x).await };",
+            "ran",
+        ),
+        ("match check_now(&x) { _ => {} }", "ran"),
+        ("match check_now(&x) { Ok(_) => {} Err(_) => () }", "ran"),
+        ("if let Ok(_) = check_now(&x) {}", "ran"),
+        ("if check_now(&x).is_ok() {}", "ran"),
+        ("let ok = check_now(&x); let _ = ok.log();", "ran"),
+        ("let ok = check_now(&x).is_ok();", "ran"),
+        // And here somebody does.
+        ("check_now(&x).log()?;", "checked"),
+        ("check_now(&x).or_stop();", "checked"),
+        ("check_now(&x).unwrap_or_log();", "checked"),
+        (
+            "check_now(&x).unwrap_or_else(|e| std::process::exit(1));",
+            "checked",
+        ),
+        (
+            "check_now(&x).unwrap_or_else(|e| { warn!(\"no\"); panic!(\"{e}\") });",
+            "checked",
+        ),
+        ("check_now(&x).unwrap_or_else(|e| warn!(\"no\"));", "ran"),
+        ("if check_now(&x).is_err() { return Err(E); }", "checked"),
+        ("if !check_now(&x).is_ok() { return Err(E); }", "checked"),
+        ("let ok = { check_now(&x) }; ok?;", "checked"),
+        (
+            "match check_now(&x) { Ok(_) => {} Err(e) => return Err(e) }",
+            "checked",
+        ),
+        (
+            "if let Err(e) = check_now(&x) { return Err(e); }",
+            "checked",
+        ),
+        (
+            "let Ok(_) = check_now(&x) else { return Err(E) };",
+            "checked",
+        ),
+        ("let ok = check_now(&x); let _ = ok.log(); ok?;", "checked"),
+        ("save(check_now(&x));", "checked"),
+        // The helper can end with a `None` before it checks.
+        ("maybe(&x);", "no"),
+        ("let _ = maybe(&x);", "no"),
+        ("maybe(&x).unwrap();", "checked if it is good"),
+        (
+            "if maybe(&x).is_none() { return Err(E); }",
+            "checked if it is good",
+        ),
+        ("let _ = stops(&x);", "ran"),
+    ] {
+        let found = checks_before(body);
+        if found != expected {
+            wrong += &format!("{body}\n  {found}\n  not: {expected}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// Written by somebody who wants us to be slow.
+#[test]
+fn many_checks_are_no_problem() {
+    let many = |line: &str| line.repeat(3_000);
+    let copies = |copy: &dyn Fn(usize) -> String| (0..3_000).map(copy).collect::<String>();
+    let deep = |start: &str, end: &str| format!("{}check(&x){}", start.repeat(50), end.repeat(50));
+    for (body, is_checked) in [
+        (many("check(&x)?; "), true),
+        (many("let _ = check(&x).is_ok(); "), false),
+        (many("let r = check(&x); let _ = r; "), false),
+        // This is too much to follow, so we say that somebody can look at it.
+        (format!("let r = check(&x); {}", many("r.is_ok(); ")), true),
+        (
+            format!(
+                "let r0 = check(&x); {}",
+                copies(&|n| format!("let r{} = r{n}.log(); ", n + 1))
+            ),
+            true,
+        ),
+        (format!("let _ = {};", deep("{ ", " }")), false),
+        (format!("{}?;", deep("own(", ")")), true),
+    ] {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let go = cx.calls("go")[0];
+            let is_it = |code: Code| code.always_calls("crate::check");
+            out.report(go, go.is_always_after(is_it).to_string());
+        };
+        let code = format!(
+            "fn check(x: &X) -> Result<(), E> {{ x.old() }} fn f(x: X) -> R {{ {body} go() }}"
+        );
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [is_checked.to_string()], "{}", &body[..50]);
+    }
 }
 
 /// What decides about the first `a()`, with what each question is about if that is not the same.
@@ -1317,6 +1541,13 @@ fn a_way_out_has_a_value() {
         ),
         ("if x { bail!(\"no\"); } panic!(\"no\")", &["-", "-"]),
         ("if x { return; } save();", &["-", "-"]),
+        ("if x { return bail!(\"no\"); } two()", &["-", "two()"]),
+        // These have no value, also without a `;`.
+        ("for a in x { save(a) }", &["-"]),
+        ("while x { save() }", &["-"]),
+        ("n = x", &["-"]),
+        ("if x { save(); }", &["-"]),
+        ("if x { one() } else { two() }", &["one()", "two()"]),
     ] {
         let code = format!("fn f(x: X) -> Y {{ {body} }}");
         let mut found = support::messages(&[("src/lib.rs", &code)], rule);

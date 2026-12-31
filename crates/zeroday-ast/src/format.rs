@@ -143,7 +143,7 @@ pub fn holes(text: &str) -> Vec<Range<usize>> {
 
 /// The name or number in each `{..}` of a text, with the trait that shows the value, such as
 /// `Debug` for `{name:?}`. The trait is `None` for something new.
-pub fn names_in_text(text: &str) -> Vec<(&str, Option<&'static str>)> {
+pub fn shown_by_text(text: &str) -> Vec<(&str, Option<&'static str>)> {
     let holes = holes(text).into_iter().map(|hole| {
         let (name, style) = text[hole.clone()]
             .split_once(':')

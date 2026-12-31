@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
-use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Tree, Type};
+use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, TUPLE, Tree, Type};
 
 use crate::library::{self, Effect, HeldBy, NewRequest};
 
@@ -27,7 +27,9 @@ impl Outgoing {
             Kind::NamedType { types, .. } => types.first(),
             _ => None,
         };
-        let body = body.and_then(|&node| project.type_of(Place { node, ..ty }));
+        let body = body.and_then(|&node| project.written_type(Place { node, ..ty }));
+        // The body of a `Request<()>` is empty, but that of a `Request<(Parts, Bytes)>` is not.
+        let body = body.filter(|body| body.name != TUPLE || body.args.is_empty());
         let body = body.as_ref().map(|body| &*body.name);
         // Your own `Full` can be anything.
         let body = body.filter(|body| !project.is_own(body));

@@ -21,7 +21,7 @@ impl Yes {
     fn of(code: Code, ty: &Type) -> Self {
         let mut good = 0;
         let mut ty = ty;
-        // There also are `anyhow::Result` and `diesel::QueryResult`.
+        // There also are `anyhow::Result` and `std::io::Result`.
         let has_good = |ty: &Type| ty.name.ends_with("Result") || ty.name.ends_with("Option");
         while let Some(inside) = ty.args.first().filter(|_| has_good(ty)) {
             good += 1;

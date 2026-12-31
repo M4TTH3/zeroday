@@ -121,10 +121,7 @@ fn promises<'a>(
 
 /// What an exit gives back. For `true` and `false`, that is the `x` in `Ok(x)`.
 fn value(exit: Exit<'_>, outcome: Outcome) -> Code<'_> {
-    let value = match *exit.code.kind() {
-        Kind::Return { value: Some(value) } => exit.code.at(value),
-        _ => exit.code,
-    };
+    let value = exit.value().unwrap_or(exit.code);
     let is_question = matches!(outcome, Outcome::False | Outcome::True);
     match (value.name(), &value.args()[..]) {
         ("Ok" | "Some", &[inside]) if is_question => inside,

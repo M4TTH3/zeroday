@@ -187,6 +187,13 @@ fn a_call_goes_to_what_is_there_with_it() {
             "g",
             &["sure b::g"],
         ),
+        // `use a::h as g` never leads to the `g` in there, and the other import is not there.
+        (
+            "mod a { #[cfg(windows)] pub use lib::*; #[cfg(unix)] pub use self::b::*; #[cfg(unix)] mod b { pub fn g() {} pub fn h() {} } }
+            #[cfg(windows)] use a::g; #[cfg(unix)] use a::h as g; fn f() { g(); }",
+            "g",
+            &["sure a::b::h"],
+        ),
         // It is right there, and needs no import.
         (
             "mod a { pub fn g() {} #[cfg(windows)] pub use super::a::*; #[cfg(unix)] fn f() { g(); } }",

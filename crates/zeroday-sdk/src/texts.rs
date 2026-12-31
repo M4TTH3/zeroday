@@ -169,14 +169,15 @@ fn read(code: Code<'_>) -> Vec<Job<'_>> {
     }
 }
 
-/// Everything that a block, an `if`, a `match` or a call of an own function can give. `None` for
+/// Everything that a block, an `if`, a `match`, a `select!` or a call of an own function can give. `None` for
 /// other code, and if a function calls itself, since that has no end.
 fn values_of(code: Code<'_>) -> Option<Vec<Code<'_>>> {
     match code.kind() {
-        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
-            let last = code.source().tree.last_values(code.place.node);
-            let last = last.into_iter().filter(|&node| node != code.place.node);
-            Some(last.map(|node| code.at(node)).collect())
+        Kind::Macro { .. } if !code.is_select() => None,
+        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } | Kind::Macro { .. } => {
+            let mut last = code.last_values();
+            last.retain(|&value| value != code);
+            Some(last)
         }
         Kind::Call { .. } | Kind::MethodCall { .. } => {
             let bodies = code.possible_bodies()?;
@@ -396,11 +397,7 @@ fn read_items<'a>(list: Code<'a>, between: &str) -> Vec<Job<'a>> {
 fn ends_of<'a>(function: Code<'a>) -> Option<Vec<Code<'a>>> {
     let ends = function.exits_without(|_| false).into_iter();
     let ends = ends.filter(|end| matches!(end.kind, ExitKind::End | ExitKind::Return));
-    let value = |end: Code<'a>| match end.kind() {
-        Kind::Return { value } => value.map(|value| end.at(value)),
-        _ => Some(end),
-    };
-    ends.map(|end| value(end.code)).collect()
+    ends.map(|end| end.value()).collect()
 }
 
 /// Reads `\n`, `\u{e9}` and so on.

@@ -233,6 +233,9 @@ impl Tree {
     /// Everything that can be the value of some code, as the last line of each branch of a
     /// `match`. If a branch has no value, that is the whole branch. For code with a label or a
     /// loop, which can give a value with `break`, it is all of that code.
+    ///
+    /// It does not know what a macro is called, so a `select!` is one value. Use
+    /// [`Project::last_values`](crate::Project::last_values) to get what its branches give.
     pub fn last_values(&self, code: NodeId) -> Vec<NodeId> {
         let mut found = Vec::new();
         let mut todo = vec![code];

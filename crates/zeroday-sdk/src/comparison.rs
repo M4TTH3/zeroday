@@ -2,9 +2,12 @@
 
 mod changed;
 mod known;
+mod places;
 mod questions;
 mod ranges;
 mod value;
+
+use std::collections::HashSet;
 
 use crate::sources::SharedCompared;
 use crate::{Code, Kind};
@@ -304,11 +307,18 @@ impl<'a> Code<'a> {
         changes.map_or_else(IsChanged::default, |all| IsChanged::of(all, function))
     }
 
-    /// Every `wanted` place in this function that surely changes a variable, or a part of one.
+    /// Every `wanted` place in this function that surely changes a variable, or a part of one. A
+    /// store into a `Cell` or an atomic counts too.
     pub(crate) fn changes_inside(self, wanted: impl Fn(Code<'a>) -> bool) -> Vec<ChangeOf<'a>> {
         let compared = self.compared();
-        let changes = compared.get().map(|all| all.changes(self));
-        changes.map_or_else(Vec::new, |all| changed::sure_changes(all, self, wanted))
+        let Some(compared) = compared.get() else {
+            return Vec::new();
+        };
+        let mut found = changed::sure_changes(compared.changes(self), self, &wanted);
+        let known: HashSet<Code> = found.iter().map(|change| change.at).collect();
+        let is_new = |at: Code<'a>| !known.contains(&at) && wanted(at);
+        found.extend(compared.places(self).stores(self, is_new));
+        found
     }
 
     /// Whether two pieces of code name the same variable, or the same part of one, such as both

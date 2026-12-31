@@ -11,6 +11,7 @@ mod circles;
 mod condition;
 mod derefs;
 mod derived;
+mod docs;
 mod dominators;
 mod ends;
 mod exports;
@@ -62,8 +63,9 @@ pub use calls::{
 };
 pub use circles::{Circles, Use};
 pub use condition::{Ask, BuildCondition, Choice, ConditionId};
+pub use docs::is_docs;
 pub use ends::{ExitKind, ends, fits_end, macro_name};
-pub use format::{FormatPart, holes, names_in_text};
+pub use format::{FormatPart, holes, shown_by_text};
 pub use hidden::Hidden;
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};

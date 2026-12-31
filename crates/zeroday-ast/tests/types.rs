@@ -1687,6 +1687,36 @@ fn what_is_made_for_the_code_around_it_has_a_type() {
     }
 }
 
+/// The compiler takes the one that the function asks for, so nobody has to write it down.
+#[test]
+fn into_of_an_input_gives_what_the_function_asks_for() {
+    let id = "crate::Id";
+    for (function, expected) in [
+        ("fn f(x: impl Into<Id>) { see(x.into()); }", id),
+        ("fn f(x: impl Into<Id> + Copy) { see(x.into()); }", id),
+        ("fn f<T: Into<Id>>(x: T) { see(x.into()); }", id),
+        (
+            "fn f<T>(x: T) where T: Copy + Into<Id> { see(x.into()); }",
+            id,
+        ),
+        (
+            "fn f(x: impl TryInto<Id>) { see(x.try_into().unwrap()); }",
+            id,
+        ),
+        (
+            "fn f(x: impl Into<Id>) { let y: u8 = x.into(); see(y); }",
+            "u8",
+        ),
+        ("fn f<T: Into<Id> + Into<u8>>(x: T) { see(x.into()); }", "-"),
+        ("fn f<T: Copy>(x: T) { see(x.into()); }", "-"),
+        ("fn f<T: TryInto<Id>>(x: T) { see(x.into()); }", "-"),
+        ("fn f(x: Id) { see(x.into()); }", "-"),
+    ] {
+        let code = format!("pub struct Id; fn see<T>(x: T) {{}} {function}");
+        assert_eq!(type_in(&code), expected, "{function}");
+    }
+}
+
 /// Each answer is kept for the next one who asks. It must not depend on what somebody asked
 /// before, also not if a type needs itself, or if a chain is too long for one search.
 #[test]
@@ -1738,4 +1768,37 @@ fn a_type_does_not_depend_on_who_asks_first() {
     for (at, known) in forwards.iter().step_by(997) {
         assert_eq!(new().outer_type_of(*at), *known);
     }
+}
+
+/// The trait only says `Self`, and the type is in the call.
+#[test]
+fn the_type_in_front_of_a_trait_is_self() {
+    let start = "trait Num { fn read(b: &[u8]) -> Self; fn tried(b: &[u8]) -> Option<Self>; fn size(&self) -> usize; fn row() -> Self::Row; }
+        impl Num for u32 { fn read(b: &[u8]) -> u32 { 1 } } struct Page; impl Num for Page { fn read(b: &[u8]) -> Self { Page } }
+        fn f<T: Num>(b: &[u8]) {";
+    check(
+        start,
+        &[
+            ("<u32 as Num>::read(b)", "u32"),
+            ("<u32 as Num>::tried(b)", "Option<u32>"),
+            ("<Page as Num>::read(b)", "crate::Page"),
+            ("<Vec<u8> as Num>::read(b)", "Vec<u8>"),
+            ("<T as Num>::read(b)", "<T>"),
+            ("<u32 as Num>::size(&1)", "usize"),
+        ],
+    );
+}
+
+#[test]
+fn a_time_has_a_type() {
+    check(
+        "fn f(file: &std::fs::File) -> std::io::Result<()> {",
+        &[
+            ("tokio::time::Instant::now()", "tokio::time::Instant"),
+            ("std::time::Instant::now()", "std::time::Instant"),
+            ("std::time::SystemTime::UNIX_EPOCH", "std::time::SystemTime"),
+            ("std::time::UNIX_EPOCH", "std::time::SystemTime"),
+            ("file.metadata()?.modified()?", "std::time::SystemTime"),
+        ],
+    );
 }

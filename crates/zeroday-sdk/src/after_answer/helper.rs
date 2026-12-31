@@ -17,6 +17,8 @@ pub(super) enum Made<'a> {
     Panics,
     /// We know the whole function, and it can give more than one thing.
     Anything,
+    /// It gives the answer to somebody who can panic, and nobody knows when.
+    Unsure,
 }
 
 /// What a call gives if `input` is this. `None` if nobody knows. It does not look into the
@@ -40,6 +42,7 @@ impl Made<'_> {
     fn or(self, other: Self) -> Self {
         match (self, other) {
             _ if self == other => self,
+            (Made::Unsure, _) | (_, Made::Unsure) => Made::Unsure,
             (Made::Is(one), Made::Is(other))
                 if [one, other].map(Case::is_good) == [Some(true); 2] =>
             {
@@ -59,14 +62,15 @@ fn of_function<'a>(function: Code<'a>, param: Code<'a>, case: Case<'a>) -> Optio
         return None;
     }
     let facts = Facts::after(param, case, &[], |_, _, _| None);
-    let asked = facts.asked_about_unknown();
-    if !asked.questions.is_empty() || !asked.exits.is_empty() {
+    if facts.can_stop {
+        return Some(Made::Unsure);
+    }
+    let questions = facts.questions_about_unknown();
+    if facts.is_unsure || questions.is_asked() || !questions.exits.is_empty() {
         return None;
     }
-    let [now, next_round] = facts.ways(&|_| false);
-    if !next_round.exits.is_empty() {
-        return None;
-    }
+    // An input is in no loop, so there is no next round.
+    let [now, _] = facts.ways(&|_| false);
     let is_option = matches!(*function.kind(), Kind::Function { result: Some(result), .. }
         if function.at(result).name() == "Option");
     let mut made = None;
@@ -75,10 +79,14 @@ fn of_function<'a>(function: Code<'a>, param: Code<'a>, case: Case<'a>) -> Optio
         let one = match (kind, exit.kind()) {
             (ExitKind::Panic, _) => Made::Panics,
             (_, Kind::OrReturn { .. }) if is_option => Made::Is(Case::NONE),
-            (_, Kind::OrReturn { .. }) => Made::Is(Case::ERR),
+            // Also a `bail!(..)`.
+            (ExitKind::Error, _) => Made::Is(Case::ERR),
             _ => match facts.value_of(exit) {
                 known if known.is_known() => Made::Is(known),
+                _ if always_fails(exit) => Made::Is(Case::ERR),
                 _ if exit.inside().any(|part| facts.is_about(part)) => return None,
+                // In `if !ok { return refuse(); }`, it is an error most of the time.
+                _ if case.is_no() && facts.decides(exit) => return None,
                 _ => Made::Anything,
             },
         };
@@ -92,4 +100,14 @@ fn of_function<'a>(function: Code<'a>, param: Code<'a>, case: Case<'a>) -> Optio
     // After `if !ok { error = Some(e); }`, it is in a variable that we do not follow.
     let is_kept = || !function.changes_inside(|at| facts.decides(at)).is_empty();
     made.filter(|made| *made != Made::Anything || !is_kept())
+}
+
+/// Whether a call goes to a function such as `fn refuse() -> Result<(), E> { Err(E) }`.
+fn always_fails(call: Code) -> bool {
+    let functions = call.sure_targets();
+    let fails = |function: &Code| {
+        let exits = function.exits_without(|_| false);
+        !exits.is_empty() && exits.iter().all(|exit| exit.kind == ExitKind::Error)
+    };
+    call.is_call() && !functions.is_empty() && functions.iter().all(fails)
 }

@@ -707,8 +707,9 @@ impl Taint {
     /// The text of your own error only has what its `Display` shows. After
     /// `#[error("try again")] Text(String)`, nothing of the `String` is in `e.to_string()`, but
     /// `{e:?}` still has it. This knows `#[error(..)]` of `thiserror`, `#[display(..)]` of
-    /// `derive_more`, the docs with `displaydoc`, and an `impl` that somebody wrote. If it does
-    /// not know the case, the texts of all cases count.
+    /// `derive_more`, the docs with `displaydoc`, and an `impl` that somebody wrote. If another
+    /// library writes the text, all fields count. If it does not know the case, the texts of all
+    /// cases count.
     ///
     /// It does not see an error that your own `macro_rules` returns, one that a library makes, as
     /// in `BadNameSnafu { name }.fail()`, and one in a `Result` that goes through a channel or
@@ -719,7 +720,8 @@ impl Taint {
     }
 
     /// Also follows data that one function puts into a field and another one reads, if no code
-    /// of the project calls both. In a library, only its users do that.
+    /// of the project calls both. In a library, only its users do that. In a web server, `main`
+    /// makes the `App`, and `ping(State(app): State<App>)` gets it from the server.
     ///
     /// ```
     /// use zeroday_flow::{Taint, call, numbers_read};
@@ -735,9 +737,18 @@ impl Taint {
     /// The route has all steps, and says where it goes through a field. This finds more, but
     /// also more that is wrong. It does not know which `Header` it is, or whether somebody looks
     /// at the field in between. If several sources fill one field, only the one with the
-    /// shortest route counts. It goes by the types that the functions have for their inputs and
-    /// results, so it misses an `impl Iterator<Item = T>` or a type that a macro makes. The search
-    /// takes several times as long.
+    /// shortest route counts. The search takes several times as long.
+    ///
+    /// It goes by the type of the inputs. The `Header` can also be in a list, a tuple, an
+    /// `Option`, a lock, the state of a server or another struct, but not in a type parameter
+    /// `T: HasHeader`, an `impl Iterator<Item = Header>`, a type that a macro makes or a `static`.
+    ///
+    /// A client in a field leads to its answer, to the token in there, and then to everything
+    /// that has a token. So a field does not count if a library only borrows the client for it, as
+    /// in `Token { text: code.exchange(&client).await }`. In `Retry::from(client)`, the client is
+    /// still there. From one field on to the next, a function that we cannot read never counts.
+    /// [`Route::guesses`](crate::Route::guesses) has the guesses that are left, and
+    /// [`unknown_is_clean`](Taint::unknown_is_clean) follows none.
     pub fn through_fields(mut self) -> Self {
         self.through_fields = true;
         self

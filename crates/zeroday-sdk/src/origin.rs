@@ -306,8 +306,7 @@ impl<'a> Code<'a> {
                 continue;
             };
             // Each value that an `if` or a `match` can give.
-            let values = from.project().last_values(from.place);
-            for value in values.into_iter().map(|value| from.at(value)) {
+            for value in from.last_values() {
                 if value.gives_mutable() {
                     return true;
                 }

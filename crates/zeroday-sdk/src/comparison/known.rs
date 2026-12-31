@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use zeroday_ast::{Answer, Kind, NodeId, Order, Passed};
 
 use super::changed::{self, ChangedBy, ChangesIn, Harm, Since, Smaller, Step, Variable, steps_to};
+use super::places::Places;
 use super::questions::asked_by;
 use super::ranges::in_loop;
 use super::value::{Value, copies, starts_of};
@@ -32,6 +33,7 @@ pub(crate) struct Compared {
     /// See [`ChangedBy::plain`].
     plain: HashSet<Variable>,
     changes: OnceLock<ChangesIn>,
+    places: OnceLock<Places>,
     harm: Harm,
     /// The changes that surely make a number smaller.
     smaller: OnceLock<HashSet<NodeId>>,
@@ -165,6 +167,11 @@ impl Compared {
     /// Everything that the function changes.
     pub fn changes(&self, function: Code) -> &ChangesIn {
         self.changes.get_or_init(|| changed::find(function))
+    }
+
+    /// The fields and stores of the function.
+    pub fn places(&self, function: Code) -> &Places {
+        self.places.get_or_init(|| Places::of(function))
     }
 
     /// What is known about some code in this function.

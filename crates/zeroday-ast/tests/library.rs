@@ -102,6 +102,26 @@ fn a_temporary_file_or_folder_has_a_type() {
         ),
         ("let x = tempfile::tempfile()?; x;", "std::fs::File"),
         (
+            "let x = tempfile::NamedTempFile::new_in(\".\")?; x;",
+            "tempfile::NamedTempFile",
+        ),
+        (
+            "let x = tempfile::NamedTempFile::with_prefix(\"a\")?; x;",
+            "tempfile::NamedTempFile",
+        ),
+        (
+            "let x = tempfile::NamedTempFile::with_suffix_in(\"a\", \".\")?; x;",
+            "tempfile::NamedTempFile",
+        ),
+        (
+            "let x = tempfile::TempDir::new_in(\".\")?; x;",
+            "tempfile::TempDir",
+        ),
+        (
+            "if let Err(x) = tempfile::NamedTempFile::new() { x; }",
+            "std::io::Error",
+        ),
+        (
             "let dir = tempfile::tempdir()?; let x = dir.path(); x;",
             "std::path::Path",
         ),

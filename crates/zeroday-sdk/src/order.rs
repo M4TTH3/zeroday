@@ -25,7 +25,8 @@ pub struct Exit<'a> {
 impl<'a> Exit<'a> {
     /// What the function gives here: the `x` for `return x`, and for an `x` at its end. For
     /// `return Err(e)` it is all of `Err(e)`. `None` if no code has that value, as after a plain
-    /// `return`, a panic, a `bail!(..)`, and the `?` in `load()?`, which makes a new `Err`.
+    /// `return`, a panic, a `bail!(..)`, a `for` or an `if` without an `else` at the end, and the `?`
+    /// in `load()?`, which makes a new `Err`.
     ///
     /// ```
     /// use zeroday_sdk::Code;
@@ -43,8 +44,14 @@ impl<'a> Exit<'a> {
             _ if self.kind == ExitKind::Panic => None,
             Kind::Return { value } => value.map(|value| self.code.at(value)),
             Kind::Macro { .. } | Kind::OrReturn { .. } if is_error => None,
-            // It ends with a `;`.
-            Kind::Block { value: None, .. } => None,
+            // It ends with a `;`, or with something that only gives a `()`.
+            Kind::Block { value: None, .. }
+            | Kind::If {
+                otherwise: None, ..
+            }
+            | Kind::For { .. }
+            | Kind::While { .. }
+            | Kind::Assign { .. } => None,
             _ => Some(self.code),
         }
     }
@@ -448,6 +455,18 @@ impl<'a> Code<'a> {
             }
             _ => false,
         }
+    }
+
+    /// Whether this is a `select!`, which waits for several things and runs one of its branches.
+    pub(crate) fn is_select(self) -> bool {
+        self.is_await() && matches!(self.name(), "select" | "select_biased")
+    }
+
+    /// Everything that can be the value of this, as the last line of each branch of an `if`, a
+    /// `match` or a `select!`. For other code, that is only itself.
+    pub(crate) fn last_values(self) -> Vec<Code<'a>> {
+        let values = self.project().last_values(self.place).into_iter();
+        values.map(|value| self.at(value)).collect()
     }
 
     /// Whether the code after this never runs, because this always ends with `return`, `break`,

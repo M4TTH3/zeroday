@@ -483,9 +483,8 @@ impl<'a> Given<'a> {
             Kind::Field { .. } => Given::is(field_definition(code).is_some_and(has_mut)),
             Kind::OrReturn { value } | Kind::Await { value } => Given::by([code.at(value)]),
             Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
-                let values = code.source().tree.last_values(code.place.node).into_iter();
-                let values = values.filter(|&value| value != code.place.node);
-                Given::by(values.map(|value| code.at(value)))
+                let values = code.last_values().into_iter();
+                Given::by(values.filter(|&value| value != code))
             }
             Kind::List {
                 items: ref parts, ..

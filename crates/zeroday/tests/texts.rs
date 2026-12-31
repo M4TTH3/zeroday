@@ -502,6 +502,14 @@ fn a_text_with_several_ways() {
             r#"show(if x { "a" } else { return Ok(()) });"#,
             &["a", "{?}"],
         ),
+        (
+            r#"show(tokio::select! { _ = load() => "a", _ = stop() => "b" });"#,
+            &["a", "b"],
+        ),
+        (
+            r#"let a = tokio::select! { t = load() => t, _ = stop() => "b" }; show(a);"#,
+            &["b", "{?}"],
+        ),
         (r#"show(Some("a").unwrap_or("b"));"#, &["a", "b"]),
         (r#"show(Some("a").unwrap_or_default());"#, &["{?}"]),
         ("show(table(x));", &["old_users", "users"]),

@@ -580,6 +580,98 @@ fn a_rule_can_follow_data_through_fields() {
     assert_eq!(notes, [None, Some(through), None]);
 }
 
+/// Only the library for the server gives the `App` to what answers a request.
+#[test]
+fn a_rule_can_follow_data_through_the_state_of_a_server() {
+    let taint = |_: &ProjectCx| {
+        let sent = method("send").receiver();
+        let taint = Taint::new().source(call("reqwest::Client::new"));
+        taint.sink(sent).through_fields().every_source()
+    };
+    let app = "#[derive(Clone)] pub struct App { http: reqwest::Client, token: String }";
+    let new =
+        "impl App { fn new() -> App { App { http: reqwest::Client::new(), token: load() } } }";
+    let ping = "app.http.get(\"a\").send().await.unwrap();";
+    let axum = "use axum::{Router, extract::State, routing::get}; #[tokio::main] async fn main()";
+    let codes = [
+        format!("{new} {axum} {{ let routes = Router::new().route(\"/\", get(ping)).with_state(App::new()); }}
+            async fn ping(State(app): State<App>) {{ {ping} }}"),
+        format!("{axum} {{ let app = App {{ http: reqwest::Client::new(), token: load() }};
+                let routes = Router::new().route(\"/\", get(ping)).with_state(Arc::new(app)); }}
+            async fn ping(State(app): State<Arc<App>>) {{ {ping} }}"),
+        format!("{axum} {{ let app = App {{ http: reqwest::Client::new(), token: load() }};
+                let routes = Router::new().route(\"/\", get(ping)).layer(axum::Extension(app)); }}
+            async fn ping(axum::Extension(app): axum::Extension<App>) {{ {ping} }}"),
+        format!("use actix_web::{{HttpServer, get, web}};
+            async fn main() {{ let app = web::Data::new(App {{ http: reqwest::Client::new(), token: load() }});
+                HttpServer::new(move || actix_web::App::new().app_data(app.clone()).service(ping)).run().await; }}
+            #[get(\"/\")] async fn ping(app: web::Data<App>) {{ {ping} }}"),
+        format!("use rocket::{{State, get, launch, routes}};
+            #[launch] fn start() -> _ {{ rocket::build().manage(App {{ http: reqwest::Client::new(), token: load() }}).mount(\"/\", routes![ping]) }}
+            #[get(\"/\")] async fn ping(app: &State<App>) {{ {ping} }}"),
+        format!("use poem::{{EndpointExt, Route, get, handler, web::Data}};
+            async fn main() {{ let app = App {{ http: reqwest::Client::new(), token: load() }};
+                let routes = Route::new().at(\"/\", get(ping)).data(app); }}
+            #[handler] async fn ping(app: Data<&App>) {{ {ping} }}"),
+        format!("use salvo::prelude::*;
+            async fn main() {{ let app = App {{ http: reqwest::Client::new(), token: load() }};
+                let routes = Router::new().hoop(affix_state::inject(app)).get(ping); }}
+            #[handler] async fn ping(depot: &mut Depot) {{ let app = depot.obtain::<App>().unwrap(); {ping} }}"),
+        format!("async fn main() {{ lib::serve(App {{ http: reqwest::Client::new(), token: load() }}).await; }}
+            async fn ping(app: &App) {{ {ping} }}"),
+        // The client gives an answer, but no other client comes out of that.
+        format!("{new} pub struct Login {{ text: String }}
+            impl App {{ async fn login(&self) -> Login {{ let answer = self.http.get(\"a\").send().await;
+                Login {{ text: answer.text().await }} }} }}
+            pub fn other(login: &Login) {{ lib::client(&login.text).send(); }}"),
+    ];
+    let codes = codes.map(|code| format!("{app} {code}"));
+    finds(taint, &codes.each_ref().map(|code| (1, &**code)));
+}
+
+/// The number of a row is out of a file, and other functions get the page in many ways.
+#[test]
+fn a_rule_can_follow_data_through_a_field_of_an_item() {
+    let taint = |_: &ProjectCx| {
+        let taint = Taint::new().source(numbers_read());
+        taint.sink(call("reserve").arg(0)).through_fields()
+    };
+    let page = "use std::collections::HashMap; use bytes::{Buf, Bytes};
+        pub struct Page { row: usize, count: usize }
+        impl Page { pub fn read(b: &mut Bytes) -> Self { Page { row: b.get_u64() as usize, count: 1 } } }";
+    let codes = [
+        (1, "pub fn f(page: &Page) { reserve(page.row) }"),
+        (1, "pub fn f(pages: &[Page]) { reserve(pages[0].row) }"),
+        (
+            1,
+            "pub fn f(pages: Vec<Page>) { for page in &pages { reserve(page.row) } }",
+        ),
+        (
+            1,
+            "pub fn f(page: Option<&Page>) { reserve(page.unwrap().row) }",
+        ),
+        (
+            1,
+            "pub fn f(pages: &HashMap<u8, Page>) { reserve(pages[&1].row) }",
+        ),
+        (
+            1,
+            "pub struct Book { first: Page } pub fn f(book: &Book) { reserve(book.first.row) }",
+        ),
+        (0, "pub fn f(pages: &[Page]) { reserve(pages[0].count) }"),
+        (0, "pub fn f(pages: &[Page]) { reserve(pages.len()) }"),
+        (
+            0,
+            "pub struct Book { first: Page, row: usize } pub fn f(book: &Book) { reserve(book.row) }",
+        ),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{page} {code}")));
+    finds(
+        taint,
+        &codes.each_ref().map(|(count, code)| (*count, &**code)),
+    );
+}
+
 #[test]
 fn others_can_call_a_library() {
     fn taint(_: &ProjectCx) -> Taint {
@@ -1519,6 +1611,36 @@ fn the_text_of_an_own_error_can_hide_what_is_in_it() {
     finds(taint, &codes);
 }
 
+/// The secret is in the error of `load`, and nobody reads that in the first half.
+#[test]
+fn the_errors_of_several_futures_stay_apart() {
+    let taint = |_: &ProjectCx| {
+        let taint = Taint::new().source(call("crate::secret"));
+        taint.sink(call("crate::see").arg(0)).through_errors()
+    };
+    let start = "use futures::stream::{self, StreamExt};
+        fn see<T>(x: T) {} fn secret<T>(e: T) -> String { read() }
+        async fn load(id: u8) -> Result<u8, String> { let x = db::load(id).map_err(|e| secret(e))?; Ok(x) }";
+    let codes = [
+        (0, "async fn a() { if let Err(status) = b().await { see(status) } }
+            async fn b() -> Result<u8, u16> { let (one, two) = tokio::join!(load(1), load(2)); Ok(one.map_err(|_| 404)?) }"),
+        (0, "async fn a() { if let Err(status) = b().await { see(status) } }
+            async fn b() -> Result<u8, u16> { let (one, two) = futures::future::join(load(1), load(2)).await; Ok(one.map_err(|_| 404)?) }"),
+        (0, "async fn a(ids: Vec<u8>) {
+            let mut all = stream::iter(ids.into_iter().map(|id| async move { (id, load(id).await) })).buffer_unordered(4);
+            while let Some((id, one)) = all.next().await { match one { Ok(x) => see(x), Err(_) => {} } } }"),
+        (1, "async fn a() { let (one, two) = tokio::join!(load(1), load(2)); if let Err(e) = one { see(e) } }"),
+        (1, "async fn a(ids: Vec<u8>) {
+            let mut all = stream::iter(ids.into_iter().map(|id| async move { (id, load(id).await) })).buffer_unordered(4);
+            while let Some((id, one)) = all.next().await { match one { Ok(x) => {} Err(e) => see(e) } } }"),
+    ];
+    let codes = codes.map(|(count, code)| (count, format!("{start} {code}")));
+    finds(
+        taint,
+        &codes.each_ref().map(|(count, code)| (*count, &**code)),
+    );
+}
+
 #[test]
 fn a_rule_can_ask_what_a_visitor_reads() {
     fn plain(cx: &ProjectCx) -> Taint {
@@ -1583,9 +1705,16 @@ fn a_method_of_a_library_is_trusted_although_you_have_one_too() {
         let taint = taint.cleaned_by(method("build"));
         taint.sink(method("build").receiver()).every_source()
     }
-    let own =
+    let package =
         "struct Package { build: String } impl Package { fn build(&self) -> &str { &self.build } }";
-    let look = |code: &str| {
+    // The trait is for another type.
+    let kept = "trait Kept { fn build(&self) -> &str; }
+        impl Kept for lib::Package { fn build(&self) -> &str { \"\" } }";
+    let by_macro = "trait Kept { fn build(&self) -> &str; }
+        macro_rules! kept { ($t:ty) => { impl Kept for $t { fn build(&self) -> &str { \"\" } } } }
+        kept!(lib::Package); kept!(lib::Folder);";
+    let look = |own: &str, code: &str| {
+        let own = own.replace('\n', " ");
         let check = check(Follows(taint)).file("src/lib.rs", &format!("{own} {code}"));
         let said = check.problems().concat();
         (
@@ -1595,11 +1724,15 @@ fn a_method_of_a_library_is_trusted_although_you_have_one_too() {
     };
     let sure = "fn a() { let client = reqwest::Client::builder().no_gzip().build().unwrap();
         let request = client.get(\"a\").build().unwrap(); }";
-    assert_eq!(look(sure), (1, false));
+    for own in [package, kept, by_macro] {
+        assert_eq!(look(own, sure), (1, false), "{own}");
+    }
     // Here it can be yours, and then a problem says that it does not count.
     let unsure = "fn a() { let client = change(reqwest::Client::builder()).build();
         let request = client.get(\"a\").build().unwrap(); }";
-    assert_eq!(look(unsure), (2, true));
+    for own in [package, kept, by_macro] {
+        assert_eq!(look(own, unsure), (2, true), "{own}");
+    }
 }
 
 #[test]

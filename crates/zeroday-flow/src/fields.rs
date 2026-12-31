@@ -44,6 +44,9 @@ const FUNCTIONS: u8 = 1;
 const ERROR: u8 = 2;
 
 impl Path {
+    /// Everything that is further inside is not told apart.
+    pub const MAX_PARTS: usize = MAX_PARTS;
+
     /// The value itself.
     pub const WHOLE: Path = Path {
         parts: [Part(0); MAX_PARTS],
@@ -702,15 +705,6 @@ impl Fields {
                 true => length <= longer,
                 false => length == longer && !inner.is_vague,
             }
-    }
-
-    /// The rest of a way, if it starts with the same names as the other one.
-    pub fn after(&self, way: Path, start: Path) -> Option<Path> {
-        let name = |part: &Part| self.parts[part.0 as usize].name;
-        let count = start.parts().len();
-        let mut pairs = way.parts().iter().zip(start.parts());
-        let is_it = way.parts().len() >= count && pairs.all(|(a, b)| name(a) == name(b));
-        is_it.then(|| way.after(count))
     }
 
     /// Compares the part `held` with the part `read` of the same value.

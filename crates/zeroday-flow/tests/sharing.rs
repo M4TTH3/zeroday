@@ -391,6 +391,22 @@ fn weak_pointers() {
     all_are_found(&[&with("name.lock().unwrap()")]);
 }
 
+/// A path keeps three fields, and what is behind them counts as one.
+#[test]
+fn a_shared_field_can_be_deep_inside() {
+    let with = |to: &str, show: &str| {
+        format!(
+            "struct App {{ a: A, id: S }} struct A {{ b: B, id: S }} struct B {{ c: C, id: S }}
+             struct C {{ all: DashMap<S, S>, id: S }}
+             impl App {{ fn put(&self, s: S) {{ self.{to}.insert(x(), s); }} }}
+             f {{ let a: App = load(); a.put(p.name); sqlx::query(a.{show}); }}"
+        )
+    };
+    let all = "a.b.c.all";
+    all_are_found(&[&with(all, "a.b.c.all.get(&x())")]);
+    none_are_found(&[&with(all, "id"), &with(all, "a.id"), &with(all, "a.b.id")]);
+}
+
 /// Such a field changes in a method with a `&self` too.
 #[test]
 fn a_method_can_fill_a_field_that_needs_no_mut() {
@@ -408,6 +424,22 @@ fn a_method_can_fill_a_field_that_needs_no_mut() {
         &with(map, "self.all.insert(x(), s);", values),
         &with(map, "self.all.insert(s, x());", keys),
         &with(map, "self.all.entry(x()).or_insert(s);", values),
+        &with(
+            "std::sync::OnceLock<S>",
+            "self.all.get_or_init(|| s);",
+            "sqlx::query(self.all.get());",
+        ),
+        &with(
+            "std::cell::Cell<S>",
+            "self.all.set(s);",
+            "sqlx::query(self.all.take());",
+        ),
+        &with(map, "self.all.get_mut(&x()).unwrap().push_str(&s);", values),
+        &with(
+            "std::cell::RefCell<Vec<S>>",
+            "self.all.borrow_mut().push(s);",
+            "sqlx::query(self.all.borrow().first());",
+        ),
         &with(
             "dashmap::DashSet<S>",
             "self.all.insert(s);",
@@ -432,5 +464,22 @@ fn a_method_can_fill_a_field_that_needs_no_mut() {
         &with(map, "self.other.insert(x(), s);", values),
         // A `String` cannot change there.
         &with(map, "self.id.look(s);", "sqlx::query(&self.id);"),
+        // The library gets it, but only a method of its own writes something into it.
+        &with(
+            "Arc<arc_swap::ArcSwap<S>>",
+            "lib::run(s, self.all.clone());",
+            "sqlx::query(self.all.load());",
+        ),
+        &with(
+            "Arc<arc_swap::ArcSwap<S>>",
+            "self.all.load().look(s);",
+            "sqlx::query(self.all.load());",
+        ),
+        // Its data changes after a `lock()`, and not here.
+        &with(
+            "Arc<std::sync::Mutex<S>>",
+            "self.all.look(s);",
+            "sqlx::query(self.all.name());",
+        ),
     ]);
 }

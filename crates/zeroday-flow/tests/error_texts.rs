@@ -185,8 +185,22 @@ fn other_places_for_the_attribute() {
         "#[derive(derive_more::Display)] #[display(fmt = \"no {}\", code)] pub struct Bad { name: String, code: u8 }",
         "#[cfg_attr(feature = \"std\", derive(Error))] #[cfg_attr(feature = \"std\", error(\"no\"))] pub struct Bad { name: String }",
         "use thiserror::Error as Fails; #[derive(Fails)] #[error(\"no\")] pub struct Bad { name: String }",
+        "mod all { pub use thiserror::Error as Fails; } use all::*; #[derive(Fails)] #[error(\"no\")] pub struct Bad { name: String }",
+        "#[derive(Error, lib::Error)] #[error(\"no\")] pub struct Bad { name: String }",
     ];
     each_has(0, &hides.map(|ty| shown(ty, make)));
+    // In the text, the name of a field has no `r#`.
+    let raw = |text: &str| {
+        let ty = format!(
+            "#[derive(Error)] #[error({text})] pub struct Bad {{ r#type: String, code: u8 }}"
+        );
+        shown(&ty, "Err(Bad { r#type: name, code: 1 })")
+    };
+    each_has(
+        1,
+        &["\"{type}\"", "\"{}\", .r#type", "\"{}\", self.r#type"].map(raw),
+    );
+    each_has(0, &[raw("\"{code}\"")]);
 }
 
 /// `derive_more` has names such as `_0`, and a text above the enum.
@@ -206,6 +220,11 @@ fn the_names_of_derive_more() {
         ty("", ""),
         ty("#[display(\"bad: {_variant}\")]", ""),
         ty("#[display(\"bad: {_0}\")]", ""),
+        ty("#[display(\"bad: {}\", _variant)]", ""),
+        ty(
+            "#[display(\"bad: {}\", _variant)]",
+            "#[display(\"no {_0}\")]",
+        ),
         ty("#[display(\"bad: {_variant}\")]", "#[display(\"no {_0}\")]"),
         // Nobody can read this one.
         ty(
@@ -220,6 +239,73 @@ fn the_names_of_derive_more() {
         ty("#[display(\"bad: {_variant}\")]", "#[display(\"no\")]"),
     ];
     each_has(0, &hides.map(|ty| shown(&ty, MAKE)));
+}
+
+/// Others have a `Display` too, and we do not know what `{part.text}` is for them.
+#[test]
+fn a_text_of_another_library() {
+    let ty = |derive: &str, text: &str| {
+        format!(
+            "use lib::Display as Shows; #[derive(Debug, {derive})] {text}\n pub struct Bad {{ name: String }}"
+        )
+    };
+    let make = "Err(Bad { name })";
+    let shows = [
+        ty("parse_display::Display", "#[display(\"{name.0}\")]"),
+        ty("parse_display::Display", "#[display(\"no\")]"),
+        ty("Shows", "#[display(\"no\")]"),
+        ty("Both", "#[display(\"no\")]").replace("lib::Display as Shows;", "all::*; mod all { #[cfg(a)] pub use derive_more::Display as Both; #[cfg(b)] pub use lib::Display as Both; }"),
+        ty("Display", "#[display(\"no\")]"),
+        ty("lib::Error", "#[error(\"no\")]"),
+        ty("Error, Shows", "#[display(\"no\")]"),
+        // The attribute is for the other one.
+        ty("Error, lib::EnumDisplay", "#[display(\"no\")]"),
+        ty("derive_more::Display", "#[error(\"no\")]"),
+        ty("Error", "/// no"),
+        // Nobody knows which of the two is there.
+        ty(
+            "Clone",
+            "#[cfg_attr(a, derive(Error), error(\"no\"))] #[cfg_attr(b, derive(Shows))]",
+        ),
+        // A field in a field, if a library can do that at some time.
+        ty("Error", "#[error(\"{name.0}\")]"),
+    ];
+    each_has(1, &shows.map(|ty| shown(&ty, make)));
+    let hides = [
+        ty("Text", "#[display(\"no\")]").replace(
+            "lib::Display as Shows;",
+            "derive_more::Display as Text; use lib::*;",
+        ),
+        ty("Error", "#[error(\"no\")]"),
+        ty(
+            "derive_more::Error, derive_more::Display",
+            "#[display(\"no\")]",
+        ),
+        ty("derive_more::with_trait::Display", "#[display(\"no\")]"),
+        ty("Error, derive_more::Display", "#[display(\"no\")]"),
+        ty("Error, displaydoc::Display", "/// no"),
+        ty(
+            "Clone",
+            "#[cfg_attr(a, derive(Error), error(\"no\"))] #[cfg_attr(b, derive(displaydoc::Display))] /// no",
+        ),
+    ];
+    each_has(0, &hides.map(|ty| shown(&ty, make)));
+}
+
+/// This is no error, so a normal rule sees it too.
+#[test]
+fn a_value_with_a_text_of_another_library() {
+    let code = |library: &str, text: &str| {
+        let code = format!(
+            "{OWN} struct Part {{ text: String }}
+             #[derive({library}::Display)] #[display(\"{text}\")] struct Search {{ part: Part, code: u8 }} {}",
+            full("f { see(Search { part: Part { text: p.name }, code: 1 }.to_string()) }")
+        );
+        look(&sql(), &code).routes.len()
+    };
+    assert_eq!(code("parse_display", "select {part.text}"), 1);
+    assert_eq!(code("derive_more", "select {part}"), 1);
+    assert_eq!(code("derive_more", "select {code}"), 0);
 }
 
 /// With `displaydoc`, the docs are the text.
@@ -240,6 +326,11 @@ fn a_text_in_the_docs() {
         ty("/// no {0}\n/// at all"),
         ty("/// no\n #[allow(dead_code)] /// it is {0}"),
         ty("/** no {0:?} */"),
+        // Docs are an attribute.
+        ty("#[doc = \"no {0}\"]"),
+        ty("#[doc = \"no {0}\"]").replace("#[derive", "/// All that can go wrong.\n#[derive"),
+        ty("#[doc = include_str!(\"no.md\")]"),
+        ty("#[doc(hidden)]").replace("#[derive", "/// All that can go wrong.\n#[derive"),
         // This does not compile, so it is something that we do not know.
         ty(""),
         ty("/// no").replace("displaydoc::Display", "Clone"),
@@ -248,6 +339,8 @@ fn a_text_in_the_docs() {
     let hides = [
         ty("/// no"),
         ty("/// no\n// {0}"),
+        ty("#[doc = \"no\"]"),
+        ty("/// no\n#[doc(hidden)]"),
         ty("/// no").replace("Debug,", "Debug, thiserror::Error,"),
         ty("/// no\n #[allow(dead_code)]"),
     ];
@@ -387,6 +480,36 @@ fn an_error_that_is_a_sink_too() {
     }
 }
 
+/// The `Result` of a library can have an error that somebody chose.
+#[test]
+fn the_error_of_a_library() {
+    for (ty, from_library) in [
+        ("rusqlite::Result<u8, Fault>", false),
+        ("anyhow::Result<u8, Fault>", false),
+        ("sqlx::Result<u8, Fault>", false),
+        ("Result<u8, Fault>", false),
+        ("rusqlite::Result<u8>", true),
+        ("diesel::QueryResult<u8>", true),
+    ] {
+        let code = |sql: &str, load: &str| {
+            let ty = format!(
+                "fn load(name: String) -> {ty} {{ Err(lib::made(name)) }}
+                 #[derive(Debug, Error)] pub enum Bad {{
+                    #[error({sql})] Sql(#[from] rusqlite::Error), #[error({sql})] Query(#[from] diesel::result::Error),
+                    #[error({load})] Load(#[from] Fault) }}"
+            );
+            shown(&ty, "let x = load(name)?; Ok(x)")
+        };
+        let expected = [usize::from(from_library), usize::from(!from_library)];
+        let found = [("\"{0}\"", "\"no\""), ("\"no\"", "\"{0}\"")];
+        assert_eq!(
+            found.map(|(sql, load)| count(&code(sql, load))),
+            expected,
+            "{ty}"
+        );
+    }
+}
+
 /// The same for a value that is no error, with a struct or a case that a method calls.
 #[test]
 fn a_case_as_a_function() {
@@ -465,6 +588,22 @@ fn a_text_that_is_written_by_hand() {
         "fmt::Debug::fmt(self, f)",
     ];
     each_has(1, &shows.map(by_hand));
+    // Each system has its own text, or there is one for each `T`.
+    let two = |first: &str, second: &str| {
+        let one = |text: &str, attribute: &str| {
+            format!(
+                "{attribute} impl fmt::Display for Bad {{
+                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{ f.write_str({text}) }} }}"
+            )
+        };
+        let both = [one(first, "#[cfg(unix)]"), one(second, "#[cfg(windows)]")];
+        let ty = format!("pub struct Bad {{ name: String }} {}", both.concat());
+        shown(&ty, "Err(Bad { name })")
+    };
+    each_has(
+        1,
+        &[two("\"no\"", "&self.name"), two("&self.name", "\"no\"")],
+    );
 
     // Which field a pattern has is not always clear.
     let of_struct = |fields: &str, make: &str, pattern: &str| {

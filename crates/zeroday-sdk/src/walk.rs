@@ -23,8 +23,11 @@ type Ask<'a, 's> = Box<dyn Fn(Code<'a>) -> bool + 's>;
 /// | `x?` | The `from` that makes the error of the function |
 /// | `x.to_string()`, `format!("{x}")`, `info!("{x:?}")` | The `fmt` of `Display` or `Debug` |
 /// | `for x in list` | `into_iter` and `next` |
-/// | `task.await`, `spawn(task)`, `join!(task)` | The `poll` of an own `impl Future`, and `into_future` |
+/// | `task.await`, `spawn(task)`, `join!(task)`, `select!` | The `poll` of an own `impl Future`, and `into_future` |
 /// | `Page::default()` with a `#[derive(Default)]` | The own `default` of each field |
+///
+/// The `id.into()` in `fn make(id: impl Into<Id>)` can go to each `from` of `Id`. A way through
+/// it fits the call that it comes from, so from `make(key)` it only goes to the one for a `Key`.
 ///
 /// It does not know when a value ends, so it never goes to a `drop`, and it does not go to the
 /// `deref` in `x.name()` either. It also misses what a library calls, such as the `next` in

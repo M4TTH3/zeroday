@@ -1,6 +1,6 @@
 //! Which imports are only in some builds, such as `#[cfg(windows)] use win::open;`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::calls::MAX_COMPARED;
 use crate::condition::NOTHING_KNOWN;
@@ -18,9 +18,13 @@ struct Import {
 /// The imports of one module by what they are called there. Those with a `*` have no name.
 type ByName = HashMap<Option<String>, Vec<Import>>;
 
-/// All imports of each module that has one with a `#[cfg]`, by the full name of the module.
 #[derive(Debug, Default)]
-pub(crate) struct Imported(HashMap<String, ByName>);
+pub(crate) struct Imported {
+    /// All imports of each module that has one with a `#[cfg]`, by the full name of the module.
+    modules: HashMap<String, ByName>,
+    /// Every name that an import gives to something, such as the `b` in `use a as b;`.
+    given: HashSet<String>,
+}
 
 impl Imported {
     pub fn of(files: &[File]) -> Self {
@@ -37,14 +41,16 @@ impl Imported {
             }
         }
         if all.is_empty() {
-            return Imported(all);
+            return Imported::default();
         }
+        let mut given = HashSet::new();
         // A module can be one file for Windows and another one for Linux, so look at all.
         for (index, file) in files.iter().enumerate() {
             for node in imports(file) {
                 let Kind::Import { path, alias, star } = file.tree.kind(node) else {
                     continue;
                 };
+                given.extend(alias.map(|name| file.tree.text(name).to_owned()));
                 let name = alias.or(path.last().copied()).filter(|_| !star);
                 for module in modules_at(file, node) {
                     let Some(by_name) = all.get_mut(module) else {
@@ -62,7 +68,10 @@ impl Imported {
                 }
             }
         }
-        Imported(all)
+        Imported {
+            modules: all,
+            given,
+        }
     }
 }
 
@@ -89,7 +98,7 @@ impl Project {
     }
 
     fn is_only_imported_elsewhere(&self, code: Place, definition: Place) -> bool {
-        if self.imported.0.is_empty() {
+        if self.imported.modules.is_empty() {
             return false;
         }
         let file = self.file(code.file);
@@ -116,7 +125,7 @@ impl Project {
         let owners: Vec<&str> = owners.map(|(owner, _)| owner).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         modules.into_iter().any(|module| {
-            let Some(imports) = self.imported.0.get(module) else {
+            let Some(imports) = self.imported.modules.get(module) else {
                 return false;
             };
             let of = |name: Option<String>| imports.get(&name).map_or(&[][..], Vec::as_slice);
@@ -124,20 +133,32 @@ impl Project {
             if with_name.len() + with_star.len() > MAX_COMPARED {
                 return false;
             }
-            let with_name = with_name.iter().map(|import| (import, &names));
-            let with_star = with_star.iter().map(|import| (import, &owners));
+            let with_name = with_name.iter().map(|import| (import, Some(&names)));
+            let with_star = with_star.iter().map(|import| (import, None));
             let mut fitting = with_name.chain(with_star);
-            let is_there = |import: &Import| self.are_together(code, import.at) != Some(false);
+            // An import that no build has with the definition never leads there.
+            let is_there = |import: &Import| {
+                self.are_together(code, import.at) != Some(false)
+                    && self.are_together(import.at, definition) != Some(false)
+            };
             let is_own = |from: &String| self.is_own(from) || self.is_root(from);
+            let last_of = |name: &str| name.rsplit("::").next().map(str::to_owned);
+            // `use a::g` never leads to an `f`, or something would have to call it `g`.
+            let can_be = |from: &String| {
+                let last = last_of(from);
+                names.iter().any(|name| last_of(name) == last)
+                    || last.is_some_and(|last| self.imported.given.contains(&last))
+            };
             let mut leads = false;
-            let is_elsewhere = fitting.all(|(import, wanted)| {
-                let is_direct = import
-                    .from
-                    .iter()
-                    .any(|from| wanted.contains(&from.as_str()));
+            let is_elsewhere = fitting.all(|(import, by_name)| {
+                let wanted = by_name.unwrap_or(&owners);
+                let mut from = import.from.iter();
+                let is_direct = from.any(|from| wanted.contains(&from.as_str()));
                 leads |= is_direct;
                 // One that is there can lead to the definition through another import.
-                let can_lead = is_direct || import.from.iter().any(is_own);
+                let can_be = |from: &String| by_name.is_none() || can_be(from);
+                let can_lead =
+                    is_direct || import.from.iter().any(|from| is_own(from) && can_be(from));
                 !can_lead || !is_there(import)
             });
             leads && is_elsewhere && !owners.contains(&module)

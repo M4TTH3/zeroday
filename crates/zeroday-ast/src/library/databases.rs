@@ -12,15 +12,28 @@ const RUSQLITE: &str = "rusqlite::Error";
 const POSTGRES: &str = "tokio_postgres::Error";
 const DIESEL: &str = "diesel::result::Error";
 
-/// The error of a type such as `rusqlite::Result<User>`.
-pub fn error_of_result(name: &str) -> Option<&'static str> {
-    match name {
+/// The usual name of the result that `use diesel::prelude::*` brings.
+pub fn from_prelude(name: &str) -> Option<String> {
+    (name == "diesel::prelude::QueryResult").then(|| "diesel::QueryResult".to_owned())
+}
+
+/// The `Result<User, rusqlite::Error>` that `rusqlite::Result<User>` stands for. In
+/// `rusqlite::Result<User, Bad>`, somebody chose the error.
+pub fn behind_alias(name: &str, args: &[Type]) -> Option<Type> {
+    let error = match name {
         "diesel::QueryResult" | "diesel::prelude::QueryResult" | "diesel::result::QueryResult" => {
-            Some(DIESEL)
+            DIESEL
         }
-        "rusqlite::Result" => Some(RUSQLITE),
-        _ => None,
-    }
+        "rusqlite::Result" => RUSQLITE,
+        _ => return None,
+    };
+    let (value, chosen) = args.split_first()?;
+    let error = chosen
+        .first()
+        .cloned()
+        .unwrap_or_else(|| Type::plain(error));
+    let ty = Type::new("Result", vec![value.clone(), error]);
+    Some(ty.also_called(name.to_owned()))
 }
 
 pub fn of_function(module: &str, function: &str) -> Option<Type> {
@@ -155,7 +168,15 @@ fn of_diesel(
         "default_values" | "values" if last == "IncompleteInsertStatement" => {
             return Some(query_of_diesel("InsertStatement"));
         }
-        "bind" | "filter" | "limit" | "order" | "order_by" | "returning" | "set" | "sql" => {
+        "bind"
+        | "filter"
+        | "limit"
+        | "on_conflict_do_nothing"
+        | "order"
+        | "order_by"
+        | "returning"
+        | "set"
+        | "sql" => {
             return Some(owner.clone().owned());
         }
         _ => return None,

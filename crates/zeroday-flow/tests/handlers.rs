@@ -548,6 +548,9 @@ fn headers_that_a_function_fills_in() {
         "impl Key { pub fn sign(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
         "fn sign<T>(r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); }",
         "impl Key { fn sign<B>(&self, r: &mut http::Request<B>) { sqlx::query(r.headers()); } }",
+        "fn sign(r: &mut http::Request<()>) -> Result<(), E> { sqlx::query(r.headers()); Ok(()) }",
+        "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
+         fn ask(to: S) { let r = to.into_client_request()?; check(&r); }",
     ]);
     all_are_found(&[
         &format!("{sign} async fn list(mut h: http::HeaderMap) {{ sign(&mut h); }}"),
@@ -556,6 +559,17 @@ fn headers_that_a_function_fills_in() {
         "impl Filter for Key { fn before(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
         "impl Filter for Key { fn before<T>(&self, r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); } }",
         "fn check(r: tonic::Request<()>) { sqlx::query(r.metadata()); }",
+        "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }",
+        "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
+         async fn start(l: L) { let r = l.accept().await?; check(&r); }",
+        "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
+         async fn page(r: http::Request<Body>) { let r = r.map(|_| ()); check(&r); }",
+        "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
+         async fn page(r: axum::extract::Request) { check(&r.map(|_| ())); }",
+        "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
+         impl Service<http::Request<Body>> for S {
+             fn call(&mut self, r: http::Request<Body>) -> F { check(&r.map(drop)) } }",
+        "fn check(r: &http::Request<(Parts, Bytes)>) { sqlx::query(r.headers()); }",
         "fn sign<T>(r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); }
          impl Greeter for App { async fn hello(&self, mut r: tonic::Request<Hello>) { sign(&mut r); } }",
     ]);

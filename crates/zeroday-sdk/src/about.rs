@@ -1,6 +1,6 @@
 //! What is written about some code: its docs, comments, attributes and conditions.
 
-use zeroday_ast::{Kind, Span, Tree};
+use zeroday_ast::{Kind, Span, Tree, is_docs};
 
 use crate::{Code, TextHit, text};
 
@@ -45,8 +45,7 @@ impl<'a> Code<'a> {
     /// ```
     pub fn docs(self) -> String {
         let tree = &self.source().tree;
-        let above = self.comments_before(self.start(), true).into_iter();
-        let above = above.filter(|span| is_docs(tree.text(*span), ["///", "/**"]));
+        let above = tree.docs_above(self.place.node).into_iter();
         let mut parts: Vec<(u32, String)> = above
             .chain(self.inner_docs())
             .map(|span| (span.start, plain(tree.text(span))))
@@ -88,7 +87,8 @@ impl<'a> Code<'a> {
     }
 
     fn spans_above(self) -> Vec<Span> {
-        let mut above = self.comments_before(self.start(), false);
+        let tree = &self.source().tree;
+        let mut above = tree.comments_above(self.place.node, false);
         let mut in_chains: Vec<Span> = Vec::new();
         let mut inner = self;
         for code in self.around() {
@@ -97,7 +97,7 @@ impl<'a> Code<'a> {
             }
             // All links of a chain start at the same place, and a chain can be very long.
             if code.start() != inner.start() {
-                above = code.comments_before(code.start(), false);
+                above = tree.comments_above(code.place.node, false);
             }
             // For the `x.unwrap()` in `list.iter().map(|x| x.unwrap())`, those above the `.map`.
             if let Kind::MethodCall { receiver, .. } = *code.kind()
@@ -425,52 +425,6 @@ impl<'a> Code<'a> {
         self.source().tree.with_attributes(self.place.node).start
     }
 
-    /// The comments that end right before a place, from top to bottom. An empty line only ends
-    /// them if they are no docs.
-    fn comments_before(self, start: u32, only_docs: bool) -> Vec<Span> {
-        let tree = &self.source().tree;
-        let all = tree.comments();
-        let count = all.partition_point(|comment| comment.start < start);
-        let mut found = Vec::new();
-        let mut start = start;
-        for &comment in all[..count].iter().rev() {
-            if comment.end > start {
-                break;
-            }
-            let between = &tree.source()[comment.end as usize..start as usize];
-            // The comment can have the end of its line in it.
-            let has_line = tree.text(comment).ends_with('\n');
-            let lines = between.matches('\n').count() + usize::from(has_line);
-            let is_close = between.trim().is_empty() && (only_docs || lines < 2);
-            // At the end of a line, docs are still about what comes next.
-            let is_about_this =
-                || is_docs(tree.text(comment), ["///", "/**"]) || self.is_first_in_line(comment);
-            if !is_close || !is_about_this() {
-                break;
-            }
-            found.push(comment);
-            start = comment.start;
-        }
-        found.reverse();
-        // Comments can also be between the attributes, or between them and the code.
-        let end = self.span().start;
-        let inside = all[count..].iter().take_while(|comment| comment.end <= end);
-        found.extend(inside);
-        found
-    }
-
-    /// Whether nothing but a comment is before this in its line. Otherwise it is about that.
-    fn is_first_in_line(self, comment: Span) -> bool {
-        let tree = &self.source().tree;
-        let line = tree.line_starts()[tree.line(comment.start) - 1];
-        // Only what the parser read counts, so this is also fast in a very long line.
-        let before = Span {
-            start: line,
-            end: comment.start,
-        };
-        tree.tokens(before).is_empty()
-    }
-
     /// The `//!` at the start of a file or module.
     fn inner_docs(self) -> Vec<Span> {
         if !matches!(self.kind(), Kind::File { .. } | Kind::Module { .. }) {
@@ -499,14 +453,6 @@ fn comments_in(tree: &Tree, start: u32, end: u32) -> &[Span] {
     let first = all.partition_point(|comment| comment.start < start);
     let count = all[first..].partition_point(|comment| comment.start < end);
     &all[first..first + count]
-}
-
-/// Whether a comment is a part of the docs. `////` is not.
-fn is_docs(comment: &str, starts: [&str; 2]) -> bool {
-    starts.iter().any(|start| comment.starts_with(start))
-        && !["////", "/***"]
-            .iter()
-            .any(|other| comment.starts_with(other))
 }
 
 /// The text of a comment without the signs around it.

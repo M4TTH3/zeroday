@@ -11,6 +11,7 @@
 
 mod around;
 mod declared;
+mod given;
 mod having;
 mod implicit;
 mod inputs;
@@ -31,6 +32,7 @@ use crate::ty::{LIST, TUPLE};
 use crate::types::Fit;
 use crate::{Kind, NodeId, Tree, std_methods};
 
+use given::Through;
 use having::{Asked, Having};
 use macros::Macros;
 pub(crate) use macros::has_one_rule;
@@ -242,6 +244,32 @@ fn added_by<'a>(
     })
 }
 
+/// Whether the project makes this type itself. A `type Db = Pool<Postgres>` is a type of others.
+fn is_own_type(project: &Project, name: &str) -> bool {
+    let places = project.defined(name);
+    let is_type = |at: &Place| {
+        let kind = project.file(at.file).tree.kind(at.node);
+        matches!(kind, Kind::TypeDef { .. })
+    };
+    !places.is_empty() && places.iter().all(is_type)
+}
+
+/// The full names of all types that a `$ty` in a macro of the project can be, or [`ANY`].
+fn given_to_macro(project: &Project, ty: Place) -> Vec<String> {
+    let tree = &project.file(ty.file).tree;
+    let name = tree.text(tree.node(ty.node).span);
+    let (_, is_all) = project.made().values(project, ty, name);
+    let names = project.full_names(ty);
+    // A `type Db = Pool<Postgres>` of the project is a type of others.
+    let is_type = |name: &String| {
+        !name.contains('$') && (!project.is_own(name) || is_own_type(project, name))
+    };
+    match is_all && !names.is_empty() && names.iter().all(is_type) {
+        true => names,
+        false => vec![ANY.to_owned()],
+    }
+}
+
 /// Whether a method is in the `impl` of a trait that is not from the project, as `call` is in
 /// `impl Service<Request> for App`.
 fn is_of_another_trait(project: &Project, file: &File, method: NodeId) -> bool {
@@ -384,6 +412,9 @@ pub struct Calls {
     /// The names of the methods that the project adds to types of others, with the last
     /// names of these types. That is `ANY` if it can be all types.
     added: HashMap<String, HashSet<String>>,
+    /// The same with the full names of these types, and without those of the project that a macro
+    /// gets. See [`Calls::adds_to`].
+    added_by_trait: HashMap<String, HashSet<String>>,
     /// The same for each of these methods, by its number.
     added_to: HashMap<usize, HashSet<String>>,
     /// Those of them that a trait has itself, if only types of the project have this trait.
@@ -399,6 +430,8 @@ pub struct Calls {
     declared: HashMap<String, Vec<Place>>,
     /// The names of all functions in traits, also with a body. One that a macro names is a `$`.
     in_traits: HashSet<String>,
+    /// Who can lead to the `from` of an `id.into()`.
+    through: Through,
     /// For each function, every call that can go to it.
     callers: OnceLock<Vec<Vec<Caller>>>,
     macros: OnceLock<Macros>,
@@ -436,6 +469,13 @@ impl Calls {
     pub fn is_added_to(&self, method: &str, ty: &str) -> bool {
         let types = self.added.get(method);
         types.is_some_and(|types| Self::is_one_of(types, ty))
+    }
+
+    /// Whether a trait of the project adds a method with this name to a type of others that is
+    /// `wanted`, by its full name. Also if we cannot tell for which types the trait is.
+    pub fn adds_to(&self, method: &str, wanted: impl Fn(&str) -> bool) -> bool {
+        let types = self.added_by_trait.get(method).into_iter().flatten();
+        types.into_iter().any(|ty| ty == ANY || wanted(ty))
     }
 
     /// Whether a type of others, by its full name, is one of these last names.
@@ -527,6 +567,7 @@ impl Calls {
         for (function, implicit) in calls.functions.iter_mut().zip(implicit) {
             function.implicit = implicit;
         }
+        calls.look_at_callers(project);
         calls
     }
 
@@ -617,7 +658,7 @@ impl Calls {
                         let key = (homes(project, file, node), count(file, &params[1..]));
                         same.entry(key).or_default().push(number);
                         if let Some((by, names)) = added_by(project, file, node) {
-                            added.push((name, number, file.tree.kind(by), names));
+                            added.push((name, number, Place { node: by, ..place }, names));
                         }
                         if !is_of_another_trait(project, file, node) {
                             calls.own_names.insert(name.to_owned());
@@ -644,18 +685,10 @@ impl Calls {
     }
 
     /// Remembers which types get which methods, see [`Calls::added`].
-    fn read_added(&mut self, project: &Project, added: Vec<(&str, usize, &Kind, &[String])>) {
-        // A `type Db = Pool<Postgres>` is a type of others.
-        let is_own_type = |name: &str| {
-            let places = project.defined(name);
-            let is_type = |at: &Place| {
-                let kind = project.file(at.file).tree.kind(at.node);
-                matches!(kind, Kind::TypeDef { .. })
-            };
-            !places.is_empty() && places.iter().all(is_type)
-        };
-        for (method, number, by, names) in added {
+    fn read_added(&mut self, project: &Project, added: Vec<(&str, usize, Place, &[String])>) {
+        for (method, number, at, names) in added {
             let types = names.iter();
+            let by = project.file(at.file).tree.kind(at.node);
             let types: Vec<&String> = match by {
                 Kind::Interface { .. } => {
                     let types = types.filter_map(|name| self.types.get(name));
@@ -663,7 +696,7 @@ impl Calls {
                 }
                 _ => types.collect(),
             };
-            if !types.is_empty() && types.iter().all(|ty| is_own_type(ty)) {
+            if !types.is_empty() && types.iter().all(|ty| is_own_type(project, ty)) {
                 self.only_for_own.insert(number);
             }
             // A type without a name is something like `[u8]`, and `<T>` can be all types.
@@ -675,6 +708,23 @@ impl Calls {
             if last.is_empty() {
                 last.insert(ANY.to_owned());
             }
+            let given = match by {
+                // Only the types of the project can have methods without a trait.
+                Kind::Impl {
+                    interface: None, ..
+                } if names.is_empty() => Vec::new(),
+                Kind::Impl { target, .. } if names.is_empty() => given_to_macro(
+                    project,
+                    Place {
+                        node: *target,
+                        ..at
+                    },
+                ),
+                _ if last.contains(ANY) => vec![ANY.to_owned()],
+                _ => types.into_iter().cloned().collect(),
+            };
+            let by_trait = self.added_by_trait.entry(method.to_owned());
+            by_trait.or_default().extend(given);
             let all = self.added.entry(method.to_owned()).or_default();
             all.extend(last.iter().cloned());
             self.added_to.insert(number, last);

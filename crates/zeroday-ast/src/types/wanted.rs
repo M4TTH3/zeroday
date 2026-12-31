@@ -84,14 +84,45 @@ impl Search<'_> {
 
     /// What a method such as `into` gives, which is whatever the code around it asks for.
     pub(super) fn made_for(&self, call: Place, method: &str) -> Option<Type> {
+        let result = |inside| Type::new("Result", vec![inside]);
         match method {
-            "into" => self.wanted(call, Vec::new()),
-            "parse" | "try_into" => {
-                let inside = self.wanted(call, vec![0])?;
-                Some(Type::new("Result", vec![inside]))
-            }
+            "into" => self.turned_into(call, "Into"),
+            "try_into" => self.turned_into(call, "TryInto").map(result),
+            "parse" => self.wanted(call, vec![0]).map(result),
             _ => None,
         }
+    }
+
+    /// What `x.into()` turns the `x` into, or `x.try_into()?` for a `TryInto`.
+    pub(super) fn turned_into(&self, call: Place, interface: &str) -> Option<Type> {
+        let inside = if interface == "Into" { vec![] } else { vec![0] };
+        let wanted = self.wanted(call, inside);
+        wanted.or_else(|| self.asked_of_input(call, interface))
+    }
+
+    /// The `Id` for the `id.into()` in `fn make(id: impl Into<Id>)`. In `let id = id.into()`
+    /// nobody writes it down, and the compiler takes the only one that the function asks for.
+    fn asked_of_input(&self, call: Place, interface: &str) -> Option<Type> {
+        let tree = &self.project.file(call.file).tree;
+        let Kind::MethodCall { receiver, .. } = *tree.kind(call.node) else {
+            return None;
+        };
+        let node = receiver;
+        let input = self.value(Place { node, ..call })?;
+        if input.is_borrowed() == Some(true) {
+            return None;
+        }
+        let asked = match input.parameter() {
+            Some(_) => {
+                let asked = self.project.asked_traits(call, &input.name).into_iter();
+                asked.filter_map(|place| self.written(place)).collect()
+            }
+            None => vec![input],
+        };
+        let is_it = |ty: &Type| ty.is_one_of(&[interface]) && self.is_of_others(ty);
+        let mut asked = asked.into_iter().filter(is_it);
+        let only = asked.next().filter(|_| asked.next().is_none())?;
+        only.args.into_iter().next().filter(Type::is_known)
     }
 
     /// The type of the field in `Page { owner: x }`.

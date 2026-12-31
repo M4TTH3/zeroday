@@ -23,6 +23,9 @@ pub struct Stop {
     /// Whether another function puts the data into a field, and this one reads the field. See
     /// [`Taint::through_fields`](crate::Taint::through_fields).
     pub is_through_field: bool,
+    /// Whether the data is only lent to a library there, as in `lib::load(&client)`. What comes
+    /// out is then an answer, and hardly the client.
+    pub is_answer: bool,
 }
 
 impl Stop {
@@ -35,6 +38,7 @@ impl Stop {
             is_after_gap: false,
             has_others: false,
             is_through_field: false,
+            is_answer: false,
         }
     }
 
@@ -45,6 +49,7 @@ impl Stop {
         self.is_after_gap |= other.is_after_gap;
         self.has_others |= other.has_others;
         self.is_through_field |= other.is_through_field;
+        self.is_answer |= other.is_answer;
     }
 }
 
@@ -86,8 +91,37 @@ struct Steps {
     count: usize,
     /// How many of those are a guess.
     guesses: usize,
-    /// Whether one of them is through a field.
-    is_through_field: bool,
+    by_field: ByField,
+}
+
+/// What a way has to do with data in fields.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ByField {
+    /// Whether one of the steps is through a field.
+    is_through: bool,
+    /// Whether it does not lead to a field from here. That is so after an answer, and after a
+    /// guess about what comes out of a field.
+    pub is_vague: bool,
+}
+
+impl ByField {
+    /// The same with one more step, and what happens in it.
+    pub fn then(self, stop: &Stop, inside: Option<&Trail>) -> Self {
+        // The data comes out of what is inside, and then to this place.
+        let inside = inside.map(|Trail(inside)| (inside.by_field, inside.guesses > 0));
+        let (inside, has_guess) = inside.unwrap_or_default();
+        let is_through = self.is_through || inside.is_through;
+        let is_guess = is_a_guess(stop) && is_through || has_guess && self.is_through;
+        let is_vague = is_guess || stop.is_answer;
+        ByField {
+            is_through: is_through || stop.is_through_field,
+            is_vague: self.is_vague || inside.is_vague || is_vague,
+        }
+    }
+}
+
+fn is_a_guess(stop: &Stop) -> bool {
+    stop.guess.is_some() || stop.is_unsure
 }
 
 impl Drop for Steps {
@@ -106,13 +140,14 @@ impl Drop for Steps {
 impl Trail {
     pub fn new(steps: Vec<(Stop, Option<Trail>)>) -> Self {
         let inside = steps.iter().filter_map(|(_, inside)| inside.as_ref());
-        let is_guess = |(stop, _): &&(Stop, _)| stop.guess.is_some() || stop.is_unsure;
-        let guesses = steps.iter().filter(is_guess).count();
+        let guesses = steps.iter().filter(|(stop, _)| is_a_guess(stop)).count();
         let guesses = inside
             .clone()
             .fold(guesses, |sum, trail| sum.saturating_add(trail.0.guesses));
-        let is_through_field = steps.iter().any(|(stop, _)| stop.is_through_field)
-            || inside.clone().any(|trail| trail.0.is_through_field);
+        let by_field = steps.iter();
+        let by_field = by_field.fold(ByField::default(), |way, (stop, inside)| {
+            way.then(stop, inside.as_ref())
+        });
         let inside = inside.map(|trail| trail.0.count);
         let first = steps.first().map(|(stop, inside)| {
             let inside = inside.as_ref().and_then(|trail| trail.0.ends);
@@ -126,7 +161,7 @@ impl Trail {
             ends: first.zip(last),
             count: inside.fold(steps.len(), usize::saturating_add),
             guesses,
-            is_through_field,
+            by_field,
             all: steps,
         }))
     }
@@ -143,7 +178,13 @@ impl Trail {
 
     /// Whether nobody has to call the functions on it one after the other.
     pub fn is_through_field(&self) -> bool {
-        self.0.is_through_field
+        self.0.by_field.is_through
+    }
+
+    /// Whether we do not know enough to say that the data is in a field after this. See
+    /// [`ByField`].
+    pub fn is_vague(&self) -> bool {
+        self.0.by_field.is_vague
     }
 
     /// Tells it apart from others. Only the same while we look at one function.

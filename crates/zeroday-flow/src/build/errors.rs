@@ -47,8 +47,10 @@ impl Builder<'_> {
         }
         // In `timeout(time, load()).await??`, only the second `?` is about the error of `load`.
         let has_another = match self.result_type(code, depth) {
-            Some(ty) => ty.args.first().is_some_and(is_result),
-            None => self.is_opened_twice(code),
+            Some(ty) if ty.args.first().is_none_or(Type::is_known) => {
+                ty.args.first().is_some_and(is_result)
+            }
+            _ => self.is_opened_twice(code),
         };
         match has_another {
             true => value,
@@ -56,13 +58,32 @@ impl Builder<'_> {
         }
     }
 
-    /// Whether there is a `?` after what opens some code, as in `all.next().unwrap()?`.
+    /// Whether there is a `?` after what opens some code, as in `all.next().unwrap()?`. In
+    /// `one.map_err(..)?`, nothing else opens it.
     fn is_opened_twice(&self, code: NodeId) -> bool {
-        let mut around = self.tree.around(code).map(|node| self.tree.kind(node));
-        let opens = around.next();
-        let is_open = matches!(opens, Some(Kind::MethodCall { .. } | Kind::OrReturn { .. }));
-        let next = around.find(|kind| !matches!(kind, Kind::Await { .. }));
-        is_open && matches!(next, Some(Kind::OrReturn { .. }))
+        /// Real code needs a few.
+        const MAX_STEPS: usize = 20;
+
+        let (mut inner, mut is_open) = (code, false);
+        for node in self.tree.around(code).take(MAX_STEPS) {
+            match *self.tree.kind(node) {
+                Kind::Await { .. } => {}
+                Kind::OrReturn { .. } if is_open => return true,
+                Kind::OrReturn { .. } => is_open = true,
+                Kind::MethodCall {
+                    receiver, method, ..
+                } if receiver == inner => match library::of_result(self.text(method)) {
+                    // The `?` after an `ok()` is about the `None` that comes out of that.
+                    _ if self.text(method) == "ok" => return false,
+                    Some(OfResult::Data | OfResult::InsteadOfError) => is_open = true,
+                    Some(OfResult::Error | OfResult::Both) | None => return false,
+                    Some(_) => {}
+                },
+                _ => return false,
+            }
+            inner = node;
+        }
+        false
     }
 
     /// What is in the `Err`. For a function that we cannot read, that can be all that went in.

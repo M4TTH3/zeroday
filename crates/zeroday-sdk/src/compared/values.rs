@@ -302,13 +302,11 @@ fn given_by<'a>(step: &Step<'a>) -> Option<Vec<Step<'a>>> {
 fn exits_of<'a>(step: &Step<'a>, function: Code<'a>) -> Option<Vec<Step<'a>>> {
     let mut all = Vec::new();
     for exit in function.exits_without(|_| false) {
-        let value = match (exit.kind, exit.code.kind()) {
-            (ExitKind::Panic | ExitKind::Error, _) => continue,
-            (ExitKind::Return, Kind::Return { value }) => exit.code.at((*value)?),
-            (ExitKind::End | ExitKind::Return, _) => exit.code,
+        match exit.kind {
+            ExitKind::Panic | ExitKind::Error => {}
+            ExitKind::End | ExitKind::Return => all.push(step.to(exit.value()?)),
             _ => return None,
-        };
-        all.push(step.to(value));
+        }
     }
     Some(all)
 }

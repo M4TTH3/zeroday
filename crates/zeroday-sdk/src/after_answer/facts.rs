@@ -2,12 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{After, Answer, ExitKind, Gives, Known, NodeId, gives};
+use zeroday_ast::{After, Answer, ExitKind, Gives, Known, NodeId, gives, only_looks};
 
 use super::case::{Case, Inside};
 use super::helper::Made;
 use super::patterns::{asked_by, case_of, case_without, fits, options};
-use super::unknown::{self, Unknown, places};
+use super::unknown::{Questions, Unknown, closure_around};
 use crate::{Code, Kind, Literal};
 
 /// So that strange code does not take forever. After that, more ways are possible.
@@ -34,6 +34,10 @@ pub(super) struct Facts<'a> {
     panics: HashSet<NodeId>,
     /// What the answer goes into, if we do not know what comes out.
     unknown: Vec<Unknown<'a>>,
+    /// Whether somebody gets the answer that can end the function, and we do not know when.
+    pub is_unsure: bool,
+    /// Whether a function gets the answer that can panic, and we do not know when.
+    pub can_stop: bool,
     helper: Helper,
     helpers_left: usize,
     pub asked: Asked,
@@ -106,6 +110,8 @@ impl<'a> Facts<'a> {
             values: HashMap::new(),
             panics: HashSet::new(),
             unknown: Vec::new(),
+            is_unsure: false,
+            can_stop: false,
             helper,
             helpers_left: MAX_HELPERS,
             asked: Asked::default(),
@@ -160,8 +166,8 @@ impl<'a> Facts<'a> {
     }
 
     /// Who asks for something that depends on the answer, if we do not know how.
-    pub fn asked_about_unknown(&self) -> unknown::Asked<'a> {
-        unknown::Asked::about(self.unknown.iter().copied())
+    pub fn questions_about_unknown(&self) -> Questions<'a> {
+        Questions::about(self.unknown.iter().copied(), self.check)
     }
 
     /// What can run after the check, until `stop` says yes. The second part is for the next round
@@ -200,7 +206,9 @@ impl<'a> Facts<'a> {
         }
         self.values.insert(code, case);
         if fact.is_from_check && case.is_known() {
-            let kept = kept_in(code).into_iter();
+            let is_used = matches!(code.kind(), Kind::Path { .. });
+            let closure = closure_around(code, self.check).filter(|_| is_used);
+            let kept = kept_in(code).into_iter().chain(closure);
             self.unknown.extend(kept.map(Unknown::from));
         }
         // If somebody asks for a pattern, this is about whether it fits.
@@ -256,7 +264,7 @@ impl<'a> Facts<'a> {
                 label: None, value, ..
             } if value.is_some_and(is_it) => todo.push(same),
             Kind::Other { name: "unsafe", .. } => todo.push(same),
-            Kind::Macro { .. } if parent.library_macro() == Some("dbg") => todo.push(same),
+            Kind::Macro { .. } => todo.extend(self.by_macro(&fact, parent)),
             // `let ok; ok = check();`
             Kind::Assign {
                 target, op: None, ..
@@ -286,8 +294,20 @@ impl<'a> Facts<'a> {
         self.helpers_left = self.helpers_left.saturating_sub(1);
         match is_left.then(|| (self.helper)(call, code, case)).flatten() {
             Some(Made::Is(case)) => return Some(Fact::about(call, case)),
-            Some(Made::Panics) => {
-                self.panics.insert(call.place.node);
+            Some(Made::Panics) => match Runs::of(call) {
+                Runs::At(code) => {
+                    self.panics.insert(code.place.node);
+                }
+                // The error of a task can say that it did panic.
+                Runs::Elsewhere => self.note_unknown(fact, call, true),
+                Runs::Maybe => {
+                    self.is_unsure |= fact.is_from_check;
+                    self.note_unknown(fact, call, true);
+                }
+            },
+            Some(Made::Unsure) => {
+                self.can_stop |= fact.is_from_check;
+                self.note_unknown(fact, call, true);
             }
             Some(Made::Anything) => {}
             // In `db.save(is_valid)?`, the `?` is about the database.
@@ -295,6 +315,13 @@ impl<'a> Facts<'a> {
                 let is_input = matches!(call.kind(), Kind::MethodCall { .. });
                 let is_input = is_input && call.receiver() != Some(code);
                 self.note_unknown(fact, call, !is_input || case.is_good().is_some());
+                self.can_stop |= fact.is_from_check && call.can_panic();
+                let stored = call.stores_in();
+                let stored = stored
+                    .filter(|_| is_input && fact.is_from_check)
+                    .into_iter();
+                let uses = stored.flat_map(Code::uses_of_place);
+                self.unknown.extend(uses.map(Unknown::from));
             }
         }
         None
@@ -304,6 +331,44 @@ impl<'a> Facts<'a> {
         if fact.is_from_check {
             self.unknown.push(Unknown { code, has_error });
         }
+    }
+
+    /// What a macro gives that gets the answer.
+    fn by_macro(&mut self, fact: &Fact<'a>, call: Code<'a>) -> Vec<Fact<'a>> {
+        let &Fact { code, case, .. } = fact;
+        let name = call.library_macro();
+        match name {
+            Some("dbg") => {
+                return vec![Fact {
+                    code: call,
+                    ..*fact
+                }];
+            }
+            Some("join") if patterns_for(code).is_some() => return self.by_patterns(fact),
+            Some("try_join") if case.is_good() == Some(false) => {
+                return vec![Fact::about(call, Case::ERR)];
+            }
+            _ => {}
+        }
+        if !case.is_known() {
+            return Vec::new();
+        }
+        match name {
+            // These ask for it themselves.
+            Some(name) if name.contains("assert") || name == "ensure" => {}
+            Some("join" | "ready" | "vec") => self.note_unknown(fact, call, true),
+            Some("try_join" | "write" | "writeln") => self.note_unknown(fact, call, false),
+            Some(name) if only_looks(name) || name.ends_with("_span") => {
+                self.note_unknown(fact, call, false);
+            }
+            // It can have a `return` in it. For one of the project, we know that.
+            _ => {
+                let can_leave = name.is_some() || !call.ways_out().is_empty();
+                self.is_unsure |= fact.is_from_check && can_leave;
+                self.note_unknown(fact, call, true);
+            }
+        }
+        Vec::new()
     }
 
     /// What the parts of a pattern are, and the variables that it creates.
@@ -574,6 +639,10 @@ impl<'a> Facts<'a> {
             }
         }
         let by = places.by;
+        // Another branch of a `select!` can win, and nobody knows which one.
+        let mut around = by.around().take(2);
+        let is_branch = around.any(Code::is_select);
+        self.is_unsure |= fact.is_from_check && fact.case.is_known() && is_branch;
         let is = match *by.kind() {
             Kind::LetCondition { pattern, value } => self.fits(by.at(pattern), by.at(value)),
             _ => None,
@@ -684,7 +753,11 @@ struct Places<'a> {
 fn patterns_for(value: Code<'_>) -> Option<Places<'_>> {
     let parent = value.parent()?;
     let (all, item) = match parent.kind() {
-        Kind::List { items } => {
+        Kind::List { items } | Kind::Macro { args: items, .. } => {
+            let is_join = || parent.library_macro() == Some("join");
+            if matches!(parent.kind(), Kind::Macro { .. }) && !is_join() {
+                return None;
+            }
             let number = items.iter().position(|&item| parent.at(item) == value)?;
             (parent, Some((number, items.len())))
         }
@@ -778,6 +851,74 @@ fn is_changing(variable: Code) -> bool {
     })
 }
 
+/// Where a call runs to its end. For one that gives a future, somebody has to wait for it.
+enum Runs<'a> {
+    /// If the call panics, nothing after this code runs.
+    At(Code<'a>),
+    /// Something gets the future that can stop it, as in `timeout(limit, call()).await`.
+    Maybe,
+    /// In a task of its own, or never.
+    Elsewhere,
+}
+
+impl<'a> Runs<'a> {
+    fn of(call: Code<'a>) -> Self {
+        let ty = call.type_of();
+        let gives_future = ty.is_some_and(|ty| ty.awaited().is_some());
+        let is_awaited = |code: Code| matches!(code.kind(), Kind::Await { .. });
+        if !gives_future && !call.parent().is_some_and(is_awaited) {
+            return Runs::At(call);
+        }
+        let mut is_sure = true;
+        let mut at = call;
+        while let Some(parent) = at.parent() {
+            let is_wait = match parent.kind() {
+                Kind::Await { .. } => true,
+                Kind::Macro { .. } => parent.is_await(),
+                _ => parent.is_call() && parent.name() == "block_on",
+            };
+            if is_wait {
+                // Another branch of a `select!` can be faster.
+                return match is_sure && !parent.is_select() {
+                    true => Runs::At(parent),
+                    false => Runs::Maybe,
+                };
+            }
+            at = match *parent.kind() {
+                Kind::Let { pattern, .. } => match parent.variable_uses()[..] {
+                    [] => return Runs::Elsewhere,
+                    [used] if !is_changing(parent.at(pattern)) => used,
+                    _ => return Runs::Maybe,
+                },
+                Kind::Call { .. } | Kind::MethodCall { .. } if parent.name().contains("spawn") => {
+                    return Runs::Elsewhere;
+                }
+                Kind::MethodCall { .. } if parent.stores_in().is_some() => {
+                    let uses = parent.stores_in().into_iter().flat_map(Code::uses_of_place);
+                    let is_part = |code: &Code| !matches!(code.kind(), Kind::Block { .. });
+                    let mut around = uses.flat_map(|code| code.around().take_while(is_part));
+                    return match around.any(Code::is_await) {
+                        true => Runs::Maybe,
+                        false => Runs::Elsewhere,
+                    };
+                }
+                Kind::Block { value, .. } if value != Some(at.place.node) => {
+                    return Runs::Elsewhere;
+                }
+                Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. } => {
+                    return Runs::Elsewhere;
+                }
+                _ => {
+                    is_sure &=
+                        gives(parent.name()) == Some(Gives::Around) || parent.name() == "pin";
+                    parent
+                }
+            };
+        }
+        Runs::Elsewhere
+    }
+}
+
 /// Where somebody can ask for an answer that something keeps, if we do not follow it there. That is
 /// so for a variable that can change, a field and a struct.
 fn kept_in(code: Code<'_>) -> Vec<Code<'_>> {
@@ -798,7 +939,7 @@ fn kept_in(code: Code<'_>) -> Vec<Code<'_>> {
             let is_followed = op.is_none() && each_use_of(target).is_some();
             match is_followed && !is_changing(target) {
                 true => Vec::new(),
-                false => places(target),
+                false => target.uses_of_place(),
             }
         }
         Kind::Named { .. } | Kind::New { .. } | Kind::Cast { .. } | Kind::Repeat { .. } => {

@@ -6,14 +6,18 @@
 
 use std::collections::HashSet;
 
-use super::{Call, Calls, Found, Function};
+use super::{Call, Calls, Found, Function, find_call};
+use crate::types::Implicit;
 use crate::{NodeId, Place, Project};
 
 impl Calls {
     /// Where some code goes without naming it.
     pub(super) fn of_implicit(&self, project: &Project, at: Place) -> Found {
         let has = |interface: &str| self.interfaces.contains(interface);
-        let implicit = project.implicit_calls(at, &has);
+        self.of_ways(project, at, project.implicit_calls(at, &has))
+    }
+
+    pub(super) fn of_ways(&self, project: &Project, at: Place, implicit: Implicit) -> Found {
         let mut found = Found::default();
         for ways in implicit.calls {
             found.add(self.of_places(project, &ways));
@@ -46,10 +50,17 @@ impl Calls {
     /// Where the functions are that some code goes to for sure, also if it does not name them.
     /// Only the project's own, and no constants.
     pub fn sure_targets(&self, project: &Project, call: Place) -> Vec<Place> {
-        let mut found = self.targets(project, call, &project.full_names(call));
-        if found.is_empty() {
-            found = self.of_implicit(project, call);
+        let named = self.targets(project, call, &project.full_names(call));
+        if !named.is_empty() {
+            return self.sure_functions(&named);
         }
-        self.sure_functions(&found)
+        let tree = &project.file(call.file).tree;
+        let function = self.function_around(project, call);
+        let known = function
+            .and_then(|function| find_call(tree, &function.implicit, |(_, call)| call, call.node));
+        match known {
+            Some((_, known)) => self.sure_functions(&known.found),
+            None => self.sure_functions(&self.of_implicit(project, call)),
+        }
     }
 }

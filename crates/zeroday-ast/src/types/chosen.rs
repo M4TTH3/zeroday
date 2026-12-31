@@ -564,7 +564,9 @@ impl Search<'_> {
             Given::Number => return Fits::Maybe,
             Given::Unknown => return Fits::Maybe,
         };
-        if !given.is_known() || given.is_open() || given.parameter().is_some() {
+        // An `impl Into<Id>` can be each type that `Id` has a `From` for.
+        let is_any = given.is_one_of(&["Into", "TryInto"]) && self.is_of_others(given);
+        if !given.is_known() || given.is_open() || given.parameter().is_some() || is_any {
             return Fits::Maybe;
         }
         // One file can write `Uuid` and another one `uuid::Uuid`.

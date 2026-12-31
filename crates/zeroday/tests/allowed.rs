@@ -1146,6 +1146,8 @@ fn some_code_only_runs_after_an_error() {
         ("if own().is_err() { log(e); }", ""),
         ("own().map_err(|e| log(e));", ""),
         ("own().unwrap_err(); log(e);", ""),
+        ("if own().ok().is_none() { log(e); }", ""),
+        ("if let Some(e) = own().err() { log(e); }", ""),
         ("if let Level::None = own() { log(e); }", ""),
         ("let Level::Ok = own() else { log(e); return };", ""),
         ("if let Reply::Err(e) = save() { log(e); }", "save()"),
@@ -1163,7 +1165,8 @@ fn some_code_only_runs_after_an_error() {
         let own = "pub struct Own;
             impl Own {
                 fn is_err(&self) -> bool { true } fn unwrap_err(self) {}
-                fn map_err(self, f: impl Fn(u8)) {}
+                fn map_err(self, f: impl Fn(u8)) {} fn ok(self) -> Option<u8> { None }
+                fn err(self) -> Option<u8> { None }
             }
             fn own() -> Own { Own }
             fn known() -> Option<u8> { None } fn sure() -> Result<u8, E> { Ok(1) }";

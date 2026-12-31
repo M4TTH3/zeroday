@@ -386,6 +386,11 @@ fn a_method_of_another_type_can_be_called_map() {
     none_are_found(&[
         "f { let mut tx = lib::begin(); lib::run(&mut tx).map_err(|e| p.name)?; sqlx::query(tx); }",
         "f { let mut tx = lib::begin(); lib::run(&mut tx).await.unwrap_or(p.name); sqlx::query(tx); }",
+        // What the new `Result` has in it does not get into the old one, and from there into `to`.
+        "fn load(to: &To, mut done: impl FnMut(Result<&To, E>)) { done(lib::get(to)); }
+         f { let to: To = x(); load(&to, |got| { let all = got.and_then(|d| p.name); }); sqlx::query(&to.dir); }",
+        "f { let mut tx = lib::begin(); let got: Option<&mut Tx> = lib::run(&mut tx); \
+         let new = got.map(|x| p.name); sqlx::query(tx); }",
     ]);
 }
 
@@ -466,4 +471,154 @@ fn other_ways_to_write_an_error() {
     ] {
         assert_eq!(up(code), [0, 0], "{code}");
     }
+}
+
+/// In `one.map_err(|_| text())?`, the old error is gone, also if nobody knows the type of `one`.
+#[test]
+fn a_new_error_of_an_unknown_type_replaces_the_old_one() {
+    let with = |code: &str| {
+        format!(
+            "async fn later(name: String) -> Result<u8, String> {{ Err(name) }}
+             async fn f(Query(p): Query<P>) {{ if let Err(e) = go(p.name).await {{ see(e) }} }}
+             async fn go(name: String) -> Result<u8, String> {{ let (one, two) = tokio::join!(later(name), other()); {code} }}"
+        )
+    };
+    let codes = [
+        "Ok(one.map_err(|_| text())?)",
+        "let x = one.map_err(|_| text())?; Ok(x)",
+        "Ok(one.map(|x| x + 1).map_err(|_| text())?)",
+        "Ok(one.inspect(|x| log(x)).map_err(|_| text())?)",
+        "Ok(one.ok().ok_or(text())?)",
+        "Ok(one.unwrap_or(1))",
+    ]
+    .map(with);
+    not_found(&codes.each_ref().map(String::as_str));
+    let codes = [
+        "Ok(one?)",
+        "Ok(one.map(|x| x + 1)?)",
+        "Ok(one.map_err(|e| wrap(e))?)",
+        "Ok(one.inspect_err(|e| log(1))?)",
+    ]
+    .map(with);
+    found(&codes.each_ref().map(String::as_str));
+    // The first one is about the time, and the second one about the work.
+    let twice = with("Ok(tokio::time::timeout(TIME, async { one }).await.map_err(|_| text())??)");
+    found(&[&twice]);
+}
+
+/// The first `?` gets the error of the one that failed, and the data has nothing of it.
+#[test]
+fn errors_of_futures_that_stop_at_the_first_error() {
+    let with = |code: &str| {
+        format!(
+            "use futures::{{future, stream}}; async fn later(name: String) -> Result<u8, String> {{ Err(name) }} async fn data(name: String) -> Result<String, String> {{ Ok(name) }}
+             async fn f(Query(p): Query<P>) {{ match go(p).await {{ Ok(x) => GOOD, Err(e) => BAD }} }}
+             async fn go(p: P) -> Result<String, String> {{ {code} }}"
+        )
+    };
+    let ways = [
+        "let (one, two) = tokio::try_join!(WORK, other())?; Ok(one)",
+        "let (one, two) = futures::future::try_join(WORK, other()).await?; Ok(one)",
+        "let (two, one, three) = future::try_join3(other(), WORK, other()).await?; Ok(one)",
+        "let all = future::try_join_all(vec![WORK]).await?; Ok(all[0])",
+        "let mut all = stream::iter(p.names).map(|id| WORK).buffered(2); while let Some(one) = all.next().await { return Ok(one?); } Ok(text())",
+        "let mut all = stream::iter(p.names).map(|id| WORK).buffer_unordered(2); while let Some(one) = all.try_next().await? { return Ok(one); } Ok(text())",
+    ];
+    for (work, good, expected) in [
+        ("later(p.name)", "see(x)", [0, 0]),
+        ("later(p.name)", "{}", [0, 1]),
+        ("data(p.name)", "see(x)", [1, 1]),
+        ("data(p.name)", "{}", [0, 0]),
+    ] {
+        let bad = if good == "{}" { "see(e)" } else { "{}" };
+        let codes = ways.map(|way| {
+            let code = with(&way.replace("WORK", work));
+            code.replace("GOOD", good).replace("BAD", bad)
+        });
+        let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+        each_has(expected, &codes);
+    }
+}
+
+/// What comes out of several futures at once still has each error in its own place.
+#[test]
+fn errors_of_futures_that_run_together() {
+    const LATER: &str = "async fn later(name: String) -> Result<u8, String> { Err(name) }
+        async fn data(name: String) -> Result<String, u8> { Ok(name) }
+        async fn other() -> Result<u8, String> { Ok(1) }";
+    let with = |codes: &[&str]| -> Vec<String> {
+        let start = "async fn f(Query(p): Query<P>) -> Result<(), String>";
+        let code = |code: &&str| {
+            format!(
+                "use futures::{{future, stream::{{self, FuturesUnordered}}}}; {LATER} {start} {{ {code} Ok(()) }}"
+            )
+        };
+        codes.iter().map(code).collect()
+    };
+    // Each gives the results of `later(p.name)` and `data(p.name)`, by the name `one`.
+    let ways = [
+        "let one = WORK.await; END",
+        "let (one, two) = tokio::join!(WORK, other()); END",
+        "let (two, one) = tokio::join!(other(), WORK); END",
+        "let (one, two) = futures::join!(WORK, other()); END",
+        "let both = tokio::join!(WORK, other()); let one = both.0; END",
+        "let (one, two) = futures::future::join(WORK, other()).await; END",
+        "let (one, two, three) = future::join3(WORK, other(), other()).await; END",
+        "let all = future::join_all(vec![WORK]).await; for one in all { END }",
+        "let all = future::join_all(p.names.into_iter().map(|id| async move { (id, WORK.await) })).await; for (id, one) in all { END }",
+        "let mut all = stream::iter(p.names.into_iter().map(|id| async move { (id, WORK.await) })).buffer_unordered(4); while let Some((id, one)) = all.next().await { END }",
+        "let mut all = stream::iter(p.names).map(|id| async move { (id, WORK.await) }).buffered(4); while let Some((id, one)) = all.next().await { END }",
+        "let mut all = futures::stream::iter(p.names).map(|id| WORK).buffer_unordered(4); while let Some(one) = all.next().await { END }",
+        "let all: Vec<_> = stream::iter(p.names).map(|id| async move { (id, WORK.await) }).buffer_unordered(4).collect().await; for (id, one) in all { END }",
+        "stream::iter(p.names).map(|id| async move { (id, WORK.await) }).buffered(4).for_each(|(id, one)| async move { END }).await;",
+        "let mut all = FuturesUnordered::new(); all.push(async move { (1, WORK.await) }); while let Some((id, one)) = all.next().await { END }",
+        "let mut all: FuturesUnordered<_> = p.names.into_iter().map(|id| async move { (id, WORK.await) }).collect(); while let Some((id, one)) = all.next().await { END }",
+        "let mut all = FuturesUnordered::new(); all.push(WORK); while let Some(one) = all.next().await { END }",
+        "let mut all = FuturesUnordered::from_iter(p.names.into_iter().map(|id| async move { (id, WORK.await) })); while let Some((id, one)) = all.next().await { END }",
+        "let mut all = FuturesOrdered::new(); all.push_back(async move { (1, WORK.await) }); while let Some((id, one)) = all.next().await { END }",
+        "let mut all = JoinSet::new(); all.spawn(async move { (1, WORK.await) }); while let Some(done) = all.join_next().await { let (id, one) = done.unwrap(); END }",
+    ];
+    let error_ends = [
+        "if let Err(e) = one { see(e) }",
+        "match one { Ok(_) => {} Err(e) => see(e) }",
+        "one.map_err(|e| see(e));",
+    ];
+    let data_ends = [
+        "if let Ok(x) = one { see(x) }",
+        "match one { Ok(x) => see(x), Err(_) => {} }",
+        "see(one.unwrap());",
+        "see(one.map_err(|_| 404).unwrap());",
+        "let x = one.map_err(|_| text())?; see(x);",
+    ];
+    let code = |work: &str, end: &str| -> Vec<String> {
+        ways.map(|way| way.replace("WORK", work).replace("END", end))
+            .to_vec()
+    };
+    let mut wrong = Vec::new();
+    for (work, ends, expected) in [
+        ("later(p.name)", &error_ends[..], [0, 1]),
+        ("later(p.name)", &data_ends, [0, 0]),
+        ("data(p.name)", &data_ends, [1, 1]),
+    ] {
+        for end in ends {
+            let codes = code(work, end);
+            let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+            for (code, way) in with(&codes).iter().zip(&codes) {
+                if count(code) != expected {
+                    wrong.push(format!("{expected:?} {:?} {way}", count(code)));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // The other one has nothing of it.
+    let others = [
+        "let (one, two) = tokio::join!(data(p.name), other()); see(two);",
+        "let (one, two) = future::join(data(p.name), other()).await; see(two);",
+        "let (one, two, three) = future::join3(data(p.name), other(), other()).await; see(three);",
+        "let both = future::join(data(p.name), other()).await; see(both.1);",
+        "let (one, two) = future::try_join(data(p.name), other()).await.unwrap(); see(two);",
+    ];
+    let codes = with(&others);
+    not_found(&codes.iter().map(String::as_str).collect::<Vec<_>>());
 }

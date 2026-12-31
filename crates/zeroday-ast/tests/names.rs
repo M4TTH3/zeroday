@@ -1930,7 +1930,11 @@ fn errors_can_change_but_not_the_value() {
         ("x.ok().unwrap()", "u8"),
         ("x.ok().ok_or(E).context(\"a\").unwrap()", "u8"),
         ("x.inspect_err(|e| log(e)).unwrap()", "u8"),
-        ("x.map_err(E::from).unwrap_err()", "unknown"),
+        ("x.unwrap_err()", "String"),
+        ("x.map_err(E::from).unwrap_err()", "E"),
+        // Nobody says what this gives, so it is not the `String` from before.
+        ("x.map_err(|e| lib::made(e)).unwrap_err()", "unknown"),
+        ("x.context(\"a\").unwrap_err()", "unknown"),
     ] {
         let code = format!("fn f(x: Result<u8, String>) {{ {code}; }}");
         assert_eq!(type_in_package(&code), expected, "{code}");

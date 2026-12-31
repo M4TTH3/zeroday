@@ -291,28 +291,44 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
             return None;
         }
         let same = self.0.range((of, first)..=(of, last));
-        let mut kept: Vec<(Mark, T)> = same.map(|(&(_, mark), v)| (mark, v.clone())).collect();
+        let kept: Vec<(Mark, T)> = same.map(|(&(_, mark), v)| (mark, v.clone())).collect();
         for (mark, _) in &kept {
             self.0.remove(&(of, *mark));
         }
-        for (from, at) in LENGTHS {
-            let mut shorter: Vec<(Mark, T)> = Vec::new();
-            for (mark, value) in kept {
-                let mark = mark.shortened(from, at);
-                if !shorter.iter().any(|(other, _)| other.covers(mark, fields)) {
-                    shorter.retain(|&(other, _)| !mark.covers(other, fields));
-                    shorter.push((mark, value));
-                }
-            }
-            kept = shorter;
-            if kept.len() <= MAX / 2 {
-                break;
-            }
-        }
+        let kept = in_groups(kept, MAX / 2, fields);
         let kept = kept.into_iter();
         self.0.extend(kept.map(|(mark, value)| ((of, mark), value)));
         None
     }
+}
+
+/// Says the same with fewer marks, by telling fewer parts apart.
+///
+/// The parts that have the most in common become one first. So if a program sets many fields of
+/// `app.settings`, all of `app.settings` counts, but the rest of `app` does not.
+fn in_groups<T: Clone>(mut all: Vec<(Mark, T)>, max: usize, fields: &Fields) -> Vec<(Mark, T)> {
+    for (from, at) in LENGTHS {
+        while all.len() > max {
+            let mut groups: BTreeMap<Mark, usize> = BTreeMap::new();
+            for (mark, _) in &all {
+                *groups.entry(mark.shortened(from, at)).or_default() += 1;
+            }
+            let largest = groups.into_iter().max_by_key(|&(_, count)| count);
+            let Some((group, 2..)) = largest else {
+                break;
+            };
+            let is_in_it = |mark: Mark| mark.shortened(from, at) == group;
+            let Some(first) = all.iter().position(|&(mark, _)| is_in_it(mark)) else {
+                break;
+            };
+            let value = all[first].1.clone();
+            all.retain(|&(mark, _)| !is_in_it(mark) && !group.covers(mark, fields));
+            if !all.iter().any(|(mark, _)| mark.covers(group, fields)) {
+                all.push((group, value));
+            }
+        }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -404,6 +420,28 @@ mod tests {
         let uncalled = all.inside(Path::UNCALLED);
         assert!(all.covers(uncalled, &fields));
         assert!(!uncalled.covers(all, &fields));
+    }
+
+    /// Many fields of `f0.f1` become one, and nothing is said about the rest of `f0`.
+    #[test]
+    fn parts_that_have_much_in_common_become_one_first() {
+        let fields = fields(100);
+        let part = |number: usize| fields.part(&format!("f{number}"));
+        let settings = part(0).then(part(1));
+        let alone = [part(0).then(part(2)), part(3), part(4).then(part(5))];
+        let many = (10..60).map(|number| settings.then(part(number)));
+        let mut marks = Marked::default();
+        for at in alone.into_iter().chain(many) {
+            marks.put((), mark(Path::WHOLE, at), 'a', &fields);
+        }
+        let has = |at: Path| {
+            let mut all = marks.of(());
+            all.any(|(mark, _)| mark.read(at, &fields).is_some())
+        };
+        assert!(marks.len() <= 20);
+        assert!(alone.into_iter().all(has) && has(settings.then(part(59))));
+        let others = [part(0).then(part(70)), part(4).then(part(70)), part(70)];
+        assert!(!others.into_iter().any(has));
     }
 
     #[test]

@@ -56,11 +56,10 @@ impl<'a> Code<'a> {
         let mut found = Vec::new();
         let mut known = HashSet::new();
         for exit in self.exits_without(|_| false) {
-            let value = match (exit.kind, exit.code.kind()) {
-                (ExitKind::Panic | ExitKind::Error, _) => continue,
-                (ExitKind::Return, Kind::Return { value }) => exit.code.at((*value)?),
-                _ => exit.code,
-            };
+            if matches!(exit.kind, ExitKind::Panic | ExitKind::Error) {
+                continue;
+            }
+            let value = exit.value()?;
             let others = match exit.kind {
                 ExitKind::End => value.ends_of_other_builds(),
                 _ => Vec::new(),

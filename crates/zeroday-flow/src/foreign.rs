@@ -62,10 +62,65 @@ pub fn guess(project: &Project, call: Place) -> Guess {
     match made_by_others(project, value) {
         None => can_be,
         Some(Foreign::Type(ty)) if calls.is_added_to(name, &ty) => Guess::Added(Some(ty)),
-        Some(Foreign::Unknown) if calls.is_added(name) => Guess::Added(None),
+        Some(Foreign::Unknown) if can_be_added(project, call) => Guess::Added(None),
         Some(Foreign::Builder(ty)) => Guess::Builder(ty),
         Some(_) => Guess::Nothing,
     }
+}
+
+/// Whether a method of a type of others can be one that a trait of the project adds to it. After
+/// `impl Record for lib::Package`, that is not so for a `reqwest::Client::builder()`.
+pub fn can_be_added(project: &Project, call: Place) -> bool {
+    let tree = &project.file(call.file).tree;
+    let Kind::MethodCall {
+        receiver, method, ..
+    } = tree.kind(call.node)
+    else {
+        return false;
+    };
+    let (calls, name) = (project.calls(), tree.text(*method));
+    if !calls.is_added(name) {
+        return false;
+    }
+    let value = Place {
+        node: *receiver,
+        ..call
+    };
+    if let Some(ty) = project.type_of(value) {
+        // A trait for a `str` or `[u8]` is also there for a `String` or `Vec<u8>`.
+        let is_it = |ty: &Type| {
+            let last = last_of(&ty.name);
+            let inner = match last {
+                "String" => "str",
+                "PathBuf" => "Path",
+                "OsString" => "OsStr",
+                last => last,
+            };
+            calls.adds_to(name, |added| [last, inner].contains(&last_of(added)))
+        };
+        return ty
+            .with_target()
+            .any(|ty| ty.parameter().is_some() || is_it(ty));
+    }
+    // Your own trait can give anything.
+    let builder = start_of_builder(project, value, |name, _| calls.is_added(name));
+    let made_by = builder.map_or(&[][..], |callee| {
+        project.file(call.file).names.globals(callee)
+    });
+    let Some((owner, function)) = made_by.first().and_then(|name| name.rsplit_once("::")) else {
+        return true;
+    };
+    let owner = last_of(owner);
+    // `Client::builder()` gives a `Builder`, a `ClientBuilder`, or a `Client`.
+    calls.adds_to(name, |added| {
+        let added = last_of(added);
+        let built = added.strip_suffix("Builder");
+        added == owner || built.is_some_and(|ty| function != "builder" || ["", owner].contains(&ty))
+    })
+}
+
+fn last_of(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 /// The type of a value that another package made.
@@ -203,7 +258,19 @@ fn let_of(file: &File, path: NodeId) -> Option<(NodeId, bool)> {
 /// Whether a value is still the builder of a library, as in `Client::builder().no_proxy()`. After
 /// `build()` it is not, and for the one that a macro made for your own type, nobody knows. There, a
 /// `finish()` can be what gives your type.
-fn is_a_builder(project: &Project, value: Place) -> bool {
+pub fn is_a_builder(project: &Project, value: Place) -> bool {
+    // Your own trait can give anything.
+    let is_added = |name: &str, args: &[NodeId]| args.is_empty() && project.calls().is_added(name);
+    start_of_builder(project, value, is_added).is_some()
+}
+
+/// The function that made the builder in [`is_a_builder`]. `is_other` says which methods can give
+/// something else, by their name and inputs.
+fn start_of_builder(
+    project: &Project,
+    value: Place,
+    is_other: impl Fn(&str, &[NodeId]) -> bool,
+) -> Option<NodeId> {
     let file = project.file(value.file);
     let mut node = value.node;
     for _ in 0..MAX_STEPS {
@@ -219,17 +286,15 @@ fn is_a_builder(project: &Project, value: Place) -> bool {
                 types,
             } => {
                 let name = file.tree.text(*method);
-                // Your own trait can give anything.
-                let is_added = args.is_empty() && project.calls().is_added(name);
                 let comes_out = matches!(name, "build" | "expect" | "unwrap");
-                if is_added || comes_out || !types.is_empty() {
-                    return false;
+                if is_other(name, args) || comes_out || !types.is_empty() {
+                    return None;
                 }
                 *receiver
             }
             Kind::Path { .. } => match let_of(file, node) {
                 Some((value, false)) => value,
-                _ => return false,
+                _ => return None,
             },
             Kind::Call { callee, .. } => {
                 let call = Place { node, ..value };
@@ -237,13 +302,14 @@ fn is_a_builder(project: &Project, value: Place) -> bool {
                     node: *callee,
                     ..value
                 };
-                return makes_a_builder(file, callee.node)
+                let is_one = makes_a_builder(file, callee.node)
                     && name_with_a_made_up_builder(project, call, callee).is_none();
+                return is_one.then_some(callee.node);
             }
-            _ => return false,
+            _ => return None,
         };
     }
-    false
+    None
 }
 
 /// Whether a function gives a builder, as `Client::builder` and `ClientBuilder::new` do.

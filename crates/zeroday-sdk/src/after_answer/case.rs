@@ -60,6 +60,11 @@ impl<'a> Case<'a> {
         self != Case::UNKNOWN
     }
 
+    /// Whether it means no, such as an `Err(..)` and an `Ok(false)`.
+    pub fn is_no(self) -> bool {
+        matches!(self.inside, Inside::Is(false) | Inside::Err | Inside::None)
+    }
+
     /// Whether it is an `Ok` or `Some`, if we know that.
     pub fn is_good(self) -> Option<bool> {
         match self.inside {

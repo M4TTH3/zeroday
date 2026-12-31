@@ -435,6 +435,24 @@ pub fn leads_to_state(ty: Option<&str>, method: &str) -> bool {
     method == "rocket" || matches!(method, "obtain" | "obtain_mut") && is_depot()
 }
 
+/// Whether a method without inputs gives something that the server has, by the type in its `<>`,
+/// as in `depot.obtain::<App>()` and `request.extensions().get::<App>()`.
+pub fn gives_by_type(method: &str) -> bool {
+    matches!(
+        method,
+        "app_data"
+            | "data"
+            | "data_opt"
+            | "data_unchecked"
+            | "get"
+            | "get_mut"
+            | "obtain"
+            | "obtain_mut"
+            | "state"
+            | "try_state"
+    )
+}
+
 /// Whether a method gives a number, by its name, as `value.as_u64()` does for JSON, and
 /// `count.to_usize()` with `num_traits`.
 pub fn gives_a_number(method: &str) -> bool {
@@ -583,8 +601,36 @@ pub fn joins(macro_name: &str) -> bool {
     matches!(macro_name, "join" | "try_join")
 }
 
+/// The same for functions, by their full names.
+pub fn joins_futures(function: &str) -> bool {
+    let is_it = |name| matches!(name, "join" | "join3" | "join4" | "join5");
+    of_futures(function).is_some_and(|(module, name)| {
+        module == "future" && is_it(name.strip_prefix("try_").unwrap_or(name))
+    })
+}
+
+/// The module and name of a function of the `futures` crates, such as `future` and `join_all`.
+fn of_futures(function: &str) -> Option<(&str, &str)> {
+    let (package, path) = function.split_once("::")?;
+    let is_it = matches!(package, "futures" | "futures_util" | "futures_lite");
+    path.rsplit_once("::").filter(|_| is_it)
+}
+
 /// Whether a function moves whole values, by its full name. All fields stay the same.
 pub fn moves_a_value(function: &str) -> bool {
+    if function == "tokio_stream::iter" {
+        return true;
+    }
+    if let Some((module, name)) = of_futures(function) {
+        return match module {
+            "future" => matches!(name, "join_all" | "ready" | "try_join_all"),
+            "stream" => matches!(name, "iter" | "once"),
+            _ => {
+                let is_list = |ty: &str| matches!(ty, "FuturesOrdered" | "FuturesUnordered");
+                name == "from_iter" && module.rsplit("::").next().is_some_and(is_list)
+            }
+        };
+    }
     let name = function.strip_prefix("std::");
     let name = name.or_else(|| function.strip_prefix("core::"));
     let name = name.or_else(|| function.strip_prefix("alloc::"));
@@ -866,8 +912,9 @@ pub fn macro_(name: &str) -> Option<Effect> {
     })
 }
 
-/// Types and functions for something that changes without `mut`.
-pub fn is_shared(name: &str) -> bool {
+/// Types with data that a method such as `map.insert(name)` changes without `mut`. A `Mutex` is
+/// none of them, because its data only changes after a `lock()`.
+pub fn holds_and_shares(name: &str) -> bool {
     matches!(
         name,
         "ArcSwap"
@@ -875,21 +922,53 @@ pub fn is_shared(name: &str) -> bool {
             | "Cell"
             | "DashMap"
             | "DashSet"
-            | "Mutex"
             | "OnceCell"
             | "OnceLock"
             | "RefCell"
-            | "RwLock"
             | "SegQueue"
-            | "Sender"
-            | "SyncSender"
-            | "UnboundedSender"
-            | "bounded"
-            | "channel"
-            | "sync_channel"
-            | "unbounded"
-            | "unbounded_channel"
     )
+}
+
+/// Methods of the types in [`holds_and_shares`] that put their input into it. For those that give
+/// a part of it, such as `entry` and `borrow_mut`, see [`gives_a_part`].
+pub fn puts_into_a_shared_one(method: &str) -> bool {
+    matches!(
+        method,
+        "alter"
+            | "alter_all"
+            | "compare_and_swap"
+            | "extend"
+            | "force_push"
+            | "get_or_init"
+            | "get_or_try_init"
+            | "insert"
+            | "push"
+            | "rcu"
+            | "replace"
+            | "replace_with"
+            | "set"
+            | "store"
+            | "swap"
+            | "try_insert"
+    )
+}
+
+/// The same for all types and functions for something that changes without `mut`.
+pub fn is_shared(name: &str) -> bool {
+    holds_and_shares(name)
+        || matches!(
+            name,
+            "Mutex"
+                | "RwLock"
+                | "Sender"
+                | "SyncSender"
+                | "UnboundedSender"
+                | "bounded"
+                | "channel"
+                | "sync_channel"
+                | "unbounded"
+                | "unbounded_channel"
+        )
 }
 
 /// Methods that give a way to change something that is not `mut`.
@@ -1077,6 +1156,8 @@ pub fn keeps_fields(method: &str) -> bool {
             | "blocking_write"
             | "borrow"
             | "borrow_mut"
+            | "buffer_unordered"
+            | "buffered"
             | "by_ref"
             | "chain"
             | "clone"
@@ -1095,6 +1176,8 @@ pub fn keeps_fields(method: &str) -> bool {
             | "flat_map"
             | "flatten"
             | "for_each"
+            | "for_each_concurrent"
+            | "fuse"
             | "inspect"
             | "inspect_err"
             | "into_iter"
@@ -1122,6 +1205,7 @@ pub fn keeps_fields(method: &str) -> bool {
             | "read"
             | "read_owned"
             | "rev"
+            | "select_next_some"
             | "skip"
             | "skip_while"
             | "step_by"
@@ -1130,6 +1214,8 @@ pub fn keeps_fields(method: &str) -> bool {
             | "then"
             | "to_owned"
             | "to_vec"
+            | "try_buffer_unordered"
+            | "try_buffered"
             | "try_lock"
             | "unwrap"
             | "unwrap_or"
@@ -1291,6 +1377,7 @@ pub fn hands_over(method: &str, args: usize) -> bool {
                 | "into_inner"
                 | "into_owned"
                 | "join"
+                | "join_next"
                 | "peek"
                 | "peek_mut"
                 | "recv"
@@ -3534,6 +3621,16 @@ pub fn new_request(name: &str) -> Option<NewRequest> {
     }
 }
 
+/// Whether a method only gives a request or an answer another body. The headers and the path are
+/// still there after `request.map(|_| ())`.
+pub fn only_maps_its_body(ty: &str, method: &str) -> bool {
+    let (path, name) = ty.rsplit_once("::").unwrap_or(("", ty));
+    let package = path.split("::").next().unwrap_or_default();
+    method == "map"
+        && matches!(name, "Request" | "Response")
+        && matches!(package, "axum" | "http" | "hyper" | "tonic")
+}
+
 /// `None` if a client never has the type. `body` is the `T` of a `Request<T>`.
 pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
     let ends = |full: &str| {
@@ -3560,6 +3657,8 @@ pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
         "Body" if from == "reqwest" => Some(HeldBy::Client),
         // The whole body is there. Most servers read it bit by bit.
         "Bytes" | "String" | "Vec" | "str" => Some(HeldBy::Both),
+        // A `Request<()>` has no body, such as the first one of a websocket.
+        TUPLE => Some(HeldBy::Both),
         // As in `fn send<B>(&self, request: Request<B>)`.
         body if body.starts_with('<') => Some(HeldBy::Anybody),
         _ => None,
@@ -3644,6 +3743,78 @@ pub fn maps_a_filter(method: &str) -> bool {
 /// `Json<User>`.
 pub fn only_holds_an_input(ty: &str) -> bool {
     matches!(ty, "Arc" | "Box" | "Extension" | "Rc" | "ReqData")
+}
+
+/// Whether a type only holds a value that some code of the project made, and gives that to
+/// everybody who has the type, by its last name. That is so for pointers, locks and the state of a
+/// server. It is not so for a `Json<User>`, as that `User` is made from a request.
+pub fn gives_what_it_holds(ty: &str) -> bool {
+    only_holds_an_input(ty)
+        || is_from_the_server(ty)
+        || matches!(
+            ty,
+            "AsRef"
+                | "Borrow"
+                | "Cow"
+                | "Deref"
+                | "Future"
+                | "Mutex"
+                | "MutexGuard"
+                | "Option"
+                | "OwnedMutexGuard"
+                | "OwnedRwLockReadGuard"
+                | "OwnedRwLockWriteGuard"
+                | "Pin"
+                | "Ref"
+                | "RefCell"
+                | "RefMut"
+                | "Result"
+                | "RwLock"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+        )
+}
+
+/// Whether a value does a job, such as a client or a connection, and is not data by itself.
+/// What it gives is made with it, and is not a part of it. Text and lists are data, and what comes
+/// out of a function that gets them is often the same in another form.
+pub fn only_answers(ty: &Type) -> bool {
+    let mut ty = ty;
+    loop {
+        let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
+        // `load().into_diagnostic()?` is about the result, and a builder gives what it got.
+        let is_open = matches!(last, "Option" | "Result") || last.ends_with("Builder");
+        if is_open || is_a_body(last) || is_a_list(last) {
+            return false;
+        }
+        match ty.args.first() {
+            Some(inner) if gives_what_it_holds(last) => ty = inner,
+            _ => break,
+        }
+    }
+    let package = ty.name.split("::").next().filter(|name| *name != ty.name);
+    let is_std = |name: &str| matches!(name, "alloc" | "core" | "std");
+    let is_data = matches!(package, Some("bytes" | "serde_json" | "toml" | "url"));
+    package.is_some_and(|name| !is_std(name)) && !is_data
+}
+
+/// Whether all items of a type have the same way to their fields, by its last name.
+pub fn is_a_list(ty: &str) -> bool {
+    matches!(
+        ty,
+        LIST | "ArrayVec"
+            | "BTreeSet"
+            | "BinaryHeap"
+            | "HashSet"
+            | "IndexSet"
+            | "IntoIterator"
+            | "Iterator"
+            | "LinkedList"
+            | "SmallVec"
+            | "Stream"
+            | "Vec"
+            | "VecDeque"
+    )
 }
 
 /// What a method does with the router that it is called on, or with one that it gets.

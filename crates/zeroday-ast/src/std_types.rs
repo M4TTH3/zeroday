@@ -5,7 +5,7 @@
 
 use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
-use crate::{Kind, Literal, NodeId, Tree, library, std_io};
+use crate::{Kind, Literal, NodeId, Tree, std_io};
 
 /// Anything that a `for` can go through, as `list.iter()` gives. It holds the type of one item.
 pub const ITERATOR: &str = "Iterator";
@@ -264,11 +264,7 @@ pub fn error_of(ty: &Type) -> Option<Type> {
     match ty.name.as_str() {
         "std::fmt::Result" => return Some(Type::plain("std::fmt::Error")),
         "std::io::Result" => return Some(Type::plain(std_io::ERROR)),
-        name => {
-            if let Some(error) = library::error_of_result(name) {
-                return Some(Type::plain(error));
-            }
-        }
+        _ => {}
     }
     let error = ty.args.get(1).filter(|_| ty.is_one_of(&["Result"]));
     error
@@ -318,6 +314,9 @@ pub fn of_constant(name: &str) -> Option<Type> {
     match name.rsplit_once("::") {
         None => (name == "None").then(|| option(Type::unknown()).open()),
         Some((ty, "MAX" | "MIN")) => Some(Type::plain(ty)).filter(is_number),
+        Some(("std::time" | "std::time::SystemTime", "UNIX_EPOCH")) => {
+            Some(Type::plain("std::time::SystemTime"))
+        }
         _ => None,
     }
 }
@@ -326,14 +325,7 @@ pub fn of_constant(name: &str) -> Option<Type> {
 /// library this is a guess, as some have a `new` that gives a `Result`.
 pub fn made(owner: &str, function: &str) -> Option<Type> {
     /// Types with a `new` that can fail.
-    const TRIED: &[&str] = &[
-        "CString",
-        "NamedTempFile",
-        "Regex",
-        "RegexSet",
-        "Runtime",
-        "TempDir",
-    ];
+    const TRIED: &[&str] = &["CString", "Regex", "RegexSet", "Runtime"];
     /// Types that can only be made with the help of the system, and that can fail.
     const OPENED: &[&str] = &[
         "File",
@@ -370,8 +362,13 @@ pub fn made(owner: &str, function: &str) -> Option<Type> {
             let made = std_io::can_fail(ty);
             Some(if is_async { future(made) } else { made })
         }
-        "now" if is_std => Some(ty),
+        "now" if is_std || is_async => Some(ty),
         "new" if matches!(owner, "std::ffi::OsStr" | "std::path::Path") => Some(ty.lent()),
+        "new" | "new_in" | "with_prefix" | "with_prefix_in" | "with_suffix" | "with_suffix_in"
+            if ty.is_one_of(&["NamedTempFile", "TempDir"]) =>
+        {
+            Some(std_io::can_fail(ty))
+        }
         "new" if ty.is_one_of(TRIED) => Some(can_fail(ty)),
         "new" if owner.starts_with("std::num::NonZero") => Some(option(ty)),
         // The methods of `FromStr` and `TryFrom`.
@@ -1066,6 +1063,8 @@ fn of_maybe(owner: &Type, method: &str) -> Option<Type> {
         _ if opens(method) => opened(owner),
         _ if changes_the_error(method) => Some(can_fail(owner.args.first()?.clone())),
         "ok" => owner.args.first().cloned().map(option),
+        "expect_err" | "unwrap_err" => error_of(owner),
+        "err" => error_of(owner).map(option),
         "inspect" | "inspect_err" => Some(owner.clone()),
         "as_deref" | "as_deref_mut" => {
             let mut args = owner.args.iter().cloned();

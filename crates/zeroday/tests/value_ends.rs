@@ -600,6 +600,11 @@ fn a_value_can_go_through_a_select() {
             "{ let g = a(); select! { r = g => takes(r), _ = z() => c() } }",
             "GivenTo takes(r)",
         ),
+        // The `z()` came first.
+        (
+            "{ let g = a(); let h = g; z(); select! { r = h => takes(r), _ = b() => c() } }",
+            "",
+        ),
         // It is only borrowed.
         (
             "{ let mut g = a(); select! { r = &mut g => c(), _ = b() => c() } takes(g); }",

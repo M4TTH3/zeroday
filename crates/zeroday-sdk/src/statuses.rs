@@ -276,20 +276,18 @@ fn read(job: Job<'_>, by_call: bool) -> Found<'_> {
     }
     let same = |node| Found::AnyOf(vec![job.to(code.at(node), part)]);
     match *code.kind() {
-        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
-            let last = code.source().tree.last_values(code.place.node);
-            match last == [code.place.node] {
+        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } | Kind::Macro { .. } => {
+            let last = code.last_values();
+            match last == [code] {
                 true => if_it_goes_on(code),
-                false => Found::AnyOf(
-                    last.into_iter()
-                        .map(|node| job.to(code.at(node), part))
-                        .collect(),
-                ),
+                false => {
+                    let last = last.into_iter().map(|value| job.to(value, part));
+                    Found::AnyOf(last.collect())
+                }
             }
         }
         // The function is over here, and that is another exit.
         Kind::Return { .. } | Kind::Break { .. } | Kind::Continue { .. } => Found::AnyOf(vec![]),
-        Kind::Macro { .. } => if_it_goes_on(code),
         Kind::Borrow { value, .. } | Kind::Named { value, .. } | Kind::Await { value } => {
             same(value)
         }

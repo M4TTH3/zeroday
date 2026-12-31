@@ -164,6 +164,7 @@ fn of_metadata(method: &str) -> Option<Type> {
     match method {
         "len" => Some(number("u64")),
         "is_dir" | "is_file" | "is_symlink" => Some(Type::plain("bool")),
+        "accessed" | "created" | "modified" => Some(can_fail(Type::plain("std::time::SystemTime"))),
         _ => None,
     }
 }

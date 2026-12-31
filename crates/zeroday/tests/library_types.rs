@@ -46,6 +46,19 @@ fn what_a_library_gives_has_a_type() {
             "tempfile::TempDir",
         ),
         (
+            "use tempfile::NamedTempFile; fn a() -> Result<()> { see(NamedTempFile::new_in(\".\")?); Ok(()) }",
+            "tempfile::NamedTempFile",
+        ),
+        (
+            "use tokio::time::Instant; fn a() { let start = Instant::now(); see(start); }",
+            "tokio::time::Instant",
+        ),
+        (
+            "trait Num { fn read(from: &[u8]) -> Self; } impl Num for u32 { fn read(from: &[u8]) -> u32 { 1 } }
+            fn a(from: &[u8]) { see(<u32 as Num>::read(from)); }",
+            "u32",
+        ),
+        (
             "pub struct Long<T>(T); type Short = Long<u8>; impl Short { fn a(&self) { see(self); } }",
             "my_app::Long",
         ),
@@ -72,6 +85,13 @@ fn a_database_has_its_own_error() {
         "db.prepare_cached(\"a\").unwrap().execute([])",
         "db.transaction().unwrap().execute(\"a\", [])",
         "db.unchecked_transaction().unwrap().commit()",
+        "db.transaction().unwrap().rollback()",
+        "db.savepoint().unwrap().finish()",
+        "db.prepare(\"a\").unwrap().exists([])",
+        "db.prepare(\"a\").unwrap().insert([])",
+        "db.pragma_update(None, \"a\", 1)",
+        "db.pragma_query_value(None, \"a\", |row| row.get(0))",
+        "db.busy_timeout(wait)",
         "rusqlite::Connection::open(\"a\")",
         "rusqlite::Connection::open_in_memory()",
         "count(db)",
@@ -89,6 +109,12 @@ fn a_database_has_its_own_error() {
         "db.batch_execute(\"a\")",
         "db.transaction().await.unwrap().execute(\"a\", &[])",
         "db.transaction().await.unwrap().commit()",
+        "db.transaction().await.unwrap().rollback()",
+        "db.transaction().await.unwrap().savepoint(\"a\")",
+        "db.query_raw(\"a\", names)",
+        "db.query_typed(\"a\", &[])",
+        "db.simple_query(\"a\")",
+        "tokio_postgres::Config::new().connect(tokio_postgres::NoTls)",
         "tokio_postgres::connect(\"a\", tokio_postgres::NoTls)",
         "tokio_postgres::connect(\"a\", tokio_postgres::NoTls).await.unwrap().0.prepare(\"a\")",
     ];
@@ -106,14 +132,17 @@ fn a_database_has_its_own_error() {
         "diesel::update(users.find(1)).set(name.eq(\"a\")).execute(db)",
         "diesel::delete(users.find(1)).execute(db)",
         "diesel::select(now).first::<i64>(db).optional()",
+        "diesel::insert_into(users).values(&user).on_conflict_do_nothing().execute(db)",
         "count(db)",
+        "names(db)",
     ];
     let start = "use diesel::prelude::*; struct User { id: i64 }
-        fn count(db: &mut PgConnection) -> diesel::QueryResult<i64> { todo!() }";
+        fn count(db: &mut PgConnection) -> diesel::QueryResult<i64> { todo!() }
+        fn names(db: &mut PgConnection) -> QueryResult<Vec<String>> { todo!() }";
     for call in diesel {
         for call in [call.to_owned(), format!("{call}.await")] {
             // Only with `diesel_async`.
-            if call == "count(db).await" {
+            if matches!(&call[..], "count(db).await" | "names(db).await") {
                 continue;
             }
             let code = format!(
@@ -122,6 +151,67 @@ fn a_database_has_its_own_error() {
             assert_eq!(seen(&code), ["diesel::result::Error"], "{call}");
         }
     }
+}
+
+/// `rusqlite::Result<T>` and such are other names for a `Result<T, E>`.
+#[test]
+fn the_result_of_a_database_is_a_result() {
+    let own = "struct Bad; type Rows<T> = rusqlite::Result<Vec<T>>;";
+    for (ty, error) in [
+        ("rusqlite::Result<u8>", "rusqlite::Error"),
+        ("std::io::Result<u8>", "std::io::Error"),
+        ("diesel::QueryResult<u8>", "diesel::result::Error"),
+        ("diesel::result::QueryResult<u8>", "diesel::result::Error"),
+        ("Rows<u8>", "rusqlite::Error"),
+        // Somebody says which error it is.
+        ("rusqlite::Result<u8, Bad>", "my_app::Bad"),
+        ("rusqlite::Result<u8, lib::Bad>", "lib::Bad"),
+        ("anyhow::Result<u8, Bad>", "my_app::Bad"),
+        ("rusqlite::Result<u8, Made!()>", "-"),
+    ] {
+        for see in [
+            "if let Err(e) = load() { see(e); }",
+            "match load() { Err(e) => see(e), _ => {} }",
+            "load().map_err(|e| see(e));",
+            "see(load().unwrap_err());",
+            "see(load().expect_err(\"no\"));",
+            "if let Some(e) = load().err() { see(e); }",
+        ] {
+            let code = format!("{own} fn load() -> {ty} {{ todo!() }} fn a() {{ {see} }}");
+            assert_eq!(seen(&code), [error], "{ty} {see}");
+        }
+    }
+    for ty in [
+        "rusqlite::Result<User>",
+        "diesel::QueryResult<User>",
+        "rusqlite::Result<User, Bad>",
+    ] {
+        for see in [
+            "see(load().unwrap());",
+            "see(load()?);",
+            "if let Ok(user) = load() { see(user); }",
+        ] {
+            let code = format!(
+                "{own} struct User; fn load() -> {ty} {{ todo!() }} fn a() -> Result<(), Bad> {{ {see} Ok(()) }}"
+            );
+            assert_eq!(seen(&code), ["my_app::User"], "{ty} {see}");
+        }
+    }
+    // A macro can get one too.
+    let made = "macro_rules! row { ($name:ident, $ty:ty) => { struct $name { all: $ty } } }
+        row!(Rows, rusqlite::Result<u8>); fn a(rows: Rows) { see(rows.all.unwrap_err()); }";
+    assert_eq!(seen(made), ["rusqlite::Error"]);
+    // A rule can still ask for the name that somebody wrote.
+    let has_name = answers("fn load(x: rusqlite::Result<u8>) {}", |cx| {
+        let inputs = cx
+            .functions()
+            .into_iter()
+            .flat_map(|function| function.params());
+        inputs
+            .map(|input| input.has_type("rusqlite::Result").to_string())
+            .collect()
+    });
+    assert_eq!(has_name, ["true"]);
 }
 
 #[test]
@@ -144,6 +234,10 @@ fn what_a_database_gives_has_a_type() {
         (
             "async fn a(db: &tokio_postgres::Client) { for row in db.query(\"a\", &[]).await.unwrap() { see(row); } }",
             "tokio_postgres::Row",
+        ),
+        (
+            "fn a(row: &tokio_postgres::Row) { row.try_get::<_, i64>(0).map_err(|e| see(e)); }",
+            "tokio_postgres::Error",
         ),
         (
             "struct User { id: i64 } fn a(db: &mut diesel::PgConnection) {

@@ -130,13 +130,13 @@ A rule does not have to go by names alone:
 | Whether some code only runs if a call gave no error | `code.is_after_success_of("crate::db::save")`, or `cx.successes(..)` for more than a name |
 | Which calls gave an error each time some code runs | `code.failed_before()`. A `None` is no error, as when a list is empty |
 | What always runs before some code | `code.is_always_after(..)` |
-| Whether a function always does something that has to go well, itself or through others | `function.always_calls("crate::auth::check")`, or `cx.always(..)` for more than a name. `let _ = check(user);` does not count |
-| Whether a function always tries something, such as to clean up with `let _ = remove_file(path);` | `function.always_tries("std::fs::remove_file")`, or `cx.always(..).also_if_it_fails()` |
+| Whether a function always does something that has to go well, itself or through others | `function.always_calls("crate::auth::check")`, or `cx.always(..)` for more than a name. This is for a check, or for an audit log that has to be there. `let _ = check(user);` does not count, and neither does an `async` one without an `.await`. A `bool` that nobody looks at does count, so use `is_allowed_by` for that |
+| Whether a function always tries something, such as to clean up with `let _ = remove_file(path);` | `function.always_tries("std::fs::remove_file")`, or `cx.always(..).also_if_it_fails()`. This is for something where you cannot do more if it fails. It also has to be there before each error, as the file stays otherwise |
 | Where a variable can change after its `let` | `variable.variable_changes()` |
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)`. For `return x`, `exit.code` is all of it and `exit.value()` is the `x` |
 | What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()`, without those where something could have changed the value |
 | Whether two pieces of code name the same variable or field, also after `let a = &b;` | `a.is_same_variable(b)` |
-| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(\|code\| code == check)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes. In a loop, the check can run again and say yes, so stop there |
+| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(\|code\| code == check)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes. That is so if it goes into a list, a `Cell`, a branch of `select!`, a macro of yours, or a function that your own function calls. In a loop, the check can run again and say yes, so stop there |
 | Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number. Both also know the status in a field of your own error, as after `return AppError::not_found("..").into_response();`. For a rule about something that has to end, such as a transaction, `exit.is_error()` is the right one, because a handler can refuse and still leave it open |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
@@ -263,9 +263,31 @@ It still misses
 - data that goes through an error, as in `Err(format!("no {name}"))`. A rule can ask for it with `.through_errors()`, and then the `Ok` and the `Err` count by themselves. Even then, it does not see an error that your own `macro_rules` returns, one that a library makes, as in `BadNameSnafu { name }.fail()`, and one in a `Result` that goes through a channel or `partition(Result::is_ok)`
 - a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
 - data that a handler sends to a worker through a channel in the state of the server, as in `state.jobs.send(Job::Run { query })`
-- data that one function puts into a field and another one reads, if no code of the project calls both. That is common in a library, where `Header::read` fills `end` and `Header::size` uses it. A rule of yours can follow it with `through_fields()`, which finds more, but also more that is wrong
+- data that one function puts into a field and another one reads, if no code of the project calls both. That is common in a library, where `Header::read` fills `end` and `Header::size` uses it. A rule of yours can follow it with [`through_fields()`](#data-in-fields), which finds more, but also more that is wrong
 - a variable that your own `macro_rules` makes, as in `keep!(name, input)`
 - sources and cleaners in your own `macro_rules`, and calls in there to your own functions that lead to a sink. Name such a macro in the rule, as in `.sink(call("crate::save!"))`. `problems` lists macros where the called function is an input
+
+### Data in fields
+
+With `through_fields()`, data that some function puts into a field is in that field for every function that gets the type. So this finds `ping` if clients without a timeout are the source, although no code of yours calls both:
+
+```rust,ignore
+struct App { http: reqwest::Client }
+
+fn main() {
+    let app = App { http: reqwest::Client::new() };
+    axum::serve(listener, Router::new().route("/ping", get(ping)).with_state(app));
+}
+
+async fn ping(State(app): State<App>) { app.http.get(URL).send().await; }
+```
+
+- **Who gets an `App`** is every function with one in its inputs. It can be in the state of a web server, such as `State<App>`, `Extension<Arc<App>>` or `web::Data<App>`, in an `Option`, a lock, a list, a tuple or a map, or in a field of another type. `Json<App>` is none of them, because that comes from a visitor.
+- **What fills a field** is the result of a function, an input that it changes, and what it gives to a library, as with the `app` in `main`.
+- **An answer is not what you asked.** A client leads to an answer, to the token in it, and from there to everything that has a token. So a field is left out if a function that zeroday cannot read only borrows a client or something like it, as in `Token { text: code.exchange(&client).await }`. In `Retry::from(client)`, it is still the client. From one field on to the next, no guess counts at all.
+- **For no guesses at all**, also on the way to the first field, look at `route.guesses()` or add `unknown_is_clean()`.
+
+It does not know which `App` it is, or if somebody looks at the field in between. It misses a type parameter, as in `fn load<A: HasClient>(app: &A)`, and a value in a `static`.
 
 ### Say what is dangerous in your project
 

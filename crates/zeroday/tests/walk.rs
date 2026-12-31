@@ -174,6 +174,16 @@ fn a_walk_goes_through_calls_without_a_name() {
             "async fn f(x: Id) { x.await; }",
             "x.await > end()",
         ),
+        (
+            "impl Future for Id { type Output = (); fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> { end() } }",
+            "fn f(x: Id) { spawn(x) } fn spawn(x: Id) { tokio::spawn(x.instrument(span())); }",
+            "spawn(x) > tokio::spawn(x.instrument(span())) > end()",
+        ),
+        (
+            "impl Future for Id { type Output = (); fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> { end() } }",
+            "async fn f(mut x: Id) { tokio::select! { _ = &mut x => {} _ = other() => {} } }",
+            "_ = &mut x > end()",
+        ),
         // The types do not say it, or nobody can see it.
         (from, "fn f(x: u8) { let y = x.into(); }", ""),
         (show, "fn f(x: Id) { g(x); }", ""),
@@ -238,6 +248,71 @@ fn a_walk_only_goes_to_the_from_that_takes_the_input() {
     let guessed = "fn f() { String::from(library::load()); }";
     let guessed = ways_with(&format!("{own} {guessed}"), Certainty::SameName);
     assert_eq!(guessed, ["String::from(library::load()) > end(1)"]);
+}
+
+/// The `make` here can get anything from other packages. That says nothing about those who call it
+/// in this one.
+#[test]
+fn a_walk_through_an_into_fits_the_call_that_it_comes_from() {
+    let own = "struct Id; struct Key;
+        impl From<Key> for Id { fn from(x: Key) -> Id { end(1) } }
+        impl From<&str> for Id { fn from(x: &str) -> Id { end(2) } }
+        pub fn make(id: impl Into<Id>) -> Id { id.into() }
+        fn pass<T: Into<Id>>(id: T) -> Id { make(id) }
+        pub fn open(id: impl Into<Id>) -> Id { make(id) }
+        pub fn both(id: impl Into<Id>) { let id: Id = id.into(); one(); }
+        fn one() { two(); } fn two() { end(3); }";
+    for (code, expected) in [
+        ("fn f(x: Id) { make(x); }", ""),
+        ("fn f(x: Key) { make(x); }", "make(x) > id.into() > end(1)"),
+        (
+            "fn f() { make(\"a\"); }",
+            "make(\"a\") > id.into() > end(2)",
+        ),
+        (
+            "fn f(x: Id, y: Key) { make(x); make(y); }",
+            "make(y) > id.into() > end(1)",
+        ),
+        (
+            "fn f(x: Key) { pass(x); }",
+            "pass(x) > make(id) > id.into() > end(1)",
+        ),
+        ("fn f(x: Id) { pass(x); }", ""),
+        ("fn f(x: Id) { open(x); }", ""),
+        // It goes on to other code too, and that needs no `Key`.
+        (
+            "fn f(x: Id) { both(x); }",
+            "both(x) > one() > two() > end(3)",
+        ),
+        ("fn f(x: Key) { both(x); }", "both(x) > id.into() > end(1)"),
+        // It passes on what it gets, from here or from others.
+        (
+            "pub fn f(id: impl Into<Id>) { make(id); }",
+            "make(id) > id.into() > end(1)",
+        ),
+        (
+            "fn f(id: impl Into<Id>) { make(id); } fn g(x: Id) { f(x); }",
+            "",
+        ),
+        (
+            "fn f(id: impl Into<Id>) { make(id); } fn g(x: Key) { f(x); }",
+            "make(id) > id.into() > end(1)",
+        ),
+        // Nobody knows what these give.
+        (
+            "fn f(x: Id) { make(x); make(library::load()); }",
+            "make(library::load()) > id.into() > end(1)",
+        ),
+        (
+            "fn f(x: Id, all: Vec<Id>) { make(x); all.into_iter().map(make); }",
+            "make > id.into() > end(1)",
+        ),
+    ] {
+        let found = ways(&format!(
+            "{own} fn other(x: Key, y: Id) {{ make(y); open(x); }} {code}"
+        ));
+        assert_eq!(found.join(", "), expected, "{code}");
+    }
 }
 
 /// There is no `from` in `x.into()`, so only questions about the function itself find it.
@@ -687,6 +762,21 @@ fn a_walk_can_go_up() {
         ways.iter().map(shown).collect()
     });
     assert_eq!(found, ["a() > fn a() {}"]);
+}
+
+#[test]
+fn a_walk_up_through_an_into_fits_the_call_that_it_comes_from() {
+    let code = "struct Id; struct Key; impl From<Key> for Id { fn from(x: Key) -> Id { end(1) } }
+        fn make(id: impl Into<Id>) { let id: Id = id.into(); } fn pass(x: impl Into<Id>) { make(x) }
+        pub fn a(key: Key) { make(key); } pub fn b(id: Id) { make(id); } pub fn c(own: Key) { pass(own); }
+        pub fn d(id: Id) { pass(id); }";
+    assert_eq!(
+        up(code),
+        [
+            "make(key) > id.into() > end(1)",
+            "pass(own) > make(x) > id.into() > end(1)"
+        ]
+    );
 }
 
 #[test]

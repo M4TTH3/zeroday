@@ -86,24 +86,24 @@ pub(super) fn find(function: Code<'_>) -> ChangesIn {
 /// A place that changes a variable.
 pub(crate) struct ChangeOf<'a> {
     pub at: Code<'a>,
-    /// The name of the variable, and the code that creates it.
-    name: String,
-    created_by: Code<'a>,
-    /// The `ok` in `self.ok = true`.
-    field: Option<String>,
+    /// The variable or field in there, such as the `self.ok` in `self.ok = true`.
+    pub target: Code<'a>,
 }
 
 impl<'a> ChangeOf<'a> {
-    /// Where the function uses the variable, or the field of it that changes.
-    pub fn uses(&self) -> Vec<Code<'a>> {
-        let mut uses = self.created_by.variable_uses();
-        uses.retain(|code| code.text() == self.name);
-        let Some(name) = &self.field else {
-            return uses;
-        };
-        let fields = uses.into_iter().filter_map(Code::parent);
-        let is_it = |code: &Code| matches!(code.kind(), Kind::Field { .. }) && code.name() == name;
-        fields.filter(is_it).collect()
+    fn new(at: Code<'a>, name: &str, field: &[String]) -> Option<Self> {
+        let is_name = |code: &Code| matches!(code.kind(), Kind::Path { .. }) && code.text() == name;
+        let mut target = at.inside().find(is_name)?;
+        for part in field {
+            let around = target.parent();
+            let is_it =
+                |code: &Code| matches!(code.kind(), Kind::Field { .. }) && code.name() == part;
+            match around.filter(is_it) {
+                Some(field) => target = field,
+                None => break,
+            }
+        }
+        Some(ChangeOf { at, target })
     }
 }
 
@@ -116,25 +116,17 @@ pub(super) fn sure_changes<'a>(
     let mut found = Vec::new();
     for ((name, created_by), all) in changes {
         // For a `static`, nobody knows what else changes it.
-        let Some(created_by) = *created_by else {
+        if created_by.is_none() {
             continue;
-        };
-        for change in all {
-            let at = function.at(change.at);
-            if matches!(change.effect, Effect::Unsure(_)) || !wanted(at) {
-                continue;
-            }
-            let field = change.field.first();
-            let is_name = |part: &&String| !part.starts_with(['[', '.']);
-            found.push(ChangeOf {
-                at,
-                name: name.clone(),
-                created_by: function.at(created_by),
-                field: field.filter(is_name).cloned(),
-            });
         }
+        let sure = all
+            .iter()
+            .filter(|change| !matches!(change.effect, Effect::Unsure(_)));
+        let places = sure.map(|change| (function.at(change.at), &change.field));
+        let places = places.filter(|&(at, _)| wanted(at));
+        found.extend(places.filter_map(|(at, field)| ChangeOf::new(at, name, field)));
     }
-    found.sort_by_key(|change| (change.at.end_in_text(), change.name.clone()));
+    found.sort_by_key(|change| (change.at.end_in_text(), change.target.end_in_text()));
     found
 }
 

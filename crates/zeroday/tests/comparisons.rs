@@ -297,6 +297,13 @@ fn the_same_value_can_have_another_name() {
         ("if list[i] > 0 { at(list[i]); }", "> 0"),
         ("if list[i] > 0 { at(list[0]); }", ""),
         ("if list[i] > 0 { list[0] = 0; at(list[i]); }", ""),
+        // It is another item then.
+        ("if list[i] > 0 { i += 1; at(list[i]); }", ""),
+        ("let all = &page.list; if all[i] > 0 { at(all[i]); }", "> 0"),
+        (
+            "let all = &page.list; if all[i] > 0 { i += 1; at(all[i]); }",
+            "",
+        ),
     ]);
 }
 
@@ -386,6 +393,16 @@ fn the_same_variable_can_be_asked_for() {
         ("let k = &n; let l = &k; same(l, n);", true),
         ("let k = &n; let l = &n; same(l, k);", true),
         ("let k = &mut n; same(k, n);", true),
+        // This does not copy the `n`, as `k` is only a reference.
+        ("let k = &n; let j = k; same(j, n);", true),
+        ("let k = &n; let j = k; let i = j; same(i, n);", true),
+        (
+            "let k = &n.pair; let j = k; same(j.size, n.pair.size);",
+            true,
+        ),
+        ("let k = n; let j = k; same(j, n);", false),
+        ("let mut k = &n; k = &m; let j = k; same(j, n);", false),
+        ("let k = &n; let j = k; same(j, m);", false),
         ("let k: &N = &*n; same(k, n);", true),
         ("let k = n.as_ref(); same(k, n);", true),
         ("let k = n.path.as_path(); same(k, n.path);", true),
@@ -440,6 +457,28 @@ fn the_same_variable_can_be_asked_for() {
         );
         let found = support::messages(&[("src/lib.rs", &code)], rule);
         assert_eq!(found, [expected.to_string()], "{body}");
+    }
+}
+
+/// The `i` in `list[i]` can be another variable, also if the text is the same.
+#[test]
+fn an_item_is_only_the_same_with_the_same_index() {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let [one, two] = ["one", "two"].map(|name| cx.calls(name)[0].arg(0).unwrap());
+        out.report(one, one.is_same_variable(two).to_string());
+    };
+    for (body, expected) in [
+        ("one(list[n]); two(list[n]);", "true"),
+        ("one(list[n]); let n = m; two(list[n]);", "false"),
+        ("let all = &list; one(all[n]); two(list[n]);", "true"),
+        (
+            "let all = &list; one(all[n]); let n = m; two(list[n]);",
+            "false",
+        ),
+    ] {
+        let code = format!("fn f(n: usize, m: usize, list: Vec<u8>) {{ {body} }}");
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [expected], "{body}");
     }
 }
 

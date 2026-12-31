@@ -225,6 +225,7 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
             any_of(values)
         }
         Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => any_of(branches(code)?),
+        Kind::Macro { .. } if code.is_select() => any_of(branches(code)?),
         // `&MAX` and `MAX.into()`
         _ => match code.unwrapped() {
             inside if inside == code => steps_of_call(code)?,
@@ -239,13 +240,12 @@ fn any_of(codes: Vec<Code<'_>>) -> Vec<Step<'_>> {
     std::iter::once(any).chain(codes).collect()
 }
 
-/// What each branch of an `if` or a `match` gives. `None` if one of them can give anything.
+/// What each branch of an `if`, a `match` or a `select!` gives. `None` if one of them can give anything.
 fn branches(code: Code<'_>) -> Option<Vec<Code<'_>>> {
-    let values = code.source().tree.last_values(code.place.node);
-    if values.contains(&code.place.node) || values.len() > MAX_PARTS {
+    let mut values = code.last_values();
+    if values.contains(&code) || values.len() > MAX_PARTS {
         return None;
     }
-    let mut values: Vec<Code> = values.into_iter().map(|value| code.at(value)).collect();
     values.retain(|value| !value.always_leaves());
     (!values.is_empty()).then_some(values)
 }

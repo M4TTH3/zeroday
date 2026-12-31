@@ -5,6 +5,7 @@
 //! [`std_types`](crate::std_types). For the rest the answer is `None`.
 
 mod chosen;
+mod derived_from;
 mod implicit;
 mod readers;
 mod wanted;
@@ -23,6 +24,7 @@ use crate::names::VariableId;
 use crate::project::{File, Place, Project};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
 use crate::{Kind, Literal, NodeId, Span, Tree, library, std_io, std_types};
+pub(crate) use implicit::Implicit;
 
 impl Project {
     /// The type of a value, or `None` if we cannot tell.
@@ -442,6 +444,8 @@ struct Search<'a> {
     asked: RefCell<Vec<Place>>,
     /// The function of a macro that we read the type of: what `Self` is there, and who made it.
     made: RefCell<Option<(Type, Use)>>,
+    /// What `Self` is in a trait, while we read the result of `<u32 as Num>::read(b)`.
+    own: RefCell<Option<Type>>,
 }
 
 impl<'a> Search<'a> {
@@ -454,6 +458,7 @@ impl<'a> Search<'a> {
             is_library_enough: false,
             asked: RefCell::default(),
             made: RefCell::default(),
+            own: RefCell::default(),
         }
     }
 
@@ -480,7 +485,11 @@ impl<'a> Search<'a> {
         let file = self.project.file(place.file);
         let at = |node| Place { node, ..place };
         match file.tree.kind(place.node) {
-            Kind::NamedType { .. } => self.written(place),
+            Kind::NamedType { .. }
+            | Kind::Other {
+                name: "array_type" | "tuple_type",
+                ..
+            } => self.written(place),
             Kind::Param { ty: Some(ty), .. }
             | Kind::Global { ty: Some(ty), .. }
             | Kind::FieldDef { ty, .. }
@@ -1651,7 +1660,8 @@ impl<'a> Search<'a> {
             let is_in_impl = matches!(around, Some(Kind::Impl { .. } | Kind::Interface { .. }));
             return Some(if is_in_impl { ty } else { ty.also_called(name) });
         }
-        let mut ty = Type::new(name, args);
+        let alias = library::behind_alias(&name, &args);
+        let mut ty = alias.unwrap_or_else(|| Type::new(name, args));
         if !self.is_of_others(&ty) {
             ty = ty.of_project();
         }
@@ -1760,7 +1770,8 @@ impl<'a> Search<'a> {
         }
         // Wherever a `Query<T>` comes from, it holds a `T`.
         let is_own = all.iter().any(|name| self.project.is_own(name));
-        if let Some(name) = all.iter().find_map(|name| std_io::from_prelude(name)) {
+        let known = |name| std_io::from_prelude(name).or_else(|| library::from_prelude(name));
+        if let Some(name) = all.iter().find_map(|name| known(name)) {
             return (!is_own).then_some(name);
         }
         let text = |name: &Span| file.tree.text(*name);
@@ -1931,6 +1942,12 @@ impl<'a> Search<'a> {
             let is_there = |&way: &Place| self.project.can_mean(call, way);
             ways.to_mut().retain(is_there);
         }
+        if let Some(own) = self.type_in_front(call) {
+            let outer = self.own.replace(Some(own));
+            let result = self.result_of_all(&ways, None);
+            self.own.replace(outer);
+            return result;
+        }
         if let Some(ty) = self.given_by_each(&ways, false) {
             return Some(ty);
         }
@@ -1948,6 +1965,19 @@ impl<'a> Search<'a> {
             return self.result_of_made(own, &Type::plain(owner));
         }
         self.enum_of(name).or_else(|| self.default_of(name))
+    }
+
+    /// The `u32` in `<u32 as Num>::read(b)`, if the function is the one in the trait. The trait
+    /// only says `Self` for it.
+    fn type_in_front(&self, call: Place) -> Option<Type> {
+        let file = self.project.file(call.file);
+        let path = file.tree.name_node(call.node);
+        let node = file.tree.type_in_brackets(path)?;
+        let name = self.project.only_name(file.names.globals(path))?;
+        let (owner, _) = name.rsplit_once("::")?;
+        self.project
+            .is_trait(owner)
+            .then(|| self.written(Place { node, ..call }))?
     }
 
     /// What a function gives that a macro makes for a type.
@@ -2399,6 +2429,9 @@ impl<'a> Search<'a> {
     /// What `Self` is in a method.
     fn own_type(&self, inside: Place) -> Option<Type> {
         if let Some((ty, _)) = &*self.made.borrow() {
+            return Some(ty.clone());
+        }
+        if let Some(ty) = &*self.own.borrow() {
             return Some(ty.clone());
         }
         let file = self.project.file(inside.file);

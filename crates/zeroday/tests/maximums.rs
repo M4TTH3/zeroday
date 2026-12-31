@@ -436,6 +436,28 @@ fn a_number_that_can_be_too_large_for_its_type() {
             "let n: u64 = r.read(); if n > MAX || n * 100 > MAX { return; }",
             0,
         ),
+        // The small type is not the one of the variable.
+        (
+            "let n: u32 = r.read(); let n = n as u64; if n + 4 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let n = u64::from(n); if n * 4 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let mut n = n as u64; n += r.read(); if n + 4 > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u64 = r.read(); let n = n as usize; if n + 4 > 100 { return; }",
+            1,
+        ),
+        // `-1` turns into the largest number of all.
+        (
+            "let n: i32 = r.read(); let n = n as u64; if n + 4 > MAX { return; }",
+            1,
+        ),
         // Nobody wrote the type down.
         ("let n = r.read(); if n * 4 > MAX { return; }", 0),
     ] {
@@ -1404,6 +1426,10 @@ fn the_number_in_some_code() {
         ("it(if x > 1 { 5 } else { 2 + 3 })", 5),
         ("it(match x { 0 => return, 1 => panic!(), _ => 5 })", 5),
         ("it({ log(); 5 })", 5),
+        (
+            "it(tokio::select! { _ = load() => 5, _ = stop() => return })",
+            5,
+        ),
     ] {
         let small = "const SMALL: u32 = 500;";
         assert_eq!(number(code, small), Some(expected), "{code}");

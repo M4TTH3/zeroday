@@ -18,11 +18,12 @@ use zeroday_ast::{Kind, NodeId, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Path};
+use crate::filled;
 use crate::graph::{Action, Call, Graph, Handed, Needed, StepId, Test, Value, Var};
 use crate::letters;
 use crate::library::{self, Effect, InMap};
 use crate::marks::{Label, Mark, Marked};
-use crate::route::{Stop, Trail};
+use crate::route::{ByField, Stop, Trail};
 use crate::site::{Output, PassedFunction, Site, Sites, Untrusted};
 use crate::walk::{Analysis, walk};
 
@@ -50,6 +51,10 @@ pub struct Summary {
     /// The inputs that can also be called with something that is not in `given`, such as one
     /// that is kept for later.
     pub kept: BTreeSet<usize>,
+    /// What is in values of the project's own types that go to code which we cannot read, by the
+    /// full name of the type. That can give them to any other function. Only if a rule goes
+    /// [`through_fields`](crate::Taint::through_fields).
+    pub given_away: BTreeMap<String, Marked<(), Trail>>,
     /// The inputs that are safe after some answer. `None` before the function is read.
     pub checks: Option<Checks>,
     /// Whether something was left out, because there was too much.
@@ -64,12 +69,19 @@ impl Summary {
             && self.sinks.is_like(&other.sinks)
             && self.given.is_like(&other.given)
             && self.kept == other.kept
+            && self.given_away.keys().eq(other.given_away.keys())
+            && self
+                .given_away
+                .values()
+                .zip(other.given_away.values())
+                .all(|(own, other)| own.is_like(other))
             && self.checks == other.checks
     }
 
     /// How much callers have to look at.
     pub fn len(&self) -> usize {
-        self.result.len() + self.changes.len() + self.sinks.len() + self.given.len()
+        let given_away = self.given_away.values().map(Marked::len).sum::<usize>();
+        self.result.len() + self.changes.len() + self.sinks.len() + self.given.len() + given_away
     }
 
     /// Adds what an earlier look at the same function found. This way it only ever says
@@ -87,6 +99,12 @@ impl Summary {
         for (key, mark, trail) in earlier.given.iter() {
             self.given.put(key, mark, trail.clone(), fields);
         }
+        for (ty, given) in earlier.given_away {
+            let known = self.given_away.entry(ty).or_default();
+            for (of, mark, trail) in given.iter() {
+                known.put(of, mark, trail.clone(), fields);
+            }
+        }
         self.kept.extend(earlier.kept);
         if let (Some(ours), Some(earlier)) = (&mut self.checks, earlier.checks) {
             ours.retain(|check| earlier.contains(check));
@@ -103,6 +121,9 @@ impl Summary {
         self.is_cut |= self.changes.limit(MAX, fields, Trail::len)
             | self.sinks.limit(MAX_SINKS, fields, Trail::len)
             | self.given.limit(MAX, fields, Trail::len);
+        for given in self.given_away.values_mut() {
+            self.is_cut |= given.limit(MAX, fields, Trail::len);
+        }
     }
 }
 
@@ -134,12 +155,17 @@ struct Trace {
     depth: u32,
     /// How many steps that are, with everything in the functions that were called.
     length: usize,
+    by_field: ByField,
     /// The trails inside called functions that data took so far, by
     /// [`Trail::id`].
     through: Rc<BTreeSet<usize>>,
     /// Is the same for traces with the same steps.
     hash: u64,
 }
+
+/// What says which one of two ways is better. That is what it has to do with fields, and how
+/// long it is.
+type Quality = (ByField, usize);
 
 /// The marks of one value.
 type Marks = BTreeMap<Mark, TraceId>;
@@ -190,6 +216,8 @@ pub struct Follower<'a> {
     sinks: Marked<(u32, Place), Rc<(StepId, Reached)>>,
     /// See [`Summary::given`].
     given: Marked<(u32, Option<usize>), Rc<Handover>>,
+    /// See [`Summary::given_away`].
+    given_away: BTreeMap<String, Marked<(), Rc<(StepId, Reached)>>>,
     /// The inputs of this function that can be functions themselves, by number.
     can_be_called: BTreeMap<u32, bool>,
     /// Those that go to something that can keep them for later.
@@ -252,6 +280,7 @@ pub fn follow<'a>(
         seen: HashMap::new(),
         sinks: Marked::default(),
         given: Marked::default(),
+        given_away: BTreeMap::new(),
         can_be_called: sites.inputs_to_call(),
         kept: BTreeSet::new(),
         steps_of_calls: steps_of_calls(graph),
@@ -296,6 +325,14 @@ pub fn follow<'a>(
             .put((number as usize, sink), mark, trail, fields);
     }
     follower.what_inputs_get(&mut summary);
+    for (ty, given) in &follower.given_away {
+        let known = summary.given_away.entry(ty.clone()).or_default();
+        for (_, mark, way) in given.iter() {
+            let (step, reached) = &**way;
+            let trail = follower.trail(reached.0, Some((*step, &reached.1)));
+            known.put((), mark, trail, fields);
+        }
+    }
     summary.limit(fields);
     let hits = follower
         .hits
@@ -391,8 +428,7 @@ impl<'a> Follower<'a> {
 
     /// Two traces lead to the same place, and this gives the one to keep.
     fn better(&mut self, known: TraceId, new: TraceId) -> TraceId {
-        let length = |id: TraceId| self.traces[id as usize].length;
-        let (kept, other) = match is_better(length(new), length(known)) {
+        let (kept, other) = match is_better(self.quality(new), self.quality(known)) {
             true => (new, known),
             false => (known, new),
         };
@@ -688,28 +724,24 @@ impl<'a> Follower<'a> {
         let stop = Stop::at(self.place(self.graph.step(step).node));
         let source = Mark::new(self.source(stop.place));
         let (parts, is_through_field) = match &untrusted {
-            Some(Untrusted::Parts(parts)) => (*parts, false),
-            Some(Untrusted::Fields(parts)) => (&parts[..], true),
-            _ => (&[][..], false),
-        };
-        match untrusted {
-            None => {}
+            None => return,
             Some(Untrusted::All) if is_all_of_it => {
                 for part in self.sites.untrusted_parts(self.graph.step(step).node) {
                     self.mark_new(fact, step, var, source.inside(part), stop, None);
                 }
+                return;
             }
-            Some(Untrusted::All) => self.mark_new(fact, step, var, source, stop, None),
-            Some(Untrusted::Parts(_) | Untrusted::Fields(_)) => {
-                let stop = Stop {
-                    is_through_field,
-                    ..stop
-                };
-                for &(part, ref trail) in parts {
-                    let part = if is_all_of_it { part } else { Path::WHOLE };
-                    self.mark_new(fact, step, var, source.inside(part), stop, Some(trail));
-                }
-            }
+            Some(Untrusted::All) => return self.mark_new(fact, step, var, source, stop, None),
+            Some(Untrusted::Parts(parts)) => (*parts, false),
+            Some(Untrusted::Fields(parts)) => (parts.as_slice(), true),
+        };
+        let stop = Stop {
+            is_through_field,
+            ..stop
+        };
+        for &(part, ref trail) in parts {
+            let part = if is_all_of_it { part } else { Path::WHOLE };
+            self.mark_new(fact, step, var, source.inside(part), stop, Some(trail));
         }
     }
 
@@ -737,9 +769,12 @@ impl<'a> Follower<'a> {
         inside: Option<&Trail>,
     ) -> TraceId {
         let known = self.first.get(&(step, var, mark)).copied();
-        let length = self.length_with(before, inside);
+        let new = (
+            self.by_field(before, &stop, inside),
+            self.length_with(before, inside),
+        );
         if let Some(known) = known
-            && !is_better(length, self.traces[known as usize].length)
+            && !is_better(new, self.quality(known))
         {
             if let Some(before) = before {
                 self.meet(known, before);
@@ -763,6 +798,17 @@ impl<'a> Follower<'a> {
         before
             .saturating_add(inside.map_or(0, Trail::len))
             .saturating_add(1)
+    }
+
+    /// What it has to do with data in fields, with one more step.
+    fn by_field(&self, before: Option<TraceId>, stop: &Stop, inside: Option<&Trail>) -> ByField {
+        let before = before.map(|id| self.traces[id as usize].by_field);
+        before.unwrap_or_default().then(stop, inside)
+    }
+
+    fn quality(&self, id: TraceId) -> Quality {
+        let trace = &self.traces[id as usize];
+        (trace.by_field, trace.length)
     }
 
     fn new_trace(
@@ -799,6 +845,7 @@ impl<'a> Follower<'a> {
             inside: inside.cloned(),
             depth: before.map_or(0, |id| get(id).depth + 1),
             length: self.length_with(before, inside),
+            by_field: self.by_field(before, &stop, inside),
             through,
         });
         self.traces.len() as TraceId - 1
@@ -848,7 +895,7 @@ impl<'a> Follower<'a> {
             self.merge(itself.entry(number).or_insert(args[number].clone()), &marks);
         }
         let given = CallInput {
-            lengths: self.lengths(args.iter().chain(itself.values())),
+            qualities: self.qualities(args.iter().chain(itself.values())),
             args,
             itself,
             inputs: fact.known.inputs(self.sites, call),
@@ -866,6 +913,9 @@ impl<'a> Follower<'a> {
         let mut came = CallOutput::new(self.fields());
         self.come_out(&mut came, &given, site);
         self.hand_on(fact, id, node, call, &given);
+        if self.sites.matcher.taint.through_fields {
+            self.give_away(id, node, call, &given, site);
+        }
         let drops_answers = site.drops_answers();
         for passed in &site.passed {
             let before = (came.result.len(), came.sources.len());
@@ -875,6 +925,7 @@ impl<'a> Follower<'a> {
                 came.sources.truncate(before.1);
             }
         }
+        came.tell_answers(&given, &site.asked);
         for (kept, other) in std::mem::take(&mut came.met) {
             self.meet(kept, other);
             self.replace(other, kept);
@@ -883,15 +934,7 @@ impl<'a> Follower<'a> {
             self.reach(id, marks, *sink, Some(trail));
         }
         if site.keeps_commands {
-            let commands = site
-                .sinks
-                .iter()
-                .filter_map(|&number| given.args.get(number));
-            let kept = commands.flat_map(|marks| marks.keys().map(|mark| mark.vague()));
-            let kept: HashSet<Mark> = kept.collect();
-            for (marks, ..) in &mut came.result {
-                marks.retain(|mark, _| !kept.contains(&mark.vague()));
-            }
+            came.keep_commands(&given, &site.sinks);
         }
         for (marks, stop, inside) in &came.result {
             let to = (call.to, Path::WHOLE);
@@ -901,6 +944,7 @@ impl<'a> Follower<'a> {
             let mark = Mark::new(*source).inside(*at);
             self.mark_new(fact, id, call.to, mark, *stop, inside.as_ref());
         }
+        self.take_by_type(fact, id, node, call.to, given.stop);
         self.change_inputs(fact, id, call, &came, given.stop, site);
         // This one asks by itself, so there is no `if` for the answer.
         if is_macro && !site.checked.is_empty() && library::stops_unless_same(self.name_of(id)) {
@@ -1121,6 +1165,80 @@ impl<'a> Follower<'a> {
                 let fields = self.fields();
                 self.given.put(key, mark, Rc::new(handover), fields);
             }
+        }
+    }
+
+    /// Marks what is in the fields of the result of `depot.obtain::<App>()`.
+    fn take_by_type(&mut self, fact: &mut Fact, id: StepId, node: NodeId, to: Var, stop: Stop) {
+        let project = self.sites.project;
+        let known = self.sites.matcher.given_by_type(project, stop.place);
+        let known = known.filter(|_| self.sites.own_functions(node).is_empty());
+        for (at, trail) in known.into_iter().flatten() {
+            let mark = Mark::new(self.source(stop.place)).inside(at);
+            let stop = Stop {
+                is_through_field: true,
+                ..stop
+            };
+            self.mark_new(fact, id, to, mark, stop, Some(&trail));
+        }
+    }
+
+    /// Notes what is in the own types that go to code which we cannot read. After
+    /// `lib::serve(app)`, each function that gets an `App` can have this one.
+    fn give_away(&mut self, id: StepId, node: NodeId, call: &Call, given: &CallInput, site: &Site) {
+        let tree = &self.sites.file().tree;
+        // Nobody makes an `Extension(app)` for something else.
+        let is_unknown =
+            site.outputs.contains(&Output::Guess) || library::is_from_the_server(self.name_of(id));
+        // The router in `router.with_state(app)` keeps the `app`, and we only follow the router.
+        let is_kept = site.outputs.contains(&Output::Library(Effect::First));
+        let mut found: Vec<(String, Mark, Reached)> = Vec::new();
+        for (number, (value, marks)) in call.args.iter().zip(&given.args).enumerate() {
+            if marks.is_empty() || !is_unknown && !(is_kept && number > 0) {
+                continue;
+            }
+            let &Value::In(_, code, _) = value else {
+                continue;
+            };
+            let code = match *tree.kind(code) {
+                // Who gets a `&app` cannot keep it for later.
+                Kind::Borrow { .. } => continue,
+                Kind::Closure { body, .. } => body,
+                _ => code,
+            };
+            let Some(ty) = self.sites.type_of(code) else {
+                continue;
+            };
+            for (at, ty) in filled::own_types(self.sites.project, self.fields(), &ty) {
+                let marks = marks.iter().filter_map(|(mark, &trace)| {
+                    let mark = mark.read(at, self.fields())?;
+                    Some((ty.clone(), mark, (trace, None)))
+                });
+                found.extend(marks);
+            }
+        }
+        for (ty, all) in self.summaries_of(node).flat_map(|known| &known.given_away) {
+            for (_, mark, trail) in all.iter() {
+                let Label::Input(number) = mark.label else {
+                    continue;
+                };
+                for (own, &trace) in given.args.get(number as usize).into_iter().flatten() {
+                    if let Some(own) = own.read(mark.from, self.fields()) {
+                        let way = (trace, Some(trail.clone()));
+                        found.push((ty.clone(), own.inside(mark.at), way));
+                    }
+                }
+            }
+        }
+        // If we no longer know which field it is, that would hide the others.
+        let is_clear = |mark: &Mark| {
+            let is_input = matches!(mark.label, Label::Input(_)) && !mark.from.is_vague();
+            is_input || !mark.at.parts().is_empty()
+        };
+        for (ty, mark, way) in found.into_iter().filter(|(_, mark, _)| is_clear(mark)) {
+            let fields = self.fields();
+            let known = self.given_away.entry(ty).or_default();
+            known.put((), mark, Rc::new((id, way)), fields);
         }
     }
 
@@ -1490,11 +1608,9 @@ impl<'a> Follower<'a> {
         }
     }
 
-    fn lengths<'b>(&self, args: impl Iterator<Item = &'b Marks>) -> HashMap<TraceId, usize> {
+    fn qualities<'b>(&self, args: impl Iterator<Item = &'b Marks>) -> HashMap<TraceId, Quality> {
         let traces = args.flat_map(Marks::values);
-        traces
-            .map(|&id| (id, self.traces[id as usize].length))
-            .collect()
+        traces.map(|&id| (id, self.quality(id))).collect()
     }
 
     /// Marked data gets to a sink. `inside` is how that goes on in the function
@@ -1569,11 +1685,12 @@ impl<'a> Follower<'a> {
     /// Like [`Follower::better`], for two ways to a sink. Says whether to keep the new one.
     fn is_better_way(&mut self, new: &Reached, known: &Reached) -> bool {
         let inside = |(_, inside): &Reached| inside.as_ref().map_or(0, Trail::len);
-        let length = |way: &Reached| {
-            self.length_with(Some(way.0), None)
-                .saturating_add(inside(way))
+        let quality = |way: &Reached| {
+            let (by_field, _) = self.quality(way.0);
+            let length = self.length_with(Some(way.0), None);
+            (by_field, length.saturating_add(inside(way)))
         };
-        let is_new = is_better(length(new), length(known));
+        let is_new = is_better(quality(new), quality(known));
         let (kept, other) = if is_new { (new, known) } else { (known, new) };
         self.meet(kept.0, other.0);
         self.replace(known.0, kept.0);
@@ -1708,8 +1825,8 @@ struct CallInput<'a> {
     /// The same for closures that a rule asks for, with what it says about the closure and not
     /// only about what it gives back.
     itself: BTreeMap<usize, Marks>,
-    /// How long each trace in there is.
-    lengths: HashMap<TraceId, usize>,
+    /// How good each trace in there is.
+    qualities: HashMap<TraceId, Quality>,
     inputs: FixedInputs,
     closures: &'a [usize],
     is_unclear: bool,
@@ -1810,9 +1927,9 @@ impl<'a> CallOutput<'a> {
                     false => mark.vague(),
                 };
                 let all = holders.entry(mark).or_default();
-                let length = |trace: TraceId| given.lengths[&trace];
+                let quality = |trace: TraceId| given.qualities[&trace];
                 let first = all.first().map(|&(_, first)| first);
-                let is_first = first.is_some_and(|first| is_better(length(trace), length(first)));
+                let is_first = first.is_some_and(|first| is_better(quality(trace), quality(first)));
                 let at = if is_first { 0 } else { all.len() };
                 all.insert(at, (number, trace));
             }
@@ -1827,6 +1944,49 @@ impl<'a> CallOutput<'a> {
     fn add_result(&mut self, holders: &Holders, shown: Option<Stop>) {
         let first = holders.iter().map(|(&mark, all)| (mark, all[0].1));
         self.result.push((first.collect(), shown, None));
+    }
+
+    /// Leaves out what is in the commands of a call, for [`Site::keeps_commands`].
+    fn keep_commands(&mut self, given: &CallInput, sinks: &[usize]) {
+        let commands = sinks.iter().filter_map(|&number| given.args.get(number));
+        let kept = commands.flat_map(|marks| marks.keys().map(|mark| mark.vague()));
+        let kept: HashSet<Mark> = kept.collect();
+        for (marks, ..) in &mut self.result {
+            marks.retain(|mark, _| !kept.contains(&mark.vague()));
+        }
+    }
+
+    /// Says which marks of the result only come from the arguments in [`Site::asked`].
+    fn tell_answers(&mut self, given: &CallInput, asked: &[usize]) {
+        if asked.is_empty() {
+            return;
+        }
+        let (lent, held): (Vec<_>, Vec<_>) = given
+            .args
+            .iter()
+            .enumerate()
+            .partition(|(number, _)| asked.contains(number));
+        let traces = |args: Vec<(usize, &Marks)>| -> HashSet<TraceId> {
+            args.iter()
+                .flat_map(|(_, marks)| marks.values().copied())
+                .collect()
+        };
+        let (lent, held) = (traces(lent), traces(held));
+        for (marks, stop, inside) in std::mem::take(&mut self.result) {
+            // For your own functions, we see what they do with it.
+            let is_answer =
+                |trace: &TraceId| inside.is_none() && lent.contains(trace) && !held.contains(trace);
+            let (answers, others): (Marks, Marks) =
+                marks.into_iter().partition(|(_, trace)| is_answer(trace));
+            if !answers.is_empty() {
+                let stop = Stop {
+                    is_answer: true,
+                    ..stop.unwrap_or(given.stop)
+                };
+                self.result.push((answers, Some(stop), None));
+            }
+            self.result.push((others, stop, inside));
+        }
     }
 
     fn add_changes(&mut self, holders: &Holders, given: &CallInput, shown: Option<Stop>) {
@@ -1942,11 +2102,16 @@ impl<'a> CallOutput<'a> {
 /// first one, which often has more of what happens to the data. But a short way should not be
 /// hidden behind a very long one, which nobody looks at. In one function, what we show is
 /// mostly not more than `EASY` steps longer than the shortest way.
-fn is_better(new: usize, known: usize) -> bool {
+///
+/// A vague one comes last, because it does not lead to other fields.
+fn is_better((new_field, new): Quality, (known_field, known): Quality) -> bool {
     /// Everybody can read that many steps.
     const EASY: usize = 10;
 
-    known > EASY && new < known
+    match new_field.is_vague == known_field.is_vague {
+        true => known > EASY && new < known,
+        false => known_field.is_vague,
+    }
 }
 
 fn is_bool(ty: &Type) -> bool {
@@ -2006,9 +2171,14 @@ impl Analysis for Follower<'_> {
                     .is_some_and(|around| matches!(tree.kind(around), Kind::Closure { .. }));
                 // The variables in the pattern of a function get this from its input.
                 if is_in_closure {
-                    let is_all_of_it = matches!(tree.kind(step.node), Kind::Param { pattern, .. }
+                    let is_one = matches!(tree.kind(step.node), Kind::Param { pattern, .. }
                         if matches!(tree.kind(*pattern), Kind::Binding { .. }));
-                    self.mark_untrusted(fact, id, *var, untrusted, is_all_of_it);
+                    // With a pattern, only the value without a name has all fields.
+                    let is_all_of_it = is_one || !graph.var(*var).is_named;
+                    let is_about_fields = matches!(untrusted, Some(Untrusted::Fields(_)));
+                    if is_one || is_all_of_it == is_about_fields {
+                        self.mark_untrusted(fact, id, *var, untrusted, is_all_of_it);
+                    }
                 }
             }
             Action::Make(var, parts) => {

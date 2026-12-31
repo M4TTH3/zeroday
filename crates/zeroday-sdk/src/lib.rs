@@ -46,6 +46,7 @@ mod context;
 mod endpoint;
 mod example;
 mod failed;
+mod fate;
 mod field_values;
 mod findings;
 mod limits;

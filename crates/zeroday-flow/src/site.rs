@@ -332,6 +332,32 @@ impl<'a> Matcher<'a> {
         })
     }
 
+    /// What is in the fields of the value that a server gives for a type, as in
+    /// `depot.obtain::<App>()`.
+    pub fn given_by_type(&self, project: &Project, call: Place) -> Option<Vec<(Path, Trail)>> {
+        if self.filled.is_empty() {
+            return None;
+        }
+        let tree = &project.file(call.file).tree;
+        let Kind::MethodCall {
+            method,
+            args,
+            types,
+            ..
+        } = tree.kind(call.node)
+        else {
+            return None;
+        };
+        let is_it = args.is_empty() && library::gives_by_type(tree.text(*method));
+        match types[..] {
+            [node] if is_it => {
+                let ty = Place { node, ..call };
+                self.filled.of_input(project, &self.fields, ty)
+            }
+            _ => None,
+        }
+    }
+
     fn untrusted_by_itself(&self, project: &Project, param: Place) -> Option<Untrusted<'_>> {
         let file = project.file(param.file);
         if self.visitors.has_input(param) || self.is_picked_source(param) {
@@ -736,6 +762,10 @@ pub struct Site {
     pub kept: Vec<usize>,
     /// Whether we only know the name of the function, and not whose it is.
     pub is_unsure: bool,
+    /// The arguments that a library only uses for its answer, by number, such as the `client` in
+    /// `lib::load(&client)`. Only if a rule goes
+    /// [`through_fields`](crate::Taint::through_fields).
+    pub asked: Vec<usize>,
     /// The arguments that lose what was in them, by number, such as the `text` in
     /// `text.clear()`.
     pub emptied: Vec<usize>,
@@ -1168,6 +1198,7 @@ impl<'a> Sites<'a> {
             passed.clear();
         }
         Site {
+            asked: self.asked(node, call, &outputs),
             keeps_fields: self.graph.keeps_fields.contains(&node),
             places: self.places(node, call.args.len()),
             outputs,
@@ -1187,6 +1218,50 @@ impl<'a> Sites<'a> {
                 && !self.has_a_rare_name(node),
             borrowed,
         }
+    }
+
+    /// Whether somebody still builds something with a method, as with the `with` in
+    /// `lib::Retry::new(client).with(3).build()`.
+    fn is_built(&self, call: NodeId) -> bool {
+        /// Real chains are shorter.
+        const MAX_STEPS: usize = 50;
+
+        let tree = &self.file().tree;
+        let mut chain = std::iter::successors(Some(call), |&call| {
+            let above = tree.node(call).parent?;
+            matches!(*tree.kind(above), Kind::MethodCall { receiver, .. } if receiver == call)
+                .then_some(above)
+        });
+        let mut chain = chain.by_ref().take(MAX_STEPS);
+        foreign::is_a_builder(self.project, self.place(call))
+            || chain.any(|call| self.name(call) == "build")
+    }
+
+    /// See [`Site::asked`].
+    fn asked(&self, node: NodeId, call: &Call, outputs: &[Output]) -> Vec<usize> {
+        if !self.matcher.taint.through_fields || !outputs.contains(&Output::Guess) {
+            return Vec::new();
+        }
+        let tree = &self.file().tree;
+        let receiver = match tree.kind(node) {
+            Kind::MethodCall { receiver, .. } => Some(*receiver),
+            _ => None,
+        };
+        let is_asked = |&(_, value): &(usize, &Value)| {
+            let &Value::In(_, code, _) = value else {
+                return false;
+            };
+            let Some(ty) = self.type_of(code) else {
+                return false;
+            };
+            let is_receiver = receiver == Some(code) && !self.is_built(node);
+            let is_lent = matches!(tree.kind(code), Kind::Borrow { .. })
+                || ty.is_borrowed() == Some(true)
+                || is_receiver;
+            is_lent && library::only_answers(&ty)
+        };
+        let all = call.args.iter().enumerate().filter(is_asked);
+        all.map(|(number, _)| number).collect()
     }
 
     /// See [`PassedFunction::only_answers`].
@@ -1351,11 +1426,16 @@ impl<'a> Sites<'a> {
         places.collect()
     }
 
-    /// Whether this is `join!(load(), save())`, which gives a tuple.
+    /// Whether this is `join!(load(), save())` or the function with that name, which gives a
+    /// tuple.
     fn joins(&self, node: NodeId) -> bool {
         match *self.file().tree.kind(node) {
             Kind::Macro { path, .. } => {
                 macro_name(self.project, self.file(), path).is_some_and(library::joins)
+            }
+            Kind::Call { callee, ref args } if args.len() > 1 => {
+                let names = self.file().names.globals(callee);
+                !names.is_empty() && names.iter().all(|name| library::joins_futures(name))
             }
             _ => false,
         }
@@ -1450,12 +1530,20 @@ impl<'a> Sites<'a> {
         if library::of_result(name).is_none() || args.len() > library::most_inputs(name) {
             return false;
         }
-        // If it is in a variable, the method takes it, so nobody can read it later.
+        // A variable can be anything that has a method with this name.
         let has_a_name = matches!(
             self.file().tree.kind(*receiver),
             Kind::Path { .. } | Kind::Field { .. } | Kind::Index { .. }
         );
-        !has_a_name
+        !has_a_name || self.is_a_result(*receiver)
+    }
+
+    /// Whether a value is known to be a `Result` or an `Option`.
+    fn is_a_result(&self, value: NodeId) -> bool {
+        self.type_of(value).is_some_and(|ty| {
+            let last = ty.name.rsplit("::").next();
+            matches!(last, Some("Option" | "Result")) && !self.project.is_own(&ty.name)
+        })
     }
 
     /// The arguments that stay as they are, unless one of your own functions says that it
@@ -1707,7 +1795,8 @@ impl<'a> Sites<'a> {
             }
             own if self.is_own(node)
                 || self.has_a_rare_name(node)
-                || self.asks_for_a_type(node) =>
+                || self.asks_for_a_type(node)
+                || self.surely_goes_to_own(node) =>
             {
                 vec![Output::Own(own.to_vec())]
             }
@@ -1718,6 +1807,15 @@ impl<'a> Sites<'a> {
                 library => vec![library, Output::Own(own.to_vec())],
             },
         }
+    }
+
+    /// Whether a call surely goes to a function of the project, although the type is of a library.
+    /// An example is `inner.server()` with an own `impl Serve for Arc<Inner>`.
+    fn surely_goes_to_own(&self, node: NodeId) -> bool {
+        let calls = self.project.calls();
+        !calls
+            .sure_targets(self.project, self.place(node))
+            .is_empty()
     }
 
     /// Whether this is `request.guard::<User>()` of rocket. That gives what the `from_request` of
@@ -1910,28 +2008,13 @@ impl<'a> Sites<'a> {
                 let known = self.with_an_error(name);
                 let known = known.or_else(|| library::function(name));
                 let has_many = library::has_many_meanings(name);
-                let tree = &self.file().tree;
-                let field = tree.kind(tree.name_node(receiver)).name();
-                // The server puts something in `request.extensions`, and gets it by its type.
-                if args.is_empty()
-                    && has_many
-                    && field.is_some_and(|f| tree.text(f) == "extensions")
-                {
-                    return Output::Library(Effect::Clean);
-                }
                 let ty = self.type_of(receiver);
-                if args.is_empty()
-                    && library::leads_to_state(ty.as_ref().map(|ty| &*ty.name), name)
-                    && !self.is_own(node)
-                {
-                    return Output::Library(Effect::Clean);
+                if let Some(known) = self.known_method(node, ty.as_deref()) {
+                    return known;
                 }
                 let is_other = match ty {
                     // Also if only an index knows whose method it is.
                     _ if self.is_own(node) => has_many || known != Some(Effect::Passes),
-                    Some(ty) if library::answers(&ty.name, name) && !self.gives_back(node) => {
-                        return Output::Library(Effect::Clean);
-                    }
                     // `cache.get(name)` of any library gives what is in the cache.
                     Some(ty) if library::looks_up(name) && !self.project.is_own(&ty.name) => false,
                     Some(ty) => {
@@ -1943,25 +2026,6 @@ impl<'a> Sites<'a> {
                             || library::is_another(name, self.file(), args)
                     }
                 };
-                if self.matcher.numbers_are_clean && library::gives_a_number(name) {
-                    return Output::Library(Effect::Clean);
-                }
-                if let Some(does) = self.in_map(node) {
-                    return Output::InMap(does);
-                }
-                if let Some(does) = library::of_an_item(name, args.len())
-                    && !self.is_own(node)
-                {
-                    return Output::InMap(does);
-                }
-                if self.gets_params(args) && !self.gives_back(node) {
-                    return Output::Library(Effect::First);
-                }
-                if let Some(numbers) = library::without_its_length(name)
-                    && !self.is_own(node)
-                {
-                    return Output::Only(numbers.to_vec());
-                }
                 match name {
                     // Its path is safe, but not what the visitor put in it.
                     "into_temp_path" if self.gives_an_upload() => None,
@@ -1989,6 +2053,7 @@ impl<'a> Sites<'a> {
             {
                 None
             }
+            _ if self.joins(node) => Some(Effect::Passes),
             // The number says how much room there is, and not what is in it.
             _ if name == "with_capacity" => Some(Effect::Clean),
             _ => self.library_function(node, name),
@@ -1999,6 +2064,42 @@ impl<'a> Sites<'a> {
             None if self.matcher.taint.unknown_is_clean => Output::Library(Effect::Clean),
             None => Output::Guess,
         }
+    }
+
+    /// What comes out of a method if its name and the type of its value say so by themselves.
+    fn known_method(&self, node: NodeId, ty: Option<&Type>) -> Option<Output> {
+        let tree = &self.file().tree;
+        let Kind::MethodCall { receiver, args, .. } = tree.kind(node) else {
+            return None;
+        };
+        let name = self.name(node);
+        let is_own = self.is_own(node);
+        let field = tree.kind(tree.name_node(*receiver)).name();
+        // The server puts something in `request.extensions`, and gets it by its type.
+        let is_from_the_server = args.is_empty()
+            && library::has_many_meanings(name)
+            && field.is_some_and(|field| tree.text(field) == "extensions");
+        let is_a_state =
+            args.is_empty() && !is_own && library::leads_to_state(ty.map(|ty| &*ty.name), name);
+        let is_an_answer = !is_own
+            && ty.is_some_and(|ty| library::answers(&ty.name, name))
+            && !self.gives_back(node);
+        let is_a_number = self.matcher.numbers_are_clean && library::gives_a_number(name);
+        if is_from_the_server || is_a_state || is_an_answer || is_a_number {
+            return Some(Output::Library(Effect::Clean));
+        }
+        if !is_own && ty.is_some_and(|ty| library::only_maps_its_body(&ty.name, name)) {
+            return Some(Output::Library(Effect::Passes));
+        }
+        let of_an_item = || library::of_an_item(name, args.len()).filter(|_| !is_own);
+        if let Some(does) = self.in_map(node).or_else(of_an_item) {
+            return Some(Output::InMap(does));
+        }
+        if self.gets_params(args) && !self.gives_back(node) {
+            return Some(Output::Library(Effect::First));
+        }
+        let numbers = library::without_its_length(name).filter(|_| !is_own);
+        numbers.map(|numbers| Output::Only(numbers.to_vec()))
     }
 
     fn library_macro(&self, path: NodeId) -> Option<Effect> {
@@ -2406,11 +2507,11 @@ impl<'a> Sites<'a> {
         let place = self.place(node);
         let is_sure = match &function.called {
             // `impl Entry for ZipFile` can have a `file_name` of its own.
-            Called::Method(name) => {
+            Called::Method(_) => {
                 self.fits_by_type(node, first, function)
                     && self.own_functions(node).is_empty()
                     && !self.is_own(node)
-                    && !self.project.calls().is_added(name)
+                    && !foreign::can_be_added(self.project, place)
             }
             Called::Name(name) => {
                 let names = self.project.full_names(place);

@@ -3,8 +3,9 @@
 use std::cell::OnceCell;
 use std::collections::HashSet;
 
-use zeroday_ast::{Certainty, ExitKind, Gives, Guess, Place, Walk};
+use zeroday_ast::{Certainty, ExitKind, Guess, Place, Walk};
 
+use crate::fate::Fate;
 use crate::{Code, Exit, Kind, ProjectCx, RuleRun};
 
 impl<'a> Code<'a> {
@@ -33,10 +34,16 @@ impl<'a> Code<'a> {
     /// the code after it can go on. If a call can go to several functions, all of them have to do
     /// it.
     ///
-    /// **This is for a check, so a call does not count if nobody looks at its error**, as in
-    /// `check();`, `let _ = check();` or `check().ok();`. The code goes on there, whatever the check
-    /// said. For something that only has to run, such as `let _ = remove_file(path);`, use
+    /// **This is for something that has to go well, such as a check or a line in the audit log. So a
+    /// call does not count if nobody looks at its error**, as in `check();`, `let _ = check();`,
+    /// `check().ok();` or `spawn(check());`. The code goes on there, whatever the check said. An
+    /// `async` one also needs an `.await` or a `join!`, because it never runs without that. If you
+    /// cannot do more when it fails, as with `let _ = remove_file(path);`, use
     /// [`Code::always_tries`].
+    ///
+    /// A `false` or a `None` is no error. So with a check that gives a `bool`, a `check();` counts,
+    /// and so does an `if !check() { warn!("no"); }`. To ask whether the code goes on after a no, use
+    /// [`Code::is_allowed_by`].
     ///
     /// Names work like in [`Code::is_surely_named`]. Only a single name such as `commit` also fits
     /// every method called that. So write `crate::auth::check` for your own function, or somebody
@@ -51,7 +58,7 @@ impl<'a> Code<'a> {
 
     /// Like [`Code::always_calls`], and a call also counts if it fails and nobody looks at that, as
     /// in `let _ = remove_file(path);`, `remove_file(path).ok();` or `drop(remove_file(path))`. That
-    /// is the usual way to clean up, or to write something down.
+    /// is the usual way to clean up, as you cannot do more if it fails.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Exit, FileCx};
@@ -66,11 +73,16 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     ///
-    /// If nobody looks at the error of a helper, as in `let _ = clean_up();`, the helper has to do it
-    /// on every way, also before it ends with an error.
+    /// A helper has to do it on every way, also before it ends with an error. After
+    /// `sync(path)?; remove_file(path)`, the file is still there if the `sync` fails. Only a panic
+    /// before it does not matter.
     ///
-    /// Do not use this for a check. After `let _ = check(user);`, the code goes on for everybody. For
-    /// more than a name, use [`Always::also_if_it_fails`].
+    /// An `async` call has to run, so `let _ = tokio::fs::remove_file(path);` without an `.await` does
+    /// not count. In a `spawn(..)`, it does.
+    ///
+    /// Do not use this for a check. After `let _ = check(user);`, the code goes on for everybody. It
+    /// is also wrong for something that has to be there, such as a line in the audit log. For more
+    /// than a name, use [`Always::also_if_it_fails`].
     ///
     /// # Panics
     ///
@@ -88,7 +100,7 @@ impl<'a> Code<'a> {
         let is_it = |code: Code| {
             code.is_call()
                 && (code.has_single_name(name) || code.is_surely_named(name))
-                && (also_if_it_fails || !code.is_error_ignored())
+                && code.does_it(also_if_it_fails)
         };
         if is_it(self) {
             return true;
@@ -102,53 +114,10 @@ impl<'a> Code<'a> {
         })
     }
 
-    /// Whether the code goes on if this call gives an error, because nobody looks at that. That is
-    /// so for `check();`, `let _ = check();`, `check().ok();` and `drop(check())`.
-    fn is_error_ignored(self) -> bool {
-        let is_result = |code: Code| {
-            let ty = code.type_of()?;
-            let mut names = ty.names();
-            Some(names.any(|name| name.rsplit("::").next() == Some("Result")))
-        };
-        let mut at = self;
-        let mut is_sure = false;
-        while let Some(parent) = at.parent() {
-            match *parent.kind() {
-                Kind::Await { .. } => {}
-                Kind::MethodCall { receiver, .. } if receiver == at.place.node => {
-                    match parent.gives() {
-                        // Only a `Result` has these.
-                        Some(Gives::OtherError | Gives::InsideOr) => is_sure = true,
-                        Some(Gives::Itself) => is_sure |= is_result(at) == Some(true),
-                        _ => return false,
-                    }
-                }
-                Kind::Call { ref args, .. } if parent.name() == "drop" && args.len() == 1 => {
-                    return is_sure || is_result(at) == Some(true);
-                }
-                Kind::Block { ref body, .. } => {
-                    let is_line = body.contains(&at.place.node);
-                    return is_line && (is_sure || is_result(at) == Some(true));
-                }
-                Kind::Let { pattern, .. }
-                | Kind::Assign {
-                    target: pattern, ..
-                } => {
-                    let name = self.at(pattern);
-                    return match name.text() {
-                        "_" => is_sure || is_result(at) != Some(false),
-                        _ => {
-                            let is_unused = matches!(name.kind(), Kind::Binding { .. })
-                                && name.variable_uses().is_empty();
-                            is_unused && (is_sure || is_result(at) == Some(true))
-                        }
-                    };
-                }
-                _ => return false,
-            }
-            at = parent;
-        }
-        false
+    /// Whether this call does what somebody wants from it. For a check, somebody also has to look at
+    /// its error.
+    fn does_it(self, also_if_it_fails: bool) -> bool {
+        self.fate(false) >= least_fate(also_if_it_fails)
     }
 
     /// Whether this only goes to these functions.
@@ -157,6 +126,14 @@ impl<'a> Code<'a> {
         let mut targets = targets.iter();
         let is_one = |target: &Code| functions.contains(&target.place);
         targets.next().is_some_and(is_one) && targets.all(is_one)
+    }
+}
+
+/// What has to happen to a call so that it counts.
+fn least_fate(also_if_it_fails: bool) -> Fate {
+    match also_if_it_fails {
+        true => Fate::Ignored,
+        false => Fate::Seen,
     }
 }
 
@@ -172,7 +149,7 @@ pub struct Always<'a, 's> {
 impl<'a> ProjectCx<'a> {
     /// Finds out which functions of the project always do something that `wanted` accepts before
     /// they end well. This is [`Code::always_calls`] for more than a name, so a call does not count
-    /// if nobody looks at its error. For something that only has to run, as when you clean up, add
+    /// if nobody looks at its error. If you cannot do more when it fails, as when you clean up, add
     /// [`Always::also_if_it_fails`].
     ///
     /// ```
@@ -221,7 +198,8 @@ impl<'a> ProjectCx<'a> {
 
 impl<'a> Always<'a, '_> {
     /// Also counts a call that can fail while nobody looks at that, as in
-    /// `let _ = remove_file(path);`. This is [`Code::always_tries`] for more than a name.
+    /// `let _ = remove_file(path);`. This is [`Code::always_tries`] for more than a name. A function
+    /// then has to do it on every way, also before it ends with an error.
     ///
     /// ```
     /// use zeroday_sdk::{Findings, ProjectCx, words};
@@ -252,7 +230,7 @@ impl<'a> Always<'a, '_> {
     /// [`Code::exits_without`].
     pub fn done_by(&self, code: Code<'a>) -> bool {
         let is_it = |code: Code<'a>| {
-            (self.wanted)(code) && (self.also_if_it_fails || !code.is_error_ignored())
+            (self.wanted)(code) && (!code.is_call() || code.does_it(self.also_if_it_fails))
         };
         let find = || Doers::find(self.run, is_it, self.also_if_it_fails);
         let doers = || self.doers.get_or_init(find);
@@ -263,14 +241,12 @@ impl<'a> Always<'a, '_> {
     }
 }
 
-/// The functions of the project that always do something.
+/// The functions of the project that always do something. For a check, that is before they end
+/// well. To clean up, it is on every way, also before an error.
 #[derive(Default)]
 pub(crate) struct Doers {
-    /// Before they end well.
     functions: HashSet<Place>,
-    /// On every way, also before an error. It is empty if a call only counts when somebody looks at
-    /// its error.
-    even_before_an_error: HashSet<Place>,
+    also_if_it_fails: bool,
 }
 
 impl Doers {
@@ -279,28 +255,29 @@ impl Doers {
         wanted: impl Fn(Code<'a>) -> bool,
         also_if_it_fails: bool,
     ) -> Self {
-        let mut doers = Doers::default();
+        let mut doers = Doers {
+            also_if_it_fails,
+            ..Doers::default()
+        };
         // We already know about the functions that this one calls.
         for function in functions_leading_to(run, &wanted) {
             let is_it = |code: Code<'a>| wanted(code) || code.is_call() && doers.do_it_in(code);
             let exits = function.exits_without(is_it);
-            if exits.iter().all(Exit::is_error) {
+            let is_fine = |exit: &Exit| match also_if_it_fails {
+                true => exit.kind == ExitKind::Panic,
+                false => exit.is_error(),
+            };
+            if exits.iter().all(is_fine) {
                 doers.functions.insert(function.place);
-            }
-            if also_if_it_fails && exits.iter().all(|exit| exit.kind == ExitKind::Panic) {
-                doers.even_before_an_error.insert(function.place);
             }
         }
         doers
     }
 
-    /// Whether this call always gets to it. If nobody looks at the error, the code goes on after one
-    /// that came before it.
+    /// Whether this call always gets to it. If nobody looks at the error, or at the `None` of an
+    /// `Option`, the code goes on after one that came before it.
     fn do_it_in(&self, call: Code<'_>) -> bool {
-        call.only_goes_to(match call.is_error_ignored() {
-            true => &self.even_before_an_error,
-            false => &self.functions,
-        })
+        call.only_goes_to(&self.functions) && call.fate(true) >= least_fate(self.also_if_it_fails)
     }
 }
 

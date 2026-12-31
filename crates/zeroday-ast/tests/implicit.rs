@@ -481,3 +481,140 @@ fn a_derived_default_goes_to_the_one_of_each_field() {
         ],
     );
 }
+
+/// Only those who call `make` say what its `id` is.
+#[test]
+fn into_of_an_input_goes_to_what_the_callers_give() {
+    let own = "struct Id; struct Key; struct S; impl From<Key> for Id { fn from(key: Key) -> Self { Id } }
+        impl From<&str> for Id { fn from(text: &str) -> Self { Id } } impl TryFrom<Key> for S { type Error = Id; fn try_from(key: Key) -> Result<S, Id> { todo!() } }
+        impl TryFrom<u8> for S { type Error = Id; fn try_from(key: u8) -> Result<S, Id> { todo!() } } trait Make { fn make(id: impl Into<Id>); }";
+    let make = "fn make(id: impl Into<Id>) { let id: Id = id.into(); }";
+    let both = &["one of from 1", "one of from 2"][..];
+    for (callers, make, expected) in [
+        ("fn a(id: Id) { make(id) }", make, &[][..]),
+        ("fn a(key: Key) { make(key) }", make, &["sure from 1"]),
+        ("fn a() { make(\"a\") }", make, &["sure from 2"]),
+        (
+            "fn a(key: Key) { make(key) }",
+            "fn make<T: Into<Id>>(id: T) { let id: Id = id.into(); }",
+            &["sure from 1"],
+        ),
+        (
+            "fn a(key: Key) { make(key) }",
+            "fn make<T>(id: T) where T: Into<Id> { let id: Id = id.into(); }",
+            &["sure from 1"],
+        ),
+        (
+            "fn a(key: Key) { make(1, key) }",
+            "fn make(n: u8, id: impl TryInto<S>) { let id: S = id.try_into().unwrap(); }",
+            &["sure try_from 2"],
+        ),
+        // Nobody writes down what `id` is after it.
+        (
+            "fn a(key: Key) { make(key) }",
+            "fn make(id: impl Into<Id>) { let id = id.into(); }",
+            &["sure from 1"],
+        ),
+        (
+            "fn a(key: Key) { make(key) }",
+            "fn make<T>(id: T) where T: Clone + Into<Id> { let id = id.clone().into(); }",
+            both,
+        ),
+        (
+            "fn a(key: Key) { b(key) } fn b(id: impl Into<Id>) { let id = id.into(); make(id) }",
+            make,
+            &[],
+        ),
+        (
+            "fn a(key: Key) { make(key) }",
+            "fn make<T: Into<Id> + Into<S>>(id: T) { let id = id.into(); }",
+            &[],
+        ),
+        // Not everybody goes there.
+        (
+            "fn a(key: Key, id: Id) { make(key); make(id) }",
+            make,
+            &["one of from 1"],
+        ),
+        ("fn a(key: Key) { make(key); make(\"a\") }", make, both),
+        // Somebody passes it on, also in a circle.
+        (
+            "fn a(key: Key) { b(key) } fn b(id: impl Into<Id>) { make(id) }",
+            make,
+            &["sure from 1"],
+        ),
+        (
+            "fn a(key: Key) { make(key) } fn b(id: impl Into<Id>) { make(id) }",
+            "fn make(id: impl Into<Id>) { if x { b(id) } else { let id: Id = id.into(); } }",
+            &["sure b 4", "sure from 1"],
+        ),
+        (
+            "fn a(s: S, key: Key) { s.make(key) }",
+            "impl S { fn make(&self, id: impl Into<Id>) { let id: Id = id.into(); } }",
+            &["sure from 1"],
+        ),
+        // Nobody can say what comes in.
+        ("", make, both),
+        ("fn a() { make(lib::load()) }", make, both),
+        (
+            "fn a(keys: Vec<Key>) { keys.into_iter().map(make) }",
+            make,
+            both,
+        ),
+        ("fn a(key: Key) { make(key); lib::run(make) }", make, both),
+        (
+            "fn a(key: Key) { make(key) } macro_rules! m { ($x:expr) => { make($x) } }",
+            make,
+            both,
+        ),
+        // Other packages can call these.
+        (
+            "fn a(key: Key) { make(key) }",
+            "pub fn make(id: impl Into<Id>) { let id: Id = id.into(); }",
+            both,
+        ),
+        (
+            "fn a(key: Key) { S::make(key) }",
+            "impl Make for S { fn make(id: impl Into<Id>) { let id: Id = id.into(); } }",
+            both,
+        ),
+    ] {
+        let code = format!("{own}\n{callers}\n{make}");
+        assert_eq!(goes_to(&code), expected, "{callers} {make}");
+    }
+}
+
+/// Nobody writes `.await` for these.
+#[test]
+fn a_runtime_polls_what_it_gets() {
+    let own = "struct Task(u8); impl Future for Task { type Output = u8; fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u8> { todo!() } }
+        struct Own; impl Own { fn instrument(self, span: u8) -> u8 { 1 } }";
+    check(
+        own,
+        &[
+            (
+                "fn f() { tokio::spawn(Task(1).instrument(span())); }",
+                &["sure poll 1"],
+            ),
+            (
+                "async fn f() { Task(1).in_current_span().boxed().await }",
+                &["sure poll 1"],
+            ),
+            // It is a method like others here.
+            (
+                "async fn f(own: Own) { own.instrument(1).await }",
+                &["sure instrument 2"],
+            ),
+            (
+                "async fn f(mut task: Task) { tokio::select! { _ = &mut task => {} _ = lib::other() => {} } }",
+                &["sure poll 1"],
+            ),
+            (
+                "async fn f(task: Task) { tokio::select! { x = task, if is_open => { g(x) } else => {} } }",
+                &["sure poll 1"],
+            ),
+            // This only looks at it.
+            ("fn f(task: Task) { if let Task(1) = task {} }", &[]),
+        ],
+    );
+}

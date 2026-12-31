@@ -8,7 +8,7 @@ use crate::ty::{TUPLE, Type};
 
 mod databases;
 
-pub use databases::error_of_result;
+pub use databases::{behind_alias, from_prelude};
 
 const JSON_ERROR: &str = "serde_json::Error";
 const REQWEST_ERROR: &str = "reqwest::Error";

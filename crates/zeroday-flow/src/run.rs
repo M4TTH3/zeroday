@@ -9,7 +9,7 @@ use zeroday_ast::{Kind, NodeId, Place, Project, Targets, Tree};
 use crate::build::Setting;
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
-use crate::filled::Filled;
+use crate::filled::{self, Filled};
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
 use crate::graph::Graph;
@@ -196,6 +196,7 @@ fn fill_fields(project: &Project, matcher: &mut Matcher, is_wanted: impl Fn(&Pla
     /// How many types the data can go through, one after the other.
     const MAX_TYPES: usize = 3;
 
+    let holders = filled::holders(project, &matcher.fields);
     for _ in 0..MAX_TYPES {
         let mut sources = functions_with_a_source(project, matcher);
         sources.retain(&is_wanted);
@@ -209,6 +210,7 @@ fn fill_fields(project: &Project, matcher: &mut Matcher, is_wanted: impl Fn(&Pla
                 filled.add(project, &matcher.fields, function.place, summary);
             }
         }
+        filled.spread(&holders, &matcher.fields);
         if !matcher.filled.add_new(filled) {
             break;
         }
@@ -224,6 +226,7 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
             Kind::Param { .. } => matcher.is_source(project, place(*node)),
             Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Path { .. } => {
                 matcher.may_be_source(project, place(*node))
+                    || matcher.given_by_type(project, place(*node)).is_some()
             }
             _ => matcher.is_picked_source(place(*node)),
         };
@@ -588,7 +591,6 @@ impl<'a> Work<'a> {
         if settings.is_empty() {
             return Vec::new();
         }
-        let calls = self.project.calls();
         let mut first: BTreeMap<(&'static str, &str), Place> = BTreeMap::new();
         for Job { place, targets, .. } in &self.functions {
             let tree = &self.project.file(place.file).tree;
@@ -600,10 +602,10 @@ impl<'a> Work<'a> {
                 let Some(settings) = settings.get(name) else {
                     continue;
                 };
-                if to.is_empty() && !calls.is_added(name) {
+                let call = Place { node, ..*place };
+                if to.is_empty() && !foreign::can_be_added(self.project, call) {
                     continue;
                 }
-                let call = Place { node, ..*place };
                 for &setting in settings {
                     let first = first.entry((setting, name)).or_insert(call);
                     *first = call.min(*first);
@@ -632,6 +634,7 @@ impl<'a> Work<'a> {
             compared: &self.matcher.compared,
             may_be_source: &|call| self.matcher.may_be_source(self.project, call),
             errors: self.matcher.errors.as_ref(),
+            through_fields: self.matcher.taint.through_fields,
         };
         Graph::of(setting, &constants, *place)
     }

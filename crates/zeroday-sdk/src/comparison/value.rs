@@ -8,6 +8,9 @@ use super::changed::Variable;
 use crate::Code;
 use crate::maximums::{self, Owner, start};
 
+/// How many references to follow. Real code has one or two.
+const MAX_REFERENCES: usize = 10;
+
 /// So that strange code does not take forever.
 const MAX_PARTS: usize = 50;
 const MAX_COPIES: usize = 10;
@@ -345,13 +348,10 @@ fn looks_at_shared(function: Code) -> bool {
 /// The name of a value, and the variable or constant that it starts with. After `let b = &a.c;`, the
 /// name of `b.size` is `a.c.size`. `None` if it can be something else each time.
 fn real_name<'a>(code: Code<'a>) -> Option<(maximums::Name<'a>, Code<'a>)> {
-    /// How many references to follow. Real code has one or two.
-    const MAX: usize = 10;
-
     let mut at = code;
     let mut after = Vec::new();
     let mut others = Vec::new();
-    for _ in 0..MAX {
+    for _ in 0..MAX_REFERENCES {
         if is_another_each_time(at) {
             return None;
         }
@@ -372,8 +372,8 @@ fn real_name<'a>(code: Code<'a>) -> Option<(maximums::Name<'a>, Code<'a>)> {
     None
 }
 
-/// The `a.c` after `let b = &a.c;`, for this `b`. Not after `let b = a;`, since that can be a copy,
-/// and not if `b` can become something else.
+/// The `a.c` after `let b = &a.c;`, for this `b`. After `let b = a;`, only if `a` is a reference, as
+/// that can be a copy otherwise. Not if `b` can become something else.
 fn borrowed_by(variable: Code<'_>) -> Option<Code<'_>> {
     let mut at = variable.only_value()?;
     let mut is_borrowed = false;
@@ -398,7 +398,23 @@ fn borrowed_by(variable: Code<'_>) -> Option<Code<'_>> {
     let parts = std::iter::successors(Some(at), |code| code.towards_start());
     let mut parts = parts.map(Code::kind);
     let is_name = parts.all(|kind| matches!(kind, Kind::Field { .. } | Kind::Path { .. }));
-    (is_borrowed && is_name).then_some(at)
+    (is_name && (is_borrowed || is_reference(at))).then_some(at)
+}
+
+/// Whether a variable is a reference, as `b` after `let b = &a;`, or after `let c = &a; let b = c;`.
+fn is_reference(variable: Code) -> bool {
+    let mut at = variable;
+    for _ in 0..MAX_REFERENCES {
+        let Some(value) = at.only_value() else {
+            return false;
+        };
+        match value.kind() {
+            Kind::Borrow { .. } => return true,
+            Kind::Path { .. } => at = value,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// See [`Code::is_same_variable`].

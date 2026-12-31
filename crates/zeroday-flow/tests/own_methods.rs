@@ -238,6 +238,44 @@ fn methods_that_a_trait_adds() {
     ]);
 }
 
+/// If the call surely goes to the method of the project, that is all that it does.
+#[test]
+fn methods_that_a_trait_adds_to_an_arc() {
+    let server = |of: &str, make: &str, end: &str| {
+        format!(
+            "struct Inner {{ all: Mutex<S>, id: S }} struct Server {{ inner: {of}<Inner>, id: S }}
+             trait Serve {{ fn serve(&self) -> Server; }}
+             impl Serve for {of}<Inner> {{ fn serve(&self) -> Server {{ {make} }} }}
+             fn go(i: {of}<Inner>, s: S) {{
+                 i.all.lock().push(s); let server = i.serve(); sqlx::query(&{end}); }}
+             f {{ go(x(), p.name); }}"
+        )
+    };
+    let make = "Server { inner: self.clone(), id: x() }";
+    let tidy = |gives: &str| {
+        format!(
+            "trait Tidy {{ fn tidy(&self) -> S; }}
+             impl Tidy for String {{ fn tidy(&self) -> S {{ {gives} }} }}
+             f {{ let name: String = p.name; sqlx::query(name.tidy()); }}"
+        )
+    };
+    all_are_found(&[
+        &server("Arc", make, "server.inner.all.lock()"),
+        &server(
+            "Arc",
+            "Server { inner: x(), id: self.all.lock().clone() }",
+            "server.id",
+        ),
+        &tidy("self.clone()"),
+    ]);
+    none_are_found(&[
+        &server("Arc", make, "server.inner.id"),
+        &server("Arc", make, "server.id"),
+        &server("Box", make, "server.inner.id"),
+        &tidy("x()"),
+    ]);
+}
+
 /// Every `String` also has the methods of `str`, and a list those of `[u8]`.
 #[test]
 fn methods_that_a_trait_adds_to_text() {

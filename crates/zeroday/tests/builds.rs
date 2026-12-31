@@ -86,3 +86,18 @@ fn a_rule_can_ask_if_two_pieces_are_ever_together() {
         assert_eq!(answers(code, ask), [expected], "{code}");
     }
 }
+
+/// In the build with `lib`, `send` is the one of the library, and in the other one it is `other`.
+#[test]
+fn an_import_never_leads_to_code_of_another_build() {
+    let code = "pub mod all { #[cfg(lib)] pub use lib::*; #[cfg(not(lib))] pub use self::own::*;
+            #[cfg(not(lib))] mod own { pub fn send() {} pub fn other() {} } }
+        #[cfg(lib)] use all::send; #[cfg(not(lib))] use all::other as send;
+        pub fn f() { send(); }";
+    let ask = |cx: &ProjectCx| {
+        let calls = cx.calls("send").into_iter();
+        let targets = calls.flat_map(Code::possible_targets);
+        targets.map(|to| to.name().to_owned()).collect()
+    };
+    assert_eq!(answers(code, ask), ["other"]);
+}

@@ -1,6 +1,6 @@
 //! What some code says about its own value.
 
-use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
+use zeroday_ast::{Gives, Kind, Type, can_change_by_name, gives};
 
 use crate::Code;
 
@@ -66,8 +66,26 @@ pub(super) fn is_unsigned(value: Code) -> bool {
 /// starts again at zero. `is_wider` says that `count` gets a type with 64 bits first.
 pub(super) fn can_overflow(value: Code, is_wider: bool) -> bool {
     !is_length(value.without_casts())
+        && !was_smaller(value)
         && (has_one_of(value, &["i64", "i128", "isize", "u64", "u128", "usize"])
             || !is_wider && has_one_of(value, &["i32", "u32"]))
+}
+
+/// Whether it is the `i` of `let i = n as usize`, where `n` has a type with at most 32 bits. Then
+/// `i * 4` still fits. A number with a sign can be less than zero, and gets very large.
+fn was_smaller(value: Code) -> bool {
+    let is_wide = |ty: Type| matches!(&*ty.name, "u64" | "u128" | "usize");
+    let from = value.always_made_from().filter(|_| is_value(value));
+    let from = from.filter(|from| from.type_of().is_some_and(is_wide));
+    from.is_some_and(|from| {
+        let inner = match *from.kind() {
+            Kind::Call { ref args, .. } if args.len() == 1 && from.name() == "from" => {
+                from.at(args[0])
+            }
+            _ => from.without_casts(),
+        };
+        inner != from && has_one_of(inner, &["u8", "u16", "u32"])
+    })
 }
 
 /// Whether it is something like `names.len()`. Nobody has so much data that this gets too large.

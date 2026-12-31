@@ -235,12 +235,22 @@ fn a_loop_ends_and_shows_the_first_way() {
 
 #[test]
 fn guesses_are_listed() {
-    let code = "fn f(Query(p): Query<P>) { let q = tidy(p.name.trim()); sqlx::query(&q); }";
-    let (project, outcome) = look(&sql(), code);
-    let tree = &project.files().next().unwrap().1.tree;
-    let guesses = outcome.routes[0].stops.iter().filter_map(|stop| stop.guess);
-    let code = guesses.map(|call| tree.text(tree.node(call).span));
-    assert_eq!(code.collect::<Vec<_>>(), ["tidy(p.name.trim())"]);
+    for (value, guess) in [
+        ("tidy(p.name.trim())", "tidy(p.name.trim())"),
+        // Here it is the function that gets to another one.
+        ("Some(p.name).map(lib::tidy)", "lib::tidy"),
+        ("load(p.name).map_err(lib::tidy)", "lib::tidy"),
+    ] {
+        let code = format!(
+            "fn load(x: String) -> Result<u8, String> {{ Err(x) }}
+             fn f(Query(p): Query<P>) {{ let q = {value}; sqlx::query(&q); }}"
+        );
+        let (project, outcome) = look(&sql().through_errors(), &code);
+        let tree = &project.files().next().unwrap().1.tree;
+        let guesses = outcome.routes[0].stops.iter().filter_map(|stop| stop.guess);
+        let code = guesses.map(|call| tree.text(tree.node(call).span));
+        assert_eq!(code.collect::<Vec<_>>(), [guess], "{value}");
+    }
 }
 
 #[test]
@@ -870,19 +880,109 @@ fn a_short_name_that_is_not_trusted_is_listed() {
     assert_eq!(outcome.short_names, expected);
 }
 
-/// Your trait can also give the type of the library a method with this name.
+/// Your trait can also give a type of a library a method with this name. The one of a type that
+/// surely is another one still counts.
 #[test]
 fn a_method_that_a_trait_adds_is_not_trusted() {
     let taint = sql().cleaned_by(method("tidied"));
-    let run = "fn f(Query(p): Query<P>) { let w = std::io::BufWriter::new(p.name); sqlx::query(w.tidied()); }";
-    let own = "trait Tidy { fn tidied(&self) -> String; }
-        impl Tidy for Vec<u8> { fn tidied(&self) -> String { x() } }";
-    for (own, expected) in [("", vec![]), (own, vec![("cleaned_by", "tidied")])] {
-        let (_, outcome) = look(&taint, &format!("{own} {run}"));
+    let counts = |added: &str, value: &str| {
+        let code = format!(
+            "trait Tidy {{ fn tidied(&self) -> String; }} {added}
+            fn f(Query(p): Query<P>, mut w: lib::Writer) {{ sqlx::query({value}.tidied()); }}"
+        );
+        assert_eq!(look(&sql(), &code).1.routes.len(), 1, "{code}");
+        let (_, outcome) = look(&taint, &code);
         let not_trusted = outcome.not_trusted.iter();
         let not_trusted: Vec<_> = not_trusted.map(|(by, name, _)| (*by, &**name)).collect();
-        assert_eq!(not_trusted, expected, "{own}");
-        assert_eq!(outcome.routes.len(), expected.len(), "{own}");
+        // It is always said if it does not count.
+        let is_said = not_trusted == [("cleaned_by", "tidied")];
+        assert_eq!(is_said, !outcome.routes.is_empty(), "{code}");
+        !is_said
+    };
+    let for_type =
+        |ty: &str| format!("impl Tidy for {ty} {{ fn tidied(&self) -> String {{ raw(self) }} }}");
+    let by_macro = |ty: &str| {
+        let made = for_type("$t");
+        format!("macro_rules! tidy {{ ($t:ty) => {{ {made} }} }} tidy!({ty});")
+    };
+    let [writer, builder, put] = [
+        "std::io::BufWriter::new(p.name)",
+        // Nobody knows its type.
+        "lib::Agent::builder().quiet().name(p.name)",
+        "{ w.put(p.name); w }",
+    ];
+    for (added, value) in [
+        ("", writer),
+        (&*for_type("Vec<u8>"), writer),
+        (&for_type("lib::Package"), writer),
+        (&for_type("lib::Package"), builder),
+        (&for_type("lib::PackageBuilder"), builder),
+        (&for_type("lib::Package"), put),
+        (
+            &for_type("reqwest::Client"),
+            "reqwest::Client::builder().user_agent(p.name)",
+        ),
+        (&by_macro("lib::Package"), builder),
+        (&format!("struct Package; {}", by_macro("Package")), builder),
+        (
+            "macro_rules! kind { ($t:ident) => { struct $t; impl $t { fn tidied(&self) {} } } } kind!(Package);",
+            builder,
+        ),
+    ] {
+        assert!(counts(added, value), "should count: {added} {value}");
+    }
+    for (added, value) in [
+        (&*for_type("std::io::BufWriter<String>"), writer),
+        (&for_type("lib::AgentBuilder"), builder),
+        (&for_type("lib::agent::Builder"), builder),
+        (&for_type("lib::Agent"), builder),
+        (
+            &for_type("http::request::Builder"),
+            "hyper::Request::builder().uri(p.name)",
+        ),
+        (&for_type("lib::Package"), "change(p.name)"),
+        (&for_type("lib::Package"), "w.with(p.name)"),
+        (
+            &for_type("lib::Package"),
+            "change(lib::Agent::builder().name(p.name))",
+        ),
+        (
+            &for_type("lib::Package"),
+            "lib::Agent::builder().name(p.name).build()",
+        ),
+        (&for_type("lib::Writer"), put),
+        (&for_type("&mut lib::AgentBuilder"), builder),
+        // Another name for the same type.
+        (
+            &format!("type Made = lib::AgentBuilder; {}", for_type("Made")),
+            builder,
+        ),
+        (
+            &format!("type Out = std::io::BufWriter<String>; {}", for_type("Out")),
+            writer,
+        ),
+        (
+            &format!(
+                "mod own {{ pub use lib::AgentBuilder as Quiet; }} {}",
+                for_type("own::Quiet")
+            ),
+            builder,
+        ),
+        (
+            &format!("type Made = lib::AgentBuilder; {}", by_macro("Made")),
+            builder,
+        ),
+        (&by_macro("lib::AgentBuilder"), builder),
+        (
+            &format!("{} lib::each!(tidy);", by_macro("$other")),
+            builder,
+        ),
+        (
+            "impl<T: Display> Tidy for T { fn tidied(&self) -> String { raw(self) } }",
+            builder,
+        ),
+    ] {
+        assert!(!counts(added, value), "should not count: {added} {value}");
     }
 }
 

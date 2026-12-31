@@ -794,13 +794,18 @@ fn closures_and_blocks_have_ways_of_their_own() {
 #[test]
 fn the_check_can_be_in_a_macro_or_wait() {
     check_all(&[
-        // Nobody knows what an own macro does with it.
-        ("bool", "own!(check(&x)); a()", "a, End a()", "a, End a()"),
+        // Nobody knows what an own macro does with it. It can have a `return`.
+        (
+            "bool",
+            "own!(check(&x)); a()",
+            "?, a, End a()",
+            "?, a, End a()",
+        ),
         (
             "bool",
             "let ok = check(&x); own!(ok); if !ok { return b(); } a()",
-            "b, Return b()",
-            "a, End a()",
+            "?, b, Return b()",
+            "?, a, End a()",
         ),
         (
             "bool",
@@ -817,13 +822,14 @@ fn the_check_can_be_in_a_macro_or_wait() {
     ]);
 }
 
-/// We do not follow an answer into a branch of `select!`, so both ways are there.
+/// We do not follow an answer into a branch of `select!`, so both ways are there, and it says that it
+/// does not know.
 #[test]
 fn select_gives_too_many_ways() {
     let body = "tokio::select! { ok = check(&x) => { if ok { a() } else { b() } } _ = c() => {} }";
     for is in [false, true] {
         let found = after(is, "async bool", body);
-        assert!(found.starts_with("a, b, c, End"), "{is}: {found}");
+        assert!(found.starts_with("?, a, b, c, End"), "{is}: {found}");
     }
 }
 
@@ -1327,14 +1333,25 @@ fn many_answers_are_no_problem() {
             "if !check(&x) { n += 1; } if n > 3 { return Err(E); } ",
             100,
         ),
+        (
+            "if check(&x) { x.s.ok = true; } if !x.s.ok { return Err(E); } ",
+            100,
+        ),
+        // Each of them has too many uses to look at all of them.
+        ("all.push(check(&x)); ", count / 3),
+        ("x.s.all.push(check(&x)); ", count / 3),
+        ("OK.store(check(&x), Relaxed); ", count / 3),
+        ("tokio::spawn(must(check(&x))); ", 0),
+        ("info!(\"{}\", check(&x)); ", 0),
     ] {
         let body = body.repeat(if expected == 0 { count / 3 } else { expected });
         let code = format!(
             "fn check(x: &X) -> bool {{ x.y }} fn deny(ok: bool) -> R {{ if ok {{ Ok(()) }} else {{ Err(E) }} }}
-            fn f(x: X) -> R {{ let mut n = 0; {body} go() }}"
+            async fn must(ok: bool) {{ assert!(ok) }}
+            fn f(x: X) -> R {{ let mut n = 0; let mut all = Vec::new(); {body} go() }}"
         );
         let found = support::messages(&[("src/lib.rs", &code)], rule);
-        assert_eq!(found.len(), expected);
+        assert_eq!(found.len(), expected, "{}", &body[..40]);
     }
 }
 
@@ -1656,6 +1673,409 @@ fn it_says_if_a_variable_that_changes_has_the_answer() {
                 "bool",
                 "let mut n = 0; if !check(&x) { n += 1; if n > 3 { return Err(E); } } a()",
                 both,
+            ),
+        ],
+    );
+}
+
+/// Every program that the review of `if_it_says` found wrong. The first ones say that code is safe
+/// that is not, and nobody would hear about that.
+#[test]
+fn a_future_only_panics_where_somebody_waits() {
+    let helpers = "
+        async fn must(ok: bool) { assert!(ok) }
+        fn must_now(ok: bool) { assert!(ok) }
+        async fn deny(ok: bool) -> Result<(), E> { if ok { Ok(()) } else { Err(E) } }
+    ";
+    after_no_with(
+        helpers,
+        &[
+            (
+                "bool",
+                "must(check(&x)).await; a()",
+                "Panic must(check(&x)).await",
+            ),
+            (
+                "bool",
+                "Box::pin(must(check(&x))).await; a()",
+                "Panic Box::pin(must(check(&x))).await",
+            ),
+            (
+                "bool",
+                "must(check(&x)).boxed().await; a()",
+                "Panic must(check(&x)).boxed().await",
+            ),
+            (
+                "bool",
+                "let f = must(check(&x)); f.await; a()",
+                "Panic f.await",
+            ),
+            (
+                "bool",
+                "tokio::join!(must(check(&x)), b()); a()",
+                "b, Panic tokio::join!(must(check(&x)), b())",
+            ),
+            (
+                "bool",
+                "tokio::try_join!(must(check(&x)), b())?; a()",
+                "b, Panic tokio::try_join!(must(check(&x)), b())",
+            ),
+            (
+                "bool",
+                "rt.block_on(must(check(&x))); a()",
+                "Panic rt.block_on(must(check(&x)))",
+            ),
+            (
+                "bool",
+                "timeout(d, must(check(&x))).await; a()",
+                "?, a, End a()",
+            ),
+            (
+                "bool",
+                "let mut all = Vec::new(); all.push(must(check(&x))); join_all(all).await; a()",
+                "?, a, End a()",
+            ),
+            (
+                "bool",
+                "let f = if y { must(check(&x)) } else { must(y) }; f.await; a()",
+                "?, a, End a()",
+            ),
+            (
+                "bool",
+                "tokio::select! { _ = must(check(&x)) => {} _ = c() => {} } a()",
+                "?, c, a, End a()",
+            ),
+            // It runs later, or never.
+            ("bool", "tokio::spawn(must(check(&x))); a()", "a, End a()"),
+            ("bool", "let _ = must(check(&x)); a()", "a, End a()"),
+            ("bool", "must(check(&x)); a()", "a, End a()"),
+            ("bool", "x.tasks.push(must(check(&x))); a()", "a, End a()"),
+            (
+                "bool",
+                "let mut set = JoinSet::new(); set.spawn(must(check(&x))); a()",
+                "a, End a()",
+            ),
+            ("bool", "let f = must(check(&x)); a()", "a, End a()"),
+            // The error of the task says that it did panic.
+            (
+                "bool",
+                "tokio::spawn(must(check(&x))).await?; a()",
+                "?, a, Error tokio::spawn(must(check(&x))).await?, End a()",
+            ),
+            (
+                "bool",
+                "timeout(d, must(check(&x))).await?; a()",
+                "?, a, Error timeout(d, must(check(&x))).await?, End a()",
+            ),
+            (
+                "bool",
+                "let mut set = JoinSet::new(); set.spawn(must(check(&x))); while let Some(r) = set.join_next().await { r?; } a()",
+                "?, a, Error r?, End a()",
+            ),
+            // An error is a value, so it goes wherever the future goes.
+            (
+                "bool",
+                "deny(check(&x)).await?; a()",
+                "Error deny(check(&x)).await?",
+            ),
+            ("bool", "tokio::spawn(deny(check(&x))); a()", "a, End a()"),
+            (
+                "bool",
+                "tokio::spawn(deny(check(&x))).await??; a()",
+                "?, a, Error tokio::spawn(deny(check(&x))).await?, Error tokio::spawn(deny(check(&x))).await??, End a()",
+            ),
+            (
+                "bool",
+                "must_now(check(&x)); a()",
+                "Panic must_now(check(&x))",
+            ),
+            (
+                "bool",
+                "tokio::spawn(must_now(check(&x))); a()",
+                "Panic must_now(check(&x))",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_macro_can_ask_for_the_answer() {
+    let result = "Result<(), E>";
+    let helpers = "
+        macro_rules! deny { ($ok:expr) => { if !$ok { return Err(E); } } }
+        macro_rules! say { ($ok:expr) => { println!(\"{}\", $ok) } }
+        macro_rules! same { ($ok:expr) => { $ok } }
+    ";
+    after_no_with(
+        helpers,
+        &[
+            (
+                "async Result<(), E>",
+                "tokio::select! { r = check(&x) => r?, _ = c() => return Err(E) } a()",
+                "?, c, a, Error r?, Error Err(E), End a()",
+            ),
+            (
+                "async Result<(), E>",
+                "let r = tokio::select! { r = check(&x) => r, _ = c() => Ok(()) }; r?; a()",
+                "?, c, a, Error r?, End a()",
+            ),
+            (
+                "async Result<(), E>",
+                "tokio::select! { _ = check(&x) => b(), _ = c() => {} } a()",
+                "?, b, c, a, End a()",
+            ),
+            (
+                "async Result<(), E>",
+                "let (one, two) = tokio::join!(check(&x), b()); one?; a()",
+                "b, Error one?",
+            ),
+            (
+                "async Result<(), E>",
+                "let (one, two) = tokio::join!(check(&x), b()); a()",
+                "b, a, End a()",
+            ),
+            (
+                "async Result<(), E>",
+                "tokio::try_join!(check(&x), b())?; a()",
+                "b, Error tokio::try_join!(check(&x), b())?",
+            ),
+            (
+                "bool",
+                "deny!(check(&x)); a()",
+                "?, a, Error deny!(check(&x)), End a()",
+            ),
+            (
+                "bool",
+                "let ok = check(&x); deny!(ok); a()",
+                "?, a, Error deny!(ok), End a()",
+            ),
+            ("bool", "say!(check(&x)); a()", "a, End a()"),
+            (
+                "bool",
+                "if !same!(check(&x)) { return Err(E); } a()",
+                "?, a, Error Err(E), End a()",
+            ),
+            ("bool", "lib::refuse!(check(&x)); a()", "?, a, End a()"),
+            (
+                "bool",
+                "let ok = check(&x); info!(\"{ok}\"); tracing::warn!(ok, \"no\"); a()",
+                "a, End a()",
+            ),
+            (
+                "bool",
+                "let ok = check(&x); writeln!(out, \"{ok}\")?; a()",
+                "a, Error writeln!(out, \"{ok}\")?, End a()",
+            ),
+            (
+                result,
+                "for r in vec![check(&x)] { r?; } a()",
+                "?, a, Error r?, End a()",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_helper_can_end_with_a_macro_or_another_function() {
+    let helpers = "
+        fn deny(ok: bool) -> anyhow::Result<()> { if !ok { bail!(\"no\"); } Ok(()) }
+        fn deny_with(ok: bool) -> anyhow::Result<()> { if !ok { return Err(anyhow!(\"no\")); } Ok(()) }
+        fn ensures(ok: bool) -> anyhow::Result<()> { ensure!(ok, \"no\"); Ok(()) }
+        fn no() -> Result<(), E> { Err(E) }
+        fn deny_no(ok: bool) -> Result<(), E> { if !ok { return no(); } Ok(()) }
+        fn deny_lib(ok: bool) -> Result<(), E> { if !ok { return lib::no(); } Ok(()) }
+        fn go(ok: bool) -> Result<(), E> { let go = || if ok { Ok(()) } else { Err(E) }; go() }
+        fn go_deep(ok: bool) { go_must(ok); }
+        fn go_must(ok: bool) { assert!(ok) }
+        fn go_say(ok: bool) { go_log(ok); }
+        fn go_log(ok: bool) { println!(\"{ok}\") }
+        fn pair(ok: bool) -> (bool, u8) { (ok, 1) }
+        fn noisy(ok: bool, y: bool) -> Result<(), E> { if !ok { if y { return Err(E); } panic!(\"no\"); } Ok(()) }
+        trait Two { fn two(&self, ok: bool) -> Result<bool, E>; }
+        struct A; struct B; fn some_two() -> Box<dyn Two> { Box::new(A) }
+        impl Two for A { fn two(&self, ok: bool) -> Result<bool, E> { if ok { Err(E) } else { Ok(true) } } }
+        impl Two for B { fn two(&self, ok: bool) -> Result<bool, E> { if ok { Err(E) } else { Ok(false) } } }
+    ";
+    let both = |code: &str| format!("?, a, Error {code}, End a()");
+    after_no_with(
+        helpers,
+        &[
+            ("bool", "deny(check(&x))?; a()", "Error deny(check(&x))?"),
+            (
+                "bool",
+                "deny_with(check(&x))?; a()",
+                "Error deny_with(check(&x))?",
+            ),
+            (
+                "bool",
+                "ensures(check(&x))?; a()",
+                "Error ensures(check(&x))?",
+            ),
+            (
+                "bool",
+                "deny_no(check(&x))?; a()",
+                "Error deny_no(check(&x))?",
+            ),
+            (
+                "bool",
+                "deny_lib(check(&x))?; a()",
+                &both("deny_lib(check(&x))?"),
+            ),
+            ("bool", "go(check(&x))?; a()", &both("go(check(&x))?")),
+            ("bool", "go_deep(check(&x)); a()", "?, a, End a()"),
+            ("bool", "go_say(check(&x)); a()", "a, End a()"),
+            (
+                "bool",
+                "let (ok, n) = pair(check(&x)); if !ok { return Err(E); } a()",
+                &both("Err(E)"),
+            ),
+            // One gives an `Ok(true)` and the other one an `Ok(false)`, so there is no error.
+            ("bool", "some_two().two(check(&x))?; a()", "a, End a()"),
+            (
+                "bool",
+                "noisy(check(&x), y)?; a()",
+                "Error noisy(check(&x), y)?",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn what_changes_later_is_not_the_answer() {
+    let result = "Result<(), E>";
+    after_no_with(
+        "",
+        &[
+            (
+                result,
+                "let mut n = 0; check(&x, n)?; n += 1; a()",
+                "Error check(&x, n)?",
+            ),
+            (
+                "bool",
+                "let mut x = x; if !check(&x) { return Err(E); } x.set_name(1); if x.y { b(); } a()",
+                "Error Err(E)",
+            ),
+            (
+                "bool",
+                "let mut x = x; if !check(&x) { warn!(\"no\"); } else { x.push(1); } a()",
+                "a, End a()",
+            ),
+            (
+                "bool",
+                "let mut x = x; while check(&x) { x.push(1); } a()",
+                "a, End a()",
+            ),
+            (
+                "bool",
+                "let mut x = x; if check(&x) { x.ok = true; } if x.other { return Err(E); } a()",
+                "a, Error Err(E), End a()",
+            ),
+            (
+                "bool",
+                "let mut x = x; if check(&x) { x.ok = true; } if !x.ok { return Err(E); } a()",
+                "?, a, Error Err(E), End a()",
+            ),
+            (
+                "bool",
+                "let mut x = x; if check(&x) { x.s.ok = true; } if x.s.other { return Err(E); } a()",
+                "a, Error Err(E), End a()",
+            ),
+            (
+                "bool",
+                "let mut x = x; if check(&x) { x.s.ok = true; } if !x.s.ok { return Err(E); } a()",
+                "?, a, Error Err(E), End a()",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn an_answer_can_be_in_a_list_or_a_cell() {
+    let both = "?, a, Error Err(E), End a()";
+    after_no_with(
+        "static OK: AtomicBool = AtomicBool::new(false);",
+        &[
+            (
+                "bool",
+                "let mut all = Vec::new(); for k in x.keys() { all.push(check(k)); } if all.iter().any(|ok| !ok) { return Err(E); } a()",
+                both,
+            ),
+            (
+                "Result<(), E>",
+                "let mut all = Vec::new(); for k in x.keys() { all.push(check(k)); } for one in all { one?; } a()",
+                "?, a, Error one?, End a()",
+            ),
+            (
+                "bool",
+                "let mut m = HashMap::new(); m.insert(\"ok\", check(&x)); if !m[\"ok\"] { return Err(E); } a()",
+                both,
+            ),
+            (
+                "bool",
+                "let ok = Cell::new(false); if check(&x) { ok.set(true); } if !ok.get() { return Err(E); } a()",
+                both,
+            ),
+            (
+                "bool",
+                "let ok = Cell::new(false); ok.set(check(&x)); if !ok.get() { return Err(E); } a()",
+                both,
+            ),
+            (
+                "bool",
+                "OK.store(check(&x), Relaxed); if !OK.load(Relaxed) { return Err(E); } a()",
+                both,
+            ),
+            (
+                "bool",
+                "let mut ok = false; let mut set = || ok = true; if check(&x) { set(); } if !ok { return Err(E); } a()",
+                both,
+            ),
+            (
+                "bool",
+                "*x.ok.lock().unwrap() = check(&x); if !*x.ok.lock().unwrap() { return Err(E); } a()",
+                both,
+            ),
+            // Nobody asks for it.
+            (
+                "bool",
+                "let mut all = Vec::new(); for k in x.keys() { all.push(check(k)); } x.show(all); a()",
+                "a, End a()",
+            ),
+            (
+                "bool",
+                "x.log.push(check(&x)); if x.y { return Err(E); } a()",
+                "a, Error Err(E), End a()",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn small_things_that_keep_or_lose_the_answer() {
+    let result = "Result<bool, E>";
+    after_no_with(
+        "",
+        &[
+            (
+                result,
+                "check(&x).and(Ok(1))?; a()",
+                "a, Error check(&x).and(Ok(1))?, End a()",
+            ),
+            (
+                "bool",
+                "let n = check(&x) as u8; if n == 0 { return Err(E); } a()",
+                "?, a, Error Err(E), End a()",
+            ),
+            (
+                "bool",
+                "match x.db.save(check(&x)) { Err(e) => return Err(E), Ok(_) => {} } a()",
+                "a, Error Err(E), End a()",
+            ),
+            (
+                "bool",
+                "lib::wrap(check(&x)).unwrap(); a()",
+                "?, a, End a()",
             ),
         ],
     );

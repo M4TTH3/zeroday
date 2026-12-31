@@ -98,6 +98,10 @@ fn answers_of_axum() {
                 &["409 no", "200|404"],
             ),
             (
+                "tokio::select! { _ = x.load() => StatusCode::NOT_FOUND, _ = x.stop() => StatusCode::OK }",
+                &["404 no", "200"],
+            ),
+            (
                 "match x { A => StatusCode::NOT_FOUND, B => StatusCode::OK }",
                 &["404 no", "200"],
             ),

@@ -52,6 +52,8 @@ pub struct Setting<'a> {
     /// See [`Matcher::errors`](crate::site::Matcher::errors). `None` if the rule does not follow
     /// errors.
     pub errors: Option<&'a HashSet<Place>>,
+    /// See [`Taint::through_fields`](crate::Taint::through_fields).
+    pub through_fields: bool,
 }
 
 impl Graph {
@@ -848,9 +850,6 @@ impl<'a> Builder<'a> {
         let is_input = self.notes[var.0 as usize].belongs_to_caller;
         let note = self.note(var);
         let is_direct = is_borrowed || is_input || note.is_mutable || note.is_shared;
-        // In `fn add(&self, name: String)`, a `self.names.insert(name)` changes a `DashSet`.
-        let is_seen = self.vars[var.0 as usize].is_seen_by_caller;
-        let is_direct = is_direct || is_seen && self.is_shared_itself(node);
         let first = Link {
             part,
             is_an_item: self.is_an_item(node),
@@ -934,15 +933,27 @@ impl<'a> Builder<'a> {
         self.about.shared_types.has(self.project, place)
     }
 
-    /// Whether a value is something like a `RefCell` or a `DashMap`, and does not only have one in
-    /// it.
-    fn is_shared_itself(&self, value: NodeId) -> bool {
+    /// Whether a call writes into something like a `RefCell` or a `DashMap`, as in
+    /// `self.names.insert(name)` and `self.names.entry(id).or_insert(name)`. That needs no `mut`.
+    fn writes_into_a_shared_one(&self, call: NodeId) -> bool {
+        let mut value = call;
+        let mut can_write = false;
+        while let Kind::MethodCall { receiver, .. } = self.tree.kind(value)
+            && let Some(name) = self.name_of(value)
+            && (value == call || library::gives_a_part(name) || library::keeps_the_parts(name))
+        {
+            can_write |= library::gives_a_part(name) || library::puts_into_a_shared_one(name);
+            value = *receiver;
+        }
+        if !can_write {
+            return false;
+        }
         let ty = self.project.type_of(self.place(value));
-        ty.is_some_and(|ty| {
-            let last = |ty: &Type| library::is_shared(ty.name.rsplit("::").next().unwrap_or(""));
-            ty.with_target()
-                .any(|ty| !self.project.is_own(&ty.name) && last(ty))
-        })
+        let is_one = |ty: &Type| {
+            let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
+            library::holds_and_shares(last) && !self.project.is_own(&ty.name)
+        };
+        ty.is_some_and(|ty| ty.with_target().any(is_one))
     }
 
     /// Whether the caller can see what a function does to this input. That is so
@@ -2241,7 +2252,8 @@ impl<'a> Builder<'a> {
         let mut shared = Vec::new();
         for (number, (&arg, &value)) in open.args.iter().zip(&open.values).enumerate() {
             let is_receiver = open.has_receiver && number == 0;
-            let is_borrowed = self.is_borrowed(arg);
+            let is_borrowed =
+                self.is_borrowed(arg) || is_receiver && self.writes_into_a_shared_one(open.node);
             let can_change = is_receiver || is_borrowed || is_open || self.is_reference(value);
             let known = changes.len();
             if can_change {
@@ -2414,11 +2426,19 @@ impl<'a> Builder<'a> {
         self.go(after, None);
         self.current = head;
         for (number, &param) in params.iter().enumerate() {
-            let Kind::Param { pattern, .. } = *self.tree.kind(param) else {
+            let Kind::Param { pattern, ty, .. } = *self.tree.kind(param) else {
                 continue;
             };
-            let value = input(param, number).unwrap_or(FIXED);
+            let mut value = input(param, number).unwrap_or(FIXED);
             let first = self.steps.len();
+            let is_pattern = !matches!(self.tree.kind(pattern), Kind::Binding { .. });
+            if self.about.through_fields && is_pattern && ty.is_some() {
+                // Its type says what is in the fields, and `end` in `|Head { end, .. }: Head|`
+                // is only one of those.
+                let given = self.new_value();
+                self.set(param, given, vec![value]);
+                value = Value::In(given, param, Path::WHOLE);
+            }
             self.bind(param, pattern, value);
             if let Some((call, argument)) = by {
                 let handed = Handed {
@@ -3506,6 +3526,7 @@ mod tests {
             fields: &fields,
             shared_types: &SharedTypes::default(),
             errors: None,
+            through_fields: false,
             picked: &HashMap::new(),
             compared: &HashSet::new(),
             may_be_source: &|_| false,

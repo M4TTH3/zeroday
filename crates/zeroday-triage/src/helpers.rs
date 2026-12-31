@@ -751,9 +751,18 @@ mod tests {
     /// Nobody can add a method of your own `Job` to a type of others.
     #[test]
     fn methods_that_the_project_adds_to_a_type_of_others() {
-        let code = "trait Send { fn go(&self); } impl Send for Vec<Job> { fn go(&self) {} } struct Job; impl Job { fn go(&self) {} }
-            fn f() { let c = reqwest::Client::builder(); c.go(); }";
-        assert_eq!(names(code), ["1 go"]);
+        let with = |ty: &str, value: &str| {
+            format!(
+                "trait Send {{ fn go(&self); }} impl Send for {ty} {{ fn go(&self) {{}} }} struct Job; impl Job {{ fn go(&self) {{}} }}
+                fn f() {{ let c = {value}; c.go(); }}"
+            )
+        };
+        let builder = "reqwest::Client::builder()";
+        assert_eq!(names(&with("reqwest::ClientBuilder", builder)), ["1 go"]);
+        let all = with("T", builder).replace("impl Send", "impl<T: Clone> Send");
+        assert_eq!(names(&all), ["1 go"]);
+        // A builder is no `Vec`, so this is a method of the library.
+        assert!(names(&with("Vec<Job>", builder)).is_empty());
     }
 
     #[test]
