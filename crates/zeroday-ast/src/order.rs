@@ -24,10 +24,10 @@ pub struct Order {
     /// meet.
     pub(crate) nodes: Vec<Option<NodeId>>,
     /// The points of each piece of code, sorted by code.
-    points: Vec<(NodeId, u32)>,
+    pub(crate) points: Vec<(NodeId, u32)>,
     pub(crate) next: Arrows,
     pub(crate) before: Arrows,
-    exits: Vec<(u32, NodeId, ExitKind)>,
+    pub(crate) exits: Vec<(u32, NodeId, ExitKind)>,
     /// Sorted by point.
     answers: Vec<Answered>,
     /// Which of these answers each question has, sorted by question.
@@ -301,6 +301,14 @@ impl Order {
     fn answer_at(&self, point: u32) -> Option<Answer> {
         let index = self.answers.binary_search_by_key(&point, |one| one.point);
         index.ok().map(|index| self.answers[index].answer)
+    }
+
+    /// Every answer that belongs to a point, and whether its parts do not say it already.
+    pub(crate) fn answers_at(&self, point: u32) -> impl Iterator<Item = (Answer, bool)> {
+        let first = self.answers.partition_point(|one| one.point < point);
+        let own = self.answers[first..].iter();
+        let own = own.take_while(move |one| one.point == point);
+        own.map(|one| (one.answer, one.is_new))
     }
 
     /// All ways that lead to some code. They go back until `stop` says so. `None` if nothing

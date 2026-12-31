@@ -671,6 +671,33 @@ impl Fields {
         self.siblings.len() as u32 - 1
     }
 
+    /// The names of all fields, by their number.
+    pub fn names_by_number(&self) -> Vec<&str> {
+        let mut names = vec![""; self.names.len()];
+        for (name, &number) in &self.names {
+            names[number as usize] = name;
+        }
+        names
+    }
+
+    /// A path as text, such as `.user.name`, with how many names each part has next to it.
+    /// `names` is from [`Fields::names_by_number`].
+    pub fn text(&self, path: Path, names: &[&str]) -> String {
+        let mut text = String::new();
+        for part in path.parts() {
+            let Known { name, siblings } = self.parts[part.0 as usize];
+            let siblings = self.siblings.get(siblings as usize).map_or(0, HashSet::len);
+            text += &format!(".{}/{siblings}", names[name as usize]);
+        }
+        for (is_so, what) in [(path.is_vague, " vague"), (path.is_answer, " answer")] {
+            text += if is_so { what } else { "" };
+        }
+        if path.without != 0 {
+            text += &format!(" without {}", path.without);
+        }
+        text
+    }
+
     /// The part with a name, in a value of any type.
     pub fn part(&self, name: &str) -> Path {
         match self.names.get(name) {
@@ -1084,6 +1111,17 @@ mod tests {
         assert_eq!(long.first(1), path(&["a"]).then(Path::VAGUE));
         assert!(fields.is_in(long, path(&["a", "b"]).then(Path::VAGUE)));
         assert!(!fields.is_in(path(&["a", "b"]), path(&["a"])));
+    }
+
+    #[test]
+    fn a_path_can_be_shown() {
+        let fields = fields("struct A { a: B, b: B }");
+        let names = fields.names_by_number();
+        let show = |path: Path| fields.text(path, &names);
+        let path = fields.part("a").then(fields.part("b"));
+        assert_eq!(show(path), ".a/2.b/2");
+        assert_eq!(show(path.then(Path::VAGUE)), ".a/2.b/2 vague");
+        assert_eq!(show(Path::WHOLE), "");
     }
 
     #[test]

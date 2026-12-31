@@ -1128,3 +1128,36 @@ fn the_last_changes_before_some_code() {
     assert_eq!(last_before_a(&many(64)).split(' ').count(), 64);
     assert_eq!(last_before_a(&many(65)), "too many");
 }
+
+/// Two versions of zeroday understand a function in the same way if they give the same text.
+#[test]
+fn an_order_can_be_shown() {
+    let show = |body: &str| {
+        let code = format!("fn f(a: bool) {{ {body} }}");
+        let tree = zeroday_rust::read(code);
+        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let (file, tree) = project
+            .files()
+            .next()
+            .map(|(id, file)| (id, &file.tree))
+            .unwrap();
+        let is_root = |&node: &NodeId| Order::is_root(tree.kind(node));
+        let node = tree.nodes().find(is_root).unwrap();
+        Order::of(&project, Place { file, node }).text(tree)
+    };
+    // Each answer says what it leads to, and each end where it is.
+    let text = show("if a { b()? } else { c() }");
+    let expected = [
+        "start 1@0..44 Function `fn f(a: bool) { if a { b()? } ` -> 1@5..6 Binding `a`",
+        "[1@19..20 Path `a` is true, no error false, new true] -> 1@23..26 Call `b()`",
+        "[1@19..20 Path `a` is false, no error false, new true] -> 1@37..40 Call `c()`",
+        "`b()?` [ends Error at 1@23..27 OrReturn `b()?`] -> ",
+        "[ends End at 1@37..40 Call `c()`] -> 1@35..42 Block `{ c() }`",
+    ];
+    for expected in expected {
+        assert!(text.contains(expected), "{expected} in\n{text}");
+    }
+    // The point between a list and its loop has no code.
+    assert!(show("for x in c() {}").contains("Call `c()` -> 1@"));
+    assert_ne!(show("b(); c()"), show("c(); b()"));
+}

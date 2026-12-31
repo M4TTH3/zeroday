@@ -40,6 +40,7 @@ mod git;
 mod group;
 mod ignore;
 mod index;
+mod inner;
 mod issue;
 mod load;
 mod outline;

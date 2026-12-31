@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use crate::compare::{Commits, scan_since};
 use crate::files::{self, Folder};
 use crate::git::{self, Commit};
 use crate::group::groups;
+use crate::inner::inner;
 use crate::issue::Issue;
 use crate::outline::outline;
 use crate::output::OutputFolder;
@@ -129,6 +130,18 @@ enum Command {
         #[arg(default_value = ".")]
         folder: PathBuf,
     },
+    /// Write down how zeroday understands each function, to compare two versions of zeroday.
+    ///
+    /// `bench/same.sh` uses it. The text can change at any time.
+    #[command(hide = true)]
+    Inner {
+        /// The folder to read.
+        folder: PathBuf,
+        /// Write down everything about the function or finding on this line, such as
+        /// src/main.rs:12. Without it, there is only a short code for each text.
+        #[arg(long, value_name = "PLACE")]
+        at: Option<String>,
+    },
     /// Show how zeroday reads some code, to see what a rule has to look for.
     Outline {
         /// Code such as 'text[..200]', a file, or a line of it such as src/main.rs:12.
@@ -215,6 +228,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             after,
             folder,
         } => check_rule(find_rule(rules, &rule)?, &open(&folder)?, &before, &after),
+        Command::Inner { folder, at } => print_inner(&rules, &open(&folder)?, at.as_deref()),
         Command::Outline { code } => print_outline(&code),
     });
     result.map_or_else(
@@ -306,6 +320,20 @@ fn print_outline(code: &str) -> Result<u8> {
         // It can be long, so nobody may be reading all of it.
         let _ = writeln!(io::stdout(), "{}", one_line(&line));
     }
+    Ok(0)
+}
+
+fn print_inner(rules: &[Rule], root: &Path, at: Option<&str>) -> Result<u8> {
+    let source = Folder {
+        root,
+        found: files::find(root)?,
+    };
+    let lines = engine::with_big_stacks(|| inner(&source, rules, at))?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    for line in lines {
+        writeln!(out, "{}", printable(&line))?;
+    }
+    out.flush()?;
     Ok(0)
 }
 

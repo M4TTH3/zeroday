@@ -1,4 +1,4 @@
-# Shared by get.sh and run.sh.
+# Shared by get.sh, run.sh and same.sh.
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 dir=${BENCH_DIR:-$HOME/.cache/zeroday-bench}
 mkdir -p "$dir"/{repos,tools,semgrep-rules,home,db,out}

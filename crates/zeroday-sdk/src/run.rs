@@ -53,6 +53,8 @@ pub struct Notes {
     pub files_left_out: usize,
     /// Whether its settings leave out every file it could look at.
     pub covers_nothing: bool,
+    /// What [`Options::inner`] asks for, with the path and line of each function.
+    pub inner: Vec<(String, usize, String)>,
 }
 
 impl<'a> RuleRun<'a> {

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use anyhow::{Result, bail};
 use zeroday_sdk::{Example, Finding, Limits, Plugin, Trust};
+use zeroday_triage::Case;
 
 /// A rule and its settings, which are read once.
 pub struct Rule<'a> {
@@ -62,6 +63,20 @@ impl<'a> Rule<'a> {
     /// Whether it is about a file.
     pub fn covers(&self, path: &str) -> bool {
         self.is_everywhere || self.plugin.covers(path)
+    }
+
+    /// What the AI model needs to decide about a finding. With `trust_all`, it may dismiss it even
+    /// if the rule is on trial.
+    pub fn case<'f>(&self, finding: &'f Finding, trust_all: bool) -> Case<'f> {
+        Case {
+            finding,
+            limits: self.limits,
+            trust: match trust_all {
+                true => Trust::Trusted,
+                false => self.trust_for(finding),
+            },
+            is_example: false,
+        }
     }
 
     /// Its examples of real bugs.

@@ -17,7 +17,8 @@
 //! 5. `run` does this for all functions, starting with those that call no
 //!    others.
 //! 6. `ways` picks the shortest ones, and `route` puts the steps together for the
-//!    report.
+//!    report. `inner_text` writes down what was found out on the way, to compare two
+//!    versions of zeroday.
 //!
 //! For rules about a web server, `endpoints` finds each function that answers requests, with
 //! its address and what is around it. `handlers` knows which code is given to a server, and
@@ -44,6 +45,7 @@ mod foreign;
 mod functions;
 mod graph;
 mod handlers;
+mod inner_text;
 mod lent;
 mod letters;
 mod library;

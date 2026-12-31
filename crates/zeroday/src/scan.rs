@@ -322,15 +322,8 @@ impl Found<'_, '_> {
         let mut problems = problems.clone();
         let lines = project.files().map(|(_, file)| file.tree.source().lines());
         let findings = &outcome.findings;
-        let cases = findings.iter().map(|(number, finding)| Case {
-            finding,
-            limits: rules[*number].limits,
-            trust: match options.trust_all {
-                true => Trust::Trusted,
-                false => rules[*number].trust_for(finding),
-            },
-            is_example: false,
-        });
+        let cases = findings.iter();
+        let cases = cases.map(|(number, finding)| rules[*number].case(finding, options.trust_all));
         let cases: Vec<Case> = cases.collect();
         let triaged = match &options.triage {
             Some(triage) => triage.run(&sources, &cases),

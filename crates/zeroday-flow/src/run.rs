@@ -4,15 +4,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Kind, NodeId, Place, Project, Targets, Tree};
+use zeroday_ast::{Inner, Kind, NodeId, Place, Project, Targets, Tree};
 
 use crate::build::{Given, Setting, given_back};
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
 use crate::filled::{self, Filled};
-use crate::follow::{Hits, Summary, follow};
+use crate::follow::{Hits, Summary, arriving, follow};
 use crate::foreign;
 use crate::graph::Graph;
+use crate::inner_text::Writer;
 use crate::library;
 use crate::marks::Label;
 use crate::picked;
@@ -48,6 +49,8 @@ pub struct Outcome {
     /// Code in `trusted_check` that is no check, such as `n > 0`. It makes nothing safe. Each with
     /// its setting, and what the rule calls it.
     pub no_checks: Vec<(&'static str, String, Vec<Place>)>,
+    /// What [`Options::inner`] asks for, by function.
+    pub inner: Vec<(Place, String)>,
 }
 
 /// How many different sets of `true` and `false` a function is read for. If
@@ -77,6 +80,8 @@ pub struct Options {
     pub every_way: bool,
     /// How long a route can be. The middle of a longer one is left out.
     pub max_steps: usize,
+    /// What to write down about each function, to compare two versions of zeroday.
+    pub inner: Inner,
 }
 
 impl Default for Options {
@@ -86,6 +91,7 @@ impl Default for Options {
             with_tests: false,
             every_way: false,
             max_steps: 50,
+            inner: Inner::Nothing,
         }
     }
 }
@@ -128,6 +134,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     let mut work = Work::new(project, &matcher, &sources, Some(&ends), is_wanted);
     let mut ways = Ways::new(options.every_way, MAX_ROUTES);
     outcome.not_trusted = work.not_trusted();
+    work.wanted = options.inner;
     work.read_all(&mut ways, &HashSet::new());
     let mut ways = ways.sorted();
     outcome.is_cut = ways.len() > MAX_ROUTES;
@@ -135,6 +142,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     outcome.skipped = work.skipped;
     outcome.skipped.sort();
     outcome.common_names = work.common_names;
+    outcome.inner = work.inner;
     let routes = ways.par_iter().map(|way| Route {
         more_ways: way.more,
         is_extra: way.is_extra,
@@ -442,6 +450,9 @@ struct Work<'a> {
     /// See [`Outcome`].
     skipped: Vec<Place>,
     common_names: BTreeSet<String>,
+    /// See [`Options::inner`].
+    wanted: Inner,
+    inner: Vec<(Place, String)>,
 }
 
 /// What we know about one function.
@@ -450,6 +461,16 @@ struct Known {
     /// For each set of known inputs.
     summaries: BTreeMap<FixedInputs, Summary>,
     hits: Hits,
+}
+
+/// The summary of a function for some known inputs. If nobody looked at it with these, the one that
+/// knows nothing about them is also right.
+fn summary_for<'a>(
+    summaries: &'a BTreeMap<FixedInputs, Summary>,
+    inputs: &FixedInputs,
+) -> Option<&'a Summary> {
+    let found = summaries.get(inputs);
+    found.or_else(|| summaries.get(&FixedInputs::new()))
 }
 
 impl Known {
@@ -599,6 +620,8 @@ impl<'a> Work<'a> {
             summaries: vec![BTreeMap::new(); count],
             skipped: Vec::new(),
             common_names,
+            wanted: Inner::Nothing,
+            inner: Vec::new(),
         }
     }
 
@@ -766,6 +789,7 @@ impl<'a> Work<'a> {
                     self.summaries[number] = read.summaries;
                     read.hits.into_values().for_each(|trail| ways.add(trail));
                 }
+                self.write_inner(groups);
             }
             for function in std::mem::take(&mut not_needed[number]) {
                 if !kept.contains(&self.functions[function].place) {
@@ -773,6 +797,40 @@ impl<'a> Work<'a> {
                 }
             }
         }
+    }
+
+    /// Writes down what is known about functions that were just read, if somebody asked. This reads
+    /// them again, so that nothing is slower if nobody did.
+    fn write_inner(&mut self, groups: &[Vec<usize>]) {
+        if self.wanted == Inner::Nothing {
+            return;
+        }
+        let function = |number: usize| self.functions[number].place;
+        let writer = Writer::new(self.project, &self.matcher.fields, &function);
+        let numbers: Vec<usize> = groups.iter().flatten().copied().collect();
+        let inner = numbers.into_par_iter().filter_map(|number| {
+            let place = function(number);
+            let text = || self.inner_of(number, &writer);
+            Some((place, self.wanted.of(self.project, place, text)?))
+        });
+        let inner: Vec<(Place, String)> = inner.collect();
+        self.inner.extend(inner);
+    }
+
+    fn inner_of(&self, number: usize, writer: &Writer) -> String {
+        let Some(graph) = self.graph(number) else {
+            return "too long".to_owned();
+        };
+        let sites = self.sites(number, &graph);
+        let lookup =
+            |number: usize, inputs: &FixedInputs| summary_for(&self.summaries[number], inputs);
+        let mut text = writer.calls(&sites);
+        for (inputs, summary) in &self.summaries[number] {
+            text += &format!("\nfor {inputs:?}\n{}", writer.summary(summary));
+            let arriving = arriving(&sites, inputs, &lookup);
+            text += &writer.arriving(sites.file_id, &arriving);
+        }
+        text
     }
 
     /// For each level, the functions that nobody calls after it.
@@ -868,13 +926,12 @@ impl<'a> Work<'a> {
         known: &[Known],
         lookups: &AtomicUsize,
     ) -> Known {
-        let nothing = FixedInputs::new();
         let lookup = |number: usize, inputs: &FixedInputs| {
             let summaries = match members.get(&number) {
                 Some(&index) => &known[index].summaries,
                 None => &self.summaries[number],
             };
-            let found = summaries.get(inputs).or_else(|| summaries.get(&nothing));
+            let found = summary_for(summaries, inputs);
             lookups.fetch_add(found.map_or(0, Summary::len), Ordering::Relaxed);
             found
         };

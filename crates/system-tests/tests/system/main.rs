@@ -13,6 +13,7 @@ mod hostile;
 mod ids;
 mod ignore;
 mod index;
+mod inner;
 mod outline;
 mod output;
 mod questions;

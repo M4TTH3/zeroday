@@ -19,7 +19,7 @@ This also scans zeroday with its own rules. If a decision in `zeroday/src/main.r
 | `crates/zeroday` | The program: finds files, runs rules, writes results |
 | `crates/system-tests` | Runs the whole program on small repos, with a fake AI model |
 | `zeroday` | What we decided about our own code, as rules |
-| `bench` | Compares zeroday with other tools on real bugs |
+| `bench` | Compares zeroday with other tools on real bugs, and two versions of zeroday with each other |
 | `template` | What people copy to write their own rules |
 | `action.yml`, `action` | The GitHub Action |
 
@@ -50,6 +50,10 @@ RULES=jev-unwrap,jev-sql,jev-secret,jev-shell,jev-path cargo run -p system-tests
 
 # The questions of the built in rules. This needs a key too.
 cargo run -p zeroday -- check-questions
+
+# You changed how zeroday reads code, but no result should change. This compares a copy of
+# the program from before your change with the new one, on 77 projects. See bench/README.md.
+bench/same.sh old/zeroday target/release/zeroday
 
 # How long following data takes. Use a large project, and also try
 # busy-fast and busy-precise. They follow far more than usual.

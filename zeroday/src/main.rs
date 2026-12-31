@@ -37,7 +37,7 @@ fn main() -> std::process::ExitCode {
         .in_files("crates/zeroday/src/rules"),
         Decision::new(
             "scan-in-order",
-            "a module may only use those after it: cli, settings, fix, check, questions, outline, output, sarif, compare, sample, scan, group, ignore, issue, engine, load, crash, packages, index, files, git, source, problem, rule, seen",
+            "a module may only use those after it: cli, settings, fix, check, questions, outline, inner, output, sarif, compare, sample, scan, group, ignore, issue, engine, load, crash, packages, index, files, git, source, problem, rule, seen",
         )
         .layers([
             "crate::cli",
@@ -46,6 +46,7 @@ fn main() -> std::process::ExitCode {
             "crate::check",
             "crate::questions",
             "crate::outline",
+            "crate::inner",
             "crate::output",
             "crate::sarif",
             "crate::compare",
@@ -69,10 +70,11 @@ fn main() -> std::process::ExitCode {
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, picked, follow, constants, site, outgoing, behind, endpoints, outside, routers, chains, visitors, handlers, warp, addresses, own_routes, pattern, build, values, fixed, shown, walk, letters, ways, route, origins, taint, marks, graph, fields, functions, shared, foreign, library",
+            "a module may only use those after it: run, inner_text, picked, follow, constants, site, outgoing, behind, endpoints, outside, routers, chains, visitors, handlers, warp, addresses, own_routes, pattern, build, values, fixed, shown, walk, letters, ways, route, origins, taint, marks, graph, fields, functions, shared, foreign, library",
         )
         .layers([
             "zeroday_flow::run",
+            "zeroday_flow::inner_text",
             "zeroday_flow::picked",
             "zeroday_flow::follow",
             "zeroday_flow::constants",

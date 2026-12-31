@@ -338,6 +338,10 @@ impl<'a> ProjectCx<'a> {
                 let place = format!("{}:{}", first.file(), first.line());
                 (setting.to_owned(), value, place)
             });
+        let inner = outcome.inner.into_iter().map(|(place, text)| {
+            let function = Code::new(self.run, place);
+            (function.file().to_owned(), function.line(), text)
+        });
         let not_trusted = outcome.not_trusted.into_iter();
         let not_trusted: Vec<_> = not_trusted
             .map(|(setting, name, place)| {
@@ -360,6 +364,7 @@ impl<'a> ProjectCx<'a> {
                 .short_names
                 .extend(outcome.short_names.iter().map(owned));
             notes.too_long.extend(too_long);
+            notes.inner.extend(inner);
             notes.common_names.extend(outcome.common_names);
             notes.is_cut |= outcome.is_cut;
             let left_out = outcome.routes.iter().map(|route| route.more_ways);

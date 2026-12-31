@@ -265,28 +265,7 @@ pub fn follow<'a>(
     lookup: &'a Lookup<'a>,
 ) -> Option<(Summary, Hits)> {
     let graph = sites.graph;
-    let mut follower = Follower {
-        sites,
-        graph,
-        calls: sites.all(),
-        inputs,
-        lookup,
-        traces: Vec::new(),
-        first: HashMap::new(),
-        handed: HashMap::new(),
-        needed: sites.needed(),
-        harmless: HashMap::new(),
-        hits: BTreeMap::new(),
-        seen: HashMap::new(),
-        sinks: Marked::default(),
-        given: Marked::default(),
-        given_away: BTreeMap::new(),
-        can_be_called: sites.inputs_to_call(),
-        kept: BTreeSet::new(),
-        steps_of_calls: steps_of_calls(graph),
-        is_cut: false,
-        is_full: false,
-    };
+    let mut follower = Follower::new(sites, inputs, lookup);
     let known = walk(graph, &mut follower)?;
     let fields = &sites.matcher.fields;
     let mut summary = Summary {
@@ -345,6 +324,55 @@ pub fn follow<'a>(
     Some((summary, hits))
 }
 
+/// What is known about a value that goes into a call.
+#[derive(Debug, Default)]
+pub struct Arriving {
+    pub marks: BTreeSet<Mark>,
+    /// Whether it passed a check, every time.
+    pub is_safe: bool,
+    /// Whether it is `true` or `false`, if it is the same every time.
+    pub constant: Option<bool>,
+}
+
+/// What goes into each call, by the number of the argument. Code that runs in several places,
+/// such as a closure, has all of it together.
+pub fn arriving<'a>(
+    sites: &'a Sites<'a>,
+    inputs: &'a FixedInputs,
+    lookup: &'a Lookup<'a>,
+) -> BTreeMap<(NodeId, usize), Arriving> {
+    let graph = sites.graph;
+    let mut follower = Follower::new(sites, inputs, lookup);
+    let facts = walk(graph, &mut follower).unwrap_or_default();
+    let mut all: BTreeMap<(NodeId, usize), Arriving> = BTreeMap::new();
+    for (block, fact) in graph.blocks.iter().zip(facts) {
+        let Some(mut fact) = fact else {
+            continue;
+        };
+        for &id in &block.steps {
+            let step = graph.step(id);
+            if let Action::Call(call) = &step.action {
+                let constants = fact.known.inputs(sites, call);
+                for (number, &arg) in call.args.iter().enumerate() {
+                    let marks = follower.read(&fact, arg, false);
+                    let is_safe = follower.is_safe(&fact, arg);
+                    let constant = constants.get(number).copied().flatten();
+                    let entry = all.entry((step.node, number)).or_insert(Arriving {
+                        marks: BTreeSet::new(),
+                        is_safe,
+                        constant,
+                    });
+                    entry.marks.extend(marks.into_keys());
+                    entry.is_safe &= is_safe;
+                    entry.constant = entry.constant.filter(|_| entry.constant == constant);
+                }
+            }
+            follower.step(&mut fact, id);
+        }
+    }
+    all
+}
+
 /// See [`Summary::checks`]. `known` is what is known at the start of each block.
 fn checks(graph: &Graph, known: &[Option<Fact>]) -> Checks {
     /// Who calls this has all of them too. So if each function asks two others, there are
@@ -390,6 +418,32 @@ fn steps_of_calls(graph: &Graph) -> HashMap<NodeId, Option<StepId>> {
 }
 
 impl<'a> Follower<'a> {
+    fn new(sites: &'a Sites<'a>, inputs: &'a FixedInputs, lookup: &'a Lookup<'a>) -> Self {
+        let graph = sites.graph;
+        Follower {
+            sites,
+            graph,
+            calls: sites.all(),
+            inputs,
+            lookup,
+            traces: Vec::new(),
+            first: HashMap::new(),
+            handed: HashMap::new(),
+            needed: sites.needed(),
+            harmless: HashMap::new(),
+            hits: BTreeMap::new(),
+            seen: HashMap::new(),
+            sinks: Marked::default(),
+            given: Marked::default(),
+            given_away: BTreeMap::new(),
+            can_be_called: sites.inputs_to_call(),
+            kept: BTreeSet::new(),
+            steps_of_calls: steps_of_calls(graph),
+            is_cut: false,
+            is_full: false,
+        }
+    }
+
     fn place(&self, node: NodeId) -> Place {
         Place {
             file: self.sites.file_id,

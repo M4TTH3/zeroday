@@ -79,3 +79,31 @@ python3 -I bench/score.py
 - `run.sh` never sends anything. For the price, we scanned each project once more with a key, and without `--no-triage`.
 
 **CodeQL can run code of the projects it scans**, so every tool runs in a box without a network. It can read your system, but not your home folder or `/run`, and it can only change its own results. Only `cargo fetch`, which gets the dependencies, has a network. During that step, a server on your own computer can be reached too.
+
+## Did a change break anything?
+
+`same.sh` compares two builds of zeroday on the 77 public projects in `projects.json`. It says which ones they read in different ways, even if they report the same bugs. It never asks the AI model.
+
+```bash
+nix develop -c bench/same.sh old/zeroday target/release/zeroday
+nix develop -c bench/same.sh old/zeroday target/release/zeroday bat dufs
+```
+
+Before your change, build zeroday and copy `target/release/zeroday` to `old/zeroday`. Both builds need the command `inner`, which is newer than `v0.0.1`.
+
+It compares every file of a scan, and what `zeroday inner` writes, with a short code for each text:
+
+| Line | What the code stands for |
+|---|---|
+| `order` | In which order a function runs |
+| `types` | The type of each piece of code, and where calls go |
+| `data` | What one rule knows about the data in a function |
+| `asks` | What the AI model would be asked about a finding |
+
+If a code is different, look at that line with both builds:
+
+```bash
+target/release/zeroday inner ~/.cache/zeroday-bench/same/code/bat --at src/main.rs:12
+```
+
+The first run with a build can take an hour for all projects, and up to 12 GB of memory. With a few small projects, it is about a minute.
