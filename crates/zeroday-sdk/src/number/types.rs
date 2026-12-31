@@ -53,7 +53,7 @@ impl NumberType {
             let mut from = value;
             for _ in 0..MAX_STEPS {
                 from = match *from.kind() {
-                    Kind::Path { .. } => made_from(from).or_else(|| from.always_made_from())?,
+                    Kind::Path { .. } => first_value(from).or_else(|| from.always_made_from())?,
                     Kind::OrReturn { value } | Kind::Await { value } => from.at(value),
                     _ => break,
                 };
@@ -99,7 +99,7 @@ impl NumberType {
 
 /// The `value` of `let count = value;`. If somebody changes the count later, it still has the same
 /// type.
-fn made_from(variable: Code<'_>) -> Option<Code<'_>> {
+fn first_value(variable: Code<'_>) -> Option<Code<'_>> {
     let by = variable.created_by()?;
     match *by.kind() {
         Kind::Let {
@@ -166,22 +166,19 @@ impl Cast {
         self.has_sign() && !stays
     }
 
-    /// What is left of a minimum of the value.
+    /// What is left of a minimum of the value. This takes `usize` for 64 bits, and a type that
+    /// nobody wrote down for one with 64 bits or less. For why, see [`Cast::says_maximum`].
     pub fn keeps_minimum(self) -> Kept {
-        let Some(from) = self.from else {
-            // Nothing gets smaller, or below zero.
-            return match self.to.name {
-                "u128" => Kept::All,
-                "i128" => Kept::NotZero,
-                _ => Kept::Nothing,
-            };
+        let is_cut = match self.from {
+            Some(from) => from.most_bits > self.to.most_bits,
+            None => !self.to.is_wide(),
         };
-        match (from.is_signed(), self.to.is_signed()) {
-            _ if from.always_fits(self.to) => Kept::All,
-            _ if !from.has_room(self.to) => Kept::Nothing,
-            // A number below zero gets a large one.
-            (true, false) => Kept::All,
-            _ => Kept::NotZero,
+        // A number below zero gets a large one, and a large one can get below zero.
+        let is_other = self.has_sign() && self.from.is_none_or(|from| !from.is_signed());
+        match is_cut {
+            true => Kept::Nothing,
+            false if is_other && !self.keeps_number() => Kept::NotZero,
+            false => Kept::All,
         }
     }
 
@@ -196,6 +193,15 @@ impl Cast {
         };
         self.from
             .map_or(self.to.is_wide() && !self.has_sign(), is_as_wide)
+    }
+
+    /// Whether a result of at most `most` says that the value is not less than zero, because
+    /// `-1 as usize` is huge.
+    pub fn says_not_negative(self, most: u128) -> bool {
+        // Something with fewer bits gets even larger, so this is right for each type.
+        let from = self.from.or(NumberType::named("i32"));
+        let largest = from.map_or(0, |from| from.largest_with(from.least_bits));
+        !self.has_sign() && self.says_maximum() && most <= largest
     }
 
     /// What a minimum of the result says about the value. If that is zero, so is the result.
@@ -269,33 +275,64 @@ mod tests {
                     assert!(result >= 0 || can_be, "{what}");
                 }
             }
-            match cast.keeps_minimum() {
-                Kept::All => assert!(result >= value, "{what}"),
-                Kept::NotZero => assert!(result != 0 || value == 0, "{what}"),
-                Kept::Nothing => {}
-            }
             if cast.says_minimum() == Kept::All {
                 assert!(value >= result, "{what}");
             }
             let is_same_system = from_bits == from.most_bits && to_bits == to.most_bits;
+            match cast.keeps_minimum() {
+                Kept::All if is_same_system => assert!(result >= value, "{what}"),
+                Kept::NotZero if is_same_system => {
+                    assert!(result != 0 || value == 0, "{what}");
+                }
+                _ => {}
+            }
             if cast.says_maximum() && is_same_system {
                 assert!(value <= result, "{what}");
+            }
+            let most = u128::try_from(result).ok();
+            if most.is_some_and(|most| cast.says_not_negative(most)) && is_same_system {
+                assert!(value >= 0, "{what}");
             }
         }
     }
 
     #[test]
     fn a_type_that_nobody_knows_can_be_any() {
-        for to in ["u8", "u32", "u64", "usize", "i32", "i64"] {
+        for (to, minimum) in [
+            ("u8", Kept::Nothing),
+            ("u32", Kept::Nothing),
+            ("i32", Kept::Nothing),
+            ("u64", Kept::All),
+            ("usize", Kept::All),
+            ("i64", Kept::NotZero),
+        ] {
             let cast = cast("Unknown", to);
             assert!(!cast.keeps_number() && !cast.keeps_maximum(false), "{to}");
-            assert_eq!(cast.keeps_minimum(), Kept::Nothing, "{to}");
+            assert_eq!(cast.keeps_minimum(), minimum, "{to}");
             assert_eq!(cast.says_minimum(), Kept::NotZero, "{to}");
         }
         assert!(cast("Unknown", "usize").says_maximum());
         assert!(!cast("Unknown", "i64").says_maximum());
         assert!(!cast("Unknown", "u32").says_maximum());
         assert_eq!(cast("Unknown", "u128").keeps_minimum(), Kept::All);
+        assert_eq!(cast("u64", "usize").keeps_minimum(), Kept::All);
+        assert_eq!(cast("u128", "usize").keeps_minimum(), Kept::Nothing);
+        assert_eq!(cast("usize", "u32").keeps_minimum(), Kept::Nothing);
+        assert!(cast("Unknown", "usize").says_not_negative(100));
+        assert!(!cast("Unknown", "usize").says_not_negative(1 << 63));
+        assert!(!cast("Unknown", "i64").says_not_negative(100));
+        assert!(!cast("Unknown", "u32").says_not_negative(100));
+    }
+
+    #[test]
+    fn a_small_result_says_that_nothing_was_negative() {
+        assert!(cast("i32", "usize").says_not_negative(100));
+        assert!(cast("i32", "u32").says_not_negative(i32::MAX as u128));
+        // `i32::MIN as u32`
+        assert!(!cast("i32", "u32").says_not_negative(1 << 31));
+        // `-4294967196 as u32` is 100.
+        assert!(!cast("i64", "u32").says_not_negative(100));
+        assert!(!cast("i32", "i64").says_not_negative(100));
     }
 
     #[test]

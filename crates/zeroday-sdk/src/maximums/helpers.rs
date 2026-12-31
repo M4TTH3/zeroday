@@ -148,6 +148,7 @@ impl<'a> Limited<'a> {
             [] if !self.is_copy => known_names(self.number, self.end),
             field => vec![Known {
                 name: self.name(),
+                cast_to: None,
                 // The function that checks a field said already whether it has a sign.
                 end: match field.is_empty() {
                     true => self.end.of(self.number),
@@ -155,6 +156,7 @@ impl<'a> Limited<'a> {
                 },
                 is_sure: true,
                 is_signed: can_be_negative,
+                is_positive: false,
                 since: None,
                 parts_of_length: self.parts_of_length,
             }],

@@ -1,8 +1,8 @@
 //! Numbers that come out of an `if`, out of a function, or from everybody who calls one.
 //!
 //! In `let by = if count == 0 { 1 } else { count };`, each of the two is not zero, so `by` is not
-//! zero either. It is the same for a function that gives a number back, and for an input of a
-//! private function. Then all calls have to agree.
+//! zero either. `count.unwrap_or(1)` is an `if` too. It is the same for a function that gives a
+//! number back, and for an input of a private function. Then all calls have to agree.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -13,6 +13,7 @@ use super::changes::Changes;
 use super::checked::Checked;
 use super::checks::{Check, Region};
 use super::far::{End, Far};
+use super::given::sides_of;
 use super::helpers::{Limited, Outcome, limited};
 use super::promises::{can_be, value};
 use super::values::is_signed;
@@ -90,6 +91,15 @@ impl Span {
         }
     }
 
+    /// The larger one of both numbers. `given.rs` knows its minimum.
+    fn larger(self, other: Self) -> Self {
+        Span {
+            most: self.or(other).most,
+            can_be_negative: self.can_be_negative && other.can_be_negative,
+            ..Span::default()
+        }
+    }
+
     /// What is so for each of them. `None` if that is nothing.
     fn of_each(all: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
         let mut all = all.into_iter();
@@ -147,14 +157,18 @@ impl<'a> Spans<'a> {
     }
 
     fn of(&self, code: Code<'a>) -> Option<Span> {
-        let inside = std::iter::successors(Some(code), |code| code.unwrapped_once());
-        let mut inside = inside.take(MAX_WRAPPERS);
-        let known = inside.find_map(|code| self.known.get(&code)).copied();
-        known.or_else(|| Span::written(code))
+        self.checked(code).or_else(|| Span::written(code))
     }
 
-    /// The code in a function where we have to look again. That is each `if` and `match` that gives
-    /// a value, and each call that gives a number that we know. The inner ones come first.
+    /// The same without numbers that are written in the code. This one takes no time.
+    fn checked(&self, code: Code<'a>) -> Option<Span> {
+        let inside = std::iter::successors(Some(code), |code| code.unwrapped_once());
+        let mut inside = inside.take(MAX_WRAPPERS);
+        inside.find_map(|code| self.known.get(&code)).copied()
+    }
+
+    /// The code in a function where we have to look again. That is everything that [`is_choice`]
+    /// knows, and each call that gives a number that we know. The inner ones come first.
     pub fn sources(&self, checked: &Checked<'a>) -> Vec<Code<'a>> {
         let calls = self.calls.get(&checked.function).into_iter().flatten();
         let calls = calls.map(|(&call, _)| call);
@@ -174,15 +188,67 @@ impl<'a> Spans<'a> {
     pub fn of_source(&self, function: Code<'a>, code: Code<'a>) -> Option<Span> {
         let calls = self.calls.get(&function);
         let given = calls.and_then(|calls| calls.get(&code)).copied();
-        given.or_else(|| {
-            let values = code.branches()?.into_iter();
-            // It takes time to find out whether something like `fail()` never comes back.
-            let spans = values.filter_map(|value| match self.of(value) {
-                None if value.always_leaves() => None,
-                span => Some(span),
-            });
-            Span::of_each(spans)
+        given.or_else(|| match code.kind() {
+            Kind::Call { .. } | Kind::MethodCall { .. } => {
+                let span = self.of_method(code)?;
+                // One of the project can do anything.
+                code.sure_targets().is_empty().then_some(span)
+            }
+            _ => self.of_branches(code.branches()?),
         })
+    }
+
+    /// What `check(count).unwrap_or(5)`, `limit.map_or(20, |limit| limit.min(100))` and the like
+    /// give.
+    fn of_method(&self, code: Code<'a>) -> Option<Span> {
+        let args = code.args();
+        // Most of these have nothing to do with a number that we know, so we ask that first.
+        let is_checked = |code| self.checked(without_ok(code)).is_some();
+        let receiver = || code.receiver().filter(|&code| is_checked(code));
+        let gives_checked = |closure: &Code<'a>| {
+            let mut last = closure.body().into_iter().flat_map(Code::last_values);
+            last.any(is_checked)
+        };
+        let mut values = match (code.name(), &args[..]) {
+            ("max", _) => {
+                let &[one, other] = &sides_of(code)[..] else {
+                    return None;
+                };
+                return Some(self.of(one)?.larger(self.of(other)?));
+            }
+            ("unwrap_or_default", []) => {
+                let zero = Span {
+                    least: Some(0),
+                    most: Some(0),
+                    ..Span::default()
+                };
+                return Span::of_each([self.checked(receiver()?), Some(zero)]);
+            }
+            ("unwrap_or" | "unwrap_or_else", &[_]) => vec![receiver()?],
+            ("and_then" | "map", &[_]) | ("map_or" | "map_or_else", &[_, _])
+                if args.iter().any(gives_checked) =>
+            {
+                Vec::new()
+            }
+            _ => return None,
+        };
+        for &arg in &args {
+            match arg.kind() {
+                Kind::Closure { .. } => values.extend(good_ends(arg)),
+                _ => values.push(arg),
+            }
+        }
+        self.of_branches(values)
+    }
+
+    /// What is so for each of these, without the ones that never give anything.
+    fn of_branches(&self, values: Vec<Code<'a>>) -> Option<Span> {
+        // It takes time to find out whether something like `fail()` never comes back.
+        let spans = values.into_iter().filter_map(|value| match self.of(value) {
+            None if value.always_leaves() => None,
+            span => Some(span),
+        });
+        Span::of_each(spans)
     }
 
     fn of_each(&self, codes: Vec<Code<'a>>) -> Option<Span> {
@@ -198,10 +264,45 @@ impl<'a> Spans<'a> {
         if !last.into_iter().any(is_known) {
             return None;
         }
-        let exits = function.exits_without(|_| false).into_iter();
-        let good = exits.filter(|exit| can_be(*exit, Outcome::Good));
-        let values = good.map(|exit| value(exit, Outcome::True));
-        self.of_each(values.collect())
+        self.of_each(good_ends(function))
+    }
+}
+
+/// Everything that a function or a closure gives back if it goes well.
+fn good_ends(function: Code<'_>) -> Vec<Code<'_>> {
+    let exits = function.exits_without(|_| false).into_iter();
+    let good = exits.filter(|exit| can_be(*exit, Outcome::Good));
+    good.map(|exit| value(exit, Outcome::True)).collect()
+}
+
+/// Whether something gets the value of this `if` or `match`, or of a method that is like one. One
+/// that is the last thing in another one, or in a function, belongs to that.
+pub(super) fn is_choice(code: Code) -> bool {
+    let is_part = |around: Code| {
+        matches!(
+            around.kind(),
+            Kind::Arm { .. }
+                | Kind::Block { .. }
+                | Kind::Closure { .. }
+                | Kind::Function { .. }
+                | Kind::If { .. }
+                | Kind::Match { .. }
+        )
+    };
+    match code.kind() {
+        Kind::If { .. } | Kind::Match { .. } => !code.parent().is_none_or(is_part),
+        Kind::Call { .. } | Kind::MethodCall { .. } => matches!(
+            code.name(),
+            "and_then"
+                | "map"
+                | "map_or"
+                | "map_or_else"
+                | "max"
+                | "unwrap_or"
+                | "unwrap_or_default"
+                | "unwrap_or_else"
+        ),
+        _ => false,
     }
 }
 

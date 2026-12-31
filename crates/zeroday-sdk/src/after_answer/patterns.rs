@@ -57,7 +57,7 @@ pub(super) fn fits<'a>(pattern: Code<'a>, case: Case<'a>) -> Option<bool> {
     let mut todo = vec![(pattern, case)];
     while let Some((pattern, case)) = todo.pop() {
         let fits = match pattern.kind() {
-            _ if fits_always(pattern) => Some(true),
+            _ if pattern.fits_always() => Some(true),
             Kind::AnyOf { options } => {
                 todo.extend(options.iter().map(|&option| (pattern.at(option), case)));
                 continue;
@@ -117,7 +117,7 @@ pub(super) fn case_of(pattern: Code<'_>) -> Case<'_> {
     }
     let inside = match at.kind() {
         Kind::Literal(Literal::Bool) => Inside::Is(at.text() == "true"),
-        _ if fits_always(at) => Inside::Unknown,
+        _ if at.fits_always() => Inside::Unknown,
         _ => Inside::Fits(at),
     };
     Case::good(good, inside)
@@ -136,24 +136,10 @@ pub(super) fn case_without(pattern: Code<'_>) -> Case<'_> {
     }
 }
 
-/// Whether a pattern is `_`, `..`, `()` or a name.
-fn fits_always(pattern: Code) -> bool {
-    match pattern.kind() {
-        // `[]` has no parts either.
-        Kind::Pattern { path: None, parts } => parts.is_empty() && !pattern.text().starts_with('['),
-        Kind::Binding { inner: None, .. } => true,
-        // `Login { name }`
-        Kind::Named { value, .. } => {
-            matches!(pattern.at(*value).kind(), Kind::Binding { inner: None, .. })
-        }
-        _ => false,
-    }
-}
-
 /// Whether `Err(_)` or `Login { .. }` does not ask what is in there.
 fn is_any(pattern: Code, kind: &Kind) -> bool {
     match kind {
-        Kind::Pattern { parts, .. } => parts.iter().all(|&part| fits_always(pattern.at(part))),
+        Kind::Pattern { parts, .. } => parts.iter().all(|&part| pattern.at(part).fits_always()),
         _ => true,
     }
 }

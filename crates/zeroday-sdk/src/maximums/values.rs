@@ -1,6 +1,6 @@
 //! What some code says about its own value.
 
-use zeroday_ast::{Gives, Kind, Type, can_change_by_name, gives};
+use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
 
 use crate::Code;
 use crate::number::NumberType;
@@ -31,11 +31,13 @@ pub(super) fn fallback(call: Code) -> Option<Option<u128>> {
     Some(number)
 }
 
-/// Whether some code is a variable, a field or something like `header.count()`.
+/// Whether some code is a variable, a field, `counts[0]` or something like `header.count()`.
 pub(super) fn is_value(code: Code) -> bool {
     match code.kind() {
         Kind::Path { .. } => code.created_by().is_some() || code.is_generic(),
         Kind::Field { .. } => true,
+        // `text[..9]` is no number.
+        Kind::Index { index, .. } => code.at(*index).range_ends().is_none(),
         Kind::MethodCall { args, .. } => {
             args.is_empty() && !gives_the_number(code.name()) && !gives_another(code)
         }
@@ -110,69 +112,6 @@ pub(super) fn is_never_negative(value: Code) -> bool {
         code = inside;
     }
     false
-}
-
-/// Whether we know that something like `count * 4` can be too large for its type, so that it
-/// starts again at zero. `is_wider` says that `count` gets a type with 64 bits first.
-pub(super) fn can_overflow(value: Code, is_wider: bool) -> bool {
-    let is_too_small = |ty: NumberType| !is_wider || ty.is_wide();
-    !is_length(value.without_casts())
-        && !was_smaller(value)
-        && NumberType::of(value).is_some_and(is_too_small)
-}
-
-/// Whether it is the `i` of `let i = n as usize`, where `n` has a type with at most 32 bits. Then
-/// `i * 4` still fits. A number with a sign can be less than zero, and gets very large.
-fn was_smaller(value: Code) -> bool {
-    /// Nobody gives one number more names than this.
-    const MAX_STEPS: usize = 4;
-
-    let is_wide = |ty: Type| matches!(&*ty.name, "u64" | "u128" | "usize");
-    let mut value = value;
-    for _ in 0..MAX_STEPS {
-        let from = made_from(value).filter(|_| value.type_of().is_some_and(is_wide));
-        let Some(inner) = from.and_then(in_another_type) else {
-            return false;
-        };
-        if NumberType::of(inner).is_some_and(|ty| !ty.is_signed() && !ty.is_wide()) {
-            return true;
-        }
-        value = inner;
-    }
-    false
-}
-
-/// The `n` in `n as u64`, `u64::from(n)` and `u64::try_from(n)`.
-fn in_another_type(code: Code<'_>) -> Option<Code<'_>> {
-    match *code.kind() {
-        Kind::Cast { value, .. } => Some(code.at(value)),
-        Kind::Call { ref args, .. } => {
-            let is_it = matches!(code.name(), "from" | "try_from");
-            let [arg] = args[..] else { return None };
-            (is_it && code.sure_targets().is_empty()).then(|| code.at(arg))
-        }
-        Kind::MethodCall { receiver, .. } => {
-            matches!(code.name(), "into" | "try_into").then(|| code.at(receiver))
-        }
-        _ => None,
-    }
-}
-
-/// Where a value is from, without the `?` or `unwrap` after it.
-fn made_from(value: Code<'_>) -> Option<Code<'_>> {
-    let mut from = match is_value(value) {
-        true => value.always_made_from()?,
-        false => value,
-    };
-    loop {
-        from = match *from.kind() {
-            Kind::OrReturn { value } | Kind::Await { value } => from.at(value),
-            Kind::MethodCall { receiver, .. } if gives(from.name()) == Some(Gives::Inside) => {
-                from.at(receiver)
-            }
-            _ => return Some(from),
-        };
-    }
 }
 
 /// Whether it is something like `names.len()`. Nobody has so much data that this gets too large.

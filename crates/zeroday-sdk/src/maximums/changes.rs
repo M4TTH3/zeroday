@@ -181,11 +181,7 @@ fn changes<'a>(code: Code<'a>, variables: &Variables<'a>) -> Vec<Change<'a>> {
     match *code.kind() {
         Kind::Assign { target, op, value } => {
             let effect = match op.map(|op| code.text_of(op)) {
-                Some("-=" | "/=" | "%=" | ">>=" | "&=")
-                    if !matches!(Smaller::of(code), Smaller::Never) =>
-                {
-                    Effect::Smaller
-                }
+                _ if !matches!(Smaller::of(code), Smaller::Never) => Effect::Smaller,
                 Some(op @ ("+=" | "|="))
                     if gets_larger(code.at(target), op == "+=", code.at(value)) =>
                 {

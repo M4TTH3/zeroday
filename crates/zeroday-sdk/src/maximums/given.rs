@@ -117,7 +117,7 @@ fn at_most<'a>(code: Code<'a>, by: impl IntoIterator<Item = (Code<'a>, Far)>) ->
 fn remainder<'a>(code: Code<'a>, [left, right]: [Code<'a>; 2]) -> Vec<Limited<'a>> {
     let has_sign = [left, right].into_iter().any(is_signed);
     let by_left = (!has_sign).then_some((left, Far::SAME));
-    let is_known = !has_sign || largest(right).is_some();
+    let is_known = !has_sign || right.is_known_number();
     let by_right = is_known.then_some((right, Far::LESS));
     at_most(code, by_left.into_iter().chain(by_right))
 }

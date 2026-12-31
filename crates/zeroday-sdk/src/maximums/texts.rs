@@ -25,9 +25,18 @@ pub(super) fn has_small_items(code: Code) -> bool {
             ) => {
                 return true;
             }
-            ("Arc" | "Box" | "Cow" | "Option" | "Rc" | "Result", Some(inside)) => ty = inside,
-            (_, Some(item)) => return ty.args.len() == 1 && is_small(item),
-            _ => return false,
+            ("Cow" | "Option" | "Result", Some(inside)) => ty = inside,
+            // An `Arc`, or what `lock()` gives.
+            _ if let Some(inside) = ty.with_target().nth(1) => ty = inside,
+            (name, _) => {
+                let items = match ty.args.len() {
+                    // A map can also have the type that makes its hashes.
+                    2 | 3 if name.ends_with("Map") => 2,
+                    1 => 1,
+                    _ => return false,
+                };
+                return ty.args.iter().take(items).all(is_small);
+            }
         }
     }
     false
@@ -54,12 +63,22 @@ pub(super) fn has_characters(code: Code, methods: &[&str]) -> bool {
     first.is_some_and(|code| code.receiver().is_some() && methods.contains(&code.name()))
 }
 
+/// Whether an item always has the same small size, as a number, an array and a `Uuid` do.
 fn is_small(item: &Type) -> bool {
-    let is_plain = |ty: &Type| {
-        let name = &*ty.name;
-        NumberType::named(name).is_some() || matches!(name, "bool" | "char" | "f32" | "f64")
-    };
-    is_plain(item) || item.name == "(tuple)" && item.args.iter().all(is_plain)
+    item.with_parts()
+        .take(MAX_STEPS + 1)
+        .enumerate()
+        .all(|(count, ty)| {
+            let name = &*ty.name;
+            match name {
+                _ if count == MAX_STEPS => false,
+                "bool" | "char" | "f32" | "f64" | "uuid::Uuid" => true,
+                "(tuple)" | "Option" => true,
+                // A list with any size is always behind a reference.
+                "(list)" => ty.is_borrowed() == Some(false),
+                _ => NumberType::named(name).is_some(),
+            }
+        })
 }
 
 fn short_name(ty: &Type) -> &str {

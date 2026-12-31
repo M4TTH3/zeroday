@@ -137,6 +137,23 @@ impl<'a> Code<'a> {
         text.contains("mut ")
     }
 
+    /// Whether everything fits to this part of a pattern. That is so for `_`, `..`, `()`, a name,
+    /// and the `id: _` in `Login { id: _ }`.
+    pub(crate) fn fits_always(self) -> bool {
+        let mut pattern = self;
+        while let Kind::Named { value, .. } = *pattern.kind() {
+            pattern = pattern.at(value);
+        }
+        match pattern.kind() {
+            // `[]` has no parts either.
+            Kind::Pattern { path: None, parts } => {
+                parts.is_empty() && !pattern.text().starts_with('[')
+            }
+            Kind::Binding { inner: None, .. } => true,
+            _ => false,
+        }
+    }
+
     /// Whether a pattern is for a good answer such as `Ok(x)`, or for a bad one such as `Err(x)`.
     /// A `Reply::Err` counts too, but a `Level::None` is no error.
     pub(crate) fn is_for_good(self) -> Option<bool> {

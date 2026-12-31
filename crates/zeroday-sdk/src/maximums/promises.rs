@@ -4,10 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use zeroday_ast::{ExitKind, Kind, Literal};
 
-use super::bounds::harmless;
 use super::changes::Changes;
-use super::checked::{Checked, is_not_negative};
-use super::checks::{Check, limited_if};
+use super::checked::Checked;
+use super::checks::{Check, Region, limited_if};
 use super::helpers::{By, CheckHelpers, Limited, Outcome, Promise};
 use super::names::{Field, Name};
 use super::others::Known;
@@ -90,10 +89,8 @@ fn promises<'a>(
         let mut left: Option<Vec<Promise>> = None;
         for exit in exits.iter().filter(|exit| can_be(**exit, outcome)) {
             let value = value(*exit, outcome);
-            let before = known.iter().filter(|(check, _)| {
-                let (exit, all) = (exit.code.range(), check.region.code.range());
-                all.start <= exit.start && check.region.start <= exit.end && exit.end <= all.end
-            });
+            let end = Region::end_of(exit.code);
+            let before = known.iter().filter(|(check, _)| check.region.has(end));
             let before = before.flat_map(|(_, all)| {
                 all.iter().map(|(known, promise)| Promise {
                     is_signed: checked.can_be_negative(known, exit.code),
@@ -109,7 +106,7 @@ fn promises<'a>(
             };
             let new = by_value.iter().flat_map(|limited| inputs.promises(limited));
             let new: Vec<(Known, Promise)> = new.collect();
-            let not_negative = new.iter().filter(|(known, _)| is_not_negative(known.end));
+            let not_negative = new.iter().filter(|(known, _)| known.says_not_negative());
             let not_negative: HashSet<&Name> = not_negative.map(|(known, _)| &known.name).collect();
             here.extend(new.iter().map(|(known, promise)| Promise {
                 is_signed: checked.can_be_negative(known, value)
@@ -179,9 +176,11 @@ impl<'a> Inputs<'a> {
             }
         };
         let names = limited.names().into_iter();
+        // What a function knows about `count as u32` does not help who calls it.
+        let names = names.filter(|known| known.cast_to.is_none());
         let all = names.filter_map(|known| {
             let since = known.since.unwrap_or(limited.since);
-            let harmless = harmless(known.end);
+            let harmless = known.harmless();
             let changes = self.same.changes(&known.name, harmless);
             let (input, field) = self
                 .input(&known.name, since, harmless)

@@ -15,11 +15,11 @@ use crate::comparison::{ChangedIn, Harmful, Harmless, Step, Version, steps_to};
 type ByVersion<'a> = Rc<HashMap<Version, Rc<Vec<Code<'a>>>>>;
 
 /// What changes in a function. Many checks can be about one number, so this keeps all answers.
+/// [`ChangedIn`] does that for the changes themselves.
 pub(super) struct Same<'a> {
     function: Code<'a>,
     changed: Rc<ChangedIn>,
     steps: RefCell<HashMap<Code<'a>, Rc<Vec<Step>>>>,
-    changes: RefCell<HashMap<(Name<'a>, Harmless), Arc<Harmful>>>,
     uses: RefCell<HashMap<(Name<'a>, Harmless, bool), ByVersion<'a>>>,
 }
 
@@ -29,23 +29,13 @@ impl<'a> Same<'a> {
             function,
             changed,
             steps: RefCell::default(),
-            changes: RefCell::default(),
             uses: RefCell::default(),
         }
     }
 
     /// Everything that can harm what is known about a number.
     pub fn changes(&self, name: &Name<'a>, harmless: Harmless) -> Arc<Harmful> {
-        let key = (name.clone(), harmless);
-        if let Some(known) = self.changes.borrow().get(&key) {
-            return Arc::clone(known);
-        }
-        let found = self
-            .changed
-            .harmful(self.function, &(&key.0).into(), harmless);
-        let mut all = self.changes.borrow_mut();
-        all.insert(key, Arc::clone(&found));
-        found
+        self.changed.harmful(self.function, &name.into(), harmless)
     }
 
     /// Whether nothing harmed a number between two places. Every way to `at` has to go through

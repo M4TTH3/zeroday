@@ -157,7 +157,8 @@ impl ChangedIn {
     /// The changes of a value that can do harm. `function` is where these are the changes of.
     pub fn harmful(&self, function: Code, name: &Name, harmless: Harmless) -> Arc<Harmful> {
         let lock = || self.harmful.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (name.clone(), harmless);
+        // `rows[0]` and `rows[1]` have the same changes, and some code has thousands of these.
+        let key = (name.with_any_index(), harmless);
         if let Some(known) = lock().get(&key) {
             return Arc::clone(known);
         }
@@ -435,28 +436,48 @@ pub(crate) enum Smaller<'a> {
 }
 
 impl<'a> Smaller<'a> {
-    /// For an assignment such as `count -= 1`.
+    /// For an assignment such as `count -= 1` or `count = count.min(left)`.
     pub fn of(assign: Code<'a>) -> Self {
-        let Kind::Assign {
-            target,
-            op: Some(op),
-            value,
-        } = *assign.kind()
-        else {
+        let Some((op, target, value)) = change_of(assign) else {
             return Smaller::Never;
         };
-        let [target, value] = [target, value].map(|side| assign.at(side));
         let sign = has_sign(target);
         let (is_signed, is_unsigned) = (sign == Some(true), sign == Some(false));
-        match assign.text_of(op) {
-            "-=" if value.number() == Some(0) => Smaller::Always,
-            "-=" if is_signed && value.number().is_some() => Smaller::Always,
+        match op {
+            "min" => Smaller::Always,
+            "-" | "saturating_sub" if value.number() == Some(0) => Smaller::Always,
+            "-" | "saturating_sub" if is_signed && value.number().is_some() => Smaller::Always,
             // `other` can be less than zero.
-            "-=" if is_signed => Smaller::Never,
-            "-=" if is_unsigned || value.number().is_some() => Smaller::IfNotLess(target, value),
+            "-" if is_signed => Smaller::Never,
+            "-" if is_unsigned || value.number().is_some() => Smaller::IfNotLess(target, value),
             // `-5 / 10` is more than `-5`.
-            "/=" | "%=" | ">>=" | "&=" if is_unsigned => Smaller::Always,
+            "/" | "%" | ">>" | "&" | "saturating_sub" if is_unsigned => Smaller::Always,
             _ => Smaller::Never,
         }
     }
+}
+
+/// What an assignment does with the old value, as `/`, `count` and `2` for `count /= 2` and
+/// `count = count / 2`. With `count = count.saturating_sub(1)`, that is `saturating_sub`.
+fn change_of<'a>(assign: Code<'a>) -> Option<(&'a str, Code<'a>, Code<'a>)> {
+    let Kind::Assign { target, op, value } = *assign.kind() else {
+        return None;
+    };
+    let [target, value] = [target, value].map(|side| assign.at(side));
+    if let Some(op) = op {
+        return Some((assign.text_of(op).strip_suffix('=')?, target, value));
+    }
+    let (op, old, by) = match *value.kind() {
+        // Below zero, it starts again at the largest number. Nobody writes `count = count - 1`, so
+        // we do not have to trust that.
+        Kind::Binary { op, .. } if value.text_of(op) == "-" => return None,
+        Kind::Binary { op, left, right } => (value.text_of(op), value.at(left), value.at(right)),
+        Kind::MethodCall { .. } if matches!(value.name(), "min" | "saturating_sub") => {
+            (value.name(), value.receiver()?, value.arg(0)?)
+        }
+        _ => return None,
+    };
+    // One of the project can do anything.
+    let is_known = || value.sure_targets().is_empty();
+    (Value::of(old) == Value::of(target) && is_known()).then_some((op, target, by))
 }

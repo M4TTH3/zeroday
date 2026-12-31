@@ -58,6 +58,24 @@ impl<'a> Region<'a> {
     pub fn end(self) -> usize {
         self.code.range().end
     }
+
+    /// Whether what is known here is also known in all of another region.
+    pub fn has(self, other: Self) -> bool {
+        let [all, part] = [self.code, other.code].map(|code| code.range());
+        let is_inside = all.start <= part.start && self.start <= other.start && part.end <= all.end;
+        let is_its_end = self.code == other.code && other.start == part.end;
+        is_inside && !(is_its_end && can_end_early(self.code))
+    }
+}
+
+/// Whether some code can be over before its last part runs. What `a` says in `a && b` is only so in
+/// the `b`, and a `break` can leave a block with a label.
+fn can_end_early(code: Code) -> bool {
+    match code.kind() {
+        Kind::Binary { op, .. } => matches!(code.text_of(*op), "&&" | "||"),
+        Kind::Block { label, .. } => label.is_some(),
+        _ => false,
+    }
 }
 
 /// The same check for several numbers.
@@ -308,11 +326,38 @@ pub(super) fn limited_by_all<'a>(
             },
         ));
         // `let is_small = count <= MAX; if is_small { .. }`
-        if let Some((from, is)) = condition.value() {
+        let from = condition.value().or_else(|| asked_inside(&condition));
+        if let Some((from, is)) = from {
             todo.extend(answers_if(from, is, from, helpers));
         }
     }
     found
+}
+
+/// The `all > MAX` in `count.checked_add(more).is_none_or(|all| all > MAX)`, and whether that is
+/// so.
+fn asked_inside<'a>(condition: &Condition<'a>) -> Option<(Code<'a>, bool)> {
+    let call = condition.code;
+    let args = call.args();
+    // What it says without a number.
+    let (otherwise, closure) = match (call.name(), &args[..]) {
+        ("is_ok_and" | "is_some_and", &[closure]) => (false, closure),
+        ("is_none_or", &[closure]) => (true, closure),
+        ("map_or", &[otherwise, closure]) => match otherwise.text() {
+            "false" => (false, closure),
+            "true" => (true, closure),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let (on, _) = closure.runs_for()?;
+    // If `count.checked_add(more)` gives nothing, the count can be huge. A missing `page.size` does
+    // no harm.
+    let is_fine = otherwise != condition.is || is_value(on.unwrapped());
+    match closure.body()?.last_values()[..] {
+        [asked] if is_fine => Some((asked, condition.is)),
+        _ => None,
+    }
 }
 
 /// The `count` of `match count { x if x > MAX => .. }`, for the `x` in a question after the `if`.
@@ -381,23 +426,13 @@ fn limited_by<'a>(condition: Condition<'a>, helpers: &CheckHelpers<'a>) -> Vec<L
 /// fit, there can still be another error.
 fn is_good(pattern: Code, fits: bool) -> bool {
     let has_any = || match pattern.kind() {
-        Kind::Pattern { parts, .. } => parts.iter().all(|&part| fits_always(pattern.at(part))),
+        Kind::Pattern { parts, .. } => parts.iter().all(|&part| pattern.at(part).fits_always()),
         _ => true,
     };
     match pattern.is_for_good() {
         Some(true) => fits,
         Some(false) => !fits && has_any(),
         None => false,
-    }
-}
-
-/// Whether a pattern is `_`, `..`, `()` or a name.
-fn fits_always(pattern: Code) -> bool {
-    match pattern.kind() {
-        // `[]` has no parts either.
-        Kind::Pattern { path: None, parts } => parts.is_empty() && !pattern.text().starts_with('['),
-        Kind::Binding { inner: None, .. } => true,
-        _ => false,
     }
 }
 

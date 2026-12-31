@@ -1,11 +1,13 @@
 //! Compares numbers that are written in the code, and knows what loops over ranges say.
 
-use zeroday_ast::Kind;
+use zeroday_ast::{Gives, Kind, gives};
 
 use super::asked::limits_of;
 use super::helpers::{Limited, compared, index_in_data};
+use super::values::{gives_the_number, is_never_negative, is_unsigned};
 use crate::Code;
 use crate::comparison::{Value, gives_each, range_of, within};
+use crate::number::Cast;
 
 /// What a loop such as `for i in 0..count` says. `(0..count).map(|i| ..)` is one too.
 pub(super) struct Loop<'a> {
@@ -130,8 +132,85 @@ pub(super) fn is_at_most(number: Code, other: Code) -> bool {
             .is_some_and(|(number, other)| number <= other)
 }
 
-/// The largest number that some code can stand for. `None` if nobody knows one of them.
+/// What some code is never larger than, such as 100 for `count.min(100)`. It can be less than zero,
+/// if we do not know the number itself. `None` if nobody knows it.
 pub(super) fn largest(code: Code) -> Option<u128> {
+    /// So that strange code does not take forever.
+    const MAX_PARTS: usize = 20;
+
+    let mut found: Option<u128> = None;
+    // The second one is how much less than that it is.
+    let mut todo = vec![(code, 0)];
+    for _ in 0..MAX_PARTS {
+        let Some((code, less)) = todo.pop() else {
+            break;
+        };
+        match largest_written(code) {
+            Some(number) => {
+                let number = number.saturating_sub(less);
+                found = Some(found.map_or(number, |found| found.min(number)));
+            }
+            None => {
+                let parts = not_smaller(code).into_iter();
+                todo.extend(parts.map(|(part, more)| (part, less + more)));
+            }
+        }
+    }
+    found
+}
+
+/// The parts of some code that are never smaller than all of it, and how much larger they are at
+/// least.
+fn not_smaller(code: Code<'_>) -> Vec<(Code<'_>, u128)> {
+    let is_known = |side: &Code| side.is_known_number();
+    let mut parts = match *code.kind() {
+        Kind::Binary { op, left, right } => {
+            let [left, right] = [left, right].map(|side| code.at(side));
+            return match code.text_of(op) {
+                // `5 % -8` is 5, and `-13 & 0xff` is 243.
+                "%" => {
+                    let left = Some((left, 0)).filter(|(left, _)| is_unsigned(*left));
+                    let right = Some((right, 1)).filter(|(right, _)| is_known(right));
+                    left.into_iter().chain(right).collect()
+                }
+                "&" => {
+                    let sides = [left, right].into_iter();
+                    let sides = sides.filter(|side| is_known(side) || is_unsigned(*side));
+                    sides.map(|side| (side, 0)).collect()
+                }
+                _ => Vec::new(),
+            };
+        }
+        Kind::Cast { value, ty } => {
+            let value = code.at(value);
+            let cast = Cast::of(value, code.at(ty));
+            let is_kept = cast.is_some_and(|cast| cast.keeps_maximum(is_never_negative(value)));
+            return Vec::from_iter(is_kept.then_some((value, 0)));
+        }
+        Kind::Call { .. } | Kind::MethodCall { .. } => {
+            match (code.name(), code.receiver(), &code.args()[..]) {
+                ("min", Some(left), &[right]) | ("min", None, &[left, right]) => vec![left, right],
+                ("clamp", Some(_), &[_, max]) => vec![max],
+                ("from" | "try_from", None, &[value]) => vec![value],
+                (name, Some(value), _)
+                    if gives_the_number(name) && gives(name) != Some(Gives::InsideOr) =>
+                {
+                    vec![value]
+                }
+                _ => Vec::new(),
+            }
+        }
+        _ => return Vec::from_iter(code.unwrapped_once().map(|inside| (inside, 0))),
+    };
+    // One of the project can do anything.
+    if !parts.is_empty() && !code.sure_targets().is_empty() {
+        parts.clear();
+    }
+    parts.into_iter().map(|part| (part, 0)).collect()
+}
+
+/// The largest number that some code can stand for, if we know all of them.
+pub(super) fn largest_written(code: Code) -> Option<u128> {
     numbers(code)?.into_iter().max()
 }
 

@@ -49,6 +49,18 @@ impl Name {
     fn of(code: Code) -> Self {
         Name::from(&maximums::Name::of(code))
     }
+
+    /// The same for each `[0]` and `[i]` in it. A change of one can be a change of the other one.
+    pub fn with_any_index(&self) -> Self {
+        let mut name = self.clone();
+        let parts = name.own.iter_mut().chain(&mut name.others);
+        for part in parts.flat_map(|part| &mut part.field) {
+            if part.starts_with('[') {
+                "[]".clone_into(part);
+            }
+        }
+        name
+    }
 }
 
 impl From<&maximums::Name<'_>> for Name {

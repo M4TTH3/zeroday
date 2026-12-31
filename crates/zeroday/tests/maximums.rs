@@ -509,8 +509,13 @@ fn a_number_that_can_be_too_large_for_its_type() {
             "let n: u32 = r.read(); if n as u64 * 4294967296 > MAX { return; }",
             0,
         ),
+        // The largest `n` gives `u64::MAX` here.
         (
             "let n: u32 = r.read(); if n as u64 * 4294967297 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); if n as u64 * 4294967298 > MAX { return; }",
             1,
         ),
         (
@@ -667,6 +672,8 @@ fn a_function_can_answer_whether_it_is_small() {
     for helper in [
         "fn is_small(n: u64) -> bool { n <= MAX }",
         "fn is_small(n: u64) -> bool { n > 0 && n <= MAX }",
+        "fn is_small(n: u64) -> bool { n <= MAX && n > 0 }",
+        "fn is_small(n: u64) -> bool { !(n > MAX || n == 0) }",
         "fn is_small(n: u64) -> bool { if n > MAX { return false; } true }",
         "fn is_small(n: u64) -> bool { !is_large(n) } fn is_large(n: u64) -> bool { n > MAX }",
     ] {

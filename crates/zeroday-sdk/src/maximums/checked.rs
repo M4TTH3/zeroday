@@ -8,12 +8,11 @@ use zeroday_ast::Kind;
 use super::bounds::{Bound, bounds};
 use super::changes::Changes;
 use super::checks::{Check, Region, checks, checks_in_condition, limited_if};
-use super::far::End;
 use super::given::{given_by, sides_of};
 use super::helpers::{CheckHelpers, Limited};
 use super::names::Name;
 use super::others::Known;
-use super::spans::Spans;
+use super::spans::{Spans, is_choice};
 use super::values::{is_never_negative, is_signed, is_value};
 use crate::Code;
 use crate::comparison::{Harmful, Harmless, Step, steps_to};
@@ -30,7 +29,7 @@ pub(super) struct Checked<'a> {
     not_negative: HashMap<Name<'a>, Vec<NotNegative<'a>>>,
     /// What code such as `count.min(MAX)` says about its own value.
     pub given: Vec<Limited<'a>>,
-    /// Every `if` and `match` that gives a value to something else.
+    /// Every `if` and `match` that gives a value to something else, and what is like one.
     pub choices: Vec<Code<'a>>,
     /// What all callers make sure of.
     pub from_callers: Vec<Check<'a>>,
@@ -47,8 +46,7 @@ struct NotNegative<'a> {
 impl<'a> NotNegative<'a> {
     /// Whether that is so for the value that the number has in some code, and in all of a region.
     fn is_so(&self, at: Code, region: Region) -> bool {
-        self.region.start <= region.start
-            && region.end() <= self.region.end()
+        self.region.has(region)
             && self
                 .since
                 .as_ref()
@@ -65,11 +63,13 @@ impl<'a> Checked<'a> {
         let small = own_code(function).flat_map(|code| checks_in_condition(code, helpers));
         let checks: Vec<Check> = checks.chain(small).take(MAX_CHECKS).collect();
         let mut not_negative: HashMap<Name, Vec<NotNegative>> = HashMap::new();
-        // Only a minimum says that a number is not less than zero.
-        for check in checks.iter().filter(|check| !check.limited.end.is_most()) {
+        // A maximum of a number itself does not say that it is not less than zero.
+        let is_about_more = |limited: &Limited| !limited.end.is_most() || !is_value(limited.number);
+        let limits = checks.iter().filter(|check| is_about_more(&check.limited));
+        for check in limits {
             let limited = &check.limited;
             for known in limited.names() {
-                if !is_not_negative(known.end) {
+                if !known.says_not_negative() {
                     continue;
                 }
                 let changes = changes.changed_in(function);
@@ -115,7 +115,9 @@ impl<'a> Checked<'a> {
     /// Whether a number can be less than zero in some code, as far as we know. `-1 as usize` is
     /// huge.
     pub fn can_be_negative(&self, known: &Known<'a>, at: Code<'a>) -> bool {
-        known.is_signed && !self.is_not_negative(&known.name, at)
+        // For `count as i32`, it does not help that the count is not less than zero.
+        let is_other = known.cast_to.is_some();
+        known.is_signed && (is_other || !self.is_not_negative(&known.name, at))
     }
 
     pub fn is_not_negative(&self, name: &Name<'a>, at: Code<'a>) -> bool {
@@ -153,24 +155,6 @@ impl<'a> Checked<'a> {
     }
 }
 
-/// Whether something gets the value of this `if` or `match`. One that is the last thing in another
-/// one, or in a function, belongs to that.
-fn is_choice(code: Code) -> bool {
-    let is_part = |around: Code| {
-        matches!(
-            around.kind(),
-            Kind::Arm { .. }
-                | Kind::Block { .. }
-                | Kind::Closure { .. }
-                | Kind::Function { .. }
-                | Kind::If { .. }
-                | Kind::Match { .. }
-        )
-    };
-    let gives = matches!(code.kind(), Kind::If { .. } | Kind::Match { .. });
-    gives && !code.parent().is_none_or(is_part)
-}
-
 /// What `wanted.filter(|&count| count <= MAX)` gives, if some code is that.
 fn filtered<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> {
     let args = code.args();
@@ -190,13 +174,13 @@ fn filtered<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> 
         parts.is_some_and(|(by, field)| by == input && field.is_empty())
     };
     let known: Vec<Known> = limited.iter().flat_map(Limited::names).collect();
-    let mut not_negative = known.iter().filter(|known| is_not_negative(known.end));
+    let mut not_negative = known.iter().filter(|known| known.says_not_negative());
     let is_positive = not_negative.any(|known| is_input(&known.name));
     // The input of a closure mostly has no type, but what it comes from can have one.
     let is_signed = code.inside().any(|part| is_value(part) && is_signed(part));
     let all = limited.into_iter().filter_map(|limited| {
         let mut names = limited.names().into_iter();
-        let known = names.find(|known| is_input(&known.name))?;
+        let known = names.find(|known| known.cast_to.is_none() && is_input(&known.name))?;
         Some(Limited {
             number: code,
             field: Vec::new(),
@@ -211,11 +195,6 @@ fn filtered<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> 
         })
     });
     all.collect()
-}
-
-/// Whether a number with this minimum is not less than zero.
-pub(super) fn is_not_negative(end: End) -> bool {
-    matches!(end, End::Least(far) if far.number.is_some())
 }
 
 /// The code of a function, without that of a function inside of it.

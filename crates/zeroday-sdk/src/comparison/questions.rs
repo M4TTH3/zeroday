@@ -179,8 +179,8 @@ fn by_pattern<'a>(question: Code<'a>, on: Code<'a>, is: bool) -> Vec<Asked<'a>> 
             {
                 let pairs = parts.iter().zip(items);
                 let pairs = pairs.map(|(&part, &item)| (pattern.at(part), on.at(item)));
-                let mut asks: Vec<_> = pairs.filter(|(part, _)| !fits_always(*part)).collect();
-                let has_rest = asks.iter().any(|(part, _)| part.text() == "..");
+                let has_rest = parts.iter().any(|&part| pattern.at(part).text() == "..");
+                let mut asks: Vec<_> = pairs.filter(|(part, _)| !part.fits_always()).collect();
                 // If it does not fit, nobody knows which part it was.
                 if !has_rest && (is || asks.len() == 1) {
                     asks.reverse();
@@ -200,14 +200,6 @@ fn by_pattern<'a>(question: Code<'a>, on: Code<'a>, is: bool) -> Vec<Asked<'a>> 
         }
     }
     found
-}
-
-/// Whether a pattern is `_` or a name.
-fn fits_always(pattern: Code) -> bool {
-    match pattern.kind() {
-        Kind::Binding { inner: None, .. } => true,
-        _ => pattern.text() == "_",
-    }
 }
 
 /// The parts of `1 | 5..=9`. In the tree, `1 | 2 | 3` is a `1 | 2` with one more.

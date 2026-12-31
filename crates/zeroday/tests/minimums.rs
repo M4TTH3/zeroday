@@ -128,6 +128,23 @@ fn a_number_with_a_minimum() {
             ("if a && n > 3 { it(n); }", "4 by 3"),
             ("assert!(n > 0); it(n);", "1 by 0"),
             ("ensure!(n != 0, \"none\"); it(n);", "1"),
+            // Everything fits to a `()`, but the `..` can be before or after the zero.
+            (
+                "match (n, ()) { (0, ()) => return Err(E), _ => {} } it(n);",
+                "1",
+            ),
+            (
+                "match (n, m) { (0, _) => return Err(E), _ => {} } it(n);",
+                "1",
+            ),
+            (
+                "match (n, m) { (0, ..) => return Err(E), _ => {} } it(n);",
+                "-",
+            ),
+            (
+                "match (n, m) { (0, 1) => return Err(E), _ => {} } it(n);",
+                "-",
+            ),
             ("assert_ne!(n, 0); it(n);", "1"),
             ("assert_ne!(n, 0, \"none in {a}\"); it(n);", "1"),
             ("assert_eq!(n, 4); it(n);", "4 by 4"),
@@ -513,6 +530,66 @@ fn a_function_can_make_sure_of_a_minimum() {
     );
 }
 
+/// What the first part of `a && b` says is not so any more after all of it. The same goes for a
+/// block that a `break` can leave.
+#[test]
+fn a_function_that_can_end_before_its_check() {
+    let helpers = "
+        fn check(n: u64) -> Result<(), E> { if n > MAX { return Err(E); } Ok(()) }
+        fn is_ok(n: u64, a: bool) -> bool { n <= MAX && n >= MIN && a }
+        fn is_bad(n: u64, a: bool) -> bool { n > MAX || a }
+        fn is_short(name: &str, a: bool) -> bool { name.len() <= 100 && a }
+        fn with_label(n: u64, a: bool) -> Result<(), E> {
+            'all: { if a { break 'all Ok(()); } if n > MAX { return Err(E); } Ok(()) }
+        }
+        fn with_block(n: u64) -> Result<(), E> { { if n > MAX { return Err(E); } Ok(()) } }
+        fn before_label(n: u64, a: bool) -> Result<(), E> {
+            check(n)?;
+            'all: { if a { break 'all Ok(()); } log() }
+        }
+        fn in_an_arm(n: u64, a: bool) -> Result<u64, E> {
+            match a { true => Err(E), _ => saved(check(n)?) }
+        }
+        fn asks_later(i: i64, a: bool) -> bool { assert!(i <= 100); i >= 0 && a }
+        fn asks_before(i: i64, a: bool) -> bool { assert!(i <= 100 && i >= 0); a }
+        fn asks_for_a_log(i: i64) { assert!(i <= 100); if i >= 0 { log(); } }";
+    each(
+        most,
+        helpers,
+        &[
+            ("if is_ok(n, a) { it(n); }", "100 by MAX"),
+            ("if !is_bad(n, a) { it(n); }", "100 by MAX"),
+            (
+                "if is_short(&row.name, a) { list(&row.name); }",
+                "100 by 100",
+            ),
+            ("with_block(n)?; it(n);", "100 by MAX"),
+            ("before_label(n, a)?; it(n);", "100 by MAX"),
+            ("in_an_arm(n, a)?; it(n);", "100 by MAX"),
+            ("asks_before(i, a); it(i);", "100 by 100"),
+            // Here it can be too large.
+            ("if is_bad(n, a) { it(n); }", "-"),
+            ("if !is_ok(n, a) { log(); } it(n);", "-"),
+            ("is_ok(n, a); it(n);", "-"),
+            (
+                "if !is_short(&row.name, a) { log(); } list(&row.name);",
+                "-",
+            ),
+            ("with_label(n, a)?; it(n);", "-"),
+            ("asks_later(i, a); it(i);", "100 by 100 or negative"),
+            ("asks_for_a_log(i); it(i);", "100 by 100 or negative"),
+        ],
+    );
+    each(
+        least,
+        helpers,
+        &[
+            ("if is_ok(n, a) { it(n); }", "5 by MIN"),
+            ("if !is_ok(n, a) { log(); } it(n);", "-"),
+        ],
+    );
+}
+
 #[test]
 fn a_maximum_says_how_large_it_is() {
     each(
@@ -611,6 +688,11 @@ fn a_variable_gets_the_maximum() {
                 "100 by MAX n",
             ),
             ("let k = { log(); n.min(MAX) }; it(k);", "100 by MAX n"),
+            ("let k = 'a: { if n > MAX { break 'a m; } n }; it(k);", "-"),
+            (
+                "let k = 'a: { if a { break 'a m; } n.min(MAX) }; it(k);",
+                "-",
+            ),
             // `200 as i8` is less than zero.
             (
                 "let k = n.min(200) as i8; it(k);",
@@ -645,8 +727,24 @@ fn a_variable_gets_the_maximum() {
         "",
         &[
             ("let k = n.max(1); it(k);", "1 by 1 n"),
-            // With 32 bits, `1 << 32` is zero there.
-            ("let k = n.max(1) as usize; it(k);", "-"),
+            ("let k = n.max(1) as usize; it(k);", "1 by 1 n"),
+            // `1 << 32` is zero there.
+            ("let k = n.max(1) as u32; it(k);", "-"),
+            ("if n == 0 { return Err(E); } it(n as usize);", "1"),
+            ("if n == 0 { return Err(E); } it(n as u32);", "-"),
+            ("if i == 0 { return Err(E); } it(i as usize);", "not zero"),
+            (
+                "if n < 5 { return Err(E); } let k = n as i64; it(k);",
+                "not zero",
+            ),
+            (
+                "let z = r.z()?; if z == 0 { return Err(E); } it(z as usize);",
+                "not zero",
+            ),
+            (
+                "let z = r.z()?; if z == 0 { return Err(E); } it(z as u32);",
+                "-",
+            ),
             (
                 "let k = (w as u32).max(1) as usize; it(k);",
                 "1 by 1 w as u32",
@@ -660,6 +758,7 @@ fn a_variable_gets_the_maximum() {
             ),
             ("let k = n.max(m); m -= 1; it(k);", "by m n"),
             ("let k = n.max(m); m += 1; it(k);", "by n"),
+            ("let k = 'a: { if a { break 'a 0; } n.max(1) }; it(k);", "-"),
             ("let k = n.max(1) / 2; it(k);", "-"),
             ("let k = n.max(1) - 1; it(k);", "-"),
             ("let k = n.max(1) as u8; it(k);", "-"),
@@ -951,7 +1050,7 @@ fn a_cast_can_give_another_number() {
             ("let k = (i % 8) as usize; it(k);", "-"),
             ("let k = (i & 0xff) as usize; it(k);", "255 by 0xff"),
             // This can be the other one.
-            ("let k = n.checked_rem(9).unwrap_or(500); it(k);", "-"),
+            ("let k = n.checked_rem(9).unwrap_or(500); it(k);", "500"),
             ("let k = n.checked_rem(9).unwrap(); it(k);", "8 by <9 n"),
             ("let k = (i & j).min(100) as usize; it(k);", "-"),
             // `-2147483649 as i32` is `2147483647`.
@@ -996,6 +1095,146 @@ fn a_cast_can_give_another_number() {
             ("let k = max(n.max(1), m); it(k);", "-"),
         ],
     );
+}
+
+/// Both the check and what comes after it have the same cast.
+#[test]
+fn the_same_cast_as_in_the_check() {
+    let helpers = "
+        fn is_ok(k: usize) -> bool { k <= 100 }
+        fn check(i: i64) -> Result<(), E> { if i as usize > 100 { return Err(E); } Ok(()) }
+        fn check_part(n: u64) -> Result<(), E> { if n as u32 > 100 { return Err(E); } Ok(()) }";
+    let known = "100 by 100";
+    let after = |body: &str| format!("if i as usize > 100 {{ return Err(E); }} {body}");
+    let part = |body: &str| format!("if n as u32 > 100 {{ return Err(E); }} {body}");
+    let mut wrong = Vec::new();
+    let mut each = |body: String, expected: &str| {
+        let said = most(&body, helpers);
+        if said != expected {
+            wrong.push(format!("{body}\n    {said}, and not {expected}"));
+        }
+    };
+    // `-1 as usize` is huge, so the `i` is not less than zero.
+    each(after("it(i as usize);"), known);
+    each(after("it(i);"), known);
+    each(after("it(i as u128);"), known);
+    each(after("let k = i as usize; it(k);"), known);
+    each(after("let k = i; it(k as usize);"), known);
+    each(after("i = j; it(i as usize);"), "-");
+    each(after("i -= 1; it(i as usize);"), "-");
+    each(after("it(j as usize);"), "-");
+    each(
+        "if i as usize > m { return Err(E); } it(i as usize);".into(),
+        "by m",
+    );
+    each(
+        "if i as usize > m { return Err(E); } it(i);".into(),
+        "by m or negative",
+    );
+    each(
+        "if (i as usize) < xs.len() { it(i as usize); }".into(),
+        "by <xs.len()",
+    );
+    each(
+        "if i as usize / 2 > 50 { return Err(E); } it(i as usize);".into(),
+        "101",
+    );
+    each(
+        "if i as usize > 1 << 63 { return Err(E); } it(i);".into(),
+        "9223372036854775808 by 1 << 63 or negative",
+    );
+    each(
+        "if (i + 4) as usize > 100 { return Err(E); } it(i as usize);".into(),
+        "-",
+    );
+    each(
+        "if i.max(j) as usize > 100 { return Err(E); } it(i as usize);".into(),
+        "-",
+    );
+    each(
+        "if (i as u32) as usize > 100 { return Err(E); } it(i as usize);".into(),
+        "-",
+    );
+    each(
+        "if c as usize > 100 { return Err(E); } it(c as u16);".into(),
+        known,
+    );
+    each("if is_ok(i as usize) { it(i as usize); }".into(), known);
+    each(
+        "if !is_ok(i as usize) { return Err(E); } it(i);".into(),
+        known,
+    );
+    each("check(i)?; it(i as usize);".into(), known);
+    each(
+        "match i as usize { 0..=100 => it(i as usize), _ => {} }".into(),
+        known,
+    );
+    each(
+        "let y = r.read()?; if y as usize > 100 { return Err(E); } it(y as usize);".into(),
+        known,
+    );
+    // `n as u32` is also small for `1 << 32`.
+    each(part("it(n as u32);"), known);
+    each(part("let k = n as u32; it(k);"), known);
+    each(part("it(n as u32 as usize);"), known);
+    each(part("it(n);"), "-");
+    each(part("it(n as usize);"), "-");
+    each(part("it(n as u16);"), "-");
+    each(part("n -= 1; it(n as u32);"), "-");
+    each(part("it(m as u32);"), "-");
+    each(
+        "if n as i32 > 100 { return Err(E); } it(n as i32);".into(),
+        "100 by 100 or negative",
+    );
+    each(
+        "if n as i32 > 100 { return Err(E); } it(n as i32 as usize);".into(),
+        "-",
+    );
+    each(
+        "if n < 5 || n as i32 > 100 { return Err(E); } it(n as i32 as usize);".into(),
+        "-",
+    );
+    each("check_part(n)?; it(n);".into(), "-");
+    each(
+        "let k = Some(n).filter(|k| *k as u32 <= 100)?; it(k);".into(),
+        "-",
+    );
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The same for a number that is not zero.
+#[test]
+fn the_same_cast_as_in_the_check_of_a_minimum() {
+    each(
+        least,
+        "",
+        &[
+            ("if n as u32 == 0 { return Err(E); } it(n as u32);", "1"),
+            ("if n as u32 == 0 { return Err(E); } it(n);", "1"),
+            (
+                "if (n as u32) < 5 { return Err(E); } it(n as u32);",
+                "5 by 5",
+            ),
+            ("if (n as u32) < 5 { return Err(E); } it(n as u16);", "-"),
+            (
+                "if (n as i64) < 5 { return Err(E); } it(n as i64);",
+                "5 by 5",
+            ),
+            // `-1 as u64` is 18446744073709551615.
+            ("if (i as u64) < 5 { return Err(E); } it(i);", "not zero"),
+            (
+                "if (i as u64) < 5 { return Err(E); } it(i as u64);",
+                "5 by 5",
+            ),
+            (
+                "if n as u32 == 0 { return Err(E); } n += 1; it(n as u32);",
+                "-",
+            ),
+        ],
+    );
+    // It says nothing about whether the number itself is less than zero.
+    let body = "if i > 100 || (i as i32) < 0 { return Err(E); } it(i as usize);";
+    assert_eq!(most(body, ""), "-");
 }
 
 /// `-13 % 8` is `-5`, and `-13 & 0xff` is 243.
@@ -1096,6 +1335,142 @@ fn a_part_that_can_be_less_than_zero() {
     );
 }
 
+/// In a release build, a sum starts again at zero if it is too large for its type. So a small sum
+/// only says something if each part is small enough.
+#[test]
+fn a_sum_has_to_fit_in_its_type() {
+    let others = "
+        fn parse(n: u64) -> u64 { n }
+        mod scale { pub fn from(d: u32) -> u64 { (d as u64) << 32 } }";
+    let check = |sum: &str, then: &str, expected: &str| {
+        let variables = "let d: u32 = r.read_u32()?; let e: u32 = r.read_u32()?;
+             let y = r.read()?; let ks: Vec<u64> = vec![];";
+        let code = format!("{variables} if {sum} > 100 {{ return Err(E); }} {then}");
+        let said = most(&code, others);
+        (said != expected).then(|| format!("{sum}: {said}, and not {expected}"))
+    };
+    let known = "100 by 100";
+    let wrong = [
+        // `w` has 16 bits, and `d` and `e` have 32.
+        ("(w as u32) << 16", "it(w);", known),
+        ("(w as u32) << 20", "it(w);", "-"),
+        ("w as u32 * 65536", "it(w);", known),
+        ("w as u32 * 65536 * 4", "it(w);", "-"),
+        ("d as u32 * 4", "it(d);", "-"),
+        ("d as u64 * 4", "it(d);", known),
+        ("u32::from(w) + 9", "it(w);", known),
+        ("u32::from(w) + d", "it(w);", "-"),
+        ("u64::from(w) + d as u64", "it(w);", known),
+        // Each side fits, but not both together.
+        ("((d as u64) << 32) + e as u64", "it(d);", known),
+        ("((d as u64) << 32) + ((e as u64) << 32)", "it(d);", "-"),
+        // One that starts again is still small enough for the sum around it.
+        ("(d * 4) as u64 + e as u64", "it(d);", "-"),
+        ("(d * 4) as u64 + e as u64", "it(e);", known),
+        ("(w as u32 * 65536) as u64 * 65536", "it(w);", known),
+        // The other side can be anything.
+        ("d as u64 + n", "it(d);", "-"),
+        ("d as u64 + r.read_u64()?", "it(d);", "-"),
+        ("d as u64 + parse(n)", "it(d);", "-"),
+        ("d as u64 + unknown()", "it(d);", "-"),
+        ("d as u64 + y", "it(d);", "-"),
+        ("d as u64 + ks[0]", "it(d);", "-"),
+        ("d as u64 + !n", "it(d);", "-"),
+        ("d as u64 + (n ^ 1)", "it(d);", "-"),
+        ("d as u64 + n.pow(2)", "it(d);", "-"),
+        ("d as u64 + if a { n } else { 0 }", "it(d);", "-"),
+        ("d as u64 + (n - m)", "it(d);", "-"),
+        ("d as u64 + n.max(5)", "it(d);", "-"),
+        ("d as u64 + i as u64", "it(d);", "-"),
+        ("xs.len() + r.read_u64()? as usize", "list(&xs);", "-"),
+        ("n.max(d as u64 + m)", "it(d);", "-"),
+        ("n.max(d as u64 + m)", "it(n);", known),
+        // It is small.
+        ("d as u64 + n % 10", "it(d);", known),
+        ("d as u64 + (n & 0xff)", "it(d);", known),
+        ("d as u64 + (n >> 32)", "it(d);", known),
+        ("d as u64 + n / 4", "it(d);", known),
+        ("d as u64 + n.min(50)", "it(d);", known),
+        ("d as u64 + if a { 5 } else { 0 }", "it(d);", known),
+        ("d as u64 + ks.len() as u64", "it(d);", known),
+        ("xs.len() + ks.len() + 9", "list(&xs);", known),
+        // 128 bits have room for everything else.
+        ("n as u128 + m as u128", "it(n);", known),
+        ("u128::from(n) + u128::from(m)", "it(n);", known),
+        ("n as u128 * 4", "it(n);", known),
+        ("n as u128 * m as u128", "it(n);", "-"),
+        ("n as u128 + big", "it(n);", "-"),
+        ("(n * 4) as u128 + m as u128", "it(m);", known),
+        ("i as i128 + 4", "it(i);", "100 by 100 or negative"),
+        ("i as i128 + n as i128", "it(i);", "100 by 100 or negative"),
+        // The `j` can be `-1000`, and then the `i` can be 1100.
+        ("i as i128 + j as i128", "it(i);", "- or negative"),
+        // Nobody wrote the type of `y` down.
+        ("y * 4", "it(y);", known),
+        ("y as u64 * 4", "it(y);", known),
+        ("y + n", "it(y);", "-"),
+        ("y * 65536 * 65537", "it(y);", "-"),
+        // One of the project can do anything.
+        ("u64::from(d)", "it(d);", known),
+        ("scale::from(d)", "it(d);", "-"),
+    ];
+    let wrong = wrong.map(|(sum, then, expected)| check(sum, then, expected));
+    let wrong: Vec<String> = wrong.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // A variable is as large as what it is made from.
+    each(
+        most,
+        "",
+        &[
+            (
+                "let k = xs.len(); if k + 4 > 100 { return Err(E); } list(&xs);",
+                "100 by 100",
+            ),
+            (
+                "let k = w as u64 * 4; if k + 4 > 100 { return Err(E); } it(w);",
+                "100 by 100",
+            ),
+            (
+                "let k = n % 9; let l = k; if w as u64 + l > 100 { return Err(E); } it(w);",
+                "100 by 100",
+            ),
+            (
+                "let k = n + 4; if w as u64 + k > 100 { return Err(E); } it(w);",
+                "-",
+            ),
+            (
+                "let mut k = xs.len(); k += m; if k + 4 > 100 { return Err(E); } it(k);",
+                "-",
+            ),
+        ],
+    );
+}
+
+/// Each variable is made from the one before it, twice.
+#[test]
+fn a_long_sum_does_not_take_forever() {
+    let lines: String = (1..60)
+        .map(|k| format!("let k{k} = k{} + k{};", k - 1, k - 1))
+        .collect();
+    let body = format!("let k0 = w as u64; {lines} if k59 + 1 > 100 {{ return Err(E); }} it(w);");
+    assert_eq!(most(&body, ""), "-");
+    let sum = "w as u64 + ".repeat(150);
+    let body = format!("if {sum} 1 > 100 {{ return Err(E); }} it(w);");
+    assert_eq!(most(&body, ""), "100 by 100");
+    let deep = format!("{}n{}", "(".repeat(90), " + 1)".repeat(90));
+    let body = format!("if {deep} > 100 {{ return Err(E); }} it(n);");
+    assert_eq!(most(&body, ""), "-");
+}
+
+/// A change of one item can be a change of each other one.
+#[test]
+fn many_items_of_one_list_do_not_take_forever() {
+    let line = |k| format!("if xs[{k}] > 9 {{ return Err(E); }} xs[{k}] = 0;");
+    let lines: String = (0..4000).map(line).collect();
+    let body = format!("{lines} if xs[1] > 9 {{ return Err(E); }} it(xs[1]);");
+    assert_eq!(most(&body, ""), "9 by 9");
+}
+
 /// A number that comes out of an `if`, out of a function, or from everybody who calls one.
 #[test]
 fn a_number_from_somewhere_else() {
@@ -1172,6 +1547,599 @@ fn a_number_from_somewhere_else() {
             (
                 "let c = if i > 9 || i < 0 { 9 } else { i }; let k = c as usize; it(k);",
                 "9",
+            ),
+        ],
+    );
+}
+
+/// `if let Ok(k) = check(n)` is a `let` with another form.
+#[test]
+fn a_pattern_gets_the_number() {
+    let others = "
+        fn small(n: u64) -> Result<u64, E> { if n > MAX { return Err(E); } Ok(n) }
+        fn maybe(n: u64) -> Option<u64> { if n > MAX { None } else { Some(n) } }";
+    each(
+        most,
+        others,
+        &[
+            ("if let Ok(k) = small(n) { it(k); }", "100"),
+            ("if let Some(k) = maybe(n) { it(k); }", "100"),
+            ("if a && let Ok(k) = small(n) { it(k); }", "100"),
+            ("if let Ok(k) = small(n) && a { it(k); }", "100"),
+            ("if let Ok(k) = small(n) && it(k) { log(); }", "100"),
+            ("while let Some(k) = maybe(n) { it(k); }", "100"),
+            (
+                "if let Ok(k) = small(n) { let l = k as usize; it(l); }",
+                "100",
+            ),
+            (
+                "match small(n) { Ok(k) => it(k), Err(e) => return Err(e) }",
+                "100",
+            ),
+            ("match maybe(n) { None => log(), Some(k) => it(k) }", "100"),
+            (
+                "match maybe(n) { Some(k) if a => log(k), Some(l) => it(l), None => log() }",
+                "100",
+            ),
+            (
+                "match maybe(n) { Some(k) if it(k) => log(), _ => {} }",
+                "100",
+            ),
+            (
+                "match n.min(MAX) { 0 => log(), k => it(k) }",
+                "100 by MAX n",
+            ),
+            (
+                "if n > MAX { return Err(E); } match n { 0 => log(), k => it(k) }",
+                "100 by MAX",
+            ),
+            (
+                "match n { 0 => log(), k => { if n > MAX { return Err(E); } it(k); } }",
+                "100 by MAX",
+            ),
+            // It can be another one.
+            ("if let Ok(k) = small(n) { log(k); } else { it(n); }", "-"),
+            ("if let Ok(mut k) = small(n) { k = m; it(k); }", "-"),
+            ("while let Some(mut k) = maybe(n) { k += m; it(k); }", "-"),
+            ("if let Ok(k) = small(n) { log(k); } else { it(k); }", "-"),
+            ("if let Err(k) = small(n) { it(k); }", "-"),
+            ("match small(n) { Ok(k) => log(k), Err(k) => it(k) }", "-"),
+            (
+                "match (maybe(n), m) { (Some(k), l) => it(l), _ => {} }",
+                "-",
+            ),
+            (
+                "match maybe(n) { Some(k) => { let k = m; it(k); } _ => {} }",
+                "-",
+            ),
+        ],
+    );
+    each(
+        least,
+        "fn check(n: u64) -> Result<u64, E> { if n < MIN { return Err(E); } Ok(n) }",
+        &[
+            ("if let Ok(k) = check(n) { it(k); }", "5"),
+            ("match check(n) { Ok(k) => it(k), Err(_) => {} }", "5"),
+            (
+                "match check(n) { Ok(mut k) => { k -= 1; it(k) } _ => {} }",
+                "-",
+            ),
+        ],
+    );
+    each(
+        most,
+        "",
+        &[
+            (
+                "if xs.len() > 9 { return Err(E); } match xs { ys => list(&ys) }",
+                "9 by 9",
+            ),
+            ("if let Some(ys) = xs.get(..9) { list(ys); }", "9 by 9"),
+        ],
+    );
+}
+
+/// Each of these is an `if` in one line.
+#[test]
+fn a_method_that_gives_one_of_two_numbers() {
+    let others = "
+        fn small(n: u64) -> Result<u64, E> { if n > MAX { return Err(E); } Ok(n) }
+        fn off(i: i64) -> Result<i64, E> { if i > MAX { return Err(E); } Ok(i) }
+        mod own { impl Size { pub fn unwrap_or(self, n: u64) -> u64 { self.0 * n } } }";
+    each(
+        most,
+        others,
+        &[
+            // The larger one of both.
+            ("it(n.min(100).max(1));", "100"),
+            ("it(n.min(3).max(9));", "9"),
+            ("let k = n.min(100).max(1); it(k);", "100"),
+            ("it(i.min(100).max(1) as usize);", "100"),
+            ("it(std::cmp::max(n.min(100), 1));", "100"),
+            ("if n > MAX { return Err(E); } it(n.max(1));", "100"),
+            (
+                "if n > MAX || m > 200 { return Err(E); } it(n.max(m));",
+                "200",
+            ),
+            ("it(i.min(100).max(j));", "-"),
+            (
+                "if i > 100 || j > 9 { return Err(E); } it(i.max(j));",
+                "100 or negative",
+            ),
+            (
+                "if i > 100 || j > 9 || j < 0 { return Err(E); } it(i.max(j) as usize);",
+                "100",
+            ),
+            ("it(n.max(1));", "-"),
+            ("it(n.min(100).max(m));", "-"),
+            ("it(n.min(m).max(1));", "-"),
+            // What comes out of an option, or something else.
+            ("it(small(n).unwrap_or(5));", "100"),
+            ("it(small(n).unwrap_or(500));", "500"),
+            ("it(small(n).ok().unwrap_or(5));", "100"),
+            ("it(small(n).unwrap_or_default());", "100"),
+            ("it(small(n).unwrap_or_else(|_| 5));", "100"),
+            ("it(small(n).unwrap_or_else(|_| { log(); 5 }));", "100"),
+            ("it(small(n).unwrap_or_else(|_| panic!()));", "100"),
+            ("it(small(n).unwrap_or(m.min(200)));", "200"),
+            ("it(off(i).unwrap_or(5));", "100 or negative"),
+            ("it(small(n).unwrap_or(m));", "-"),
+            ("it(small(n).unwrap_or_else(|_| m));", "-"),
+            (
+                "it(small(n).unwrap_or_else(|_| { if a { return m; } 5 }));",
+                "-",
+            ),
+            (
+                "let z: Option<u64> = r.z(); it(z.filter(|z| *z <= 100).unwrap_or(20));",
+                "100",
+            ),
+            ("let z: Option<u64> = r.z(); it(z.unwrap_or(20));", "-"),
+            (
+                "let z: Size = r.z()?; if z > 100 { return Err(E); } it(z.unwrap_or(20));",
+                "-",
+            ),
+            // What a closure makes of it.
+            (
+                "let z: Option<u64> = r.z(); it(z.map_or(20, |z| z.min(100)));",
+                "100",
+            ),
+            (
+                "let z: Option<u64> = r.z(); it(z.map_or_else(|| 20, |z| z.min(100)));",
+                "100",
+            ),
+            (
+                "let z: Option<u64> = r.z(); it(z.map(|z| z.min(100)).unwrap_or(20));",
+                "100",
+            ),
+            (
+                "let z: Option<u64> = r.z(); let k = z.and_then(|z| if z > MAX { None } else { Some(z) })?; it(k);",
+                "100",
+            ),
+            (
+                "let z: Option<u64> = r.z(); it(z.map_or(m, |z| z.min(100)));",
+                "-",
+            ),
+            ("let z: Option<u64> = r.z(); it(z.map_or(20, |z| z));", "-"),
+            (
+                "let z: Option<u64> = r.z(); it(z.map_or(20, |z| { if a { return z; } z.min(100) }));",
+                "-",
+            ),
+        ],
+    );
+    each(
+        least,
+        "fn check(n: u64) -> Result<u64, E> { if n < MIN { return Err(E); } Ok(n) }",
+        &[
+            ("it(check(n).unwrap_or(9));", "5"),
+            ("it(check(n).unwrap_or(1));", "1"),
+            ("it(check(n).unwrap_or(0));", "-"),
+            ("it(check(n).unwrap_or_default());", "-"),
+            (
+                "let z: Option<u64> = r.z(); it(z.map_or(20, |z| z.max(3)));",
+                "3",
+            ),
+        ],
+    );
+}
+
+/// This keeps a maximum, but `5.min(-1)` can be huge as a `usize`.
+#[test]
+fn a_number_that_gets_smaller() {
+    let known = "if n > 100 { return Err(E); }";
+    let signed = "if i < 0 || i > 100 { return Err(E); }";
+    let both = "if i < 0 || i > 100 || j < 0 { return Err(E); }";
+    let mut wrong = Vec::new();
+    for (before, body, expected) in [
+        (known, "it(n.saturating_sub(1));", "100 by 100"),
+        (known, "it(n.saturating_sub(m));", "100 by 100"),
+        (known, "n = n.saturating_sub(1); it(n);", "100 by 100"),
+        (
+            known,
+            "let k = n.saturating_sub(m) as usize; it(k);",
+            "100 by 100",
+        ),
+        (
+            known,
+            "while a { it(n); n = n.saturating_sub(1); }",
+            "100 by 100",
+        ),
+        (
+            known,
+            "while a { it(n); n = n.saturating_sub(m); }",
+            "100 by 100",
+        ),
+        (known, "while a { it(n); n = n / 2; }", "100 by 100"),
+        (known, "while a { it(n); n = n.min(m); }", "100 by 100"),
+        (known, "while a { it(n); n = m.saturating_sub(n); }", "-"),
+        (known, "while a { it(n); n = m.saturating_sub(1); }", "-"),
+        (known, "while a { it(n); n = n.max(m); }", "-"),
+        (known, "while a { it(n); n = n - 1; }", "-"),
+        (known, "it(m.saturating_sub(n));", "-"),
+        (known, "it(n.saturating_sub(1) - 1);", "-"),
+        (
+            "if n < 1 || n > 100 { return Err(E); }",
+            "it(n - 1);",
+            "100 by 100",
+        ),
+        (
+            "if n < 1 || n > 100 { return Err(E); }",
+            "it(n.saturating_sub(1) - 1);",
+            "-",
+        ),
+        (
+            "",
+            "if row.size > 9 { return Err(E); } row.size = row.size.saturating_sub(1); it(row.size);",
+            "9 by 9",
+        ),
+        (
+            "",
+            "if row.size > 9 { return Err(E); } while a { it(row.size); row.size = row.size.saturating_sub(1); }",
+            "9 by 9",
+        ),
+        (
+            "",
+            "if row.size > 9 { return Err(E); } while a { it(row.size); row.size = m.saturating_sub(1); }",
+            "-",
+        ),
+        // With a sign, the other number can be less than zero.
+        (
+            signed,
+            "let k = i.saturating_sub(5); it(k);",
+            "100 by 100 or negative",
+        ),
+        (signed, "let k = i.saturating_sub(5); it(k as usize);", "-"),
+        (signed, "let k = i.saturating_sub(j); it(k);", "-"),
+        (signed, "while a { it(i); i = i.saturating_sub(j); }", "-"),
+        (signed, "let k = i.min(j) as usize; it(k);", "-"),
+        (signed, "let k = i.min(7) as usize; it(k);", "7 by 100 7 i"),
+        (signed, "let k = i.min(n as i64) as usize; it(k);", "-"),
+        (
+            signed,
+            "let k = i.min(w as i64) as usize; it(k);",
+            "100 by 100 i w as i64",
+        ),
+        (signed, "let k = (i / j) as usize; it(k);", "-"),
+        (signed, "let k = (i / 2) as usize; it(k);", "100 by 100"),
+        (signed, "let k = (i % j) as usize; it(k);", "100 by 100"),
+        (both, "let k = i.min(j) as usize; it(k);", "100 by 100 i j"),
+        (both, "let k = (i / j) as usize; it(k);", "100 by 100"),
+    ] {
+        let body = format!("{before} {body}");
+        let said = most(&body, "");
+        if said != expected {
+            wrong.push(format!("{body}\n    {said}, and not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// What a number was compared with can have a maximum itself.
+#[test]
+fn a_maximum_that_has_a_maximum() {
+    let taken = "let z: usize = r.z()?;";
+    let mut wrong = Vec::new();
+    for (body, expected) in [
+        ("for k in 0..n.min(100) { it(k); }", "99 by <n.min(100)"),
+        ("for k in 0..=n.min(MAX) { it(k); }", "100 by n.min(MAX)"),
+        (
+            "for k in 0..n.clamp(1, 100) { it(k); }",
+            "99 by <n.clamp(1, 100)",
+        ),
+        ("for k in 0..n % 100 { it(k); }", "98 by <n % 100"),
+        ("for k in 0..n & 0xff { it(k); }", "254 by <n & 0xff"),
+        (
+            "for k in 0..n.min(m).min(100) { it(k); }",
+            "99 by <n.min(m).min(100)",
+        ),
+        (
+            "for k in 0..std::cmp::min(n, 100) { it(k); }",
+            "99 by <std::cmp::min(n, 100)",
+        ),
+        (
+            "for k in 0..z.min(100) as u64 { it(k); }",
+            "99 by <z.min(100) as u64",
+        ),
+        (
+            "for k in 0..u64::try_from(z.min(100))? { it(k); }",
+            "99 by <u64::try_from(z.min(100))?",
+        ),
+        ("for k in 0..n.max(100) { it(k); }", "by <n.max(100)"),
+        ("for k in 0..n.min(m) { it(k); }", "by <n.min(m)"),
+        ("for k in 0..n % m { it(k); }", "by <n % m"),
+        (
+            "if n > m.min(100) { return Err(E); } it(n);",
+            "100 by m.min(100)",
+        ),
+        ("if n - m.min(5) > 100 { return Err(E); } it(n);", "105"),
+        ("if n / m.min(5) > 100 { return Err(E); } it(n);", "504"),
+        ("it(n % m.min(5));", "4 by <m.min(5) n"),
+        // The other one can be less than zero.
+        (
+            "if i / j.min(5) > 100 { return Err(E); } it(i);",
+            "- or negative",
+        ),
+        (
+            "if i >> j.min(5) > 100 { return Err(E); } it(i);",
+            "- or negative",
+        ),
+        ("it(i % j.min(5));", "-"),
+        (
+            "for k in 0..i.min(5) as u64 { it(k); }",
+            "by <i.min(5) as u64",
+        ),
+        (
+            "if n > (j & 7) as u64 { return Err(E); } it(n);",
+            "7 by (j & 7) as u64",
+        ),
+        // How long a list is.
+        ("list(&xs[..z.min(100)]);", "100 by z.min(100)"),
+        (
+            "let head = &xs[..xs.len().min(100)]; list(head);",
+            "100 by xs.len().min(100)",
+        ),
+        ("xs.truncate(z.min(100)); list(&xs);", "100 by z.min(100)"),
+        ("list(xs.iter().take(z.min(100)));", "100 by z.min(100)"),
+        ("xs.truncate(z.max(100)); list(&xs);", "by z.max(100)"),
+    ] {
+        let said = most(&format!("{taken} {body}"), "");
+        if said != expected {
+            wrong.push(format!("{body}\n    {said}, and not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// An item of a list has no name of its own.
+#[test]
+fn an_item_of_a_list() {
+    let others = "
+        fn is_ok(n: u64) -> bool { n <= 100 }
+        fn check(ks: &[u64]) -> Result<(), E> { if ks[0] > 100 { return Err(E); } Ok(()) }";
+    let mut wrong = Vec::new();
+    for (body, expected) in [
+        ("if ks[0] > 100 { return Err(E); } it(ks[0]);", "100 by 100"),
+        ("if ks[z] > 100 { return Err(E); } it(ks[z]);", "100 by 100"),
+        (
+            "if ks[0] > 100 { return Err(E); } let k = ks[0]; it(k);",
+            "100 by 100",
+        ),
+        (
+            "if ks[0] as usize > 100 { return Err(E); } it(ks[0] as u32);",
+            "100 by 100",
+        ),
+        ("if is_ok(ks[z]) { it(ks[z]); }", "100 by 100"),
+        ("check(&ks)?; it(ks[0]);", "100 by 100"),
+        ("ks[z] = n.min(100); it(ks[z]);", "100 by 100 n"),
+        ("if ks[z] > 100 { ks[z] = 100; } it(ks[z]);", "100 by 100"),
+        (
+            "if ks[0] > 100 { return Err(E); } while a { it(ks[0]); ks[1] /= 2; }",
+            "100 by 100",
+        ),
+        ("if n > ks[0] { return Err(E); } it(n);", "by ks[0]"),
+        (
+            "let map: HashMap<String, u64> = r.map(); if map[\"a\"] > 9 { return Err(E); } it(map[\"a\"]);",
+            "9 by 9",
+        ),
+        (
+            "let all: Vec<Vec<u64>> = r.all(); if all[0][z] > 9 { return Err(E); } it(all[0][z]);",
+            "9 by 9",
+        ),
+        // It can be another one.
+        ("if ks[0] > 100 { return Err(E); } it(ks[1]);", "-"),
+        ("if ks[z] > 100 { return Err(E); } z += 1; it(ks[z]);", "-"),
+        (
+            "if ks[z] > 100 { return Err(E); } ks[y] = m; it(ks[z]);",
+            "-",
+        ),
+        (
+            "if ks[0] > 100 { return Err(E); } ks[0] += m; it(ks[0]);",
+            "-",
+        ),
+        (
+            "if ks[0] > 100 { return Err(E); } ks.insert(0, m); it(ks[0]);",
+            "-",
+        ),
+        (
+            "if ks[0] > 100 { return Err(E); } ks = r.all(); it(ks[0]);",
+            "-",
+        ),
+        (
+            "if ks[0] > 100 { return Err(E); } for k in &mut ks { *k = m; } it(ks[0]);",
+            "-",
+        ),
+        (
+            "if ks[0] > 100 { return Err(E); } fill(&mut ks); it(ks[0]);",
+            "-",
+        ),
+        (
+            "if ks[r.next()] > 100 { return Err(E); } it(ks[r.next()]);",
+            "-",
+        ),
+        ("if n > ks[0] { return Err(E); } ks[0] = 0; it(n);", "-"),
+        ("if xs[..9] > ys { return Err(E); } it(xs[..9]);", "9 by 9"),
+    ] {
+        let body = format!("let mut ks: Vec<u64> = r.all(); let mut z: usize = r.z(); {body}");
+        let said = most(&body, others);
+        if said != expected {
+            wrong.push(format!("{body}\n    {said}, and not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    each(
+        least,
+        "",
+        &[
+            ("if xs[0] == 0 { return Err(E); } it(xs[0]);", "1"),
+            ("if xs[0] == 0 { return Err(E); } it(9 / xs[0]);", "-"),
+            ("if xs[0] == 0 { return Err(E); } it(xs[1]);", "-"),
+            ("xs[0] = n.max(3); it(xs[0]);", "3 by 3 n"),
+        ],
+    );
+}
+
+/// The check is in a closure or in an arm, and the number is what comes out of an option.
+#[test]
+fn a_check_of_what_is_inside() {
+    let known = "100 by 100";
+    let taken = "let z: Option<u64> = r.z();";
+    let mut wrong = Vec::new();
+    for (body, expected) in [
+        (
+            "if n.checked_add(m).is_none_or(|all| all > 100) { return Err(E); } it(n);",
+            known,
+        ),
+        (
+            "if n.checked_add(m).is_none_or(|all| all > 100) { return Err(E); } it(m);",
+            known,
+        ),
+        (
+            "if n.checked_add(m).is_none_or(|all| { all > 100 }) { return Err(E); } it(n);",
+            known,
+        ),
+        (
+            "if n.checked_add(m).is_none_or(|all| a || all > 100) { return Err(E); } it(n);",
+            known,
+        ),
+        (
+            "if n.checked_add(m).is_some_and(|all| all <= 100) { it(n); }",
+            known,
+        ),
+        (
+            "if !n.checked_add(m).is_some_and(|all| all <= 100) { return Err(E); } it(n);",
+            known,
+        ),
+        (
+            "if n.checked_mul(4).map_or(true, |all| all > 100) { return Err(E); } it(n);",
+            known,
+        ),
+        (
+            "if n.checked_mul(4).map_or(false, |all| all <= 100) { it(n); }",
+            known,
+        ),
+        (
+            "if a && n.checked_add(m).is_some_and(|all| all <= 100) && it(n) { log(); }",
+            known,
+        ),
+        (
+            "match n.checked_add(m) { Some(all) if all <= 100 => {} _ => return Err(E) } it(n);",
+            known,
+        ),
+        (
+            "match n.checked_add(m) { Some(all) if all <= 100 => it(n), _ => {} }",
+            known,
+        ),
+        (
+            "match n.checked_add(m) { Some(all) => { if all > 100 { return Err(E); } it(n); } _ => {} }",
+            known,
+        ),
+        (
+            "if z.is_none_or(|z| z > 100) { return Err(E); } it(z);",
+            known,
+        ),
+        // Without a number, nobody can use it.
+        (
+            "if z.is_some_and(|z| z > 100) { return Err(E); } it(z);",
+            known,
+        ),
+        (
+            "if z.is_some_and(|z| z > 100) { return Err(E); } let k = z.unwrap_or(5); it(k);",
+            "100",
+        ),
+        (
+            "if n.checked_mul(4).is_some_and(|all| all > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "if n.checked_mul(4).map_or(false, |all| all > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "if n.checked_mul(4).map_or(a, |all| all > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "match n.checked_add(m) { Some(all) if all > 100 => return Err(E), _ => {} } it(n);",
+            "-",
+        ),
+        (
+            "match n.checked_add(m) { Some(all) if all <= 100 => {} _ => log() } it(n);",
+            "-",
+        ),
+        (
+            "match n.checked_add(m) { Some(0..=9) => {} _ => return Err(E) } it(z);",
+            "-",
+        ),
+        // It is about something else.
+        (
+            "if n.checked_add(m).is_none_or(|all| all > 100) { it(n); }",
+            "-",
+        ),
+        (
+            "if n.checked_add(m).is_none_or(|all| m > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "if n.checked_add(m).is_none_or(|all| all > 100) { return Err(E); } n = big(); it(n);",
+            "-",
+        ),
+        (
+            "if n.checked_add(m).is_none_or(|all| a && all > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "if n.wrapping_add(m).frobnicate(|all| all > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "if n.overflowing_add(m).is_none_or(|(all, _)| all > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "if check(n).is_err_and(|e| e.code > 100) { return Err(E); } it(n);",
+            "-",
+        ),
+        (
+            "match (n, m) { (k, _) if k <= 100 => {} _ => return Err(E) } it(m);",
+            "-",
+        ),
+    ] {
+        let said = most(&format!("{taken} {body}"), "");
+        if said != expected {
+            wrong.push(format!("{body}\n    {said}, and not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    each(
+        least,
+        "",
+        &[
+            (
+                "let z: Option<u64> = r.z(); if z.is_none_or(|z| z < 5) { return Err(E); } it(z);",
+                "5 by 5",
+            ),
+            (
+                "let z: Option<u64> = r.z(); if z == Some(0) { return Err(E); } it(z);",
+                "-",
             ),
         ],
     );
@@ -1349,6 +2317,14 @@ fn the_index_of_something_in_data() {
             "< xs.iter().position(|x| *x == 3)",
         ),
         (
+            "if let Some(k) = xs.iter().position(|x| *x == 3) { it(k); }",
+            "< xs.iter().position(|x| *x == 3)",
+        ),
+        (
+            "match xs.iter().rposition(|x| *x == 3) { Some(k) => it(k), None => {} }",
+            "< xs.iter().rposition(|x| *x == 3)",
+        ),
+        (
             "let text: String = r.text(); for (k, x) in text.lines().enumerate() { it(k); }",
             "< text.lines().enumerate()",
         ),
@@ -1429,6 +2405,86 @@ fn a_loop_over_a_range() {
     );
 }
 
+/// `trim` can make a text shorter, but not longer.
+#[test]
+fn a_text_made_of_another_one() {
+    let known = "100 by 100";
+    let mut wrong = Vec::new();
+    let mut each = |say: fn(&str, &str) -> String, check: &str, body: &str, expected: &str| {
+        let body = format!("{check} {body}");
+        let said = say(
+            &body,
+            "pub struct Name; impl Name { pub fn trim(&self) -> String { all() } }",
+        );
+        if said != expected {
+            wrong.push(format!("{body}\n    {said}, and not {expected}"));
+        }
+    };
+    for (body, expected) in [
+        ("list(row.name.trim());", known),
+        ("let s = row.name.trim(); list(s);", known),
+        (
+            "let s = row.name.trim_start_matches('a').to_string(); list(&s);",
+            known,
+        ),
+        ("let s = row.name.strip_prefix(\"a\")?; list(s);", known),
+        (
+            "if let Some(s) = row.name.strip_suffix(\"a\") { list(s); }",
+            known,
+        ),
+        ("let s = row.name.to_ascii_lowercase(); list(&s);", known),
+        ("let s = row.name.trim().as_bytes(); list(s);", known),
+        // `ß` is `SS` as a large letter.
+        ("let s = row.name.to_uppercase(); list(&s);", "-"),
+        ("let s = row.name.replace('a', \"bc\"); list(&s);", "-"),
+        ("let s = row.other.trim(); list(s);", "-"),
+        (
+            "let s = row.name.strip_prefix(\"a\").unwrap_or(&row.other); list(s);",
+            "-",
+        ),
+    ] {
+        let check = "if row.name.len() > 100 { return Err(E); }";
+        each(most, check, body, expected);
+    }
+    for (body, expected) in [
+        ("let s = String::from_utf8(xs)?; list(&s);", known),
+        ("list(&String::from_utf8(xs)?);", known),
+        ("let s = std::str::from_utf8(&xs)?.trim(); list(s);", known),
+        (
+            "if let Ok(s) = std::str::from_utf8(&xs) { list(s); }",
+            known,
+        ),
+        (
+            "let s = std::str::from_utf8(&xs).unwrap_or_default(); list(s);",
+            known,
+        ),
+        // Each wrong byte gets three new ones.
+        ("let s = String::from_utf8_lossy(&xs); list(&s);", "-"),
+    ] {
+        let check = "if xs.len() > 100 { return Err(E); }";
+        each(most, check, body, expected);
+    }
+    for (body, expected) in [
+        ("let s = String::from_utf8(xs)?; list(&s);", "3 by 3"),
+        ("let s = xs.to_ascii_uppercase(); list(&s);", "3 by 3"),
+        ("let s = std::str::from_utf8(&xs)?.trim(); list(s);", "-"),
+        (
+            "let s = std::str::from_utf8(&xs).unwrap_or_default(); list(s);",
+            "-",
+        ),
+    ] {
+        let check = "if xs.len() < 3 { return Err(E); }";
+        each(least, check, body, expected);
+    }
+    each(
+        most,
+        "let s: Name = r.name(); if s.len() > 9 { return Err(E); }",
+        "let t = s.trim(); list(t);",
+        "-",
+    );
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_text_with_a_maximum() {
     let helpers = "
@@ -1497,11 +2553,78 @@ fn a_text_with_a_maximum() {
             ("if xs.len() < 9 { return Err(E); } list(&xs);", "-"),
             ("xs.truncate(9); xs.extend(ys); list(&xs);", "-"),
             ("let short = &xs[..9]; list(&xs);", "-"),
+            (
+                "let ys = { if xs.len() > 9 { return Err(E); } xs }; list(&ys);",
+                "9 by 9",
+            ),
+            (
+                "let ys = 'a: { if xs.len() > 9 { break 'a other(); } xs }; list(&ys);",
+                "-",
+            ),
             ("let _ = check(&row.name); list(&row.name);", "-"),
             ("only_logs(&row.name)?; list(&row.name);", "-"),
             ("check(&row.name)?; list(&row.other);", "-"),
         ],
     );
+}
+
+/// There can be a lot in five texts, but not in five numbers.
+#[test]
+fn a_short_list_with_small_items() {
+    let mut wrong = Vec::new();
+    for (ty, expected) in [
+        ("Vec<u8>", true),
+        ("&[u64]", true),
+        ("Vec<bool>", true),
+        ("Vec<Uuid>", true),
+        ("Vec<Option<u64>>", true),
+        ("Vec<[u8; 32]>", true),
+        ("Vec<(u64, Option<Uuid>)>", true),
+        ("Arc<Vec<u64>>", true),
+        ("Option<Vec<u64>>", true),
+        ("HashSet<u64>", true),
+        ("HashMap<u64, u64>", true),
+        ("HashMap<u64, u64, RandomState>", true),
+        ("MutexGuard<'_, Vec<u8>>", true),
+        ("RwLockReadGuard<'_, HashMap<Uuid, u64>>", true),
+        ("Vec<String>", false),
+        ("Vec<&[u8]>", false),
+        ("Vec<Box<[u8]>>", false),
+        ("Vec<[String; 2]>", false),
+        ("Vec<Option<String>>", false),
+        ("Vec<(u64, String)>", false),
+        ("Vec<Vec<u8>>", false),
+        ("Vec<Row>", false),
+        ("Vec<other::Uuid>", false),
+        ("HashMap<u64, String>", false),
+        ("HashMap<String, u64>", false),
+        ("MutexGuard<'_, Vec<String>>", false),
+        ("Unknown", false),
+    ] {
+        let code = format!(
+            "use std::collections::{{HashMap, HashSet, hash_map::RandomState}};
+             use std::sync::{{Arc, MutexGuard, RwLockReadGuard}}; use uuid::Uuid;
+             struct Row {{ id: u64 }} mod other {{ pub struct Uuid(pub String); }}
+             fn f(all: {ty}) {{ if all.len() > 5 {{ return; }} list(all); }}"
+        );
+        let found = run_once(&[("src/lib.rs", &code)], |cx, out| {
+            for text in in_time(|| cx.limited_texts()) {
+                out.report(text, "short");
+            }
+        });
+        if !found.is_empty() != expected {
+            wrong.push(ty);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let code = "fn f(q: Mutex<Vec<u8>>) {
+        let all = q.lock().unwrap(); if all.len() > 5 { return; } list(&all); }";
+    let found = run_once(&[("src/lib.rs", code)], |cx, out| {
+        for text in in_time(|| cx.limited_texts()) {
+            out.report(text, "short");
+        }
+    });
+    assert_eq!(found.len(), 1);
 }
 
 /// A long pattern of a visitor.
@@ -1536,6 +2659,14 @@ fn a_short_text_of_a_visitor() {
             "if check(&s.pattern).is_err() { return; } regex::Regex::new(&s.pattern);",
         ),
         (0, "s.pattern.truncate(200); regex::Regex::new(&s.pattern);"),
+        (
+            0,
+            "let p = &s.pattern[..s.pattern.len().min(200)]; regex::Regex::new(p);",
+        ),
+        (
+            1,
+            "let p = &s.pattern[..s.pattern.len().min(s.most)]; regex::Regex::new(p);",
+        ),
         (
             0,
             "let p: String = s.pattern.chars().take(200).collect(); regex::Regex::new(&p);",

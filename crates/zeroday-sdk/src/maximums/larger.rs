@@ -7,7 +7,7 @@ use super::others::Value;
 use super::ranges::{largest, smallest};
 use super::values::{fallback, gives_the_number, is_signed, is_value};
 use crate::Code;
-use crate::number::{Cast, Kept};
+use crate::number::{Cast, Kept, NumberType};
 
 /// The values that some code says something about if it has this minimum. After
 /// `a.min(b) > 0`, these are `a` and `b`. It says nothing about them for `a + b` and `a - b`,
@@ -17,12 +17,15 @@ pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
     let mut todo = vec![(code, end)];
     while let Some((code, end)) = todo.pop() {
         let end = end.of(code);
+        let value = |code, cast_to| Value {
+            code,
+            cast_to,
+            is_sure: true,
+            is_positive: false,
+            end,
+        };
         if is_value(code) {
-            found.push(Value {
-                code,
-                is_sure: true,
-                end,
-            });
+            found.push(value(code, None));
             continue;
         }
         match *code.kind() {
@@ -30,15 +33,23 @@ pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
                 let sides = [left, right].map(|side| code.at(side));
                 todo.extend(parts(code.text_of(op), sides, end));
             }
-            Kind::Cast { value, ty } => {
-                let value = code.at(value);
-                let kept = Cast::of(value, code.at(ty)).map(Cast::says_minimum);
-                let end = match kept {
-                    // `-1 as usize` is huge.
-                    Some(Kept::All) => Some(end),
-                    _ => end.only_not_zero(),
+            Kind::Cast { value: inside, ty } => {
+                let (inside, ty) = (code.at(inside), code.at(ty));
+                let cast = Cast::of(inside, ty);
+                let is_all = |cast: Cast| cast.says_minimum() == Kept::All;
+                let is_all = cast.is_some_and(is_all);
+                // `count as u32` can be zero for another `count`, but this one is not.
+                let is_new = cast.is_some_and(|cast| !is_all || cast.keeps_minimum() != Kept::All);
+                if is_new && is_value(inside) {
+                    found.push(value(inside, NumberType::named(ty.text())));
+                }
+                // `-1 as usize` is huge.
+                let end = if is_all {
+                    Some(end)
+                } else {
+                    end.only_not_zero()
                 };
-                todo.extend(end.map(|end| (value, end)));
+                todo.extend(end.map(|end| (inside, end)));
             }
             Kind::Unary { op, value } if code.text_of(op) == "*" => {
                 todo.push((code.at(value), end));

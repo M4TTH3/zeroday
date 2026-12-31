@@ -16,7 +16,7 @@ use super::names::Name;
 use super::others::Known;
 use super::same::Same;
 use super::spans::Spans;
-use super::values::{is_signed, is_unsigned, is_value};
+use super::values::{is_never_negative, is_signed, is_unsigned, is_value};
 use crate::Code;
 use crate::comparison::{ChangedIn, Harmful, Harmless};
 
@@ -169,10 +169,11 @@ fn is_copied(code: Code) -> bool {
         is_not_negative: true,
         number: Some(0),
     };
-    let is_let = |copy: Copied| matches!(copy.since.kind(), Kind::Let { .. });
-    [most, What::Least]
-        .into_iter()
-        .any(|what| followed(code, what, None).copied.is_some_and(is_let))
+    let is_new = |copy: &Copied| !matches!(copy.variable.since.kind(), Kind::Assign { .. });
+    [most, What::Least].into_iter().any(|what| {
+        let followed = followed(code, what, None, |_| true);
+        followed.copied.iter().any(is_new)
+    })
 }
 
 impl<'a> Search<'_, 'a> {
@@ -197,7 +198,7 @@ impl<'a> Search<'_, 'a> {
         places.extend(&followed.made);
         self.note_least(says, code);
         self.add(bound);
-        if let Some(check) = next(limited, says, &followed) {
+        for check in next(limited, says, &followed) {
             self.follow(&check);
         }
     }
@@ -226,7 +227,7 @@ impl<'a> Search<'_, 'a> {
         let mut todo = Vec::new();
         let by = self.changes_of_by(&check.limited);
         for known in check.limited.names() {
-            let harmless = harmless(known.end);
+            let harmless = known.harmless();
             let changes = self.same.changes(&known.name, harmless);
             if !check.limited.is_untouched(&changes) {
                 continue;
@@ -242,7 +243,8 @@ impl<'a> Search<'_, 'a> {
                 let uses = self.same.uses_since(&known.name, harmless, since, uses);
                 let range = check.region.start..check.region.end();
                 let uses = uses.iter().copied();
-                for one in uses.filter(|one| range.contains(&one.range().start)) {
+                let uses = uses.filter(|one| range.contains(&one.range().start));
+                for one in uses.filter_map(|one| known.at(one)) {
                     self.left = self.left.saturating_sub(1);
                     let can_be_negative = self.checked.can_be_negative(&known, one);
                     let by_since = check.limited.by_since;
@@ -355,24 +357,30 @@ impl<'a> Search<'_, 'a> {
         region: Region<'a>,
     ) -> Rc<Followed<'a>> {
         let what = match says.end {
-            _ if limited.parts_of_length > 0 => What::List,
+            end if limited.parts_of_length > 0 => What::List {
+                is_most: end.is_most(),
+            },
             End::Most(far) => What::Most {
-                is_not_negative: self.is_not_negative(limited, code, says, region),
+                is_not_negative: self.starts_not_negative(limited, code, says, region),
                 number: far.number.filter(|_| says.is_sure),
             },
             End::Least(_) => What::Least,
             End::NotZero => What::NotZero,
         };
+        let is_not_negative = |other: Code<'a>| {
+            is_never_negative(other) || self.checked.is_not_negative(&Name::of(other), other)
+        };
         let mut known = self.next.borrow_mut();
         let least = self.least.get(&code).copied();
         let found = known
             .entry((code, what))
-            .or_insert_with(|| Rc::new(followed(code, what, least)));
+            .or_insert_with(|| Rc::new(followed(code, what, least, is_not_negative)));
         Rc::clone(found)
     }
 
-    /// Whether a number is surely not less than zero, also if nobody wrote its type down.
-    fn is_not_negative(
+    /// Whether a number that has this maximum is surely not less than zero, also if nobody wrote its
+    /// type down.
+    fn starts_not_negative(
         &self,
         limited: &Limited<'a>,
         code: Code<'a>,
@@ -394,15 +402,18 @@ impl<'a> Search<'_, 'a> {
     /// The same check for the `size` in
     /// `let size = names.len(); if names.is_empty() { return; }`.
     fn earlier_copies(&self, check: &Check<'a>, known: &Known<'a>) -> Vec<Check<'a>> {
+        if known.cast_to.is_some() {
+            return Vec::new();
+        }
         let copies = self.copies.get(&known.name).into_iter().flatten();
         let start = check.region.start;
         let copies = copies.filter(|copy| copy.range().start < start);
-        let checks = copies.rev().take(MAX_COPIES).filter_map(|&copy| {
+        let checks = copies.rev().take(MAX_COPIES).flat_map(|&copy| {
             // The number has to be the same from there on.
             let changes = self.same.changes(&known.name, Harmless::Nothing);
             let since = known.since.unwrap_or(check.limited.since);
             if !self.same.is_same(&changes, copy, since) {
-                return None;
+                return Vec::new();
             }
             let says = Says {
                 end: known.end,
@@ -418,59 +429,52 @@ impl<'a> Search<'_, 'a> {
                 ..check.limited.clone()
             };
             let followed = self.followed(&limited, copy, says, check.region);
-            let next = next(&limited, says, &followed)?;
-            let is_there = next.region.start <= start && start < next.region.end();
-            is_there.then_some(Check {
+            let next = next(&limited, says, &followed).into_iter();
+            let next = next.filter(|next| next.region.start <= start && start < next.region.end());
+            let next = next.map(|next| Check {
                 region: check.region,
                 ..next
-            })
+            });
+            next.collect()
         });
         checks.collect()
     }
 }
 
-/// The same check for the variable that gets a number.
-fn next<'a>(limited: &Limited<'a>, says: Says, followed: &Followed<'a>) -> Option<Check<'a>> {
-    let copy = followed.copied?;
-    let is_not_negative = match copy.what {
-        What::Most {
-            is_not_negative, ..
-        } => is_not_negative,
-        _ => !says.can_be_negative,
-    };
-    let limited = Limited {
-        number: copy.variable,
-        field: match copy.what {
-            What::List => vec![".len()"],
-            _ => Vec::new(),
-        },
-        end: match copy.what {
-            What::NotZero => End::NotZero,
-            _ => says.end,
-        },
-        is_sure: says.is_sure,
-        is_signed: copy.is_signed.unwrap_or(limited.is_signed) && says.end.is_most(),
-        is_positive: is_not_negative,
-        is_by_changed: says.is_by_changed,
-        is_copy: true,
-        since: copy.since,
-        untouched: None,
-        ..limited.clone()
-    };
-    Some(Check {
-        limited,
-        region: copy.region,
-    })
-}
-
-/// A change that keeps this maximum or minimum. Only then we ask whether it is zero, and not how
-/// large it is.
-pub(super) fn harmless(end: End) -> Harmless {
-    match end {
-        End::Most(_) => Harmless::Smaller { surely: false },
-        End::Least(_) => Harmless::Larger { surely: false },
-        End::NotZero => Harmless::Nothing,
-    }
+/// The same check for each variable that gets a number.
+fn next<'a>(limited: &Limited<'a>, says: Says, followed: &Followed<'a>) -> Vec<Check<'a>> {
+    let checks = followed.copied.iter().map(|copy| {
+        let is_not_negative = match copy.what {
+            What::Most {
+                is_not_negative, ..
+            } => is_not_negative,
+            _ => !says.can_be_negative,
+        };
+        let limited = Limited {
+            number: copy.variable.code,
+            field: match copy.what {
+                What::List { .. } => vec![".len()"],
+                _ => Vec::new(),
+            },
+            end: match copy.what {
+                What::NotZero => End::NotZero,
+                _ => says.end,
+            },
+            is_sure: says.is_sure,
+            is_signed: copy.is_signed.unwrap_or(limited.is_signed) && says.end.is_most(),
+            is_positive: is_not_negative,
+            is_by_changed: says.is_by_changed,
+            is_copy: true,
+            since: copy.variable.since,
+            untouched: None,
+            ..limited.clone()
+        };
+        Check {
+            limited,
+            region: copy.variable.region,
+        }
+    });
+    checks.collect()
 }
 
 /// The maximum of a text in bytes, if this is for its characters.
