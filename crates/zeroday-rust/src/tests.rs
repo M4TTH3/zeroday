@@ -737,6 +737,45 @@ fn blocks_of_such_a_macro_are_read_by_themselves() {
     assert!((1_000..3_000).contains(&found), "{found}");
 }
 
+/// The macro can use them as the types of fields. As values, `Vec<u8>` is no Rust. For a `&str`, only
+/// the `str` is a type of its own.
+#[test]
+fn types_in_such_a_macro_are_read_by_themselves() {
+    let types = |body: &str| {
+        let tree = tree(&format!("/* é */ config! {{ {body} }}"));
+        let is_macro = |id: &NodeId| matches!(tree.kind(*id), Kind::Macro { .. });
+        let node = tree.nodes().find(is_macro).unwrap();
+        let extra = tree.extra(node).iter();
+        let types = extra.map(|&id| tree.text(tree.node(id).span).to_owned());
+        types.collect::<Vec<_>>()
+    };
+    let nested = |levels: usize| {
+        let (open, close) = ("{ a: ".repeat(levels), " }".repeat(levels));
+        format!("{open} Vec<u8> {close}")
+    };
+    for (body, expected) in [
+        (
+            "Mail { hosts: Vec<(u8, String)>, port: u16 }",
+            &["Vec<(u8, String)>"][..],
+        ),
+        (
+            "Mail { name: &'static str = \"a\"; all: std::vec::Vec<Vec<u8>>, }",
+            &["str", "std::vec::Vec<Vec<u8>>"],
+        ),
+        ("a: Box<dyn Fn(u8) -> u8>", &["Box<dyn Fn(u8) -> u8>"]),
+        // These are no types.
+        ("a: u8 = b < c", &[]),
+        ("a => b { c: if d < e { f } }", &[]),
+        ("a: Vec<u8 b> c: fn(", &[]),
+        // Real macros have a few levels.
+        (&nested(7), &["Vec<u8>"]),
+        (&nested(8), &[]),
+    ] {
+        assert_eq!(types(body), expected, "{body}");
+    }
+    assert_eq!(types(&"a: Vec<u8>, ".repeat(1_500)).len(), 1_000);
+}
+
 #[test]
 fn select_has_branches() {
     let see = |body: &str| {

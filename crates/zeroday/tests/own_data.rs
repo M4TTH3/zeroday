@@ -350,6 +350,28 @@ fn a_text_can_hide_a_field() {
             "fn f(u: &User) { log::info!(\"{}\", other(u)) }",
         ),
         (1, USER.to_owned(), debug),
+        // An attribute says what the text is.
+        (
+            0,
+            format!(
+                "{USER} #[derive(Debug, thiserror::Error)] enum Fault {{ #[error(\"no\")] Of(User), #[error(\"{{0}}\")] Other(u8) }}"
+            ),
+            "fn f(e: &Fault) { log::info!(\"{e}\") }",
+        ),
+        (
+            1,
+            format!(
+                "{USER} #[derive(Debug, thiserror::Error)] enum Fault {{ #[error(\"no {{0}}\")] Of(User), #[error(\"{{0}}\")] Other(u8) }}"
+            ),
+            "fn f(e: &Fault) { log::info!(\"{e}\") }",
+        ),
+        (
+            1,
+            format!(
+                "{USER} #[derive(Debug, thiserror::Error)] enum Fault {{ #[error(\"no\")] Of(User), #[error(\"{{0}}\")] Other(u8) }}"
+            ),
+            "fn f(e: &Fault) { log::info!(\"{e:?}\") }",
+        ),
     ];
     let taint = |_: &ProjectCx| {
         let taint = Taint::new().source(field("crate::User::email"));
@@ -1457,6 +1479,44 @@ fn a_rule_can_follow_errors() {
         fn e() -> Result<(), String> { see(find()?); Ok(()) }";
     finds(plain, &[(0, code)]);
     finds(|cx| plain(cx).through_errors(), &[(4, code)]);
+}
+
+/// The text of an error only has what the attribute of its case names.
+#[test]
+fn the_text_of_an_own_error_can_hide_what_is_in_it() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(call("crate::secret"));
+        taint.sink(call("crate::see").arg(0)).through_errors()
+    }
+    let with = |text: &str, code: &str| {
+        format!(
+            "fn secret() -> String {{ read() }} fn see<T>(x: T) {{}}
+             #[derive(Debug, thiserror::Error)] pub enum Failed {{
+                 #[error({text})] Text(String), #[error(\"no {{0}}\")] Number(u8) }}
+             fn find(x: u8) -> Result<u8, Failed> {{ if x > 9 {{ return Err(Failed::Number(x)); }} Err(Failed::Text(secret())) }}
+             {code}"
+        )
+    };
+    let to_string = "fn a() { if let Err(e) = find(1) { see(e.to_string()) } }";
+    let format = "fn a() { find(1).map_err(|e| see(format!(\"no: {e}\"))); }";
+    let further = "fn a() -> Result<u8, String> { find(1).map_err(|e| e.to_string()) }
+        fn b() { if let Err(e) = a() { see(e) } }";
+    let debug = "fn a() { find(1).map_err(|e| see(format!(\"no: {e:?}\"))); }";
+    let inside = "fn a() { if let Err(Failed::Text(text)) = find(1) { see(text) } }";
+    let (hides, shows) = ("\"try again\"", "\"no {0}\"");
+    let codes = [
+        (0, with(hides, to_string)),
+        (0, with(hides, format)),
+        (0, with(hides, further)),
+        (1, with(hides, debug)),
+        (1, with(hides, inside)),
+        (1, with(shows, to_string)),
+        (1, with(shows, format)),
+        (1, with(shows, further)),
+        (1, with("transparent", to_string)),
+    ];
+    let codes = codes.each_ref().map(|(count, code)| (*count, &**code));
+    finds(taint, &codes);
 }
 
 #[test]

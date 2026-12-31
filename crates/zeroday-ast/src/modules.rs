@@ -31,6 +31,10 @@ pub struct Package {
     /// Each has the name of the program, such as `bin::tool`. For the library it
     /// is empty.
     pub starts: Vec<(String, String)>,
+    /// What cargo does not look for by itself, because the `Cargo.toml` has a line such as
+    /// `autotests = false`. That is `bin`, `tests`, `benches` or `examples`, and then only the
+    /// files in `starts` count.
+    pub only_listed: Vec<&'static str>,
     /// Whether it is only there to test others, or to show how to use them.
     pub is_test: bool,
     /// The edition of Rust that it is written in, such as 2021. `None` if we do not know.
@@ -122,6 +126,62 @@ fn packages_of(path: &str, folders: &HashMap<&str, usize>) -> Vec<usize> {
         .collect()
 }
 
+/// Every file where a program or library starts, with the package that it is one of. The library
+/// goes first, because a file can also be used by the program.
+fn starts_in(
+    packages: &[Package],
+    own: &[Vec<usize>],
+    numbers: &HashMap<&str, usize>,
+    files: &[(String, Tree)],
+) -> Vec<(usize, Start, Option<usize>)> {
+    // What a line such as `[[test]] path = "all.rs"` leads to.
+    let listed = |package: &Package| {
+        let paths = package.starts.iter();
+        let paths = paths.filter_map(|(path, _)| clean_path(&format!("{}/{path}", package.folder)));
+        paths.collect::<HashSet<String>>()
+    };
+    let listed: Vec<HashSet<String>> = packages.iter().map(listed).collect();
+    let is_found = |path: &str, start: &Start, package: Option<usize>| {
+        package.is_none_or(|number| {
+            let only_listed = &packages[number].only_listed;
+            !only_listed.contains(&start.folder()) || listed[number].contains(path)
+        })
+    };
+
+    let mut starts: Vec<(usize, Start, Option<usize>)> = Vec::new();
+    for (number, (path, _)) in files.iter().enumerate() {
+        // Cargo does not care about other packages in the folders below, so
+        // `src/lib.rs` belongs to the top even if there is a `src/Cargo.toml`.
+        let all = own[number].iter().copied().map(Some);
+        let none = own[number].is_empty().then_some(None);
+        for package in all.chain(none) {
+            let folder = package.map_or("", |number| packages[number].folder.as_str());
+            let start = Start::usual(inside(path, folder));
+            if let Some(start) = start.filter(|start| is_found(path, start, package)) {
+                starts.push((number, start, package));
+            }
+        }
+    }
+    for (number, package) in packages.iter().enumerate() {
+        for (path, name) in &package.starts {
+            let path = clean_path(&format!("{}/{path}", package.folder));
+            let Some(&file) = path.and_then(|path| numbers.get(path.as_str())) else {
+                continue;
+            };
+            let start = Start::named(name);
+            // `[[bin]] path = "src/main.rs"` says nothing new.
+            let is_known = |(other, known, package): &(usize, Start, Option<usize>)| {
+                (*other, *package) == (file, Some(number)) && known.is_like(&start)
+            };
+            if !starts.iter().any(is_known) {
+                starts.push((file, start, Some(number)));
+            }
+        }
+    }
+    starts.sort_by_key(|(_, start, _)| !start.name.is_empty());
+    starts
+}
+
 /// Works out where all files belong.
 pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
     let paths = files.iter().map(|(path, _)| path.as_str());
@@ -148,42 +208,12 @@ pub fn find(files: &[(String, Tree)], packages: &[Package]) -> Homes {
         None => (NO_PACKAGE, ""),
     };
 
-    // The library goes first, because a file can also be used by the program.
-    let mut starts: Vec<(usize, Start, Option<usize>)> = Vec::new();
-    for (number, (path, _)) in files.iter().enumerate() {
-        // Cargo does not care about other packages in the folders below, so
-        // `src/lib.rs` belongs to the top even if there is a `src/Cargo.toml`.
-        let all = own[number].iter().copied().map(Some);
-        let none = own[number].is_empty().then_some(None);
-        for package in all.chain(none) {
-            let (_, folder) = describe(package);
-            if let Some(start) = Start::usual(inside(path, folder)) {
-                starts.push((number, start, package));
-            }
-        }
-    }
-    for (number, package) in packages.iter().enumerate() {
-        for (path, name) in &package.starts {
-            let path = clean_path(&format!("{}/{path}", package.folder));
-            let Some(&file) = path.and_then(|path| finder.numbers.get(path.as_str())) else {
-                continue;
-            };
-            let start = Start::named(name);
-            // `[[bin]] path = "src/main.rs"` says nothing new.
-            let is_known = |(other, known, package): &(usize, Start, Option<usize>)| {
-                (*other, *package) == (file, Some(number)) && known.is_like(&start)
-            };
-            if !starts.iter().any(is_known) {
-                starts.push((file, start, Some(number)));
-            }
-        }
-    }
+    let starts = starts_in(packages, &own, &finder.numbers, files);
     let with_library: HashSet<Option<usize>> = starts
         .iter()
         .filter(|(_, start, _)| start.name.is_empty())
         .map(|(_, _, package)| *package)
         .collect();
-    starts.sort_by_key(|(_, start, _)| !start.name.is_empty());
     for (file, start, package) in starts {
         let (name, _) = describe(package);
         let is_alone = start.name == MAIN && !with_library.contains(&package);
@@ -243,6 +273,15 @@ impl Start {
     /// can be another one.
     fn is_like(&self, other: &Start) -> bool {
         (self.name.is_empty(), self.is_test) == (other.name.is_empty(), other.is_test)
+    }
+
+    /// The kind of program, as in [`Package::only_listed`]. Empty for a library.
+    fn folder(&self) -> &str {
+        match self.name.split_once("::") {
+            Some((folder, _)) => folder,
+            None if self.name == MAIN => "bin",
+            None => "",
+        }
     }
 
     /// The places Cargo looks at by itself.

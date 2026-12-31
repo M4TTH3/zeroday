@@ -638,8 +638,8 @@ impl Wanted<'_> {
             if ty.args.iter().any(|arg| self.is_with_it(arg)) {
                 return false;
             }
-            if let Some((ty, fields)) = shown::fields_in_text(project, code, how) {
-                if fields.iter().any(|field| self.leads(&ty, field)) {
+            if let Some(shown) = shown::fields_in_text(project, ty, how) {
+                if shown.iter().any(|one| self.leads(&one.owner, &one.field)) {
                     return false;
                 }
                 continue;
@@ -666,12 +666,15 @@ impl Wanted<'_> {
         ty.is_some_and(|ty| ty.with_parts().all(Type::is_known))
     }
 
-    /// The fields of a struct, each with its name or number, or the cases of an enum.
+    /// The fields of a struct or of a case, each with its name or number, or the cases of an enum.
     fn parts_of(&self, ty: &str) -> Vec<(String, Place)> {
         let mut parts = Vec::new();
-        for &ty in self.project.defined(ty) {
+        let places = self.project.defined(ty).iter();
+        for &ty in places.chain(self.project.cases(ty)) {
             let tree = &self.project.file(ty.file).tree;
-            let Kind::TypeDef { parts: all, .. } = tree.kind(ty.node) else {
+            let (Kind::TypeDef { parts: all, .. } | Kind::Variant { parts: all, .. }) =
+                tree.kind(ty.node)
+            else {
                 continue;
             };
             parts.extend(all.iter().enumerate().map(|(number, &node)| {

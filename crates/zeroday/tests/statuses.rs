@@ -270,6 +270,13 @@ fn answers_of_your_own_functions() {
                  fn check() -> Result<(), StatusCode> { if x { return Err(StatusCode::UNAUTHORIZED); } Ok(()) }",
                 &["401 no", "?"],
             ),
+            // An error with a status that nobody knows is still no good answer.
+            (
+                "fn load() -> Result<Json<u8>, StatusCode> { refuse(1) }
+                 fn refuse(n: u8) -> Result<Json<u8>, StatusCode> { Err(status_of(n)) }
+                 fn status_of(n: u8) -> StatusCode { n.status }",
+                &["? no"],
+            ),
             // One of the two says nothing about its answer.
             (
                 "fn load() -> Result<Json<u8>, AppError> { check()?; Ok(Json(1)) }
@@ -304,6 +311,213 @@ fn answers_of_your_own_functions() {
             (
                 "fn load() -> Vec<u8> { a().status(b()).go() }",
                 &["?"],
+            ),
+        ],
+    );
+}
+
+/// The status is in a field of an own error, or it comes from the caller.
+#[test]
+fn answers_of_your_own_error() {
+    let start = "use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};
+        pub struct AppError { status: StatusCode, message: String }
+        impl AppError {
+            pub fn new(status: StatusCode, text: &str) -> Self { Self { status, message: text.into() } }
+            pub fn not_found(text: &str) -> Self { Self { status: StatusCode::NOT_FOUND, message: text.into() } }
+            pub fn gone() -> Self { Self::new(StatusCode::GONE, \"gone\") }
+            pub fn fine() -> Self { Self::new(StatusCode::OK, \"fine\") }
+            pub fn any(n: u8) -> Self { if n > 1 { return Self::gone(); } Self::not_found(\"no\") }
+            pub fn of(e: Fault) -> Self { Self::new(e.code(), \"no\") }
+            pub fn text(self, message: String) -> Self { Self { message, ..self } }
+            pub fn with(mut self, status: StatusCode) -> Self { self.status = status; self }
+        }
+        impl From<Fault> for AppError { fn from(_: Fault) -> Self { AppError::not_found(\"no\") } }
+        impl From<u8> for AppError { fn from(_: u8) -> Self { AppError::gone() } }
+        impl IntoResponse for AppError { fn into_response(self) -> Response { (self.status, Json(self.message)).into_response() } }
+        fn refuse(status: StatusCode, text: &str) -> Response { log(text); (status, Json(text)).into_response() }
+        fn again(n: u8, status: StatusCode) -> Response { if n > 1 { return again(n - 1, StatusCode::OK); } status.into_response() }
+        fn pass(e: AppError) -> Response { e.into_response() }";
+    check(
+        start,
+        &[
+            ("AppError::not_found(\"x\").into_response()", &["404 no"]),
+            ("return AppError::gone().into_response()", &["410 no"]),
+            ("AppError::fine().into_response()", &["200"]),
+            ("AppError::any(x.n).into_response()", &["404|410 no"]),
+            (
+                "AppError::new(StatusCode::CONFLICT, \"x\").into_response()",
+                &["409 no"],
+            ),
+            (
+                "AppError { status: StatusCode::CONFLICT, message: x }.into_response()",
+                &["409 no"],
+            ),
+            (
+                "let e = AppError::gone(); log(&e); e.into_response()",
+                &["410 no"],
+            ),
+            (
+                "let e = if x.a { AppError::gone() } else { AppError::not_found(\"x\") }; e.into_response()",
+                &["404|410 no"],
+            ),
+            ("AppError::gone().text(x).into_response()", &["410 no"]),
+            ("pass(AppError::gone())", &["410 no"]),
+            ("(AppError::gone().status, \"no\")", &["410 no"]),
+            ("refuse(StatusCode::CONFLICT, \"no\")", &["409 no"]),
+            ("refuse(StatusCode::OK, \"yes\")", &["200"]),
+            (
+                "if x.a { return refuse(StatusCode::CONFLICT, \"a\"); } refuse(StatusCode::OK, \"b\")",
+                &["409 no", "200"],
+            ),
+            (
+                "match x { A => refuse(StatusCode::CONFLICT, \"a\"), B => refuse(StatusCode::OK, \"b\") }",
+                &["409 no", "200"],
+            ),
+            ("Ok(refuse(StatusCode::CONFLICT, \"no\"))", &["409 no"]),
+            // Which `from` it is says the type of what it gets.
+            (
+                "let e: Fault = x.fault; AppError::from(e).into_response()",
+                &["404 no"],
+            ),
+            ("AppError::from(1u8).into_response()", &["410 no"]),
+            // Nobody knows the status, or not all of them.
+            ("refuse(x.status, \"no\")", &["?"]),
+            ("AppError::new(x.status, \"no\").into_response()", &["?"]),
+            ("AppError::of(x.fault).into_response()", &["?"]),
+            ("x.error.into_response()", &["?"]),
+            ("again(2, StatusCode::GONE)", &["?"]),
+            // Something can change it.
+            (
+                "let mut e = AppError::gone(); e.status = StatusCode::OK; e.into_response()",
+                &["?"],
+            ),
+            (
+                "AppError::gone().with(StatusCode::OK).into_response()",
+                &["?"],
+            ),
+            // It is an error, and nobody asks the type of an `Err` for its answer.
+            ("Err(AppError::gone())", &["? no"]),
+        ],
+    );
+}
+
+/// All the ways to get at the field.
+#[test]
+fn a_status_in_a_field() {
+    let app = |fields: &str, new: &str, answer: &str| {
+        format!(
+            "use axum::{{Json, http::StatusCode, response::{{IntoResponse, Response}}}}; pub struct AppError {fields}
+             impl AppError {{ fn status(&self) -> StatusCode {{ self.status }} fn code(&self) -> u16 {{ self.code }} }}
+             impl IntoResponse for AppError {{ fn into_response(self) -> Response {{ {answer} }} }}
+             fn answer(status: StatusCode) -> Response {{ status.into_response() }}
+             fn load() -> Response {{ {new}.into_response() }}"
+        )
+    };
+    let named = |answer: &str| {
+        app(
+            "{ status: StatusCode, text: String }",
+            "AppError { status: StatusCode::GONE, text: x }",
+            answer,
+        )
+    };
+    let numbered = |answer: &str| {
+        app(
+            "(StatusCode, String);",
+            "AppError(StatusCode::GONE, x)",
+            answer,
+        )
+    };
+    let code = |answer: &str| app("{ code: u16 }", "AppError { code: 410 }", answer);
+    let known = [
+        named("(self.status, self.text).into_response()"),
+        named("self.status.into_response()"),
+        named("(self.status(), self.text).into_response()"),
+        named("let status = self.status; (status, self.text).into_response()"),
+        named(
+            "let mut all = Json(self.text).into_response(); log(); (self.status, all).into_response()",
+        ),
+        named("let Self { status, text } = self; (status, text).into_response()"),
+        named("let AppError { status: a, .. } = self; a.into_response()"),
+        named("let (a, b) = (self.status, self.text); (a, b).into_response()"),
+        named("Response::builder().status(self.status).body(self.text).unwrap()"),
+        named(
+            "match self.text.len() { 0 => self.status.into_response(), _ => (self.status, self.text).into_response() }",
+        ),
+        named("answer(self.status)"),
+        numbered("(self.0, self.1).into_response()"),
+        numbered("let Self(status, text) = self; (status, text).into_response()"),
+        code("StatusCode::from_u16(self.code).unwrap().into_response()"),
+        code("StatusCode::from_u16(self.code()).unwrap().into_response()"),
+        code("Response::builder().status(self.code).body(x).unwrap()"),
+    ];
+    let unknown = [
+        named("Json(self.text).into_response()"),
+        named("self.other.into_response()"),
+        named("let mut all = self; all.status = StatusCode::OK; all.status.into_response()"),
+        named(
+            "let mut status = self.status; if x { status = StatusCode::OK; } status.into_response()",
+        ),
+        code("(self.code, x).into_response()"),
+    ];
+    for code in known {
+        assert_eq!(exits(&code), ["410 no"], "{code}");
+    }
+    for code in unknown {
+        assert_eq!(exits(&code), ["?"], "{code}");
+    }
+}
+
+/// The same error for all cases of an enum, with the status in a variable.
+#[test]
+fn a_status_in_a_tuple() {
+    let start = "use axum::{Json, http::StatusCode, response::{IntoResponse, Response}};";
+    check(
+        start,
+        &[
+            (
+                "let (status, text) = match x { A => (StatusCode::GONE, \"a\"), B => { log(); (StatusCode::NOT_FOUND, \"b\") } }; (status, Json(text)).into_response()",
+                &["404|410 no"],
+            ),
+            (
+                "let (text, status) = (\"a\", StatusCode::GONE); (status, text).into_response()",
+                &["410 no"],
+            ),
+            (
+                "let (.., status) = (\"a\", StatusCode::GONE); status.into_response()",
+                &["?"],
+            ),
+            (
+                "let (mut status, text) = (StatusCode::GONE, \"a\"); status = x.status; status.into_response()",
+                &["?"],
+            ),
+            (
+                "#[cfg(unix)] let (status, text) = (StatusCode::GONE, \"a\");
+                 #[cfg(windows)] let (status, text) = (StatusCode::OK, \"a\"); status.into_response()",
+                &["?"],
+            ),
+            (
+                "let (status, text) = match x { A => (StatusCode::GONE, \"a\"), B => x.both }; status.into_response()",
+                &["?"],
+            ),
+            (
+                "let (status, text) = both(); status.into_response() } fn both() -> (StatusCode, String) { (StatusCode::GONE, \"a\".into())",
+                &["410 no"],
+            ),
+            // The part is the second one of what is in the `Ok`.
+            (
+                "let (a, b) = both()?; b.into_response() } fn both() -> Result<(StatusCode, StatusCode), E> { Ok((StatusCode::GONE, StatusCode::OK))",
+                &["? no", "?"],
+            ),
+            (
+                "let (a, b) = both().unwrap(); b.into_response() } fn both() -> Result<(StatusCode, StatusCode), E> { Ok((StatusCode::GONE, StatusCode::OK))",
+                &["?"],
+            ),
+            (
+                "fn load() -> Response { AppError::No.into_response() } enum AppError { No, Gone }
+                 impl IntoResponse for AppError { fn into_response(self) -> Response {
+                     let (status, text) = match self { Self::No => (StatusCode::NOT_FOUND, \"no\"), Self::Gone => (StatusCode::GONE, \"gone\") };
+                     (status, Json(text)).into_response() } }",
+                &["404|410 no"],
             ),
         ],
     );
@@ -357,4 +571,24 @@ fn large_answers() {
     let found = exits(&code);
     let count = |wanted: &str| found.iter().filter(|exit| *exit == wanted).count();
     assert_eq!((count("410 no"), count("?")), (601, 300));
+
+    // What a call gives can go through many functions, and there are many ways through them.
+    let through = |body: &str, load: &str| {
+        let each = |n: usize| {
+            let body = body.replace("NEXT", &format!("a{}", n + 1));
+            format!("fn a{n}(x: StatusCode) -> StatusCode {{ {body} }}")
+        };
+        let all: String = (0..100).map(each).collect();
+        exits(&format!(
+            "{start} {all} fn a100(x: StatusCode) -> StatusCode {{ x }} {load}"
+        ))
+    };
+    let load = "fn load() -> StatusCode { a0(StatusCode::GONE) }";
+    assert_eq!(through("NEXT(x)", load), ["410 no"]);
+    let two = "if y { return NEXT(x); } NEXT(StatusCode::CONFLICT)";
+    assert_eq!(through(two, load), ["?"]);
+    // It still is an error.
+    let load = "fn load() -> Result<(), StatusCode> { refuse() }
+        fn refuse() -> Result<(), StatusCode> { Err(a0(StatusCode::GONE)) }";
+    assert_eq!(through(two, load), ["? no"]);
 }

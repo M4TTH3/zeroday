@@ -439,11 +439,11 @@ fn a_function_can_be_from_a_macro() {
         ),
         ("mod c { maybe!(); fn a() { save(secret()); } }", sure),
         ("mod c { maybe!(no); fn a() { save(secret()); } }", none),
-        // Another macro says what the name is, so it can be each of the two.
+        // Another macro says what the name is.
         (
             "macro_rules! outer { ($n:ident) => { two!($n, save); } }
             mod c { outer!(load); fn a() { save(secret()); } }",
-            none,
+            sure,
         ),
         // Another macro with this name makes none.
         (

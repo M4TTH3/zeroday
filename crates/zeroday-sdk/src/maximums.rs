@@ -443,7 +443,8 @@ impl<'a> ProjectCx<'a> {
     }
 
     /// Every place where a text or a list is not longer than a maximum that is written in the
-    /// code. This makes data safe if it only does harm when there is a lot of it:
+    /// code. A list such as a `Vec` counts like a text, as after `if ids.len() > 100 { return; }`.
+    /// This makes data safe if it only does harm when there is a lot of it:
     ///
     /// ```
     /// use zeroday_sdk::{ProjectCx, Taint, call, value_of, web_request_params};
@@ -461,7 +462,9 @@ impl<'a> ProjectCx<'a> {
     /// These are the [`Maximum::lists`] of [`ProjectCx::maximums`], so `check(&pattern)?` counts
     /// too if that function looks at the length. It does not matter whether somebody asks for
     /// `len()` or for `chars().count()`. The `len()` of a type of the project does not count,
-    /// and neither does a maximum that somebody could have sent, or one of more than 1 GB.
+    /// and neither does a maximum that somebody could have sent, or one of more than 1 GB. One
+    /// from your settings, such as `self.max_count()`, does not count either. For that, take
+    /// [`Maximum::lists`] of the maximums that you want.
     ///
     /// It only says how much there is, and not what is in it. For a SQL command, a short text is
     /// as bad as a long one.

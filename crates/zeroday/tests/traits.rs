@@ -19,8 +19,10 @@ fn a_call_through_a_trait_goes_to_the_method_in_it() {
     let guess_of_db = "Some(SameName) definitions [] sure [] possible [Db::send]";
     let with_two = "Some(Sure) definitions [Mail::send] sure [] possible [Db::send, Web::send]";
     let of_db = "None definitions [Db::send] sure [Db::send] possible [Db::send]";
+    let with_body = "pub trait Mail { fn send(&self) {} }";
     for (code, expected) in [
         (format!("{mail} {all}"), trait_only),
+        (format!("{with_body} {all}"), trait_only),
         (format!("{mail} {unclear}"), guess),
         (format!("{mail} {one} {unclear}"), guess_of_db),
         (format!("{mail} {one} {two} {all}"), with_two),
@@ -69,4 +71,22 @@ fn a_method_leads_to_the_one_in_the_trait() {
     };
     let expected = ["my_app::Db::send Sends it.", "my_app::Web::send Sends it."];
     assert_eq!(answers(code, ask), expected);
+}
+
+/// So "no way out" does not say that a method is fine.
+#[test]
+fn a_sure_target_can_have_no_body() {
+    let code = |body: &str| {
+        format!(
+            "pub trait Mail {{ fn send(&self){body} }} pub fn all(mail: &dyn Mail) {{ mail.send(); }}"
+        )
+    };
+    for (body, expected) in [(";", "false 0"), (" { go() }", "true 1")] {
+        let ask = |cx: &ProjectCx| {
+            let target = cx.method_calls("send")[0].sure_targets()[0];
+            let exits = target.exits_without(|_| false).len();
+            vec![format!("{} {exits}", target.body().is_some())]
+        };
+        assert_eq!(answers(&code(body), ask), [expected], "{body}");
+    }
 }

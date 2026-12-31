@@ -146,6 +146,10 @@ fn a_request_has_a_type_until_the_answer() {
         ),
         ("let x = http.get(a).send().await?; x;", "reqwest::Response"),
         (
+            "if let Some(x) = http.get(a).try_clone() { x; }",
+            "reqwest::RequestBuilder",
+        ),
+        (
             "let x = http.get(a).send().await?.error_for_status()?.text().await?; x;",
             "String",
         ),

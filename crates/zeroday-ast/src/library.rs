@@ -1,10 +1,14 @@
 //! What the functions and methods of often used libraries give: channels, `tempfile`,
-//! `serde_json`, `reqwest` and `sqlx`.
+//! `serde_json`, `reqwest`, `sqlx` and other databases.
 //!
 //! This only knows common ones. For the rest the answer is `None`.
 
 use crate::std_types::{future, option};
 use crate::ty::{TUPLE, Type};
+
+mod databases;
+
+pub use databases::error_of_result;
 
 const JSON_ERROR: &str = "serde_json::Error";
 const REQWEST_ERROR: &str = "reqwest::Error";
@@ -89,7 +93,7 @@ pub fn of_function(name: &str, given: &[Type], first: impl Fn() -> Option<Type>)
             }
             _ => return None,
         },
-        _ => return None,
+        _ => return databases::of_function(module, function),
     };
     Some(ty)
 }
@@ -139,6 +143,9 @@ pub fn of_macro(name: &str, row: impl Fn() -> Option<Type>) -> Option<Type> {
 /// What a method of a type of one of these libraries gives. `given` is the type that somebody
 /// wrote for it, as in `response.json::<User>()`.
 pub fn of_method(owner: &Type, method: &str, given: impl Fn() -> Option<Type>) -> Option<Type> {
+    if let Some(ty) = databases::of_method(owner, method, &given) {
+        return Some(ty);
+    }
     let (module, last) = owner.name.rsplit_once("::")?;
     match module {
         "tempfile" => of_tempfile(owner, last, method),

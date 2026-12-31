@@ -178,6 +178,18 @@ fn the_from_of_an_own_type_is_the_one_for_the_input() {
             &["sure Only::from 9"],
         ),
         ("fn f() { Money::from(library::load()); }", all),
+        // Two of these take a number like this, and only one of them runs.
+        (
+            "impl From<i8> for Only { fn from(x: i8) -> Self { Only } }
+            impl From<i16> for Only { fn from(x: i16) -> Self { Only } } fn f() { Only::from(1); }",
+            &["one of Only::from 13", "one of Only::from 14"],
+        ),
+        // One more can come from the `#[from]`.
+        (
+            "enum Fault { Io(#[from] io::Error), Id } impl From<Id> for Fault { fn from(x: Id) -> Self { Fault::Id } }
+            fn f() { Fault::from(library::load()); }",
+            &["one of Fault::from 13"],
+        ),
     ] {
         let code = format!("{MONEY}\n{code}");
         assert_eq!(
@@ -252,6 +264,60 @@ fn the_name_of_a_from_that_is_passed_on_is_the_one_for_what_it_gets() {
     }
 }
 
+/// Two names can be one type. Then the call still goes to one of the own functions.
+#[test]
+fn a_type_with_another_name_does_not_hide_a_call() {
+    let own = "use std::{collections::HashMap, ffi::{c_int, OsStr}, os::fd::RawFd};
+        pub struct Run; pub trait Go<T> { fn go(&self, x: T); }
+        impl Go<&str> for Run { fn go(&self, x: &str) {} }";
+    let page = "pub struct Page<T>(T); impl Page<c_int> { fn show(&self) {} }";
+    let buf = "pub struct Buf<const N: usize>; impl From<Buf<4>> for Buf<8> {
+        fn from(x: Buf<4>) -> Self { todo!() } }";
+    let either = "trait Show { fn show(&self); }
+        impl Show for either::Either<u8, u8> { fn show(&self) {} }";
+    let both = &["one of Run::go", "one of Run::go"][..];
+    for (code, name, expected) in [
+        (
+            "impl Go<c_int> for Run { fn go(&self, x: c_int) {} } fn f(x: i32) { Run.go(x); }",
+            "go",
+            &["one of Run::go"][..],
+        ),
+        (
+            "impl Go<c_int> for Run { fn go(&self, x: c_int) {} } fn f() { Run.go(1); }",
+            "go",
+            &["one of Run::go"],
+        ),
+        (
+            "impl Go<RawFd> for Run { fn go(&self, x: RawFd) {} } fn f(x: i32) { Run.go(x); }",
+            "go",
+            &["one of Run::go"],
+        ),
+        // A `&String` can be a `&str`, and here none of the two fits by itself.
+        (
+            "impl Go<&OsStr> for Run { fn go(&self, x: &OsStr) {} } fn f(x: &String) { Run.go(x); }",
+            "go",
+            both,
+        ),
+        (
+            &format!("{page} fn f(x: Page<i32>) {{ x.show(); }}"),
+            "show",
+            &["sure Page::show"],
+        ),
+        (
+            &format!("{buf} fn f(x: Buf<4>) {{ Buf::<8>::from(x); }}"),
+            "from",
+            &["sure Buf::from"],
+        ),
+        (
+            &format!("{either} fn f() {{ either::Left(1).show(); }}"),
+            "show",
+            &["maybe either::Either::show"],
+        ),
+    ] {
+        check(&format!("{own}\n{code}"), name, expected);
+    }
+}
+
 /// A `text.len()` never goes to the `len` of a trait, but a `text.short()` does.
 #[test]
 fn what_a_type_of_std_has_itself_comes_before_an_own_trait() {
@@ -273,6 +339,19 @@ fn what_a_type_of_std_has_itself_comes_before_an_own_trait() {
             "fn f(x: String) { x.trim(); }",
             "trim",
             &["sure String::trim"],
+        ),
+        (
+            "trait Own { fn push(&self, x: u8); } impl Own for Vec<u8> { fn push(&self, x: u8) {} }
+            fn f(x: Vec<u8>) { x.push(1); }",
+            "push",
+            &["sure Vec::push"],
+        ),
+        // The one of the `Vec` only takes a `&self`.
+        (
+            "trait Own { fn len(self) -> u8; } impl Own for Vec<u8> { fn len(self) -> u8 { 1 } }
+            fn f(x: Vec<u8>) { x.len(); }",
+            "len",
+            &["sure Vec::len"],
         ),
         ("fn f(x: HashMap<String, Id>) { x.get(\"a\"); }", "get", &[]),
         ("fn f() { HashMap::<String, Id>::new(); }", "new", &[]),
@@ -299,6 +378,16 @@ fn what_a_type_of_std_has_itself_comes_before_an_own_trait() {
     ] {
         check(&format!("{own}\n{code}"), name, expected);
     }
+}
+
+/// With the `Into` of the standard library, `x.into()` can also go to a `from` of others.
+#[test]
+fn an_own_trait_can_have_a_well_known_name() {
+    let into = "pub struct Id; impl Into<u8> for Id { fn into(self) -> u8 { 1 } }
+        fn f(x: Id) { let y: u64 = x.into(); }";
+    let own = "pub trait Into<T> { fn into(self) -> T; }";
+    check(into, "into", &[]);
+    check(&format!("{own} {into}"), "into", &["sure Id::into"]);
 }
 
 /// To know which `from` it is, we need the type of `x`, which can come from a `from` too.
@@ -351,6 +440,19 @@ fn a_long_chain_of_choices_works() {
         assert_eq!(found.functions.len(), 1, "{name}");
         assert_eq!(found.certainty, Certainty::Sure, "{name}");
     }
+}
+
+/// So many are only in code that a program wrote, and they work too.
+#[test]
+fn a_type_can_have_a_hundred_and_fifty_from() {
+    let types = (0..150).map(|number| {
+        format!(
+            "struct T{number}; impl From<T{number}> for Money {{ fn from(x: T{number}) -> Self {{ Money }} }}"
+        )
+    });
+    let types: String = types.collect();
+    let code = format!("struct Money; {types} fn f(x: T7) {{ Money::from(x); }}");
+    check(&code, "from", &["sure Money::from"]);
 }
 
 /// Each call looks for the function that it means among those with its name.

@@ -19,7 +19,8 @@ fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
     targets_in(CODE, call, known)
 }
 
-fn targets_in(code: &str, call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
+/// `known` has the place of a method and where it is defined.
+fn project(code: &str, known: &[(&str, &[&str])]) -> Project {
     let at = |text: &str| {
         let (before, name) = text.split_once('|').unwrap();
         let start = code.find(&format!("{before}{name}")).unwrap();
@@ -37,7 +38,11 @@ fn targets_in(code: &str, call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>,
         methods.saw(NameAt { file: 0, byte });
     }
     let files = vec![("a.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
-    let project = Project::with_known(files, Vec::new(), methods);
+    Project::with_known(files, Vec::new(), methods)
+}
+
+fn targets_in(code: &str, call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
+    let project = project(code, known);
     let (file, found) = project.files().next().unwrap();
     let tree = &found.tree;
     let is_it = |&node: &_| {
@@ -64,6 +69,17 @@ fn targets_in(code: &str, call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>,
     (sure.iter().map(line).collect(), maybe)
 }
 
+/// How many methods without code `x().run()` can mean.
+fn declared(known: &[(&str, &[&str])]) -> usize {
+    let project = project(CODE, known);
+    let (file, found) = project.files().next().unwrap();
+    let tree = &found.tree;
+    let is_it = |&node: &_| tree.text(tree.node(node).span) == "x().run()";
+    let node = tree.nodes().find(is_it).unwrap();
+    let (found, _) = project.calls().declarations(&project, Place { file, node });
+    found.len()
+}
+
 #[test]
 fn one_answer_replaces_the_guess() {
     let go = "x().go()";
@@ -72,6 +88,9 @@ fn one_answer_replaces_the_guess() {
     assert_eq!(targets(go, of_b), (vec![3], vec![3]));
     // It is a method of a library.
     assert_eq!(targets(go, &[("x().|go", &[])]), (vec![], vec![]));
+    // It is `A::run`, so nobody has to guess that it is the one of the trait.
+    assert_eq!(declared(&[]), 1);
+    assert_eq!(declared(&[("x().|run", &["impl T for A { fn |run"])]), 0);
     // There is no function at that place, so we know nothing.
     let odd: &[(&str, &[&str])] = &[("x().|go", &["struct |A"])];
     assert_eq!(targets(go, odd), (vec![], vec![2, 3]));

@@ -323,7 +323,8 @@ fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
         all.map(move |function| (setting, function.label(), Named::Function(function)))
     });
     let is_own_name = |name: &str| {
-        name.starts_with("crate::") || project.is_own(name) && !taint.library_names.contains(name)
+        let is_own = name.starts_with("crate::") || name.contains('/');
+        is_own || project.is_own(name) && !taint.library_names.contains(name)
     };
     let types = taint.sources.iter().filter_map(|source| match source.0 {
         Origin::InputOfType(ty) => Some(("source", ty.to_owned(), Named::Type(ty))),

@@ -1,0 +1,226 @@
+//! What the text of a type shows if an attribute says it, as in `#[error("no {name}")]` of
+//! `thiserror` and `#[display("no {name}")]` of `derive_more`, or the docs with `displaydoc`.
+
+use zeroday_ast::{Kind, NodeId, Place, Project, Span, Tree, names_in_text};
+
+use super::Shown;
+
+/// The fields that the texts of a struct show, or those of all cases of an enum. `None` if there
+/// are no such texts.
+pub(super) fn fields(project: &Project, ty: &str) -> Option<Vec<Shown>> {
+    let mut found = Vec::new();
+    let mut has_text = false;
+    for &place in project.defined(ty) {
+        let tree = &project.file(place.file).tree;
+        let Kind::TypeDef { parts, .. } = tree.kind(place.node) else {
+            return None;
+        };
+        let has_docs = is_derived(project, place)?;
+        let texts_of = |item| {
+            let docs = has_docs.then(|| docs(tree, item));
+            let mut all = texts(tree, item);
+            all.extend(docs.into_iter().flatten());
+            all
+        };
+        let is_case = |&&part: &&NodeId| matches!(tree.kind(part), Kind::Variant { .. });
+        let cases: Vec<NodeId> = parts.iter().filter(is_case).copied().collect();
+        // The text above an enum is for the cases that have none, or it goes around theirs.
+        let above = texts_of(place.node);
+        has_text |= !above.is_empty();
+        if cases.is_empty() {
+            let part = Part::new(tree, place, ty.to_owned(), parts);
+            found.extend(above.iter().flat_map(|text| part.shown_by(text)));
+        }
+        let is_around = above.iter().any(|text| text.is_around_a_case());
+        for case in cases {
+            let Kind::Variant { name, parts } = tree.kind(case) else {
+                continue;
+            };
+            let own = texts_of(case);
+            has_text |= !own.is_empty();
+            let owner = format!("{ty}::{}", tree.text(*name));
+            let part = Part::new(tree, place, owner, parts);
+            if own.is_empty() && (above.is_empty() || is_around) {
+                found.extend(part.all(Some("Display")));
+            }
+            let texts = own.iter().chain(&above);
+            found.extend(texts.flat_map(|text| part.shown_by(text)));
+        }
+    }
+    has_text.then_some(found)
+}
+
+/// Whether a macro takes the text of a type from its docs. `None` if no macro of a library writes
+/// the text.
+fn is_derived(project: &Project, ty: Place) -> Option<bool> {
+    let file = project.file(ty.file);
+    let derived = file.tree.derived(ty.node).into_iter();
+    // `displaydoc` has no `Error`, so it is often there together with `thiserror`.
+    let has_docs = derived.filter_map(|name| {
+        let names = file.names.globals(name);
+        let is_it = |name: &String| name.ends_with("Error") || name.ends_with("Display");
+        let is_it = names.iter().any(is_it) && !names.iter().any(|name| project.is_own(name));
+        is_it.then(|| names.iter().any(|name| name.starts_with("displaydoc::")))
+    });
+    has_docs.reduce(|one, other| one || other)
+}
+
+/// What an attribute says about a text.
+enum Text<'a> {
+    /// It is the one of the only field.
+    OfTheField,
+    /// The text, and the code after it.
+    Written(&'a str, &'a str),
+    /// We cannot read it, as after `fmt = show`.
+    Unclear,
+}
+
+impl<'a> Text<'a> {
+    /// `None` for an attribute that is about something else, such as `#[error(ignore)]` or
+    /// `#[display(bound(..))]`.
+    fn of(tree: &'a Tree, attribute: NodeId) -> Option<Self> {
+        let name = tree.kind(tree.name_node(attribute)).name()?;
+        if !matches!(tree.text(name), "display" | "error") {
+            return None;
+        }
+        // Something like `.name` is no code by itself, so not all of it is in the tree.
+        let span = tree.node(attribute).span;
+        let words = tree.tokens(span).iter().copied();
+        let mut words = words.skip_while(|&word| tree.text(word) != "(").skip(1);
+        let mut first = words.next()?;
+        let mut second = words.next().map_or("", |word| tree.text(word));
+        // `fmt = ".."` in an older `derive_more`
+        let is_named = tree.text(first) == "fmt" && second == "=";
+        if is_named {
+            first = words.next()?;
+            second = "";
+        }
+        let is_text = |word: &str| word.ends_with(['"', '#']) && word.contains('"');
+        match tree.text(first) {
+            text if is_text(text) => {
+                let rest = Span {
+                    start: first.end,
+                    end: span.end,
+                };
+                Some(Text::Written(text, tree.text(rest)))
+            }
+            "transparent" => Some(Text::OfTheField),
+            _ if is_named || second == "!" => Some(Text::Unclear),
+            _ => None,
+        }
+    }
+
+    /// Whether a text above an enum has the one of each case in it.
+    fn is_around_a_case(&self) -> bool {
+        match self {
+            Text::Written(text, rest) => text.contains("_variant") || rest.contains("_variant"),
+            Text::OfTheField | Text::Unclear => true,
+        }
+    }
+}
+
+/// What the attributes of a type or case say about its text.
+fn texts(tree: &Tree, item: NodeId) -> Vec<Text<'_>> {
+    let attributes = tree.attributes(item).into_iter();
+    let texts = attributes.filter_map(|attribute| Text::of(tree, attribute));
+    texts.collect()
+}
+
+/// Each line of the docs above some code.
+fn docs(tree: &Tree, item: NodeId) -> Vec<Text<'_>> {
+    let comments = tree.comments();
+    let before = comments.partition_point(|one| one.start < tree.node(item).span.start);
+    // The docs can also be below an attribute.
+    let mut start = tree.with_attributes(item).start;
+    let docs = comments[..before].iter().rev().take_while(|one| {
+        let between = Span {
+            start: one.end.min(start),
+            end: start,
+        };
+        start = one.start.min(start);
+        tree.text(between).trim().is_empty()
+    });
+    let docs = docs.map(|&one| tree.text(one));
+    let docs = docs.filter(|text| text.starts_with("///") || text.starts_with("/**"));
+    docs.map(|text| Text::Written(text, "")).collect()
+}
+
+/// A struct, or a case of an enum.
+struct Part {
+    /// Where the type is.
+    ty: Place,
+    name: String,
+    /// The name or number of each field, with its type.
+    fields: Vec<(String, NodeId)>,
+}
+
+impl Part {
+    fn new(tree: &Tree, ty: Place, name: String, parts: &[NodeId]) -> Self {
+        let fields = parts.iter().enumerate().filter_map(|(number, &part)| {
+            let Kind::FieldDef { name, ty } = *tree.kind(part) else {
+                return None;
+            };
+            let name = name.map_or(number.to_string(), |name| tree.text(name).to_owned());
+            Some((name, ty))
+        });
+        Part {
+            ty,
+            name,
+            fields: fields.collect(),
+        }
+    }
+
+    fn all(&self, interface: Option<&'static str>) -> Vec<Shown> {
+        let all = self.fields.iter();
+        all.map(|field| self.shown(field, interface)).collect()
+    }
+
+    fn shown(&self, (name, ty): &(String, NodeId), interface: Option<&'static str>) -> Shown {
+        let ty = Place {
+            node: *ty,
+            ..self.ty
+        };
+        Shown {
+            owner: self.name.clone(),
+            field: name.clone(),
+            with: interface.map(|interface| (ty, interface)),
+        }
+    }
+
+    /// The field with a name. The first one of a tuple is `0`, and `_0` in `derive_more`.
+    fn field(&self, name: &str) -> Option<&(String, NodeId)> {
+        let plain = |name: &str| name.trim_start_matches("r#").to_owned();
+        let number = name.strip_prefix('_').unwrap_or(name);
+        let mut all = self.fields.iter();
+        all.find(|(field, _)| plain(field) == plain(name) || field == number)
+    }
+
+    /// The fields that a text shows. If it is one that we cannot read, that is all of them.
+    fn shown_by(&self, text: &Text) -> Vec<Shown> {
+        let (text, rest) = match *text {
+            Text::OfTheField => return self.all(Some("Display")),
+            Text::Unclear => return self.all(None),
+            Text::Written(text, rest) => (text, rest),
+        };
+        let names = names_in_text(text).into_iter();
+        let names = names.filter_map(|(name, interface)| Some((self.field(name)?, interface)));
+        let mut found: Vec<Shown> = names.map(|(field, how)| self.shown(field, how)).collect();
+        // In an older `derive_more`, the code is in a text too.
+        let is_word = |letter: char| letter.is_alphanumeric() || letter == '_';
+        let mut rest = rest;
+        while let Some(start) = rest.find(is_word) {
+            rest = &rest[start..];
+            let (word, after) = rest.split_at(rest.find(|c| !is_word(c)).unwrap_or(rest.len()));
+            rest = after;
+            if word == "self" {
+                let field = after.strip_prefix('.').unwrap_or_default();
+                let end = field.find(|c| !is_word(c)).unwrap_or(field.len());
+                if self.field(&field[..end]).is_none() || field[end..].starts_with('(') {
+                    return self.all(None);
+                }
+            }
+            found.extend(self.field(word).map(|field| self.shown(field, None)));
+        }
+        found
+    }
+}

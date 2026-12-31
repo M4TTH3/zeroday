@@ -17,7 +17,9 @@ impl RuleRun<'_> {
 
     /// Only the second half of that, for questions about every piece of code.
     pub(crate) fn check_own_name(&self, question: &'static str, name: &str) {
-        if !name.starts_with("crate::") || self.knows(name) {
+        // `y/a/a::load` is from the second package called `a`.
+        let is_own = name.starts_with("crate::") || name.contains('/');
+        if !is_own || self.knows(name) {
             return;
         }
         if !has_name(self, name) {

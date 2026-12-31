@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{Fit, Search};
+use crate::calls::MAX_COMPARED;
 use crate::kept::Kept;
 use crate::project::{Place, Project};
 use crate::ty::Type;
@@ -16,9 +17,6 @@ use crate::{Certainty, Kind, NodeId, std_methods, std_types};
 /// In `b = B::try_from(a)?; c = C::try_from(b)?;`, each choice needs the one before it. Some code
 /// has thousands of these, and we look at each of them.
 pub(super) const MAX_BEFORE: usize = 4;
-
-/// More than that is not looked at for each call. Nobody writes so many without a macro.
-const MAX_WAYS: usize = 100;
 
 /// Traits that a type can also have because of another one, as each `From` gives an `Into`.
 const COME_ALONG: &[&str] = &["Borrow", "BorrowMut", "Into", "TryInto"];
@@ -72,10 +70,10 @@ enum Fits {
 
 /// An `impl` of a trait with something in brackets, such as `impl From<Id> for String`.
 #[derive(Debug)]
-pub(crate) struct Of {
+pub(crate) struct Interface {
     /// What is in the brackets.
     args: Vec<Type>,
-    /// The type that has the trait.
+    /// The type that has the trait, if we know all of it.
     ty: Option<Type>,
     /// How sure it is that a call goes there if nobody says what it gets.
     unclear: Certainty,
@@ -94,9 +92,9 @@ pub(crate) struct Of {
 
 /// The traits of the functions that a call was looked up for. One type can have a hundred `from`,
 /// and each call of it asks for all of them. The other part is whether it is called as a method.
-pub(crate) type Interfaces = Kept<(Place, bool), Option<Arc<Of>>>;
+pub(crate) type Interfaces = Kept<(Place, bool), Option<Arc<Interface>>>;
 
-impl Of {
+impl Interface {
     /// Whether each call that names the function of the only `impl` goes there.
     fn takes_all(&self) -> bool {
         self.unclear == Certainty::Sure && !self.comes_along
@@ -107,7 +105,7 @@ impl Of {
 pub(super) struct Choice<'a> {
     search: &'a Search<'a>,
     ways: Vec<Place>,
-    of: Vec<Option<Arc<Of>>>,
+    of: Vec<Option<Arc<Interface>>>,
     /// The `Id` in `<Money as From<Id>>::from(x)`.
     named: Vec<Given>,
 }
@@ -129,7 +127,8 @@ impl Choice<'_> {
     /// Whether it does not matter what the call gives. Most have nothing in brackets, and to find
     /// the types takes longer.
     pub fn is_clear(&self) -> bool {
-        let is_clear = |of: &Arc<Of>| self.ways.len() == 1 && of.takes_all() && !of.has_itself;
+        let is_clear =
+            |of: &Arc<Interface>| self.ways.len() == 1 && of.takes_all() && !of.has_itself;
         self.of.iter().flatten().all(is_clear)
     }
 
@@ -176,7 +175,23 @@ impl Choice<'_> {
             }
             Some(of) => self.fits(of, inputs, &wanted),
         });
-        self.best_of(&fits.collect::<Vec<Fits>>())
+        let best = self.best_of(&fits.collect::<Vec<Fits>>());
+        match best.ways.is_empty() && self.has_to_fit(inputs) {
+            true => Chosen {
+                ways: self.ways.clone(),
+                certainty: Certainty::OneOfFew,
+            },
+            false => best,
+        }
+    }
+
+    /// Whether the call has to go to one of these, because only the project has the trait or the
+    /// type. If none of them fits, we got a type wrong.
+    fn has_to_fit(&self, inputs: &Inputs) -> bool {
+        self.of.iter().flatten().all(|of| {
+            let is_itself = of.has_itself && takes_itself(of, inputs);
+            of.unclear == Certainty::Sure && !of.comes_along && !is_itself
+        })
     }
 
     fn best_of(&self, fits: &[Fits]) -> Chosen {
@@ -227,7 +242,7 @@ impl Choice<'_> {
     }
 
     /// Whether a call goes to a function that each type has, and not to the only own one.
-    fn is_other(&self, of: &Of, inputs: &Inputs, wanted: &Given) -> bool {
+    fn is_other(&self, of: &Interface, inputs: &Inputs, wanted: &Given) -> bool {
         if !self.named.is_empty() {
             return false;
         }
@@ -238,7 +253,7 @@ impl Choice<'_> {
     }
 
     /// Whether what a call gives fits what the trait has in its brackets.
-    fn fits(&self, of: &Of, inputs: &Inputs, wanted: &Given) -> Fits {
+    fn fits(&self, of: &Interface, inputs: &Inputs, wanted: &Given) -> Fits {
         let search = self.search;
         if !self.named.is_empty() {
             let named = of.args.iter().zip(&self.named);
@@ -263,7 +278,7 @@ impl Choice<'_> {
 }
 
 /// Whether this is a `Money::from(money)`, which nobody wrote.
-fn takes_itself(of: &Of, inputs: &Inputs) -> bool {
+fn takes_itself(of: &Interface, inputs: &Inputs) -> bool {
     match (inputs.get(&0), &of.ty) {
         (Some(Given::Known(given)), Some(ty)) => given == ty,
         _ => false,
@@ -281,7 +296,7 @@ impl Search<'_> {
         let of = |&way: &Place| self.interface_of(way, has_receiver);
         Choice {
             search: self,
-            of: match ways.len() > MAX_WAYS {
+            of: match ways.len() > MAX_COMPARED {
                 true => Vec::new(),
                 false => ways.iter().map(of).collect(),
             },
@@ -313,7 +328,7 @@ impl Search<'_> {
     /// out which one it is. For `x = Money::from(y)` that needs the type of `y`, which can come
     /// from a `from` too, and so on.
     pub(super) fn given_by_each(&self, ways: &[Place], has_receiver: bool) -> Option<Type> {
-        if ways.len() > MAX_WAYS {
+        if ways.len() > MAX_COMPARED {
             return None;
         }
         let mut of = ways.iter().map(|&way| self.interface_of(way, has_receiver));
@@ -373,20 +388,25 @@ impl Search<'_> {
             is_std && std_methods::has_itself(name, method)
         };
         // A `len(self)` comes before a `len(&self)`.
-        file.names.globals(*target).iter().any(is_it) && !self.takes_value(way)
+        file.names.globals(*target).iter().any(is_it) && !self.comes_first(way, method)
     }
 
-    fn takes_value(&self, method: Place) -> bool {
-        let tree = &self.project.file(method.file).tree;
-        let Kind::Function { params, .. } = tree.kind(method.node) else {
+    /// Whether a method in a trait comes before the one that the type has itself. One with a
+    /// `&self` comes before one with a `&mut self`, such as the `push` of a `Vec`.
+    fn comes_first(&self, way: Place, name: &str) -> bool {
+        let tree = &self.project.file(way.file).tree;
+        let Kind::Function { params, .. } = tree.kind(way.node) else {
             return false;
         };
-        let first = params.first().map(|&id| tree.text(tree.node(id).span));
-        matches!(first, Some("self" | "mut self"))
+        match params.first().map(|&id| tree.text(tree.node(id).span)) {
+            Some("self" | "mut self") => true,
+            Some("&self") => std_methods::can_change_by_name(name),
+            _ => false,
+        }
     }
 
     /// The trait of a method, if it has something in brackets.
-    fn interface_of(&self, way: Place, has_receiver: bool) -> Option<Arc<Of>> {
+    fn interface_of(&self, way: Place, has_receiver: bool) -> Option<Arc<Interface>> {
         let tree = &self.project.file(way.file).tree;
         let around = tree.kind(tree.node(way.node).parent?);
         if !matches!(around, Kind::Impl { interface, .. } if interface.is_some()) {
@@ -396,7 +416,7 @@ impl Search<'_> {
         self.project.interfaces.get((way, has_receiver), find)
     }
 
-    fn find_interface(&self, way: Place, has_receiver: bool) -> Option<Of> {
+    fn find_interface(&self, way: Place, has_receiver: bool) -> Option<Interface> {
         let file = self.project.file(way.file);
         let tree = &file.tree;
         let Kind::Impl {
@@ -418,6 +438,7 @@ impl Search<'_> {
         let args = search.all_written(way, types)?;
         let node = target;
         let ty = search.written(Place { node, ..way });
+        let itself = ty.clone().filter(|ty| self.has_all_args(ty));
         let names = file.names.globals(interface);
         let is_ours = names.iter().any(|name| self.project.is_own(name));
         let name = segments.last().map_or("", |&name| tree.text(name));
@@ -445,9 +466,9 @@ impl Search<'_> {
                 .skip(1)
                 .for_each(|error| *error = Type::unknown());
         }
-        Some(Of {
+        Some(Interface {
             gives,
-            ty,
+            ty: itself,
             unclear,
             has_itself: !is_ours && matches!(name, "From" | "TryFrom"),
             comes_along,
@@ -513,6 +534,15 @@ impl Search<'_> {
         })
     }
 
+    /// Whether a type says what each of its parameters is. A `Page<8>` and a `Page` that leaves
+    /// out a default do not.
+    fn has_all_args(&self, ty: &Type) -> bool {
+        self.project.defined(&ty.name).iter().all(|at| {
+            let tree = &self.project.file(at.file).tree;
+            ty.is_complete() && tree.generics(at.node).len() <= ty.args.len()
+        })
+    }
+
     /// Whether this is an own `type Name = ..` that can stand for something else.
     fn is_other_name(&self, ty: &Type) -> bool {
         self.project.is_own(&ty.name) && !self.is_own_type(ty)
@@ -530,7 +560,8 @@ impl Search<'_> {
         let given = match given {
             Given::Known(given) => given,
             Given::Number if std_types::is_number(input) => return Fits::Yes,
-            Given::Number => return Fits::No,
+            Given::Number if self.has_one_name(input) => return Fits::No,
+            Given::Number => return Fits::Maybe,
             Given::Unknown => return Fits::Maybe,
         };
         if !given.is_known() || given.is_open() || given.parameter().is_some() {
@@ -546,6 +577,7 @@ impl Search<'_> {
             let is_own = self.is_own_type(input) || self.is_own_type(given);
             let is_other = is_own && !self.is_other_name(input) && !self.is_other_name(given);
             let has_one = self.has_one_name(input) && self.has_one_name(given);
+            let has_one = has_one && !std_types::is_same_elsewhere(&input.name, &given.name);
             return if is_other || has_one {
                 Fits::No
             } else {

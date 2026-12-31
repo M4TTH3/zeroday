@@ -2,7 +2,7 @@
 
 mod support;
 
-use zeroday::sdk::{Code, FileCx, Findings};
+use zeroday::sdk::{Code, Exit, FileCx, Findings};
 
 /// What can run after the first `check(..)` said this, and how the function can end then. A `?` at
 /// the start says that nobody knows what this answer looks like.
@@ -42,6 +42,42 @@ fn after(yes: bool, ty: &str, body: &str) -> String {
         async fn f(x: X, y: bool, k: Option<Role>, r: Role) -> Result<bool, E> {{ {body} }}"
     );
     support::messages(&[("src/lib.rs", &code)], rule).remove(0)
+}
+
+/// This is the example of `if_it_says`.
+#[test]
+fn a_loop_can_go_on_after_a_no() {
+    for (body, expected) in [
+        // The next key can be right.
+        (
+            "for k in x { if check(&k) { return Ok(()); } } Err(E)",
+            false,
+        ),
+        (
+            "for k in x { if !check(&k) { continue; } return Ok(()); } Err(E)",
+            false,
+        ),
+        ("if !check(&x) { return Err(E); } Ok(())", false),
+        // Nobody looks at the no of the last one.
+        ("for k in x { check(&k); } Ok(())", true),
+        (
+            "for k in x { if check(&k) { return Ok(()); } } Ok(())",
+            true,
+        ),
+        ("for k in x { if !check(&k) { log(); } a(k); } Ok(())", true),
+        ("if !check(&x) { log(); } Ok(())", true),
+    ] {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let check = cx.calls("check")[0];
+            let exits = check.if_it_says(false).exits_without(|code| code == check);
+            out.report(check, exits.iter().any(Exit::ends_well).to_string());
+        };
+        let code = format!(
+            "fn check(x: &X) -> bool {{ x.go() }} fn f(x: X) -> Result<(), E> {{ {body} }}"
+        );
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [expected.to_string()], "{body}");
+    }
 }
 
 /// The type of the check, the code, and then what runs after a no and after a yes.

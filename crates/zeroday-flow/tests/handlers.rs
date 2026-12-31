@@ -576,6 +576,11 @@ fn headers_that_a_function_gets_from_a_visitor() {
          async fn start(l: L) { let mut r = l.accept().await?; check(&mut r); }",
         "fn check<T>(r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); }
          fn start(s: S) { s.intercept(|mut r| check(&mut r)); }",
+        // It comes through one more function.
+        &with(
+            "struct Conn { h: http::HeaderMap } fn on(mut c: Conn) { sign(&mut c.h); }
+             async fn start(l: L) { let c = l.accept().await?; on(c); }",
+        ),
         // Somebody can keep it, and call it later.
         &with("fn start(all: &mut Vec<F>) { all.push(sign); }"),
         &with("fn start(s: &mut S) { s.before = Some(sign); }"),
@@ -584,12 +589,22 @@ fn headers_that_a_function_gets_from_a_visitor() {
         "trait Filter { fn before(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
         "#[export_module] mod hooks { fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
         "#[pyfunction] fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
+        "#[cfg_attr(feature = \"py\", pyo3::pyfunction)] fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
     ]);
     none_are_found(&[
         &with("fn ask() { let mut h = HeaderMap::new(); sign(&mut h); }"),
+        // Two functions that call each other.
+        &with(
+            "fn on(mut c: Conn, n: u8) { sign(&mut c.h); again(c, n); }
+             fn again(c: Conn, n: u8) { on(c, n - 1); } fn start() { on(Conn::new(), 3); }",
+        ),
         &with("fn ask() { let mut all = load(); all.iter_mut().for_each(sign); }"),
         &with("fn ask(c: C) { c.get(url).map(|mut r| sign(r.headers_mut())); }"),
         "#[inline] #[must_use] fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
+        "#[tracing::instrument] #[rustfmt::skip] fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
+        "#[cfg_attr(feature = \"log\", tracing::instrument(skip_all))]
+         fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
+        "#[macro_use] #[path = \"a.rs\"] mod key { fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
     ]);
 }
 

@@ -36,7 +36,16 @@ impl Project {
     /// Like [`Project::type_of`], but it also gives a type if the value can stand for another
     /// one that we do not know.
     pub fn outer_type_of(&self, place: Place) -> Option<Type> {
-        Search::new(self).value(place).filter(Type::is_known)
+        self.types
+            .get(place, || Search::new(self).value(place))
+            .filter(Type::is_known)
+    }
+
+    /// The type of some code in a macro for one use of the macro, where `owner` is what `Self` is.
+    pub(crate) fn type_with_use(&self, code: Place, owner: Type, by: Use) -> Option<Type> {
+        let search = Search::new(self);
+        search.made.replace(Some((owner, by)));
+        search.value(code).filter(Type::is_known)
     }
 
     /// The type that somebody wrote down, such as the `Vec<Page>` in `fn f(all: Vec<Page>)`. After
@@ -664,7 +673,7 @@ impl<'a> Search<'a> {
         if !is_all || values.len() > MAX_CALLS {
             return None;
         }
-        let of = |value: &Value| self.value(value.place()?);
+        let of = |value: &Value| self.value(value.code?);
         let ty = of(first)?;
         let is_same = |value| of(value).as_ref() == Some(&ty);
         others.iter().all(is_same).then_some(ty)
@@ -1264,7 +1273,12 @@ impl<'a> Search<'a> {
             }
         }
         if method == "clone" {
-            return Some(owner?.owned());
+            let owner = owner?;
+            // Of a `&Row` without a `Clone`, it only clones the reference.
+            return match owner.is_borrowed() == Some(true) && self.has_no_clone(&owner) {
+                true => Some(owner),
+                false => Some(owner.owned()),
+            };
         }
         let of_own_iterator = || {
             let iterator = self.as_iterator(owner.as_ref()?)?;
@@ -1323,7 +1337,8 @@ impl<'a> Search<'a> {
     fn has_one_name(&self, ty: &Type) -> bool {
         let is_simple = ty.name.starts_with(|c: char| c.is_lowercase() || c == '(');
         match ty.name.contains("::") {
-            true => ty.name.starts_with("std::") || self.is_own_type(ty),
+            true if ty.name.starts_with("std::") => !std_types::is_alias(&ty.name),
+            true => self.is_own_type(ty),
             false => is_simple || std_types::is_usual(&ty.name, true) || self.is_own_type(ty),
         }
     }
@@ -1336,6 +1351,43 @@ impl<'a> Search<'a> {
         };
         let own = self.project.defined(&ty.name);
         !own.is_empty() && own.iter().all(is_type)
+    }
+
+    /// Whether an own type surely has no `Clone`. One that it wrote itself is a method like others.
+    fn has_no_clone(&self, ty: &Type) -> bool {
+        /// Attributes of the compiler, and those that only say something to a `derive`.
+        const HARMLESS: &[&str] = &[
+            "allow",
+            "cfg",
+            "deny",
+            "deprecated",
+            "derive",
+            "doc",
+            "error",
+            "expect",
+            "must_use",
+            "non_exhaustive",
+            "repr",
+            "serde",
+            "warn",
+        ];
+
+        let is_without = |at: &Place| {
+            let tree = &self.project.file(at.file).tree;
+            let is_harmless = |&id: &NodeId| match tree.kind(id) {
+                Kind::Attribute { .. } => {
+                    let name = tree.kind(tree.name_node(id)).name();
+                    name.is_some_and(|name| HARMLESS.contains(&tree.text(name)))
+                }
+                _ => true,
+            };
+            tree.extra(at.node).iter().all(is_harmless)
+                && !tree.derives(at.node, |name| matches!(name, "Clone" | "Copy"))
+                && !self.project.made().is_made(*at)
+        };
+        self.is_own_type(ty)
+            && !self.project.is_in_a_macro(&ty.name)
+            && self.project.defined(&ty.name).iter().all(is_without)
     }
 
     /// The `Item` of an iterator of the project, or of something that a `for` can go through.
@@ -1472,21 +1524,45 @@ impl<'a> Search<'a> {
                 _ => return None,
             },
         };
-        let code = value.place();
-        let kind = code.map(|code| self.project.file(code.file).tree.kind(code.node));
-        // The code in a call can be read as a value, and then it has no types in it.
-        let name = match (code, kind) {
-            (Some(code), Some(Kind::Path { types, .. })) => {
-                types.is_empty().then(|| self.type_name(code)).flatten()
-            }
+        let Some(code) = value.code else {
             // Such as the `Key` in `get!(key -> Key)`, which is no code by itself.
-            _ => {
-                let full = made.name_from_here(self.project, value.call, &value.text);
-                let is_usual = std_types::is_usual(&value.text, true);
-                full.or_else(|| is_usual.then(|| value.text.clone()))
-            }
+            let full = made.name_from_here(self.project, value.by.call, &value.text);
+            let is_usual = std_types::is_usual(&value.text, true);
+            let name = full.or_else(|| is_usual.then(|| value.text.clone()));
+            return name.map(|name| Type::plain(&name));
         };
-        name.map(|name| Type::plain(&name))
+        drop(by);
+        // It is not in the macro.
+        let outer = self.made.take();
+        let ty = self.type_in_call(code);
+        self.made.replace(outer);
+        ty
+    }
+
+    /// The type that somebody gives to a macro. The code in a call is often read as a value, and
+    /// then a `[User; 3]` is a list.
+    fn type_in_call(&self, code: Place) -> Option<Type> {
+        self.step()?;
+        let at = |node: NodeId| Place { node, ..code };
+        let of_all = |items: &[NodeId]| {
+            let types = items.iter().map(|&item| self.type_in_call(at(item)));
+            types.collect::<Option<Vec<Type>>>()
+        };
+        match self.project.file(code.file).tree.kind(code.node) {
+            Kind::Path { types, .. } => {
+                let args = self.all_written(code, types)?;
+                self.type_name(code).map(|name| Type::new(name, args))
+            }
+            Kind::Borrow { value, .. } => self.type_in_call(at(*value)).map(Type::lent),
+            Kind::List { items } => {
+                let tree = &self.project.file(code.file).tree;
+                let is_list = tree.text(tree.node(code.node).span).starts_with('[');
+                let name = if is_list { LIST } else { TUPLE };
+                Some(Type::new(name, of_all(items)?))
+            }
+            Kind::Repeat { item, .. } => Some(Type::new(LIST, of_all(&[*item])?)),
+            _ => self.written(code),
+        }
     }
 
     fn without_reference(&self, place: Place) -> Option<Type> {

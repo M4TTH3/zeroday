@@ -41,13 +41,18 @@ impl<'a> Code<'a> {
     /// fn ignored<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
     ///     let goes_on = |check: &Code| {
     ///         let no = check.if_it_says(false);
-    ///         no.is_known() && no.exits_without(|_| false).iter().any(Exit::ends_well)
+    ///         let exits = no.exits_without(|code| code == *check);
+    ///         no.is_known() && exits.iter().any(Exit::ends_well)
     ///     };
     ///     let mut checks = cx.calls("crate::auth::verify");
     ///     checks.retain(goes_on);
     ///     checks
     /// }
     /// ```
+    ///
+    /// The `|code| code == *check` is for a check in a loop, such as
+    /// `for key in keys { if verify(key) { return Ok(()); } } Err(Denied)`. After a no, the next round
+    /// can say yes, and that `Ok(())` is fine.
     ///
     /// Ask the check itself, and not its `?` or `.await`. As for [`Code::is_allowed_by`], a yes is
     /// `true`, `Ok` or `Some`, and `Ok(true)` if there is a `bool` in it. Everything else is a no.
@@ -64,10 +69,9 @@ impl<'a> Code<'a> {
     /// It does not follow an answer into a field, a branch of `select!`, or a variable that something
     /// in the function can change, because it is `mut` or a `&mut Option<User>`. After
     /// `let mut ok = false; if verify(key) { ok = true; }`, both ways of an `if ok` can run, so it
-    /// gives too many ways and not too few. [`AfterAnswer::is_known`] says so. If the check is in a
-    /// loop, it can run again and say something else. For a check in a closure, this is only about
-    /// the closure. A release build does not have the check in a `debug_assert!`, so everything after
-    /// that can run.
+    /// gives too many ways and not too few. [`AfterAnswer::is_known`] says so. For a check in a
+    /// closure, this is only about the closure. A release build does not have the check in a
+    /// `debug_assert!`, so everything after that can run.
     pub fn if_it_says(self, yes: bool) -> AfterAnswer<'a> {
         // Without a check, everything after it can run. That is so in a release build.
         let is_debug = |code: Code| {

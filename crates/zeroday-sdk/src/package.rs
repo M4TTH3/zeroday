@@ -11,7 +11,8 @@ impl<'a> Package<'a> {
         (!package.written.name.is_empty()).then_some(Package(package))
     }
 
-    /// The name in the `Cargo.toml`, such as `my-app`.
+    /// The name in the `Cargo.toml`, such as `my-app`. In code and in all questions about names, that
+    /// is `my_app`, or the name in its `[lib]`.
     pub fn name(self) -> &'a str {
         &self.0.written.name
     }
@@ -82,7 +83,8 @@ impl<'a> Code<'a> {
     /// not valid. A test of a rule needs one for this, as in
     /// `check(rule).file("Cargo.toml", "[package]\nname = \"shop\"")`.
     ///
-    /// If several packages have the same file, it is the first one.
+    /// If several packages have the same file, it is the one with the closest `Cargo.toml` above it.
+    /// So for `app/tests/all.rs`, that is `app/tests` if this folder has a package of its own.
     pub fn package(self) -> Option<Package<'a>> {
         Package::new(self.project().package_of(self.place.file)?)
     }

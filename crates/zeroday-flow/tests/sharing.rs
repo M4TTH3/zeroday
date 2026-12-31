@@ -390,3 +390,47 @@ fn weak_pointers() {
     none_are_found(&[&with("url")]);
     all_are_found(&[&with("name.lock().unwrap()")]);
 }
+
+/// Such a field changes in a method with a `&self` too.
+#[test]
+fn a_method_can_fill_a_field_that_needs_no_mut() {
+    let with = |ty: &str, put: &str, show: &str| {
+        format!(
+            "struct App {{ all: {ty}, other: {ty}, id: String }}
+            impl App {{ fn put(&self, s: S) {{ {put} }} fn show(&self) {{ {show} }} }}
+            f {{ let a: App = load(); a.put(p.name); a.show(); }}"
+        )
+    };
+    let map = "dashmap::DashMap<S, S>";
+    let values = "for e in self.all.iter() { sqlx::query(e.value()); }";
+    let keys = "for e in self.all.iter() { sqlx::query(e.key()); }";
+    all_are_found(&[
+        &with(map, "self.all.insert(x(), s);", values),
+        &with(map, "self.all.insert(s, x());", keys),
+        &with(map, "self.all.entry(x()).or_insert(s);", values),
+        &with(
+            "dashmap::DashSet<S>",
+            "self.all.insert(s);",
+            "for e in self.all.iter() { sqlx::query(e.key()); }",
+        ),
+        &with(
+            "std::cell::RefCell<S>",
+            "self.all.replace(s);",
+            "sqlx::query(self.all.borrow());",
+        ),
+        &with(
+            "Arc<arc_swap::ArcSwap<S>>",
+            "self.all.store(s.into());",
+            "sqlx::query(self.all.load());",
+        ),
+    ]);
+    none_are_found(&[
+        &with(map, "self.all.insert(s, x());", values),
+        &with(map, "self.all.get(&s);", values),
+        &with(map, "self.all.get(&s);", keys),
+        &with(map, "self.all.contains_key(&s);", keys),
+        &with(map, "self.other.insert(x(), s);", values),
+        // A `String` cannot change there.
+        &with(map, "self.id.look(s);", "sqlx::query(&self.id);"),
+    ]);
+}

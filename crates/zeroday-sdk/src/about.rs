@@ -65,6 +65,11 @@ impl<'a> Code<'a> {
     /// in. Attributes can be in between, but no empty line. This also gives docs. To also get the
     /// comments beside some code, use [`Code::comments`].
     ///
+    /// For the `x.unwrap()` in `list.map(|x| x.unwrap())`, a comment above the whole statement or
+    /// above the `.map` counts too, and the same goes for `unsafe` and `async` blocks. But that ends
+    /// at a closure or block with more than one statement, since the comment can be about any of
+    /// them. It always ends at the body of an `if`, a loop or a function.
+    ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx, Kind};
     ///
@@ -83,26 +88,54 @@ impl<'a> Code<'a> {
     }
 
     fn spans_above(self) -> Vec<Span> {
-        let is_list = |code: Code| {
-            matches!(
-                code.kind(),
-                Kind::Block { .. }
-                    | Kind::Closure { .. }
-                    | Kind::File { .. }
+        let mut above = self.comments_before(self.start(), false);
+        let mut in_chains: Vec<Span> = Vec::new();
+        let mut inner = self;
+        for code in self.around() {
+            if !above.is_empty() || !code.shares_comments_with(inner) {
+                break;
+            }
+            // All links of a chain start at the same place, and a chain can be very long.
+            if code.start() != inner.start() {
+                above = code.comments_before(code.start(), false);
+            }
+            // For the `x.unwrap()` in `list.iter().map(|x| x.unwrap())`, those above the `.map`.
+            if let Kind::MethodCall { receiver, .. } = *code.kind()
+                && code.at(receiver) != inner
+            {
+                in_chains.extend(code.comments_in_chain());
+            }
+            inner = code;
+        }
+        above.extend(in_chains);
+        above.sort_by_key(|comment| comment.start);
+        above
+    }
+
+    /// Whether a comment above this is also about the code right inside of it. In a closure or an
+    /// `unsafe` block with several statements, nobody knows which one it is about.
+    fn shares_comments_with(self, inner: Code<'a>) -> bool {
+        let is_wrapper = |code: Code| {
+            let kind = code.kind();
+            matches!(kind, Kind::Async { .. } | Kind::Closure { .. })
+                || matches!(kind, Kind::Other { name: "unsafe", .. })
+        };
+        match self.kind() {
+            Kind::Block { body, value, .. } => {
+                body.len() + usize::from(value.is_some()) == 1
+                    && self.around().next().is_some_and(is_wrapper)
+            }
+            Kind::Closure { body, .. } => self.at(*body) == inner,
+            kind => !matches!(
+                kind,
+                Kind::File { .. }
                     | Kind::Function { .. }
                     | Kind::Impl { .. }
                     | Kind::Interface { .. }
                     | Kind::Module { .. }
                     | Kind::TypeDef { .. }
-            )
-        };
-        let around = self.around().take_while(|code| !is_list(*code));
-        let mut whole = std::iter::once(self).chain(around);
-        let found = whole.find_map(|code| {
-            let found = code.comments_before(code.start(), false);
-            (!found.is_empty()).then_some(found)
-        });
-        found.unwrap_or_default()
+            ),
+        }
     }
 
     /// The comments about this code. These are the ones from [`Code::comments_above`], those before
@@ -245,18 +278,22 @@ impl<'a> Code<'a> {
     }
 
     /// Whether `#[derive(..)]` above a type has this name, such as `Debug` or
-    /// `serde::Serialize`. It also looks into `#[cfg_attr(..)]`.
+    /// `serde::Serialize`. It also looks into `#[cfg_attr(..)]`, and into an own macro if the type
+    /// is in a call of it, as in `make! { struct User { .. } }`.
     pub fn derives(self, wanted: &str) -> bool {
         self.run.check_own_name("derives", wanted);
-        let derived = self.source().tree.derived(self.place.node).into_iter();
-        let mut derived = derived.map(|name| self.at(name));
+        let mut derived = self.with_made_from().flat_map(|one| {
+            let derived = one.source().tree.derived(one.place.node).into_iter();
+            derived.map(move |name| one.at(name))
+        });
         // The `Debug` in `#[educe(Debug = ..)]` has no full name.
         let is_label = |code: Code| matches!(code.kind(), Kind::Named { .. });
         derived.any(|one| one.is_named(wanted) || is_label(one) && one.name() == wanted)
     }
 
     /// What is in the brackets of an attribute such as `#[serde(..)]`. If it has several of
-    /// them, that is everything together. It also looks into `#[cfg_attr(..)]`.
+    /// them, that is everything together. It also looks into `#[cfg_attr(..)]`, and into an own
+    /// macro in the same way as [`Code::derives`].
     ///
     /// ```
     /// use zeroday_sdk::{Code, Kind};
@@ -281,12 +318,18 @@ impl<'a> Code<'a> {
 
     /// Every attribute, without the `unsafe(..)` around it as in `#[unsafe(no_mangle)]`.
     fn each_attribute(self) -> Vec<Code<'a>> {
-        let all = self.attributes().into_iter();
+        let all = self.with_made_from().flat_map(Code::attributes);
         let inside = all.flat_map(|one| match one.written_name() {
             "unsafe" => one.args(),
             _ => vec![one],
         });
         inside.collect()
+    }
+
+    /// This code, and what an own macro turns it into if it is a type in the call.
+    fn with_made_from(self) -> impl Iterator<Item = Code<'a>> {
+        let made = self.project().made_from(self.place).iter();
+        std::iter::once(self).chain(made.map(move |&place| Code { place, ..self }))
     }
 
     fn has_name_of_attribute(self, attribute: &str) -> bool {

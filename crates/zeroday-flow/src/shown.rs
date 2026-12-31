@@ -1,23 +1,67 @@
 //! Which parts of a value a text such as `format!("{user:?}")` shows.
 
-use std::collections::BTreeSet;
+use zeroday_ast::{File, Kind, LIST, NodeId, Place, Project, Type};
 
-use zeroday_ast::{Kind, LIST, NodeId, Place, Project, Tree, Type};
+use crate::fields::{Fields, Path};
 
-/// For a value of your own type, the full name of that and the fields that its own `impl Debug`
-/// or `impl Display` reads. `None` if it can show all of them, as after `#[derive(Debug)]`.
-pub fn fields_in_text(
+mod by_attribute;
+
+/// A field that a text shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    /// The full name of the struct, or of the case of an enum.
+    pub owner: String,
+    pub field: String,
+    /// The type of the field and the trait that shows it, if nothing else happens to it.
+    with: Option<(Place, &'static str)>,
+}
+
+/// The fields that your own `impl Debug` or `impl Display` shows of a type, or a macro such as
+/// `#[error("no {name}")]`. For an enum, that is what the texts of all cases show. `None` if it can
+/// be all of it, as after `#[derive(Debug)]`.
+pub fn fields_in_text(project: &Project, ty: &Type, interface: &str) -> Option<Vec<Shown>> {
+    if !project.is_own(&ty.name) {
+        return None;
+    }
+    match own_impls(project, &ty.name, interface)[..] {
+        [function] => read_from_self(project, function, &ty.name),
+        [] if interface == "Display" => by_attribute::fields(project, &ty.name),
+        _ => None,
+    }
+}
+
+/// The ways from a value to all that a text shows of it. After `#[error("no {0}")] Load(Fault)`,
+/// that is what the text of a `Fault` shows. `None` if it can be all of it.
+pub fn paths_in_text(
     project: &Project,
+    fields: &Fields,
     value: Place,
     interface: &str,
-) -> Option<(String, BTreeSet<String>)> {
+) -> Option<Vec<Path>> {
+    /// With more, the fields in a field no longer count by themselves.
+    const MAX_PATHS: usize = 200;
+
     let ty = project.type_of(value)?;
-    let ty = own_type(&ty);
-    let [function] = own_impls(project, &ty.name, interface)[..] else {
-        return None;
-    };
-    let tree = &project.file(function.file).tree;
-    Some((ty.name.clone(), read_from_self(tree, function.node)?))
+    let mut todo = vec![(
+        Path::WHOLE,
+        fields_in_text(project, own_type(&ty), interface)?,
+    )];
+    let mut found = Vec::new();
+    while let Some((start, shown)) = todo.pop() {
+        for one in shown {
+            let at = start.then(fields.part_of(std::iter::once(&one.owner), &one.field));
+            let is_far = at.is_vague() || found.len() + todo.len() > MAX_PATHS;
+            let inside = one.with.filter(|_| !is_far).and_then(|(ty, interface)| {
+                let ty = project.written_type(ty)?;
+                fields_in_text(project, own_type(&ty), interface)
+            });
+            match inside {
+                Some(inside) => todo.push((at, inside)),
+                None => found.push(at),
+            }
+        }
+    }
+    Some(found)
 }
 
 /// Whether `{:?}` shows each field of one of your own types with the `Debug` of the field, as
@@ -57,52 +101,103 @@ pub fn own_type(ty: &Type) -> &Type {
     }
 }
 
-/// The fields that a method reads. `None` if it does something else with `self`.
-fn read_from_self(tree: &Tree, function: NodeId) -> Option<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
+/// The fields that a method of a type reads. `None` if it does something else with `self`.
+fn read_from_self(project: &Project, function: Place, ty: &str) -> Option<Vec<Shown>> {
+    let file = project.file(function.file);
+    let tree = &file.tree;
     let Kind::Function {
         body: Some(body), ..
-    } = tree.kind(function)
+    } = tree.kind(function.node)
     else {
         return None;
     };
+    let mut found = Vec::new();
     for id in tree.inside(*body).filter(|&id| tree.is_self(id)) {
-        let mut code = id;
-        let mut parent = tree.node(code).parent?;
+        let mut parent = tree.node(id).parent?;
         while let Kind::Unary { .. } | Kind::Borrow { .. } = tree.kind(parent) {
-            code = parent;
-            parent = tree.node(code).parent?;
+            parent = tree.node(parent).parent?;
         }
-        match tree.kind(parent) {
+        let patterns = match tree.kind(parent) {
             Kind::Field { name, .. } => {
-                names.insert(tree.text(*name).to_owned());
+                found.push((ty.to_owned(), tree.text(*name).to_owned()));
+                continue;
             }
             // `let Self { id, email: _ } = self;`
-            Kind::Let { pattern, .. } => names.extend(read_by(tree, *pattern)?),
+            Kind::Let { pattern, .. } | Kind::LetCondition { pattern, .. } => vec![*pattern],
+            Kind::Match { arms, .. } => {
+                let patterns = arms.iter().map(|&arm| match *tree.kind(arm) {
+                    Kind::Arm { pattern, .. } => Some(pattern),
+                    _ => None,
+                });
+                patterns.collect::<Option<_>>()?
+            }
             _ => return None,
-        }
+        };
+        found.extend(read_by(project, file, patterns, ty)?);
     }
-    Some(names)
+    found.sort_unstable();
+    found.dedup();
+    let shown = found.into_iter().map(|(owner, field)| Shown {
+        owner,
+        field,
+        with: None,
+    });
+    Some(shown.collect())
 }
 
-/// The fields that a pattern such as `User { id, .. }` gives a name.
-fn read_by(tree: &Tree, pattern: NodeId) -> Option<Vec<String>> {
-    let Kind::Pattern {
-        path: Some(_),
-        parts,
-    } = tree.kind(pattern)
-    else {
-        return None;
-    };
+/// The fields that patterns such as `User { id, .. }` and `Fault::Text(text)` give a name, each
+/// with the full name of the `User` or `Fault::Text`. `None` if one gives a name to all of it.
+fn read_by(
+    project: &Project,
+    file: &File,
+    patterns: Vec<NodeId>,
+    ty: &str,
+) -> Option<Vec<(String, String)>> {
+    let tree = &file.tree;
     let text = |id: NodeId| tree.text(tree.node(id).span);
     let mut names = Vec::new();
-    for (number, &part) in parts.iter().enumerate() {
-        match tree.kind(part) {
-            Kind::Named { value, .. } if text(*value) == "_" => {}
-            Kind::Named { name, .. } => names.push(tree.text(*name).to_owned()),
-            _ if text(part) == "_" => {}
-            _ if text(part) == ".." => return Some(names),
-            _ => names.push(number.to_string()),
+    let mut todo = patterns;
+    while let Some(pattern) = todo.pop() {
+        let (path, parts) = match tree.kind(pattern) {
+            Kind::AnyOf { options } => {
+                todo.extend(options);
+                continue;
+            }
+            Kind::Borrow { value, .. } => {
+                todo.push(*value);
+                continue;
+            }
+            Kind::Pattern {
+                path: Some(path),
+                parts,
+            } => (*path, parts),
+            // `Fault::Gone`
+            Kind::Path { .. } => continue,
+            _ if text(pattern) == "_" => continue,
+            _ => return None,
+        };
+        let names_of_path = file.names.globals(path);
+        let is_type = |name: &&String| *name == ty || !project.cases(name).is_empty();
+        let owner = match names_of_path.iter().find(is_type) {
+            Some(name) => name,
+            None if text(path) == "Self" => ty,
+            None => return None,
+        };
+        for (number, &part) in parts.iter().enumerate() {
+            let name = match tree.kind(part) {
+                Kind::Named { value, .. } if text(*value) == "_" => continue,
+                Kind::Named { name, .. } => tree.text(*name).to_owned(),
+                _ if text(part) == "_" => continue,
+                _ if text(part) == ".." => {
+                    // In `Pair(.., last)`, nobody counts from the front.
+                    if number + 1 < parts.len() {
+                        return None;
+                    }
+                    continue;
+                }
+                _ => number.to_string(),
+            };
+            names.push((owner.to_owned(), name));
         }
     }
     Some(names)

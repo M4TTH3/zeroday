@@ -1298,6 +1298,33 @@ fn exits_after(body: &str, wanted: &'static str) -> Vec<String> {
     support::messages(&[("src/lib.rs", &code)], rule)
 }
 
+/// What the function gives at each of its ends, or `-`.
+#[test]
+fn a_way_out_has_a_value() {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        for exit in cx.functions()[0].exits_without(|_| false) {
+            let value = exit.value().map_or("-", |value| value.text());
+            out.report(exit.code, value.to_owned());
+        }
+    };
+    for (body, expected) in [
+        ("if x { return one(); } two()", &["one()", "two()"][..]),
+        ("if x { return Err(1); } Ok(2)", &["Err(1)", "Ok(2)"]),
+        ("load()?; Ok(2)", &["-", "Ok(2)"]),
+        (
+            "return match x { 1 => one(), _ => two() }",
+            &["one()", "two()"],
+        ),
+        ("if x { bail!(\"no\"); } panic!(\"no\")", &["-", "-"]),
+        ("if x { return; } save();", &["-", "-"]),
+    ] {
+        let code = format!("fn f(x: X) -> Y {{ {body} }}");
+        let mut found = support::messages(&[("src/lib.rs", &code)], rule);
+        found.sort_by_key(|value| code.find(value.as_str()));
+        assert_eq!(found, expected, "{body}");
+    }
+}
+
 #[test]
 fn a_block_can_end_the_function_too() {
     for (body, code, expected) in [

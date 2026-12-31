@@ -3,7 +3,7 @@
 mod support;
 
 use zeroday::check;
-use zeroday::sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx};
+use zeroday::sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, TextHit};
 
 /// What `tell` says about everything with the name `it` in `src/lib.rs`.
 fn about_it(
@@ -195,6 +195,145 @@ fn comments_beside() {
     }
 }
 
+/// A closure or an `unsafe` block with one thing in it is no other statement.
+#[test]
+fn comments_above_a_closure() {
+    let one = "// One.";
+    for (code, expected) in [
+        // Above the statement.
+        (
+            "fn f() {\n    // One.\n    let a = b.map(|x| x.it());\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    let a = b.map(|x| { x.it() });\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    let a = b.map(|x| { x.it()?; });\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    let a = b.map(|x| x.c(|y| y.it()));\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    b.map(|x| unsafe { x.it() });\n}",
+            one,
+        ),
+        (
+            "// One.\nstatic A: Lazy<u8> = Lazy::new(|| b(\"a\").it());",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    let a = unsafe { b.it() };\n}",
+            one,
+        ),
+        ("fn f() {\n    // One.\n    unsafe { b.it(); }\n}", one),
+        (
+            "fn f() {\n    // One.\n    unsafe {\n        b.it()\n    }\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    spawn(async move { b.it().await });\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    #[cfg(unix)]\n    a(|| it());\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // One.\n    assert!(b.all(|x| x.it()));\n}",
+            one,
+        ),
+        ("fn f() {\n    // One.\n    if b.any(|x| x.it()) {}\n}", one),
+        (
+            "fn f() -> A {\n    A {\n        // One.\n        a: b.map(|x| x.it()),\n    }\n}",
+            one,
+        ),
+        // Above the part of the chain.
+        (
+            "fn f() {\n    a\n        // One.\n        .b(|x| x.it())\n        .c();\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    a\n        // One.\n        .b(|x| { x.it() })\n        .c();\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    a\n        // One.\n        .b(it());\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // Two.\n    a\n        // One.\n        .b(|x| x.it());\n}",
+            "// Two. // One.",
+        ),
+        (
+            "fn f() {\n    a\n        .b() // Two.\n        // One.\n        .c(|x| x.it());\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    // Two.\n    a.b(|x| {\n        // One.\n        x.it()\n    });\n}",
+            one,
+        ),
+        (
+            "fn f() {\n    a.b(|x| {\n        c(x);\n        // One.\n        x.it()\n    });\n}",
+            one,
+        ),
+        // About another part of the chain.
+        (
+            "fn f() {\n    a\n        // One.\n        .b(|x| x.c())\n        .d(|x| x.it());\n}",
+            "",
+        ),
+        (
+            "fn f() {\n    a\n        .b(|x| x.it())\n        // One.\n        .c();\n}",
+            "",
+        ),
+        (
+            "fn f() {\n    a\n        .b() // One.\n        .c(|x| x.it());\n}",
+            "",
+        ),
+        // About another statement, or nobody knows about which one.
+        (
+            "fn f() {\n    a.b(|x| {\n        // One.\n        c(x);\n        x.it()\n    });\n}",
+            "",
+        ),
+        (
+            "fn f() {\n    // One.\n    a.b(|x| {\n        c(x);\n        x.it()\n    });\n}",
+            "",
+        ),
+        (
+            "fn f() {\n    // One.\n    unsafe {\n        a();\n        it();\n    }\n}",
+            "",
+        ),
+        (
+            "fn f() {\n    // One.\n    a(|x| {\n        if x { it() }\n    });\n}",
+            "",
+        ),
+        ("fn f() {\n    // One.\n    for x in y { it(); }\n}", ""),
+        (
+            "fn f() {\n    // One.\n    a(|| b());\n    a(|| it());\n}",
+            "",
+        ),
+        ("// One.\nfn f() { a(|| it()) }", ""),
+    ] {
+        let tell = |comments: Vec<TextHit>| {
+            let comments = comments.iter().map(|comment| comment.text().trim());
+            comments.collect::<Vec<&str>>().join(" ")
+        };
+        assert_eq!(
+            about(code, move |code| tell(code.comments())),
+            expected,
+            "{code}"
+        );
+        assert_eq!(
+            about(code, move |code| tell(code.comments_above())),
+            expected,
+            "{code}"
+        );
+    }
+}
+
 /// Written by somebody who wants us to be slow. A rule asks for each function.
 #[test]
 fn a_lot_of_comments_are_no_problem() {
@@ -207,6 +346,23 @@ fn a_lot_of_comments_are_no_problem() {
     let lines = "// One.\nfn it() {}\n".repeat(20_000);
     let found = support::messages(&[("src/lib.rs", &lines)], rule);
     assert_eq!(found, ["Some(39999)"]);
+    let chain = format!("fn it() {{ a{} }}", "\n// One.\n.b(|x| x.c())".repeat(100));
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let calls = cx.method_calls("c").into_iter();
+        let count = calls.filter(|call| call.comments().len() == 1).count();
+        out.report(cx.code(), count.to_string());
+    };
+    assert_eq!(support::messages(&[("src/lib.rs", &chain)], rule), ["100"]);
+}
+
+#[test]
+fn a_lot_of_comments_in_a_line_are_no_problem() {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let lines = cx.functions().into_iter();
+        let lines = lines.flat_map(|one| [one.comments_above(), one.comments()]);
+        let lines = lines.flatten().map(|comment| comment.line());
+        out.report(cx.code(), format!("{:?}", lines.max()));
+    };
     let one_line = "/* One. */ fn it() {} ".repeat(20_000);
     let found = support::messages(&[("src/lib.rs", &one_line)], rule);
     assert_eq!(found, ["Some(1)"]);

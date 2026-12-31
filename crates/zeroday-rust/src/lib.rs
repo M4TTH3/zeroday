@@ -2,6 +2,7 @@
 
 mod clock;
 mod condition;
+mod macro_types;
 mod macros;
 mod parser;
 mod plain;

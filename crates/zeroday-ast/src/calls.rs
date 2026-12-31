@@ -442,14 +442,22 @@ impl Calls {
     fn is_one_of(types: &HashSet<String>, ty: &str) -> bool {
         let last = real_name(ty.rsplit("::").next().unwrap_or(ty));
         // It has the methods of what is in it too.
-        let inner = match last {
-            "String" => "str",
-            "PathBuf" => "Path",
-            "OsString" => "OsStr",
+        let inner: &[&str] = match last {
+            "String" => &["str"],
+            "PathBuf" => &["Path"],
+            "OsString" => &["OsStr"],
+            // Those of sqlx, which have a connection in them.
+            "PoolConnection" | "Transaction" => &[
+                "AnyConnection",
+                "MySqlConnection",
+                "PgConnection",
+                "SqliteConnection",
+            ],
             "Arc" | "Box" | "Cow" | "Rc" => return true,
-            _ => last,
+            _ => &[],
         };
-        [ANY, last, inner].iter().any(|&name| types.contains(name))
+        let is_it = |&name: &&str| types.contains(name);
+        is_it(&ANY) || is_it(&last) || inner.iter().any(is_it)
     }
 
     /// Whether a trait of the project has a method with this name, but no code for it.

@@ -133,11 +133,11 @@ A rule does not have to go by names alone:
 | Whether a function always does something that has to go well, itself or through others | `function.always_calls("crate::auth::check")`, or `cx.always(..)` for more than a name. `let _ = check(user);` does not count |
 | Whether a function always tries something, such as to clean up with `let _ = remove_file(path);` | `function.always_tries("std::fs::remove_file")`, or `cx.always(..).also_if_it_fails()` |
 | Where a variable can change after its `let` | `variable.variable_changes()` |
-| Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
+| Where a function can end without something, such as a `commit` | `begin.exits_without(..)`. For `return x`, `exit.code` is all of it and `exit.value()` is the `x` |
 | What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()`, without those where something could have changed the value |
 | Whether two pieces of code name the same variable or field, also after `let a = &b;` | `a.is_same_variable(b)` |
-| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(..)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes |
-| Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number. For a rule about something that has to end, such as a transaction, `exit.is_error()` is the right one, because a handler can refuse and still leave it open |
+| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(\|code\| code == check)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes. In a loop, the check can run again and say yes, so stop there |
+| Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number. Both also know the status in a field of your own error, as after `return AppError::not_found("..").into_response();`. For a rule about something that has to end, such as a transaction, `exit.is_error()` is the right one, because a handler can refuse and still leave it open |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
 | What can leave a loop or a block: `break`, `return`, `?` and macros such as `bail!` | `one_loop.ways_out()` |
@@ -145,20 +145,23 @@ A rule does not have to go by names alone:
 | Which arms of a `match` can take a variant, and which ones hide a new variant, as `_` does | `one_match.arms_for("crate::Error::Io")`, `one_match.arms_for_others()` |
 | Which `if` or `match` decides whether some code runs | `code.conditions()` |
 | Who calls a function, and what it can end up calling | `function.possible_callers()`, `function.reaches("sqlx::query")` |
-| What a function ends up doing, or everybody who gets to some code | `cx.walk()` |
+| What a function ends up doing, or everybody who gets to some code | `cx.walk()`, and `cx.walk().at_least(Certainty::Sure)` for only the calls that surely go there |
 | What a value is without `&`, `?`, `.unwrap()` or `.clone()`, and what a variable was made from | `code.unwrapped()`, `code.without_casts()`, `code.made_from()` |
 | Whether a variable is the `e` in `Err(e)` or `map_err(\|e\| ..)`, and what that error comes from | `code.made_from_error()` |
 | Whether two pieces of code are the same value, as `from_secs(60)` and `from_secs(MINUTE)` | `a.is_same_value(b)` |
 | What a field gets, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
 | Where a number has a maximum or a minimum, or is not zero | `cx.maximums()`, `cx.minimums()` |
-| Where a text or a list is not too long | `cx.limited_texts()` |
+| Where a text or a list is not too long | `cx.limited_texts()`, which is for a `Vec` too. It leaves out a maximum from your settings, such as `self.max_count()`. For that, take `lists()` of each one in `cx.maximums()` |
+| Which type some code has | `code.type_of()`, or `code.has_type("crate::Db")` for one that you know. Some types have a made up name, such as `(list)` for a slice or an array and `(tuple)` for `(A, B)` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
 | The package that some code is in, with its features and dependencies | `code.package()`, or `cx.packages()` for all |
 | Whether two pieces of code are ever in one build | `one.is_built_with(other)` |
 | Which types have a trait | `cx.impls_of("crate::jobs::Job")`, with `self_type()` for each |
+| The method in the trait, for one in an `impl` of your own trait. It often has the docs | `method.in_trait()` |
+| What a type, field or function in a macro of your own is in each call of the macro. Its `name()` is only `$name`, and `full_names()` has the names from all calls | `code.macro_versions()` |
 | What a type derives, and what its attributes and comments say | `ty.derives("Serialize")`, `ty.has_attribute("deprecated")`, `ty.attribute_args("serde")`, `ty.docs()` |
-| Whether somebody wrote a reason above some code, beside it, or in the middle of a chain | `code.comments()` |
+| Whether somebody wrote a reason above some code, beside it, or in the middle of a chain | `code.comments()`, also from outside of a closure or an `unsafe` block with only this code in it |
 | What is in a tuple or an array, such as `(1, x)` | `tuple.parts()` |
 
 If zeroday cannot know something, it does not guess in silence. The docs of each say what you get then, such as `None`, or a `no` from `is_always_after`. The [rules of a small shop](../crates/system-tests/src/shop.rs) use most of these.
@@ -224,7 +227,7 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 }
 ```
 
-`through_errors` is for a function that returns `Err((StatusCode::BAD_GATEWAY, text))`, because a visitor reads that too. Without it, only what is in the `Ok` counts. If the error is a type of your own, look at its `into_response`: zeroday does not know if that shows the text or only writes it to a log.
+`through_errors` is for a function that returns `Err((StatusCode::BAD_GATEWAY, text))`, because a visitor reads that too. Without it, only what is in the `Ok` counts. The text of your own error only has what it shows, so nothing of the `text` is in `e.to_string()` after `#[error("try again")] Failed(String)`. If a handler returns the error itself, look at its `into_response`: zeroday does not know if that shows the text or only writes it to a log.
 
 ## Follow data
 
@@ -247,11 +250,11 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
 - **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The answer can also be in a variable first, as in `let ok = is_known(&x)`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model. That takes a call, a macro, `a == b` or `a != b`. For something like `count > 0`, give `cleaned_by` the `value_of` each `count` that is fine, which `count.comparisons()` can tell.
-- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code. For how long a text is, as after `if name.len() > MAX { return; }`, there is `cx.limited_texts()`.
+- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code. For how long a text is, as after `if name.len() > MAX { return; }`, there is `cx.limited_texts()`. That is for how long a list is too.
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
-- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. A map counts as a whole. A library that writes over a whole list takes the old data away too, as in `random.fill_bytes(&mut key)` or `key.copy_from_slice(other)`. For others, use `cleaned_by(method("refill").arg(0))`.
+- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. A map counts as a whole. A library that writes over a whole list takes the old data away too, as in `random.fill_bytes(&mut key)` or `key.copy_from_slice(other)`. If it can fail, the function has to stop then, as in `file.read_exact(&mut key)?`. For others, use `cleaned_by(method("refill").arg(0))`.
 - **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 
 It still misses

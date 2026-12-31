@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, full, look, none_are_found, project, sql};
+use support::{all_are_found, full, look, none_are_found, project, sql, work_time};
 use zeroday_ast::{Kind, Place};
 use zeroday_flow::{Options, Taint, call, find_routes, method, value_of};
 
@@ -176,6 +176,10 @@ fn a_key_of_a_map_is_no_value() {
          sqlx::query(&app.more.get(&1).unwrap().name);",
         "let app: App = load(); app.more.insert(p.name, x()); \
          if let Some((_, user)) = app.more.remove(&1) { sqlx::query(&user.name); }",
+        "let d = dashmap::DashMap::new(); d.insert(p.name, x()); \
+         for e in d.iter() { sqlx::query(e.value()); }",
+        "let d = dashmap::DashMap::new(); d.insert(p.name, x()); \
+         sqlx::query(d.iter().next().unwrap().value());",
     ])));
     all_are_found(&all(&with(&[
         "m.insert(p.name, x()); for k in m.keys() { sqlx::query(k); }",
@@ -198,6 +202,14 @@ fn a_key_of_a_map_is_no_value() {
          if let Some((k, _)) = d.remove(&1) { sqlx::query(&k); }",
         "match m.entry(p.name) { Entry::Occupied(e) => sqlx::query(e.key()), _ => x() };",
         "m.insert(1, p.name); sqlx::query(m.get(&1).unwrap());",
+        "let d = dashmap::DashMap::new(); d.insert(1, p.name); for e in &d { sqlx::query(e.value()); }",
+        "let app: App = load(); app.more.insert(1, User { name: p.name }); \
+         sqlx::query(&app.more.get(&1).unwrap().value().name);",
+        "let app: App = load(); app.more.insert(1, User { name: p.name }); \
+         for e in app.more.iter() { sqlx::query(&e.value().name); }",
+        // Others have such a method too.
+        "let c = Cookie::new(\"a\", p.name); sqlx::query(c.value());",
+        "let c = (p.name, x()); sqlx::query(lib::see(c).value());",
         "m.insert(1, p.name); sqlx::query(&m[&1]);",
         "m.insert(1, p.name); for v in m.values() { sqlx::query(v); }",
         "m.insert(1, p.name); for (_, v) in &m { sqlx::query(v); }",
@@ -383,6 +395,14 @@ fn nothing_is_left_of_a_list_that_is_filled_again() {
         "f { let mut b = p.name; let c = &mut b; file.read_exact(c)?; sqlx::query(&b); }",
         "f { let mut b = p.name; getrandom::fill(&mut b)?; sqlx::query(&b); }",
         "f { let mut b = p.name; b.zeroize(); sqlx::query(&b); }",
+        "f { let mut b = [p.name; 4]; b.clone_from_slice(&other); sqlx::query(&b); }",
+        "f { let mut b: Vec<S> = vec![p.name]; b.fill(x()); sqlx::query(&b[0]); }",
+        "f { let mut b = p.name; random.fill_bytes(&mut b[..]); sqlx::query(&b); }",
+        "f { let mut b = p.name; random.fill_bytes(b.as_mut_slice()); sqlx::query(&b); }",
+        "f { let mut b = p.name; random.try_fill_bytes(&mut b).unwrap(); sqlx::query(&b); }",
+        "f { let mut b = [p.name; 4]; random.try_fill(&mut b).expect(\"a\"); sqlx::query(&b); }",
+        "f { let mut b = p.name; file.read_exact(&mut b).await.map_err(|e| x())?; sqlx::query(&b); }",
+        "f { let mut b = p.name; file.read_exact(&mut b).context(\"a\")?; sqlx::query(&b); }",
     ]);
     all_are_found(&[
         "f { let mut b = x(); b.copy_from_slice(&p.name); sqlx::query(&b); }",
@@ -397,8 +417,17 @@ fn nothing_is_left_of_a_list_that_is_filled_again() {
          sqlx::query(&b); }",
         "f { let (mut b, mut c) = (p.name, x()); let d = if x() { &mut b } else { &mut c }; \
          d.copy_from_slice(&other); sqlx::query(&b); }",
+        "f { let mut b = [p.name, x()]; let [_, c] = &mut b; c.copy_from_slice(&other); \
+         sqlx::query(&b[0]); }",
+        "f { let mut b = [p.name, x()]; let [_, c] = &mut b; c.clear(); sqlx::query(&b[0]); }",
         // It can read less than all.
         "f { let mut b = p.name; file.read(&mut b)?; sqlx::query(&b); }",
+        // If it fails, the old data is still there.
+        "f { let mut b = p.name; let _ = random.try_fill_bytes(&mut b); sqlx::query(&b); }",
+        "f { let mut b = p.name; file.read_exact(&mut b).ok(); sqlx::query(&b); }",
+        "f { let mut b = p.name; if file.read_exact(&mut b).is_err() { sqlx::query(&b); } }",
+        "f { let mut b = p.name; let r = getrandom::fill(&mut b); sqlx::query(&b); }",
+        "f { let mut b = p.name; file.read_exact(&mut b).unwrap_or_default(); sqlx::query(&b); }",
         // This is no list.
         "f { let mut b = Form::new(p.name); b.fill(x()); sqlx::query(&b); }",
         "struct T { x: String } impl T { fn zeroize(&mut self) {} } \
@@ -411,7 +440,8 @@ fn nothing_is_left_of_a_list_that_is_filled_again() {
 fn the_old_value_of_an_assignment_can_be_a_sink() {
     let count = |code: &str| {
         let project = project(&format!(
-            "fn read() -> u8 {{ 1 }} fn f() {{ let mut left = read(); {code} }}"
+            "struct A {{ x: u8 }} fn read() -> u8 {{ 1 }}
+            fn f() {{ let mut left = read(); let mut a = A {{ x: read() }}; {code} }}"
         ));
         let (file, code) = project.files().next().unwrap();
         let changed = code
@@ -430,18 +460,20 @@ fn the_old_value_of_an_assignment_can_be_a_sink() {
     assert_eq!(count("left -= 4;"), 1);
     assert_eq!(count("left = 4;"), 0);
     assert_eq!(count("left = 1; left -= 4;"), 0);
+    assert_eq!(count("a.x -= 4;"), 1);
+    assert_eq!(count("a.x = 4;"), 0);
 }
 
 #[test]
 fn a_rule_can_say_what_fills_a_variable() {
-    let rule = sql().cleaned_by(method("fill_bytes").arg(0));
+    let rule = sql().cleaned_by(method("refill").arg(0));
     let count = |code: &str| look(&rule, &full(code)).routes.len();
     let before = "f { let mut b = [0; 9]; b.copy_from_slice(&p.name);";
-    let code = format!("{before} rng().fill_bytes(&mut b); sqlx::query(&b); }}");
+    let code = format!("{before} pool().refill(&mut b); sqlx::query(&b); }}");
     assert_eq!(count(&code), 0);
-    let some = format!("{before} rng().fill_bytes(&mut b[..4]); sqlx::query(&b); }}");
+    let some = format!("{before} pool().refill(&mut b[..4]); sqlx::query(&b); }}");
     assert_eq!(count(&some), 1);
-    let after = "f { let mut b = [0; 9]; rng().fill_bytes(&mut b); b.copy_from_slice(&p.name); \
+    let after = "f { let mut b = [0; 9]; pool().refill(&mut b); b.copy_from_slice(&p.name); \
         sqlx::query(&b); }";
     assert_eq!(count(after), 1);
 }
@@ -494,10 +526,29 @@ fn what_a_text_is_compared_with_does_not_change() {
         ),
         &with("fn g(run: &mut Run, id: &str) { id.get(run.token.as_mut_slice()); }"),
         &with("fn g(run: &mut Run, id: &str) { let to = &mut run.token; id.get(to); }"),
+        "fn g(all: &mut Vec<String>, from: &Reader) { if let Some(to) = all.first_mut() { from.get(to); } } \
+         f { let mut all = x(); g(&mut all, &p.name); sqlx::query(&all[0]); }",
+        "fn g(all: &mut Vec<String>, from: &Reader) { for to in all.iter_mut() { from.get(to); } } \
+         f { let mut all = x(); g(&mut all, &p.name); sqlx::query(&all[0]); }",
         // The part is one of the list, and not of the key.
         "struct Item { name: S } f { let mut all = x(); let key: Key = x(); key.get_mut(&mut all).unwrap().name = p.name; sqlx::query(&all.first().name); }",
         "fn g(to: &mut String, from: &Reader) { let to = to; from.get(to); } f { let mut to = x(); g(&mut to, &p.name); sqlx::query(&to); }",
         // Of some reader, this can fill the text.
         "fn g(to: &mut String, from: &Reader) { from.get(to); } f { let mut to = x(); g(&mut to, &p.name); sqlx::query(&to); }",
     ]);
+}
+
+/// Each lookup asks whether the function wants the key too, and that must not read all of the
+/// function again.
+#[test]
+fn a_function_with_many_lookups() {
+    let time = |count: usize| {
+        let all = "d.get(&1);".repeat(count);
+        let code = format!(
+            "f {{ let d = dashmap::DashMap::new(); d.insert(1, p.name); {all} sqlx::query(d.get(&1)); }}"
+        );
+        work_time(|| all_are_found(&[&code]))
+    };
+    let (few, many) = (time(300), time(1_200));
+    assert!(many < few * 9, "{few:?} {many:?}");
 }

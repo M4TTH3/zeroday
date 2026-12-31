@@ -198,7 +198,18 @@ pub fn field(name: &'static str) -> ValueOf {
     ValueOf(Function::new(Called::Field(name)))
 }
 
+/// What [`Type::name`](zeroday_ast::Type) is for a type that has no name in Rust.
+const UNNAMED: &[&str] = &[
+    zeroday_ast::TUPLE,
+    zeroday_ast::LIST,
+    zeroday_ast::POINTER,
+    zeroday_ast::UNKNOWN_ERROR,
+];
+
 /// Stops at a name that would never be found.
+///
+/// Every name that zeroday gives itself is fine. That can be `y/a/a::load` for the second package
+/// called `a`, `<T>::LEN`, `(tuple)`, or the `$name` in a macro.
 ///
 /// # Panics
 ///
@@ -210,12 +221,39 @@ pub fn check_name(name: &str) {
         !["self", "super", "Self"].contains(&first),
         "{name:?} means something else in every file. Start with crate::"
     );
-    let is_allowed = |letter: char| letter.is_alphanumeric() || letter == '_';
-    let is_word = |word: &str| !word.is_empty() && word.chars().all(is_allowed);
     assert!(
-        name.split("::").all(is_word),
+        can_be_found(name),
         "nothing in Rust can have the name {name:?}. Write my_lib for a library called my-lib"
     );
+}
+
+fn can_be_found(name: &str) -> bool {
+    let is_allowed = |letter: char| letter.is_alphanumeric() || letter == '_';
+    let is_word = |word: &str| {
+        let word = word.strip_prefix('$').unwrap_or(word);
+        !word.is_empty() && word.chars().all(is_allowed)
+    };
+    // The folder of a package goes first, and it can have any name.
+    let first = name.split("::").next().unwrap_or(name);
+    let name = match first.rsplit_once('/') {
+        Some((folder, own)) if !folder.is_empty() => &name[first.len() - own.len()..],
+        _ => name,
+    };
+    // An `impl` for `(T, u8)` is for something without a name, so there is `<( T , u8 )>::load`.
+    let unnamed = match name.strip_prefix('<') {
+        Some(ty) if !ty.contains(" as ") => ty.rsplit_once('>'),
+        _ => UNNAMED
+            .iter()
+            .find_map(|ty| Some((*ty, name.strip_prefix(ty)?))),
+    };
+    match unnamed {
+        Some(("", _)) => false,
+        Some((_, "")) => true,
+        Some((_, after)) => after
+            .strip_prefix("::")
+            .is_some_and(|rest| rest.split("::").all(is_word)),
+        None => name.split("::").all(is_word),
+    }
 }
 
 /// The value of some code, so it has no arguments. Made with [`field`] or [`value_of`].
@@ -429,7 +467,7 @@ pub fn public_inputs() -> Source {
 
 /// What makes data safe. Either [`parse_to_number`], a [`field`] that is always safe, a
 /// [`Function`] with a safe result, or an [`Argument`] that it fills with something safe, as
-/// in `method("fill_bytes").arg(0)`.
+/// in `method("refill").arg(0)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cleaner(pub(crate) Clean);
 
@@ -550,8 +588,8 @@ impl Taint {
     /// What makes it safe for these sinks. Write the full name of a function,
     /// because `call("escape")` finds the `escape` of any library.
     ///
-    /// `method("fill_bytes").arg(0)` is for a function that replaces what was in this argument.
-    /// That only works for a whole variable, as in `random.fill_bytes(&mut key)`, and not for
+    /// `method("refill").arg(0)` is for a function that replaces what was in this argument.
+    /// That only works for a whole variable, as in `pool.refill(&mut key)`, and not for
     /// `&mut key[..4]`.
     ///
     /// A place that is both a sink and safe is no sink, such as the `n` in `data[n]` with
@@ -665,6 +703,12 @@ impl Taint {
     /// If a function of a library fails, its error counts where your code names it, as in
     /// `lib::parse(text).map_err(|e| Fault(e.to_string()))`. A plain `lib::parse(text)?` does not
     /// give the `text` away.
+    ///
+    /// The text of your own error only has what its `Display` shows. After
+    /// `#[error("try again")] Text(String)`, nothing of the `String` is in `e.to_string()`, but
+    /// `{e:?}` still has it. This knows `#[error(..)]` of `thiserror`, `#[display(..)]` of
+    /// `derive_more`, the docs with `displaydoc`, and an `impl` that somebody wrote. If it does
+    /// not know the case, the texts of all cases count.
     ///
     /// It does not see an error that your own `macro_rules` returns, one that a library makes, as
     /// in `BadNameSnafu { name }.fail()`, and one in a `Result` that goes through a channel or

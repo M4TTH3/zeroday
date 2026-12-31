@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use zeroday_ast::{File, Kind, NodeId};
 
 use crate::library;
+use crate::outgoing::made_from;
 
 /// Whether some code is a `&mut`, or can be one: `&mut text`, `text.as_mut_str()`, an input such as
 /// `text: &mut String`, and a variable with one of these.
@@ -34,16 +35,12 @@ pub fn is_lent_to_write(file: &File, value: NodeId) -> bool {
             Kind::Path { .. } => {
                 for one in file.names.versions_of(node) {
                     let binding = file.names.created_at(one);
-                    let from = tree.around(binding).find_map(|id| match tree.kind(id) {
-                        Kind::Param { mutable, .. } => Some((*mutable, None)),
-                        Kind::Let { value, .. } => Some((false, *value)),
-                        _ => None,
-                    });
-                    match from {
-                        Some((true, _)) => return true,
-                        Some((false, value)) => todo.extend(value),
-                        None => {}
+                    let is_lent =
+                        |id: NodeId| matches!(tree.kind(id), Kind::Param { mutable: true, .. });
+                    if tree.around(binding).any(is_lent) {
+                        return true;
                     }
+                    todo.extend(made_from(tree, binding));
                 }
             }
             _ => {}

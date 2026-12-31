@@ -141,6 +141,18 @@ pub fn holes(text: &str) -> Vec<Range<usize>> {
     holes
 }
 
+/// The name or number in each `{..}` of a text, with the trait that shows the value, such as
+/// `Debug` for `{name:?}`. The trait is `None` for something new.
+pub fn names_in_text(text: &str) -> Vec<(&str, Option<&'static str>)> {
+    let holes = holes(text).into_iter().map(|hole| {
+        let (name, style) = text[hole.clone()]
+            .split_once(':')
+            .unwrap_or((&text[hole], ""));
+        (name.trim(), shown_with(style))
+    });
+    holes.collect()
+}
+
 /// Adds what is between two values.
 fn add_text<'a>(mut text: &'a str, parts: &mut Vec<FormatPart<'a>>) {
     while let Some(at) = ["{{", "}}"].iter().filter_map(|two| text.find(two)).min() {

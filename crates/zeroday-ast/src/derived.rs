@@ -5,7 +5,7 @@ use crate::{Kind, NodeId, Tree};
 impl Tree {
     /// Every attribute of some code, also those in a `#[cfg_attr(..)]`, which look like a call or
     /// a path.
-    pub(crate) fn attributes(&self, item: NodeId) -> Vec<NodeId> {
+    pub fn attributes(&self, item: NodeId) -> Vec<NodeId> {
         let is_attribute = |id: &NodeId| matches!(self.kind(*id), Kind::Attribute { .. });
         let mut todo: Vec<NodeId> = self.extra(item).to_vec();
         todo.retain(is_attribute);

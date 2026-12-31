@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{full, look, sql, work_time};
+use support::{all_are_found, full, look, none_are_found, sql, work_time};
 use zeroday_flow::{Taint, call, value_of, web_request_params};
 
 /// What each piece of code has before it.
@@ -364,6 +364,29 @@ fn a_new_error_does_not_get_into_what_a_call_borrows() {
             "f { let mut tx = lib::begin(); let x = lib::run(&mut tx).map(|x| p.name); see(x); }",
         ],
     );
+}
+
+/// Only the `map` of a `Result` or an `Option` leaves its value as it is.
+#[test]
+fn a_method_of_another_type_can_be_called_map() {
+    all_are_found(&[
+        "f { let mut keys = lib::Trie::new(); keys.map(p.name, 1); sqlx::query(&keys.first()); }",
+        "f { let mut page = lib::load(); page.map(|x| x.push(p.name)); sqlx::query(&page.html()); }",
+        "f { lib::shared().map(1, p.name).all.sort(); let mut a = x(); a.all.map(p.name); \
+         sqlx::query(&a.all); }",
+        "#[derive(derive_builder::Builder)] struct Job { map: String } \
+         f { let mut b = JobBuilder::default(); b.map(p.name); let job = b.build().unwrap(); \
+         sqlx::query(&job.map); }",
+        "struct Regs { all: Vec<String> } \
+         impl Regs { fn map(&mut self, at: usize, to: String) { self.all.insert(at, to); } } \
+         f { let r = lib::shared(Regs { all: x() }); r.lock().await.map(1, p.name); \
+         sqlx::query(&r.lock().await.all[0]); }",
+        "f { let mut o = Some(x()); o.as_mut().map(|x| x.push_str(&p.name)); sqlx::query(&o.unwrap()); }",
+    ]);
+    none_are_found(&[
+        "f { let mut tx = lib::begin(); lib::run(&mut tx).map_err(|e| p.name)?; sqlx::query(tx); }",
+        "f { let mut tx = lib::begin(); lib::run(&mut tx).await.unwrap_or(p.name); sqlx::query(tx); }",
+    ]);
 }
 
 /// Twice as much code must not take more than about twice as long.

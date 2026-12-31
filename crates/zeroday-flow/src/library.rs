@@ -44,6 +44,10 @@ pub enum InMap {
     Entry,
     /// `let (key, value) = map.remove("a")?` of a `DashMap`.
     Pair,
+    /// `item.key()` for an `item` of a `DashMap`.
+    KeyOfItem,
+    /// The same for `item.value()`.
+    ValueOfItem,
 }
 
 /// See [`InMap`]. `ty` is the full name of the map, and `args` is how many arguments the method
@@ -56,6 +60,16 @@ pub fn in_map(ty: &str, method: &str, args: usize) -> Option<InMap> {
         | ("into_values" | "values" | "values_mut", 0) => Some(InMap::Values),
         ("into_keys" | "keys", 0) => Some(InMap::Keys),
         ("entry", 1) => Some(InMap::Entry),
+        _ => None,
+    }
+}
+
+/// See [`InMap::KeyOfItem`]. Nobody writes the type of such an item, and it does no harm for
+/// anything else.
+pub fn of_an_item(method: &str, args: usize) -> Option<InMap> {
+    match (method, args) {
+        ("key", 0) => Some(InMap::KeyOfItem),
+        ("value" | "value_mut", 0) => Some(InMap::ValueOfItem),
         _ => None,
     }
 }
@@ -974,6 +988,7 @@ pub fn is_only_a_note(attribute: &str) -> bool {
         attribute,
         "allow"
             | "cfg"
+            | "cfg_attr"
             | "cold"
             | "deny"
             | "deprecated"
@@ -982,7 +997,10 @@ pub fn is_only_a_note(attribute: &str) -> bool {
             | "forbid"
             | "inline"
             | "instrument"
+            | "macro_use"
             | "must_use"
+            | "path"
+            | "skip"
             | "track_caller"
             | "warn"
     )
@@ -1051,6 +1069,7 @@ pub fn keeps_fields(method: &str) -> bool {
             | "as_deref"
             | "as_deref_mut"
             | "as_mut"
+            | "as_mut_slice"
             | "as_ref"
             | "as_slice"
             | "blocking_lock"
@@ -1188,6 +1207,15 @@ pub fn of_result(method: &str) -> Option<OfResult> {
     })
 }
 
+/// How many arguments the method of an `Option` or a `Result` can have, for those in
+/// [`of_result`].
+pub fn most_inputs(method: &str) -> usize {
+    match method {
+        "map_or" | "map_or_else" => 2,
+        _ => 1,
+    }
+}
+
 /// Whether a macro makes an error out of a text, or returns with one.
 pub fn makes_an_error(name: &str) -> bool {
     matches!(name, "anyhow" | "bail" | "ensure" | "eyre" | "format_err")
@@ -1218,6 +1246,12 @@ pub fn writes_over(method: &str, args: usize, lends: bool) -> Option<usize> {
         ("fill" | "fill_bytes" | "read_exact" | "try_fill" | "try_fill_bytes", 1, true) => Some(1),
         _ => None,
     }
+}
+
+/// Those of them, and of [`fills_with_random`], that can fail. Then the list can still have what
+/// was in it.
+pub fn can_leave_the_old(name: &str) -> bool {
+    matches!(name, "read_exact" | "try_fill" | "try_fill_bytes") || name.starts_with("getrandom::")
 }
 
 /// Methods that other types have too, as in `form.fill(name)`.

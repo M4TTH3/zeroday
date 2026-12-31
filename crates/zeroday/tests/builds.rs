@@ -45,6 +45,25 @@ fn a_call_only_goes_to_functions_of_its_build() {
 }
 
 #[test]
+fn a_name_only_leads_to_definitions_of_its_build() {
+    let code = "#[cfg(unix)] pub fn make() {}\n#[cfg(windows)] pub fn make() {}
+        #[cfg(unix)] pub struct Id;\n#[cfg(windows)] pub struct Id;
+        #[cfg(windows)] pub fn f(id: Id) { make(); }";
+    let ask = |cx: &ProjectCx| {
+        let is_it = |code: Code| {
+            let is_name = matches!(code.kind(), Kind::Call { .. } | Kind::NamedType { .. });
+            is_name && matches!(code.name(), "make" | "Id")
+        };
+        let lines = |code: Code| {
+            let lines = code.definitions().into_iter().map(Code::line);
+            format!("{} {:?}", code.name(), lines.collect::<Vec<_>>())
+        };
+        cx.find(is_it).into_iter().map(lines).collect()
+    };
+    assert_eq!(answers(code, ask), ["Id [4]", "make [2]"]);
+}
+
+#[test]
 fn a_rule_can_ask_if_two_pieces_are_ever_together() {
     for (code, expected) in [
         (

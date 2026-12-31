@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use zeroday_ast::{
     Certainty, ExitKind, File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, TUPLE,
-    Tree, VariableId, ends, macro_name, only_says_that_it_stopped,
+    Tree, Type, VariableId, ends, macro_name, only_says_that_it_stopped,
 };
 
 use crate::fields::{Fields, Meeting, Path};
@@ -818,10 +818,16 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether this is the `..` in `list[..]`.
+    fn is_all_of_it(&self, index: NodeId) -> bool {
+        self.text(self.tree.node(index).span) == ".."
+    }
+
     /// Whether some code is an item of a list, or a part of one.
     fn is_an_item(&self, mut node: NodeId) -> bool {
         loop {
             node = match self.tree.kind(node) {
+                Kind::Index { of, index } if self.is_all_of_it(*index) => *of,
                 Kind::Index { .. } => return true,
                 Kind::Borrow { value, .. }
                 | Kind::Cast { value, .. }
@@ -842,6 +848,9 @@ impl<'a> Builder<'a> {
         let is_input = self.notes[var.0 as usize].belongs_to_caller;
         let note = self.note(var);
         let is_direct = is_borrowed || is_input || note.is_mutable || note.is_shared;
+        // In `fn add(&self, name: String)`, a `self.names.insert(name)` changes a `DashSet`.
+        let is_seen = self.vars[var.0 as usize].is_seen_by_caller;
+        let is_direct = is_direct || is_seen && self.is_shared_itself(node);
         let first = Link {
             part,
             is_an_item: self.is_an_item(node),
@@ -923,6 +932,17 @@ impl<'a> Builder<'a> {
             node: value,
         };
         self.about.shared_types.has(self.project, place)
+    }
+
+    /// Whether a value is something like a `RefCell` or a `DashMap`, and does not only have one in
+    /// it.
+    fn is_shared_itself(&self, value: NodeId) -> bool {
+        let ty = self.project.type_of(self.place(value));
+        ty.is_some_and(|ty| {
+            let last = |ty: &Type| library::is_shared(ty.name.rsplit("::").next().unwrap_or(""));
+            ty.with_target()
+                .any(|ty| !self.project.is_own(&ty.name) && last(ty))
+        })
     }
 
     /// Whether the caller can see what a function does to this input. That is so
@@ -1030,6 +1050,10 @@ impl<'a> Builder<'a> {
                         _ => value.part(Path::VAGUE),
                     };
                     self.bind(step, part, value);
+                }
+                // After `let [_, c] = &mut list`, writing to `c` leaves the other items.
+                if self.text(self.tree.node(pattern).span).starts_with('[') {
+                    self.is_one_of_several(pattern);
                 }
             }
             _ => {}
@@ -1871,14 +1895,13 @@ impl<'a> Builder<'a> {
         (is_part && self.name_of(made) == Some("take")).then_some(limit)
     }
 
-    /// What a value has in it as a text, if your own `impl Debug` or `impl Display` only shows
-    /// some of its fields. `known` is the value, if it was already worked out.
+    /// What a value has in it as a text, if that only shows some of its fields. `known` is the
+    /// value, if it was already worked out.
     fn as_text(&mut self, code: NodeId, known: Option<Value>, interface: &str) -> Option<Value> {
-        let (ty, names) = shown::fields_in_text(self.project, self.place(code), interface)?;
+        let place = self.place(code);
+        let paths = shown::paths_in_text(self.project, self.about.fields, place, interface)?;
         let value = known.unwrap_or_else(|| self.value(code));
-        let fields = self.about.fields;
-        let part = |name: &String| value.part(fields.part_of(std::iter::once(&ty), name));
-        let parts = names.iter().map(part).collect();
+        let parts = paths.into_iter().map(|path| value.part(path)).collect();
         Some(self.made_of(code, parts))
     }
 

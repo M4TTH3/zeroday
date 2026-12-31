@@ -3,6 +3,7 @@
 //! Some names can only be understood with the whole project in view, such as
 //! `crate::db::query` when `db` has the line `pub use sqlx::query`.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -15,6 +16,7 @@ use crate::exports::{self, Part};
 use crate::for_others::Exported;
 use crate::hidden::Hidden;
 use crate::imported::Imported;
+use crate::kept::Kept;
 use crate::known::{KnownMethods, NameAt};
 use crate::leaving::LeavingMacros;
 use crate::macro_inputs::{AllMacroInputs, MacroInputs};
@@ -26,6 +28,7 @@ use crate::passed_on::PassedOn;
 use crate::passing_macros::PassingMacros;
 use crate::reach::Reach;
 use crate::together::Builds;
+use crate::ty::Type;
 use crate::types::Interfaces;
 use crate::{Kind, NodeId, Order, Span, Tree, Unread, Why, std_names, unseen};
 
@@ -145,6 +148,10 @@ pub struct Project {
     pub(crate) derefs: Derefs,
     pub(crate) builds: Builds,
     pub(crate) interfaces: Interfaces,
+    /// The answers of [`Project::outer_type_of`], because many ask about the same code. A search
+    /// that is not at its end never puts anything in here, or a type that needs itself would
+    /// depend on who asked first.
+    pub(crate) types: Kept<Place, Option<Type>>,
     pub(crate) imported: Imported,
 }
 
@@ -328,6 +335,7 @@ impl Project {
             derefs,
             builds: Builds::default(),
             interfaces: Interfaces::default(),
+            types: Kept::default(),
             imported: Imported::of(&files),
             files,
             definitions: named.definitions,
@@ -351,6 +359,7 @@ impl Project {
         project.add_made_types();
         // What we found out before did not know these types.
         project.interfaces = Interfaces::default();
+        project.types = Kept::default();
         project.calls = Calls::of(&project);
         project
     }
@@ -369,6 +378,13 @@ impl Project {
         }
         for (name, at) in found {
             let places = self.definitions.entry(name).or_default();
+            // The `User` in `make!(User)` only stands for it.
+            let files = &self.files;
+            let is_name = |at: &Place| {
+                let kind = files[at.file.index()].tree.kind(at.node);
+                matches!(kind, Kind::Path { .. })
+            };
+            places.retain(|at| !is_name(at));
             if !places.contains(&at) {
                 places.push(at);
             }
@@ -670,9 +686,19 @@ impl Project {
         &self.packages
     }
 
-    /// The package that a file is in. If there are several, that is the first one.
+    /// The package that a file is in. If there are several, that is the one with the closest folder
+    /// above the file.
     pub fn package_of(&self, file: FileId) -> Option<&Package> {
-        let number = self.file(file).packages.iter().flatten().min()?;
+        let file = self.file(file);
+        let is_above = |folder: &str| match file.path.strip_prefix(folder) {
+            Some(rest) => folder.is_empty() || rest.starts_with('/'),
+            None => false,
+        };
+        let numbers = file.packages.iter().flatten();
+        let number = numbers.min_by_key(|&&number| {
+            let folder = &self.packages[number].folder;
+            (Reverse(is_above(folder).then_some(folder.len())), number)
+        })?;
         self.packages.get(*number)
     }
 
@@ -833,6 +859,9 @@ impl Project {
         if self.is_named_by_a_call(at) {
             return self.full_names(at).iter().any(|name| fits(name));
         }
+        // The type of a field can be from a macro too.
+        let made = |name: &str| self.made.name_from_here(self, at, name);
+        let fits = |name: &str| fits(name) || made(name).is_some_and(|name| fits(&name));
         match file.tree.kind(at.node) {
             // Finding the type takes longer than comparing the name.
             Kind::MethodCall { method, .. } => {
@@ -849,8 +878,19 @@ impl Project {
             Kind::Variant { .. } => self.case_name(at).is_some_and(|name| fits(&name)),
             _ => {
                 let node = file.tree.name_node(at.node);
-                file.names.globals(node).iter().any(|name| fits(name))
+                let names = file.names.globals(node);
+                // For the `T::save` of a `T: Store`, that is `Store::save`.
+                let is_it = |name: &str| {
+                    name.starts_with('<')
+                        && name
+                            .rsplit("::")
+                            .next()
+                            .is_some_and(|last| wanted.ends_with(last))
+                };
+                let needed = || self.of_parameter(at, names).iter().any(|name| fits(name));
+                names.iter().any(|name| fits(name))
                     || file.names.written(node).any(|written| fits(written.name))
+                    || names.iter().any(|name| is_it(name)) && needed()
             }
         }
     }

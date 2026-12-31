@@ -1,5 +1,7 @@
 //! Whether two pieces of code stand for the same value.
 
+mod types;
+
 use zeroday_ast::{Gives, Literal};
 
 use crate::{Code, Kind};
@@ -17,6 +19,14 @@ const DURATIONS: &[(&str, u128)] = &[
     ("from_hours", 3_600_000_000_000),
 ];
 
+/// The methods that say how long a `Duration` is, in billionths of a second.
+const UNITS: &[(&str, u128)] = &[
+    ("as_nanos", 1),
+    ("as_micros", 1_000),
+    ("as_millis", 1_000_000),
+    ("as_secs", 1_000_000_000),
+];
+
 /// What is known about two values without a look at their parts.
 enum Compared<'a> {
     Same,
@@ -27,6 +37,16 @@ enum Compared<'a> {
         pairs: Vec<(Code<'a>, Code<'a>)>,
         is_exact: bool,
     },
+}
+
+/// Two values that have to be the same.
+struct Pair<'a> {
+    a: Code<'a>,
+    b: Code<'a>,
+    /// Whether the whole value is another one if these are.
+    is_exact: bool,
+    /// Whether they are for values of two types. Then `Table::new()` is something else for each.
+    has_two_types: bool,
 }
 
 impl<'a> Code<'a> {
@@ -54,30 +74,44 @@ impl<'a> Code<'a> {
     /// constant is made with, `Duration` and `String::new()` always give the same. After
     /// `let start = now(); let first = &start;`, `first` and `start` are the same, because that is one
     /// call.
+    ///
+    /// The types count too. Nobody knows if `size_of::<Head>()` and `size_of::<Foot>()` are the same,
+    /// so that is `None`. For a plain number they make no difference, so `1_u8` and `1_u32` are the
+    /// same.
     pub fn is_same_value(self, other: Code<'a>) -> Option<bool> {
-        let mut todo = vec![(self, other, true)];
+        let mut todo = vec![Pair {
+            a: self,
+            b: other,
+            is_exact: true,
+            has_two_types: false,
+        }];
         let mut is_known = true;
         for _ in 0..MAX_PARTS {
-            let Some((a, b, is_exact)) = todo.pop() else {
+            let Some(pair) = todo.pop() else {
                 return is_known.then_some(true);
             };
-            let ((a, names), (b, other_names)) = (a.fixed_with_names(), b.fixed_with_names());
+            let (a, names) = pair.a.fixed_with_names();
+            let (b, other_names) = pair.b.fixed_with_names();
             let is_one_of = |name: &Code<'a>, all: &[Code<'a>]| {
                 all.iter().any(|other| name.is_same_fixed_variable(*other))
             };
             if names.iter().any(|name| is_one_of(name, &other_names)) {
                 continue;
             }
-            match compare(a, b) {
+            let types = pair.a.declared_type().zip(pair.b.declared_type());
+            let has_two_types = types.map_or(pair.has_two_types, |(a, b)| !a.has_same_types(b));
+            match compare(a, b, has_two_types) {
                 Compared::Same => {}
-                Compared::Different if is_exact => return Some(false),
+                Compared::Different if pair.is_exact => return Some(false),
                 Compared::Different | Compared::Unknown => is_known = false,
-                Compared::Parts {
-                    pairs,
-                    is_exact: is_exact_here,
-                } => {
-                    let is_exact = is_exact && is_exact_here;
-                    todo.extend(pairs.into_iter().map(|(a, b)| (a, b, is_exact)));
+                Compared::Parts { pairs, is_exact } => {
+                    let is_exact = is_exact && pair.is_exact;
+                    todo.extend(pairs.into_iter().map(|(a, b)| Pair {
+                        a,
+                        b,
+                        is_exact,
+                        has_two_types,
+                    }));
                 }
             }
         }
@@ -120,7 +154,8 @@ impl<'a> Code<'a> {
                 } if body.is_empty() => Some(at.at(value)),
                 Kind::Global { mutable: false, .. } => at.value(),
                 Kind::Path { .. } => match at.fixed_values()[..] {
-                    [value] if !value.is_in_trait() && at.is_whole_value() => Some(value),
+                    [value] if value.is_in_trait() || value.has_open_types() => None,
+                    [value] if at.is_whole_value() => Some(value),
                     _ => None,
                 },
                 _ => None,
@@ -152,7 +187,47 @@ impl<'a> Code<'a> {
     /// The same as [`Code::number`], and also for a `b'/'`, which is a number too.
     fn number_or_byte(self) -> Option<u128> {
         let byte = || self.letter().filter(|_| self.is_byte()).map(u128::from);
-        self.number().or_else(byte)
+        self.number()
+            .or_else(byte)
+            .or_else(|| self.count_of_duration())
+    }
+
+    /// The same with whether it is below zero, for a `-1`.
+    fn whole_number(self) -> Option<(bool, u128)> {
+        let (is_negative, number) = self.without_minus();
+        let number = number.number_or_byte()?;
+        Some((is_negative && number > 0, number))
+    }
+
+    /// The number in `0.5`, `1e3` or `-0.5`.
+    fn fraction(self) -> Option<f64> {
+        let (is_negative, number) = self.without_minus();
+        if !matches!(number.kind(), Kind::Literal(Literal::Number)) {
+            return None;
+        }
+        let text = number.text().replace('_', "");
+        let text = text.trim_end_matches("f32").trim_end_matches("f64");
+        let number = text.parse::<f64>().ok()?;
+        Some(if is_negative { -number } else { number })
+    }
+
+    fn without_minus(self) -> (bool, Code<'a>) {
+        match *self.kind() {
+            Kind::Unary { op, value } if self.text_of(op) == "-" => (true, self.at(value).fixed()),
+            _ => (false, self),
+        }
+    }
+
+    /// What is in a `b"ab"`.
+    fn bytes(self) -> Option<String> {
+        let is_text = matches!(self.kind(), Kind::Literal(Literal::Text));
+        let text = self
+            .quoted()
+            .filter(|_| is_text && self.text().starts_with('b'))?;
+        Some(match self.text().starts_with("br") {
+            true => text.to_owned(),
+            false => crate::texts::unescape(text),
+        })
     }
 
     fn is_byte(self) -> bool {
@@ -211,6 +286,14 @@ impl<'a> Code<'a> {
         number.checked_mul(*unit)
     }
 
+    /// The number in `Duration::from_secs(5).as_millis()`.
+    fn count_of_duration(self) -> Option<u128> {
+        let receiver = self.receiver()?;
+        let mut units = UNITS.iter();
+        let (_, unit) = units.find(|(name, _)| *name == self.name())?;
+        Some(receiver.fixed().duration()? / unit)
+    }
+
     /// Whether this is a variant or a struct with something in it, such as `Some(1)`.
     fn is_made_of_parts(self) -> bool {
         if matches!(self.name(), "Err" | "Ok" | "Some") {
@@ -239,47 +322,45 @@ impl<'a> Code<'a> {
     }
 }
 
-fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
+fn compare<'a>(a: Code<'a>, b: Code<'a>, has_two_types: bool) -> Compared<'a> {
     let known = |is_same: bool| match is_same {
         true => Compared::Same,
         false => Compared::Different,
     };
-    if let (Some(a), Some(b)) = (a.number_or_byte(), b.number_or_byte()) {
+    if let (Some(a), Some(b)) = (a.whole_number(), b.whole_number()) {
         return known(a == b);
+    }
+    if let (Some(a), Some(b)) = (a.fraction(), b.fraction()) {
+        // There is a `-0.0` too, and somebody can see the difference.
+        return match a == b && a.is_sign_negative() != b.is_sign_negative() {
+            true => Compared::Unknown,
+            false => known(a == b),
+        };
     }
     if let (Some(a), Some(b)) = (a.duration(), b.duration()) {
         return known(a == b);
     }
-    if let (Some(a), Some(b)) = (a.only_text(), b.only_text()) {
+    let texts = a.only_text().zip(b.only_text());
+    if let Some((a, b)) = texts.or_else(|| a.bytes().zip(b.bytes())) {
         return known(a == b);
     }
-    let all = |a: Vec<Code<'a>>, b: Vec<Code<'a>>, is_exact| match a.len() == b.len() {
-        true => Compared::Parts {
-            pairs: a.into_iter().zip(b).collect(),
-            is_exact,
-        },
-        false if is_exact => Compared::Different,
-        false => Compared::Unknown,
-    };
     match (a.kind(), b.kind()) {
         (Kind::Literal(one), Kind::Literal(other)) => match one == other {
             true => compare_literals(a, b, one),
             false => Compared::Different,
         },
-        (Kind::List { .. }, Kind::List { .. }) => all(a.parts(), b.parts(), true),
+        (Kind::List { .. }, Kind::List { .. }) => parts(a.parts(), b.parts(), true),
         (Kind::Repeat { item, count }, Kind::Repeat { item: i, count: c }) => {
             let codes = |code: Code<'a>, all: [_; 2]| all.map(|node| code.at(node)).to_vec();
-            all(codes(a, [*item, *count]), codes(b, [*i, *c]), true)
+            parts(codes(a, [*item, *count]), codes(b, [*i, *c]), true)
         }
         (Kind::Unary { op, value }, Kind::Unary { op: o, value: v })
             if a.text_of(*op) == b.text_of(*o) =>
         {
             compare_signs(a.text_of(*op), a.at(*value), b.at(*v))
         }
-        (Kind::Cast { value, ty }, Kind::Cast { value: v, ty: t })
-            if a.at(*ty).text() == b.at(*t).text() =>
-        {
-            all(vec![a.at(*value)], vec![b.at(*v)], false)
+        (Kind::Cast { value, .. }, Kind::Cast { value: v, .. }) if a.has_same_types(b) => {
+            parts(vec![a.at(*value)], vec![b.at(*v)], false)
         }
         (
             Kind::Binary { op, left, right },
@@ -291,7 +372,7 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
         ) if a.text_of(*op) == b.text_of(*o) => {
             let is_fixed = a.is_in_constant() || b.is_in_constant();
             match is_fixed {
-                true => all(
+                true => parts(
                     vec![a.at(*left), a.at(*right)],
                     vec![b.at(*l), b.at(*r)],
                     false,
@@ -300,23 +381,9 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
             }
         }
         (Kind::New { .. }, Kind::New { .. }) => compare_structs(a, b),
-        (Kind::Path { .. }, Kind::Path { .. }) => compare_names(a, b),
-        (Kind::Call { .. }, Kind::Call { .. }) => {
-            let is_exact = a.is_made_of_parts() && b.is_made_of_parts();
-            let is_new = |code: Code| {
-                code.args().is_empty()
-                    && ["String", "Vec"]
-                        .iter()
-                        .any(|ty| code.is_named(&format!("{ty}::new")))
-            };
-            let is_fixed =
-                is_exact || a.is_in_constant() || b.is_in_constant() || is_new(a) && is_new(b);
-            match a.is_same_name(b) {
-                Some(true) if is_fixed => all(a.args(), b.args(), is_exact),
-                Some(false) if is_exact => Compared::Different,
-                _ => Compared::Unknown,
-            }
-        }
+        (Kind::Path { .. }, Kind::Path { .. }) => compare_names(a, b, has_two_types),
+        (Kind::Call { .. }, Kind::Call { .. }) => compare_calls(a, b, has_two_types),
+        (Kind::MethodCall { .. }, Kind::MethodCall { .. }) => compare_methods(a, b, has_two_types),
         // `Some(1)` and `None`
         (Kind::Call { .. }, Kind::Path { .. }) | (Kind::Path { .. }, Kind::Call { .. }) => {
             let is_option = |code: Code| matches!(code.name(), "None" | "Some");
@@ -327,6 +394,82 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
             }
         }
         _ => Compared::Unknown,
+    }
+}
+
+fn parts<'a>(a: Vec<Code<'a>>, b: Vec<Code<'a>>, is_exact: bool) -> Compared<'a> {
+    match a.len() == b.len() {
+        true => Compared::Parts {
+            pairs: a.into_iter().zip(b).collect(),
+            is_exact,
+        },
+        false if is_exact => Compared::Different,
+        false => Compared::Unknown,
+    }
+}
+
+fn compare_calls<'a>(a: Code<'a>, b: Code<'a>, has_two_types: bool) -> Compared<'a> {
+    let is_exact = a.is_made_of_parts() && b.is_made_of_parts();
+    let is_new = |code: Code| {
+        let mut names = ["String", "Vec"].iter();
+        code.args().is_empty() && names.any(|ty| code.is_named(&format!("{ty}::new")))
+    };
+    let is_empty = is_new(a) && is_new(b);
+    let is_fixed = is_exact || a.is_in_constant() || b.is_in_constant() || is_empty;
+    match a.is_same_name(b) {
+        Some(true) if is_exact || is_empty => parts(a.args(), b.args(), is_exact),
+        Some(true) if is_fixed && a.fits_types(b, has_two_types) => {
+            parts(a.args(), b.args(), false)
+        }
+        Some(false) if is_exact => Compared::Different,
+        _ => Compared::Unknown,
+    }
+}
+
+/// For `SET.add(b' ')` and `Duration::from_secs(5).as_secs_f64()`.
+fn compare_methods<'a>(a: Code<'a>, b: Code<'a>, has_two_types: bool) -> Compared<'a> {
+    let (Some(own), Some(other)) = (a.receiver(), b.receiver()) else {
+        return Compared::Unknown;
+    };
+    let is_duration = |code: Code| code.fixed().duration().is_some();
+    let is_fixed =
+        a.is_in_constant() || b.is_in_constant() || is_duration(own) && is_duration(other);
+    // The `leading_zeros()` of a `u8` and of a `u32` are not the same.
+    let is_number = |code: Code| code.fixed().whole_number().is_some();
+    let is_clear = !is_number(own) || own.type_of().is_some() && other.type_of().is_some();
+    let is_same = a.name() == b.name() && a.definitions() == b.definitions();
+    match is_fixed && is_clear && is_same && a.fits_types(b, has_two_types) {
+        true => {
+            let with = |receiver: Code<'a>, call: Code<'a>| [vec![receiver], call.args()].concat();
+            parts(with(own, a), with(other, b), false)
+        }
+        false => Compared::Unknown,
+    }
+}
+
+impl<'a> Code<'a> {
+    /// Whether the types make no difference for two calls or names with one definition. A
+    /// `Table::new()` gives something else for each type, also if only the constant around it says
+    /// which one.
+    fn fits_types(self, other: Code<'a>, has_two_types: bool) -> bool {
+        let definitions = self.definitions();
+        if !definitions.is_empty() && !definitions.iter().any(|one| one.is_for_many_types()) {
+            return true;
+        }
+        let name = |code: Code<'a>| match *code.kind() {
+            Kind::Call { callee, .. } => code.at(callee),
+            _ => code,
+        };
+        let inputs = |code: Code<'a>| code.receiver().into_iter().chain(code.args());
+        let mut inputs = inputs(self).zip(inputs(other));
+        let is_same = |(a, b): (Code, Code)| match (a.type_of(), b.type_of()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        !has_two_types
+            && name(self).has_same_owner(name(other))
+            && self.has_same_types(other)
+            && inputs.all(is_same)
     }
 }
 
@@ -345,23 +488,15 @@ fn compare_signs<'a>(sign: &str, a: Code<'a>, b: Code<'a>) -> Compared<'a> {
     }
 }
 
-/// For what is no whole number and no text: `true`, `'a'` and `0.5`.
+/// For what is no number and no text: `true` and `'a'`.
 fn compare_literals<'a>(a: Code, b: Code, kind: &Literal) -> Compared<'a> {
     let is_same = match kind {
-        Literal::Number => {
-            let number = |code: Code| {
-                let text = code.text().replace('_', "");
-                let text = text.trim_end_matches("f32").trim_end_matches("f64");
-                text.parse::<f64>().ok()
-            };
-            number(a).zip(number(b)).map(|(a, b)| a == b)
-        }
         Literal::Bool => Some(a.text() == b.text()),
         // `b'a'` and `'a'` are of other types.
         Literal::Char if a.is_byte() != b.is_byte() => None,
         Literal::Char => a.letter().zip(b.letter()).map(|(a, b)| a == b),
         // One of them has something in it that we cannot read.
-        Literal::Text => (a.text() == b.text()).then_some(true),
+        Literal::Number | Literal::Text => (a.text() == b.text()).then_some(true),
     };
     match is_same {
         Some(true) => Compared::Same,
@@ -395,7 +530,7 @@ fn compare_structs<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
 }
 
 /// For two names that nobody could look up, such as variants, variables and constants of a library.
-fn compare_names<'a>(a: Code, b: Code) -> Compared<'a> {
+fn compare_names<'a>(a: Code<'a>, b: Code<'a>, has_two_types: bool) -> Compared<'a> {
     let is_none = |code: Code| code.name() == "None" && code.definitions().is_empty();
     if is_none(a) && is_none(b) {
         return Compared::Same;
@@ -410,7 +545,10 @@ fn compare_names<'a>(a: Code, b: Code) -> Compared<'a> {
     }
     let is_variable = |code: Code| code.created_by().is_some();
     let is_same = match (is_variable(a), is_variable(b)) {
-        (false, false) => a.is_same_name(b),
+        (false, false) => {
+            let is_same = a.is_same_name(b);
+            is_same.filter(|is| !is || a.fits_types(b, has_two_types))
+        }
         (true, true) => a.is_same_fixed_variable(b).then_some(true),
         _ => None,
     };

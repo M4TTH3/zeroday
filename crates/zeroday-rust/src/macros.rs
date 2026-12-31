@@ -11,6 +11,7 @@ use tree_sitter::{Node, Tree as Parsed};
 use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, holes};
 
 use crate::condition::is_cfg_if;
+use crate::macro_types::TypeAlone;
 use crate::parser::{child, children, is_comment};
 use crate::translate::Translator;
 
@@ -28,6 +29,7 @@ impl Translator<'_> {
             return self.add(node, kind);
         };
         let mut args = Vec::new();
+        let mut types = Vec::new();
         if let Some(body) = child(node, "token_tree") {
             self.note_choices(self.text(name), body);
             let was_read;
@@ -44,13 +46,17 @@ impl Translator<'_> {
                     span: self.span(node),
                     why: Why::Macro(self.span(name)),
                 });
+                let found = self.types_in(body);
+                types = found.iter().filter_map(|ty| self.type_alone(ty)).collect();
             }
         }
         if self.text(name).ends_with("include") {
             self.note_other_file(node, &args);
         }
         let path = self.any(name);
-        self.add(node, Kind::Macro { path, args })
+        let call = self.add(node, Kind::Macro { path, args });
+        self.out.attach(call, types);
+        call
     }
 
     /// Each `#[cfg(..)]` of a `cfg_if!`. They are not above the code that they are about, because
@@ -353,6 +359,16 @@ impl Translator<'_> {
         self.window = window;
         self.shift = outer;
         args
+    }
+
+    fn type_alone(&mut self, ty: &TypeAlone) -> Option<NodeId> {
+        let node = ty.node()?;
+        let outer = std::mem::replace(&mut self.shift, ty.shift());
+        let window = std::mem::replace(&mut self.window, ty.place.clone());
+        let ty = self.any(node);
+        self.window = window;
+        self.shift = outer;
+        Some(ty)
     }
 
     /// `if #[cfg(unix)] { a() } else { b() }` is no Rust. Turns it into `if c { a() } ..`,

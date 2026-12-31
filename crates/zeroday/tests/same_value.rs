@@ -162,6 +162,223 @@ fn some_code_can_be_the_same_value() {
     assert_eq!(is_same(items, "T::F", "1"), unknown);
 }
 
+/// Only the types say that these are not the same.
+#[test]
+fn types_can_make_another_value() {
+    let (yes, unknown) = ("Some(true)", "None");
+    let of_types = [
+        ("Head", "Head", yes),
+        ("Head", "Foot", unknown),
+        ("Head", "crate::Head", yes),
+        ("Head", "Hat", yes),
+        ("Head", "other::Head", unknown),
+        ("u32", "u32", yes),
+        ("u32", "u64", unknown),
+        ("&Head", "Head", unknown),
+        ("&Head", "&Head", yes),
+        ("&Head", "&mut Head", unknown),
+        ("[Head; 4]", "[Head; 4]", yes),
+        ("[Head; 4]", "[Head; 5]", unknown),
+        ("[Head; FOUR]", "[Head; FOUR]", yes),
+        ("[Head; FOUR]", "[Head; other::FOUR]", unknown),
+        ("Vec<Option<Head>>", "Vec<Option<crate::Head>>", yes),
+        ("Vec<Option<Head>>", "Vec<Option<Foot>>", unknown),
+        ("(Head, u8)", "(Foot, u8)", unknown),
+        ("dyn Shape", "dyn other::Shape", unknown),
+        ("fn(Head) -> u8", "fn(Head) -> u8", yes),
+        ("fn(Head) -> u8", "fn(Foot) -> u8", unknown),
+        ("*const Head", "*mut Head", unknown),
+        ("lib::Row", "lib::Row", yes),
+        ("lib::Row", "lib::Line", unknown),
+        ("<Head as Shape>::Out", "<Foot as Shape>::Out", unknown),
+    ];
+    let items = "use std::mem::{self, size_of}; use crate::Head as Hat;
+        struct Head(u8); struct Foot(u32); const FOUR: usize = 4;
+        trait Shape { type Out; const SIDES: usize; const TWICE: usize = 2; }
+        mod other { pub struct Head(u64); pub const FOUR: usize = lib::four(); pub trait Shape {} }
+        struct Table<T>(T); type Heads = Table<Head>; type Feet = Table<Foot>;
+        impl<T: Shape> Table<T> {
+            const SIZE: usize = size_of::<T>(); const OWN: usize = size_of::<Self>();
+            const SIDES: usize = T::SIDES; const LIMIT: usize = 5;
+        }
+        struct List<T>(T); impl<T: Shape> List<T> {
+            const SIZE: usize = size_of::<T>(); const SIDES: usize = T::SIDES;
+        }
+        impl Head { const OWN: usize = size_of::<Self>(); const BITS: usize = <Self as lib::Bits>::BITS; }
+        impl Foot { const OWN: usize = size_of::<Self>(); const BITS: usize = <Self as lib::Bits>::BITS; }
+        impl Shape for Head { type Out = u8; const SIDES: usize = 1; }
+        impl Shape for Foot { type Out = u16; const SIDES: usize = 2; }
+        const fn pack<T>() -> usize { size_of::<T>() }
+        const fn plain(x: usize) -> usize { x + 1 }
+        type LibHeads = lib::Table<Head>; type LibFeet = lib::Table<Foot>;
+        const BYTE: u8 = 1; const LONG: u32 = 1;
+        macro_rules! sizes { ($a:ty, $b:ty) => {
+            const MADE: usize = size_of::<$a>(); const MADE_TOO: usize = size_of::<$b>();
+        } }";
+    let is_same = |values: &str, a: &str, b: &str| is_same(&format!("{items} {values}"), a, b);
+    for (a, b, expected) in of_types {
+        let values = |a: &str, b: &str| format!("const A: usize = {a}; const B: usize = {b};");
+        for (start, end) in [
+            ("size_of::<", ">()"),
+            ("pack::<", ">()"),
+            ("lib::Table::<", ">::SIZE"),
+            ("lib::Table::<", ">::size(1)"),
+            ("lib::ROWS.count::<", ">()"),
+            ("2 * align_of::<", ">()"),
+        ] {
+            let [a, b] = [a, b].map(|ty| format!("{start}{ty}{end}"));
+            assert_eq!(is_same(&values(&a, &b), "A", "B"), expected, "{a} and {b}");
+        }
+        let [a, b] = [a, b].map(|ty| format!("lib::POINTER as {ty}"));
+        assert_eq!(is_same(&values(&a, &b), "A", "B"), expected, "{a} and {b}");
+    }
+    for (a, b, expected) in [
+        ("mem::size_of::<Head>()", "std::mem::size_of::<Head>()", yes),
+        // Here nobody sees the types.
+        ("Heads::SIZE", "Feet::SIZE", unknown),
+        ("Heads::SIZE", "Heads::SIZE", yes),
+        ("Heads::LIMIT", "Feet::LIMIT", yes),
+        ("Table::<Head>::SIZE", "Table::<Foot>::SIZE", unknown),
+        ("Table::<Head>::SIZE", "Table::<Head>::SIZE", yes),
+        ("Table::<Head>::SIZE", "List::<Head>::SIZE", unknown),
+        ("Table::<Head>::SIDES", "List::<Foot>::SIDES", unknown),
+        ("Table::<Head>::OWN", "Table::<Foot>::OWN", unknown),
+        ("Head::OWN", "Foot::OWN", unknown),
+        ("Head::OWN", "Head::OWN", yes),
+        ("Head::BITS", "Foot::BITS", unknown),
+        ("<Head as Shape>::SIDES", "<Foot as Shape>::SIDES", unknown),
+        ("<Head as Shape>::TWICE", "<Head as Shape>::TWICE", yes),
+        ("LibHeads::size()", "LibFeet::size()", unknown),
+        ("LibHeads::SIZE", "LibFeet::SIZE", unknown),
+        ("MADE", "MADE_TOO", unknown),
+        // The value has a type too.
+        ("size_of_val(&BYTE)", "size_of_val(&LONG)", unknown),
+        ("size_of_val(&1_u8)", "size_of_val(&1_u32)", unknown),
+        ("size_of_val(&BYTE)", "size_of_val(&BYTE)", yes),
+        ("BYTE.leading_zeros()", "LONG.leading_zeros()", unknown),
+        ("BYTE.leading_zeros()", "1_u8.leading_zeros()", yes),
+        ("1_u8.leading_zeros()", "1.leading_zeros()", unknown),
+        ("plain(1)", "plain(FOUR - 3)", yes),
+    ] {
+        let values = format!("const A: usize = {a}; const B: usize = {b};");
+        assert_eq!(is_same(&values, "A", "B"), expected, "{a} and {b}");
+    }
+    // Only the constant says which one it is.
+    for (ty, other, value, expected) in [
+        (
+            "lib::Table<Head>",
+            "lib::Table<Foot>",
+            "lib::Table::new()",
+            unknown,
+        ),
+        (
+            "lib::Table<Head>",
+            "lib::Table<Head>",
+            "lib::Table::new()",
+            yes,
+        ),
+        (
+            "&lib::Table<Head>",
+            "lib::Table<Head>",
+            "lib::Table::new()",
+            yes,
+        ),
+        ("Head", "Foot", "lib::zeroed()", unknown),
+        ("Table<u8>", "Table<u16>", "Table(lib::zeroed())", unknown),
+        ("[u8; 2]", "[u16; 2]", "[lib::zeroed(), 1]", unknown),
+        ("u8", "u16", "1", yes),
+        ("Option<u8>", "Option<u16>", "None", yes),
+    ] {
+        let values = format!("const A: {ty} = {value}; const B: {other} = {value};");
+        assert_eq!(
+            is_same(&values, "A", "B"),
+            expected,
+            "{value} for {ty} and {other}"
+        );
+    }
+}
+
+#[test]
+fn chains_and_signs_are_values_too() {
+    let (yes, no, unknown) = ("Some(true)", "Some(false)", "None");
+    for (a, b, expected) in [
+        ("1", "-1", no),
+        ("-1", "-MINUTE", no),
+        ("-60", "-MINUTE", yes),
+        ("0", "-0", yes),
+        ("0.5", "-0.5", no),
+        ("-0.5", "-0.50", yes),
+        ("0.0", "-0.0", unknown),
+        ("1", "-x", unknown),
+        ("-x", "-x", yes),
+        ("b\"ab\"", "b\"ab\"", yes),
+        ("b\"ab\"", "b\"a\\x62\"", yes),
+        ("b\"ab\"", "b\"ac\"", no),
+        ("b\"a\\n\"", "br\"a\\n\"", no),
+        ("br#\"ab\"#", "b\"ab\"", yes),
+        ("b\"ab\"", "\"ab\"", unknown),
+        (
+            "Duration::from_secs(5).as_millis()",
+            "Duration::from_millis(5000).as_millis()",
+            yes,
+        ),
+        ("Duration::from_secs(5).as_millis()", "5_000", yes),
+        ("Duration::from_secs(5).as_millis()", "WAIT.as_millis()", no),
+        ("Duration::from_millis(1_900).as_secs()", "1", yes),
+        (
+            "WAIT.as_secs_f64()",
+            "Duration::from_secs(60).as_secs_f64()",
+            yes,
+        ),
+        ("WAIT.as_secs_f64()", "WAIT.as_secs_f32()", unknown),
+        ("WAIT.as_secs_f64()", "WAIT.mul_f64(2.0)", unknown),
+        ("lib::wait().as_millis()", "5_000", unknown),
+        // Outside of a constant, a method can give something else each time.
+        ("lib::SET.add(1)", "lib::SET.add(1)", unknown),
+        ("x.next()", "x.next()", unknown),
+    ] {
+        assert_eq!(is_same("", a, b), expected, "{a} and {b}");
+    }
+    for (a, b, expected) in [
+        ("lib::SET.add(b' ')", "lib::SET.add(b' ')", yes),
+        ("lib::SET.add(b' ')", "lib::SET.add(32)", yes),
+        (
+            "lib::SET.add(b' ').add(b'/')",
+            "lib::SET.add(b' ').add(b'/')",
+            yes,
+        ),
+        (
+            "lib::SET.add(b' ').add(b'/')",
+            "lib::SET.add(b' ').add(b'?')",
+            unknown,
+        ),
+        (
+            "lib::SET.add(b' ')",
+            "lib::SET.add(b' ').add(b' ')",
+            unknown,
+        ),
+        ("lib::SET.add(b' ')", "lib::SET.remove(b' ')", unknown),
+        ("lib::SET.add(b' ')", "lib::ALL.add(b' ')", unknown),
+    ] {
+        let items =
+            format!("const A: lib::Set = {a}; const B: lib::Set = {b}; static C: lib::Set = {a};");
+        assert_eq!(is_same(&items, "A", "B"), expected, "{a} and {b}");
+        assert_eq!(is_same(&items, "C", "C"), unknown, "{a}");
+    }
+}
+
+/// Written by somebody who wants us to be slow.
+#[test]
+fn large_types_are_no_problem() {
+    let ty = format!("({})", "Vec<Option<u8>>, ".repeat(5_000));
+    let deep = format!("{}u8{}", "Vec<".repeat(40), ">".repeat(40));
+    let sum = format!("size_of::<{deep}>(), ").repeat(400);
+    for value in [format!("size_of::<{ty}>()"), format!("[{sum}]")] {
+        let items = format!("const A: usize = {value}; const B: usize = {value};");
+        is_same(&items, "A", "B");
+    }
+}
+
 /// What `field_values("delay")` has for the input of `it(..)`.
 fn delays(items: &str, given: &str) -> String {
     let code = format!(

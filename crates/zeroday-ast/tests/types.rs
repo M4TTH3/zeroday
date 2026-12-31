@@ -286,6 +286,7 @@ fn the_error_of_a_result_has_a_type() {
     let start = "enum Bad { Read(String), Empty } struct User { id: i64 } struct Kind;
         impl Bad { fn kind(&self) -> Kind { Kind } }
         impl From<std::io::Error> for Bad { fn from(e: std::io::Error) -> Self { Bad::Empty } }
+        impl TryFrom<u8> for User { type Error = Bad; fn try_from(id: u8) -> Result<Self, Bad> { todo!() } }
         fn load() -> Result<User, Bad> { todo!() } fn change(e: Bad) -> Kind { Kind }
         fn named(user: &User) -> String { todo!() }
         fn f(user: Option<User>, found: Result<User, String>, ids: Vec<u8>, names: Vec<String>) {";
@@ -333,6 +334,9 @@ fn the_error_of_a_result_has_a_type() {
             ("load().map_err(|e| see(e))", "crate::Bad"),
             ("user.unwrap_or_else(|| see(user))", "Option<crate::User>"),
             ("load().map_err(Into::into).map_err(|e| see(e))", "-"),
+            ("User::try_from(1).map_err(|e| see(e))", "crate::Bad"),
+            // The `try_from` that each type has for itself has another one.
+            ("User::try_from(found.unwrap()).map_err(|e| see(e))", "-"),
             // A function in the place of a closure.
             ("user.map(named)", "Option<String>"),
             ("ids.iter().map(ToString::to_string)", "Iterator<String>"),
@@ -612,7 +616,8 @@ fn an_operator_gives_what_its_method_gives() {
 #[test]
 fn a_type_says_whether_it_is_borrowed() {
     let start = "use std::{collections::HashMap, sync::Arc};
-        struct User { id: i64, name: String } struct S<'a> { user: User, seen: &'a User, all: Vec<User> }
+        #[derive(Clone)] struct User { id: i64, name: String } struct Plain; #[bitflags] struct Bits;
+        struct S<'a> { user: User, seen: &'a User, all: Vec<User> }
         type Shown<'a> = &'a User; type Own = User;
         impl User { fn new() -> User { todo!() } fn me(&self) -> &Self { self } fn copy(&self) -> Self { todo!() } }
         fn find<'a>(all: &'a [User]) -> Option<&'a mut User> { todo!() }
@@ -620,6 +625,7 @@ fn a_type_says_whether_it_is_borrowed() {
             own: User, user: &User, long: &'static mut User, s: S, r: &S<'_>, shown: Shown, alias: Own, of: &Own,
             all: Vec<User>, seen: &Vec<User>, refs: Vec<&User>, some: Option<User>, map: HashMap<u8, User>,
             arc: Arc<User>, t: T, t2: &T, any: impl Load, one: &dyn Load, open: Box<dyn Load>, slice: &[User],
+            plain: &Plain, bits: &Bits,
         ) {";
     let yes = [
         "user",
@@ -655,6 +661,8 @@ fn a_type_says_whether_it_is_borrowed() {
         "let user = &own; user",
         "own.name.trim()",
         "own.name.as_str()",
+        // It has no `Clone`, so this is one of the reference.
+        "plain.clone()",
     ];
     let no = [
         "own",
@@ -667,6 +675,7 @@ fn a_type_says_whether_it_is_borrowed() {
         "User { id: 1, name: make() }",
         "own.copy()",
         "user.clone()",
+        "bits.clone()",
         "Arc::clone(&arc)",
         "r.user",
         "s.all[0]",
@@ -1675,5 +1684,58 @@ fn what_is_made_for_the_code_around_it_has_a_type() {
         let ty = project.outer_type_of(Place { file, node });
         let ty = ty.map_or("-".to_owned(), |ty| shown(&ty));
         assert_eq!(ty, expected, "{body}");
+    }
+}
+
+/// Each answer is kept for the next one who asks. It must not depend on what somebody asked
+/// before, also not if a type needs itself, or if a chain is too long for one search.
+#[test]
+fn a_type_does_not_depend_on_who_asks_first() {
+    let chain: String = (1..400)
+        .map(|number| format!("let a{number} = a{}.same();", number - 1))
+        .collect();
+    let code = format!(
+        "pub struct Money(u8); pub struct Id; impl From<Id> for Money {{ fn from(id: Id) -> Self {{ Money(1) }} }}
+        impl From<Money> for Id {{ fn from(money: Money) -> Self {{ Id }} }}
+        impl Money {{ fn same(self) -> Self {{ self }} fn id(self) -> Id {{ Id::from(self) }} }}
+        pub trait Next {{ type Item; fn next(&self) -> Self::Item; }}
+        impl Next for Money {{ type Item = <Id as Next>::Item; fn next(&self) -> Self::Item {{ Id.next() }} }}
+        impl Next for Id {{ type Item = <Money as Next>::Item; fn next(&self) -> Self::Item {{ Money(1).next() }} }}
+        type Left = Right; type Right = Left; struct Loop {{ left: Left, right: Right }}
+        macro_rules! again {{ ($x:expr) => {{ again!($x) }} }}
+        fn f(a0: Money, own: Loop, list: Vec<Money>) {{
+            {chain}
+            let mut x = loop {{ let y = x; x = y; break x; }};
+            let z = if a {{ z }} else {{ a399 }}; let w = again!(w);
+            let one = Id::from(Money::from(Id::from(list[0].same()))); let left = own.left.right;
+            let two = list.iter().map(|money| money.id()).map(|id| Money::from(id)).next();
+            two.unwrap().next();
+        }}"
+    );
+    let new = || {
+        let file = ("src/lib.rs".to_owned(), zeroday_rust::read(code.clone()));
+        Project::new(vec![file], Vec::new())
+    };
+    let one = new();
+    let (file, tree) = one
+        .files()
+        .map(|(id, file)| (id, &file.tree))
+        .next()
+        .unwrap();
+    let all: Vec<Place> = tree.nodes().map(|node| Place { file, node }).collect();
+    let ask = |project: &Project, at: &Place| (*at, project.outer_type_of(*at));
+    let forwards: Vec<_> = all.iter().map(|at| ask(&one, at)).collect();
+    let other = new();
+    let mut backwards: Vec<_> = all.iter().rev().map(|at| ask(&other, at)).collect();
+    backwards.reverse();
+    assert_eq!(forwards, backwards);
+    // Again, now that everything is known.
+    let again: Vec<_> = all.iter().map(|at| ask(&one, at)).collect();
+    assert_eq!(forwards, again);
+    let count = forwards.iter().filter(|(_, ty)| ty.is_some()).count();
+    assert!(count > 100, "{count}");
+    // Alone, with nobody who asked before. Not for each one, as that takes long.
+    for (at, known) in forwards.iter().step_by(997) {
+        assert_eq!(new().outer_type_of(*at), *known);
     }
 }

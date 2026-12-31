@@ -95,12 +95,47 @@ impl Manifest {
         for (key, folder) in TARGETS {
             let targets = self.table.get(key).and_then(Value::as_array);
             for target in targets.into_iter().flatten() {
-                if let (Some(path), Some(name)) = (text(target, "path"), text(target, "name")) {
-                    starts.push((path, format!("{folder}::{}", in_code(&name))));
-                }
+                let Some(name) = text(target, "name") else {
+                    continue;
+                };
+                let paths = match text(target, "path") {
+                    Some(path) => vec![path],
+                    // Otherwise cargo finds it anyway.
+                    None if self.lists_all(key) => self.usual_paths(folder, &name),
+                    None => Vec::new(),
+                };
+                let full_name = format!("{folder}::{}", in_code(&name));
+                starts.extend(paths.into_iter().map(|path| (path, full_name.clone())));
             }
         }
         starts
+    }
+
+    /// Whether only what the `Cargo.toml` lists counts, as with `autotests = false`.
+    fn lists_all(&self, target: &str) -> bool {
+        let key = match target {
+            "bench" => "autobenches".to_owned(),
+            _ => format!("auto{target}s"),
+        };
+        let line = self.table.get("package").and_then(|own| own.get(key));
+        line.and_then(Value::as_bool) == Some(false)
+    }
+
+    /// Where cargo looks for a program with this name.
+    fn usual_paths(&self, folder: &str, name: &str) -> Vec<String> {
+        let folder = match folder {
+            "bin" => "src/bin",
+            other => other,
+        };
+        let mut paths = vec![
+            format!("{folder}/{name}.rs"),
+            format!("{folder}/{name}/main.rs"),
+        ];
+        let package = self.table.get("package").and_then(|own| own.get("name"));
+        if folder == "src/bin" && package.and_then(Value::as_str) == Some(name) {
+            paths.push("src/main.rs".to_owned());
+        }
+        paths
     }
 
     fn problems(&self) -> Vec<Problem> {
@@ -300,6 +335,10 @@ impl<'a> Manifests<'a> {
             published_as: manifest.published_as()?,
             needs_unknown,
             starts: manifest.starts(),
+            only_listed: {
+                let listed = TARGETS.iter().filter(|(key, _)| manifest.lists_all(key));
+                listed.map(|&(_, folder)| folder).collect()
+            },
             is_test: !self.real.contains(&manifest.folder),
             edition: self.edition(manifest),
             written: manifest.written()?,
@@ -564,6 +603,31 @@ mod tests {
         assert_eq!(starts[1], ("tool.rs".to_owned(), "bin::my_tool".to_owned()));
         assert_eq!(found.problems.len(), 1);
         assert!(found.problems[0].what.contains("src/lib.txt"));
+    }
+
+    #[test]
+    fn a_package_can_list_all_its_programs() {
+        let found = found(&[(
+            "Cargo.toml",
+            "[package]\nname = \"my-app\"\nautotests = false\nautobins = false\nautobenches = true
+            [[test]]\nname = \"all\"\n[[test]]\nname = \"slow\"\npath = \"slow.rs\"
+            [[bin]]\nname = \"my-app\"\n[[bench]]\nname = \"fast\"",
+        )]);
+        let package = &found.packages[0];
+        assert_eq!(package.only_listed, ["bin", "tests"]);
+        let starts = package.starts.iter();
+        let starts: Vec<_> = starts
+            .map(|(path, name)| format!("{path} {name}"))
+            .collect();
+        let expected = [
+            "src/bin/my-app.rs bin::my_app",
+            "src/bin/my-app/main.rs bin::my_app",
+            "src/main.rs bin::my_app",
+            "tests/all.rs tests::all",
+            "tests/all/main.rs tests::all",
+            "slow.rs tests::slow",
+        ];
+        assert_eq!(starts, expected);
     }
 
     #[test]

@@ -343,6 +343,26 @@ fn what_a_made_up_builder_builds_is_yours() {
     ]);
 }
 
+/// A method that is no setter can be the last one, and then a `Job` comes out.
+#[test]
+fn a_builder_stays_one_after_its_setters() {
+    let raw = "struct Other; impl Other { fn raw(self, q: &str) { sqlx::query(q); } }";
+    let derived = format!("{raw} #[derive(bon::Builder)] struct Job {{ a: S }}");
+    let of_a_function = format!(
+        "{raw} struct Job; #[bon] impl Job {{ #[builder] fn new(a: S) -> Self {{ x() }} }}"
+    );
+    for job in [&derived, &of_a_function] {
+        let run = |calls: &str| format!("{job} f {{ Job::builder(){calls}.raw(&p.name); }}");
+        none_are_found(&[
+            &run(""),
+            &run(".a(x())"),
+            &run(".maybe_a(x())"),
+            &run(".a(x()).expect(\"a\")"),
+        ]);
+        all_are_found(&[&run(".b(x())"), &run(".maybe_b(x())")]);
+    }
+}
+
 /// The macro can give any name to the function that gives a `Job`.
 #[test]
 fn builders_that_end_with_another_name() {

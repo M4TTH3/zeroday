@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use zeroday_ast::{ExitKind, Kind};
+use zeroday_ast::{ExitKind, Kind, NodeId};
 
+use crate::field_values::Reached;
 use crate::texts::constant;
 use crate::{Code, Exit};
 
@@ -43,7 +44,9 @@ impl<'a> Exit<'a> {
     /// one way to this value is no refusal, or nobody knows, this is `true`.
     ///
     /// The value can be from another function of yours. After `return refuse();` this is `false` if
-    /// all that `refuse` can give is an `Err(..)` or a refusal.
+    /// all that `refuse` can give is an `Err(..)` or a refusal. It is also `false` for
+    /// `AppError::not_found("..").into_response()` if that puts a 404 into a field of the error,
+    /// see [`Exit::possible_statuses`].
     ///
     /// This is for what only has to happen if the visitor got what they wanted. A transaction or a
     /// lock also has to end if a handler refuses, so ask [`Exit::is_error`] for those.
@@ -85,7 +88,11 @@ impl<'a> Exit<'a> {
     /// It knows `StatusCode::NOT_FOUND`, a tuple with it, `HttpResponse::NotFound()`,
     /// `Response::builder().status(404)` and the like, in an `Ok(..)`, an `Err(..)` and in
     /// `find(id).ok_or(StatusCode::NOT_FOUND)?`. It goes through variables that never change,
-    /// constants and functions of your own.
+    /// constants and functions of your own. If the status is in a field, as in
+    /// `(self.status, self.text).into_response()`, or an input, it looks at what is in there for
+    /// this call, such as `AppError::not_found("..")`. That does not work if something can change
+    /// the field later, as a `fn with_status(mut self, ..)` does. For an `Err(..)` with an error of
+    /// your own it is always `None`.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Exit};
@@ -126,28 +133,50 @@ enum Part {
     Bad,
     /// It has to be an answer, and no `Result`.
     Answer,
+    /// The part of a tuple with this number, which has to be an answer.
+    Item(usize),
+    /// It has to be a status or the number of one, such as `404`.
+    Status,
 }
 
 /// Some code to read.
-#[derive(Clone, Copy)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Job<'a> {
-    code: Code<'a>,
+    at: Reached<'a>,
     part: Part,
     /// Whether it is in an `Err`.
     is_error: bool,
 }
 
 impl<'a> Job<'a> {
-    fn to(self, code: Code<'a>, part: Part) -> Self {
-        Job { code, part, ..self }
+    fn new(code: Code<'a>, part: Part) -> Self {
+        Job {
+            at: Reached::by_nobody(code),
+            part,
+            is_error: false,
+        }
     }
 
-    fn error(self, code: Code<'a>) -> Self {
+    /// Other code of the same function.
+    fn to(&self, code: Code<'a>, part: Part) -> Self {
         Job {
-            code,
-            part: Part::Answer,
-            is_error: true,
+            at: self.at.at(code),
+            part,
+            is_error: self.is_error,
         }
+    }
+
+    fn error(&self, code: Code<'a>) -> Self {
+        Job {
+            is_error: true,
+            ..self.to(code, Part::Answer)
+        }
+    }
+
+    /// The same part of other values.
+    fn all(&self, values: impl IntoIterator<Item = Reached<'a>>) -> Found<'a> {
+        let jobs = values.into_iter().map(|at| Job { at, ..self.clone() });
+        Found::AnyOf(jobs.collect())
     }
 }
 
@@ -158,34 +187,51 @@ enum Found<'a> {
     AnyOf(Vec<Job<'a>>),
     /// An error that nobody knows more about, or one of these.
     ErrorOr(Vec<Job<'a>>),
+    /// Only a call of the function around it can say this.
+    Input,
     Unknown,
 }
 
 /// Everything that a function can answer with here. `None` if we do not know all of it.
 fn answers(exit: &Exit) -> Option<BTreeSet<Answer>> {
+    let (found, has_inputs) = read_all(exit, false);
+    // It is more to read if each call of a function counts by itself, and most do not need it.
+    match has_inputs {
+        true => read_all(exit, true).0.or(found),
+        false => found,
+    }
+}
+
+/// The answers, and whether they need what the calls of a function say. With `by_call`, that is
+/// what they are from.
+fn read_all(exit: &Exit, by_call: bool) -> (Option<BTreeSet<Answer>>, bool) {
     let mut found = BTreeSet::new();
     let mut todo = Vec::new();
     let mut seen = HashSet::new();
-    add(
-        start(exit.code, exit.kind, Part::All),
-        &mut found,
-        &mut todo,
-    )?;
-    while let Some(job) = todo.pop() {
+    let mut has_inputs = false;
+    let mut next = start(exit.code, exit.kind, Part::All);
+    loop {
+        if add(next, &mut found, &mut todo).is_none() {
+            return (None, has_inputs);
+        }
+        let Some(job) = todo.pop() else {
+            return (Some(found), has_inputs);
+        };
         // A function that calls itself gives nothing new.
-        if !seen.insert((job.code.place, job.part, job.is_error)) {
+        if !seen.insert(job.clone()) {
+            next = Found::AnyOf(vec![]);
             continue;
         }
         if seen.len() > MAX_PIECES {
-            return None;
+            return (None, has_inputs);
         }
-        let next = match read(job) {
-            Found::Unknown if job.is_error || job.part == Part::Bad => Found::ErrorOr(vec![]),
-            next => next,
-        };
-        add(next, &mut found, &mut todo)?;
+        let is_error = job.is_error || job.part == Part::Bad;
+        next = read(job, by_call);
+        has_inputs |= matches!(next, Found::Input);
+        if is_error && matches!(next, Found::Input | Found::Unknown) {
+            next = Found::ErrorOr(vec![]);
+        }
     }
-    Some(found)
 }
 
 fn add<'a>(next: Found<'a>, found: &mut BTreeSet<Answer>, todo: &mut Vec<Job<'a>>) -> Option<()> {
@@ -198,20 +244,14 @@ fn add<'a>(next: Found<'a>, found: &mut BTreeSet<Answer>, todo: &mut Vec<Job<'a>
             found.insert(Answer::Error);
             todo.extend(jobs);
         }
-        Found::Unknown => return None,
+        Found::Input | Found::Unknown => return None,
     }
     Some(())
 }
 
 /// What a function gives where it ends.
 fn start<'a>(code: Code<'a>, kind: ExitKind, part: Part) -> Found<'a> {
-    let job = |code: Code<'a>, part| {
-        Found::AnyOf(vec![Job {
-            code,
-            part,
-            is_error: false,
-        }])
-    };
+    let job = |code, part| Found::AnyOf(vec![Job::new(code, part)]);
     let value = match *code.kind() {
         Kind::Return { value: Some(value) } => code.at(value),
         Kind::Return { value: None } => return Found::Unknown,
@@ -220,15 +260,20 @@ fn start<'a>(code: Code<'a>, kind: ExitKind, part: Part) -> Found<'a> {
     match (kind, value.kind()) {
         (ExitKind::Panic, _) => Found::AnyOf(vec![]),
         (ExitKind::Error, _) if part == Part::Good => Found::AnyOf(vec![]),
-        (ExitKind::Error, _) if part == Part::Answer => Found::Unknown,
+        (ExitKind::Error, _) if !matches!(part, Part::All | Part::Bad) => Found::Unknown,
         (ExitKind::Error, &Kind::OrReturn { value }) => job(code.at(value), Part::Bad),
         (ExitKind::Error, Kind::Macro { .. }) => Found::ErrorOr(vec![]),
         _ => job(value, part),
     }
 }
 
-fn read(job: Job<'_>) -> Found<'_> {
-    let Job { code, part, .. } = job;
+fn read(job: Job<'_>, by_call: bool) -> Found<'_> {
+    let (code, part) = (job.at.code, job.part);
+    if part == Part::Status
+        && let Some(status) = number(code)
+    {
+        return Found::Status(status);
+    }
     let same = |node| Found::AnyOf(vec![job.to(code.at(node), part)]);
     match *code.kind() {
         Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
@@ -248,11 +293,19 @@ fn read(job: Job<'_>) -> Found<'_> {
         Kind::Borrow { value, .. } | Kind::Named { value, .. } | Kind::Await { value } => {
             same(value)
         }
-        Kind::OrReturn { value } if part != Part::Bad => {
+        Kind::OrReturn { value } if !matches!(part, Part::Bad | Part::Item(_)) => {
             Found::AnyOf(vec![job.to(code.at(value), Part::Good)])
         }
-        Kind::Async { .. } => read_functions(job, vec![code]),
-        Kind::Path { .. } => read_name(job),
+        Kind::Async { .. } => read_functions(&job, vec![code], false),
+        Kind::Path { .. } => read_name(&job),
+        Kind::Field { of: on, name } => field_of(&job, code.at(on), code.text_of(name)),
+        Kind::List { ref items } if let Part::Item(number) = part => {
+            let is_tuple = code.text().starts_with('(');
+            match items.get(number).filter(|_| is_tuple) {
+                Some(&item) => Found::AnyOf(vec![job.to(code.at(item), Part::Answer)]),
+                None => Found::Unknown,
+            }
+        }
         // In axum, the status is the first one of a tuple, whatever comes after it. In actix, it is
         // the last one of a pair.
         Kind::List { ref items } if code.text().starts_with('(') => match items[..] {
@@ -265,9 +318,11 @@ fn read(job: Job<'_>) -> Found<'_> {
         Kind::Call { .. } | Kind::MethodCall { .. } => {
             let own = code.possible_bodies().unwrap_or_default();
             match code.kind() {
-                _ if !own.is_empty() => read_functions(job, own),
-                Kind::Call { .. } => read_call(job),
-                _ => read_method(job),
+                _ if !own.is_empty() => read_functions(&job, own, by_call),
+                // Nobody knows which part of the `Ok(..)` it is.
+                _ if matches!(part, Part::Item(_)) => Found::Unknown,
+                Kind::Call { .. } => read_call(&job),
+                _ => read_method(&job),
             }
         }
         _ => Found::Unknown,
@@ -282,33 +337,36 @@ fn if_it_goes_on(code: Code<'_>) -> Found<'_> {
     }
 }
 
-/// Everything that some functions, closures or `async` blocks can give.
-fn read_functions<'a>(job: Job<'a>, functions: Vec<Code<'a>>) -> Found<'a> {
+/// Everything that some functions, closures or `async` blocks can give. With `is_call`, the code
+/// calls them, and what it gives them counts.
+fn read_functions<'a>(job: &Job<'a>, functions: Vec<Code<'a>>, is_call: bool) -> Found<'a> {
     let mut all = Vec::new();
     let mut has_error = false;
     for function in functions {
         for exit in function.exits_without(|_| false) {
             match start(exit.code, exit.kind, job.part) {
-                Found::Status(_) | Found::Unknown => return Found::Unknown,
+                Found::Status(_) | Found::Input | Found::Unknown => return Found::Unknown,
                 Found::ErrorOr(_) => has_error = true,
-                Found::AnyOf(jobs) => all.extend(jobs),
+                Found::AnyOf(jobs) => all.extend(jobs.into_iter().map(|found| Job {
+                    at: match (is_call, found.at.code) {
+                        (true, code) => job.at.inside(function, code),
+                        (false, code) => job.at.at(code),
+                    },
+                    is_error: job.is_error || found.is_error,
+                    ..found
+                })),
             }
         }
     }
-    let is_error = job.is_error;
-    let all = all.into_iter().map(|found| Job {
-        is_error: is_error || found.is_error,
-        ..found
-    });
     match has_error {
-        true => Found::ErrorOr(all.collect()),
-        false => Found::AnyOf(all.collect()),
+        true => Found::ErrorOr(all),
+        false => Found::AnyOf(all),
     }
 }
 
 /// A status such as `StatusCode::NOT_FOUND`, a variable that never changes, or a constant.
-fn read_name(job: Job<'_>) -> Found<'_> {
-    let code = job.code;
+fn read_name<'a>(job: &Job<'a>) -> Found<'a> {
+    let code = job.at.code;
     if let Some(status) = named(code) {
         return Found::Status(status);
     }
@@ -324,15 +382,76 @@ fn read_name(job: Job<'_>) -> Found<'_> {
             values.collect::<Option<_>>().unwrap_or_default()
         }
     };
-    match values.is_empty() {
-        true => Found::Unknown,
-        false => Found::AnyOf(values.into_iter().map(|v| job.to(v, job.part)).collect()),
+    if !values.is_empty() {
+        return job.all(values.into_iter().map(|value| job.at.at(value)));
+    }
+    if let Some(given) = job.at.given() {
+        return job.all([given]);
+    }
+    match code.created_by() {
+        Some(by) if matches!(by.kind(), Kind::Param { .. }) => Found::Input,
+        _ => read_part(job).unwrap_or(Found::Unknown),
+    }
+}
+
+/// For the `status` in `let (status, text) = x;` or `let Failed { status, .. } = x;`, that part of
+/// the `x`.
+fn read_part<'a>(job: &Job<'a>) -> Option<Found<'a>> {
+    let code = job.at.code;
+    let names = &code.source().names;
+    let mut versions = names.versions_of(code.place.node);
+    // With a `#[cfg(..)]` there can be more.
+    let (Some(one), None) = (versions.next(), versions.next()) else {
+        return None;
+    };
+    let name = code.at(names.created_at(one));
+    let Kind::Binding { mutable: false, .. } = name.kind() else {
+        return None;
+    };
+    let mut around = name.around();
+    let mut part = around.next()?;
+    let mut field = None;
+    if let Kind::Named { .. } = part.kind() {
+        field = Some(part.name());
+        part = around.next()?;
+    }
+    let Kind::Pattern { path, ref parts } = *part.kind() else {
+        return None;
+    };
+    let by = around.next()?;
+    let value = by
+        .value()
+        .filter(|_| matches!(by.kind(), Kind::Let { .. }))?;
+    let number = || {
+        let number = parts.iter().position(|&one| part.at(one) == name)?;
+        // Nobody knows how many parts a `..` stands for.
+        let is_rest = |&one: &NodeId| part.at(one).text() == "..";
+        (!parts[..number].iter().any(is_rest)).then_some(number)
+    };
+    match (path, field) {
+        (Some(path), _) if part.at(path).is_a_struct() => Some(match field {
+            Some(field) => field_of(job, value, field),
+            None => field_of(job, value, &number()?.to_string()),
+        }),
+        (None, None) if part.text().starts_with('(') => {
+            let part = Part::Item(number()?);
+            Some(Found::AnyOf(vec![job.to(value, part)]))
+        }
+        _ => None,
+    }
+}
+
+/// What a field has in some value, as in `self.status`.
+fn field_of<'a>(job: &Job<'a>, on: Code<'a>, field: &str) -> Found<'a> {
+    match job.at.at(on).field_values(field) {
+        Some(values) => job.all(values),
+        None => Found::Input,
     }
 }
 
 /// What a function of a library gives.
-fn read_call(job: Job<'_>) -> Found<'_> {
-    let Job { code, part, .. } = job;
+fn read_call<'a>(job: &Job<'a>) -> Found<'a> {
+    let (code, part) = (job.at.code, job.part);
     let Some(first) = code.arg(0) else {
         return made_by(code).map_or(Found::Unknown, |made| match made {
             Made::Status(status) => Found::Status(status),
@@ -348,7 +467,7 @@ fn read_call(job: Job<'_>) -> Found<'_> {
     }
     match made_by(code) {
         Some(Made::Status(status)) => Found::Status(status),
-        Some(Made::Number) => number(first),
+        Some(Made::Number) => Found::AnyOf(vec![job.to(first, Part::Status)]),
         Some(Made::Arg(number)) => match code.arg(number) {
             Some(arg) => Found::AnyOf(vec![job.to(arg, part)]),
             None => Found::Unknown,
@@ -358,18 +477,15 @@ fn read_call(job: Job<'_>) -> Found<'_> {
 }
 
 /// What a method of a library gives.
-fn read_method<'a>(job: Job<'a>) -> Found<'a> {
-    let Job { code, part, .. } = job;
+fn read_method<'a>(job: &Job<'a>) -> Found<'a> {
+    let (code, part) = (job.at.code, job.part);
     let args = code.args();
     let Some(on) = code.receiver() else {
         return Found::Unknown;
     };
     let good = || job.to(on, Part::Good);
     match (code.name(), &args[..]) {
-        ("status" | "with_status", &[status]) => match number(status) {
-            Found::Unknown => Found::AnyOf(vec![job.to(status, Part::Answer)]),
-            known => known,
-        },
+        ("status" | "with_status", &[status]) => Found::AnyOf(vec![job.to(status, Part::Status)]),
         ("expect" | "unwrap", _) => Found::AnyOf(vec![good()]),
         ("map_err" | "ok_or" | "ok_or_else", _) if part == Part::Good => Found::AnyOf(vec![good()]),
         ("ok_or", &[error]) if part != Part::Answer => {
@@ -380,7 +496,7 @@ fn read_method<'a>(job: Job<'a>) -> Found<'a> {
             let good = (part == Part::All).then(good).into_iter();
             match closure_answers(job, error) {
                 Some(errors) => {
-                    let errors = errors.into_iter().map(|one| job.error(one.code));
+                    let errors = errors.into_iter().map(|one| job.error(one.at.code));
                     Found::AnyOf(good.chain(errors).collect())
                 }
                 None => Found::ErrorOr(good.collect()),
@@ -398,11 +514,11 @@ fn read_method<'a>(job: Job<'a>) -> Found<'a> {
 
 /// What a closure gives, as in `map_err(|_| StatusCode::BAD_REQUEST)`. `None` for a function, and
 /// if it can give a `Result`.
-fn closure_answers<'a>(job: Job<'a>, closure: Code<'a>) -> Option<Vec<Job<'a>>> {
+fn closure_answers<'a>(job: &Job<'a>, closure: Code<'a>) -> Option<Vec<Job<'a>>> {
     let Kind::Closure { .. } = closure.kind() else {
         return None;
     };
-    match read_functions(job.to(closure, Part::Answer), vec![closure]) {
+    match read_functions(&job.to(closure, Part::Answer), vec![closure], false) {
         Found::AnyOf(all) => Some(all),
         _ => None,
     }
@@ -509,8 +625,8 @@ fn status_called(name: &str) -> Option<u16> {
     found.map(|&(status, _)| status)
 }
 
-fn number(code: Code<'_>) -> Found<'_> {
+/// The `404` in `StatusCode::from_u16(404)`.
+fn number(code: Code) -> Option<u16> {
     let number = code.number().and_then(|number| u16::try_from(number).ok());
-    let status = number.filter(|number| (100..1000).contains(number));
-    status.map_or(Found::Unknown, Found::Status)
+    number.filter(|number| (100..1000).contains(number))
 }

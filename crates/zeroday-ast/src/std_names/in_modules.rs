@@ -79,9 +79,9 @@ pub(super) const IN_MODULES: &[(&str, &str)] = &[
     (
         "std::io::ErrorKind",
         "AddrInUse AddrNotAvailable AlreadyExists ArgumentListTooLong BrokenPipe \
-         ConnectionAborted ConnectionRefused ConnectionReset Deadlock DirectoryNotEmpty \
-         ExecutableFileBusy FileTooLarge HostUnreachable Interrupted InvalidData InvalidInput \
-         IsADirectory NetworkDown NetworkUnreachable NotADirectory NotConnected NotFound \
+         ConnectionAborted ConnectionRefused ConnectionReset CrossesDevices Deadlock \
+         DirectoryNotEmpty ExecutableFileBusy FileTooLarge HostUnreachable Interrupted InvalidData \
+         InvalidFilename InvalidInput IsADirectory NetworkDown NetworkUnreachable NotADirectory NotConnected NotFound \
          NotSeekable Other OutOfMemory PermissionDenied QuotaExceeded ReadOnlyFilesystem \
          ResourceBusy StaleNetworkFileHandle StorageFull TimedOut TooManyLinks UnexpectedEof \
          Unsupported WouldBlock WriteZero",

@@ -167,9 +167,12 @@ impl<'a> Code<'a> {
     /// name such as `my_app::Failed::Text::reason`.
     ///
     /// A `$name` in an own `macro_rules` has all names that the calls of the macro give it.
+    /// [`Code::macro_versions`] has them one by one.
     ///
-    /// Your own names start with the package, or with `my_app` in a test. Do not compare
-    /// them with a text such as `crate::db::save`. [`Code::is_named`] knows both.
+    /// Your own names start with the package, or with `my_app` in a test. If two packages are called
+    /// `a`, one of them has its folder in front, as in `y/a/a::save`. All questions about a name
+    /// take these names too. Do not compare them with a text such as `crate::db::save`.
+    /// [`Code::is_named`] knows both.
     pub fn full_names(self) -> Vec<String> {
         self.project().full_names(self.place)
     }
@@ -179,6 +182,9 @@ impl<'a> Code<'a> {
     /// `list.map(f)`, counts as called. An operator such as `a + b` goes to the `add` of your own
     /// `impl Add`, and `x.into()` and `x?` go to a `from`. [`Walk`](crate::Walk) has a list of
     /// these.
+    ///
+    /// If no type of the project has the trait, it is the method in the trait. That one can have no
+    /// [`Code::body`], and then [`Code::exits_without`] is empty, which does not say that it is fine.
     ///
     /// [`Code::sure_callers`] is the other way around, and
     /// [`Code::possible_targets`] also has those that are not sure.
@@ -199,7 +205,6 @@ impl<'a> Code<'a> {
         {
             let places = targets.functions.into_iter();
             found = places.map(|place| Code { place, ..self }).collect();
-            found.retain(|function| function.body().is_none());
         }
         found
     }
@@ -433,8 +438,30 @@ impl<'a> Code<'a> {
     /// The type of the `impl` around it, which is `Self` there. For an `impl` itself, that is
     /// the type it is for, such as `Mail` for `impl Job for Mail` and `impl Mail`.
     ///
-    /// It is the name in the `impl`, and [`Code::definitions`] of that is the `struct`.
+    /// It is the name in the `impl`, and [`Code::definitions`] of that is the `struct`. For a method
+    /// in an own macro, that is the `impl` around the calls of the macro. `None` if they are for
+    /// different types. [`Code::macro_versions`] has each of them.
     pub fn self_type(self) -> Option<Code<'a>> {
+        if let Some(target) = self.target_of_impl() {
+            return Some(target);
+        }
+        let mut around = std::iter::once(self).chain(self.around());
+        let versions = around.find_map(|code| {
+            let versions = self.project().macro_versions(code.place);
+            (!versions.is_empty()).then_some(versions)
+        })?;
+        let calls = versions.iter().map(|version| Code {
+            place: version.call(),
+            ..self
+        });
+        let types: Vec<Code> = calls.map(Code::target_of_impl).collect::<Option<_>>()?;
+        let first = *types.first()?;
+        let is_same = |ty: &Code| ty.full_names() == first.full_names();
+        types.iter().all(is_same).then_some(first)
+    }
+
+    /// The type in the closest `impl` around it, or in the `impl` that it is.
+    fn target_of_impl(self) -> Option<Code<'a>> {
         let mut blocks = std::iter::once(self).chain(self.around());
         blocks.find_map(|block| match block.kind() {
             Kind::Impl { target, .. } => Some(self.at(*target)),
@@ -737,20 +764,29 @@ impl<'a> Code<'a> {
     /// finds these too.
     ///
     /// It does not look at the fields of a struct. Something like `impl Fn(Db)` only counts
-    /// for the input, field or `let` where it is written, and not where somebody uses that.
+    /// for the input, field or `let` where it is written, and not where somebody uses that. The
+    /// `$field: $ty` in a macro has the types from all calls. [`Code::macro_versions`] says which
+    /// one belongs to which name.
     pub fn has_type_inside(self, wanted: &str) -> bool {
         self.run.check_own_name("has_type_inside", wanted);
+        let mut parts = self.parts_of_written_type();
+        parts.any(|part| part.is_named(wanted)) || self.is_type_inside(self.outer_type_of(), wanted)
+    }
+
+    /// All code in the type that somebody wrote for an input, a field or a `let`.
+    pub(crate) fn parts_of_written_type(self) -> impl Iterator<Item = Code<'a>> {
         let written = match self.kind() {
             Kind::Param { ty, .. } | Kind::Let { ty, .. } | Kind::Global { ty, .. } => *ty,
             Kind::FieldDef { ty, .. } => Some(*ty),
             _ => None,
         };
-        let mut parts = written.into_iter().flat_map(|ty| self.at(ty).inside());
-        if parts.any(|part| part.is_named(wanted)) {
-            return true;
-        }
+        written.into_iter().flat_map(move |ty| self.at(ty).inside())
+    }
+
+    /// Whether a type is `wanted`, or has it as a part.
+    pub(crate) fn is_type_inside(self, ty: Option<Type>, wanted: &str) -> bool {
         let project = self.project();
-        self.outer_type_of().is_some_and(|ty| {
+        ty.is_some_and(|ty| {
             let mut all = ty.with_parts();
             all.any(|ty| ty.names().any(|name| project.name_ends_with(name, wanted)))
         })

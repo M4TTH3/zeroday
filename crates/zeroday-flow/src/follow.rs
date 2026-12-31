@@ -1473,14 +1473,18 @@ impl<'a> Follower<'a> {
                     }
                 }
                 Output::Library(Effect::Clean) => {}
-                // `pairs.map(Row)` has each pair in a row, and not its parts.
-                Output::Library(_) | Output::InMap(_) | Output::Only(_) => {
-                    came.result.push((vague(&all), None, None));
-                }
-                Output::Guess => {
-                    let guess = Some(passed.node);
-                    let stop = Stop { guess, ..here };
-                    came.result.push((vague(&all), Some(stop), None));
+                Output::Guess | Output::Library(_) | Output::InMap(_) | Output::Only(_) => {
+                    let guess = (*output == Output::Guess).then_some(passed.node);
+                    let stop = guess.map(|_| Stop { guess, ..here });
+                    let marks = match passed.place {
+                        Some(place) => {
+                            let marks = all.iter();
+                            marks.map(|(m, &trace)| (m.inside(place), trace)).collect()
+                        }
+                        // `pairs.map(run)` has each pair in the result, and not its parts.
+                        None => vague(&all),
+                    };
+                    came.result.push((marks, stop, None));
                 }
             }
         }
@@ -1847,7 +1851,21 @@ impl<'a> CallOutput<'a> {
             let marks = marks.filter_map(|(mark, &at)| Some((mark.read(part, self.fields)?, at)));
             marks.collect()
         };
+        // What is not in one of the two is in both.
+        let item = |wanted: Path, other: Path| -> Marks {
+            let marks = map.into_iter().flatten();
+            let marks = marks.filter_map(|(mark, &at)| {
+                let is_other = || mark.read(other, self.fields).is_some();
+                let mark = mark
+                    .read(wanted, self.fields)
+                    .or((!is_other()).then_some(*mark))?;
+                Some((mark, at))
+            });
+            marks.collect()
+        };
         let mut result = match does {
+            InMap::KeyOfItem => item(key, value),
+            InMap::ValueOfItem => item(value, key),
             InMap::Keys => part(map, key),
             InMap::Pair => part(map, Path::WHOLE),
             InMap::Puts | InMap::Values | InMap::Entry => part(map, value),

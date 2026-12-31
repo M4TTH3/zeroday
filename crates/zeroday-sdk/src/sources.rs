@@ -158,11 +158,15 @@ impl<'a> Sources<'a> {
     pub(crate) fn defined_in(&self, file: FileId) -> &Defined {
         self.defined[file.index()].get_or_init(|| {
             let tree = &self.project.file(file).tree;
+            // The other one is in the call of the macro, where it is much easier to read.
+            let is_double = |node| self.project.is_made_from_others(Place { file, node });
             let mut defined = Defined::default();
             for node in tree.nodes() {
                 match tree.kind(node) {
                     Kind::Function { .. } => defined.functions.push(node),
-                    Kind::TypeDef { .. } | Kind::Interface { .. } => defined.types.push(node),
+                    Kind::TypeDef { .. } | Kind::Interface { .. } if !is_double(node) => {
+                        defined.types.push(node);
+                    }
                     _ => {}
                 }
             }

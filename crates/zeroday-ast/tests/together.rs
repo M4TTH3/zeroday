@@ -74,6 +74,8 @@ fn some_code_is_never_in_one_build() {
             "target_os = \"ios\"",
             Some(true),
         ),
+        ("target_vendor = \"apple\"", "windows", Some(false)),
+        ("target_vendor = \"apple\"", "not(unix)", Some(false)),
         (
             "target_arch = \"x86\"",
             "target_arch = \"arm\"",
@@ -165,6 +167,31 @@ fn a_call_goes_to_what_is_there_with_it() {
             "fn f() { make(); }",
             "make",
             &["sure make", "sure old::make"],
+        ),
+        // The import leads there through another one.
+        (
+            "mod a { pub use super::b::*; } mod b { pub fn g() {} }
+            #[cfg(unix)] use a::g; #[cfg(windows)] use b::g; #[cfg(unix)] fn f() { g(); }",
+            "g",
+            &["sure b::g"],
+        ),
+        (
+            "mod a { pub use super::m::*; } mod m { pub use super::c::*; } mod c { pub use super::b::*; } mod b { pub fn g() {} }
+            #[cfg(unix)] use a::g; #[cfg(windows)] use b::g; #[cfg(unix)] fn f() { g(); }",
+            "g",
+            &["sure b::g"],
+        ),
+        (
+            "mod a { pub use super::m::g; } mod m { pub use super::c::h as g; } mod c { pub use super::b::g as h; } mod b { pub fn g() {} }
+            #[cfg(unix)] use a::*; #[cfg(windows)] use b::g; #[cfg(unix)] fn f() { g(); }",
+            "g",
+            &["sure b::g"],
+        ),
+        // It is right there, and needs no import.
+        (
+            "mod a { pub fn g() {} #[cfg(windows)] pub use super::a::*; #[cfg(unix)] fn f() { g(); } }",
+            "g",
+            &["sure a::g"],
         ),
         // Another package decides for itself.
         (

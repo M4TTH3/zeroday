@@ -156,7 +156,7 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 };
                 let made = made_by_a_call(project, call, is_direct, is_built);
                 let may_be_yours = || {
-                    let ty = has_a_made_up_builder(project, call, callee);
+                    let ty = type_with_a_made_up_builder(project, call, callee);
                     ty.is_some_and(|ty| !setters.iter().all(|name| is_a_setter(project, ty, name)))
                 };
                 // `Job::builder().name(x).finish(y)` can be your `Job` already.
@@ -238,7 +238,7 @@ fn is_a_builder(project: &Project, value: Place) -> bool {
                     ..value
                 };
                 return makes_a_builder(file, callee.node)
-                    && with_a_made_up_builder(project, call, callee).is_none();
+                    && name_with_a_made_up_builder(project, call, callee).is_none();
             }
             _ => return false,
         };
@@ -280,7 +280,7 @@ fn made_by_a_call(
     // What comes out of a list can be yours, but a list itself is not.
     let is_list = is_direct && is_a_container(project, at(*callee));
     // `Data::new(Store::new())` has the methods of your `Store`. What it builds is yours again.
-    if !is_built && let Some(ty) = with_a_made_up_builder(project, call, at(*callee)) {
+    if !is_built && let Some(ty) = name_with_a_made_up_builder(project, call, at(*callee)) {
         return Some(Foreign::Builder(ty));
     }
     let is_foreign =
@@ -373,9 +373,9 @@ fn is_connection(project: &Project, value: Place) -> bool {
     })
 }
 
-/// The last name of the type in [`has_a_made_up_builder`].
-fn with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<String> {
-    let ty = has_a_made_up_builder(project, call, callee)?;
+/// The last name of the type in [`type_with_a_made_up_builder`].
+fn name_with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<String> {
+    let ty = type_with_a_made_up_builder(project, call, callee)?;
     let tree = &project.file(ty.file).tree;
     let name = tree.kind(ty.node).name()?;
     Some(tree.text(name).to_owned())
@@ -383,7 +383,7 @@ fn with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Opti
 
 /// The `User` if this calls `User::builder` or `User::admin_builder` of your own `User`, and a
 /// macro for builders made it. Then it also made the methods of the builder.
-fn has_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<Place> {
+fn type_with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<Place> {
     let mut names = project.file(callee.file).names.globals(callee.node).iter();
     names.find_map(|name| {
         let (ty, function) = name.rsplit_once("::")?;

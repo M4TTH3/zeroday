@@ -3,12 +3,11 @@
 //! Both have a `HeaderMap` and a `Uri`, because the `http` package is for servers and
 //! clients.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Tree, Type};
 
-use crate::handlers::attributes;
 use crate::library::{self, Effect, HeldBy, NewRequest};
 
 /// What the program sends.
@@ -139,13 +138,15 @@ fn is_filled_in(project: &Project, param: Place) -> bool {
         return false;
     };
     let around = std::iter::once(node).chain(tree.around(node));
-    let mut attributes = around.flat_map(|id| attributes(file, id));
+    let attributes = around.flat_map(|id| tree.attributes(id));
+    let mut attributes =
+        attributes.filter_map(|id| Some(tree.text(tree.kind(tree.name_node(id)).name()?)));
     let callers = project.calls().callers(Place { node, ..param });
     let mut args = callers
         .iter()
         .filter_map(|one| given(project, param, one.call));
     interface_of(tree, node).is_none()
-        && attributes.all(|(_, name)| library::is_only_a_note(name))
+        && attributes.all(library::is_only_a_note)
         && cannot_answer(project, param)
         && !is_passed_on(project, param)
         && !args.any(|arg| is_received(project, arg))
@@ -265,25 +266,27 @@ fn is_received(project: &Project, value: Place) -> bool {
     /// Real code needs far fewer.
     const MAX_STEPS: usize = 100;
 
-    let file = project.file(value.file);
-    let tree = &file.tree;
-    let last_name = |node| {
-        let name = tree.kind(tree.name_node(node)).name();
-        name.map_or("", |name| tree.text(name))
-    };
-    let is_of_a_server = |node| {
-        let ty = project.type_of(Place { node, ..value });
+    let is_of_a_server = |place| {
         let is_it = |ty: &Type| !project.is_own(&ty.name) && library::is_of_a_server(&ty.name);
+        let ty = project.type_of(place);
         ty.is_some_and(|ty| ty.with_target().any(is_it))
     };
-    let mut todo = vec![value.node];
+    let mut seen = HashSet::from([value]);
+    let mut todo = vec![value];
     for _ in 0..MAX_STEPS {
-        let Some(node) = todo.pop() else {
+        let Some(place) = todo.pop() else {
             return false;
         };
-        if is_of_a_server(node) {
+        if is_of_a_server(place) {
             return true;
         }
+        let file = project.file(place.file);
+        let (tree, node) = (&file.tree, place.node);
+        let last_name = |node| {
+            let name = tree.kind(tree.name_node(node)).name();
+            name.map_or("", |name| tree.text(name))
+        };
+        let at = |node| Place { node, ..place };
         let from = match tree.kind(node) {
             Kind::Borrow { value, .. }
             | Kind::Field { of: value, .. }
@@ -299,30 +302,47 @@ fn is_received(project: &Project, value: Place) -> bool {
                 for one in file.names.versions_of(node) {
                     let binding = file.names.created_at(one);
                     match (made_from(tree, binding), run_by(tree, binding)) {
-                        (Some(value), _) => todo.push(value),
+                        (Some(value), _) => todo.push(at(value)),
                         // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
                         (None, Some((call, receiver))) if gives_parts(last_name(call)) => {
-                            todo.push(receiver);
+                            todo.push(at(receiver));
                         }
                         // In `serve(|request| log(request.headers()))`, nobody wrote down
                         // what `request` is.
-                        (None, Some(_)) if project.type_of(Place { node, ..value }).is_none() => {
-                            return true;
+                        (None, Some(_)) if project.type_of(place).is_none() => return true,
+                        // In `fn answer(mut conn: Conn)`, all callers have one.
+                        (None, _) => {
+                            let given = given_by_callers(project, at(binding));
+                            todo.extend(given.into_iter().filter(|&value| seen.insert(value)));
                         }
-                        (None, _) => {}
                     }
                 }
                 continue;
             }
             _ => continue,
         };
-        todo.push(from);
+        todo.push(at(from));
     }
     false
 }
 
+/// What each caller gives for the input of a function that has this name.
+fn given_by_callers(project: &Project, name: Place) -> Vec<Place> {
+    let tree = &project.file(name.file).tree;
+    let mut around = tree.around(name.node);
+    let param = around.find(|&id| matches!(tree.kind(id), Kind::Param { .. }));
+    let (Some(param), Some(function)) = (param, around.next()) else {
+        return Vec::new();
+    };
+    let at = |node| Place { node, ..name };
+    let calls = project.calls().callers(at(function)).iter();
+    calls
+        .filter_map(|one| given(project, at(param), one.call))
+        .collect()
+}
+
 /// The code that a variable gets its value from. `None` for an input.
-fn made_from(tree: &Tree, binding: NodeId) -> Option<NodeId> {
+pub fn made_from(tree: &Tree, binding: NodeId) -> Option<NodeId> {
     let from = tree.around(binding).find_map(|id| match tree.kind(id) {
         Kind::Let { value, .. } => Some(*value),
         Kind::LetCondition { value, .. } | Kind::For { over: value, .. } => Some(Some(*value)),

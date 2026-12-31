@@ -118,6 +118,10 @@ fn a_star_import_of_the_standard_library_is_exact() {
             "std::io::ErrorKind::NotFound::into",
         ),
         (
+            "use std::io::ErrorKind::*; fn f() { CrossesDevices::into(x); }",
+            "std::io::ErrorKind::CrossesDevices::into",
+        ),
+        (
             "use std::{fs::*, net::*}; fn f() { TcpStream::connect(x); }",
             "std::net::TcpStream::connect",
         ),

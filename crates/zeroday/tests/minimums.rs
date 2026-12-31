@@ -719,6 +719,7 @@ impl Plugin for LongPattern {
         let taint = Taint::new()
             .source(web_request_params())
             .sink(call("regex::Regex::new").arg(0))
+            .sink(call("regex::RegexSet::new").arg(0))
             .cleaned_by(value_of(in_time(|| cx.limited_texts())));
         for route in cx.taint(taint) {
             out.report_route(&route, "a long pattern");
@@ -749,6 +750,17 @@ fn a_short_text_of_a_visitor() {
         (
             0,
             "if s.pattern.len() > 200 { return; } let p = s.pattern; regex::Regex::new(&p);",
+        ),
+        // A list counts like a text.
+        (
+            0,
+            "if s.all.len() > 20 { return; } regex::RegexSet::new(&s.all);",
+        ),
+        (0, "s.all.truncate(20); regex::RegexSet::new(&s.all);"),
+        (1, "regex::RegexSet::new(&s.all);"),
+        (
+            1,
+            "if s.all.len() > s.most { return; } regex::RegexSet::new(&s.all);",
         ),
         (1, "regex::Regex::new(&s.pattern);"),
         (1, "check(&s.pattern); regex::Regex::new(&s.pattern);"),
@@ -784,7 +796,7 @@ fn a_short_text_of_a_visitor() {
         ),
     ] {
         let code = format!(
-            "struct Search {{ pattern: String, name: String, most: usize }}
+            "struct Search {{ pattern: String, name: String, all: Vec<String>, most: usize }}
              fn check(text: &str) -> Result<(), E> {{ if text.len() > 50 {{ return Err(E); }} Ok(()) }}
              async fn find(axum::extract::Query(mut s): axum::extract::Query<Search>) {{ {body} }}"
         );

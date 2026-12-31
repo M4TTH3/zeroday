@@ -59,6 +59,120 @@ fn what_a_library_gives_has_a_type() {
     }
 }
 
+/// The error is the same for all that a connection, a transaction or a query can do.
+#[test]
+fn a_database_has_its_own_error() {
+    let rusqlite = [
+        "db.execute(\"a\", [])",
+        "db.execute_batch(\"a\")",
+        "db.prepare(\"a\")",
+        "db.query_row(\"a\", [], |row| row.get::<_, i64>(0))",
+        "db.query_row(\"a\", [], |row| row.get(0)).optional()",
+        "db.prepare(\"a\").unwrap().query_map([], |row| row.get(0))",
+        "db.prepare_cached(\"a\").unwrap().execute([])",
+        "db.transaction().unwrap().execute(\"a\", [])",
+        "db.unchecked_transaction().unwrap().commit()",
+        "rusqlite::Connection::open(\"a\")",
+        "rusqlite::Connection::open_in_memory()",
+        "count(db)",
+    ];
+    let start = "use rusqlite::{Connection, OptionalExtension};
+        fn count(db: &Connection) -> rusqlite::Result<i64> { todo!() }";
+    for call in rusqlite {
+        let code = format!("{start} fn a(db: &mut Connection) {{ {call}.map_err(|e| see(e)); }}");
+        assert_eq!(seen(&code), ["rusqlite::Error"], "{call}");
+    }
+    let postgres = [
+        "db.execute(\"a\", &[])",
+        "db.query(\"a\", &[])",
+        "db.query_opt(\"a\", &[])",
+        "db.batch_execute(\"a\")",
+        "db.transaction().await.unwrap().execute(\"a\", &[])",
+        "db.transaction().await.unwrap().commit()",
+        "tokio_postgres::connect(\"a\", tokio_postgres::NoTls)",
+        "tokio_postgres::connect(\"a\", tokio_postgres::NoTls).await.unwrap().0.prepare(\"a\")",
+    ];
+    for call in postgres {
+        let code = format!(
+            "async fn a(db: &mut tokio_postgres::Client) {{ if let Err(e) = {call}.await {{ see(e); }} }}"
+        );
+        assert_eq!(seen(&code), ["tokio_postgres::Error"], "{call}");
+    }
+    let diesel = [
+        "diesel::sql_query(\"a\").execute(db)",
+        "diesel::sql_query(\"a\").bind::<Text, _>(\"a\").load::<User>(db)",
+        "diesel::insert_into(users).values(&user).execute(db)",
+        "diesel::insert_into(users).values(&user).returning(id).get_result::<i64>(db)",
+        "diesel::update(users.find(1)).set(name.eq(\"a\")).execute(db)",
+        "diesel::delete(users.find(1)).execute(db)",
+        "diesel::select(now).first::<i64>(db).optional()",
+        "count(db)",
+    ];
+    let start = "use diesel::prelude::*; struct User { id: i64 }
+        fn count(db: &mut PgConnection) -> diesel::QueryResult<i64> { todo!() }";
+    for call in diesel {
+        for call in [call.to_owned(), format!("{call}.await")] {
+            // Only with `diesel_async`.
+            if call == "count(db).await" {
+                continue;
+            }
+            let code = format!(
+                "{start} async fn a(db: &mut PgConnection) {{ match {call} {{ Ok(_) => {{}} Err(e) => see(e) }} }}"
+            );
+            assert_eq!(seen(&code), ["diesel::result::Error"], "{call}");
+        }
+    }
+}
+
+#[test]
+fn what_a_database_gives_has_a_type() {
+    for (code, expected) in [
+        (
+            "fn a(db: &rusqlite::Connection) { see(db.execute(\"a\", []).unwrap()); }",
+            "usize",
+        ),
+        (
+            "fn a(db: &rusqlite::Connection) -> rusqlite::Result<()> { let mut all = db.prepare(\"a\")?;
+                let mut rows = all.query([])?; while let Some(row) = rows.next()? { see(row); } Ok(()) }",
+            "rusqlite::Row",
+        ),
+        (
+            "fn a(db: &rusqlite::Connection) { let mut all = db.prepare(\"a\").unwrap();
+                for row in all.query_map([], |row| row.get::<_, i64>(0)).unwrap() { row.map_err(|e| see(e)); } }",
+            "rusqlite::Error",
+        ),
+        (
+            "async fn a(db: &tokio_postgres::Client) { for row in db.query(\"a\", &[]).await.unwrap() { see(row); } }",
+            "tokio_postgres::Row",
+        ),
+        (
+            "struct User { id: i64 } fn a(db: &mut diesel::PgConnection) {
+                for user in diesel::sql_query(\"a\").load::<User>(db).unwrap() { see(user); } }",
+            "my_app::User",
+        ),
+        // Nobody knows these: what is in the row, an own type, and an own method.
+        (
+            "fn a(db: &rusqlite::Connection) { see(db.query_row(\"a\", [], |row| row.get(0)).unwrap()); }",
+            "-",
+        ),
+        (
+            "mod rusqlite { pub struct Connection; } fn a(db: &rusqlite::Connection) { see(db.execute(\"a\", []).unwrap_err()); }",
+            "-",
+        ),
+        (
+            "trait Count { fn count(&self) -> u8; } impl Count for rusqlite::Connection { fn count(&self) -> u8 { 1 } }
+                fn a(db: &rusqlite::Connection) { see(db.count()); }",
+            "u8",
+        ),
+        (
+            "fn a(x: Result<u8, String>) { see(x.optional()); }",
+            "-",
+        ),
+    ] {
+        assert_eq!(seen(code), [expected], "{code}");
+    }
+}
+
 #[test]
 fn a_method_of_a_library_is_found_by_its_name() {
     let own = "pub struct Failed; impl IntoResponse for Failed { fn into_response(self) -> Response { todo!() } }

@@ -16,10 +16,38 @@ const MAX_VALUES: usize = 100;
 pub struct Exit<'a> {
     /// The code that ends it: a `return`, a `x?`, a macro such as `bail!`, or the last value. A
     /// `match` at the end or after `return` has one exit for each branch. Without a last value, it
-    /// is the whole body.
+    /// is the whole body. For what it gives, see [`Exit::value`].
     pub code: Code<'a>,
     /// How it ends.
     pub kind: ExitKind,
+}
+
+impl<'a> Exit<'a> {
+    /// What the function gives here: the `x` for `return x`, and for an `x` at its end. For
+    /// `return Err(e)` it is all of `Err(e)`. `None` if no code has that value, as after a plain
+    /// `return`, a panic, a `bail!(..)`, and the `?` in `load()?`, which makes a new `Err`.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Whether a check of yours can say yes without a look at anything.
+    /// fn has_a_plain_yes(check: Code) -> bool {
+    ///     let exits = check.exits_without(|_| false);
+    ///     let mut values = exits.iter().filter_map(|exit| exit.value());
+    ///     values.any(|value| value.text() == "true")
+    /// }
+    /// ```
+    pub fn value(&self) -> Option<Code<'a>> {
+        let is_error = self.kind == ExitKind::Error;
+        match *self.code.kind() {
+            _ if self.kind == ExitKind::Panic => None,
+            Kind::Return { value } => value.map(|value| self.code.at(value)),
+            Kind::Macro { .. } | Kind::OrReturn { .. } if is_error => None,
+            // It ends with a `;`.
+            Kind::Block { value: None, .. } => None,
+            _ => Some(self.code),
+        }
+    }
 }
 
 /// Something that has to be so, or must not be so, for some code to run. See

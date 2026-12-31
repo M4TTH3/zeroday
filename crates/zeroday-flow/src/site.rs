@@ -668,6 +668,8 @@ pub struct PassedFunction {
     /// `from_fn_with_state(app, guard)`. Each says whether it gets all of `app`, and not only a
     /// part of it. `None` if any input can get them.
     pub gets: Option<HashMap<usize, bool>>,
+    /// For `Row` in `names.map(Row)`, the place of what it gets in the result.
+    pub place: Option<Path>,
     /// Whether it only answers the requests of a server, as in `read(load)` with a
     /// `fn read<H>(run: H) -> MethodRouter { get(run) }`. Then nobody here gets what it gives.
     pub only_answers: bool,
@@ -768,6 +770,8 @@ pub struct Sites<'a> {
     bounds: RefCell<HashMap<String, Rc<Option<Vec<String>>>>>,
     /// See [`Sites::all`].
     all: OnceCell<HashMap<StepId, Site>>,
+    /// See [`Sites::asks_for_a_key`].
+    asks_for_a_key: OnceCell<bool>,
     /// See [`Graph::needed`].
     needed: OnceCell<Needed>,
 }
@@ -790,6 +794,7 @@ impl<'a> Sites<'a> {
             changed: OnceCell::new(),
             bounds: RefCell::default(),
             all: OnceCell::new(),
+            asks_for_a_key: OnceCell::new(),
             needed: OnceCell::new(),
         }
     }
@@ -1115,6 +1120,7 @@ impl<'a> Sites<'a> {
             is_sink: !self.dangers(function, None).is_empty(),
             outputs: self.outputs(function, &[]),
             gets: self.inputs_with_state(node, function),
+            place: self.place_in_result(function),
             only_answers: self.only_answers(node, number),
         });
         let mut passed: Vec<_> = passed.collect();
@@ -1233,6 +1239,11 @@ impl<'a> Sites<'a> {
                 // Without an own `impl From`, it can be the same error, or one with `#[from]`.
                 _ => Output::Library(Effect::Passes),
             }],
+            places: self
+                .place_after_from(node)
+                .filter(|_| is_new)
+                .into_iter()
+                .collect(),
             sinks: (!is_new).then_some(0).into_iter().collect(),
             keeps_fields: true,
             ..Site::default()
@@ -1273,13 +1284,9 @@ impl<'a> Sites<'a> {
         matches!(kind, Kind::Call { args, .. } if args.len() == number)
     }
 
-    /// See [`Site::places`].
-    fn places(&self, node: NodeId, count: usize) -> Vec<Path> {
-        let place = Place {
-            file: self.file_id,
-            node,
-        };
-        // An imported C function can look the same, as in `RegCloseKey(key)`.
+    /// Whether some names are all for a struct or a case, so that `Row(a)` makes a value. An
+    /// imported C function can look the same, as in `RegCloseKey(key)`.
+    fn makes_a_value(&self, names: &[String]) -> bool {
         let is_case = |place: &Place| {
             let tree = &self.project.file(place.file).tree;
             matches!(
@@ -1287,17 +1294,49 @@ impl<'a> Sites<'a> {
                 Kind::TypeDef { .. } | Kind::Variant { .. }
             )
         };
-        let names = self.project.full_names(place);
-        let is_it = matches!(self.file().tree.kind(node), Kind::Call { .. }) && {
-            let places = |name: &String| {
-                let defined = self.project.defined(name).iter();
-                defined.chain(self.project.cases(name))
-            };
-            let mut places = names.iter().flat_map(places);
-            places.next().is_some_and(is_case) && places.all(is_case)
+        let places = |name: &String| {
+            let defined = self.project.defined(name).iter();
+            defined.chain(self.project.cases(name))
         };
+        let mut places = names.iter().flat_map(places);
+        places.next().is_some_and(is_case) && places.all(is_case)
+    }
+
+    /// The place of an argument of `Row(a, b)`, for all names of the `Row`.
+    fn place_of_part(&self, names: &[String], number: usize, count: usize) -> Path {
+        let fields = &self.matcher.fields;
+        match names.iter().any(|name| fields.is_case(name)) {
+            true => fields.part_of(names.iter(), &number.to_string()),
+            false => fields.in_tuple(number, count),
+        }
+    }
+
+    /// See [`PassedFunction::place`].
+    fn place_in_result(&self, function: NodeId) -> Option<Path> {
+        if self.name(function) == "from" {
+            return self.place_after_from(function);
+        }
+        let names = self.project.full_names(self.place(function));
+        let makes_one = self.makes_a_value(&names);
+        makes_one.then(|| self.place_of_part(&names, 0, 1))
+    }
+
+    /// The place of the old value in the new one, if a macro wrote the `from` for it.
+    fn place_after_from(&self, node: NodeId) -> Option<Path> {
+        let (owner, field) = self.project.field_of_derived_from(self.place(node))?;
+        Some(self.matcher.fields.part_of(std::iter::once(&owner), &field))
+    }
+
+    /// See [`Site::places`].
+    fn places(&self, node: NodeId, count: usize) -> Vec<Path> {
         let fields = &self.matcher.fields;
         let name = self.name(node);
+        if matches!(name, "from" | "into") && count == 1 {
+            return self.place_after_from(node).into_iter().collect();
+        }
+        let names = self.project.full_names(self.place(node));
+        let is_call = matches!(self.file().tree.kind(node), Kind::Call { .. });
+        let is_it = is_call && self.makes_a_value(&names);
         let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
         if let Some((places, length)) = library::puts_side_by_side(name, count)
             && is_method
@@ -1308,11 +1347,7 @@ impl<'a> Sites<'a> {
         }
         let is_it = is_it || self.joins(node);
         let numbers = 0..if is_it { count } else { 0 };
-        let is_case = names.iter().any(|name| fields.is_case(name));
-        let places = numbers.map(|number| match is_case {
-            true => fields.part_of(names.iter(), &number.to_string()),
-            false => fields.in_tuple(number, count),
-        });
+        let places = numbers.map(|number| self.place_of_part(&names, number, count));
         places.collect()
     }
 
@@ -1405,6 +1440,24 @@ impl<'a> Sites<'a> {
         all
     }
 
+    /// Whether a method such as `map` surely is the one of a `Result` or an `Option`. Others can
+    /// have such a name too, as in `keys.map(1, name)`.
+    fn is_of_a_result(&self, node: NodeId) -> bool {
+        let Kind::MethodCall { receiver, args, .. } = self.file().tree.kind(node) else {
+            return false;
+        };
+        let name = self.name(node);
+        if library::of_result(name).is_none() || args.len() > library::most_inputs(name) {
+            return false;
+        }
+        // If it is in a variable, the method takes it, so nobody can read it later.
+        let has_a_name = matches!(
+            self.file().tree.kind(*receiver),
+            Kind::Path { .. } | Kind::Field { .. } | Kind::Index { .. }
+        );
+        !has_a_name
+    }
+
     /// The arguments that stay as they are, unless one of your own functions says that it
     /// changes them.
     fn kept(&self, node: NodeId, call: &Call, borrowed: &HashSet<usize>) -> Vec<usize> {
@@ -1418,8 +1471,7 @@ impl<'a> Sites<'a> {
         let mut kept = self.kept_by_a_method(node, &call.args, borrowed);
         // In `run(&mut db).map_err(|e| text(e))`, the `Result` can have something of `db` in it, but
         // the new error does not get into there.
-        let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
-        if is_method && library::of_result(self.name(node)).is_some() {
+        if self.is_of_a_result(node) {
             kept.push(0);
         }
         let changed: BTreeSet<usize> = call.changes.iter().map(|change| change.argument).collect();
@@ -1548,14 +1600,14 @@ impl<'a> Sites<'a> {
             return Vec::new();
         }
         let databases: Vec<&str> = library::databases().collect();
-        let is_lent = |number: usize| {
+        let is_a_connection = |number: usize| {
             let arg = args.get(number);
             arg.is_some_and(|&arg| self.may_be_lent(call, arg, &databases))
         };
-        if args.len() == 2 && library::runs_on(name) && is_lent(1) {
+        if args.len() == 2 && library::runs_on(name) && is_a_connection(1) {
             return vec![0, 1];
         }
-        if !library::runs_a_statement(name) || !is_lent(0) {
+        if !library::runs_a_statement(name) || !is_a_connection(0) {
             return Vec::new();
         }
         // `db.fetch_into(&mut list)` still changes the list.
@@ -1897,6 +1949,11 @@ impl<'a> Sites<'a> {
                 if let Some(does) = self.in_map(node) {
                     return Output::InMap(does);
                 }
+                if let Some(does) = library::of_an_item(name, args.len())
+                    && !self.is_own(node)
+                {
+                    return Output::InMap(does);
+                }
                 if self.gets_params(args) && !self.gives_back(node) {
                     return Output::Library(Effect::First);
                 }
@@ -1993,13 +2050,13 @@ impl<'a> Sites<'a> {
     /// Whether the function around some code asks for the key of something that it found, as in
     /// `found.key()`. What `map.get(name)` gives there cannot leave the function in most code.
     fn asks_for_a_key(&self, node: NodeId) -> bool {
-        let tree = &self.file().tree;
-        let is_function = |&id: &NodeId| matches!(tree.kind(id), Kind::Function { .. });
-        let function = tree.around(node).find(is_function);
-        let words = tree.tokens(tree.node(function.unwrap_or(node)).span);
-        words
-            .windows(2)
-            .any(|pair| tree.text(pair[0]) == "." && library::asks_for_the_key(tree.text(pair[1])))
+        *self.asks_for_a_key.get_or_init(|| {
+            let tree = &self.file().tree;
+            let words = tree.tokens(tree.node(tree.item_around(node)).span);
+            words.windows(2).any(|pair| {
+                tree.text(pair[0]) == "." && library::asks_for_the_key(tree.text(pair[1]))
+            })
+        })
     }
 
     /// Whether the last argument is a `params![id]` of a library for databases. The rows that
@@ -2042,9 +2099,11 @@ impl<'a> Sites<'a> {
             let is_one = |ty: &Type| matches!(ty.name.as_str(), LIST | "Vec" | "std::vec::Vec");
             ty.is_some_and(|ty| ty.with_target().any(is_one))
         };
+        let mut can_fail = false;
         let number = match tree.kind(node) {
             Kind::MethodCall { receiver, args, .. } => {
                 let name = self.name(node);
+                can_fail = library::can_leave_the_old(name);
                 let first = args.first().copied();
                 let lends = first.is_some_and(|arg| is_lent_to_write(self.file(), arg));
                 let number = library::writes_over(name, args.len(), lends);
@@ -2055,12 +2114,40 @@ impl<'a> Sites<'a> {
             }
             Kind::Call { callee, args } if args.len() == 1 => {
                 let names = names.globals(*callee);
+                can_fail = names.iter().any(|name| library::can_leave_the_old(name));
                 let is_this = names.iter().all(|name| library::fills_with_random(name));
                 (is_this && !names.is_empty()).then_some(0)
             }
             _ => None,
         };
-        number.filter(|_| !self.is_own(node) && self.own_functions(node).is_empty())
+        let number = number.filter(|_| !self.is_own(node) && self.own_functions(node).is_empty());
+        number.filter(|_| !can_fail || self.stops_without(node))
+    }
+
+    /// Whether nothing after a call runs if it fails, as in `file.read_exact(&mut key).await?` or
+    /// `fill(&mut key).unwrap()`.
+    fn stops_without(&self, call: NodeId) -> bool {
+        let tree = &self.file().tree;
+        let mut before = call;
+        for node in tree.around(call) {
+            match tree.kind(node) {
+                Kind::OrReturn { .. } => return true,
+                Kind::Await { .. } => {}
+                Kind::MethodCall { receiver, .. } if *receiver == before => {
+                    match library::of_result(self.name(node)) {
+                        Some(OfResult::Data) => {
+                            return matches!(self.name(node), "expect" | "unwrap");
+                        }
+                        // It is still an error, only with another text.
+                        Some(OfResult::AddsError | OfResult::OtherError | OfResult::SeesError) => {}
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
+            before = node;
+        }
+        false
     }
 
     /// Whether nothing of the first argument is left where it was, as after

@@ -5,7 +5,7 @@
 
 use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
-use crate::{Kind, Literal, NodeId, Tree, std_io};
+use crate::{Kind, Literal, NodeId, Tree, library, std_io};
 
 /// Anything that a `for` can go through, as `list.iter()` gives. It holds the type of one item.
 pub const ITERATOR: &str = "Iterator";
@@ -137,6 +137,28 @@ pub fn is_wrapper(ty: &Type) -> bool {
     ty.is_one_of(WRAPPERS) && !ty.name.starts_with("std::")
 }
 
+/// Whether a name of the standard library stands for another type, as `std::ffi::c_int` does for
+/// an `i32`.
+pub fn is_alias(name: &str) -> bool {
+    let last = name.rsplit("::").next().unwrap_or(name);
+    name.starts_with("std::")
+        && (last.starts_with(char::is_lowercase)
+            || last.starts_with("NonZero")
+            || matches!(last, "RawFd" | "RawHandle" | "RawSocket")
+            || last.ends_with("Result"))
+}
+
+/// Whether two names of the standard library are one type in two modules, such as
+/// `std::ffi::OsStr` and `std::ffi::os_str::OsStr`.
+pub fn is_same_elsewhere(one: &str, other: &str) -> bool {
+    let (Some((outer, one)), Some((inner, other))) =
+        (one.rsplit_once("::"), other.rsplit_once("::"))
+    else {
+        return false;
+    };
+    one == other && (inner.starts_with(outer) || outer.starts_with(inner))
+}
+
 /// Whether `name(..)` makes a type of a library with this full name, as in `Json(user)`.
 pub fn is_made_by_its_name(name: &str) -> bool {
     let Some((module, last)) = name.rsplit_once("::") else {
@@ -149,9 +171,11 @@ pub fn is_made_by_its_name(name: &str) -> bool {
         "libc" | "ntapi" | "winapi" | "windows" | "windows_sys"
     ) || package.ends_with("_sys")
         || module.split("::").any(|part| matches!(part, "ffi" | "sys"));
+    // `either::Left` is a case of `Either`.
     let is_type = last.starts_with(char::is_uppercase)
         && last.contains(char::is_lowercase)
-        && !last.contains('_');
+        && !last.contains('_')
+        && !matches!(last, "Left" | "Right");
     // `Value::Text(x)` is a case of an enum.
     let around = module.rsplit("::").next().unwrap_or(module);
     is_type && !is_of_c && !around.starts_with(char::is_uppercase)
@@ -240,7 +264,11 @@ pub fn error_of(ty: &Type) -> Option<Type> {
     match ty.name.as_str() {
         "std::fmt::Result" => return Some(Type::plain("std::fmt::Error")),
         "std::io::Result" => return Some(Type::plain(std_io::ERROR)),
-        _ => {}
+        name => {
+            if let Some(error) = library::error_of_result(name) {
+                return Some(Type::plain(error));
+            }
+        }
     }
     let error = ty.args.get(1).filter(|_| ty.is_one_of(&["Result"]));
     error

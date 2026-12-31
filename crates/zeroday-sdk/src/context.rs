@@ -91,7 +91,8 @@ impl<'a> ProjectCx<'a> {
         self.files().flat_map(FileCx::functions).collect()
     }
 
-    /// Like [`FileCx::types`], in every file.
+    /// Like [`FileCx::types`], in every file. For a type from an own macro, only
+    /// [`Code::full_names`] has the real names of the type and its fields.
     pub fn types(self) -> Vec<Code<'a>> {
         self.files().flat_map(FileCx::types).collect()
     }
@@ -540,7 +541,11 @@ impl<'a> FileCx<'a> {
     ///
     /// For one that an own macro makes, ask for the [`Code::full_names`] of the type and of its
     /// [`Code::parts`], and not for the name. After `config!(Mail { password: String })`, the
-    /// `$name` in the macro is `crate::Mail`, and its `$field` is `crate::Mail::password`.
+    /// `$name` in the macro is `crate::Mail`, and its `$field` is `crate::Mail::password`. If the
+    /// macro has several fields, [`Code::macro_versions`] says which type belongs to which name.
+    ///
+    /// If the whole type is in the call, as in `make! { struct User { .. } }`, this gives that one,
+    /// and not also the one in the macro.
     ///
     /// ```
     /// use zeroday_sdk::{Code, ProjectCx};
