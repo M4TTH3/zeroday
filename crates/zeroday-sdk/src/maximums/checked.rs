@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use zeroday_ast::Kind;
 
+use super::between::{KnownNumbers, is_choice};
 use super::bounds::{Bound, bounds};
 use super::changes::Changes;
 use super::checks::{Check, Region, checks, checks_in_condition, limited_if};
@@ -12,7 +13,6 @@ use super::given::{given_by, sides_of};
 use super::helpers::{CheckHelpers, Limited};
 use super::names::Name;
 use super::others::Known;
-use super::spans::{Spans, is_choice};
 use super::values::{is_never_negative, is_signed, is_value};
 use crate::Code;
 use crate::comparison::{Harmful, Harmless, Step, steps_to};
@@ -64,7 +64,9 @@ impl<'a> Checked<'a> {
         let checks: Vec<Check> = checks.chain(small).take(MAX_CHECKS).collect();
         let mut not_negative: HashMap<Name, Vec<NotNegative>> = HashMap::new();
         // A maximum of a number itself does not say that it is not less than zero.
-        let is_about_more = |limited: &Limited| !limited.end.is_most() || !is_value(limited.number);
+        let is_about_more = |limited: &Limited| {
+            !limited.end.is_most() || limited.is_positive || !is_value(limited.number)
+        };
         let limits = checks.iter().filter(|check| is_about_more(&check.limited));
         for check in limits {
             let limited = &check.limited;
@@ -112,14 +114,7 @@ impl<'a> Checked<'a> {
         result.is_some_and(|result| result.inside().any(|part| part.text() == "bool"))
     }
 
-    /// Whether a number can be less than zero in some code, as far as we know. `-1 as usize` is
-    /// huge.
-    pub fn can_be_negative(&self, known: &Known<'a>, at: Code<'a>) -> bool {
-        // For `count as i32`, it does not help that the count is not less than zero.
-        let is_other = known.cast_to.is_some();
-        known.is_signed && (is_other || !self.is_not_negative(&known.name, at))
-    }
-
+    /// Whether a check says that a number is not less than zero in some code. `-1 as usize` is huge.
     pub fn is_not_negative(&self, name: &Name<'a>, at: Code<'a>) -> bool {
         self.is_not_negative_in(name, at, Region::end_of(at))
     }
@@ -145,13 +140,17 @@ impl<'a> Checked<'a> {
     }
 
     /// Everything that the function makes sure of.
-    pub fn bounds(&self, changes: &Changes<'a>, spans: &mut Spans<'a>) -> Vec<Bound<'a>> {
+    pub fn bounds(
+        &self,
+        changes: &Changes<'a>,
+        known_numbers: &mut KnownNumbers<'a>,
+    ) -> Vec<Bound<'a>> {
         // Most functions have none, and then nobody has to know what changes.
         let has_checks = !self.checks.is_empty() || !self.from_callers.is_empty();
-        if !has_checks && self.given.is_empty() && !spans.has_sources(self) {
+        if !has_checks && self.given.is_empty() && !known_numbers.has_sources(self) {
             return Vec::new();
         }
-        bounds(self, changes.changed_in(self.function), spans)
+        bounds(self, changes.changed_in(self.function), known_numbers)
     }
 }
 

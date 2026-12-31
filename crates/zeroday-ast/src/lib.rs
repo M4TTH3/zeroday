@@ -71,7 +71,7 @@ pub use condition::{Ask, BuildCondition, Choice, ConditionId};
 pub use docs::is_docs;
 pub use ends::{ExitKind, ends, fits_end, macro_name};
 pub use format::{FormatPart, holes, shown_by_text};
-pub use futures::{Listed, Waits, listed, waits};
+pub use futures::{Listed, Waits, is_task, listed, waits};
 pub use hidden::Hidden;
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};

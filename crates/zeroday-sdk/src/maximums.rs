@@ -3,6 +3,7 @@
 
 mod arms;
 mod asked;
+mod between;
 mod bounds;
 mod changes;
 mod checked;
@@ -22,7 +23,6 @@ mod same;
 mod signs;
 mod sizes;
 mod smaller;
-mod spans;
 mod texts;
 mod unsure;
 mod uses;
@@ -38,7 +38,7 @@ use bounds::Bound;
 pub(crate) use changes::{Changes, Effect, changes_of};
 use far::End;
 pub(crate) use lengths::Length;
-use lists::{has_item, list_behind};
+use lists::{KeptName, Length as ListLength};
 pub(crate) use names::{Name, Owner, list_of_length, start};
 use signs::Reads;
 use texts::has_small_items;
@@ -61,6 +61,8 @@ struct Shared<'a> {
     compared_with: Vec<Code<'a>>,
     uses: Vec<Code<'a>>,
     lists: Vec<Code<'a>>,
+    /// The length of each list that has an item with this index.
+    fits_in: Vec<KeptName>,
     says: Said,
 }
 
@@ -86,6 +88,7 @@ pub(crate) struct FoundNumber {
     compared_with: Vec<Place>,
     uses: Vec<Place>,
     lists: Vec<Place>,
+    fits_in: Vec<KeptName>,
     says: Said,
 }
 
@@ -112,6 +115,7 @@ impl FoundNumber {
             compared_with: places(&bound.by),
             uses: places(&bound.uses),
             lists: places(&bound.lists),
+            fits_in: bound.fits_in.clone(),
             says: Said::of(bound, &others.of(&bound.by)),
         }
     }
@@ -161,6 +165,7 @@ impl<'a> Shared<'a> {
             compared_with: codes(&found.compared_with),
             uses: codes(&found.uses),
             lists: codes(&found.lists),
+            fits_in: found.fits_in.clone(),
             says: found.says,
         }
     }
@@ -253,6 +258,8 @@ impl<'a> Maximum<'a> {
     /// two, and for the `i` in `for (i, row) in rows.iter().enumerate()`.
     ///
     /// It does not think of an empty list, so after `i.min(rows.len() - 1)` it says yes too.
+    /// After `if i + 1 < rows.len()`, it says no, because `i + 1` is zero for the largest `i`. With
+    /// `i < rows.len() - 1`, it says yes.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Kind, ProjectCx};
@@ -271,17 +278,8 @@ impl<'a> Maximum<'a> {
     /// }
     /// ```
     pub fn fits_in(&self, list: Code<'a>) -> bool {
-        let Shared { check, says, .. } = self.0;
-        match self.0.compared_with.is_empty() {
-            true => {
-                let of = list_behind(check).filter(|_| self.is_less());
-                of.is_some_and(|of| of.is_same_variable(list))
-            }
-            false => {
-                let mut by = self.by().iter();
-                by.any(|&by| has_item(list, by, says.is_strict, check))
-            }
-        }
+        ListLength::of(list, &[".len()"], list)
+            .is_some_and(|name| self.0.fits_in.contains(&KeptName::of(&name.real_name)))
     }
 
     /// Whether the maximum is written in the code, such as `100`, `MAX` or `2 * MAX`. If not, it
@@ -583,5 +581,5 @@ fn without_doubles(mut codes: Vec<Code<'_>>) -> Vec<Code<'_>> {
 
 fn find_all<'a>(cx: &ProjectCx<'a>) -> Vec<Bound<'a>> {
     let changes = Changes::default();
-    spans::all_bounds(promises::checked(cx, &changes), &changes)
+    between::all_bounds(promises::checked(cx, &changes), &changes)
 }

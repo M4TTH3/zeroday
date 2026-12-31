@@ -10,14 +10,16 @@ mod value;
 use std::collections::HashSet;
 
 use value::Value;
-use zeroday_ast::ExitKind;
+use zeroday_ast::{ExitKind, ends};
 
 use crate::sources::Question;
 use crate::{Code, Kind};
 
-/// So that strange code does not take forever. After that, nobody looks at the error, as far as we
-/// know.
+/// So that strange code does not take forever. After that, we only know what we found until then.
 const MAX_STEPS: usize = 1_000;
+
+/// In how many methods that call each other on `self` we look for an error. With more, there can be one.
+const MAX_METHODS: usize = 50;
 
 /// What happens to the future and the error of a call.
 #[derive(Default)]
@@ -39,6 +41,9 @@ pub(crate) struct Spot<'a> {
     /// Whether the call always runs right before it, because it is a part of this code. If not, there
     /// can be a way around the call.
     pub is_direct: bool,
+    /// The `other` after `call.or(other)` or `call.or_else(|_| other)`. If the call failed, that one
+    /// can still give an `Ok`.
+    pub or: Option<Code<'a>>,
 }
 
 /// Where a call runs.
@@ -84,15 +89,142 @@ impl<'a> Code<'a> {
     /// Where this call runs and where somebody looks at its error. With `none_is_error`, a `None` is
     /// one as well.
     pub(crate) fn error_end(self, none_is_error: bool) -> ErrorEnd<'a> {
+        ErrorEnd::of(Value::of(self, none_is_error), none_is_error)
+    }
+
+    /// The same for an `async` block or the closure in `spawn_blocking(|| ..)`, which are like a
+    /// function without a name. `is_done` finds the calls in there.
+    pub(crate) fn error_end_of_block(self, is_done: impl Fn(Code<'a>) -> bool) -> ErrorEnd<'a> {
+        ErrorEnd::of(Value::of_block(self, is_done), true)
+    }
+
+    /// Whether the error of some code can be in this value of a block, or picks it, as in
+    /// `match check() { Ok(_) => 200, Err(_) => 403 }`. After a `check()?`, it cannot.
+    fn can_depend_on(self, block: Code<'a>, is_it: impl Fn(Code<'a>) -> bool) -> bool {
+        let has_one = |part: Code<'a>| {
+            let is_open = |code: Code<'a>| {
+                let mut around = code.around().take_while(|&around| part.contains(around));
+                !around.any(|around| matches!(around.kind(), Kind::OrReturn { .. }))
+            };
+            part.inside().any(|code| is_it(code) && is_open(code))
+        };
+        let around = self.around().take_while(|&around| around != block);
+        let mut tests = around.filter_map(|around| match *around.kind() {
+            Kind::If { condition, .. } => Some(around.at(condition)),
+            Kind::Match { on, .. } => Some(around.at(on)),
+            _ => None,
+        });
+        has_one(self) || tests.any(has_one)
+    }
+
+    /// Whether every way to this goes through some other code in the same function. For code in a
+    /// closure, that can also be before the closure.
+    pub(crate) fn is_always_behind(self, other: Code<'a>) -> bool {
+        let tree = &self.source().tree;
+        let mut orders = self.orders_around();
+        orders.any(|(order, _, node)| order.is_always_behind(tree, node, other.place.node))
+    }
+
+    /// Whether a function of the project can stop with a `panic!` or `assert!` when this calls it.
+    pub(crate) fn can_panic(self) -> bool {
+        let functions = self.possible_bodies().unwrap_or_default();
+        functions.into_iter().any(Code::has_panic)
+    }
+
+    /// The same for the function itself.
+    pub(crate) fn has_panic(self) -> bool {
+        let is_panic = |exit: &crate::Exit| exit.kind == ExitKind::Panic;
+        let find = || self.exits_without(|_| false).iter().any(is_panic);
+        self.sources().answer(self.place, Question::CanPanic, find)
+    }
+
+    /// Whether a function of the project that this calls makes an error itself, with an `Err(..)`, a
+    /// `bail!` or the like. That can also be in a method that it calls on `self`. One that only has a
+    /// `?` passes on the error of something else.
+    pub(crate) fn can_make_error(self) -> bool {
+        let is_error = |code: Code| {
+            code.is_for_good() == Some(false)
+                || matches!(code.name(), "ok_or" | "ok_or_else")
+                || ends(code.project(), code.place).is_some_and(|(kind, _)| kind == ExitKind::Error)
+        };
+        let bodies = |code: Code<'a>| code.possible_bodies().unwrap_or_default();
+        let is_on_self = |code: &Code<'a>| code.receiver().is_some_and(|on| on.text() == "self");
+        let find = |function: Code<'a>| {
+            let mut known = HashSet::new();
+            let mut todo = vec![function];
+            while let Some(function) = todo.pop() {
+                if !known.insert(function.place) {
+                    continue;
+                }
+                if known.len() > MAX_METHODS || function.inside().any(is_error) {
+                    return true;
+                }
+                todo.extend(function.inside().filter(is_on_self).flat_map(bodies));
+            }
+            false
+        };
+        bodies(self).into_iter().any(|function| {
+            let sources = function.sources();
+            sources.answer(function.place, Question::MakesError, || find(function))
+        })
+    }
+
+    /// Whether this is a closure such as `|e| exit(1)` or the name of such a function, which never
+    /// gives anything.
+    pub(crate) fn never_comes_back(self) -> bool {
+        let is_panic = |exit: &crate::Exit| exit.kind == ExitKind::Panic;
+        let functions = match self.kind() {
+            Kind::Closure { .. } => vec![self],
+            Kind::Path { .. } => self.sure_targets(),
+            _ => Vec::new(),
+        };
+        let never_ends = |function: &Code<'a>| {
+            let only_panics = || function.exits_without(|_| false).iter().all(is_panic);
+            function.result().is_some_and(|ty| ty.text() == "!")
+                || function.body().is_some() && only_panics()
+        };
+        !functions.is_empty() && functions.iter().all(never_ends)
+    }
+
+    /// Whether this is an `Err(..)`, or a call of a function such as
+    /// `fn deny() -> Result<(), E> { Err(E) }`. The same for the name of one, and for a closure.
+    pub(crate) fn always_fails(self) -> bool {
+        let is_error = |exit: &crate::Exit| exit.kind == ExitKind::Error;
+        let only_fails = |exits: &[crate::Exit]| !exits.is_empty() && exits.iter().all(is_error);
+        let calls_one = |code: Code<'a>| {
+            let functions = code.sure_targets();
+            let fails = |function: &Code<'a>| only_fails(&function.exits_without(|_| false));
+            !functions.is_empty() && functions.iter().all(fails)
+        };
+        if let Kind::Closure { .. } = self.kind() {
+            let mut exits = self.exits_without(|_| false);
+            exits.retain(|exit| !exit.value().is_some_and(calls_one));
+            return exits.iter().all(is_error);
+        }
+        let is_err = |value: &Code| value.is_for_good() == Some(false);
+        self.last_values().iter().all(is_err) || calls_one(self)
+    }
+
+    /// Whether nothing is in a block.
+    fn is_empty_block(self) -> bool {
+        match self.kind() {
+            Kind::Block { body, value, .. } => body.is_empty() && value.is_none(),
+            Kind::List { items } => items.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+impl<'a> ErrorEnd<'a> {
+    fn of(start: Value<'a>, none_is_error: bool) -> Self {
         let mut end = ErrorEnd::default();
         // For a call where nobody knows the type.
         let mut without_error = Vec::new();
         let mut is_asked = false;
         let mut known = HashSet::new();
-        let mut todo = vec![Value::of(self)];
+        let mut todo = vec![start];
         while let Some(mut value) = todo.pop() {
             if known.len() + todo.len() > MAX_STEPS {
-                end.seen.clear();
                 end.is_lost = true;
                 return end;
             }
@@ -136,44 +268,6 @@ impl<'a> Code<'a> {
         }
         end
     }
-
-    /// Whether every way to this goes through some other code in the same function. For code in a
-    /// closure, that can also be before the closure.
-    pub(crate) fn is_always_behind(self, other: Code<'a>) -> bool {
-        let tree = &self.source().tree;
-        let mut orders = self.orders_around();
-        orders.any(|(order, _, node)| order.is_always_behind(tree, node, other.place.node))
-    }
-
-    /// Whether a function of the project can stop with a `panic!` or `assert!` when this calls it.
-    pub(crate) fn can_panic(self) -> bool {
-        let functions = self.possible_bodies().unwrap_or_default();
-        functions.into_iter().any(Code::has_panic)
-    }
-
-    /// The same for the function itself.
-    pub(crate) fn has_panic(self) -> bool {
-        let is_panic = |exit: &crate::Exit| exit.kind == ExitKind::Panic;
-        let find = || self.exits_without(|_| false).iter().any(is_panic);
-        self.sources().answer(self.place, Question::CanPanic, find)
-    }
-
-    /// Whether this is a closure such as `|e| exit(1)`, which never gives anything.
-    fn never_comes_back(self) -> bool {
-        let Kind::Closure { body, .. } = *self.kind() else {
-            return false;
-        };
-        self.at(body).always_leaves()
-    }
-
-    /// Whether nothing is in a block.
-    fn is_empty_block(self) -> bool {
-        match self.kind() {
-            Kind::Block { body, value, .. } => body.is_empty() && value.is_none(),
-            Kind::List { items } => items.is_empty(),
-            _ => false,
-        }
-    }
 }
 
 impl<'a> Spot<'a> {
@@ -191,17 +285,10 @@ impl<'a> Spot<'a> {
     }
 
     /// Whether something else runs before this looks at the call, as the `go()` in
-    /// `save(check(), go())`.
+    /// `save(check(), go())` and `(check(), go())`.
     fn runs_between(&self, call: Code<'a>) -> bool {
         let end = call.span().end;
-        let mut around = call.around().take_while(|code| self.code.contains(*code));
-        around.any(|code| {
-            let later = code
-                .args()
-                .into_iter()
-                .filter(|arg| arg.span().start >= end);
-            let mut inside = later.flat_map(Code::inside);
-            inside.any(Code::is_call)
-        })
+        let mut inside = self.code.inside();
+        inside.any(|code| code.is_call() && code.span().start >= end)
     }
 }

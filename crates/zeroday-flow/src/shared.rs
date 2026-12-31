@@ -8,6 +8,9 @@ use zeroday_ast::{File, Kind, NodeId, Place, Project, Span, Tree, Type};
 
 use crate::library;
 
+/// How many types can be in each other. Real code has a few.
+const MAX_TYPES: usize = 20;
+
 /// What the project's own code can change without saying so.
 #[derive(Debug, Default)]
 pub struct SharedTypes {
@@ -474,17 +477,32 @@ fn has_reference(tree: &Tree, words: &[Span]) -> bool {
     })
 }
 
-/// Whether only one value can have what is in a field, such as a `String`. The others with it
-/// have a copy.
-pub fn is_unshared(project: &Project, file: &File, field: NodeId) -> bool {
-    let tree = &file.tree;
-    let mut inside = tree.inside(field).filter_map(|id| match tree.kind(id) {
-        Kind::NamedType { .. } => Some(file.names.globals(id)),
-        _ => None,
-    });
-    let is_one = |name: &String| !project.is_own(name) && is_plain(project, name);
-    !has_reference(tree, tree.tokens(tree.node(field).span))
-        && inside.all(|names| !names.is_empty() && names.iter().all(is_one))
+/// Whether only one value can have what is in a field, such as a `String`, or a `Row` that has one.
+/// The others with it have a copy.
+pub fn is_unshared(project: &Project, field: Place) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![field];
+    while let Some(at) = todo.pop() {
+        let file = project.file(at.file);
+        let tree = &file.tree;
+        if !seen.insert(at) {
+            continue;
+        }
+        if seen.len() > MAX_TYPES || has_reference(tree, tree.tokens(tree.node(at.node).span)) {
+            return false;
+        }
+        for id in tree.inside(at.node) {
+            if !matches!(tree.kind(id), Kind::NamedType { .. }) {
+                continue;
+            }
+            let names = file.names.globals(id);
+            if names.is_empty() || !names.iter().all(|name| is_plain(project, name)) {
+                return false;
+            }
+            todo.extend(names.iter().flat_map(|name| project.defined(name)));
+        }
+    }
+    true
 }
 
 /// Whether we know what is in a type. It is one of the project, or one that only has what is

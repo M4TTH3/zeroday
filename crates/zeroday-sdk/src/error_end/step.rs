@@ -2,7 +2,7 @@
 
 use zeroday_ast::{Gives, NodeId, Waits, waits};
 
-use super::value::{Around, Inside, Value};
+use super::value::{Around, Inside, Value, Way};
 use super::{End, Next};
 use crate::{Code, Kind};
 
@@ -32,18 +32,21 @@ impl<'a> Value<'a> {
                 let is_new = self.ran.is_some_and(|run| run.how == super::How::Here);
                 if self.is_waiting || is_new {
                     value.runs(parent);
+                    // An `async fn start()` can give a task, and somebody has to wait for that too.
+                    let ty = parent.type_of();
+                    value.is_waiting = ty.is_some_and(|ty| Way::of(&ty).is_task);
                 }
                 value.at(parent)
             }
             Kind::OrReturn { .. } => value.taken_out(parent, self.code),
-            Kind::MethodCall { receiver, .. } if is_it(receiver) => return value.by_method(parent),
+            Kind::MethodCall { receiver, .. } if is_it(receiver) => {
+                let closure = value.in_closure_after_a_yes(parent);
+                return value.by_method(parent).into_iter().chain(closure).collect();
+            }
             Kind::Call { .. } | Kind::MethodCall { .. } => return value.by_call(parent),
             Kind::Macro { .. } => return value.by_macro(parent),
             Kind::Block { value: last, .. } => match last.is_some_and(is_it) {
-                true => match parent.parent().filter(is_root) {
-                    Some(root) => value.comes_out(root),
-                    None => value.at(parent),
-                },
+                true => value.at(parent),
                 false => self.ends(End::Unused),
             },
             Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. } => {
@@ -74,18 +77,28 @@ impl<'a> Value<'a> {
             }
             Kind::Index { index, .. } => value.item(parent, parent.at(index).number()),
             Kind::Field { .. } => value.item(parent, parent.name().parse().ok()),
-            Kind::Unary { .. } => value.at(parent),
+            Kind::Unary { op, .. } => {
+                value.good_if = self.good_if.map(|is| is != (parent.text_of(op) == "!"));
+                value.at(parent)
+            }
             Kind::Binary { op, .. } => {
-                if matches!(parent.text_of(op), "&&" | "||") {
+                let op = parent.text_of(op);
+                if matches!(op, "&&" | "||") {
                     value.asked = self.asked.or_else(|| self.outside(self.code));
                     value.is_direct = false;
                 }
+                // Only a yes of an `&&` and a no of an `||` say something about both sides.
+                value.good_if = self.good_if.filter(|&is| match op {
+                    "&&" | "&" => is,
+                    "||" | "|" => !is,
+                    _ => true,
+                });
                 value.at(parent)
             }
             // This is the only thing that a caller can wait for.
             Kind::Return { .. } => value.comes_out(parent),
-            _ if self.is_waiting => self.ends(End::Lost),
-            _ => self.ends(End::Given(self.code)),
+            // It is in a struct, or a `break` gives it to somebody. We do not follow that.
+            _ => self.ends(End::Lost),
         };
         vec![next]
     }
@@ -95,6 +108,8 @@ impl<'a> Value<'a> {
         let is_for_nothing = matches!(*by.kind(), Kind::If { then, otherwise: None, .. }
             if by.at(then).is_empty_block());
         match is_for_nothing {
+            // As in `if task.is_finished()`.
+            _ if self.is_waiting => self.ends(End::Gone),
             true => self.ends(End::Gone),
             // Only a `bool` can be here, so there was no error to begin with.
             false if !self.has_error() => self.ends(End::Given(self.code)),
@@ -108,12 +123,19 @@ impl<'a> Value<'a> {
             .filter(|test| test.library_macro() == Some("matches"));
         let is_empty = |arm: Code<'a>| arm.body().is_some_and(Code::is_empty_block);
         let is_for_nothing = test.is_none() && arms.iter().all(|&arm| is_empty(by.at(arm)));
+        let is_asked = |next: &Next| matches!(next, Next::Ends(_, End::Asked(_)));
         let mut found = Vec::new();
+        // After a `_ if x.is_old() => ..`, the other arms do not run for every answer.
+        let mut is_for_all = true;
         for &arm in arms {
             let arm = by.at(arm);
-            let taken = self.taken_by(arm.pattern(), arm).into_iter();
-            found.extend(taken.map(|next| match (next, test) {
-                (Next::Ends(_, End::Asked(_)), Some(test)) => self.as_error(test),
+            let mut taken = self.taken_by(arm.pattern(), arm);
+            let has_asked = taken.iter().chain(&found).any(is_asked);
+            let leaves = arm.body().is_some_and(Code::always_leaves);
+            is_for_all &= taken.is_empty() || has_asked || leaves;
+            taken.retain(|next| is_for_all || !is_asked(next));
+            found.extend(taken.into_iter().map(|next| match (next, test) {
+                (Next::Ends(_, End::Asked(_)), Some(test)) => self.fits_to(arm.pattern(), test),
                 (Next::Ends(_, End::Asked(_) | End::Given(_)), None) if is_for_nothing => {
                     self.ends(End::Gone)
                 }
@@ -125,7 +147,9 @@ impl<'a> Value<'a> {
 
     /// For `if let Ok(x) = value`, and for the branch `x = value => ..` of a `select!`.
     fn by_let_condition(mut self, by: Code<'a>, pattern: Code<'a>) -> Vec<Next<'a>> {
-        if self.is_waiting {
+        let branch = by.around().find(|by| matches!(by.kind(), Kind::If { .. }));
+        let select = branch.and_then(Code::parent).filter(|by| by.is_select());
+        if self.is_waiting && select.is_some() {
             // Another branch can be faster.
             self.is_sure = false;
             self.runs(self.code);
@@ -133,8 +157,12 @@ impl<'a> Value<'a> {
         if !self.one_by_one(by) {
             return vec![self.ends(End::Lost)];
         }
-        let found = self.taken_by(pattern, by).into_iter();
-        let found = found.map(|next| match next {
+        let mut found = self.taken_by(pattern, by);
+        if found.is_empty() {
+            // As `if let Err(_) = timeout(limit, value).await`, which is about something else.
+            found.push(self.ends(End::Gone));
+        }
+        let found = found.into_iter().map(|next| match next {
             // The `if` around it can still do nothing with that.
             Next::Ends(_, End::Asked(_)) => self.as_error(by),
             next => next,
@@ -154,6 +182,17 @@ impl<'a> Value<'a> {
             again: None,
         });
         self.taken_by(pattern, by)
+    }
+
+    /// For `matches!(value, Err(_))`.
+    fn fits_to(&self, pattern: Code<'a>, code: Code<'a>) -> Next<'a> {
+        let mut value = self.clone();
+        let is_for_good = pattern.is_for_good();
+        value.good_if = self
+            .good_if
+            .zip(is_for_good)
+            .map(|(one, other)| one == other);
+        value.as_error(code)
     }
 
     /// A question about the error, such as `value.is_err()`.
@@ -181,15 +220,43 @@ impl<'a> Value<'a> {
                 Some(_) => self.ends(End::Gone),
                 None => self.ends(End::Lost),
             },
+            // As in `struct Job(JoinHandle<()>)`.
+            _ if self.is_waiting => self.at(code),
             _ => self.ends(End::Given(self.code)),
         }
     }
 
-    /// Something gets the future, and nobody knows what that does with it.
+    /// Something gets the future or the task, and nobody knows what that does with it.
     pub fn given_to(mut self, call: Code<'a>) -> Next<'a> {
+        if self.is_task() {
+            // The `?` in `save(task.id()).await?` can be about anything.
+            self.can_fail = Some(true);
+        }
         self.given = self.outside(call);
         self.is_sure = false;
         self.at(call)
+    }
+
+    /// The closure in `value.and_then(|x| ..)` only runs after a yes, so its input is as good as a
+    /// question.
+    fn in_closure_after_a_yes(&self, call: Code<'a>) -> Option<Next<'a>> {
+        let is_it = match call.name() {
+            "and_then" => true,
+            "inspect" | "is_ok_and" | "is_some_and" | "map" | "map_or" | "map_or_else" => {
+                !self.is_waiting
+            }
+            _ => false,
+        };
+        let is_yes = self.around.is_empty() && self.good_if == Some(true);
+        let closure = call.args().last().copied();
+        let closure = closure.filter(|_| is_it && is_yes && !call.is_own_method())?;
+        let input = closure.params().first()?.pattern();
+        let mut value = self.clone();
+        value.is_direct = false;
+        if value.is_waiting {
+            value.runs(input);
+        }
+        Some(value.ends(End::Asked(input)))
     }
 
     fn by_method(self, call: Code<'a>) -> Vec<Next<'a>> {
@@ -205,6 +272,9 @@ impl<'a> Value<'a> {
                     Some(Gives::Inside | Gives::InsideOr | Gives::OtherError)
                 ));
         let mut value = self;
+        if matches!(name, "err" | "is_err" | "is_none") {
+            value.good_if = value.good_if.map(|is| !is);
+        }
         match value.around.last() {
             Some(Around::Item(_)) if is_of_result => _ = value.around.pop(),
             Some(Around::Item(_)) => return value.by_list(call),
@@ -221,7 +291,11 @@ impl<'a> Value<'a> {
                 return value.in_closure(call, false);
             }
             "flatten" if is_in_other => value.taken_out(call, call),
-            "or" if call.arg(0).and_then(Code::is_for_good) == Some(true) => value.ends(End::Gone),
+            "or" | "or_else" if forgets_error(call) => {
+                // With a third one, we do not look at the second one.
+                value.or = value.or.map_or(call.arg(0), |_| Some(call));
+                value.at(call)
+            }
             // The code after it only runs if there was one.
             "expect_err" | "unwrap_err" => value.ends(End::Gone),
             "then" if !value.is_waiting => value.by_condition(call),
@@ -243,10 +317,12 @@ impl<'a> Value<'a> {
                 self.taken_out(call, call)
             }
             // In `timed.unwrap_or(Err(e))`, both errors are in one `Result`.
-            Some(Gives::InsideOr) if is_in_other => match args.first().is_some_and(is_error) {
-                true => self.taken_out(call, call),
-                false => self.ends(End::Gone),
-            },
+            Some(Gives::InsideOr) if is_in_other => {
+                match args.first().is_some_and(|arg| arg.always_fails()) {
+                    true => self.taken_out(call, call),
+                    false => self.ends(End::Gone),
+                }
+            }
             _ => self.as_error(call),
         }
     }
@@ -261,6 +337,9 @@ impl<'a> Value<'a> {
             Waits::Each | Waits::AllGood => !is_method,
             Waits::Limited | Waits::InTask | Waits::Here => true,
         };
+        // `thread.join()` waits for nothing else.
+        let is_alone = waits == Waits::Each && is_method && call.args().is_empty();
+        let waits = if is_alone { Waits::Here } else { waits };
         (self.is_waiting || self.can_fail.is_none() && is_clear).then_some(waits)
     }
 
@@ -287,6 +366,7 @@ impl<'a> Value<'a> {
                     how: super::How::Elsewhere,
                     ..run
                 });
+                self.is_waiting = true;
                 self.in_other();
                 found.extend(self.in_tasks(call));
             }
@@ -327,7 +407,10 @@ impl<'a> Value<'a> {
     /// Something gets the value as an input.
     fn by_call(self, call: Code<'a>) -> Vec<Next<'a>> {
         let args = call.args();
-        if call.name() == "drop" && args.len() == 1 {
+        // Nobody asks the `b` in `a.or(b)` if there is an `a`.
+        let is_spare = call.name() == "or" || call.gives() == Some(Gives::InsideOr);
+        let is_spare = is_spare && self.has_error() && !call.is_own_method();
+        if is_spare || call.name() == "drop" && args.len() == 1 {
             return vec![self.ends(End::Gone)];
         }
         if let Some(waits) = self.waits(call) {
@@ -416,12 +499,21 @@ fn is_root(code: &Code) -> bool {
     )
 }
 
-/// Whether this is an `Err(..)`, or a closure that always gives one.
-fn is_error(code: &Code) -> bool {
-    let value = code.body().unwrap_or(*code);
-    let values = value.last_values();
-    let is_error = |value: Code| value.is_for_good() == Some(false);
-    values.into_iter().all(is_error)
+/// Whether nobody looks at the error in `value.or(other())` or `value.or_else(|_| other())`. A closure
+/// or a function that gets it can do that, unless it always gives an `Ok`.
+fn forgets_error(call: Code) -> bool {
+    let Some(other) = call.arg(0) else {
+        return false;
+    };
+    let value = other.body().unwrap_or(other);
+    let is_good = |value: &Code| value.is_for_good() == Some(true);
+    if value.last_values().iter().all(is_good) {
+        return true;
+    }
+    let input = other.params().first().map(|input| input.pattern());
+    let gets_error = call.name() == "or_else" && matches!(other.kind(), Kind::Path { .. })
+        || input.is_some_and(|input| !input.variable_uses().is_empty());
+    !gets_error
 }
 
 /// Whether a method of a library sounds as if it stops the program for an error.

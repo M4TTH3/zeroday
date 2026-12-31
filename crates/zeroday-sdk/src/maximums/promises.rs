@@ -11,7 +11,6 @@ use super::helpers::{By, CheckHelpers, Limited, Outcome, Promise};
 use super::names::{Field, Name};
 use super::others::Known;
 use super::same::Same;
-use super::values::is_length;
 use crate::comparison::Harmless;
 use crate::{Code, Exit, ProjectCx};
 
@@ -94,7 +93,7 @@ fn promises<'a>(
             let before = known.iter().filter(|(check, _)| check.region.has(end));
             let before = before.flat_map(|(_, all)| {
                 all.iter().map(|(known, promise)| Promise {
-                    is_signed: checked.can_be_negative(known, exit.code),
+                    is_positive: checked.is_not_negative(&known.name, exit.code),
                     ..promise.clone()
                 })
             });
@@ -110,8 +109,8 @@ fn promises<'a>(
             let not_negative = new.iter().filter(|(known, _)| known.says_not_negative());
             let not_negative: HashSet<&Name> = not_negative.map(|(known, _)| &known.name).collect();
             here.extend(new.iter().map(|(known, promise)| Promise {
-                is_signed: checked.can_be_negative(known, value)
-                    && !not_negative.contains(&known.name),
+                is_positive: checked.is_not_negative(&known.name, value)
+                    || not_negative.contains(&known.name),
                 ..promise.clone()
             }));
             left = Some(match left {
@@ -120,6 +119,8 @@ fn promises<'a>(
                     left.retain_mut(|promise| {
                         let other = here.iter().find(|one| one.is_same(promise));
                         promise.is_signed |= other.is_some_and(|one| one.is_signed);
+                        promise.is_positive &= other.is_some_and(|one| one.is_positive);
+                        promise.can_be_missing |= other.is_some_and(|one| one.can_be_missing);
                         other.is_some()
                     });
                     left
@@ -188,6 +189,8 @@ impl<'a> Inputs<'a> {
                 check: limited.check,
                 is_sure: known.is_sure,
                 is_signed: known.is_signed,
+                is_positive: known.is_positive,
+                can_be_missing: known.can_be_missing,
             };
             Some((known, promise))
         });
@@ -196,28 +199,25 @@ impl<'a> Inputs<'a> {
 
     /// What the caller knows about something that a number was compared with.
     fn by(&self, limited: &Limited<'a>, by: Code<'a>) -> By<'a> {
-        let value = by.without_casts();
-        // `let count = rows.len();`, for `rows` that cannot change.
-        let is_fixed = |length: &Code| length.receiver().is_some_and(Code::is_fixed_variable);
-        let length = value.only_value().filter(|&value| is_length(value));
-        let value = length.filter(is_fixed).unwrap_or(value);
-        let is_length = limited.by_length.is_some() || is_length(value);
-        let name = limited.by_length.clone();
-        let name = name.unwrap_or_else(|| Name::of(value));
-        let harmless = match is_length && limited.end.is_most() {
-            // It is no problem if the list gets longer after that.
-            true => Harmless::Larger { surely: false },
-            false => Harmless::Nothing,
-        };
-        match self.input(&name, limited.by_since, harmless) {
-            Some((input, field)) if field.is_empty() => By::Input(input),
-            Some((input, field)) if is_length && !limited.is_by_changed => By::Length {
-                length: by,
-                input,
-                field,
-            },
-            _ => By::Code(by),
+        let name = Name::of(by.without_casts());
+        let input = self.input(&name, limited.by_since, Harmless::Nothing);
+        if let Some((input, field)) = input
+            && field.is_empty()
+        {
+            return By::Input(input);
         }
+        let length = match &limited.lengths()[..] {
+            [length] => self
+                .input(&length.real_name, length.since, Harmless::Nothing)
+                .map(|(input, field)| By::Length {
+                    by,
+                    input,
+                    field,
+                    is_more: length.is_more,
+                }),
+            _ => None,
+        };
+        length.unwrap_or(By::Code(by))
     }
 
     /// The input that a name starts with, and the rest of the name. `None` if it can be another

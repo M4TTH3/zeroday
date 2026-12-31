@@ -103,6 +103,12 @@ pub fn in_map_at(
     Some((in_map(&map.name, method, args)?, map.name.clone()))
 }
 
+/// Whether a method runs a function of the project with another name, and gives it all it has. So
+/// `row.into()` runs a `from`. `zeroday-ast` finds the functions.
+pub fn turns_into_another(method: &str) -> bool {
+    matches!(method, "into" | "parse" | "try_into")
+}
+
 /// See [`InMap::KeyOfItem`]. Nobody writes the type of such an item, and it does no harm for
 /// anything else.
 pub fn of_an_item(method: &str, args: usize) -> Option<InMap> {
@@ -984,6 +990,7 @@ pub fn holds_and_shares(name: &str) -> bool {
     let is_known = matches!(
         name,
         "ArrayQueue"
+            | "Cache"
             | "Cell"
             | "DashMap"
             | "DashSet"
@@ -3922,9 +3929,12 @@ pub fn is_of_a_job(ty: &str) -> bool {
 }
 
 /// Whether a method of something in [`does_a_job`] gives it back or one like it, as in
-/// `client.with_timeout(3)` and `pool.get_connection()`. A `client.to_string()` also counts. If the
-/// type is data after all, all of it is in there. `only_gets_values` is not set for
+/// `client.with_timeout(3)` and `pool.get_connection()`. `only_gets_values` is not set for
 /// `client.with_transaction(|all| all.load())`, which gives what the closure gives.
+///
+/// A `client.to_string()` also counts, because the name of a type can be misleading. A
+/// `struct Client { name: String }` can be a person who buys something, and then the text has the
+/// name in it.
 pub fn gives_one_like_it(ty: &Type, method: &str, only_gets_values: bool) -> bool {
     let starts = ["as_", "into", "to_", "try_into"];
     let ends = [
@@ -3962,8 +3972,16 @@ pub fn gives_one_like_it(ty: &Type, method: &str, only_gets_values: bool) -> boo
         || method == "get" && ty.with_target().any(|ty| ty.name.ends_with("Pool"))
 }
 
-/// Whether a method that gives an item of a list asks something in [`does_a_job`] for an answer, as
-/// `client.next()` does.
+/// Whether a method of something in [`does_a_job`] only sends what it gets, as in
+/// `conn.execute(sql, [name])`. After `client.set_url(url)`, the client has it.
+pub fn only_sends(method: &str) -> bool {
+    let keeps = ["add_", "default_", "set_", "with_"];
+    !keeps.iter().any(|start| method.starts_with(start))
+}
+
+/// Whether a method gives an item of a list, as `names.next()` does. Something in [`does_a_job`]
+/// is no list. So `client.next()` asks a server for something, and the answer is not a part of the
+/// client.
 pub fn asks_for_an_item(method: &str) -> bool {
     gives_an_item(method) || matches!(method, "find" | "first" | "last" | "next" | "pop" | "read")
 }

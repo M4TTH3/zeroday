@@ -4,7 +4,7 @@ use zeroday_ast::Kind;
 
 use super::far::{End, Far};
 use super::helpers::{Limited, compared, length, limited, not_zero};
-use super::values::is_value;
+use super::others::Missing;
 use crate::Code;
 use crate::comparison::{Asked, Side, Sign, without_borrow};
 
@@ -57,11 +57,23 @@ fn by_sign<'a>(check: Code<'a>, sides: [Code<'a>; 2], sign: Sign) -> Vec<Limited
         }
     }
     // `None` is less than `Some(MAX)`, so `count.checked_mul(4) < Some(MAX)` is so for a huge one.
-    found.retain(|limited| {
-        let is_some = limited.by.is_some_and(|by| by.name() == "Some");
-        !is_some || !limited.end.is_most() || is_value(limited.number)
-    });
+    for limited in &mut found {
+        if limited.end.is_most() && sides.into_iter().any(is_option) {
+            limited.missing = Missing::Number;
+        }
+    }
     found
+}
+
+/// Whether some code is an `Option`, as far as we know.
+fn is_option(code: Code) -> bool {
+    let is_some = |code: Code| code.name() == "Some";
+    let is_checked =
+        matches!(code.kind(), Kind::MethodCall { .. }) && code.name().starts_with("checked_");
+    is_some(code)
+        || is_checked
+        || code.always_made_from().is_some_and(is_some)
+        || code.type_of().is_some_and(|ty| ty.name == "Option")
 }
 
 /// Whether some code is something like `Kind::Page` or `None`. A constant would be in capitals.

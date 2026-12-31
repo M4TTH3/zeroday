@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 use zeroday_ast::{Kind, NodeId, Place, Project, Targets, Tree};
 
-use crate::build::{Setting, given_back};
+use crate::build::{Given, Setting, given_back};
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
 use crate::filled::{self, Filled};
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
-use crate::graph::{Given, Graph};
+use crate::graph::Graph;
+use crate::library;
 use crate::marks::Label;
 use crate::picked;
 use crate::route::Route;
@@ -267,30 +268,39 @@ fn targets_of(
     let calls = project.calls();
     let unnamed = calls.unnamed_targets_of(function).filter(move |call| {
         let node = call.node;
-        let is_error = returns_an_error(project, Place { node, ..function });
-        is_followed(project, matcher, Place { node, ..function }) && (is_error || call.is_sure())
+        let unnamed = Unnamed::of(project, Place { node, ..function });
+        call.is_sure() && unnamed.is_some_and(|unnamed| unnamed.is_followed(matcher))
     });
     let guess = |call: Place| foreign::guess(project, call);
     calls.targets_of(function, guess).chain(unnamed)
 }
 
-/// Whether data goes into the function that some code runs without a name for it. For the error of
-/// a `?`, the rule has to ask for it.
-fn is_followed(project: &Project, matcher: &Matcher, code: Place) -> bool {
-    let tree = &project.file(code.file).tree;
-    match tree.kind(code.node) {
-        Kind::OrReturn { .. } => matcher.taint.through_errors,
-        Kind::MethodCall { method, .. } => {
-            matches!(tree.text(*method), "into" | "parse" | "try_into")
-        }
-        _ => false,
-    }
+/// A function that runs without a name for it, and that data can go into.
+#[derive(Clone, Copy, PartialEq)]
+enum Unnamed {
+    /// The `from` for the error of `load()?`.
+    ForError,
+    /// The `from` in `row.into()`.
+    Conversion,
 }
 
-/// Whether this is something like `load()?`.
-fn returns_an_error(project: &Project, code: Place) -> bool {
-    let tree = &project.file(code.file).tree;
-    matches!(tree.kind(code.node), Kind::OrReturn { .. })
+impl Unnamed {
+    fn of(project: &Project, code: Place) -> Option<Self> {
+        let tree = &project.file(code.file).tree;
+        match tree.kind(code.node) {
+            Kind::OrReturn { .. } => Some(Unnamed::ForError),
+            Kind::MethodCall { method, .. } => {
+                let is_one = library::turns_into_another(tree.text(*method));
+                is_one.then_some(Unnamed::Conversion)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the rule wants to know what happens there.
+    fn is_followed(self, matcher: &Matcher) -> bool {
+        self == Unnamed::Conversion || matcher.taint.through_errors
+    }
 }
 
 /// See [`Outcome::short_names`].
@@ -480,7 +490,7 @@ fn functions_that_matter(
 ) -> Vec<Vec<Place>> {
     let mut order = project.calls().in_order_with(
         |call| foreign::guess(project, call),
-        |call| is_followed(project, matcher, call),
+        |code| Unnamed::of(project, code).is_some_and(|one| one.is_followed(matcher)),
     );
     let targets_of = |&place: &Place| targets_of(project, matcher, place);
     order.iter_mut().for_each(|group| group.retain(&is_wanted));

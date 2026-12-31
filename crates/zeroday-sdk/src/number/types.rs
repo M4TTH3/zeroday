@@ -45,21 +45,7 @@ impl NumberType {
     /// The type of a value, if somebody wrote it down. For something like `input.read_u32()?`, the
     /// name says it.
     pub fn of(value: Code) -> Option<Self> {
-        let own = value.type_of().and_then(|ty| Self::named(&ty.name));
-        own.or_else(|| {
-            /// So that strange code does not take forever.
-            const MAX_STEPS: usize = 9;
-
-            let mut from = value;
-            for _ in 0..MAX_STEPS {
-                from = match *from.kind() {
-                    Kind::Path { .. } => first_value(from).or_else(|| from.always_made_from())?,
-                    Kind::OrReturn { value } | Kind::Await { value } => from.at(value),
-                    _ => break,
-                };
-            }
-            from.name().split('_').find_map(Self::named)
-        })
+        type_of(value, Self::named)
     }
 
     /// Whether it has a sign, so that a number can be less than zero.
@@ -97,6 +83,25 @@ impl NumberType {
     }
 }
 
+/// The type of a value, if it is one of the types that `named` knows.
+fn type_of<T>(value: Code, named: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let own = value.type_of().and_then(|ty| named(&ty.name));
+    own.or_else(|| {
+        /// So that strange code does not take forever.
+        const MAX_STEPS: usize = 9;
+
+        let mut from = value;
+        for _ in 0..MAX_STEPS {
+            from = match *from.kind() {
+                Kind::Path { .. } => first_value(from).or_else(|| from.always_made_from())?,
+                Kind::OrReturn { value } | Kind::Await { value } => from.at(value),
+                _ => break,
+            };
+        }
+        from.name().split('_').find_map(named)
+    })
+}
+
 /// The `value` of `let count = value;`. If somebody changes the count later, it still has the same
 /// type.
 fn first_value(variable: Code<'_>) -> Option<Code<'_>> {
@@ -118,6 +123,8 @@ fn first_value(variable: Code<'_>) -> Option<Code<'_>> {
 #[derive(Clone, Copy)]
 pub(crate) struct Cast {
     from: Option<NumberType>,
+    /// Whether the value is an `f32` or `f64`.
+    is_float: bool,
     to: NumberType,
 }
 
@@ -134,8 +141,11 @@ impl Cast {
     /// `None` if the new type is not one of a number, such as `f64`.
     pub fn of(value: Code, ty: Code) -> Option<Self> {
         let to = NumberType::named(ty.text())?;
+        let from = NumberType::of(value);
+        let float = |name: &str| matches!(name, "f32" | "f64").then_some(());
         Some(Cast {
-            from: NumberType::of(value),
+            from,
+            is_float: from.is_none() && type_of(value, float).is_some(),
             to,
         })
     }
@@ -196,12 +206,12 @@ impl Cast {
     }
 
     /// Whether a result of at most `most` says that the value is not less than zero, because
-    /// `-1 as usize` is huge.
+    /// `-1 as usize` is huge. But `-1.0 as usize` is zero.
     pub fn says_not_negative(self, most: u128) -> bool {
         // Something with fewer bits gets even larger, so this is right for each type.
         let from = self.from.or(NumberType::named("i32"));
         let largest = from.map_or(0, |from| from.largest_with(from.least_bits));
-        !self.has_sign() && self.says_maximum() && most <= largest
+        !self.is_float && !self.has_sign() && self.says_maximum() && most <= largest
     }
 
     /// What a minimum of the result says about the value. If that is zero, so is the result.
@@ -222,6 +232,7 @@ mod tests {
     fn cast(from: &str, to: &str) -> Cast {
         Cast {
             from: NumberType::named(from),
+            is_float: from == "f64",
             to: NumberType::named(to).unwrap(),
         }
     }
@@ -253,6 +264,7 @@ mod tests {
     fn check(from: NumberType, to: NumberType, from_bits: u32, to_bits: u32) {
         let cast = Cast {
             from: Some(from),
+            is_float: false,
             to,
         };
         let edges = [7, 8, 15, 16, 31, 32, 63, 64].map(|bits| 1_i128 << bits);
@@ -333,6 +345,9 @@ mod tests {
         // `-4294967196 as u32` is 100.
         assert!(!cast("i64", "u32").says_not_negative(100));
         assert!(!cast("i32", "i64").says_not_negative(100));
+        // `-5.0 as usize` is zero.
+        assert!(!cast("f64", "usize").says_not_negative(100));
+        assert!(cast("f64", "usize").says_maximum());
     }
 
     #[test]

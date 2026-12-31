@@ -1992,18 +1992,26 @@ impl<'a> CallOutput<'a> {
             .iter()
             .enumerate()
             .partition(|(number, _)| asked.contains(number));
-        let traces = |args: Vec<(usize, &Marks)>| -> HashSet<TraceId> {
+        let traces = |args: &[(usize, &Marks)]| -> HashSet<TraceId> {
             args.iter()
                 .flat_map(|(_, marks)| marks.values().copied())
                 .collect()
         };
-        let (lent, held) = (traces(lent), traces(held));
+        // The same data can be in the client and in what we ask it. A closure gets the client.
+        let also_held = |mark: Mark| {
+            let texts = held.iter().filter(|(at, _)| !given.closures.contains(at));
+            let mut marks = texts.flat_map(|(_, marks)| marks.iter());
+            marks.find_map(|(one, &trace)| (one.label == mark.label).then_some((mark, trace)))
+        };
+        let (lent, held_traces) = (traces(&lent), traces(&held));
         for (marks, stop, inside) in std::mem::take(&mut self.result) {
             // For your own functions, we see what they do with it.
-            let is_answer =
-                |trace: &TraceId| inside.is_none() && lent.contains(trace) && !held.contains(trace);
-            let (answers, others): (Marks, Marks) =
+            let is_answer = |trace: &TraceId| {
+                inside.is_none() && lent.contains(trace) && !held_traces.contains(trace)
+            };
+            let (answers, mut others): (Marks, Marks) =
                 marks.into_iter().partition(|(_, trace)| is_answer(trace));
+            others.extend(answers.keys().filter_map(|&mark| also_held(mark)));
             if !answers.is_empty() {
                 let stop = Stop {
                     is_answer: true,

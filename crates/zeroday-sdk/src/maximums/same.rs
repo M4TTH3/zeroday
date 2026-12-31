@@ -42,6 +42,8 @@ impl<'a> Same<'a> {
     /// `since`.
     pub fn is_same(&self, changes: &Harmful, since: Code<'a>, at: Code<'a>) -> bool {
         changes.never() || {
+            // In `count = other`, it is already the new one.
+            let at = assignment_to(at).unwrap_or(at);
             let [since, at] = [since, at].map(|code| self.steps(code));
             let since = since.first();
             since.is_some_and(|since| changes.is_same(self.function, since, &at))

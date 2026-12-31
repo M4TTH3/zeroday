@@ -468,8 +468,8 @@ fn change_of<'a>(assign: Code<'a>) -> Option<(&'a str, Code<'a>, Code<'a>)> {
         return Some((assign.text_of(op).strip_suffix('=')?, target, value));
     }
     let (op, old, by) = match *value.kind() {
-        // Below zero, it starts again at the largest number. Nobody writes `count = count - 1`, so
-        // we do not have to trust that.
+        // `0 - 1` starts again at the largest number, so `count = count - 1` does not surely get
+        // smaller. For `count -= 1`, see `Harmless::Smaller`.
         Kind::Binary { op, .. } if value.text_of(op) == "-" => return None,
         Kind::Binary { op, left, right } => (value.text_of(op), value.at(left), value.at(right)),
         Kind::MethodCall { .. } if matches!(value.name(), "min" | "saturating_sub") => {

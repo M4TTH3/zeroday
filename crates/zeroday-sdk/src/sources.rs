@@ -57,6 +57,8 @@ pub(crate) enum Question {
     GivesAnother,
     /// Whether a function can stop with a `panic!`.
     CanPanic,
+    /// Whether a function makes an error itself.
+    MakesError,
 }
 
 /// Every thread that asks gets the same ones.

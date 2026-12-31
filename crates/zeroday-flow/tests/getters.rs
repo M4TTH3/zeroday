@@ -161,6 +161,7 @@ fn through_functions(code: &str) -> String {
         "use std::{{collections::{{BTreeMap, HashMap}}, sync::{{Arc, Mutex}}}}; use dashmap::DashMap;
          #[derive(Clone)] struct Row {{ id: String, other: String }}
          impl Row {{ fn set(&mut self, s: S) {{ self.id = s; }} }}
+         #[derive(Clone)] struct Two {{ row: Row, db: Arc<Mutex<Row>> }}
          struct Around<T> {{ row: T }}
          impl<T> Around<T> {{ fn new(row: T) -> Self {{ Around {{ row }} }} }}
          fn same<T>(one: T) -> T {{ one }}
@@ -203,10 +204,12 @@ fn a_function_that_gives_its_input_back() {
         "let mut o: Arc<Row> = load(); Arc::get_mut(&mut o).unwrap().id = p.name; sqlx::query(&o.id);",
         "let o: Arc<Mutex<Row>> = load(); let row = lock(&o); write(&row, p.name); sqlx::query(&o.lock().unwrap().id);",
         "let o: Arc<Mutex<Row>> = load(); lock(&o).lock().unwrap().set(p.name); sqlx::query(&o.lock().unwrap().id);",
+        "let o = lib::make(); write(&o, p.name); sqlx::query(&o.lock().unwrap().id);",
     ];
     all_are_found(&same.map(through_functions).each_ref().map(String::as_str));
     let copies = [
         "let o: Row = load(); let mut row = lent(&o).clone(); row.id = p.name; sqlx::query(&o.id);",
+        "let o: Two = load(); let mut two = o.clone(); two.row.set(p.name); sqlx::query(&o.row.id);",
         "let o: Arc<Row> = load(); let mut row = arc(&o); set(&mut row, p.name); sqlx::query(&o.id);",
         "let o: Arc<Row> = load(); let mut row = o.clone(); set(&mut row, p.name); sqlx::query(&o.id);",
         "let mut o: Arc<Row> = load(); Arc::make_mut(&mut o).id = p.name; sqlx::query(&o.other);",
@@ -259,5 +262,90 @@ fn a_value_in_a_map() {
             assert_eq!(count(map, &write, &shown("id")), 1, "{write}");
             assert_eq!(count(map, &write, &shown("other")), 0, "{write}");
         }
+    }
+}
+
+/// The `row` of a `&mut App` is the one of the `App`. A clone has its own `row`.
+#[test]
+fn a_field_of_a_reference() {
+    let app = |code: &str| {
+        let ty = "#[derive(Clone)] struct App { row: Row, rows: Vec<Row>, shared: Arc<Mutex<Row>> }
+             impl App { fn row(&mut self) -> &mut Row { &mut self.row } }
+             struct View<'a> { app: &'a mut App }
+             fn rename(row: &mut Row, s: S) { row.set(s); }";
+        look(&sql(), &format!("{ty} {}", full(&through_functions(code))))
+            .routes
+            .len()
+    };
+    for write in [
+        "for a in o.iter_mut() { a.row.set(p.name.clone()); }",
+        "o.iter_mut().for_each(|a| a.row.set(p.name.clone()));",
+        "if let Some(a) = o.first_mut() { a.row.set(p.name); }",
+        "let a = &mut o[0]; a.row.set(p.name);",
+        "let a = &mut o[0]; rename(&mut a.row, p.name);",
+        "let a = &mut o[0]; let v = View { app: a }; v.app.row.set(p.name);",
+        "o[0].row().set(p.name);",
+        "o[0].row.set(p.name);",
+    ] {
+        let code = format!("let mut o: Vec<App> = load(); {write} sqlx::query(&o[1].row.id);");
+        assert_eq!(app(&code), 1, "{write}");
+    }
+    for write in [
+        "let mut a = o.lock().unwrap(); a.row.set(p.name); drop(a);",
+        "o.lock().unwrap().row.set(p.name);",
+        "let mut a = o.lock().unwrap(); a.rows[0].set(p.name); drop(a);",
+        "let mut a = o.lock().unwrap(); rename(&mut a.row, p.name); drop(a);",
+    ] {
+        let shown = if write.contains("rows") {
+            "rows[1]"
+        } else {
+            "row"
+        };
+        let code = format!(
+            "let o: Mutex<App> = load(); {write} sqlx::query(&o.lock().unwrap().{shown}.id);"
+        );
+        assert_eq!(app(&code), 1, "{write}");
+    }
+    for (write, shown, count) in [
+        ("a.top.set(p.name);", "o.top.id", 0),
+        ("a.set_top(p.name);", "o.top.id", 0),
+        ("a.rows[0].set(p.name);", "o.rows[1].id", 0),
+        (
+            "a.shared.lock().unwrap().set(p.name);",
+            "o.shared.lock().unwrap().id",
+            1,
+        ),
+        ("a.top.set(p.name);", "a.top.id", 1),
+    ] {
+        let more = "impl App { fn set_top(&mut self, s: S) { self.top.set(s); } }";
+        let code =
+            format!("let o: App = load(); let mut a = o.clone(); {write} sqlx::query(&{shown});");
+        let code = format!("{more} {}", full(&through_functions(&code)));
+        let ty =
+            "#[derive(Clone)] struct App { top: Row, rows: Vec<Row>, shared: Arc<Mutex<Row>> }";
+        let found = look(&sql(), &format!("{ty} {code}")).routes.len();
+        assert_eq!(found, count, "{write} {shown}");
+    }
+}
+
+/// The key is not a part of the value, also if somebody asks for the `value()`.
+#[test]
+fn the_key_of_an_item() {
+    let count = |write: &str, shown: &str| {
+        let code = format!(
+            "let o: DashMap<String, Row> = DashMap::new(); {write} for r in o.iter() {{ sqlx::query({shown}); }}"
+        );
+        look(&sql(), &full(&through_functions(&code))).routes.len()
+    };
+    let key = "o.insert(p.name, load());";
+    let value = "o.get_mut(\"a\").unwrap().id = p.name;";
+    for (write, shown, routes) in [
+        (key, "r.key()", 1),
+        (key, "&r.value().id", 0),
+        (value, "&r.value().id", 1),
+        (value, "&r.value().other", 0),
+        (value, "r.key()", 0),
+    ] {
+        assert_eq!(count(write, shown), routes, "{write} {shown}");
     }
 }

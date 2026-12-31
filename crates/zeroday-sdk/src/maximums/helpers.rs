@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use zeroday_ast::{Gives, Kind, gives};
 
 use super::far::{End, Far};
-use super::lists::{length_of, list_behind};
+use super::lists::Length;
 use super::names::{Field, Name};
-use super::others::{Known, known_names};
+use super::others::{Known, Missing, known_names};
 use super::ranges::largest;
 use super::values::{is_fixed, is_signed, is_value};
 use crate::Code;
@@ -31,10 +31,10 @@ pub(super) struct Limited<'a> {
     /// What it was compared with. `None` if a maximum is how much data there is, or if somebody
     /// asked for a zero without writing one.
     pub by: Option<Code<'a>>,
-    /// The name of the length of a list, if `by` is one in another function, or if there is none.
-    /// For the `names[i]` after `check(i, names)?` and in `for (i, name) in names.iter().enumerate()`,
-    /// that is `names.len()`.
-    pub by_length: Option<Name<'a>>,
+    /// The list that has at least as many items, if `by` cannot say that. It is in another
+    /// function for `check(i, names)?`, and there is none in `for (i, name) in
+    /// names.iter().enumerate()`.
+    pub by_length: Option<Length<'a>>,
     pub end: End,
     /// What makes sure of it, such as `count > MAX` or `check(count)`.
     pub check: Code<'a>,
@@ -57,6 +57,8 @@ pub(super) struct Limited<'a> {
     /// Nothing in here may change the number. That is the comparison itself, since nobody knows
     /// which number it saw otherwise.
     pub untouched: Option<Code<'a>>,
+    /// Whether the check also went well without a number.
+    pub missing: Missing<'a>,
 }
 
 /// What a check says about a number, without what else it knows.
@@ -82,6 +84,7 @@ pub(super) fn limited<'a>(
         since: check,
         by_since: check,
         untouched: Some(check),
+        missing: Missing::Never,
     }
 }
 
@@ -120,7 +123,7 @@ pub(super) fn in_data<'a>(check: Code<'a>, count: Code<'a>) -> Limited<'a> {
 /// The `i` in `for (i, row) in rows.iter().enumerate()`, which is less than how many there are.
 pub(super) fn index_in_data<'a>(check: Code<'a>, index: Code<'a>) -> Limited<'a> {
     Limited {
-        by_length: list_behind(check).map(length_of),
+        by_length: Length::behind(check),
         ..limited(check, index, None, End::Most(Far::LESS))
     }
 }
@@ -150,31 +153,42 @@ pub(super) fn given_length<'a>(code: Code<'a>, by: Code<'a>, end: End) -> Limite
 }
 
 impl<'a> Limited<'a> {
+    /// All lists that have at least as many items as what the number was compared with.
+    pub fn lengths(&self) -> Vec<Length<'a>> {
+        match (&self.by_length, self.by) {
+            (Some(length), _) => vec![length.clone()],
+            (None, Some(by)) => Length::at_least(by, self.by_since),
+            (None, None) => Vec::new(),
+        }
+    }
+
     /// All numbers that we know something about because of this.
     pub fn names(&self) -> Vec<Known<'a>> {
-        let can_be_negative = self.is_signed && !self.is_positive;
         let mut names = match &self.field[..] {
-            [] if !self.is_copy => known_names(self.number, self.end),
+            [] if !self.is_copy => known_names(self.number, self.end, self.missing),
             field => vec![Known {
                 name: self.name(),
                 cast_to: None,
-                // The function that checks a field said already whether it has a sign.
                 end: match field.is_empty() {
                     true => self.end.of(self.number),
                     false => self.end,
                 },
                 is_sure: true,
-                is_signed: can_be_negative,
-                is_positive: false,
+                is_signed: self.is_signed,
+                is_positive: self.is_positive,
                 since: None,
                 parts_of_length: self.parts_of_length,
+                can_be_missing: self.missing != Missing::Never,
             }],
         };
+        names.retain(|known| known.since.is_some() || self.missing.has(&known.name));
         let own = self.name();
         for known in &mut names {
             known.is_sure &= self.is_sure;
-            if known.name == own {
-                known.is_signed = can_be_negative;
+            // A function that checks a number can know more about it.
+            if known.name == own && known.cast_to.is_none() {
+                known.is_signed |= self.is_signed;
+                known.is_positive |= self.is_positive;
             }
         }
         names
@@ -220,6 +234,10 @@ pub(super) struct Promise<'a> {
     pub check: Code<'a>,
     pub is_sure: bool,
     pub is_signed: bool,
+    /// Whether the function makes sure that it is not less than zero.
+    pub is_positive: bool,
+    /// See [`Known::can_be_missing`].
+    pub can_be_missing: bool,
 }
 
 impl Promise<'_> {
@@ -237,12 +255,14 @@ pub(super) enum By<'a> {
     Nothing,
     /// Another input, as in `check(count, MAX)`.
     Input(Code<'a>),
-    /// `length` is how long a list in an input is, as in `check(index, names)`. The field is what
-    /// comes after the input, with the `.len()`.
+    /// How long a list in an input is, as in `check(index, names)`. The field is what comes after
+    /// the input, with the `.len()`.
     Length {
-        length: Code<'a>,
+        by: Code<'a>,
         input: Code<'a>,
         field: Field<'a>,
+        /// See [`Length::is_more`].
+        is_more: bool,
     },
     Code(Code<'a>),
 }
@@ -312,13 +332,15 @@ impl<'a> CheckHelpers<'a> {
                     let by = given(input)?;
                     (Some(by), promise.end.with(by))
                 }
-                By::Length { length: by, .. } | By::Code(by) => (Some(by), promise.end),
+                By::Length { by, .. } | By::Code(by) => (Some(by), promise.end),
             };
-            let by_length = match &promise.by {
-                By::Length { input, field, .. } => {
-                    let name = Name::of(given(*input)?).with_field(field);
-                    name.own.is_some().then_some(name)
-                }
+            let by_length = match promise.by {
+                By::Length {
+                    input,
+                    ref field,
+                    is_more,
+                    ..
+                } => Length::of(given(input)?, field, call).map(|one| Length { is_more, ..one }),
                 _ => None,
             };
             // Nobody knows what the `self.limit` of the other function is here.
@@ -332,10 +354,15 @@ impl<'a> CheckHelpers<'a> {
                 parts_of_length: promise.parts_of_length,
                 is_sure: promise.is_sure,
                 is_signed: promise.is_signed,
+                is_positive: promise.is_positive,
                 is_by_changed: is_far_away,
                 by_length,
                 // A function that changes the number after its own check promises nothing.
                 untouched: None,
+                missing: match promise.can_be_missing {
+                    true => Missing::Number,
+                    false => Missing::Never,
+                },
                 ..limited(call, given(promise.input)?, by, end)
             })
         });

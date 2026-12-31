@@ -3,9 +3,9 @@
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{Certainty, ExitKind, Guess, Place, Walk};
+use zeroday_ast::{Certainty, ExitKind, Guess, Place, Waits, Walk, waits};
 
-use crate::error_end::Spot;
+use crate::error_end::{ErrorEnd, Spot};
 use crate::{Code, Exit, Kind, ProjectCx, RuleRun};
 
 impl<'a> Code<'a> {
@@ -45,8 +45,13 @@ impl<'a> Code<'a> {
     /// `check().ok();` or `spawn(check());`. The code goes on there, whatever the check said. An
     /// `async` one also needs an `.await` or a `join!`, because it never runs without that. It can be
     /// in a list or a `JoinSet` before that. In `timeout(limit, check()).await?`, the `?` only says
-    /// that there was enough time, so it takes one more. If zeroday cannot follow the error, the call
-    /// does not count either.
+    /// that there was enough time, so it takes one more. The call can also be in an `async` block or in
+    /// `spawn_blocking(|| ..)`, if somebody waits for that. A look at the task alone, as in
+    /// `task.is_finished()`, is not enough. If zeroday cannot follow the error, as when it is in a
+    /// struct, the call does not count either.
+    ///
+    /// After `check().or_else(|_| other())?`, the `other()` can be the one that went well, so the
+    /// `check()` does not count there.
     ///
     /// If you cannot do more when it fails, as with `let _ = remove_file(path);`, use
     /// [`Code::always_tries`].
@@ -57,7 +62,8 @@ impl<'a> Code<'a> {
     ///
     /// Names work like in [`Code::is_surely_named`]. Only a single name such as `commit` also fits
     /// every method called that. So write `crate::auth::check` for your own function, or somebody
-    /// else's `check` counts too. For more than a name, use [`ProjectCx::always`].
+    /// else's `check` counts too. This only sees one name, so for
+    /// `if x { check(a) } else { check_all(a) }`, use [`ProjectCx::always`] with both.
     ///
     /// # Panics
     ///
@@ -245,20 +251,24 @@ impl Doers {
         // We already know about the functions that this one calls.
         for code in leading_to(run, &wanted) {
             doers.look_into(code, &wanted);
-            if !matches!(code.kind(), Kind::Function { .. }) {
-                continue;
-            }
-            let is_other = |code: Code<'a>| !code.is_call() && wanted(code);
-            let exits = code.exits_without(|code| doers.did_it_at(code) || is_other(code));
-            let is_fine = |exit: &Exit| match also_if_it_fails {
-                true => exit.kind == ExitKind::Panic,
-                false => exit.is_error(),
-            };
-            if exits.iter().all(is_fine) {
+            doers.look_into_blocks(code, &wanted);
+            let is_function = matches!(code.kind(), Kind::Function { .. });
+            if is_function && doers.always_did_it_in(code, &wanted) {
                 doers.functions.insert(code.place);
             }
         }
         doers
+    }
+
+    /// Whether every way to the end of a function or a block did it.
+    fn always_did_it_in<'a>(&self, code: Code<'a>, wanted: impl Fn(Code<'a>) -> bool) -> bool {
+        let is_other = |code: Code<'a>| !code.is_call() && wanted(code);
+        let exits = code.exits_without(|code| self.did_it_at(code) || is_other(code));
+        let is_fine = |exit: &Exit| match self.also_if_it_fails {
+            true => exit.kind == ExitKind::Panic,
+            false => exit.is_error(),
+        };
+        exits.iter().all(is_fine)
     }
 
     /// Whether this is such a function, or code after which it was surely done.
@@ -276,12 +286,7 @@ impl Doers {
                 continue;
             }
             // After a helper that gives a `None`, nobody knows if it got to the call.
-            let end = call.error_end(!is_wanted);
-            let spots: Vec<Spot> = match self.also_if_it_fails {
-                true => end.runs.iter().filter_map(|run| run.at).collect(),
-                false => end.seen,
-            };
-            for spot in spots {
+            for spot in self.spots_of(call.error_end(!is_wanted), &wanted) {
                 if spot.is_right_after(call) {
                     self.after.insert(call.place);
                 }
@@ -294,10 +299,79 @@ impl Doers {
             let spot = Spot {
                 code: *code,
                 is_direct: *is_direct,
+                or: None,
             };
             spot.is_behind(calls)
         });
         self.after.extend(sure.map(|(code, _)| code.place));
+    }
+
+    /// The same for the blocks in there that run on their own.
+    fn look_into_blocks<'a>(&mut self, code: Code<'a>, wanted: impl Fn(Code<'a>) -> bool) {
+        let mut blocks: Vec<Code> = code
+            .inside()
+            .filter(|code| code.runs_on_its_own())
+            .collect();
+        // One in another block comes first.
+        blocks.sort_by_key(|block| block.span().end - block.span().start);
+        for block in blocks {
+            // An endless loop has no way to its end, and does nothing of this.
+            let has_it = block
+                .inside()
+                .any(|code| self.did_it_at(code) || wanted(code));
+            if !has_it || !self.always_did_it_in(block, &wanted) {
+                continue;
+            }
+            let spots = self
+                .spots_of(
+                    block.error_end_of_block(|code| self.did_it_at(code)),
+                    &wanted,
+                )
+                .into_iter();
+            let sure = spots.filter(|spot| spot.is_behind(&[block]));
+            self.after.extend(sure.map(|spot| spot.code.place));
+        }
+    }
+
+    fn spots_of<'a>(&self, end: ErrorEnd<'a>, wanted: impl Fn(Code<'a>) -> bool) -> Vec<Spot<'a>> {
+        let mut spots = match self.also_if_it_fails {
+            true => end.runs.iter().filter_map(|run| run.at).collect(),
+            false => end.seen,
+        };
+        // In `check_admin().or_else(|_| check_owner())?`, both have to be such calls.
+        spots.retain(|spot| spot.or.is_none_or(|other| self.is_one(other, &wanted)));
+        spots
+    }
+
+    /// Whether an `Ok` of this always comes from such a call. For a closure, that is what comes out.
+    fn is_one<'a>(&self, code: Code<'a>, wanted: impl Fn(Code<'a>) -> bool) -> bool {
+        let is_fine = |value: Code<'a>| {
+            let call = match value.kind() {
+                Kind::Await { value: call } => value.at(*call),
+                _ => value,
+            };
+            value.always_fails() || wanted(call) || call.only_goes_to(&self.functions)
+        };
+        if !matches!(code.kind(), Kind::Closure { .. }) {
+            return code.last_values().into_iter().all(is_fine);
+        }
+        let exits = code.exits_without(|_| false);
+        let is_fine = |exit: &Exit<'a>| exit.is_error() || exit.value().is_some_and(is_fine);
+        exits.iter().all(is_fine)
+    }
+}
+
+impl Code<'_> {
+    /// Whether this is an `async` block, or the closure in something like `spawn_blocking(|| ..)`.
+    fn runs_on_its_own(self) -> bool {
+        match self.kind() {
+            Kind::Async { .. } => true,
+            Kind::Closure { .. } => {
+                let call = self.parent().map(Code::name);
+                call.and_then(waits) == Some(Waits::InTask)
+            }
+            _ => false,
+        }
     }
 }
 

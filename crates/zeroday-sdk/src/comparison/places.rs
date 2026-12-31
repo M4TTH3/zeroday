@@ -191,30 +191,44 @@ impl<'a> Code<'a> {
         Some(same.collect())
     }
 
-    /// The uses of the `x` and the `x.state` in `x.state.ok` that are about all of it, and not only
-    /// about another field. After `x.ok = value`, an `x.is_bad()` can look at that.
-    pub(crate) fn uses_of_owner(self) -> Vec<Code<'a>> {
-        let is_field = |code: Code| matches!(code.kind(), Kind::Field { .. });
-        let mut found = Vec::new();
-        let mut at = self.place_inside();
-        while let Kind::Field { of, .. } = *at.kind() {
-            at = at.at(of).place_inside();
-            let uses = at.uses_of_place().into_iter();
-            found.extend(uses.filter(|code| !code.parent().is_some_and(is_field)));
-        }
-        found
+    /// The `x.state` and the `x` for an `x.state.ok`.
+    pub(crate) fn owners(self) -> impl Iterator<Item = Code<'a>> {
+        let owner = |code: Code<'a>| match *code.kind() {
+            Kind::Field { of, .. } => Some(code.at(of).place_inside()),
+            _ => None,
+        };
+        std::iter::successors(owner(self.place_inside()), move |&code| owner(code))
     }
 
-    /// The ones that can run after some code.
-    pub(crate) fn uses_of_owner_after(self, by: Code<'a>) -> Vec<Code<'a>> {
-        let mut uses = self.uses_of_owner();
-        if !uses.is_empty() {
-            let after: HashSet<Code> = by.code_after(|_| false).into_iter().collect();
-            let root = |code: Code<'a>| code.around().find(|code| Order::is_root(code.kind()));
-            let around = root(by);
-            uses.retain(|code| after.contains(code) || root(*code) != around);
-        }
+    /// The uses of the owner of a field that are about all of it, and not only about another field.
+    /// After `x.ok = value`, an `x.is_bad()` can look at that.
+    pub(crate) fn uses_as_owner(self) -> Vec<Code<'a>> {
+        let is_field = |code: Code| matches!(code.kind(), Kind::Field { .. });
+        let mut uses = self.uses_of_place();
+        uses.retain(|code| !code.parent().is_some_and(is_field));
         uses
+    }
+
+    /// Whether something about all of the owners can run after some code.
+    pub(crate) fn has_owner_uses_after(self, by: Code<'a>) -> bool {
+        let uses: Vec<Code> = self.owners().flat_map(Code::uses_as_owner).collect();
+        !uses.is_empty() && {
+            let after = by.nodes_after();
+            uses.into_iter().any(|code| code.can_run_after(by, &after))
+        }
+    }
+
+    /// The numbers of all code that can run after this in the same function.
+    pub(crate) fn nodes_after(self) -> HashSet<NodeId> {
+        let after = self.code_after(|_| false).into_iter();
+        after.map(|code| code.place.node).collect()
+    }
+
+    /// Whether this can run after some other code, with the numbers of what comes after that one.
+    /// What is in another function or closure can run at any time.
+    pub(crate) fn can_run_after(self, by: Code<'a>, after: &HashSet<NodeId>) -> bool {
+        let root = |code: Code<'a>| code.around().find(|code| Order::is_root(code.kind()));
+        after.contains(&self.place.node) || root(self) != root(by)
     }
 
     /// The `self.ok` in `*self.ok.lock().unwrap()`.

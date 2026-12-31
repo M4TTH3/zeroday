@@ -212,6 +212,21 @@ struct Known {
     siblings: u32,
 }
 
+/// Whether some names are all for a struct or a case, so that `Row(a)` makes a value. An imported C
+/// function can look the same, as in `RegCloseKey(key)`.
+pub fn makes_a_value(project: &Project, names: &[String]) -> bool {
+    let is_case = |place: &Place| {
+        let tree = &project.file(place.file).tree;
+        matches!(
+            tree.kind(place.node),
+            Kind::TypeDef { .. } | Kind::Variant { .. }
+        )
+    };
+    let places = |name: &String| project.defined(name).iter().chain(project.cases(name));
+    let mut places = names.iter().flat_map(places);
+    places.next().is_some_and(is_case) && places.all(is_case)
+}
+
 /// The names of all fields in the project.
 #[derive(Default)]
 pub struct Fields {
@@ -462,13 +477,18 @@ impl Fields {
     /// that name have to be like that.
     fn add_unshared(&mut self, project: &Project) {
         let files: Vec<_> = project.files().collect();
-        let found = files.par_iter().flat_map_iter(|&(_, file)| {
+        let found = files.par_iter().flat_map_iter(|&(id, file)| {
             let fields = file.tree.nodes().filter_map(|node| {
                 let Kind::FieldDef { name, .. } = *file.tree.kind(node) else {
                     return None;
                 };
                 let name = *self.names.get(file.tree.text(name?))?;
-                Some((file, node, name, shared::is_unshared(project, file, node)))
+                Some((
+                    file,
+                    node,
+                    name,
+                    shared::is_unshared(project, Place { file: id, node }),
+                ))
             });
             fields.collect::<Vec<_>>()
         });
@@ -562,6 +582,14 @@ impl Fields {
     /// Whether this is the full name of a case of an enum.
     pub fn is_case(&self, name: &str) -> bool {
         self.cases.contains(name)
+    }
+
+    /// The place of an argument of `Row(a, b)`, for all names of the `Row`. See [`makes_a_value`].
+    pub fn place_in_new(&self, names: &[String], number: usize, count: usize) -> Path {
+        match names.iter().any(|name| self.is_case(name)) {
+            true => self.part_of(names.iter(), &number.to_string()),
+            false => self.in_tuple(number, count),
+        }
     }
 
     /// The number of a name.

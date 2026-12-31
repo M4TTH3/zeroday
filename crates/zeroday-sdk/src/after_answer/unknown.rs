@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::Order;
+use zeroday_ast::{NodeId, Order};
 
 use crate::{Code, Kind};
 
@@ -34,8 +34,12 @@ pub(super) struct Questions<'a> {
     pub is_cut: bool,
     /// The only code that puts something into a place. What runs before it does not matter.
     from: Option<Code<'a>>,
+    /// What can run after that code.
+    after: Option<HashSet<NodeId>>,
     /// The places that we know. A list can get thousands of answers.
     places: HashSet<(&'a str, bool)>,
+    /// The same for the `x` of an `x.ok`. A struct can get hundreds of answers in its fields.
+    owners: HashSet<&'a str>,
 }
 
 impl<'a> From<Code<'a>> for Unknown<'a> {
@@ -112,17 +116,31 @@ impl<'a> Questions<'a> {
         if !self.places.insert((code.text(), has_error)) {
             return Vec::new();
         }
-        let mut uses = code.uses_of_place();
-        uses.extend(match self.from {
-            Some(check) => code.uses_of_owner_after(check),
-            None => code.uses_of_owner(),
-        });
-        let uses = uses.into_iter().map(|code| Unknown {
+        let used = |code: Code<'a>| Unknown {
             is_place: false,
             code,
             ..place
-        });
-        uses.collect()
+        };
+        let mut found: Vec<Unknown> = code.uses_of_place().into_iter().map(used).collect();
+        for owner in code.owners() {
+            if !self.owners.insert(owner.text()) {
+                continue;
+            }
+            let mut uses = owner.uses_as_owner();
+            if let Some(check) = self.from.filter(|_| !uses.is_empty()) {
+                let after = self.after.get_or_insert_with(|| check.nodes_after());
+                uses.retain(|code| code.can_run_after(check, after));
+            }
+            // The `?` in `x.save(db)?` is about the database, and the one in `x.validate()?` is not.
+            found.extend(uses.into_iter().map(|code| {
+                let call = code.parent().filter(|call| call.receiver() == Some(code));
+                Unknown {
+                    has_error: call.is_none_or(Code::can_make_error),
+                    ..used(code)
+                }
+            }));
+        }
+        found
     }
 
     fn follow(&mut self, value: Unknown<'a>, todo: &mut Vec<Unknown<'a>>) {

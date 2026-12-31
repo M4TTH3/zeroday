@@ -47,6 +47,8 @@ fn only_what_it_gives_has_the_data() {
         "let id: Id = vec![Key { text: p.name }].try_into()?; sqlx::query(&id.other);",
         "let id: Id = p.name.parse()?; sqlx::query(&id.other);",
         "let id = p.name.parse::<Id>().unwrap(); sqlx::query(&id.other);",
+        // Nobody knows which `from` that is.
+        "let id: Id = lib::make(p.name).into(); sqlx::query(x());",
     ]);
     let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
     none_are_found(&codes);

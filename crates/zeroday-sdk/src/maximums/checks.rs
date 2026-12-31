@@ -13,6 +13,8 @@ use super::asked::limits_of;
 use super::far::{End, Far};
 use super::helpers::{CheckHelpers, Limited, Outcome, in_data, length};
 use super::names::{Name, start};
+use super::others::Missing;
+use super::promises::{can_be, value};
 use super::ranges::{Loop, is_at_most, largest, smallest};
 use super::values::is_value;
 use crate::comparison::asked_by;
@@ -306,8 +308,9 @@ pub(super) fn limited_by_all<'a>(
 ) -> Vec<Limited<'a>> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let mut todo = answers;
-    while let Some(answer) = todo.pop()
+    let never = |answer| (answer, Missing::Never);
+    let mut todo: Vec<(Answer, Missing)> = answers.into_iter().map(never).collect();
+    while let Some((answer, missing)) = todo.pop()
         && seen.len() < MAX_PARTS
     {
         if !seen.insert(answer) {
@@ -315,20 +318,29 @@ pub(super) fn limited_by_all<'a>(
         }
         let condition = Condition::new(code, answer);
         let limited = limited_by(condition, helpers).into_iter();
-        found.extend(limited.map(
-            |limited| match value_of_arm(condition.code, limited.number) {
+        found.extend(limited.filter_map(|limited| {
+            let limited = Limited {
+                missing: missing.and(limited.missing)?,
+                ..limited
+            };
+            Some(match value_of_arm(condition.code, limited.number) {
                 Some(on) => Limited {
                     number: on,
                     since: on,
                     ..limited
                 },
                 None => limited,
-            },
-        ));
+            })
+        }));
         // `let is_small = count <= MAX; if is_small { .. }`
-        let from = condition.value().or_else(|| asked_inside(&condition));
-        if let Some((from, is)) = from {
-            todo.extend(answers_if(from, is, from, helpers));
+        let from = condition.value().map(|(from, is)| (from, is, missing));
+        let from = from.or_else(|| {
+            let (from, is, inside) = asked_inside(&condition)?;
+            Some((from, is, missing.and(inside)?))
+        });
+        if let Some((from, is, missing)) = from {
+            let answers = answers_if(from, is, from, helpers).into_iter();
+            todo.extend(answers.map(|answer| (answer, missing)));
         }
     }
     found
@@ -336,7 +348,7 @@ pub(super) fn limited_by_all<'a>(
 
 /// The `all > MAX` in `count.checked_add(more).is_none_or(|all| all > MAX)`, and whether that is
 /// so.
-fn asked_inside<'a>(condition: &Condition<'a>) -> Option<(Code<'a>, bool)> {
+fn asked_inside<'a>(condition: &Condition<'a>) -> Option<(Code<'a>, bool, Missing<'a>)> {
     let call = condition.code;
     let args = call.args();
     // What it says without a number.
@@ -350,14 +362,20 @@ fn asked_inside<'a>(condition: &Condition<'a>) -> Option<(Code<'a>, bool)> {
         },
         _ => return None,
     };
-    let (on, _) = closure.runs_for()?;
-    // If `count.checked_add(more)` gives nothing, the count can be huge. A missing `page.size` does
-    // no harm.
-    let is_fine = otherwise != condition.is || is_value(on.unwrapped());
-    match closure.body()?.last_values()[..] {
-        [asked] if is_fine => Some((asked, condition.is)),
-        _ => None,
-    }
+    closure.runs_for()?;
+    let missing = match otherwise == condition.is {
+        true => Missing::Closure(closure),
+        false => Missing::Never,
+    };
+    // `is_admin || count <= MAX` can also be an early `return true;`.
+    let outcome = match condition.is {
+        true => Outcome::True,
+        false => Outcome::False,
+    };
+    let exits = closure.exits_without(|_| false).into_iter();
+    let mut asked = exits.filter(|&exit| can_be(exit, outcome));
+    let only = asked.next().filter(|_| asked.next().is_none())?;
+    Some((value(only, outcome), condition.is, missing))
 }
 
 /// The `count` of `match count { x if x > MAX => .. }`, for the `x` in a question after the `if`.

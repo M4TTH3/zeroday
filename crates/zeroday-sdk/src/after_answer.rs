@@ -74,8 +74,8 @@ impl<'a> Code<'a> {
     /// a variable that something in the function can change, because it is `mut` or a
     /// `&mut Option<User>`. After `let mut ok = false; if verify(key) { ok = true; }`, both ways of an
     /// `if ok` can run, so it gives too many ways and not too few. [`AfterAnswer::is_known`] says so.
-    /// For a check in a closure, this is only about the closure. A release build does not have the
-    /// check in a `debug_assert!`, so everything after that can run.
+    /// For a check in a closure or an `async` block, this is only about the closure or the block. A
+    /// release build does not have the check in a `debug_assert!`, so everything after that can run.
     pub fn if_it_says(self, yes: bool) -> AfterAnswer<'a> {
         // Without a check, everything after it can run. That is so in a release build.
         let is_debug = |code: Code| {
@@ -179,7 +179,8 @@ impl<'a> AfterAnswer<'a> {
     ///   gets the answer and can panic, it is not known
     /// - an answer in a field, a list, a tuple, a map, a `Cell`, an atomic or a variable that changes,
     ///   if something asks for it later, as in `if verify(key) { ok = true; }` and then
-    ///   `if !ok { return Err(..); }`. After `x.ok = verify(key);`, an `x.is_bad()` asks for it too
+    ///   `if !ok { return Err(..); }`. After `x.ok = verify(key);`, an `x.is_bad()` asks for it too. The
+    ///   `?` in `x.save()?` only does if your `save` makes an error itself, as with an `Err(..)`
     /// - an answer that picks another value, if something asks for that later, as in
     ///   `let role = if verify(key) { Role::Admin } else { Role::Guest };`
     /// - a future with a `map`, a `then` or the like, as in `verify(key).map(..).await`

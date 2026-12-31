@@ -21,8 +21,11 @@ impl<'a> Value<'a> {
         while let Some((pattern, count)) = todo.pop() {
             let last = count.checked_sub(1).map(|last| self.around[last]);
             let is_in_other = matches!(last, Some(Around::Other | Around::Next));
+            let was_in_other = self.around[count..].contains(&Around::Other);
+            // For `_ if x`, the guard is in the text too.
+            let is_any = pattern.text().split_whitespace().next() == Some("_");
             match (pattern.kind(), pattern.is_for_good()) {
-                _ if pattern.text() == "_" => found.push(self.ends(End::Gone)),
+                _ if is_any => found.push(self.ends(End::Gone)),
                 (Kind::Binding { inner: None, .. }, _) => {
                     let mut value = self.clone();
                     value.around.truncate(count);
@@ -40,11 +43,18 @@ impl<'a> Value<'a> {
                     Some(_) => found.push(self.ends(End::Lost)),
                     None => found.push(self.ends(End::Given(self.code))),
                 },
+                // Nobody waited for the task, so this says something else, such as whether it started.
+                (Kind::Pattern { parts, .. }, _) if self.is_task() && parts.len() == 1 => {
+                    todo.push((pattern.at(parts[0]), count));
+                }
+                _ if self.is_task() => found.push(self.ends(End::Gone)),
                 (Kind::Pattern { parts, .. }, Some(true)) if is_in_other && parts.len() == 1 => {
                     todo.push((pattern.at(parts[0]), count - 1));
                 }
                 // This is the error of something else.
                 (_, Some(false)) if is_in_other => {}
+                // After `if let Ok(Err(e)) = timed`, nobody knows whether there was enough time.
+                (_, Some(false)) if was_in_other => found.push(self.ends(End::Gone)),
                 (_, Some(_)) => found.push(self.ends(End::Asked(self.code))),
                 (_, None) => found.push(self.ends(End::Given(self.code))),
             }
@@ -114,7 +124,7 @@ impl<'a> Value<'a> {
         value.around.push(Around::Item(None));
         let is_store = |code: &Code<'a>| {
             let call = code.parent().filter(|call| call.receiver() == Some(*code));
-            call.is_some_and(|call| call == by || call.stores_in().is_some())
+            call == Some(by)
         };
         let Some(mut uses) = list.few_uses_of_place(MAX_USES) else {
             return vec![self.ends(End::Lost)];
@@ -127,8 +137,7 @@ impl<'a> Value<'a> {
 
     /// After `x.job = value`, an `x.run()` can also use it.
     fn used_by_owner(&self, target: Code<'a>, by: Code<'a>) -> Vec<Next<'a>> {
-        let uses = target.uses_of_owner_after(by);
-        let is_used = !uses.is_empty();
+        let is_used = target.has_owner_uses_after(by);
         is_used.then(|| self.ends(End::Lost)).into_iter().collect()
     }
 
@@ -147,6 +156,7 @@ impl<'a> Value<'a> {
             run.at = Some(Spot {
                 code: by,
                 is_direct: false,
+                or: None,
             });
         }
         // A `while let Some(Ok(r))` ends at the first error.
@@ -229,6 +239,7 @@ impl<'a> Value<'a> {
             return self.ends(End::Lost);
         }
         self.around.extend(inside.again);
+        self.last = None;
         self.at(inside.by)
     }
 }

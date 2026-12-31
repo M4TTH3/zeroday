@@ -6,13 +6,45 @@ use super::far::End;
 use super::larger::larger_values;
 use super::names::Name;
 use super::smaller::smaller_values;
-use super::values::{is_signed, parts_of_length};
+use super::values::{is_signed, is_value, parts_of_length};
 use crate::Code;
 use crate::comparison::Harmless;
 use crate::number::NumberType;
 
 /// So that strange code does not take forever.
 const MAX_NAMES: usize = 50;
+
+/// Whether a check also goes well if there is no number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Missing<'a> {
+    Never,
+    /// As after `if all > Some(MAX) { return; }`. A huge `count` has no `count.checked_mul(4)`, so
+    /// with `let all = count.checked_mul(4);`, this says something about `all`, and nothing about
+    /// the `count`.
+    Number,
+    /// This closure did not run then, as in `if all.is_some_and(|all| all > MAX) { return; }`. So
+    /// it says nothing about a variable from outside.
+    Closure(Code<'a>),
+}
+
+impl<'a> Missing<'a> {
+    /// If both are so. `None` for something that is too rare to follow.
+    pub fn and(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Missing::Never, one) | (one, Missing::Never) => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Whether a check still says something about a variable or a part of it.
+    pub fn has(self, name: &Name<'a>) -> bool {
+        let Missing::Closure(closure) = self else {
+            return true;
+        };
+        let created_by = name.own.as_ref().and_then(|own| own.created_by);
+        created_by.is_some_and(|by| by.around().any(|around| around == closure))
+    }
+}
 
 /// Something that we know about a number because of a check.
 #[derive(Clone, Debug)]
@@ -24,7 +56,7 @@ pub(super) struct Known<'a> {
     pub end: End,
     /// Whether nothing else decides how large it can be. See [`Value::is_sure`].
     pub is_sure: bool,
-    /// Whether it can be less than zero, as far as this check knows. Only a maximum says so.
+    /// Whether it has a sign, as far as we know. Only a maximum says so.
     pub is_signed: bool,
     /// See [`Value::is_positive`].
     pub is_positive: bool,
@@ -33,6 +65,8 @@ pub(super) struct Known<'a> {
     pub since: Option<Code<'a>>,
     /// See [`Limited::parts_of_length`](super::helpers::Limited::parts_of_length).
     pub parts_of_length: usize,
+    /// Whether this is only so if there is a number. See [`Missing`].
+    pub can_be_missing: bool,
 }
 
 impl Known<'_> {
@@ -84,23 +118,38 @@ pub(super) struct Value<'a> {
     /// Whether it is not less than zero, as after `count as usize <= MAX`. There, `-1` is huge.
     pub is_positive: bool,
     pub end: End,
+    /// Whether this is only so if there is a number, as after `size.unwrap_or(0) <= MAX`.
+    pub can_be_missing: bool,
 }
 
 /// The names of all values that we know something about if a check says this about some code.
 /// With `let total = count * 4`, that is also `count` for `total`.
-pub(super) fn known_names<'a>(code: Code<'a>, end: End) -> Vec<Known<'a>> {
+pub(super) fn known_names<'a>(code: Code<'a>, end: End, missing: Missing<'a>) -> Vec<Known<'a>> {
     let mut names: Vec<Known> = Vec::new();
-    let mut todo = vec![(code, true, end, false)];
-    while let Some((code, is_sure, end, is_before)) = todo.pop()
+    let mut todo = vec![(code, true, end, false, missing)];
+    while let Some((code, is_sure, end, is_before, missing)) = todo.pop()
         && names.len() < MAX_NAMES
     {
+        // For a missing `page.limit`, nobody can use the number. `count.checked_mul(4)` is
+        // missing if the `count` is huge.
+        if missing == Missing::Number && !is_value(code.unwrapped()) {
+            continue;
+        }
         let values = match end {
             End::Most(_) => smaller_values(code, end),
             End::Least(_) | End::NotZero => larger_values(code, end),
         };
         for value in values {
+            let name = Name::of(value.code);
+            let here = match value.can_be_missing {
+                true => missing.and(Missing::Number),
+                false => Some(missing),
+            };
+            let Some(here) = here.filter(|_| missing.has(&name)) else {
+                continue;
+            };
             let known = Known {
-                name: Name::of(value.code),
+                name,
                 cast_to: value.cast_to,
                 end: value.end,
                 is_sure: is_sure && value.is_sure,
@@ -114,6 +163,7 @@ pub(super) fn known_names<'a>(code: Code<'a>, end: End) -> Vec<Known<'a>> {
                     Some(_) => 0,
                     None => parts_of_length(value.code),
                 },
+                can_be_missing: here != Missing::Never,
             };
             let is_sure = known.is_sure;
             let is_same =
@@ -124,19 +174,20 @@ pub(super) fn known_names<'a>(code: Code<'a>, end: End) -> Vec<Known<'a>> {
                 None => names.push(known),
             }
             let from = match value.cast_to {
-                None => read_from(value.code),
+                None => read_from(value.code, here),
                 Some(_) => None,
             };
-            todo.extend(from.map(|from| (from, is_sure, value.end, true)));
+            todo.extend(from.map(|(from, missing)| (from, is_sure, value.end, true, missing)));
         }
     }
     names
 }
 
 /// What a variable has all of its value from. That is the `b` in `let a = b`,
-/// `b.is_some_and(|a| ..)` and `match b { Some(a) => .. }`.
-fn read_from(variable: Code<'_>) -> Option<Code<'_>> {
-    variable.always_made_from().or_else(|| {
+/// `b.is_some_and(|a| ..)` and `match b { Some(a) => .. }`. It also says if the `b` can be missing.
+fn read_from<'a>(variable: Code<'a>, missing: Missing<'a>) -> Option<(Code<'a>, Missing<'a>)> {
+    let made_from = variable.always_made_from().map(|from| (from, missing));
+    made_from.or_else(|| {
         let by = variable.created_by()?;
         let from = match *by.kind() {
             Kind::Param { .. } => {
@@ -144,10 +195,12 @@ fn read_from(variable: Code<'_>) -> Option<Code<'_>> {
                 // An iterator has a `map` and a `filter` too, and that is no number.
                 let asks = ["is_none_or", "is_ok_and", "is_some_and", "map_or"];
                 let is_option = asks.contains(&closure.parent()?.name());
-                closure.runs_for().filter(|_| is_option)?.0
+                let from = closure.runs_for().filter(|_| is_option)?.0;
+                let is_it = missing == Missing::Closure(closure);
+                (from, if is_it { Missing::Number } else { missing })
             }
             Kind::Arm { .. } => match *by.parent()?.kind() {
-                Kind::Match { on, .. } => by.at(on),
+                Kind::Match { on, .. } => (by.at(on), missing),
                 _ => return None,
             },
             _ => return None,

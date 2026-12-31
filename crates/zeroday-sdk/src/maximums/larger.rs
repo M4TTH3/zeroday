@@ -5,7 +5,7 @@ use zeroday_ast::Kind;
 use super::far::{End, Far};
 use super::others::Value;
 use super::ranges::{largest, smallest};
-use super::values::{fallback, gives_the_number, is_signed, is_value};
+use super::values::{can_be_missing, gives_the_number, is_signed, is_value};
 use crate::Code;
 use crate::number::{Cast, Kept, NumberType};
 
@@ -14,8 +14,14 @@ use crate::number::{Cast, Kept, NumberType};
 /// because the second one starts again at the largest number if `b` is larger.
 pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
     let mut found = Vec::new();
-    let mut todo = vec![(code, end)];
-    while let Some((code, end)) = todo.pop() {
+    // The last one is whether the number can be missing.
+    let mut todo = vec![(code, end, false)];
+    while let Some((code, end, is_missing)) = todo.pop() {
+        // `count.checked_sub(9)` is missing for a small count, but nobody can use a missing
+        // `page.start`.
+        if is_missing && !is_value(code.unwrapped()) {
+            continue;
+        }
         let end = end.of(code);
         let value = |code, cast_to| Value {
             code,
@@ -23,7 +29,9 @@ pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
             is_sure: true,
             is_positive: false,
             end,
+            can_be_missing: is_missing,
         };
+        let with = |(code, end)| (code, end, is_missing);
         if is_value(code) {
             found.push(value(code, None));
             continue;
@@ -31,7 +39,7 @@ pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
         match *code.kind() {
             Kind::Binary { op, left, right } => {
                 let sides = [left, right].map(|side| code.at(side));
-                todo.extend(parts(code.text_of(op), sides, end));
+                todo.extend(parts(code.text_of(op), sides, end).into_iter().map(with));
             }
             Kind::Cast { value: inside, ty } => {
                 let (inside, ty) = (code.at(inside), code.at(ty));
@@ -49,15 +57,24 @@ pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
                 } else {
                     end.only_not_zero()
                 };
-                todo.extend(end.map(|end| (inside, end)));
+                todo.extend(end.map(|end| with((inside, end))));
             }
             Kind::Unary { op, value } if code.text_of(op) == "*" => {
-                todo.push((code.at(value), end));
+                todo.push(with((code.at(value), end)));
             }
             Kind::Borrow { value, .. } | Kind::OrReturn { value } => {
-                todo.push((code.at(value), end));
+                todo.push(with((code.at(value), end)));
             }
-            Kind::MethodCall { .. } | Kind::Call { .. } => todo.extend(parts_of_call(code, end)),
+            Kind::MethodCall { .. } | Kind::Call { .. } => {
+                let fits = |other| match end {
+                    End::Most(_) => true,
+                    End::Least(far) => far.number.is_none_or(|least| other >= least),
+                    End::NotZero => other != 0,
+                };
+                let is_missing = is_missing || can_be_missing(code, fits);
+                let parts = parts_of_call(code, end).into_iter();
+                todo.extend(parts.map(|(code, end)| (code, end, is_missing)));
+            }
             _ => {}
         }
     }
@@ -69,16 +86,7 @@ fn parts_of_call<'a>(code: Code<'a>, end: End) -> Vec<(Code<'a>, End)> {
     let args = code.args();
     let name = code.name();
     let mut found = match (code.receiver(), &args[..]) {
-        (Some(value), _) if gives_the_number(name) => {
-            // `count.checked_sub(9).unwrap_or(5) > 3` says nothing about the count.
-            let is_less = |other: Option<u128>| match end {
-                End::Most(_) => false,
-                End::Least(far) => other.zip(far.number).is_some_and(|(a, b)| a < b),
-                End::NotZero => other == Some(0),
-            };
-            let is_it = fallback(code).is_none_or(is_less);
-            Vec::from_iter(is_it.then_some((value, end)))
-        }
+        (Some(value), _) if gives_the_number(name) => vec![(value, end)],
         (Some(left), &[right]) => match name.rsplit_once('_') {
             _ if name == "min" => vec![(left, end), (right, end)],
             Some(("checked" | "saturating" | "strict", op)) => {

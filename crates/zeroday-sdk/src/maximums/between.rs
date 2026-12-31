@@ -25,43 +25,68 @@ const MAX_WRAPPERS: usize = 9;
 
 /// How small and how large a number can be. Something that nobody knows is `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Span {
+pub(super) struct Between {
     least: Option<u128>,
     most: Option<u128>,
     is_not_zero: bool,
-    can_be_negative: bool,
+    below_zero: BelowZero,
 }
 
-impl Span {
+/// Whether a number can be less than zero. `-1 as usize` is huge, so a maximum is not enough.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BelowZero {
+    Never,
+    /// Nobody wrote its type down.
+    #[default]
+    Unknown,
+    /// Its type has a sign, and nobody looked at that.
+    Possible,
+}
+
+impl BelowZero {
+    /// If both are so for one number.
+    fn and(self, other: Self) -> Self {
+        match self.min(other) {
+            BelowZero::Never => BelowZero::Never,
+            _ => self.max(other),
+        }
+    }
+}
+
+impl Between {
     /// The numbers that are written in some code, if we know all of them.
     fn written(code: Code) -> Option<Self> {
         let numbers: Option<Vec<u128>> = code.possible_numbers().into_iter().collect();
         let numbers = numbers?;
         let least = numbers.iter().copied().min();
-        Some(Span {
+        Some(Between {
             least,
             most: numbers.into_iter().max(),
             is_not_zero: least > Some(0),
-            can_be_negative: false,
+            below_zero: BelowZero::Never,
         })
     }
 
     /// What a check says. `None` if that is no number.
     fn of(bound: &Bound) -> Option<Self> {
         let says = bound.says;
-        let nothing = Span::default();
+        let nothing = Between::default();
         match says.end {
-            End::Most(far) => far.number.filter(|_| says.is_sure).map(|most| Span {
+            End::Most(far) => far.number.filter(|_| says.is_sure).map(|most| Between {
                 most: Some(most),
-                can_be_negative: says.can_be_negative,
+                below_zero: match says.can_be_negative {
+                    true => BelowZero::Possible,
+                    false => BelowZero::Unknown,
+                },
                 ..nothing
             }),
-            End::Least(far) => far.number.map(|least| Span {
+            End::Least(far) => far.number.map(|least| Between {
                 least: Some(least),
                 is_not_zero: least > 0,
+                below_zero: BelowZero::Never,
                 ..nothing
             }),
-            End::NotZero => Some(Span {
+            End::NotZero => Some(Between {
                 is_not_zero: true,
                 ..nothing
             }),
@@ -70,12 +95,11 @@ impl Span {
 
     /// If both are so for one number.
     fn and(self, other: Self) -> Self {
-        let most = [self, other].into_iter().filter(|one| one.most.is_some());
-        Span {
+        let most = [self, other].into_iter();
+        Between {
             least: self.least.max(other.least),
-            can_be_negative: most.clone().all(|one| one.can_be_negative)
-                && most.clone().count() > 0,
             most: most.filter_map(|one| one.most).min(),
+            below_zero: self.below_zero.and(other.below_zero),
             is_not_zero: self.is_not_zero || other.is_not_zero,
         }
     }
@@ -83,20 +107,20 @@ impl Span {
     /// If only one of them is so, and nobody knows which.
     fn or(self, other: Self) -> Self {
         let both = |one: Option<u128>, other: Option<u128>| one.zip(other);
-        Span {
+        Between {
             least: both(self.least, other.least).map(|(one, other)| one.min(other)),
             most: both(self.most, other.most).map(|(one, other)| one.max(other)),
             is_not_zero: self.is_not_zero && other.is_not_zero,
-            can_be_negative: self.can_be_negative || other.can_be_negative,
+            below_zero: self.below_zero.max(other.below_zero),
         }
     }
 
     /// The larger one of both numbers. `given.rs` knows its minimum.
     fn larger(self, other: Self) -> Self {
-        Span {
+        Between {
             most: self.or(other).most,
-            can_be_negative: self.can_be_negative && other.can_be_negative,
-            ..Span::default()
+            below_zero: self.below_zero.and(other.below_zero),
+            ..Between::default()
         }
     }
 
@@ -126,8 +150,8 @@ impl Span {
         let most = self.most.map(|most| End::Most(Far::only(most)));
         let ends = [least, not_zero, most].into_iter().flatten();
         let all = ends.map(|end| Limited {
-            is_signed: end.is_most() && self.can_be_negative,
-            is_positive: !self.can_be_negative,
+            is_signed: end.is_most() && (self.below_zero == BelowZero::Possible || is_signed(code)),
+            is_positive: self.below_zero == BelowZero::Never,
             ..limited(code, code, None, end)
         });
         all.collect()
@@ -136,32 +160,37 @@ impl Span {
 
 /// What we know so far about the numbers of the whole project.
 #[derive(Default)]
-pub(super) struct Spans<'a> {
-    known: HashMap<Code<'a>, Span>,
+pub(super) struct KnownNumbers<'a> {
+    known: HashMap<Code<'a>, Between>,
     /// What each function gives back.
-    results: HashMap<Code<'a>, Span>,
+    results: HashMap<Code<'a>, Between>,
     /// The calls of these in each function.
-    calls: HashMap<Code<'a>, HashMap<Code<'a>, Span>>,
+    calls: HashMap<Code<'a>, HashMap<Code<'a>, Between>>,
 }
 
-impl<'a> Spans<'a> {
+impl<'a> KnownNumbers<'a> {
     pub fn add(&mut self, bound: &Bound<'a>) {
-        let Some(span) = Span::of(bound) else {
+        let Some(between) = Between::of(bound) else {
             return;
         };
         for &code in &bound.uses {
             let known = self.known.entry(code);
-            let known = known.and_modify(|known| *known = known.and(span));
-            known.or_insert(span);
+            let known = known.and_modify(|known| *known = known.and(between));
+            known.or_insert(between);
+        }
+        for code in &bound.not_negative {
+            if let Some(known) = self.known.get_mut(code) {
+                known.below_zero = BelowZero::Never;
+            }
         }
     }
 
-    fn of(&self, code: Code<'a>) -> Option<Span> {
-        self.checked(code).or_else(|| Span::written(code))
+    fn of(&self, code: Code<'a>) -> Option<Between> {
+        self.checked(code).or_else(|| Between::written(code))
     }
 
     /// The same without numbers that are written in the code. This one takes no time.
-    fn checked(&self, code: Code<'a>) -> Option<Span> {
+    fn checked(&self, code: Code<'a>) -> Option<Between> {
         let inside = std::iter::successors(Some(code), |code| code.unwrapped_once());
         let mut inside = inside.take(MAX_WRAPPERS);
         inside.find_map(|code| self.known.get(&code)).copied()
@@ -185,14 +214,14 @@ impl<'a> Spans<'a> {
     }
 
     /// What one of these gives.
-    pub fn of_source(&self, function: Code<'a>, code: Code<'a>) -> Option<Span> {
+    pub fn of_source(&self, function: Code<'a>, code: Code<'a>) -> Option<Between> {
         let calls = self.calls.get(&function);
         let given = calls.and_then(|calls| calls.get(&code)).copied();
         given.or_else(|| match code.kind() {
             Kind::Call { .. } | Kind::MethodCall { .. } => {
-                let span = self.of_method(code)?;
+                let between = self.of_method(code)?;
                 // One of the project can do anything.
-                code.sure_targets().is_empty().then_some(span)
+                code.sure_targets().is_empty().then_some(between)
             }
             _ => self.of_branches(code.branches()?),
         })
@@ -200,7 +229,7 @@ impl<'a> Spans<'a> {
 
     /// What `check(count).unwrap_or(5)`, `limit.map_or(20, |limit| limit.min(100))` and the like
     /// give.
-    fn of_method(&self, code: Code<'a>) -> Option<Span> {
+    fn of_method(&self, code: Code<'a>) -> Option<Between> {
         let args = code.args();
         // Most of these have nothing to do with a number that we know, so we ask that first.
         let is_checked = |code| self.checked(without_ok(code)).is_some();
@@ -217,12 +246,13 @@ impl<'a> Spans<'a> {
                 return Some(self.of(one)?.larger(self.of(other)?));
             }
             ("unwrap_or_default", []) => {
-                let zero = Span {
+                let zero = Between {
                     least: Some(0),
                     most: Some(0),
-                    ..Span::default()
+                    is_not_zero: false,
+                    below_zero: BelowZero::Never,
                 };
-                return Span::of_each([self.checked(receiver()?), Some(zero)]);
+                return Between::of_each([self.checked(receiver()?), Some(zero)]);
             }
             ("unwrap_or" | "unwrap_or_else", &[_]) => vec![receiver()?],
             ("and_then" | "map", &[_]) | ("map_or" | "map_or_else", &[_, _])
@@ -242,21 +272,21 @@ impl<'a> Spans<'a> {
     }
 
     /// What is so for each of these, without the ones that never give anything.
-    fn of_branches(&self, values: Vec<Code<'a>>) -> Option<Span> {
+    fn of_branches(&self, values: Vec<Code<'a>>) -> Option<Between> {
         // It takes time to find out whether something like `fail()` never comes back.
-        let spans = values.into_iter().filter_map(|value| match self.of(value) {
+        let all = values.into_iter().filter_map(|value| match self.of(value) {
             None if value.always_leaves() => None,
-            span => Some(span),
+            between => Some(between),
         });
-        Span::of_each(spans)
+        Between::of_each(all)
     }
 
-    fn of_each(&self, codes: Vec<Code<'a>>) -> Option<Span> {
-        Span::of_each(codes.into_iter().map(|code| self.of(code)))
+    fn of_each(&self, codes: Vec<Code<'a>>) -> Option<Between> {
+        Between::of_each(codes.into_iter().map(|code| self.of(code)))
     }
 
     /// What a function gives back if it goes well.
-    fn given_back(&self, function: Code<'a>) -> Option<Span> {
+    fn given_back(&self, function: Code<'a>) -> Option<Between> {
         function.result()?;
         let is_known = |code| self.of(without_ok(code)).is_some();
         // To find all ends takes longer.
@@ -322,7 +352,7 @@ struct Input<'a> {
     /// Which function it is.
     number: usize,
     given: Vec<Code<'a>>,
-    known: Option<Span>,
+    known: Option<Between>,
 }
 
 impl<'a> Input<'a> {
@@ -343,11 +373,11 @@ impl<'a> Input<'a> {
     }
 
     /// What the function can be sure of from its first line on.
-    fn checks(&self, function: Code<'a>, span: Span) -> Vec<Check<'a>> {
+    fn checks(&self, function: Code<'a>, between: Between) -> Vec<Check<'a>> {
         let Some(body) = function.body() else {
             return Vec::new();
         };
-        let limits = span.limits(self.variable).into_iter();
+        let limits = between.limits(self.variable).into_iter();
         let limits = limits.map(|limited| Check {
             limited: Limited {
                 check: self.input,
@@ -376,22 +406,22 @@ pub(super) fn all_bounds<'a>(
     let numbers: HashMap<Code, usize> = functions
         .map(|(number, checked)| (checked.function, number))
         .collect();
-    let mut spans = Spans::default();
+    let mut known_numbers = KnownNumbers::default();
     let mut found: Vec<Vec<Bound>> = checked.iter().map(|_| Vec::new()).collect();
     let mut todo: BTreeSet<usize> = (0..checked.len()).collect();
     for depth in 0..=MAX_FUNCTIONS {
         for &number in &todo {
-            found[number] = checked[number].bounds(changes, &mut spans);
+            found[number] = checked[number].bounds(changes, &mut known_numbers);
         }
         if depth == MAX_FUNCTIONS {
             break;
         }
         let mut next = BTreeSet::new();
         for function in todo.iter().map(|&number| checked[number].function) {
-            let Some(span) = spans.given_back(function) else {
+            let Some(between) = known_numbers.given_back(function) else {
                 continue;
             };
-            if spans.results.insert(function, span) == Some(span) {
+            if known_numbers.results.insert(function, between) == Some(between) {
                 continue;
             }
             let mut calls = function.sure_callers();
@@ -401,17 +431,21 @@ pub(super) fn all_bounds<'a>(
                 let caller = call.function();
                 let number = caller.and_then(|caller| Some((caller, *numbers.get(&caller)?)));
                 if let Some((caller, number)) = number {
-                    spans.calls.entry(caller).or_default().insert(call, span);
+                    known_numbers
+                        .calls
+                        .entry(caller)
+                        .or_default()
+                        .insert(call, between);
                     next.insert(number);
                 }
             }
         }
         for input in &mut inputs {
-            let span = spans.of_each(input.given.clone());
-            if span.is_none() || span == input.known {
+            let between = known_numbers.of_each(input.given.clone());
+            if between.is_none() || between == input.known {
                 continue;
             }
-            input.known = span;
+            input.known = between;
             next.insert(input.number);
         }
         for &number in &next {
@@ -419,8 +453,8 @@ pub(super) fn all_bounds<'a>(
         }
         for input in &inputs {
             let function = &mut checked[input.number];
-            if let Some(span) = input.known.filter(|_| next.contains(&input.number)) {
-                let checks = input.checks(function.function, span);
+            if let Some(between) = input.known.filter(|_| next.contains(&input.number)) {
+                let checks = input.checks(function.function, between);
                 function.from_callers.extend(checks);
             }
         }

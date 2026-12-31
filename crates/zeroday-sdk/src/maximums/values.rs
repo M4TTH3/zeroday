@@ -1,8 +1,9 @@
 //! What some code says about its own value.
 
-use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
+use zeroday_ast::{Gives, Kind, Type, can_change_by_name, gives};
 
 use crate::Code;
+use crate::comparison::range_of;
 use crate::number::NumberType;
 use crate::sources::Question;
 
@@ -15,20 +16,15 @@ pub(super) fn gives_the_number(method: &str) -> bool {
     }
 }
 
-/// What a method such as `unwrap_or` gives if the number is missing. The inner one is `None` if
-/// nobody knows how large that is. For a plain value like `page.size`, a missing number does no
-/// harm, since nobody can use it. So then this is `None`, as for all other methods.
-pub(super) fn fallback(call: Code) -> Option<Option<u128>> {
-    let is_plain = |value: Code| is_value(value.unwrapped());
-    if gives(call.name()) != Some(Gives::InsideOr) || call.receiver().is_none_or(is_plain) {
-        return None;
-    }
+/// Whether what we know about `count.unwrap_or(5)` is only so for the `count` if there is one. `fits`
+/// says whether another number would be fine too.
+pub(super) fn can_be_missing(call: Code, fits: impl Fn(u128) -> bool) -> bool {
     let number = match call.name() {
         "unwrap_or" => call.arg(0).and_then(Code::number),
         "unwrap_or_default" => Some(0),
         _ => None,
     };
-    Some(number)
+    gives(call.name()) == Some(Gives::InsideOr) && number.is_none_or(fits)
 }
 
 /// Whether some code is a variable, a field, `counts[0]` or something like `header.count()`.
@@ -83,7 +79,8 @@ pub(super) fn is_signed(value: Code) -> bool {
 
 /// Whether we know that a number is never less than zero, because of its type.
 pub(crate) fn is_unsigned(value: Code) -> bool {
-    is_length(value) || NumberType::of(value).is_some_and(|ty| !ty.is_signed())
+    let is_length = is_length(value) || is_length_of_range(value);
+    is_length || NumberType::of(value).is_some_and(|ty| !ty.is_signed())
 }
 
 /// Whether a number is surely not less than zero, whatever it is. That is also so for
@@ -121,6 +118,17 @@ pub(super) fn is_length(value: Code) -> bool {
         || parts_of_length(value) > 0
 }
 
+/// Whether it is the `len` of something like `0..count`. There is no data behind that, so it can be
+/// any `usize`.
+pub(super) fn is_length_of_range(value: Code) -> bool {
+    value.name() == "len" && value.receiver().is_some_and(is_range)
+}
+
+fn is_range(code: Code) -> bool {
+    let is_typed = |ty: Type| matches!(&*ty.name, "Range" | "RangeInclusive");
+    code.type_of().is_some_and(is_typed) || range_of(code).is_some()
+}
+
 /// How many parts at the end of `page.name.len()` have to go for the text or list with this
 /// length. 0 if it is no length.
 pub(super) fn parts_of_length(value: Code) -> usize {
@@ -130,8 +138,8 @@ pub(super) fn parts_of_length(value: Code) -> usize {
         ("count", Some("bytes" | "chars" | "iter")) => 2,
         _ => 0,
     };
-    let is_own = || !value.sure_targets().is_empty();
-    if parts > 0 && is_own() { 0 } else { parts }
+    let is_other = || !value.sure_targets().is_empty() || is_length_of_range(value);
+    if parts > 0 && is_other() { 0 } else { parts }
 }
 
 /// Whether it is something like `count.max(0)`, `count.clamp(1, MAX)`, `count.rem_euclid(8)` or

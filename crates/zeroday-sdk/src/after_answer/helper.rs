@@ -116,20 +116,10 @@ fn of_function<'a>(function: Code<'a>, param: Code<'a>, case: Case<'a>) -> Optio
 fn made_of<'a>(value: Code<'a>, facts: &Facts<'a>, case: Case) -> Option<Made<'a>> {
     match facts.value_of(value) {
         known if known.is_known() => Some(Made::Is(known)),
-        _ if always_fails(value) => Some(Made::Is(Case::ERR)),
+        _ if value.always_fails() => Some(Made::Is(Case::ERR)),
         _ if value.inside().any(|part| facts.is_about(part)) => None,
         // In `if !ok { return refuse(); }`, it is an error most of the time.
         _ if case.is_no() && facts.decides(value) => None,
         _ => Some(Made::Anything),
     }
-}
-
-/// Whether a call goes to a function such as `fn refuse() -> Result<(), E> { Err(E) }`.
-fn always_fails(call: Code) -> bool {
-    let functions = call.sure_targets();
-    let fails = |function: &Code| {
-        let exits = function.exits_without(|_| false);
-        !exits.is_empty() && exits.iter().all(|exit| exit.kind == ExitKind::Error)
-    };
-    call.is_call() && !functions.is_empty() && functions.iter().all(fails)
 }

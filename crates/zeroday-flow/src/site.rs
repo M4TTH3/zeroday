@@ -10,7 +10,7 @@ use zeroday_ast::{
 };
 
 use crate::clients::Clients;
-use crate::fields::{Fields, Path};
+use crate::fields::{Fields, Path, makes_a_value};
 use crate::filled::Filled;
 use crate::fixed;
 use crate::foreign;
@@ -1279,7 +1279,7 @@ impl<'a> Sites<'a> {
                 self.type_of(code)
                     .is_some_and(|ty| clients.has(self.project, &ty) && !gives_one(&ty))
             }
-            Value::In(_, code, _) => is_guess && clients.is_lent(self.project, self.place(code)),
+            Value::In(_, code, _) => clients.is_lent(self.project, self.place(code)),
             _ => false,
         };
         let all = call.args.iter().enumerate().filter(is_asked);
@@ -1381,41 +1381,14 @@ impl<'a> Sites<'a> {
         matches!(kind, Kind::Call { args, .. } if args.len() == number)
     }
 
-    /// Whether some names are all for a struct or a case, so that `Row(a)` makes a value. An
-    /// imported C function can look the same, as in `RegCloseKey(key)`.
-    fn makes_a_value(&self, names: &[String]) -> bool {
-        let is_case = |place: &Place| {
-            let tree = &self.project.file(place.file).tree;
-            matches!(
-                tree.kind(place.node),
-                Kind::TypeDef { .. } | Kind::Variant { .. }
-            )
-        };
-        let places = |name: &String| {
-            let defined = self.project.defined(name).iter();
-            defined.chain(self.project.cases(name))
-        };
-        let mut places = names.iter().flat_map(places);
-        places.next().is_some_and(is_case) && places.all(is_case)
-    }
-
-    /// The place of an argument of `Row(a, b)`, for all names of the `Row`.
-    fn place_of_part(&self, names: &[String], number: usize, count: usize) -> Path {
-        let fields = &self.matcher.fields;
-        match names.iter().any(|name| fields.is_case(name)) {
-            true => fields.part_of(names.iter(), &number.to_string()),
-            false => fields.in_tuple(number, count),
-        }
-    }
-
     /// See [`PassedFunction::place`].
     fn place_in_result(&self, function: NodeId) -> Option<Path> {
         if self.name(function) == "from" {
             return self.place_after_from(function);
         }
         let names = self.project.full_names(self.place(function));
-        let makes_one = self.makes_a_value(&names);
-        makes_one.then(|| self.place_of_part(&names, 0, 1))
+        let fields = &self.matcher.fields;
+        makes_a_value(self.project, &names).then(|| fields.place_in_new(&names, 0, 1))
     }
 
     /// The place of the old value in the new one, if a macro wrote the `from` for it.
@@ -1433,7 +1406,7 @@ impl<'a> Sites<'a> {
         }
         let names = self.project.full_names(self.place(node));
         let is_call = matches!(self.file().tree.kind(node), Kind::Call { .. });
-        let is_it = is_call && self.makes_a_value(&names);
+        let is_it = is_call && makes_a_value(self.project, &names);
         let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
         if let Some((places, length)) = library::puts_side_by_side(name, count)
             && is_method
@@ -1444,7 +1417,7 @@ impl<'a> Sites<'a> {
         }
         let is_it = is_it || self.joins(node);
         let numbers = 0..if is_it { count } else { 0 };
-        let places = numbers.map(|number| self.place_of_part(&names, number, count));
+        let places = numbers.map(|number| fields.place_in_new(&names, number, count));
         places.collect()
     }
 
@@ -1567,20 +1540,35 @@ impl<'a> Sites<'a> {
     }
 
     /// Whether an argument has its own fields, so that nothing else changes with a plain one, such
-    /// as a `String`. That is so for a struct, but not for a `&mut Row` or an `Arc<Mutex<Row>>`.
-    /// `is_shared` says that the call only gets to the other one through something like a `Mutex`.
+    /// as a `String`. That is so for a struct, but not for a `&mut Row`, for the `app.row` of a
+    /// `&mut App`, or for an `Arc<Mutex<Row>>`. `is_shared` says that the call only gets to the
+    /// other one through something like a `Mutex`.
     pub fn has_own_fields(&self, call: &Call, change: &Change, is_shared: bool) -> bool {
         let Some(&Value::In(var, node, _)) = call.args.get(change.argument) else {
             return false;
         };
         let project = self.project;
-        let of = match *self.file().tree.kind(node) {
+        let tree = &self.file().tree;
+        let of = match *tree.kind(node) {
             Kind::Borrow { value, .. } => value,
             _ => node,
         };
+        let is_struct_or_list = |at: NodeId| {
+            project.type_of(self.place(at)).is_some_and(|ty| {
+                let is_list = || {
+                    let last = ty.name.rsplit("::").next();
+                    last.is_some_and(library::is_a_plain_container)
+                };
+                let is_it = project.is_own(&ty.name) || is_list();
+                is_it && ty.is_borrowed() == Some(false)
+            })
+        };
         let is_struct = || {
-            let ty = project.type_of(self.place(of));
-            ty.is_some_and(|ty| project.is_own(&ty.name) && ty.is_borrowed() == Some(false))
+            let mut owners = std::iter::successors(Some(of), |&at| match *tree.kind(at) {
+                Kind::Field { of, .. } | Kind::Index { of, .. } => Some(of),
+                _ => None,
+            });
+            owners.all(is_struct_or_list)
         };
         let shared_types = &self.matcher.shared_types;
         (is_shared || change.var != var && is_struct())
@@ -2132,7 +2120,8 @@ impl<'a> Sites<'a> {
         if !is_own && ty.is_some_and(|ty| library::only_maps_its_body(&ty.name, name)) {
             return Some(Output::Library(Effect::Passes));
         }
-        let of_an_item = || library::of_an_item(name, args.len()).filter(|_| !is_own);
+        // The item of a `DashMap` also has all methods of its value, so `is_own` says nothing here.
+        let of_an_item = || library::of_an_item(name, args.len());
         if let Some(does) = self.in_map(node).or_else(of_an_item) {
             return Some(Output::InMap(does));
         }

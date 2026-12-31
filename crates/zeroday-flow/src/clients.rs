@@ -89,5 +89,21 @@ fn is_made_with_one(project: &Project, call: Place) -> bool {
         let mut inside = ty.args.iter().flat_map(Type::with_parts);
         inside.any(library::does_a_job)
     };
-    has_only_clients && !project.type_of(call).is_some_and(holds_one)
+    has_only_clients
+        && !gets_more_later(project, call)
+        && !project.type_of(call).is_some_and(holds_one)
+}
+
+/// Whether a new value goes into a variable that is `mut`, so that it can get data after that, as in
+/// `let mut mail = lib::Mail::new(&client); mail.set_body(text);`.
+fn gets_more_later(project: &Project, value: Place) -> bool {
+    let tree = &project.file(value.file).tree;
+    let mut around = tree.around(value.node).map(|node| tree.kind(node));
+    let variable = around.find_map(|code| match *code {
+        Kind::Let { pattern, .. } => Some(Some(pattern)),
+        Kind::Await { .. } | Kind::MethodCall { .. } | Kind::OrReturn { .. } => None,
+        _ => Some(None),
+    });
+    let variable = variable.flatten().map(|pattern| tree.kind(pattern));
+    matches!(variable, Some(Kind::Binding { mutable: true, .. }))
 }

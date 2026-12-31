@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use zeroday_ast::{Gives, Kind, gives};
 
 use super::ranges::{largest_written, smallest};
-use super::values::{gives_the_number, is_length, is_never_negative, is_value};
+use super::values::{gives_the_number, is_length, is_length_of_range, is_never_negative, is_value};
 use crate::Code;
 use crate::number::NumberType;
 
@@ -36,7 +36,10 @@ impl Size {
             false => largest_written(code).map(|number| (number, None)),
         };
         let (most, ty) = known.unwrap_or_else(|| {
-            let ty = NumberType::of(code);
+            let ty = match is_length_of_range(code) {
+                true => NumberType::named("usize"),
+                false => NumberType::of(code),
+            };
             (ty.map_or(NOT_MUCH, NumberType::largest), ty)
         });
         Size {

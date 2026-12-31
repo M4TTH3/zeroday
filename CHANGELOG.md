@@ -2,7 +2,7 @@
 
 ## Next release
 
-**Less to read.** On 20 projects that we had never looked at, the five rules of `v0.0.1` list 553 places instead of 1,085, without the AI model. On the 15 projects of the benchmark, a scan with all 15 rules costs 22 cents instead of 28 with five.
+**Less to read.** On 22 projects that we had never looked at, the five rules of `v0.0.1` list 134 places instead of 294, without the AI model. On the 15 projects of the benchmark, a scan with all 15 rules costs 14 cents in total, instead of 28 with five. It leaves 183 places to read instead of 235, and all known bugs are still in there.
 
 - zeroday goes more by types and imports to find out which function a call means, also for generic types.
 - Each field of a struct, tuple or closure counts by itself, also if the value is in a map.
@@ -19,6 +19,8 @@
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.
 - A scan gives the same result on a busy computer. Before, it could skip a large file there.
 - Places that get the same data one after another are one issue.
+
+A scan takes longer than with `v0.0.1`: 189 seconds instead of 137 for six large projects.
 
 **What to change in rules for `v0.0.1`**
 

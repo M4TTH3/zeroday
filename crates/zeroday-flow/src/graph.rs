@@ -247,32 +247,6 @@ pub struct Graph {
     pub(crate) vars: Vec<Variable>,
 }
 
-/// A part of an input that is still in the result of a function, such as `self.store` after
-/// `fn store(&self) -> &Store { &self.store }`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Given {
-    /// The part of the result.
-    pub at: Path,
-    /// The number of the input, and the part of that.
-    pub input: usize,
-    pub part: Path,
-    /// Whether it is only one of several there, such as `self.stores[0]`.
-    pub is_an_item: bool,
-    pub access: Access,
-}
-
-/// What a function can do with an input.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Access {
-    /// It is a `&App`, or something like an `Arc<App>` is on the way. So only what is in a
-    /// `Mutex` or a `DashMap` can change.
-    Read,
-    /// It is a `&mut App`, or the function has opened the `Mutex`.
-    Write,
-    /// It is `app: App` or `out: W`, so it depends on what the caller gives.
-    AsGiven,
-}
-
 /// Whether code runs something.
 pub fn runs(code: &Kind) -> bool {
     matches!(

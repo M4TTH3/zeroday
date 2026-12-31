@@ -173,7 +173,15 @@ impl<'a> Facts<'a> {
 
     /// Who asks for something that depends on the answer, if we do not know how.
     pub fn questions_about_unknown(&self) -> Questions<'a> {
-        Questions::about(self.unknown.iter().copied(), self.check)
+        let mut questions = Questions::about(self.unknown.iter().copied(), self.check);
+        if !questions.asked.is_empty() {
+            // After `if !ok { return; }`, an `x.save()?` does not run for a no.
+            let ways = self.ways(&|_| false).into_iter();
+            let after = ways.flat_map(|after| after.nodes).collect();
+            let asked = &mut questions.asked;
+            asked.retain(|code| code.can_run_after(self.check, &after));
+        }
+        questions
     }
 
     /// What can run after the check, until `stop` says yes. The second part is for the next round
@@ -466,7 +474,6 @@ impl<'a> Facts<'a> {
             return None;
         }
         let is_good = case.is_good();
-        let first = call.arg(0);
         let is = |is: Option<bool>| Some(Fact::about(call, Case::is(is?)));
         // The closure in `is_ok_and(|ok| ok)` gives what it gets.
         let gives_content = || {
@@ -505,11 +512,6 @@ impl<'a> Facts<'a> {
                 }
             },
         }
-        // What the other value is, as in `unwrap_or(false)` and `unwrap_or_else(|_| false)`.
-        let other = || {
-            let other = first.filter(|other| !can_leave_early(*other))?;
-            Some(self.value_of(other.body().unwrap_or(other)))
-        };
         match (name, is_good) {
             ("is_ok" | "is_some", _) => is(is_good),
             ("is_err" | "is_none", _) => is(is_good.map(|is_good| !is_good)),
@@ -518,9 +520,14 @@ impl<'a> Facts<'a> {
             ("is_ok_and" | "is_some_and" | "is_none_or" | "map_or" | "map_or_else", Some(true)) => {
                 gives_content()
             }
-            ("map_or" | "map_or_else" | "or" | "unwrap_or" | "unwrap_or_else", Some(false)) => {
-                Some(Fact::about(call, other()?))
+            ("unwrap_or_else", Some(false)) if call.arg(0).is_some_and(Code::never_comes_back) => {
+                self.panics.insert(call.place.node);
+                None
             }
+            (
+                "map_or" | "map_or_else" | "or" | "or_else" | "unwrap_or" | "unwrap_or_else",
+                Some(false),
+            ) => self.with_other_value(fact, call),
             ("map" | "and" | "and_then" | "filter", Some(false)) => Some(same),
             ("map", Some(true)) => Some(Fact::about(call, Case::GOOD)),
             ("err", is_good) => {
@@ -528,8 +535,12 @@ impl<'a> Facts<'a> {
                 Some(Fact::about(call, case))
             }
             ("or" | "or_else", Some(true)) => Some(same),
-            // The `false` of a `bool`.
-            ("unwrap_or_default", Some(false)) => is(Some(false)),
+            ("unwrap_or_default", Some(false)) => {
+                // Only a `bool` gives a `false` here.
+                let ty = call.type_of();
+                let is_bool = ty.is_some_and(|ty| ty.names().any(|name| name == "bool"));
+                is(is_bool.then_some(false))
+            }
             ("expect" | "unwrap", Some(false)) | ("expect_err" | "unwrap_err", Some(true)) => {
                 self.panics.insert(call.place.node);
                 None
@@ -544,6 +555,24 @@ impl<'a> Facts<'a> {
                 _ => None,
             },
         }
+    }
+
+    /// What `value.unwrap_or(false)`, `value.or_else(|e| Err(e))` and the like give after a no.
+    fn with_other_value(&mut self, fact: &Fact<'a>, call: Code<'a>) -> Option<Fact<'a>> {
+        let other = call.arg(0)?;
+        if other.always_fails() {
+            return Some(Fact::about(call, Case::ERR));
+        }
+        if can_leave_early(other) {
+            return None;
+        }
+        let case = self.value_of(other.body().unwrap_or(other));
+        if !case.is_known() {
+            // In `check().or_else(|e| convert(e))?`, the error can come from the answer.
+            let has_error = other.body().is_some() || call.name() == "or_else";
+            self.note_unknown(fact, call, has_error);
+        }
+        Some(Fact::about(call, case))
     }
 
     /// What `a && b` or `a == b` gives if this is one of its sides.
@@ -590,10 +619,7 @@ impl<'a> Facts<'a> {
         // In `let role = if ok { Role::Admin } else { Role::Guest }`, the answer is in the role.
         let branches = branches_of(code);
         let has_answer = branches.contains(&fact.code);
-        let is_open = match branch {
-            Some(branch) => is_fixed(branch),
-            None => has_answer || branches.into_iter().any(is_fixed),
-        };
+        let is_open = has_answer || branches.into_iter().any(is_fixed);
         if is_open && fact.case.is_known() {
             let has_error = has_answer && fact.case.is_good().is_some();
             self.note_unknown(fact, code, has_error);
@@ -706,7 +732,6 @@ impl<'a> Facts<'a> {
         let mut found = Vec::new();
         for pattern in places.patterns {
             let all = options(pattern);
-            let is_only = all.len() == 1;
             let is_variable = |option: &Code| matches!(option.kind(), Kind::Binding { .. });
             if let Some(list) = list.filter(|_| all.iter().any(is_variable)) {
                 self.note_unknown(fact, list, true);
@@ -717,12 +742,10 @@ impl<'a> Facts<'a> {
             });
             for part in parts {
                 self.asked.by_pattern(part, fact.inside);
-                if is_only {
-                    found.push(Fact {
-                        code: part,
-                        ..*fact
-                    });
-                }
+                found.push(Fact {
+                    code: part,
+                    ..*fact
+                });
             }
         }
         let by = places.by;
@@ -1005,14 +1028,20 @@ fn can_change(variable: Code) -> bool {
 
 /// Whether a closure can end before its last value, as with a `return`.
 fn can_leave_early(closure: Code) -> bool {
-    if !matches!(closure.kind(), Kind::Closure { .. }) {
+    let Kind::Closure { body, .. } = *closure.kind() else {
         return false;
-    }
+    };
+    let last = closure.at(body).last_values();
     let tree = &closure.source().tree;
     let node = closure.place.node;
     let after = closure.order_of(node).after(tree, node, &|_| false);
     after.is_none_or(|after| {
         let mut exits = after.exits.iter();
-        exits.any(|(_, kind)| !matches!(kind, ExitKind::End | ExitKind::Panic))
+        exits.any(|&(node, kind)| match kind {
+            ExitKind::End | ExitKind::Panic => false,
+            // An `Err(e)` at the end is one too.
+            ExitKind::Error => !last.contains(&closure.at(node)),
+            _ => true,
+        })
     })
 }

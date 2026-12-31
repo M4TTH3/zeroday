@@ -1407,11 +1407,18 @@ fn many_answers_are_no_problem() {
             200,
             false,
         ),
+        // Another field each time.
+        (
+            "x.ok_# = check(&x); if x.is_bad() { return Err(E); } ",
+            300,
+            false,
+        ),
         ("tokio::spawn(must(check(&x))); ", all, true),
         ("info!(\"{}\", check(&x)); ", all, true),
     ] {
         let expected = if is_known { 0 } else { count };
-        let body = line.repeat(count);
+        let lines = (0..count).map(|n| line.replace('#', &n.to_string()));
+        let body: String = lines.collect();
         let code = format!(
             "fn check(x: &X) -> bool {{ x.y }} fn deny(ok: bool) -> R {{ if ok {{ Ok(()) }} else {{ Err(E) }} }}
             async fn must(ok: bool) {{ assert!(ok) }}
@@ -1626,8 +1633,8 @@ fn it_says_if_somebody_unknown_gets_the_answer() {
             ),
             (
                 "bool",
-                "x.s.ok = check(&x); x.s.show()?; a()",
-                &lost("x.s.show()?"),
+                "x.s.ok = check(&x); if x.s.show() { return Err(E); } a()",
+                &lost("Err(E)"),
             ),
             (
                 "bool",
@@ -1646,8 +1653,8 @@ fn it_says_if_somebody_unknown_gets_the_answer() {
             ),
             (
                 "bool",
-                "if check(&x) { x.ok = true; } x.show()?; a()",
-                &lost("x.show()?"),
+                "if check(&x) { x.ok = true; } if x.show() { return Err(E); } a()",
+                &lost("Err(E)"),
             ),
             (
                 "bool",
@@ -1661,8 +1668,8 @@ fn it_says_if_somebody_unknown_gets_the_answer() {
             ),
             (
                 "bool",
-                "while y { x.load()?; x.ok = check(&x); } a()",
-                "?, a, Error x.load()?, End a()",
+                "while y { if x.old() { return Err(E); } x.ok = check(&x); } a()",
+                &lost("Err(E)"),
             ),
             // The caller gets it.
             (
@@ -1827,6 +1834,13 @@ fn the_answers_of_a_join_are_in_a_tuple() {
             "b, a, Error r?, End a()",
             "b, a, Error r?, End a()",
         ),
+        // Nobody knows what is in a constant.
+        (
+            result,
+            "match tokio::join!(check(&x), b()) { FINE => a(), _ => return Err(E) }",
+            "b, a, End a(), Error Err(E)",
+            "b, a, End a(), Error Err(E)",
+        ),
         // We do not follow `r.0`.
         (
             result,
@@ -1877,7 +1891,7 @@ fn a_value_can_stand_for_the_answer() {
             "Result<User, E>",
             "let role = match check(&x) { Ok(user) => user.role, Err(_) => Role::Nobody }; let ok = match role { Role::Admin => 1, _ => return Err(E) }; a()",
             lost,
-            both,
+            lost,
         ),
         (
             "Option<User>",
@@ -2091,6 +2105,17 @@ fn a_future_only_panics_where_somebody_waits() {
                 "bool",
                 "timeout(d, must(check(&x))).await; a()",
                 "?, a, End a()",
+            ),
+            // It also goes somewhere else.
+            (
+                "bool",
+                "let f = must(check(&x)); if y { f.await; } else { x.f = f; x.go(); } a()",
+                "?, a, End a()",
+            ),
+            (
+                "bool",
+                "let f = must(check(&x)); if y { f.await; } else { tokio::spawn(f).await?; } a()",
+                "?, a, Error tokio::spawn(f).await?, End a()",
             ),
             (
                 "bool",
@@ -2607,4 +2632,319 @@ fn small_things_that_keep_or_lose_the_answer() {
             ),
         ],
     );
+}
+
+/// What a method gives instead of an error, and whether the code goes on with that.
+#[test]
+fn a_method_can_give_something_else_after_a_no() {
+    let result = "Result<(), E>";
+    let user = "Result<User, E>";
+    let both = |code: &str| format!("a, Error {code}, End a()");
+    let lost = |code: &str| format!("?, a, Error {code}, End a()");
+    let only = |code: &str| format!("Error {code}");
+    after_no_with(
+        "fn deny(e: E) -> Result<(), E> { Err(e) }
+        fn die(e: E) -> ! { log(e); std::process::exit(1) }
+        fn stop(e: E) -> ! { quit(1) }
+        trait Rules { fn user(e: E) -> User; fn again(e: E) -> Result<(), E>; }
+        fn fail(e: E) { panic!(\"{e}\") }
+        fn allow(e: E) -> Result<(), E> { Ok(()) }",
+        &[
+            // The same error again.
+            (
+                result,
+                "check(&x).or_else(|e| Err(e.into()))?; a()",
+                &only("check(&x).or_else(|e| Err(e.into()))?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(|e| { log(e); Err(E) })?; a()",
+                &only("check(&x).or_else(|e| { log(e); Err(E) })?"),
+            ),
+            (result, "check(&x).or_else(|_| Ok(()))?; a()", "a, End a()"),
+            (
+                result,
+                "check(&x).or_else(|e| { x.go(e)?; Ok(()) })?; a()",
+                &both("check(&x).or_else(|e| { x.go(e)?; Ok(()) })?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(deny)?; a()",
+                &only("check(&x).or_else(deny)?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(|e| deny(e))?; a()",
+                &only("check(&x).or_else(|e| deny(e))?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(|e| { return Err(e); })?; a()",
+                &only("check(&x).or_else(|e| { return Err(e); })?"),
+            ),
+            // It never comes back.
+            (
+                result,
+                "check(&x).unwrap_or_else(|e| panic!(\"{e}\")); a()",
+                "Panic check(&x).unwrap_or_else(|e| panic!(\"{e}\"))",
+            ),
+            (
+                result,
+                "check(&x).unwrap_or_else(|e| { log(e); std::process::exit(1) }); a()",
+                "Panic check(&x).unwrap_or_else(|e| { log(e); std::process::exit(1) })",
+            ),
+            (
+                user,
+                "check(&x).unwrap_or_else(|e| { log(e); User }); a()",
+                "a, End a()",
+            ),
+            (
+                result,
+                "check(&x).unwrap_or_else(die); a()",
+                "Panic check(&x).unwrap_or_else(die)",
+            ),
+            (
+                result,
+                "check(&x).unwrap_or_else(stop); a()",
+                "Panic check(&x).unwrap_or_else(stop)",
+            ),
+            (
+                result,
+                "check(&x).unwrap_or_else(|e| stop(e)); a()",
+                "Panic check(&x).unwrap_or_else(|e| stop(e))",
+            ),
+            (
+                result,
+                "check(&x).unwrap_or_else(fail); a()",
+                "Panic check(&x).unwrap_or_else(fail)",
+            ),
+            // Nobody knows what these are.
+            (
+                result,
+                "check(&x).unwrap_or_else(Rules::user); a()",
+                "a, End a()",
+            ),
+            (
+                result,
+                "check(&x).or_else(Rules::again)?; a()",
+                &lost("check(&x).or_else(Rules::again)?"),
+            ),
+            (
+                user,
+                "let u = check(&x).unwrap_or_else(|e| x.guest(e)); u.validate()?; a()",
+                &lost("u.validate()?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(x.other)?; a()",
+                &lost("check(&x).or_else(x.other)?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(again)?; a()",
+                &lost("check(&x).or_else(again)?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(allow)?; a()",
+                &lost("check(&x).or_else(allow)?"),
+            ),
+            (
+                result,
+                "check(&x).unwrap_or_else(only_log); a()",
+                "a, End a()",
+            ),
+            (
+                result,
+                "check(&x).or_else(|e| x.again(e))?; a()",
+                &lost("check(&x).or_else(|e| x.again(e))?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(|e| { if y { return Ok(()); } Err(e) })?; a()",
+                &both("check(&x).or_else(|e| { if y { return Ok(()); } Err(e) })?"),
+            ),
+            (
+                result,
+                "check(&x).or_else(|e| if y { Ok(()) } else { Err(e) })?; a()",
+                &lost("check(&x).or_else(|e| if y { Ok(()) } else { Err(e) })?"),
+            ),
+            (
+                result,
+                "check(&x).or(x.again())?; a()",
+                &both("check(&x).or(x.again())?"),
+            ),
+            // A `false` is one of a `bool`, and others look at a `0`.
+            (
+                "Result<bool, E>",
+                "if !check(&x).unwrap_or_default() { return Err(E); } a()",
+                &only("Err(E)"),
+            ),
+            (
+                user,
+                "let u = check(&x).unwrap_or_default(); if u.id == 0 { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "Result<u8, E>",
+                "if check(&x).unwrap_or_default() == 0 { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "",
+                "if !check(&x).unwrap_or_default() { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                user,
+                "let u = check(&x).unwrap_or_default(); log(u); a()",
+                "a, End a()",
+            ),
+            // The answer picks another value.
+            (
+                result,
+                "let n = match check(&x) { Ok(_) => 200, Err(e) => e.code() }; if n != 200 { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                result,
+                "let n = match check(&x) { Ok(_) => x.code(), Err(_) => 500 }; if n == 500 { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                result,
+                "let n = match check(&x) { Ok(_) => 200, Err(e) => e.code() }; log(n); a()",
+                "a, End a()",
+            ),
+        ],
+    );
+}
+
+/// After `x.ok = check(&x)`, something about all of `x` can look at that.
+#[test]
+fn a_method_can_ask_for_the_answer_in_a_field() {
+    let both = |code: &str| format!("a, Error {code}, End a()");
+    let lost = |code: &str| format!("?, a, Error {code}, End a()");
+    let only = |code: &str| format!("Error {code}");
+    after_no_with(
+        "struct Db; impl Db {
+            fn put(&self, n: u8) -> Result<(), E> { if n > 9 { Err(E) } else { Ok(()) } } }
+        struct X { db: Db } impl X {
+            fn keep(&self) -> Result<(), E> { self.db.put(1)?; Ok(()) }
+            fn validate(&self) -> Result<(), E> { if self.ok { Ok(()) } else { Err(E) } }
+            fn ensure(&self) -> Result<(), E> { ensure!(self.ok, \"no\"); Ok(()) }
+            fn id(&self) -> Result<u8, E> { self.id.ok_or(E) }
+            fn save(&self) -> Result<(), E> { db().write(self)?; Ok(()) }
+            fn save_good(&self) -> Result<(), E> { self.validate()?; self.save() }
+            fn save_all(&self) -> Result<(), E> { self.save_good() }
+            fn save_twice(&self) -> Result<(), E> { self.save()?; self.save_twice() }
+            async fn store(&self) -> Result<(), E> { db().write(self).await }
+            fn is_bad(&self) -> bool { !self.ok } }",
+        &[
+            (
+                "bool",
+                "x.ok = check(&x); x.validate()?; a()",
+                &lost("x.validate()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); x.ensure()?; a()",
+                &lost("x.ensure()?"),
+            ),
+            ("bool", "x.ok = check(&x); x.id()?; a()", &lost("x.id()?")),
+            (
+                "bool",
+                "x.ok = check(&x); x.save_good()?; a()",
+                &lost("x.save_good()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); x.save_all()?; a()",
+                &lost("x.save_all()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); x.save_twice()?; a()",
+                &both("x.save_twice()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); x.keep()?; a()",
+                &both("x.keep()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); if x.is_bad() { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); if x.validate().is_err() { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            // The error is one of the database. Somebody forgot to look at the field.
+            (
+                "bool",
+                "x.ok = check(&x); x.save()?; a()",
+                &both("x.save()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); x.store().await?; a()",
+                &both("x.store().await?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); if x.save().is_err() { return Err(E); } a()",
+                &both("Err(E)"),
+            ),
+            (
+                "bool",
+                "if !check(&x) { x.failed += 1; } x.save()?; a()",
+                &both("x.save()?"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); x.show()?; a()",
+                &both("x.show()?"),
+            ),
+            // This never runs after a no.
+            (
+                "bool",
+                "let ok = check(&x); x.ok = ok; if !ok { return Err(E); } x.validate()?; a()",
+                &only("Err(E)"),
+            ),
+            (
+                "bool",
+                "let ok = check(&x); x.ok = ok; x.validate()?; if !ok { return Err(E); } a()",
+                "?, Error x.validate()?, Error Err(E)",
+            ),
+            ("bool", "x.validate()?; x.ok = check(&x); a()", "a, End a()"),
+            (
+                "bool",
+                "while y { x.validate()?; x.ok = check(&x); } a()",
+                "?, a, Error x.validate()?, End a()",
+            ),
+        ],
+    );
+}
+
+/// In a struct with many methods, we do not look into all of them.
+#[test]
+fn many_methods_can_call_each_other() {
+    let answers = |count: usize| {
+        let next = |i: usize| (i + 1) % count;
+        let method = |i: usize| {
+            let calls = format!("self.m{}()?; self.m{}()?;", next(i), next(i * 7));
+            format!("fn m{i}(&self) -> Result<(), E> {{ {calls} Ok(()) }}")
+        };
+        let methods: String = (0..count).map(method).collect();
+        let uses: String = (0..20).map(|i| format!("x.m{}()?;", i % count)).collect();
+        let body = format!(
+            "x.ok = check(&x); {uses} a() }} struct X; impl X {{ {methods} }} fn last() {{"
+        );
+        after(false, "bool", &body)
+    };
+    assert!(answers(10).starts_with("a, Error"));
+    assert!(answers(400).starts_with("?, a, Error"));
 }

@@ -8,12 +8,12 @@ use zeroday_ast::{
     Tree, Type, VariableId, ends, macro_name, only_says_that_it_stopped,
 };
 
-use crate::fields::{Fields, Meeting, Path};
+use crate::fields::{Fields, Meeting, Path, makes_a_value};
 use crate::fixed;
 use crate::foreign;
 use crate::graph::{
-    About, Action, Arrow, Block, Call, Change, Given, Graph, Handed, Step, StepId, Test, Value,
-    Var, Variable,
+    About, Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var,
+    Variable,
 };
 use crate::lent::is_lent_to_write;
 use crate::letters;
@@ -25,7 +25,7 @@ use crate::values;
 mod errors;
 mod given;
 
-pub use given::given_back;
+pub use given::{Given, given_back};
 
 /// How many steps, and how many blocks, a function can have. The longest ones in
 /// real code have about 20,000 steps, and are written by programs.
@@ -251,6 +251,14 @@ impl Link {
                 part: self.part.then(beyond),
                 ..self
             }),
+        }
+    }
+
+    /// The same for a value that has this one at some place.
+    fn inside(self, place: Path) -> Self {
+        Link {
+            at: place.then(self.at).all_of_it(),
+            ..self
         }
     }
 
@@ -578,8 +586,7 @@ impl<'a> Builder<'a> {
         };
         let (name, of) = (self.text(method), self.place(receiver));
         if library::only_gives_the_value(name) {
-            let ty = self.project.type_of(of)?;
-            return (ty.name.rsplit("::").next() == Some("Entry")).then_some(Path::WHOLE);
+            return Some(Path::WHOLE);
         }
         match library::in_map_at(self.project, of, name, args.len())?.0 {
             InMap::Entry | InMap::Values => Some(self.about.fields.in_tuple(1, 2)),
@@ -882,10 +889,7 @@ impl<'a> Builder<'a> {
     /// Links a part of a variable to what its new value can point to, and gives that.
     fn link_part(&mut self, var: Var, at: Path, value: Value) -> Vec<Link> {
         let targets = self.targets(value);
-        let links = targets.iter().map(|link| Link {
-            at: at.then(link.at).all_of_it(),
-            ..*link
-        });
+        let links = targets.iter().map(|link| link.inside(at));
         self.point_to(var, links.collect());
         targets
     }
@@ -2382,8 +2386,13 @@ impl<'a> Builder<'a> {
             if can_change {
                 changes.extend(self.changes(number, value, is_borrowed, writes));
             }
+            if is_receiver && !is_own && changes.len() > known && self.only_sends(open) {
+                changes.truncate(known);
+                continue;
+            }
             let more = self.changes(number, value, true, writes || is_own);
-            // Nobody knows if `lib::Client::new(&app)` has anything of the `app`.
+            // Nobody knows if `lib::Client::new(&app)` has anything of the `app`. We also give up if
+            // the way to it was too long to keep.
             let more = more.into_iter().filter(|change| !change.part.is_vague());
             shared.extend(more.filter(|change| !changes[known..].contains(change)));
         }
@@ -2417,6 +2426,16 @@ impl<'a> Builder<'a> {
             true => &open.values[..1],
             false => &open.values[..],
         };
+        if let Some(names) = self.names_of_new(open.node) {
+            let count = values.len();
+            let links = values.iter().enumerate().flat_map(|(number, &value)| {
+                let place = self.about.fields.place_in_new(&names, number, count);
+                self.targets(value)
+                    .into_iter()
+                    .map(move |link| link.inside(place))
+            });
+            return (None, links.collect());
+        }
         // Many values have an `Arc` somewhere. That says nothing about what `app.run()` gives, but
         // `Worker::new(app.names.clone())` has that one.
         let keeps_all = open.keeps_fields || self.takes_in(open.node);
@@ -2429,6 +2448,15 @@ impl<'a> Builder<'a> {
         // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
         let given = values.iter().skip(usize::from(open.has_receiver));
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
+        // A statement is not a part of its connection. What it gets goes to the database.
+        let is_answer = open.has_receiver
+            && !targets.is_empty()
+            && !gives_a_part
+            && !open.keeps_fields
+            && self.only_sends(open);
+        if is_answer {
+            targets.clear();
+        }
         for link in &mut targets {
             link.is_an_item |= is_a_part;
             // Who has what is in the `Mutex` can write into it.
@@ -2436,6 +2464,29 @@ impl<'a> Builder<'a> {
             *link = open.link(*link);
         }
         (owner.map(|owner| open.link(owner)), targets)
+    }
+
+    /// The names of the struct or the case in `Row(id, name)`, which makes one of them.
+    fn names_of_new(&self, node: NodeId) -> Option<Vec<String>> {
+        let Kind::Call { callee, .. } = *self.tree.kind(node) else {
+            return None;
+        };
+        let names = self.file.names.globals(callee).to_vec();
+        makes_a_value(self.project, &names).then_some(names)
+    }
+
+    /// Whether this is a method of a connection or a client from a library that sends what it gets,
+    /// as in `conn.execute(sql, params![name])`. Then the name is in the database, and not in the
+    /// `conn`.
+    fn only_sends(&self, open: &OpenCall) -> bool {
+        let name = self.name_of(open.node);
+        name.is_some_and(library::only_sends) && {
+            let ty = self.project.type_of(self.place(open.args[0]));
+            ty.is_some_and(|ty| {
+                let is_own = ty.with_target().any(|ty| self.project.is_own(&ty.name));
+                library::does_a_job(&ty) && !is_own
+            })
+        }
     }
 
     /// Whether this is a method of a library that gives a part of its value, or only says

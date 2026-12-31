@@ -804,3 +804,85 @@ fn a_write_goes_where_its_field_points_to() {
         ]);
     }
 }
+
+/// What a query gets goes to the database. It is not in the connection, and in nothing around that.
+#[test]
+fn what_a_query_gets_is_not_in_its_connection() {
+    let count = |body: &str, last: &str| {
+        // Only three fields are told apart, so the `table` is as far away as the `conn`.
+        let code = format!(
+            "use std::sync::Arc; use parking_lot::Mutex; use rusqlite::{{params, Connection}};
+             struct Store {{ conn: Arc<Mutex<Connection>>, api: Arc<Mutex<lib::Client>>, table: String }}
+             struct Cache {{ store: Store }} struct Audit {{ cache: Cache }} struct App {{ audit: Audit }}
+             impl Store {{
+                 fn find(&self, name: &str) {{ {body} }}
+                 fn clear(&self) {{ {last} }}
+             }}
+             impl Cache {{
+                 fn find(&self, name: &str) {{ self.store.find(name) }}
+                 fn clear(&self) {{ self.store.clear() }}
+             }}
+             impl Audit {{
+                 fn find(&self, name: &str) {{ self.cache.find(name) }}
+                 fn clear(&self) {{ self.cache.clear() }}
+             }}
+             fn f(State(app): State<App>, Query(p): Query<P>) {{
+                 app.audit.find(&p.name);
+                 app.audit.clear();
+             }}"
+        );
+        look(&sql(), &full(&code)).routes.len()
+    };
+    for body in [
+        "self.conn.lock().execute(FIND, params![name]);",
+        "let mut found = self.conn.lock().prepare(FIND).unwrap(); found.execute([name]);",
+        "let mut conn = self.conn.lock(); let all = conn.transaction().unwrap(); all.execute(FIND, [name]);",
+        "let conn = self.conn.clone(); let name = name.to_string();
+         spawn_blocking(move || { conn.lock().prepare(FIND)?.query_map([name], read) });",
+        "self.api.lock().send(name);",
+    ] {
+        assert_eq!(count(body, "sqlx::query(&self.table);"), 0, "{body}");
+    }
+    // This one keeps it.
+    let body = "self.api.lock().set_url(name);";
+    assert_eq!(count(body, "sqlx::query(self.api.lock().url());"), 1);
+}
+
+/// A `Clone` by hand, or a function that makes a new one around the same `Arc`.
+#[test]
+fn a_new_one_around_a_shared_one() {
+    let count = |write: &str, shown: &str| {
+        let code = format!(
+            "use std::sync::{{Arc, Mutex}};
+             struct Row {{ id: String, other: String }}
+             struct Shared(Arc<Mutex<Row>>);
+             impl Clone for Shared {{ fn clone(&self) -> Self {{ Shared(self.0.clone()) }} }}
+             impl Shared {{
+                 fn handle(&self) -> Self {{ Self(Arc::clone(&self.0)) }}
+                 fn set(&self, s: S) {{ self.0.lock().unwrap().id = s; }}
+             }}
+             struct Pair(Shared, Mutex<Row>);
+             enum Kind {{ One(Shared), Two(u8, Shared) }}
+             fn two(one: &Shared) -> Kind {{ Kind::Two(1, one.clone()) }}
+             struct App {{ row: Arc<Mutex<Row>> }}
+             impl App {{ fn db(&self) -> Shared {{ Shared(self.row.clone()) }} }}
+             f {{ let o: Shared = load(); let a: App = load(); {write} sqlx::query(&{shown}); }}"
+        );
+        look(&sql(), &full(&code)).routes.len()
+    };
+    let row = "o.0.lock().unwrap()";
+    for write in [
+        "let d = o.clone(); d.set(p.name);",
+        "o.clone().set(p.name);",
+        "let d = o.handle(); d.set(p.name);",
+        "let d = Pair(o.clone(), load()); d.0.set(p.name);",
+        "if let Kind::Two(_, d) = two(&o) { d.set(p.name); }",
+    ] {
+        assert_eq!(count(write, &format!("{row}.id")), 1, "{write}");
+        assert_eq!(count(write, &format!("{row}.other")), 0, "{write}");
+    }
+    assert_eq!(count("a.db().set(p.name);", "a.row.lock().unwrap().id"), 1);
+    // The other one is new.
+    let write = "let d = Pair(o.clone(), load()); d.1.lock().unwrap().id = p.name;";
+    assert_eq!(count(write, &format!("{row}.id")), 0);
+}

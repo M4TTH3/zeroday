@@ -43,6 +43,11 @@ pub fn waits(name: &str) -> Option<Waits> {
     })
 }
 
+/// Whether a type with this name is a task, as in [`Waits::InTask`].
+pub fn is_task(ty: &str) -> bool {
+    matches!(ty, "JoinHandle" | "ScopedJoinHandle")
+}
+
 /// What a method of a list, an iterator or a set of tasks gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listed {
@@ -104,6 +109,13 @@ mod tests {
         ] {
             assert_eq!(waits(name), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn knows_the_type_of_a_task() {
+        assert!(is_task("JoinHandle") && is_task("ScopedJoinHandle"));
+        // One of these has no answer, or one after the other.
+        assert!(!is_task("AbortHandle") && !is_task("JoinSet"));
     }
 
     #[test]

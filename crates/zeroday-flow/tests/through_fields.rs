@@ -460,6 +460,7 @@ fn a_type_can_be_in_one_of_a_library() {
         "async fn go(heads: moka::future::Cache<u8, Head>) { run(&heads.get_with(1, new()).await.end) }",
         "async fn go(heads: lib::Cache<Head>) { run(&heads.get().end) }",
         "fn go(heads: lib::StringHashMap<Head>) { run(&heads.get(KEY).unwrap().end) }",
+        "fn go(heads: lib::Collection<Head>) { run(&heads.first().end) }",
         // Other than most senders, these also give it back.
         "fn go(head: &tokio::sync::watch::Sender<Head>) { run(&head.borrow().end) }",
         "use tokio::sync::watch; fn go(head: &watch::Sender<Head>) { run(&head.subscribe().borrow().end) }",
@@ -751,6 +752,9 @@ fn an_answer_of_a_client_is_not_the_client() {
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.into() } }",
         "fn new() -> Head { let clients = vec![Client::new()]; Head { start: text(), end: clients.first().unwrap() } }",
         "fn new() -> Head { let client: mongodb::Client = Client::new().into(); Head { start: text(), end: client.database(NAME) } }",
+        "fn new() -> Head { let pool: lib::Pool = Client::new().into(); Head { start: text(), end: pool.get().unwrap() } }",
+        // Another library has something with the same name.
+        "fn new() -> Head { let all: lib::ConnectionManager = Client::new().into(); Head { start: text(), end: all.get(KEY) } }",
         // These have it, but are no client themselves.
         "fn new() -> Head { let all = tokio::sync::RwLock::new(&Client::new()); Head { start: text(), end: all.read() } }",
         "fn new() -> Head { let retry = lib::Retry::new(&Client::new()); Head { start: text(), end: retry } }",
@@ -806,12 +810,49 @@ fn an_answer_of_a_client_is_not_the_client() {
         let wrong: Vec<_> = wrong.iter().filter(|(n, _)| *n != expected).collect();
         assert!(wrong.is_empty(), "should have {expected:?}: {wrong:#?}");
     }
+    let before = &format!("{GO} fn read() -> String {{ String::new() }}");
     // A text is still data if somebody only looks at it.
     let texts = [
-        "fn new() -> Head { let all = read(); Head { start: text(), end: lib::decode(&all) } } fn read() -> String { String::new() }",
+        "fn new() -> Head { let all = read(); Head { start: text(), end: lib::decode(&all) } }",
         "fn new(all: &mut Vec<u8>) -> Head { let all: Vec<u8> = read(); Head { start: text(), end: lib::decode(&all) } }",
+        // It has a client, but also gets a text.
+        "fn new(client: &lib::Client) -> Head { let mut mail = lib::Mail::new(&client); mail.set_body(read()); Head { start: text(), end: mail.finish() } }",
+        "fn new(client: &lib::Client) -> Head { let mut mail = lib::Mail::new(&client).unwrap(); mail.set_body(read()); Head { start: text(), end: mail.finish() } }",
+        // Both the client and the question have it.
+        "fn new() -> Head { let client = lib::Client::new(&read()); let path = read(); Head { start: text(), end: client.fetch(&path).text() } }",
+        "fn new() -> Head { let client = lib::Client::new(&read()); let path = read(); Head { start: text(), end: lib::clean(&client, &path) } }",
+        // Everybody who has the `App` can put something into its cache.
+        "struct App { all: moka::sync::Cache<u8, String> } fn put(app: &App) { app.all.insert(1, read()); } fn new(app: &App) -> Head { Head { start: text(), end: app.all.get(&1).unwrap() } }",
     ];
-    each_has((1, 0), GO, &texts);
+    each_has((1, 0), before, &texts);
+    each_has(
+        (0, 0),
+        before,
+        &[
+            "fn new() -> Head { let users = lib::Users::new(&lib::Client::new(&read())); Head { start: text(), end: users.first().name } }",
+            "fn new() -> Head { let conn: &mut diesel::PgConnection = lib::connect(&read()); Head { start: text(), end: users.filter(a).first::<User>(conn).unwrap().name } }",
+            "fn new() -> Head { let conn: &mut diesel::PgConnection = lib::connect(&read()); let all = users.load::<User>(conn).unwrap(); Head { start: text(), end: all.first().name } }",
+        ],
+    );
+}
+
+/// Nobody else gets what is in a map that only one function has.
+#[test]
+fn a_map_of_one_function_is_not_given_away() {
+    each_has(
+        (0, 0),
+        "use std::collections::HashMap; fn go(head: &Head) { run(&head.end) }",
+        &[
+            "fn fill() { let mut all: HashMap<u8, Head> = HashMap::new(); all.insert(1, Head { start: text(), end: read() }); }",
+        ],
+    );
+    each_has(
+        (1, 0),
+        "fn go(head: &Head) { run(&head.end) }",
+        &[
+            "fn fill(all: &moka::sync::Cache<u8, Head>) { all.insert(1, Head { start: text(), end: read() }); }",
+        ],
+    );
 }
 
 /// Only what surely does a job is asked for something else. All other types of a library can be
