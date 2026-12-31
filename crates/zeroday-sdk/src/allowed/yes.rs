@@ -56,6 +56,20 @@ fn can_say_no(code: Code, ty: &Type) -> bool {
     ty.with_parts().any(|ty| ty.name == "bool" || has_cases(ty))
 }
 
+/// Whether a struct of the project has a field that can say no, as `Decision { allowed: bool }` does.
+pub(crate) fn has_answer_in_field(code: Code, ty: &Type) -> bool {
+    let definitions = code.project().defined(&ty.name).iter();
+    let definitions = definitions.map(|&place| Code { place, ..code });
+    let mut fields = definitions.flat_map(Code::parts);
+    fields.any(|field| match *field.kind() {
+        Kind::FieldDef { ty, .. } => {
+            let ty = field.at(ty).type_of();
+            ty.is_some_and(|ty| can_say_no(field, &ty))
+        }
+        _ => false,
+    })
+}
+
 /// How many `Ok(..)` or `Some(..)` there are around the answer of this type, and whether there is a
 /// `bool` in there. If nobody knows the latter, there can also be more of the first. `None` if
 /// nobody can say what a no is, or if there is none.

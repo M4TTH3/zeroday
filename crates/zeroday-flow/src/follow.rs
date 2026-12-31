@@ -687,6 +687,11 @@ impl<'a> Follower<'a> {
     ) {
         let stop = Stop::at(self.place(self.graph.step(step).node));
         let source = Mark::new(self.source(stop.place));
+        let (parts, is_through_field) = match &untrusted {
+            Some(Untrusted::Parts(parts)) => (*parts, false),
+            Some(Untrusted::Fields(parts)) => (&parts[..], true),
+            _ => (&[][..], false),
+        };
         match untrusted {
             None => {}
             Some(Untrusted::All) if is_all_of_it => {
@@ -695,9 +700,9 @@ impl<'a> Follower<'a> {
                 }
             }
             Some(Untrusted::All) => self.mark_new(fact, step, var, source, stop, None),
-            Some(Untrusted::Parts(parts) | Untrusted::Fields(parts)) => {
+            Some(Untrusted::Parts(_) | Untrusted::Fields(_)) => {
                 let stop = Stop {
-                    is_through_field: matches!(untrusted, Some(Untrusted::Fields(_))),
+                    is_through_field,
                     ..stop
                 };
                 for &(part, ref trail) in parts {

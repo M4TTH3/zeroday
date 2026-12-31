@@ -65,7 +65,10 @@ pub fn value_ends(
         place: root,
         first: value,
         body,
-        last: tree.last_values(body).into_iter().collect(),
+        last: project
+            .last_values(Place { node: body, ..root })
+            .into_iter()
+            .collect(),
         is_drop: &|call| is_drop(project, Place { node: call, ..root }),
     };
     let mut found = ValueEnds::default();
@@ -89,7 +92,18 @@ pub fn value_ends(
         let asked = RefCell::new(Vec::new());
         let never = |answer| {
             let without = is_without(project, root, &values, answer);
-            asked.borrow_mut().extend(without);
+            // A plain name fits an error too, so that is no question.
+            let is_asked = match *tree.kind(answer.question) {
+                Kind::LetCondition { pattern, .. } => !always_fits(
+                    project,
+                    Place {
+                        node: pattern,
+                        ..root
+                    },
+                ),
+                _ => true,
+            };
+            asked.borrow_mut().extend(without.filter(|_| is_asked));
             without.is_some()
         };
         let Some(after) = order.after_unless(tree, start, &stop, &never) else {
@@ -221,14 +235,7 @@ impl Follow<'_> {
             ..past
         };
         match self.tree.kind(node) {
-            Kind::Await { .. } => {
-                let is_same = past.can_be_lost && !past.is_ready && self.waits_for_it(past, before);
-                Past {
-                    is_ready: true,
-                    can_be_lost: past.can_be_lost && !is_same,
-                    ..past
-                }
-            }
+            Kind::Await { .. } => self.past_await(past, before),
             Kind::OrReturn { .. } => Past::OPEN,
             Kind::Call { callee, .. } => {
                 into_call(!is_case(self.tree, *callee) && self.can_fail(node, true))
@@ -242,6 +249,16 @@ impl Follow<'_> {
             },
             Kind::MethodCall { .. } | Kind::New { .. } | Kind::Macro { .. } => Past::OPEN,
             _ => past,
+        }
+    }
+
+    /// What we know after somebody waited for `code`, which has the value.
+    fn past_await(&self, past: Past, code: NodeId) -> Past {
+        let is_same = past.can_be_lost && !past.is_ready && self.waits_for_it(past, code);
+        Past {
+            is_ready: true,
+            can_be_lost: past.can_be_lost && !is_same,
+            ..past
         }
     }
 
@@ -326,9 +343,60 @@ impl Follow<'_> {
             _ => None,
         });
         match on.flatten() {
-            Some(on) => values.get(&on).copied().unwrap_or(from),
+            Some(on) => {
+                let past = values.get(&on).copied().unwrap_or(from);
+                // A branch of a `select!` waits like an `.await`.
+                match self.life.select_around(stay.scope) {
+                    Some(_) if stay.is_line => self.past_await(past, on),
+                    _ => past,
+                }
+            }
             None => Past::OPEN,
         }
+    }
+
+    /// The `select!` that drops the value if another branch is faster, as for the `task` in
+    /// `x = task => a(), _ = stop() => b()`. If a branch only makes a future, there was no value yet.
+    fn lost_in_select(
+        &self,
+        stay: &Stay,
+        values: &HashMap<NodeId, Past>,
+        after: &After,
+        done: &dyn Fn(NodeId) -> bool,
+    ) -> Option<NodeId> {
+        let select = self.life.select_around(stay.scope)?;
+        let last = *stay.values.last().filter(|_| stay.is_line)?;
+        let is_reached = stay.values.len() == 1 || after.nodes.binary_search(&last).is_ok();
+        let past = values.get(&last).filter(|_| is_reached)?;
+        let kind = self.tree.kind(last);
+        let is_call = matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. });
+        let start = Past {
+            is_direct: past.is_direct || last == self.first && is_call,
+            ..*past
+        };
+        let is_future = !past.is_ready && self.waits_for_it(start, last);
+        let Kind::Macro { args, .. } = self.tree.kind(select) else {
+            return None;
+        };
+        let mut others = args.iter().filter(|&&branch| branch != stay.scope);
+        let is_faster = |&branch: &NodeId| self.can_win(branch, done);
+        (!is_future && others.any(is_faster)).then_some(select)
+    }
+
+    /// Whether a branch of a `select!` can be the first one, without something that is `done` in what
+    /// it waits for. The one for `else` or `complete` only runs if nothing is left to wait for.
+    fn can_win(&self, branch: NodeId, done: &dyn Fn(NodeId) -> bool) -> bool {
+        let waits_for = match *self.tree.kind(branch) {
+            Kind::If { condition, .. } => condition,
+            Kind::Match { on, .. } => on,
+            _ => {
+                let start = self.tree.node(branch).span.start as usize;
+                let before = self.tree.source()[..start].trim_end();
+                let name = before.strip_suffix("=>").unwrap_or("").trim_end();
+                return name.ends_with("default") || name.ends_with(')');
+            }
+        };
+        !self.tree.inside(waits_for).any(done)
     }
 
     /// Where a call that got the value gave an error, so that nobody has it any more. `asked` are the
@@ -411,6 +479,12 @@ impl Follow<'_> {
             }
         }
         let has_break = !found.is_empty();
+        let select = self.life.select_around(stay.scope);
+        let is_in_select = |node| {
+            let is_it = |around| Some(around) == select || stay.selects.contains(&around);
+            let has_select = select.is_some() || !stay.selects.is_empty();
+            has_select && self.tree.around(node).any(is_it)
+        };
         let mut is_elsewhere = false;
         for &node in after.stops.iter().filter(|&&node| !done(node)) {
             let is_jump = matches!(self.tree.kind(node), Kind::Continue { .. });
@@ -419,6 +493,8 @@ impl Follow<'_> {
                 () if stay.ends.contains(&node) || is_jump => found.push(node),
                 () if self.is_round(stay, node) => found.push(node),
                 () if node == stay.scope => is_over = true,
+                // Another branch, where the value never was.
+                () if is_in_select(node) => {}
                 () => is_elsewhere = true,
             }
         }
@@ -433,6 +509,7 @@ impl Follow<'_> {
         // After a guard that says no, the next arm has it.
         let has_guard = matches!(self.tree.kind(stay.scope), Kind::Arm { guard: Some(_), .. });
         found.extend(again);
+        found.extend(self.lost_in_select(stay, values, after, done));
         // It went on somewhere else, and nobody knows how.
         let is_lost = is_elsewhere && !is_passed && !has_jump && !has_guard && stay.also.is_empty();
         let mut found: Vec<_> = found
@@ -474,18 +551,19 @@ impl Follow<'_> {
             is_seen(root.as_ref().unwrap_or(node))
         };
         let is_value = |&node: &NodeId| {
-            let is_around = matches!(
-                self.tree.kind(node),
-                Kind::Arm { .. }
-                    | Kind::Assign { .. }
-                    | Kind::Binding { .. }
-                    | Kind::Block { .. }
-                    | Kind::If { .. }
-                    | Kind::Loop { .. }
-                    | Kind::Match { .. }
-                    | Kind::Named { .. }
-                    | Kind::Param { .. }
-            );
+            let is_around = self.life.is_select(node)
+                || matches!(
+                    self.tree.kind(node),
+                    Kind::Arm { .. }
+                        | Kind::Assign { .. }
+                        | Kind::Binding { .. }
+                        | Kind::Block { .. }
+                        | Kind::If { .. }
+                        | Kind::Loop { .. }
+                        | Kind::Match { .. }
+                        | Kind::Named { .. }
+                        | Kind::Param { .. }
+                );
             !is_around && (node == start || is_here(&node))
         };
         let values = stay.values.iter().copied();

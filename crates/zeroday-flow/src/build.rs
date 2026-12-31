@@ -3172,6 +3172,10 @@ impl<'a> Builder<'a> {
                     // Nothing reads it here, so it is not like other picked code.
                     None => self.value_of(target),
                 };
+                // But `left -= 4` reads what was in there.
+                if is_added {
+                    self.if_picked(target, place);
+                }
                 // `user.name = a` leaves nothing of the old name.
                 let replaced = match (self.tree.kind(target), place) {
                     (Kind::Field { .. }, Value::In(var, ..)) if !is_added => Some(var),

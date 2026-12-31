@@ -261,6 +261,7 @@ impl Plugin for AsksWrongNames {
             endpoint.is_behind("crate::is_behind"),
             endpoint.has_input("crate::has_input"),
             function.always_calls("crate::always_calls"),
+            function.always_tries("crate::always_tries"),
             function.is_named("crate::is_named"),
             function.is_surely_named("crate::is_surely_named"),
             function.is_in("crate::is_in"),

@@ -16,11 +16,11 @@ use std::collections::HashMap;
 pub(crate) use self::chosen::Interfaces;
 use self::chosen::{Choice, Chosen, Given, Inputs, MAX_BEFORE};
 use crate::calls::MAX_COMPARED;
-use crate::ends::macro_name;
+use crate::ends::{is_select, macro_name};
 use crate::macro_words::is_input;
 use crate::made::{Functions, Use, Value};
 use crate::names::VariableId;
-use crate::project::{File, FileId, Place, Project};
+use crate::project::{File, Place, Project};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
 use crate::{Kind, Literal, NodeId, Span, Tree, library, std_io, std_types};
 
@@ -37,6 +37,12 @@ impl Project {
     /// one that we do not know.
     pub fn outer_type_of(&self, place: Place) -> Option<Type> {
         Search::new(self).value(place).filter(Type::is_known)
+    }
+
+    /// The type that somebody wrote down, such as the `Vec<Page>` in `fn f(all: Vec<Page>)`. After
+    /// `type Pages = Vec<Page>`, it is that for `Pages` too.
+    pub fn written_type(&self, ty: Place) -> Option<Type> {
+        Search::new(self).written(ty).filter(Type::is_known)
     }
 
     /// The full names a method can have, such as `app::Store::clean` for
@@ -95,59 +101,6 @@ impl Project {
             names.extend(others.map(|name| format!("{name}::{method}")));
         }
         names
-    }
-
-    /// What the code asks of the type that a call uses a method on, if that is a type parameter
-    /// or any type with a trait. One list for each trait, with all of its full names. That type
-    /// has to have all of them.
-    pub(crate) fn asked_of_type(&self, call: Place) -> Vec<Vec<String>> {
-        let file = self.file(call.file);
-        let asked = |ty: &str| {
-            if self.is_trait(ty) {
-                return vec![vec![ty.to_owned()]];
-            }
-            let traits = self.asked_traits(call, ty).into_iter();
-            let names = traits.map(|at| self.file(at.file).names.globals(at.node).to_vec());
-            names.collect::<Vec<_>>()
-        };
-        let Kind::MethodCall { receiver, .. } = *file.tree.kind(call.node) else {
-            // `S::size(x)` or `<S as Num>::size(x)`
-            let name = file.tree.name_node(call.node);
-            let ty = match file.tree.kind(name) {
-                Kind::Path { types, .. } if self.is_in_brackets(call.file, name) => types.first(),
-                _ => None,
-            };
-            return match ty {
-                Some(&ty) => file
-                    .names
-                    .globals(ty)
-                    .iter()
-                    .flat_map(|ty| asked(ty))
-                    .collect(),
-                None => {
-                    let names = file.names.globals(name).iter();
-                    let owners = names.filter_map(|name| Some(name.rsplit_once("::")?.0));
-                    owners.flat_map(asked).collect()
-                }
-            };
-        };
-        let node = receiver;
-        let ty = self.outer_type_of(Place { node, ..call });
-        let mut all = ty.into_iter().flat_map(|ty| self.with_all_targets(ty));
-        let found = all.find_map(|ty| match self.is_up_to_the_caller(&ty.name) {
-            true => Some(asked(&ty.name)),
-            false => self.is_trait(&ty.name).then(|| {
-                let traits = ty.names().filter(|name| self.is_trait(name));
-                traits.map(|name| vec![name.to_owned()]).collect()
-            }),
-        });
-        found.unwrap_or_default()
-    }
-
-    /// Whether a path starts with a type in brackets, as `<S as Num>::size` does.
-    fn is_in_brackets(&self, file: FileId, path: NodeId) -> bool {
-        let tree = &self.file(file).tree;
-        tree.text(tree.node(path).span).starts_with('<')
     }
 
     /// The names a method may have if nobody says what the type is, but a library made the value.
@@ -306,7 +259,7 @@ impl Project {
     }
 
     /// This type and what it points to, also through a `Deref` of the project.
-    fn with_all_targets(&self, ty: Type) -> impl Iterator<Item = Type> {
+    pub(crate) fn with_all_targets(&self, ty: Type) -> impl Iterator<Item = Type> {
         /// A type can lead back to itself.
         const MAX: usize = 10;
 
@@ -886,6 +839,17 @@ impl<'a> Search<'a> {
         match macro_name(self.project, file, path.node)? {
             "format" => Some(Type::plain("String")),
             // `vec![item; 3]`, and not a list in a list as in `vec![[item; 3]]`.
+            // `x = load() => x` looks like an `if` to us.
+            "select" | "select_biased" => {
+                let branches = args.iter().map(|&branch| match *file.tree.kind(branch) {
+                    Kind::If { then, .. } => Place { node: then, ..path },
+                    _ => Place {
+                        node: branch,
+                        ..path
+                    },
+                });
+                self.same_type(branches)
+            }
             "vec" => {
                 let tree = &self.project.file(path.file).tree;
                 let item = args.first().and_then(|&only| tree.repeated_in_macro(only));
@@ -1287,7 +1251,7 @@ impl<'a> Search<'a> {
                 return Some(ty).filter(Type::is_known);
             }
         }
-        if let Some(ty) = self.read_by_library(call, owner.as_ref(), method, types) {
+        if let Some(ty) = self.read_by_library(call, owner.as_ref(), (method, types, args)) {
             return Some(ty);
         }
         if let [node] = types[..] {
@@ -1768,7 +1732,8 @@ impl<'a> Search<'a> {
             });
         }
         // The `<T>::Row` of a function is `<K>::Row` for somebody who calls it with a `K`.
-        if let Some((owner, part)) = ty.name.split_once(">::")
+        if ty.name.starts_with('<')
+            && let Some((owner, part)) = ty.name.split_once(">::")
             && let Some(index) = generics
                 .iter()
                 .position(|&name| tree.text(name) == &owner[1..])
@@ -2000,8 +1965,7 @@ impl<'a> Search<'a> {
 
     /// Whether this is the `x = load()` of a branch in `select!`, which waits for `load()`.
     fn is_branch(&self, condition: Place) -> bool {
-        let file = self.project.file(condition.file);
-        let tree = &file.tree;
+        let tree = &self.project.file(condition.file).tree;
         // In `x = load(), if is_open`, the reader puts both together.
         let is_and = |id: &NodeId| matches!(tree.kind(*id), Kind::Binary { .. });
         let mut around = tree.around(condition.node).skip_while(is_and);
@@ -2009,8 +1973,7 @@ impl<'a> Search<'a> {
             .next()
             .is_some_and(|id| matches!(tree.kind(id), Kind::If { .. }));
         let outer = around.next().filter(|_| is_if);
-        matches!(outer.map(|id| tree.kind(id)), Some(Kind::Macro { path, .. })
-            if matches!(macro_name(self.project, file, *path), Some("select" | "select_biased")))
+        outer.is_some_and(|node| is_select(self.project, Place { node, ..condition }))
     }
 
     /// The type of an input of a closure, if one of the project's own functions says

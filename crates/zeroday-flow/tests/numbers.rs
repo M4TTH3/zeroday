@@ -9,7 +9,7 @@ use zeroday_flow::{Taint, call, numbers_read};
 /// function.
 fn found<'a>(taint: &Taint, codes: &[&'a str]) -> Vec<&'a str> {
     let start = "use bytes::{Buf, Bytes}; use byteorder::{LE, ReadBytesExt}; use tokio::io::AsyncReadExt;
-        struct Frame { size: u32 } impl Frame { fn read(d: &mut Bytes) -> Frame { Frame { size: d.get_u32() } } }";
+        enum Kind { A, B } struct Frame { size: u32 } impl Frame { fn read(d: &mut Bytes) -> Frame { Frame { size: d.get_u32() } } }";
     let is_found = |code: &&&str| {
         let code = format!(
             "{start} async fn f(mut r: File, mut s: TcpStream, mut d: Bytes, b: &[u8], text: &str, i: usize) {{ {code} }}"
@@ -39,6 +39,10 @@ const LARGE: &[&str] = &[
     "reserve((b[0] as u32) << 24 | (b[1] as u32) << 16);",
     "let byte = r.read_u8()? as u64; reserve(byte << i);",
     "reserve(u64::from(r.read_u8()?) << i);",
+    "reserve(u32::from(b[0]) << 16);",
+    "reserve((x as u64) << 0x10);",
+    "reserve((x as u64) << 16_u32);",
+    "let high: u16 = make(); reserve(u32::from(high) << 16);",
     // Another function reads it.
     "let frame = Frame::read(&mut d); reserve(frame.size);",
 ];
@@ -52,6 +56,7 @@ const SMALL: &[&str] = &[
     "let (rest, n) = be_u16(b)?; reserve(n);",
     "reserve(b[0] as usize);",
     "reserve(usize::from(b[i]));",
+    "reserve(u32::from(b[0]));",
 ];
 
 #[test]
@@ -87,8 +92,15 @@ fn other_numbers_are_no_source() {
         "reserve(text.as_bytes()[0] as usize);",
         "reserve(1 << i);",
         "let shard: u32 = make(); reserve((shard as u64) << 32);",
+        "let shard: u32 = make(); reserve(u64::from(shard) << 32);",
+        "let kind = Kind::A; reserve((kind as u32) << 16);",
+        "let is_new = i > 5; reserve((is_new as u32) << 16);",
+        "let letter = 'a'; reserve((letter as u32) << 16);",
         // It is only a small part of a number.
         "let byte: u8 = make(); reserve((byte as u32) << 4);",
+        "let byte: u8 = make(); reserve((byte as u32) << 0x8);",
+        "let byte: u8 = make(); reserve((byte as u32) << 4_u32);",
+        "let byte: u8 = make(); reserve((byte as u16) << i);",
         "let n = r.read_u32::<LE>()?; reserve(5);",
     ];
     assert_eq!(found(&taint, &codes), [""; 0]);

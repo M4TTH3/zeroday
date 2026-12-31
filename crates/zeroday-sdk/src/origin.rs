@@ -306,7 +306,7 @@ impl<'a> Code<'a> {
                 continue;
             };
             // Each value that an `if` or a `match` can give.
-            let values = from.source().tree.last_values(from.place.node);
+            let values = from.project().last_values(from.place);
             for value in values.into_iter().map(|value| from.at(value)) {
                 if value.gives_mutable() {
                     return true;
@@ -333,7 +333,7 @@ impl<'a> Code<'a> {
                     if name.ends_with("_mut") || bodies.into_iter().any(Code::returns_mutable) {
                         return true;
                     }
-                    if !KEEP_ITEMS.contains(&name) && !only_opens(name) {
+                    if !keeps_items(name) {
                         return false;
                     }
                 }
@@ -345,6 +345,11 @@ impl<'a> Code<'a> {
             }
         }
     }
+}
+
+/// Whether what a method gives is a part of what it is called on, so that a `&mut` stays one.
+pub(crate) fn keeps_items(method: &str) -> bool {
+    KEEP_ITEMS.contains(&method) || only_opens(method)
 }
 
 /// Whether a method gives what is in a value, and no copy of it.

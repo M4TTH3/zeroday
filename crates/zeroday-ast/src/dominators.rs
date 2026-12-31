@@ -10,6 +10,8 @@ pub(crate) struct Dominators {
     last: Vec<Option<u32>>,
     /// Each comes after all that lead to it, but for the ways back in a loop.
     rank: Vec<u32>,
+    /// A number for each point, and the first one after those of all points behind it.
+    behind: Vec<(u32, u32)>,
 }
 
 impl Dominators {
@@ -18,6 +20,7 @@ impl Dominators {
         let mut all = Dominators {
             last: vec![None; next.len()],
             rank: vec![u32::MAX; next.len()],
+            behind: vec![(0, 0); next.len()],
         };
         for (rank, &point) in (0..).zip(&order) {
             all.rank[point as usize] = rank;
@@ -38,7 +41,38 @@ impl Dominators {
                 }
             }
         }
+        all.count_behind(&order);
         all
+    }
+
+    /// Gives a number to each point, so that those behind it have the next ones.
+    fn count_behind(&mut self, order: &[u32]) {
+        let mut sizes = vec![1; self.last.len()];
+        for &point in order.iter().rev() {
+            if let Some(last) = self.last_before(point) {
+                sizes[last as usize] += sizes[point as usize];
+            }
+        }
+        // The next free number behind each point.
+        let mut free = vec![1; self.last.len()];
+        for &point in order {
+            let first = match self.last_before(point) {
+                Some(last) => {
+                    let free = &mut free[last as usize];
+                    std::mem::replace(free, *free + sizes[point as usize])
+                }
+                None => 0,
+            };
+            free[point as usize] = first + 1;
+            self.behind[point as usize] = (first, first + sizes[point as usize]);
+        }
+    }
+
+    /// The numbers of all points that no way gets to without this one, which has the first of them.
+    /// `None` if it is never reached.
+    pub(crate) fn behind(&self, point: u32) -> Option<(u32, u32)> {
+        let is_reached = point == START || self.last_before(point).is_some();
+        is_reached.then(|| self.behind[point as usize])
     }
 
     /// All points that no way to one of these can avoid, from the last to the first. If there is
@@ -47,12 +81,17 @@ impl Dominators {
         &self,
         points: impl Iterator<Item = u32>,
     ) -> impl Iterator<Item = u32> {
-        let reached = points.filter(|&point| self.last_before(point).is_some());
-        let last = reached.reduce(|a, b| self.last_common(a, b));
+        let last = self.last_of(points).filter(|&point| point != START);
         std::iter::successors(last, |&point| self.last_before(point))
     }
 
-    fn last_before(&self, point: u32) -> Option<u32> {
+    /// The last point that no way to one of these can avoid. If there is only one, that is it.
+    pub(crate) fn last_of(&self, points: impl Iterator<Item = u32>) -> Option<u32> {
+        let reached = points.filter(|&point| self.behind(point).is_some());
+        reached.reduce(|a, b| self.last_common(a, b))
+    }
+
+    pub(crate) fn last_before(&self, point: u32) -> Option<u32> {
         self.last[point as usize]
     }
 

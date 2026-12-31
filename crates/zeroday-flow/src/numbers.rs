@@ -15,7 +15,8 @@ const ORDERS: &[&str] = &["_le", "_ne"];
 const FROM_BYTES: &[&str] = &["from_be_bytes", "from_le_bytes", "from_ne_bytes"];
 
 /// Whole numbers with what their type is called in Rust or in a name such as `read_uint`, and
-/// how many bits they have without the one for the sign.
+/// how many bits they have without the one for the sign. `readers.rs` in `zeroday-ast` has the
+/// same names with the type that a method gives.
 const TYPES: &[(&str, u32)] = &[
     ("i128", 127),
     ("i16", 15),
@@ -38,6 +39,9 @@ const TYPES: &[(&str, u32)] = &[
     ("uint128", 128),
     ("usize", 64),
 ];
+
+/// The largest types that one part of a number has, as in `(high as u32) << 16`.
+const PARTS: &[&str] = &["i16", "i8", "u16", "u8"];
 
 /// Those that no function reads, because their size is different on each computer.
 const OF_THE_COMPUTER: &[&str] = &["isize", "usize"];
@@ -101,7 +105,8 @@ pub struct NumbersRead {
 /// - `be_u32` and `le_u16`, as in `nom` and `winnow`
 /// - `u32::from_be_bytes(..)`, `from_le_bytes` and `from_ne_bytes`
 /// - functions such as `decode_varint` and `read_uleb128`
-/// - `data[0] as usize`, if `data` is an input with bytes, and `(byte as u32) << 16`
+/// - `data[0] as usize`, if `data` is an input with bytes
+/// - `(byte as u32) << 16`, if the `byte` has 8 or 16 bits, or a type that we do not know
 ///
 /// It has no numbers out of a text, as in `line.parse::<u32>()`, and no `read_f32`.
 ///
@@ -219,14 +224,8 @@ fn put_together(project: &Project, code: Place) -> Option<u128> {
     let Kind::Binary { op, left, right } = *tree.kind(code.node) else {
         return None;
     };
-    let is_far = match tree.kind(right) {
-        Kind::Literal(_) => {
-            let bits = tree.text(tree.node(right).span).parse();
-            bits.is_ok_and(|bits: u32| bits >= LEAST_BITS)
-        }
-        _ => true,
-    };
-    if tree.text(op) != "<<" || !is_far {
+    let bits = || written_number(tree.text(tree.node(right).span));
+    if tree.text(op) != "<<" || bits().is_some_and(|bits| bits < LEAST_BITS) {
         return None;
     }
     let left = Place { node: left, ..code };
@@ -234,25 +233,45 @@ fn put_together(project: &Project, code: Place) -> Option<u128> {
     widened(project, left).or_else(|| widened(project, made_from(project, left)?))
 }
 
-/// The largest number of the type in `byte as u32`. In `(shard as u64) << 32`, a `shard: u32`
-/// is no byte of a number.
-fn widened(project: &Project, code: Place) -> Option<u128> {
-    let is_large = |code: Place| {
-        let ty = project.type_of(code)?;
-        largest_of(&ty.name).filter(|&largest| largest > u16::MAX.into())
+/// The number in `16`, `0x10` and `16_u32`. `None` for a variable.
+fn written_number(text: &str) -> Option<u32> {
+    let digits = text.split(['i', 'u']).next()?.replace('_', "");
+    let number = match digits.strip_prefix("0x") {
+        Some(digits) => u32::from_str_radix(digits, 16),
+        None => digits.parse(),
     };
+    number.ok()
+}
+
+/// The largest number of the type in `byte as u32`. In `(shard as u64) << 32`, a `shard: u32`
+/// is no byte of a number, and neither is a `bool` or an enum.
+fn widened(project: &Project, code: Place) -> Option<u128> {
+    let (largest, value) = turned(project, code)?;
+    let ty = project.type_of(value);
+    let is_part = ty.is_none_or(|ty| PARTS.contains(&ty.name.as_str()));
+    Some(largest).filter(|&largest| is_part && largest > u16::MAX.into())
+}
+
+/// The largest number of the type in `x as u32` or `u32::from(x)`, and the `x`.
+fn turned(project: &Project, code: Place) -> Option<(u128, Place)> {
     let tree = &project.file(code.file).tree;
-    let on = |node| Place { node, ..code };
-    match *tree.kind(code.node) {
-        Kind::Cast { value, .. } => is_large(code).filter(|_| is_large(on(value)).is_none()),
+    let (ty, value) = match *tree.kind(code.node) {
+        Kind::Cast { value, .. } => (project.type_of(code)?.name, value),
         Kind::Call { ref args, .. } => {
+            let &[value] = &args[..] else {
+                return None;
+            };
             let is_it = |ty: &str| project.is_named(code, &format!("{ty}::from"));
             let (ty, _) = TYPES.iter().find(|(ty, _)| is_it(ty))?;
-            let is_wide = args.iter().any(|&arg| is_large(on(arg)).is_some());
-            largest_of(ty).filter(|&largest| !is_wide && largest > u16::MAX.into())
+            ((*ty).to_owned(), value)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let value = Place {
+        node: value,
+        ..code
+    };
+    Some((largest_of(&ty)?, value))
 }
 
 /// The `b` in `let a = b` and `let Some(a) = b`, for a use of `a`.
@@ -278,20 +297,10 @@ fn around_pattern(project: &Project, variable: Place, created: NodeId) -> Option
 fn byte_of_input(project: &Project, code: Place) -> Option<u128> {
     let file = project.file(code.file);
     let tree = &file.tree;
-    let value = match *tree.kind(code.node) {
-        Kind::Cast { value, .. } => value,
-        Kind::Call { ref args, .. } => match args[..] {
-            [value] if project.is_named(code, "usize::from") => value,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let Kind::Index { of, index } = *tree.kind(value) else {
+    let (_, value) = turned(project, code)?;
+    let Kind::Index { of, .. } = *tree.kind(value.node) else {
         return None;
     };
-    if matches!(tree.kind(index), Kind::Other { name: "range", .. }) {
-        return None;
-    }
     let of = Place { node: of, ..code };
     let created = file.names.created_at(file.names.variable(of.node)?);
     let Kind::Param { ty: Some(ty), .. } = *tree.kind(around_pattern(project, of, created)?) else {

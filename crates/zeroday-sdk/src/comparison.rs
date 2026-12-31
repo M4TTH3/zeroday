@@ -1,16 +1,15 @@
 //! What the comparisons around some code say about a value.
 
 mod changed;
+mod known;
 mod questions;
 mod ranges;
 mod value;
 
+use crate::sources::SharedCompared;
 use crate::{Code, Kind};
-pub(crate) use changed::ChangesIn;
-use changed::{Since, are_changed};
-use questions::asked_by;
-use ranges::in_loop;
-use value::{Value, same_values};
+use changed::{ChangeOf, IsChanged};
+pub(crate) use known::Compared;
 
 /// Something that is known about a value, such as the `count <= MAX` after
 /// `if count > MAX { return; }`. See [`Code::comparisons`].
@@ -184,48 +183,6 @@ impl<'a> Asked<'a> {
             ..self
         }
     }
-
-    /// What this says about a value, and what must not change until then. `same` is the value, and
-    /// what it was made from.
-    fn about(self, same: &[Value<'a>]) -> Option<(Comparison<'a>, Since<'a>)> {
-        let left = match self.left {
-            Side::Code(code) => same_values(code),
-            Side::LengthOf(list) => {
-                let lists = same_values(list).into_iter();
-                lists.map(Value::length).collect()
-            }
-            Side::Number(_) => return None,
-        };
-        let pairs = same.iter().enumerate();
-        let mut pairs =
-            pairs.flat_map(|one| left.iter().enumerate().map(move |other| (one, other)));
-        // After `let i = n;`, a check of `n` is also about `i`, as long as nothing changes `n`.
-        let is_same =
-            |((count, one), (other_count, other)): ((usize, &Value<'a>), (usize, &Value<'a>))| {
-                one == other && (count + other_count == 0 || one.never_changes())
-            };
-        if !pairs.any(is_same) {
-            return None;
-        }
-        let (other, number) = match self.right {
-            Side::Code(code) => (Some(without_borrow(code)), None),
-            Side::LengthOf(_) => return None,
-            Side::Number(number) => (None, Some(number)),
-        };
-        let mut sides = vec![(same.first()?.clone(), self.sign)];
-        sides.extend(other.map(|other| (Value::of(other), self.sign.turned())));
-        let comparison = Comparison {
-            code: self.code,
-            sign: self.sign,
-            other,
-            number,
-        };
-        let since = Since {
-            code: self.since,
-            sides,
-        };
-        Some((comparison, since))
-    }
 }
 
 /// The `b` in `a.cmp(&b)`.
@@ -268,9 +225,19 @@ impl<'a> Code<'a> {
     /// The value can also be a field, an item such as `rows[i].count`, or `start + 4`. A `count as
     /// u64` is the same as `count` if each number fits into the new type.
     ///
-    /// If something can change one of the sides between the comparison and here, it is not in the
-    /// list. That goes by the same rules as [`Code::variable_changes`]. For an `f64`,
-    /// `!(a > b)` does not say that `a` is at most `b`, because of NaN.
+    /// It is only in the list if both sides are surely still the same. So after `page.refill()`, for a
+    /// `page` that is `mut` or a `&mut`, nothing is known about `page.size` if `refill` is not a
+    /// function of the project. The same goes for `lib::fill(page)`, and for reading twice, as with
+    /// two `input.u32()?`. After `count -= 1`, a `count < MAX` is still there if something says that
+    /// `count` was not zero. Otherwise it can be the largest number of all in a release build.
+    ///
+    /// What others change at the same time is not seen if the name does not show it. `flag.load(..)`
+    /// and `cell.get()` are another value each time, and so is a function of the project that calls
+    /// them. But for the `queue.len()` of a library, for a `static mut` that another function changes,
+    /// and for a pointer to a variable, a comparison stays in the list.
+    ///
+    /// For an `f64`, `!(a > b)` does not say that `a` is at most `b`, because of NaN. If there are
+    /// hundreds of comparisons before this code, only the last ones are in the list.
     ///
     /// To follow data that must not be zero, tell a [`Taint`](crate::Taint) which places are fine.
     /// This also works if the check is in one function, and the division in another one:
@@ -313,25 +280,47 @@ impl<'a> Code<'a> {
         if !can_have_some {
             return Vec::new();
         }
-        let same = same_values(self);
-        let conditions = self.conditions().into_iter();
-        let asked = same.iter().flat_map(in_loop);
-        let asked = asked.chain(conditions.flat_map(asked_by));
-        let asked = asked.flat_map(|one| [one, one.turned()]);
-        let (found, since): (Vec<_>, Vec<_>) = asked.filter_map(|one| one.about(&same)).unzip();
-        let changed = are_changed(&since, self).into_iter();
-        let found = found.into_iter().zip(changed);
-        let found = found.filter_map(|(one, is_changed)| (!is_changed).then_some(one));
-        found.collect()
+        let Some(function) = self.function() else {
+            return Vec::new();
+        };
+        let compared = function.compared();
+        let compared = compared.get();
+        compared.map_or_else(Vec::new, |all| all.comparisons(self, function))
+    }
+
+    fn compared(self) -> SharedCompared {
+        self.sources()
+            .compared_in(self.place, || Compared::of(self))
+    }
+
+    /// Whether something in the function changes this variable, which is not `mut`.
+    pub(crate) fn changes_of_variable(self) -> IsChanged {
+        let Some(function) = self.function() else {
+            return IsChanged::default();
+        };
+        let compared = function.compared();
+        let changes = compared.get().map(|all| all.changes(function));
+        let changes = changes.and_then(|all| all.get(&changed::variable(self)));
+        changes.map_or_else(IsChanged::default, |all| IsChanged::of(all, function))
+    }
+
+    /// Every `wanted` place in this function that surely changes a variable, or a part of one.
+    pub(crate) fn changes_inside(self, wanted: impl Fn(Code<'a>) -> bool) -> Vec<ChangeOf<'a>> {
+        let compared = self.compared();
+        let changes = compared.get().map(|all| all.changes(self));
+        changes.map_or_else(Vec::new, |all| changed::sure_changes(all, self, wanted))
     }
 
     /// Whether two pieces of code name the same variable, or the same part of one, such as both
     /// `header.count` in `if header.count > MAX { header.count = MAX; }`. A `&`, `*`, `?` or
-    /// `.clone()` around it does not matter.
+    /// `.clone()` around it does not matter. After `let target = &tmp;`, the `target` is the `tmp`
+    /// too, as long as `target` cannot become something else. After `let target = tmp;` it is not,
+    /// because that can be a copy. [`Code::is_same_value`] is for those.
     ///
     /// Two variables can have the same name, and then this is `false`. For an item such as
     /// `rows[i]`, the `i` has to be the same variable too. Constants and `static`s work as well,
-    /// also in two files. For anything else, such as `load()`, it is `false`.
+    /// also in two files. A method that only looks is a part of the variable, so two `rows.len()` are
+    /// the same. For anything else, such as `load()`, `random.gen()` or `list.lock()`, it is `false`.
     ///
     /// **It does not say that the value is the same.** Something can have changed the variable in
     /// between. For numbers, [`Code::comparisons`] knows that.

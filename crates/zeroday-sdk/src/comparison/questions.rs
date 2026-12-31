@@ -265,11 +265,24 @@ fn can_be(pattern: Code) -> Option<[bool; 3]> {
     Some(found)
 }
 
+/// Whether one side is a number such as `0.5` or `1e3`, so that it can be a NaN too.
 fn can_be_nan(side: Side) -> bool {
+    /// So that strange code does not take forever.
+    const MAX_PARTS: usize = 50;
+
     let Side::Code(code) = side else {
         return false;
     };
     let ty = code.type_of();
+    let is_float = |code: Code| {
+        let text = code.text();
+        // The `e` in `1e3`, but not the one in `3usize`.
+        let is_small =
+            |(_, after): (&str, &str)| after.starts_with(|one: char| !one.is_alphabetic());
+        let has_point = text.contains(['.', 'f']) || text.split_once('e').is_some_and(is_small);
+        let is_number = matches!(code.kind(), Kind::Literal(Literal::Number));
+        is_number && has_point && !text.starts_with("0x")
+    };
     ty.is_some_and(|ty| matches!(&*ty.name, "f32" | "f64"))
-        || matches!(code.kind(), Kind::Literal(Literal::Number)) && code.text().contains('.')
+        || code.inside().take(MAX_PARTS).any(is_float)
 }

@@ -14,7 +14,7 @@ impl Order {
         // What is in a closure has no point here, as that is one piece.
         let is_reached = |&node: &NodeId| self.is_reached(node);
         let returns = |node: &NodeId| match *tree.kind(*node) {
-            Kind::Return { value: Some(value) } => tree.last_values(value),
+            Kind::Return { value: Some(node) } => project.last_values(Place { node, ..code }),
             _ => Vec::new(),
         };
         // These are the values of a `return match x { .. }`, which is in the list itself.

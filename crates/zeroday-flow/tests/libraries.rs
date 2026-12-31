@@ -27,6 +27,19 @@ fn check(sinks: &[&'static str], bad: &[&str], fine: &[&str]) {
     assert!(wrong.is_empty(), "should have another number: {wrong:#?}");
 }
 
+/// A `*` brings what its module has, and hides nothing else.
+#[test]
+fn a_star_of_the_standard_library_hides_no_file() {
+    let bad = [
+        "use std::io::prelude::*; f { std::fs::File::open(p.name); }",
+        "use std::io::prelude::*; use std::fs::File; f { File::open(p.name); }",
+        "use std::cmp::Ordering::*; use std::fs; f { fs::File::open(p.name); }",
+        "use std::fs::*; f { File::open(p.name); }",
+    ];
+    let fine = ["use std::fs::*; struct File; f { File::open(p.name); }"];
+    check(&FILES[..1], &bad, &fine);
+}
+
 /// A name like this, as an input of a function.
 fn with_input(ty: &str) -> String {
     format!("fn f(x: {ty}) {{ sqlx::query(&x.name()); }}")

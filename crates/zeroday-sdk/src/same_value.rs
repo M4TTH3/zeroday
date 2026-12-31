@@ -48,9 +48,12 @@ impl<'a> Code<'a> {
     /// ```
     ///
     /// It knows numbers, texts, letters, variants, structs, tuples and arrays, and `&`, `*` and
-    /// `.clone()` make no difference. What somebody can change, such as a `static mut`, is `None`. A call can give something else each time, so two calls of `now()` are
-    /// `None`. Only what a constant is made with, `Duration` and `String::new()` always give the
-    /// same.
+    /// `.clone()` make no difference. What somebody can change, such as a `static mut`, is `None`.
+    ///
+    /// A call can give something else each time, so two calls of `now()` are `None`. Only what a
+    /// constant is made with, `Duration` and `String::new()` always give the same. After
+    /// `let start = now(); let first = &start;`, `first` and `start` are the same, because that is one
+    /// call.
     pub fn is_same_value(self, other: Code<'a>) -> Option<bool> {
         let mut todo = vec![(self, other, true)];
         let mut is_known = true;
@@ -58,7 +61,14 @@ impl<'a> Code<'a> {
             let Some((a, b, is_exact)) = todo.pop() else {
                 return is_known.then_some(true);
             };
-            match compare(a.fixed(), b.fixed()) {
+            let ((a, names), (b, other_names)) = (a.fixed_with_names(), b.fixed_with_names());
+            let is_one_of = |name: &Code<'a>, all: &[Code<'a>]| {
+                all.iter().any(|other| name.is_same_fixed_variable(*other))
+            };
+            if names.iter().any(|name| is_one_of(name, &other_names)) {
+                continue;
+            }
+            match compare(a, b) {
                 Compared::Same => {}
                 Compared::Different if is_exact => return Some(false),
                 Compared::Different | Compared::Unknown => is_known = false,
@@ -77,12 +87,21 @@ impl<'a> Code<'a> {
     /// What a constant or a variable stands for, without `&` and `.clone()`. It stops at a name with
     /// several values, such as one for each system.
     fn fixed(self) -> Code<'a> {
+        self.fixed_with_names().0
+    }
+
+    /// The same, with all variables that have this value on the way.
+    fn fixed_with_names(self) -> (Code<'a>, Vec<Code<'a>>) {
         /// How many names to go through. Real code has a few.
         const MAX: usize = 50;
 
         let mut at = self;
         let mut to_string = None;
+        let mut names = Vec::new();
         for _ in 0..MAX {
+            if to_string.is_none() && matches!(at.kind(), Kind::Path { .. }) {
+                names.push(at);
+            }
             let next = match *at.kind() {
                 Kind::Borrow { value, .. } => Some(at.at(value)),
                 Kind::Unary { op, value } if at.text_of(op) == "*" => Some(at.at(value)),
@@ -112,10 +131,11 @@ impl<'a> Code<'a> {
             }
         }
         // `1.to_string()` is no number any more.
-        match to_string {
+        let at = match to_string {
             Some(call) if at.only_text().is_none() => call,
             _ => at,
-        }
+        };
+        (at, names)
     }
 
     /// The number of a letter such as `'a'`, `b'/'` and `'\u{61}'`.

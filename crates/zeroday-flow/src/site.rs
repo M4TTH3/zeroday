@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type, fits_end, macro_name};
+use zeroday_ast::{
+    File, FileId, Guess, Kind, LIST, NodeId, Place, Project, Type, fits_end, macro_name,
+};
 
 use crate::fields::{Fields, Path};
 use crate::filled::Filled;
@@ -71,7 +73,7 @@ pub enum Untrusted<'a> {
     All,
     Parts(&'a [(Path, Trail)]),
     /// The same if another function put it there.
-    Fields(&'a [(Path, Trail)]),
+    Fields(Vec<(Path, Trail)>),
 }
 
 /// A dangerous function.
@@ -325,7 +327,7 @@ impl<'a> Matcher<'a> {
     pub fn untrusted(&self, project: &Project, param: Place) -> Option<Untrusted<'_>> {
         let by_itself = self.untrusted_by_itself(project, param);
         by_itself.or_else(|| {
-            let fields = self.filled.of_input(project.file(param.file), param.node);
+            let fields = self.filled.of_input(project, &self.fields, param);
             fields.map(Untrusted::Fields)
         })
     }
@@ -1414,6 +1416,12 @@ impl<'a> Sites<'a> {
             return (0..call.args.len()).collect();
         }
         let mut kept = self.kept_by_a_method(node, &call.args, borrowed);
+        // In `run(&mut db).map_err(|e| text(e))`, the `Result` can have something of `db` in it, but
+        // the new error does not get into there.
+        let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
+        if is_method && library::of_result(self.name(node)).is_some() {
+            kept.push(0);
+        }
         let changed: BTreeSet<usize> = call.changes.iter().map(|change| change.argument).collect();
         let changed = changed
             .into_iter()
@@ -1492,6 +1500,7 @@ impl<'a> Sites<'a> {
         if self.puts_a_new_one(node) {
             emptied.push(0);
         }
+        emptied.extend(self.written_over(node));
         let first = call.args.first().copied();
         for cleaner in &self.matcher.taint.cleaners {
             if let Clean::Argument(argument) = &cleaner.0
@@ -2023,6 +2032,35 @@ impl<'a> Sites<'a> {
             && self.own_functions(node).is_empty()
             && self.project.known_method(self.place(node)).is_none()
             && !foreign::is_of_others(self.project, self.place(node))
+    }
+
+    /// The list that a library writes over completely, as in `random.fill_bytes(&mut key)`.
+    fn written_over(&self, node: NodeId) -> Option<usize> {
+        let File { tree, names, .. } = self.file();
+        let is_a_list = |value: NodeId| {
+            let ty = self.type_of(value);
+            let is_one = |ty: &Type| matches!(ty.name.as_str(), LIST | "Vec" | "std::vec::Vec");
+            ty.is_some_and(|ty| ty.with_target().any(is_one))
+        };
+        let number = match tree.kind(node) {
+            Kind::MethodCall { receiver, args, .. } => {
+                let name = self.name(node);
+                let first = args.first().copied();
+                let lends = first.is_some_and(|arg| is_lent_to_write(self.file(), arg));
+                let number = library::writes_over(name, args.len(), lends);
+                number.filter(|&number| {
+                    let list = if number == 0 { Some(*receiver) } else { first };
+                    !library::fills_a_list(name) || list.is_some_and(is_a_list)
+                })
+            }
+            Kind::Call { callee, args } if args.len() == 1 => {
+                let names = names.globals(*callee);
+                let is_this = names.iter().all(|name| library::fills_with_random(name));
+                (is_this && !names.is_empty()).then_some(0)
+            }
+            _ => None,
+        };
+        number.filter(|_| !self.is_own(node) && self.own_functions(node).is_empty())
     }
 
     /// Whether nothing of the first argument is left where it was, as after

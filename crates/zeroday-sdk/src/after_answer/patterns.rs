@@ -99,7 +99,7 @@ pub(super) fn case_of(pattern: Code<'_>) -> Case<'_> {
     let mut at = pattern;
     loop {
         at = match (at.kind(), at.is_for_good()) {
-            (_, Some(false)) => return Case::BAD.in_good(good),
+            (_, Some(false)) => return Case::bad(at.name()).in_good(good),
             (Kind::Pattern { parts, .. }, Some(true)) if parts.len() == 1 => {
                 good += 1;
                 at.at(parts[0])
@@ -126,7 +126,8 @@ pub(super) fn case_without(pattern: Code<'_>) -> Case<'_> {
     match (pattern.kind(), pattern.is_for_good()) {
         (Kind::Literal(Literal::Bool), _) => Case::is(pattern.text() != "true"),
         (kind, Some(is_good)) if is_any(pattern, kind) => match is_good {
-            true => Case::BAD,
+            true if pattern.name() == "Some" => Case::NONE,
+            true => Case::ERR,
             false => Case::GOOD,
         },
         _ => Case::UNKNOWN,

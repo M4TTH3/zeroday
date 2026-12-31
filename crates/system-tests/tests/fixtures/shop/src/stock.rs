@@ -59,6 +59,27 @@ pub async fn order_once(id: i64) -> u32 {
     ask_supplier(id).await
 }
 
+static LATER: tokio::sync::Mutex<Vec<i64>> = tokio::sync::Mutex::const_new(Vec::new());
+
+pub async fn order_later(id: i64) -> Option<u32> {
+    let mut later = tokio::select! {
+        later = LATER.lock() => later, // expect: no-await-with-lock
+        _ = tokio::time::sleep(Duration::from_secs(1)) => return None,
+    };
+    later.push(id);
+    Some(ask_supplier(id).await)
+}
+
+pub async fn order_tomorrow(id: i64) -> Option<u32> {
+    let mut later = tokio::select! {
+        later = LATER.lock() => later,
+        _ = tokio::time::sleep(Duration::from_secs(1)) => return None,
+    };
+    later.push(id);
+    drop(later);
+    Some(ask_supplier(id).await)
+}
+
 #[cfg(unix)]
 pub fn protect(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;

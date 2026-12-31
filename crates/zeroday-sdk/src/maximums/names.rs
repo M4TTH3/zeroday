@@ -8,7 +8,8 @@ use crate::Code;
 /// So that strange code does not take forever. A value with more parts has no name.
 const MAX_PARTS: usize = 50;
 
-/// What comes after a variable. For `rows[0].count`, that is `[0]` and `.count`.
+/// What comes after a variable. For `rows[0].count`, that is `[0]` and `count`. A method has its dot
+/// and its brackets, as in `.len()`.
 pub(crate) type Field<'a> = Vec<&'a str>;
 
 /// A variable, or a part of one such as `header.count`.
@@ -58,12 +59,12 @@ impl<'a> Owner<'a> {
 /// What is always the same number, as long as nothing changes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Name<'a> {
-    own: Option<Owner<'a>>,
+    pub own: Option<Owner<'a>>,
     /// What decides which one it is, such as `i` for `rows[i].count`.
-    others: Vec<Owner<'a>>,
+    pub others: Vec<Owner<'a>>,
     /// The code itself, if it can be another number each time. Then nothing else has this name.
     /// That is so for `r.read()?.count`.
-    only_here: Option<Code<'a>>,
+    pub only_here: Option<Code<'a>>,
 }
 
 impl<'a> Name<'a> {
@@ -79,7 +80,7 @@ impl<'a> Name<'a> {
         }
     }
 
-    /// The name of a field, such as `header.count` for `.count`.
+    /// The name of a field, such as `header.count` for `count`.
     pub fn with_field(mut self, field: &[&'a str]) -> Self {
         if let Some(own) = &mut self.own {
             own.field.extend(field);
@@ -124,7 +125,7 @@ impl<'a> Name<'a> {
         self.others.iter().flat_map(Owner::with_owners)
     }
 
-    /// Where its variable comes from, and what is after that, such as `.count`. `None` if
+    /// Where its variable comes from, and what is after that, such as `count`. `None` if
     /// something else decides too which number it is.
     pub fn parts(&self) -> Option<(Code<'a>, &Field<'a>)> {
         let own = self.own.as_ref().filter(|_| self.others.is_empty())?;
@@ -182,7 +183,10 @@ impl<'a> Parts<'a> {
                 }
                 _ => false,
             };
-            if is_part {
+            if let Kind::Field { name, .. } = *at.kind() {
+                // There can be a line break or a comment around the dot.
+                field.push(at.text_of(name));
+            } else if is_part {
                 let start = next.range().end.saturating_sub(at.range().start);
                 let after = at.text().get(start..).unwrap_or(at.text());
                 let is_around = |one: char| one == ')' || one.is_whitespace();

@@ -746,6 +746,23 @@ fn a_star_does_not_hide_the_usual_names() {
     );
 }
 
+/// These modules have none of the names that every file has.
+#[test]
+fn a_star_of_the_standard_library_does_not_hide_the_usual_names() {
+    for star in ["std::io::prelude", "std::cmp::Ordering", "std::io"] {
+        let start = format!("use {star}::*; fn f(size: f64, found: Option<u8>, text: String) {{");
+        check(
+            &start,
+            &[
+                ("size", "f64"),
+                ("if let Some(id) = found { see(id) }", "u8"),
+                ("text", "String"),
+                ("Vec::<u8>::new()", "Vec<u8>"),
+            ],
+        );
+    }
+}
+
 /// Your own `Vec` can give anything, whatever the usual one does.
 #[test]
 fn an_own_type_hides_the_usual_one() {
@@ -928,6 +945,31 @@ fn a_branch_of_select_has_waited() {
                 "std::future::Future<crate::Db>",
             ),
             ("select! { x = jobs.next() => see(x) }", "-"),
+            // What comes out of it is the value of one of them.
+            (
+                "let y = tokio::select! { x = load() => x, _ = stop() => return }; see(y);",
+                "crate::Db",
+            ),
+            (
+                "let y = select! { _ = stop() => return, x = may(), if on => x? }; see(y);",
+                "crate::Db",
+            ),
+            (
+                "let y = select! { _ = stop() => None, x = load() => { Some(x) } }; see(y);",
+                "Option<crate::Db>",
+            ),
+            (
+                "let y = futures::select! { x = task => 1u8, complete => 2 }; see(y);",
+                "u8",
+            ),
+            (
+                "let y = select! { recv(jobs) -> _ => Db, default => return }; see(y);",
+                "crate::Db",
+            ),
+            (
+                "let y = select! { x = jobs.next() => x, _ = stop() => return }; see(y);",
+                "-",
+            ),
         ],
     );
 }
@@ -1497,6 +1539,42 @@ fn a_number_that_a_library_reads_has_a_type() {
         ),
         ("trait Buf {} fn f(r: impl Buf) { r.get_u8() }", "-"),
         ("use bytes::Bytes; fn f(r: lib::Row) { r.get_u8() }", "-"),
+        (
+            "use crate::own::Buf; mod own { pub trait Buf {} } fn f(r: lib::Row) { r.get_u8() }",
+            "-",
+        ),
+        // A method of somebody else, in a file that also has the trait.
+        ("use bytes::Buf; fn f(r: config::Config) { r.get_int(KEY) }", "-"),
+        ("use bytes::Buf; fn f(r: lib::Row) { r.get_u32(KEY) }", "-"),
+        ("use bytes::Buf; fn f(r: lib::Row) { r.get_u32() }", "u32"),
+        (
+            "use bytes::Buf; fn f(r: std::collections::HashMap<u8, u8>) { r.get_int(3) }",
+            "-",
+        ),
+        (
+            "use bytes::Buf; fn f(r: std::io::Cursor<Vec<u8>>) { r.get_int(3) }",
+            "i64",
+        ),
+        ("use bytes::Buf; fn f(r: &[u8]) { r.get_uint_le(3) }", "u64"),
+        ("use bytes::Buf; fn f(r: &[u8]) { r.get_uint_le() }", "-"),
+        (
+            "use tokio::io::AsyncReadExt; fn f(r: std::fs::File) { r.read_u32() }",
+            "-",
+        ),
+        (
+            "use tokio::io::AsyncReadExt; fn f(r: Box<std::fs::File>) { r.read_u32() }",
+            "-",
+        ),
+        (
+            "use tokio::io::AsyncReadExt; fn f(r: tokio::fs::File) { r.read_u32() }",
+            "std::future::Future<Result<u32, std::io::Error>>",
+        ),
+        // Nobody knows if it is this one.
+        (
+            "use tokio::io::AsyncReadExt; fn f(r: tokio::fs::File) { r.read_u32() }
+                trait Ext { fn read_u32(&mut self) -> char; } impl<T> Ext for T { fn read_u32(&mut self) -> char { 'a' } }",
+            "-",
+        ),
     ] {
         assert_eq!(type_in(code), expected, "{code}");
     }

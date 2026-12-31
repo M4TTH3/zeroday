@@ -30,7 +30,8 @@ fn only_payments_may_use_stripe() {
 fn rules_of_a_shop() {
     let test = SystemTest::fixture("shop").rules(
         "delete-needs-check,change-needs-login,delete-needs-where,transaction-needs-an-end,\
-         no-await-with-lock,builds-on-windows,no-long-wait,commit-needs-a-note",
+         no-await-with-lock,builds-on-windows,no-long-wait,commit-needs-a-note,\
+         remove-the-label,look-at-the-voucher",
     );
     test.scan().assert_expected();
 }
@@ -93,6 +94,7 @@ fn a_question_about_nothing_is_a_problem() {
     assert!(scan.issues().is_empty());
     let mut expected: Vec<String> = [
         "always_calls",
+        "always_tries",
         "calls",
         "definitions_of",
         "derives",

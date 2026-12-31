@@ -90,6 +90,13 @@ fn imports_give_the_full_name() {
     ] {
         assert_eq!(called_in(code)[0], expected, "{code}");
     }
+    // A module can have a function with the name of a macro.
+    let project = project(&[("src/lib.rs", "use std::fmt::*; fn f() { write!(w, x); }")]);
+    let file = first(&project);
+    let tree = &project.file(file).tree;
+    let is_macro = |id: &NodeId| matches!(tree.kind(*id), Kind::Macro { .. });
+    let node = tree.nodes().find(is_macro).unwrap();
+    assert!(project.is_named(Place { file, node }, "std::write"));
 }
 
 #[test]
@@ -107,8 +114,8 @@ fn a_star_import_of_the_standard_library_is_exact() {
             "std::time::Instant::now",
         ),
         (
-            "use core::time::*; fn f() { Duration::from_secs(1); }",
-            "core::time::Duration::from_secs",
+            "use std::io::ErrorKind::*; fn f() { NotFound::into(x); }",
+            "std::io::ErrorKind::NotFound::into",
         ),
         (
             "use std::{fs::*, net::*}; fn f() { TcpStream::connect(x); }",
@@ -141,6 +148,36 @@ fn a_star_import_of_the_standard_library_is_exact() {
         (
             "use std::time::*; fn f() { Page::now(); }",
             "Page::now or std::time::Page::now",
+        ),
+        (
+            "use std::cmp::Ordering::*; fn f() { Page::new(); }",
+            "Page::new",
+        ),
+        ("use std::io::*; fn f() { Vec::new(); }", "Vec::new"),
+        (
+            "use std::cmp::Ordering::*; use lib::Page; fn f() { Page::new(); }",
+            "lib::Page::new",
+        ),
+        (
+            "use std::io::prelude::*; fn f() { std::env::var(x); }",
+            "std::env::var",
+        ),
+        (
+            "use std::io::prelude::*; use lib::*; fn f() { Page::new(); }",
+            "Page::new or lib::Page::new",
+        ),
+        (
+            "use std::io::prelude::*; fn f() { Read::read(x); }",
+            "std::io::Read::read",
+        ),
+        // `core` and `alloc` do not have all of it.
+        (
+            "use core::sync::*; use spin::*; fn f() { Mutex::new(x); }",
+            "Mutex::new or core::sync::Mutex::new or spin::Mutex::new",
+        ),
+        (
+            "use core::time::*; use web_time::*; fn f() { Instant::now(); }",
+            "Instant::now or core::time::Instant::now or web_time::Instant::now",
         ),
         // The other one can be there too.
         (

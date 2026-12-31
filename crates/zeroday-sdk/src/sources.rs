@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -8,7 +8,8 @@ use zeroday_ast::{FileId, Kind, Leads, NodeId, Place, Project};
 use zeroday_flow::Endpoint;
 
 use crate::allowed::{Helpers, Wanted};
-use crate::comparison::ChangesIn;
+use crate::always::Doers;
+use crate::comparison::Compared;
 use crate::maximums::FoundNumber;
 use crate::{Texts, secrets};
 
@@ -23,12 +24,15 @@ pub struct Sources<'a> {
     /// Which functions lead to a name, and whether through test code too. Rules ask this
     /// for one function after another.
     leads: Mutex<HashMap<(String, bool), SharedLeads>>,
-    /// The functions that always call something with a name.
-    always: Mutex<HashMap<String, SharedPlaces>>,
+    /// The functions that always call something with a name, and whether a call counts if nobody
+    /// looks at its error.
+    always: Mutex<HashMap<(String, bool), SharedDoers>>,
     /// The functions that go by what a check with a name says, or by whether it had an error.
     helpers: Mutex<HashMap<(String, Wanted), SharedHelpers>>,
-    /// What each function changes.
-    changes: Mutex<HashMap<Place, SharedChanges>>,
+    /// What each function compares.
+    compared: Mutex<HashMap<Place, SharedCompared>>,
+    /// Whether each function looks at something that others can change, such as a lock.
+    shared: Mutex<HashMap<Place, Arc<OnceLock<bool>>>>,
     /// The endpoints of web servers, found the first time somebody asks.
     endpoints: OnceLock<Vec<Endpoint>>,
     /// The numbers that have a maximum or minimum, found the first time somebody asks.
@@ -44,9 +48,9 @@ pub(crate) struct Defined {
 
 /// Every thread that asks gets the same ones.
 type SharedLeads = Arc<OnceLock<Leads>>;
-type SharedPlaces = Arc<OnceLock<HashSet<Place>>>;
+type SharedDoers = Arc<OnceLock<Doers>>;
 type SharedHelpers = Arc<OnceLock<Helpers>>;
-type SharedChanges = Arc<OnceLock<ChangesIn>>;
+pub(crate) type SharedCompared = Arc<OnceLock<Compared>>;
 
 /// What is known for a name or a function. Others can look up another one while `find` works.
 fn find_once<K: Eq + Hash, T>(
@@ -80,7 +84,8 @@ impl<'a> Sources<'a> {
             leads: Mutex::default(),
             always: Mutex::default(),
             helpers: Mutex::default(),
-            changes: Mutex::default(),
+            compared: Mutex::default(),
+            shared: Mutex::default(),
             endpoints: OnceLock::new(),
             known_numbers: OnceLock::new(),
         }
@@ -117,9 +122,10 @@ impl<'a> Sources<'a> {
     pub(crate) fn always_calling(
         &self,
         name: &str,
-        find: impl FnOnce() -> HashSet<Place>,
-    ) -> SharedPlaces {
-        find_once(&self.always, name.to_owned(), find)
+        also_if_it_fails: bool,
+        find: impl FnOnce() -> Doers,
+    ) -> SharedDoers {
+        find_once(&self.always, (name.to_owned(), also_if_it_fails), find)
     }
 
     /// The functions that go by what a check with this name says. `find` works it out the first
@@ -133,13 +139,19 @@ impl<'a> Sources<'a> {
         find_once(&self.helpers, (name.to_owned(), wanted), find)
     }
 
-    /// Everything that a function changes. `find` works it out the first time.
-    pub(crate) fn changes_in(
+    /// Everything that a function compares. `find` works it out the first time.
+    pub(crate) fn compared_in(
         &self,
         function: Place,
-        find: impl FnOnce() -> ChangesIn,
-    ) -> SharedChanges {
-        find_once(&self.changes, function, find)
+        find: impl FnOnce() -> Compared,
+    ) -> SharedCompared {
+        find_once(&self.compared, function, find)
+    }
+
+    /// Whether a function looks at something that others can change. `find` works it out the first
+    /// time.
+    pub(crate) fn looks_at_shared(&self, function: Place, find: impl FnOnce() -> bool) -> bool {
+        find_once(&self.shared, function, find).get() == Some(&true)
     }
 
     /// The functions and types in a file. Rules can ask this for one function after another.

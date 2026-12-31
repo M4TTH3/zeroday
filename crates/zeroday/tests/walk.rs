@@ -333,6 +333,18 @@ fn a_walk_only_goes_to_types_with_the_right_trait() {
             "fn f<T: Safe>(x: T) { x.go(); } impl<T: Load> Safe for T {}",
             &["x.go() > end(1)"],
         ),
+        // Nobody knows what this macro adds to `B`.
+        (
+            "fn f<T: Safe>(x: T) { x.go(); } #[crate::audited] impl B {}",
+            &["x.go() > end(1)"],
+        ),
+        // Only the `C` has to be `Safe`.
+        (
+            "trait Keep<C> { fn put(&self); } impl<C> Keep<C> for A { fn put(&self) {} }
+             impl<C> Keep<C> for B { fn put(&self) { end(2); } }
+             fn f<C: Safe, T: Keep<C>>(x: T) { <T as Keep<C>>::put(&x); }",
+            &["<T as Keep<C>>::put(&x) > end(2)"],
+        ),
     ] {
         assert_eq!(ways(&format!("{code} {own}")), expected, "{code}");
     }

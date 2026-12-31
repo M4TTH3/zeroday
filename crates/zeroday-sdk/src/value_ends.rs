@@ -65,6 +65,8 @@ impl<'a> Code<'a> {
     ///   is gone too. For `timeout(limit, connect()).await?` there was none yet. If the type is not
     ///   known, a variable is taken for a value, and a call that is written right in there for a
     ///   future.
+    /// - In `select! { r = task => .., _ = stop() => .. }`, the `task` is `Dropped` with the whole
+    ///   `select!` if `stop()` is faster. With `r = &mut task`, it is still there after that.
     /// - What a function of a library type gives is taken to have the value in it, as with
     ///   `Box::pin(x)` and `Conn::open(x)`. Most other functions of a library only get it.
     /// - `job.map(|job| ..)` gets the value. Ask the input of the closure what happens to it there.

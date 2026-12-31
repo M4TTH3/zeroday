@@ -488,6 +488,48 @@ fn some_calls_need_another_one() {
     assert_eq!(without("warn!", "escape"), ["warn!(NAME)"]);
 }
 
+/// An error of a check has to matter. To clean up, it is enough to try.
+#[test]
+fn a_call_can_need_one_that_fails() {
+    let code = |line: &str| {
+        format!(
+            "fn other(x: X) -> Result<(), E> {{ go(x) }} fn work(x: X) {{}}
+            fn helper(x: X) {{ let _ = other(x); }}
+            fn late(x: X) -> Result<(), E> {{ look(x)?; other(x) }}
+            fn f(x: X) -> Result<(), E> {{ {line} }}"
+        )
+    };
+    for (line, is_fine) in [
+        ("other(x)?; work(x); Ok(())", true),
+        ("let _ = other(x); work(x); Ok(())", false),
+        ("other(x).ok(); work(x); Ok(())", false),
+        ("helper(x); work(x); Ok(())", false),
+        ("work(x); other(x)", true),
+        ("work(x); let _ = other(x); Ok(())", true),
+        ("work(x); other(x).ok(); Ok(())", true),
+        ("work(x); helper(x); Ok(())", true),
+        ("work(x); late(x)", true),
+        ("work(x); let _ = late(x); Ok(())", false),
+        ("work(x); if x.old { let _ = other(x); } Ok(())", false),
+        (
+            "work(x); list.iter().for_each(|x| { let _ = other(x); }); Ok(())",
+            true,
+        ),
+    ] {
+        let found = found(
+            rule().no_call_without("crate::work", "crate::other"),
+            &code(line),
+        );
+        assert_eq!(found.is_empty(), is_fine, "{line}: {found:?}");
+    }
+    let functions = found(
+        rule().must_call("crate::other"),
+        &code("let _ = other(x); Ok(())"),
+    );
+    let functions: Vec<&str> = functions.iter().map(|code| &code[..8]).collect();
+    assert_eq!(functions, ["fn other", "fn work(", "fn helpe", "fn f(x: "]);
+}
+
 /// Nobody can get around a rule with a `pub use`.
 #[test]
 fn a_function_that_must_be_called_is_the_real_one() {

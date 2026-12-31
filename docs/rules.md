@@ -128,14 +128,15 @@ A rule does not have to go by names alone:
 |---|---|
 | Whether some code only runs if a check said yes | `code.is_allowed_by("crate::auth::check")` |
 | Whether some code only runs if a call gave no error | `code.is_after_success_of("crate::db::save")`, or `cx.successes(..)` for more than a name |
-| Which calls gave an error each time some code runs | `code.failed_before()` |
+| Which calls gave an error each time some code runs | `code.failed_before()`. A `None` is no error, as when a list is empty |
 | What always runs before some code | `code.is_always_after(..)` |
-| Whether a function always does something, itself or through others | `function.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
+| Whether a function always does something that has to go well, itself or through others | `function.always_calls("crate::auth::check")`, or `cx.always(..)` for more than a name. `let _ = check(user);` does not count |
+| Whether a function always tries something, such as to clean up with `let _ = remove_file(path);` | `function.always_tries("std::fs::remove_file")`, or `cx.always(..).also_if_it_fails()` |
 | Where a variable can change after its `let` | `variable.variable_changes()` |
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
-| What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()` |
-| Whether two pieces of code name the same variable or field | `a.is_same_variable(b)` |
-| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(..)` |
+| What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()`, without those where something could have changed the value |
+| Whether two pieces of code name the same variable or field, also after `let a = &b;` | `a.is_same_variable(b)` |
+| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(..)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes |
 | Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number. For a rule about something that has to end, such as a transaction, `exit.is_error()` is the right one, because a handler can refuse and still leave it open |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
@@ -250,7 +251,7 @@ The issue then lists each step on the way. zeroday reports too much on purpose, 
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
-- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. A map counts as a whole.
+- **Each field of a struct or tuple counts by itself**, and `user.name = x` replaces the old name. The items of a list count together, but not their fields. A map counts as a whole. A library that writes over a whole list takes the old data away too, as in `random.fill_bytes(&mut key)` or `key.copy_from_slice(other)`. For others, use `cleaned_by(method("refill").arg(0))`.
 - **If data goes into a function that zeroday cannot read**, it guesses that the data comes out again, and the step says so.
 
 It still misses

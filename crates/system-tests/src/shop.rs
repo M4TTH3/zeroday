@@ -1,7 +1,7 @@
 //! Rules for the example shop, written like those of a user.
 
 use zeroday::plugins;
-use zeroday::sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, on_windows};
+use zeroday::sdk::{Code, Exit, FileCx, Findings, Kind, Plugin, ProjectCx, on_windows};
 
 pub fn all() -> Vec<Box<dyn Plugin>> {
     plugins![
@@ -13,6 +13,8 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         BuildsOnWindows,
         NoLongWait,
         CommitNeedsANote,
+        RemoveTheLabel,
+        LookAtTheVoucher,
     ]
 }
 
@@ -161,7 +163,49 @@ impl Plugin for NoLongWait {
     }
 }
 
-/// A helper can also write the note.
+/// A label has an address on it, so it cannot stay on the disk. It is enough to try, because nobody
+/// can do more if that fails.
+struct RemoveTheLabel;
+
+impl Plugin for RemoveTheLabel {
+    fn id(&self) -> &'static str {
+        "remove-the-label"
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        let removes = |code: Code| code.always_tries("std::fs::remove_file");
+        for save in cx.calls("crate::labels::save") {
+            let exits = save.if_it_says(true).exits_without(removes);
+            if let Some(exit) = exits.first() {
+                let line = exit.code.line();
+                out.report(save, format!("line {line} leaves it on the disk"));
+            }
+        }
+    }
+}
+
+/// A wrong voucher has to stop somebody. If zeroday does not know what happens to the answer, this
+/// says nothing.
+struct LookAtTheVoucher;
+
+impl Plugin for LookAtTheVoucher {
+    fn id(&self) -> &'static str {
+        "look-at-the-voucher"
+    }
+
+    fn check_file(&self, cx: &FileCx, out: &mut Findings) {
+        for check in cx.calls("crate::vouchers::check") {
+            let no = check.if_it_says(false);
+            let exits = no.exits_without(|code| code == check);
+            if no.is_known() && exits.iter().any(Exit::ends_well) {
+                out.report(check, "this goes on with a wrong voucher");
+            }
+        }
+    }
+}
+
+/// A helper can also write the note. If that fails and nobody looks, there is none, so this is
+/// `always_calls` and not `always_tries`.
 struct CommitNeedsANote;
 
 impl Plugin for CommitNeedsANote {

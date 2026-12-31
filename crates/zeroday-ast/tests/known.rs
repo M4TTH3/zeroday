@@ -10,14 +10,19 @@ const CODE: &str = "
     impl T for B { fn run(&self) {} }
     fn f() { x().go(); x().run(); }
     trait Few: T {} impl Few for A {} fn g<S: Few>(s: S) { s.run(); }
+    trait Lone: T {} impl Lone for u8 {} fn h<S: Lone>(l: S) { l.run(); }
 ";
 
 /// The lines of the functions that a call in `f` is for sure, and those it may be. `known`
 /// has the place of a method and where it is defined.
 fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
+    targets_in(CODE, call, known)
+}
+
+fn targets_in(code: &str, call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
     let at = |text: &str| {
         let (before, name) = text.split_once('|').unwrap();
-        let start = CODE.find(&format!("{before}{name}")).unwrap();
+        let start = code.find(&format!("{before}{name}")).unwrap();
         NameAt {
             file: 0,
             byte: (start + before.len()) as u32,
@@ -28,10 +33,10 @@ fn targets(call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
         let defined: Vec<NameAt> = defined.iter().map(|text| at(text)).collect();
         methods.add(at(used), &defined);
     }
-    for byte in 0..CODE.len() as u32 {
+    for byte in 0..code.len() as u32 {
         methods.saw(NameAt { file: 0, byte });
     }
-    let files = vec![("a.rs".to_owned(), zeroday_rust::read(CODE.to_owned()))];
+    let files = vec![("a.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
     let project = Project::with_known(files, Vec::new(), methods);
     let (file, found) = project.files().next().unwrap();
     let tree = &found.tree;
@@ -79,6 +84,13 @@ fn a_trait_stands_for_all_of_its_types() {
     // The other program does not say that `B` is no `Few`.
     let of_trait: &[(&str, &[&str])] = &[("s.|run", &["trait T { fn |run"])];
     assert_eq!(targets("s.run()", of_trait), (vec![], vec![5]));
+    // Neither is a `Lone`, so it knows more than we do.
+    let of_trait: &[(&str, &[&str])] = &[("l.|run", &["trait T { fn |run"])];
+    assert_eq!(targets("l.run()", of_trait), (vec![], vec![5, 6]));
+    // Here, only the other program knows that it is a method of `T`.
+    let code = format!("{CODE} other::make!(T);");
+    let found = targets_in(&code, "l.run()", of_trait);
+    assert_eq!(found, (vec![], vec![5, 6]));
 }
 
 /// Whether the call in `last` can only be `A::go`. The index says so, but it has not seen the

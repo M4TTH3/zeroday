@@ -974,15 +974,9 @@ impl Calls {
         let file = project.file(call.file);
         let tree = &file.tree;
         let name = tree.name_node(call.node);
-        let Kind::Path { segments, types } = tree.kind(name) else {
+        let (Some(ty), Some(method)) = (tree.type_in_brackets(name), tree.kind(name).name()) else {
             return Found::default();
         };
-        let (Some(&method), Some(&ty)) = (segments.last(), types.last()) else {
-            return Found::default();
-        };
-        if segments.len() < 2 || !tree.text(tree.node(name).span).starts_with('<') {
-            return Found::default();
-        }
         let method = tree.text(method);
         // Without an `as Show`, this is the type once more.
         let traits = file.names.globals(name).iter();
@@ -1007,7 +1001,22 @@ impl Calls {
     /// This is for whoever follows data and already knows what an `into` gives.
     /// [`Calls::sure_targets`] also has the `from` that it calls.
     pub fn named_targets(&self, project: &Project, call: Place) -> Vec<Place> {
-        self.sure_functions(&self.targets(project, call, &project.full_names(call)))
+        let tree = &project.file(call.file).tree;
+        let function = self.function_around(project, call);
+        // Many rules ask about the same call, and working it out takes long.
+        match function.and_then(|one| find_call(tree, &one.calls, |call| call, call.node)) {
+            Some(known) => self.sure_functions(&known.found),
+            None => self.sure_functions(&self.targets(project, call, &project.full_names(call))),
+        }
+    }
+
+    /// The function that some code is in.
+    fn function_around(&self, project: &Project, code: Place) -> Option<&Function> {
+        let tree = &project.file(code.file).tree;
+        let is_function = |id: &NodeId| matches!(tree.kind(*id), Kind::Function { .. });
+        let node = tree.around(code.node).find(is_function)?;
+        let number = self.numbers.get(&Place { node, ..code })?;
+        Some(&self.functions[*number])
     }
 
     fn sure_functions(&self, found: &Found) -> Vec<Place> {
@@ -1080,16 +1089,22 @@ impl Calls {
     ) -> Found {
         let name = format!("{owner}::{method}");
         let mut all = self.with_name(project, &name, Whose::Itself);
+        let types = self.types.get(owner).map_or(&[][..], Vec::as_slice);
         let unnamed = self.of_unnamed.get(&name).map_or(&[][..], Vec::as_slice);
-        let can_be_unnamed =
-            !unnamed.is_empty() && asked.is_none_or(|one| one.can_be_unnamed(owner));
-        let unnamed = unnamed.iter().copied();
-        let unnamed = unnamed.filter(|&one| can_be_unnamed || self.is_for_any(project, one));
-        let unnamed: Vec<usize> = unnamed.collect();
-        let types = match asked {
-            Some(asked) => asked.types(owner, !unnamed.is_empty()),
-            None => self.types.get(owner).into_iter().flatten().collect(),
-        };
+        let mut fitting: (Vec<&String>, Vec<usize>) = (types.iter().collect(), unnamed.to_vec());
+        // If there is only one, it has to be that.
+        if let Some(asked) = asked.filter(|_| types.len() + unnamed.len() > 1) {
+            let types = asked.types(owner);
+            let can_be = !unnamed.is_empty() && asked.can_be_unnamed(owner);
+            let unnamed = unnamed.iter().copied();
+            let unnamed = unnamed.filter(|&one| can_be || self.is_for_any(project, one));
+            let unnamed: Vec<usize> = unnamed.collect();
+            // If none of them fits, there is something that we do not see.
+            if !types.is_empty() || !unnamed.is_empty() {
+                fitting = (types, unnamed);
+            }
+        }
+        let (types, unnamed) = fitting;
         for ty in types {
             let of_type = format!("{ty}::{method}");
             all.add(self.with_name(project, &of_type, Whose::Trait(owner)));
@@ -1335,11 +1350,7 @@ impl Calls {
     /// constants, so for `HOOK()` this does not know which function is in there.
     pub fn targets_of_call(&self, project: &Project, call: Place) -> Targets {
         let tree = &project.file(call.file).tree;
-        let is_function = |id: &NodeId| matches!(tree.kind(*id), Kind::Function { .. });
-        let node = tree.around(call.node).find(is_function);
-        let function = node.map(|node| Place { node, ..call });
-        let function = function.and_then(|place| self.numbers.get(&place));
-        let function = function.map(|&number| &self.functions[number]);
+        let function = self.function_around(project, call);
         let known =
             function.and_then(|function| find_call(tree, &function.calls, |call| call, call.node));
         let implicit = function.and_then(|function| {

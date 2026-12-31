@@ -2,8 +2,9 @@
 
 mod support;
 
-use support::{all_are_found, full, look, none_are_found, sql};
-use zeroday_flow::method;
+use support::{all_are_found, full, look, none_are_found, project, sql};
+use zeroday_ast::{Kind, Place};
+use zeroday_flow::{Options, Taint, call, find_routes, method, value_of};
 
 /// A function of the project whose data is only in the `Ok`.
 fn with_load(codes: &[&str]) -> Vec<String> {
@@ -367,6 +368,68 @@ fn nothing_is_left_after_clear() {
         "struct T { x: String } impl T { fn clear(&mut self) {} } \
          f { let mut b = T { x: p.name }; b.clear(); sqlx::query(&b.x); }",
     ]);
+}
+
+/// A library puts new bytes in the place of all that is in a list.
+#[test]
+fn nothing_is_left_of_a_list_that_is_filled_again() {
+    none_are_found(&[
+        "f { let mut b = p.name; b.copy_from_slice(&other); sqlx::query(&b); }",
+        "f { let mut b = p.name; b.clone_from(&other); sqlx::query(&b); }",
+        "f { let mut b = [p.name; 4]; b.fill(x()); sqlx::query(&b); }",
+        "f { let mut b = p.name; random.fill_bytes(&mut b); sqlx::query(&b); }",
+        "f { let mut b = [p.name; 4]; random.fill(&mut b); sqlx::query(&b); }",
+        "f { let mut b = p.name; file.read_exact(&mut b)?; sqlx::query(&b); }",
+        "f { let mut b = p.name; let c = &mut b; file.read_exact(c)?; sqlx::query(&b); }",
+        "f { let mut b = p.name; getrandom::fill(&mut b)?; sqlx::query(&b); }",
+        "f { let mut b = p.name; b.zeroize(); sqlx::query(&b); }",
+    ]);
+    all_are_found(&[
+        "f { let mut b = x(); b.copy_from_slice(&p.name); sqlx::query(&b); }",
+        "f { let mut b = p.name; if x() { b.copy_from_slice(&other); } sqlx::query(&b); }",
+        // Only a part of it.
+        "f { let mut b = p.name; b[..4].copy_from_slice(&other); sqlx::query(&b); }",
+        "f { let mut b = p.name; random.fill_bytes(&mut b[4..]); sqlx::query(&b); }",
+        "f { let mut b = p.name; let c = &mut b[..4]; file.read_exact(c)?; sqlx::query(&b); }",
+        "f { let mut b = p.name; let (c, d) = b.split_at_mut(4); c.copy_from_slice(&other); \
+         sqlx::query(&b); }",
+        "f { let mut b = p.name; for c in b.chunks_mut(4) { c.copy_from_slice(&other); break; } \
+         sqlx::query(&b); }",
+        "f { let (mut b, mut c) = (p.name, x()); let d = if x() { &mut b } else { &mut c }; \
+         d.copy_from_slice(&other); sqlx::query(&b); }",
+        // It can read less than all.
+        "f { let mut b = p.name; file.read(&mut b)?; sqlx::query(&b); }",
+        // This is no list.
+        "f { let mut b = Form::new(p.name); b.fill(x()); sqlx::query(&b); }",
+        "struct T { x: String } impl T { fn zeroize(&mut self) {} } \
+         f { let mut b = T { x: p.name }; b.zeroize(); sqlx::query(&b.x); }",
+    ]);
+}
+
+/// `left -= 4` reads what is in `left`.
+#[test]
+fn the_old_value_of_an_assignment_can_be_a_sink() {
+    let count = |code: &str| {
+        let project = project(&format!(
+            "fn read() -> u8 {{ 1 }} fn f() {{ let mut left = read(); {code} }}"
+        ));
+        let (file, code) = project.files().next().unwrap();
+        let changed = code
+            .tree
+            .nodes()
+            .filter_map(|node| match *code.tree.kind(node) {
+                Kind::Assign { target, .. } => Some(Place { file, node: target }),
+                _ => None,
+            });
+        let taint = Taint::new().source(call("crate::read"));
+        let taint = taint.sink(value_of(changed.collect::<Vec<_>>()));
+        find_routes(&project, &taint, Options::default())
+            .routes
+            .len()
+    };
+    assert_eq!(count("left -= 4;"), 1);
+    assert_eq!(count("left = 4;"), 0);
+    assert_eq!(count("left = 1; left -= 4;"), 0);
 }
 
 #[test]

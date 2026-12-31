@@ -538,6 +538,111 @@ fn an_error_can_drop_a_value() {
     }
 }
 
+/// Only one branch of a `select!` runs, and all that the others wait for is dropped.
+#[test]
+fn a_value_can_go_through_a_select() {
+    check_ends(&[
+        (
+            "{ let g = select! { g = a() => g?, _ = b() => return }; takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let g = select! { g = a() => g?, _ = b() => return }; c(); }",
+            "Dropped { let g = select! { g = a() => g?, _ = b() => return };",
+        ),
+        (
+            "{ select! { g = a() => takes(g), _ = b() => c() } }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ select! { g = a() => c(), _ = b() => c() } }",
+            "Dropped g = a() => c()",
+        ),
+        (
+            "{ select! { _ = a() => c(), _ = b() => c() } }",
+            "Dropped _ = a() => c()",
+        ),
+        (
+            "{ select! { _ = b() => c(), Ok(g) = a() => return takes(g), else => c() } }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let r = select! { g = a() => Some(g), _ = b() => None }; r }",
+            "Returned r",
+        ),
+        ("{ select! { g = a() => g, _ = b() => c() } }", "Returned g"),
+        (
+            "{ loop { select! { g = a() => list.push(g), _ = b() => break } } }",
+            "GivenTo list.push(g)",
+        ),
+        // Somebody else was faster, and the value was there before.
+        (
+            "{ let g = a(); select! { r = g => takes(r), _ = b() => c() } }",
+            "GivenTo takes(r), Dropped select! { r = g => takes(r), _ = b() => c() }",
+        ),
+        (
+            "{ let g = a(); select! { r = timeout(d, g) => takes(r?), _ = b() => c() } }",
+            "Dropped r?, GivenTo takes(r?), Dropped select! { r = timeout(d, g) => takes(r?), _ = b() => c() }",
+        ),
+        (
+            "{ let g = a(); select! { r = g => takes(r), default => c() } }",
+            "GivenTo takes(r), Dropped select! { r = g => takes(r), default => c() }",
+        ),
+        (
+            "{ let g = a(); select! { r = g => takes(r), complete => c() } }",
+            "GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); select! { r = g => takes(r) } }",
+            "GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); select! { r = g => takes(r), _ = z() => c() } }",
+            "GivenTo takes(r)",
+        ),
+        // It is only borrowed.
+        (
+            "{ let mut g = a(); select! { r = &mut g => c(), _ = b() => c() } takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let g = a(); select! { r = g.wait() => c(), _ = b() => c() } takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let g = a(); select! { recv(g) -> r => c(), default => c() } takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let g = a(); select! { send(s, g) -> _ => c() } }",
+            "GivenTo send(s, g)",
+        ),
+    ]);
+    let ends_of_call = |name: &'static str, body: &str| {
+        ends_of(body, move |cx| cx.find(|code| code.is_call_to(name))[0])
+    };
+    for (name, body, expected) in [
+        (
+            "tokio::spawn",
+            "{ select! { r = tokio::spawn(work()) => takes(r), _ = b() => c() } }",
+            "GivenTo takes(r), Dropped select! { r = tokio::spawn(work()) => takes(r), _ = b() => c() }",
+        ),
+        // Without a connection, there is nothing to close.
+        (
+            "crate::connect",
+            "{ let c = connect(); select! { r = c => takes(r), _ = b() => c() } }",
+            "GivenTo takes(r)",
+        ),
+        (
+            "crate::connect",
+            "{ select! { r = timeout(d, connect()) => takes(r?), _ = b() => c() } }",
+            "GivenTo takes(r?)",
+        ),
+    ] {
+        assert_eq!(ends_of_call(name, body), expected, "{body}");
+    }
+}
+
 #[test]
 fn each_part_of_a_value_has_an_end() {
     check_ends(&[
@@ -677,6 +782,18 @@ fn all_code_with_a_value() {
         ),
         ("{ let y = a().len(); b(y); }", "a()"),
         ("{ Ok(a()) }", "a() Ok(a())"),
+        (
+            "{ let g = select! { g = a() => g?, _ = b() => return }; c(g); }",
+            "a() g g? g",
+        ),
+        (
+            "{ let r = futures::select! { r = a() => { d(); Some(r) } complete => None }; c(&r); }",
+            "a() r Some(r) r",
+        ),
+        (
+            "{ let g = a(); select! { r = g => c(r), _ = b() => d() } }",
+            "a() g r",
+        ),
     ] {
         let rule = |cx: FileCx, out: &mut Findings| {
             let first = cx.find(|code| code.is_call_to("a"))[0];
@@ -700,4 +817,13 @@ fn a_long_function_is_no_problem() {
             .collect::<String>()
     );
     ends(&body);
+    let many = |line: &str| line.repeat(count);
+    ends(&format!(
+        "{{ let g = a(); {} b(); }}",
+        many("select! { x = &mut g => c(x), _ = d() => c() } ")
+    ));
+    ends(&format!(
+        "{{ let g = select! {{ g = a() => g, {} }}; b(g); }}",
+        many("_ = d() => return, ")
+    ));
 }

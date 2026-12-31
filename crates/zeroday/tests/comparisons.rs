@@ -178,6 +178,9 @@ fn a_loop_says_how_far_it_goes() {
         ("(0..n).into_par_iter().filter(|&i| at(i));", ">= 0, < n"),
         ("(0..n).fold(0, |sum, i| at(sum));", ""),
         ("(0..n).map(|i| i + 1).for_each(|i| at(i));", ""),
+        // This is a method of the project.
+        ("own.all(0..n).each(|i| at(i));", ""),
+        ("(0..n).each(|i| at(i));", ""),
         ("for i in 0..n { n -= 1; at(i); }", ">= 0"),
         ("for i in 0..n { at(i); n -= 1; }", ">= 0"),
         ("for mut i in 0..n { i += 1; at(i); }", ""),
@@ -189,11 +192,13 @@ fn a_change_ends_it() {
     check_all(&[
         ("if n > 0 { n -= 1; at(n); }", ""),
         ("if n > 0 { at(n); n -= 1; }", "> 0"),
-        // Less is still less.
-        ("if n < MAX { n -= 1; at(n); }", "< MAX"),
+        // Less is still less. But without a check for zero, it can start again at the largest number.
+        ("if n > 0 && n < MAX { n -= 1; at(n); }", "< MAX"),
+        ("if n < MAX { n -= 1; at(n); }", ""),
         ("if n < MAX { n += 1; at(n); }", ""),
         ("if MAX - n < m { n -= 1; at(MAX - n); }", ""),
-        ("if m > n { n -= 1; at(m); }", "> n"),
+        ("if m > n && n >= 1 { n -= 1; at(m); }", "> n"),
+        ("if m > n { n -= 1; at(m); }", ""),
         ("if m < n { n -= 1; at(m); }", ""),
         ("if n < m { if y { n = 7; } at(n); }", ""),
         ("let small = n < MAX; n += 1; if small { at(n); }", ""),
@@ -281,6 +286,9 @@ fn the_same_value_can_have_another_name() {
         ("if n as u8 > 4 { at(n); }", ""),
         ("if n as u8 > 4 { at(n as u8); }", "> 4"),
         ("if s as u32 > 4 { at(s); }", ""),
+        // A large `u32` is less than zero as an `i32`.
+        ("if n as i32 > 4 { at(n); }", ""),
+        ("if n as i32 > 4 { at(n as i32); }", "> 4"),
         ("if i + 4 <= list.len() { at(i + 4); }", "<= list.len()"),
         ("if i + 4 <= list.len() { at(i+4); }", "<= list.len()"),
         ("if i + 4 <= list.len() { at(i + 5); }", ""),
@@ -299,6 +307,13 @@ fn nan_is_not_in_order() {
         ("if x > 0.5 { return; } at(x);", ""),
         ("if z > 0.5 { return; } at(z);", ""),
         ("if x == 0.5 { return; } at(x);", "!= 0.5"),
+        ("if p.x < -0.5 { return; } at(p.x);", ""),
+        ("if p.x < 1e3 { return; } at(p.x);", ""),
+        ("if p.x < 2.0 * k { return; } at(p.x);", ""),
+        ("if p.x < 1f32 { return; } at(p.x);", ""),
+        ("if p.x > 1e3 { at(p.x); }", "> 1e3"),
+        ("if p.x < 0x1e3 { return; } at(p.x);", ">= 0x1e3"),
+        ("if p.x < 5 * k { return; } at(p.x);", ">= 5 * k"),
     ]);
 }
 
@@ -365,6 +380,53 @@ fn the_same_variable_can_be_asked_for() {
         ("same(CONFIG.size, crate::CONFIG.size);", true),
         ("same(CONFIG.size, CONFIG.last);", false),
         ("let k = n; same(k, n);", false),
+        // A reference is only another name for it.
+        ("let k = &n; same(k, n);", true),
+        ("let k = &n; same(*k, m);", false),
+        ("let k = &n; let l = &k; same(l, n);", true),
+        ("let k = &n; let l = &n; same(l, k);", true),
+        ("let k = &mut n; same(k, n);", true),
+        ("let k: &N = &*n; same(k, n);", true),
+        ("let k = n.as_ref(); same(k, n);", true),
+        ("let k = n.path.as_path(); same(k, n.path);", true),
+        ("let k = &n.pair; same(k.size, n.pair.size);", true),
+        ("let k = &n.pair; same(k.size, n.pair.last);", false),
+        ("let k = &n.pair; same(k.size, n.size);", false),
+        ("let k = &n.pair; same(k, n);", false),
+        ("let k = &n; same(k.len(), n.len());", true),
+        ("let k = &CONFIG; same(k.size, crate::CONFIG.size);", true),
+        ("let k = &MAX; same(k, other::MAX);", false),
+        ("let k = &n; { let n = m; same(k, n); }", false),
+        ("let k = &n; let k = &m; same(k, n);", false),
+        ("let k = &n; let k = &m; same(k, m);", true),
+        ("let mut k = &n; k = &m; same(k, n);", false),
+        ("let k = if x { &n } else { &m }; same(k, n);", false),
+        (
+            "let k; if x { k = &n; } else { k = &m; } same(k, n);",
+            false,
+        ),
+        (
+            "#[cfg(unix)] let k = &n; #[cfg(windows)] let k = &m; same(k, n);",
+            false,
+        ),
+        ("let (k, l) = (&n, &m); same(k, m);", false),
+        ("if let Some(k) = &n { same(k, n); }", false),
+        ("let k = &n.clone(); same(k, n);", false),
+        ("let k = &n.len(); same(k, n);", false),
+        ("let k = &list[i]; same(k, list[i]);", false),
+        ("let k = &load(); same(k, load());", false),
+        ("let k = &n; run(move || same(k, n));", true),
+        // A method that only looks is a part of it, but this one gives something else each time.
+        ("same(n.len(), n.len());", true),
+        ("same(rng.gen(), rng.gen());", false),
+        ("same(rng.seed.len(), rng.seed.len());", true),
+        ("same(n.load(Relaxed), n.load(Relaxed));", false),
+        ("same(n.lock().unwrap(), n.lock().unwrap());", false),
+        // Spaces and comments do not matter.
+        ("same(CONFIG .size, CONFIG.size);", true),
+        ("same(CONFIG\n    .size, crate::CONFIG.size);", true),
+        ("same(n. size, n /* the size */ .size);", true),
+        ("same(CONFIG /* it. */ .size, CONFIG.size);", true),
     ] {
         let rule = |cx: FileCx, out: &mut Findings| {
             let call = cx.calls("same")[0];
@@ -374,7 +436,7 @@ fn the_same_variable_can_be_asked_for() {
         };
         let code = format!(
             "const MAX: u32 = 9; static CONFIG: Config = load(); mod other {{ pub const MAX: u32 = 1; }}
-            fn same(a: u32, b: u32) {{}} fn f(n: N, m: N, list: &[u8]) {{ {body} }}"
+            fn same(a: u32, b: u32) {{}} fn f(n: N, m: N, list: &[u8], mut rng: Rng) {{ {body} }}"
         );
         let found = support::messages(&[("src/lib.rs", &code)], rule);
         assert_eq!(found, [expected.to_string()], "{body}");
@@ -491,5 +553,42 @@ fn many_comparisons_are_no_problem() {
         };
         let code = format!("fn at(x: u32) {{}} fn f(mut n: u32, m: u32) {{ {body} }}");
         support::messages(&[("src/lib.rs", &code)], rule);
+    }
+}
+
+/// Rules ask this for all code in a file, so the time must not grow with the square of a function.
+#[test]
+fn all_code_can_be_asked_at_once() {
+    let count = 600;
+    let each = |line: &str| {
+        let lines = (0..count).map(|number| line.replace("NUMBER", &number.to_string()));
+        lines.collect::<String>()
+    };
+    for (body, expected) in [
+        (each("while n < m { at(n); n += 1; } "), 0),
+        // The next `if` asks for it too.
+        (each("if n == 0 { return; } go(n); "), 2 * count - 1),
+        (each("if n > 0 { n -= 1; } go(n); "), count),
+        (
+            each("let kNUMBER = go(m); if kNUMBER > 0 { go(kNUMBER); } "),
+            count,
+        ),
+        (
+            each("let mut kNUMBER = go(m); if kNUMBER > 0 { go(kNUMBER); kNUMBER += 1; } "),
+            2 * count,
+        ),
+        (
+            format!("match n {{ {} _ => 0 }}", each("NUMBER => go(n), ")),
+            count - 1,
+        ),
+    ] {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let is_not_zero = |code: Code| code.comparisons().iter().any(|one| !one.allows(0));
+            let found = cx.find(is_not_zero);
+            out.report(cx.functions()[0], found.len().to_string());
+        };
+        let code = format!("fn f(mut n: u32, m: u32) {{ {body} }}");
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [expected.to_string()], "{}", &body[..60]);
     }
 }

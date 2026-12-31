@@ -20,6 +20,11 @@ fn is_same(items: &str, a: &str, b: &str) -> String {
          impl From<u8> for Pair {{ fn from(x: u8) -> Self {{ Pair {{ x, y: 0 }} }} }}
          fn f(x: X, mut m: M, r: &mut u8) {{
              let one = 1; let count = COUNT; let held = *x.borrow();
+             let tmp = make(); let target = &tmp; let moved = tmp; let again = target.clone();
+             let other = make(); let text = tmp.to_string();
+             let mut free = make(); let late = &free; let mut loose = &tmp; loose = &other;
+             let Some(part) = tmp else {{ return }}; let (left, right) = tmp;
+             let made = Pair {{ x: tmp, y: 1 }};
              #[cfg(unix)] let each = 1; #[cfg(windows)] let each = 2;
              it({a}, {b}); it({b}, {a});
          }}"
@@ -67,6 +72,24 @@ fn some_code_can_be_the_same_value() {
         ("\"a\"", "concat!(\"a\", \"b\")", no),
         ("\"a\"", "1", no),
         ("one", "1", yes),
+        // It does not matter what is in a variable, if both names have the same.
+        ("tmp", "tmp", yes),
+        ("target", "tmp", yes),
+        ("&target", "tmp.clone()", yes),
+        ("moved", "target", yes),
+        ("again", "moved", yes),
+        ("made", "Pair { y: 1, x: target }", yes),
+        ("made", "Pair { y: 2, x: target }", no),
+        ("target", "other", unknown),
+        ("tmp", "make()", unknown),
+        ("late", "free", unknown),
+        ("loose", "tmp", unknown),
+        ("part", "tmp", unknown),
+        ("part", "part", yes),
+        ("left", "tmp", unknown),
+        ("left", "right", unknown),
+        ("text", "tmp", unknown),
+        ("text", "text", yes),
         ("&one", "one.clone()", yes),
         // Durations, also with another unit.
         ("Duration::from_secs(60)", "WAIT", yes),

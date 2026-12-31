@@ -3,28 +3,27 @@
 //! In `fn f<S: Small>(at: S)`, the `at.size()` goes to the `size` of a type that is `Small`. A
 //! `Big` that only has the trait with the `size` cannot be in there.
 //!
-//! If a macro could write an `impl` that nobody sees, or if we see no type with a trait at all,
-//! every type can have it.
+//! A type is only left out if it surely does not have the trait. So all types stay if there can be
+//! an `impl` that we do not see, see [`unseen`], or if we see no type with the trait at all.
+
+mod unseen;
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use rayon::prelude::*;
-
 use super::{Calls, last_of};
-use crate::project::{File, FileId, Place, Project};
-use crate::{Kind, NodeId, Tree};
+use crate::project::{Place, Project};
+use crate::{Kind, NodeId, Tree, std_names};
+
+use unseen::Unseen;
 
 /// How often to look at all `impl<T: Num> Small for T`. Each time, one of them can add a type
 /// that another one needs.
 const MAX_ROUNDS: usize = 8;
 
-/// How many names of types can lead from one to the other, as in `type A = B;`.
-const MAX_ALIASES: usize = 5;
-
-/// Macros of libraries that write no `impl` for what is in them.
-const HARMLESS: &[&str] = &["lazy_static", "thread_local"];
+/// How many names one type can have, as with a `type A = B;` for each `#[cfg]`.
+const MAX_ALIASES: usize = 50;
 
 /// A type of the project by its place, because it can have several names. One of others by its
 /// last name.
@@ -34,6 +33,8 @@ struct Type {
     others: Vec<String>,
     /// Whether it is something like `[u8]`.
     is_unnamed: bool,
+    /// Whether it can be any type, as `<User as Table>::Row` can.
+    is_unclear: bool,
 }
 
 /// The types that have one trait.
@@ -57,8 +58,7 @@ type Traits = Vec<Vec<Place>>;
 pub(super) struct Having {
     /// By where the trait is defined.
     owners: HashMap<Place, Owners>,
-    /// The last names of types that a macro may give any trait.
-    unclear: HashSet<String>,
+    unseen: Unseen,
     /// Which types with a trait have some others too, because many calls ask the same.
     checked: RwLock<Checked>,
 }
@@ -98,18 +98,19 @@ impl<'a> Asked<'a> {
             let traits = names.iter().map(|names| traits_named(self.project, names));
             self.calls.having.clear(self.project, traits.collect())
         });
+        if traits.is_empty() {
+            return Traits::new();
+        }
         let known = self.project.defined(known);
         let is_new = |group: &&Vec<Place>| !group.iter().any(|at| known.contains(at));
         traits.iter().filter(is_new).cloned().collect()
     }
 
-    /// The types with the trait `known` that the call can be about. If none fits, there has to be
-    /// something that we do not see, so then it can be all of them. `has_others` is set if there
-    /// is another method that can be meant.
-    pub fn types(&self, known: &str, has_others: bool) -> Vec<&'a String> {
+    /// The types with the trait `known` that the call can be about.
+    pub fn types(&self, known: &str) -> Vec<&'a String> {
         let all = self.calls.types.get(known).map_or(&[][..], Vec::as_slice);
         let asked = self.besides(known);
-        if all.is_empty() || asked.is_empty() {
+        if asked.is_empty() {
             return all.iter().collect();
         }
         let key = (known.to_owned(), asked);
@@ -130,10 +131,7 @@ impl<'a> Asked<'a> {
             checked.insert(key, Arc::clone(&fitting));
             fitting
         });
-        match fitting.is_empty() && !has_others {
-            true => all.iter().collect(),
-            false => fitting.iter().map(|&at| &all[at]).collect(),
-        }
+        fitting.iter().map(|&at| &all[at]).collect()
     }
 
     /// Whether the call can be about this type with the trait `known`.
@@ -144,10 +142,15 @@ impl<'a> Asked<'a> {
 
     /// Whether the call can be about something like `[u8]`, which has the trait `known`.
     pub fn can_be_unnamed(&self, known: &str) -> bool {
-        let owners = &self.calls.having.owners;
-        let is_it = |at: &Place| owners.get(at).is_none_or(|owners| owners.has_unnamed);
+        let having = &self.calls.having;
+        let is_it = |at: &Place| {
+            having
+                .owners
+                .get(at)
+                .is_none_or(|owners| owners.has_unnamed)
+        };
         let asked = self.besides(known);
-        asked.iter().all(|group| group.iter().any(is_it))
+        having.unseen.has_unnamed || asked.iter().all(|group| group.iter().any(is_it))
     }
 }
 
@@ -168,27 +171,77 @@ fn trait_at(project: &Project, name: Place) -> Vec<Place> {
     traits_named(project, project.file(name.file).names.globals(name.node))
 }
 
+/// The traits of the project by their last names.
+type ByName<'a> = HashMap<&'a str, HashSet<Place>>;
+
+fn traits_by_name(project: &Project) -> ByName<'_> {
+    let mut traits = ByName::new();
+    for (name, at) in project.definitions() {
+        let kind = project.file(at.file).tree.kind(at.node);
+        if let (Kind::Interface { .. }, Some((_, last))) = (kind, name.rsplit_once("::")) {
+            traits.entry(last).or_default().insert(at);
+        }
+    }
+    traits
+}
+
+/// The traits that an `impl` with one of these names can be for, and all that these need, because
+/// a type has to have those too. If a name leads nowhere, it can be any trait that is called so.
+fn traits_meant(project: &Project, names: &[String], traits: &ByName) -> Vec<Place> {
+    let mut found = Vec::new();
+    for name in names {
+        if project.is_trait(name) {
+            found.extend(project.defined(name));
+        } else if !std_names::usual(name).starts_with("std::") {
+            found.extend(traits.get(&*last_of(name)).into_iter().flatten());
+        }
+    }
+    let mut seen: HashSet<Place> = found.iter().copied().collect();
+    let mut next = 0;
+    while let Some(&at) = found.get(next) {
+        next += 1;
+        let needs = project.supertraits(at).into_iter();
+        let needs = needs.flat_map(|at| trait_at(project, at));
+        found.extend(needs.filter(|&at| seen.insert(at)));
+    }
+    found
+}
+
+/// Whether a type can be several ones, as the `$ty` of a macro, `<User as Table>::Row` and
+/// `dyn Num` can.
+fn is_open(tree: &Tree, ty: NodeId) -> bool {
+    let text = tree.text(tree.node(ty).span);
+    text.starts_with('<') || text.starts_with("dyn ") || text.contains('$')
+}
+
 impl Type {
     /// The type with this full name, also through a `type A = B;`.
     fn named(project: &Project, name: &str) -> Self {
         let mut found = Type::default();
-        let mut todo = vec![name];
-        let mut left = MAX_ALIASES;
-        while let Some(name) = todo.pop() {
+        let mut names = vec![name];
+        let mut next = 0;
+        while let Some(&name) = names.get(next) {
+            next += 1;
             let places = project.defined(name);
             if places.is_empty() {
                 found.others.push(last_of(name));
             }
-            for &at in places {
+            // The `<T>` of an `impl<T> Num for T` or a `type Id<T> = T` can be any type.
+            found.is_unclear |= name.starts_with('<') || names.len() > MAX_ALIASES;
+            for &at in places.iter().filter(|_| next <= MAX_ALIASES) {
                 let file = project.file(at.file);
                 match file.tree.kind(at.node) {
-                    Kind::TypeAlias { ty, .. } if left > 0 => {
-                        left -= 1;
-                        let names = file.names.globals(*ty);
-                        found.is_unnamed |= names.is_empty();
-                        todo.extend(names.iter().map(String::as_str));
+                    Kind::TypeDef { .. } => found.own.push(at),
+                    &Kind::TypeAlias { ty, .. } => {
+                        found.is_unclear |= is_open(&file.tree, ty);
+                        let more = file.names.globals(ty);
+                        found.is_unnamed |= more.is_empty();
+                        let is_new = |name: &&str| !names.contains(name);
+                        let more: Vec<&str> = more.iter().map(String::as_str).collect();
+                        names.extend(more.into_iter().filter(is_new).collect::<Vec<_>>());
                     }
-                    _ => found.own.push(at),
+                    // In older code, `Num` alone can be a `dyn Num`.
+                    _ => found.is_unclear = true,
                 }
             }
         }
@@ -207,6 +260,7 @@ impl Owners {
         self.others.extend(ty.others.iter().cloned());
         self.names.extend(ty.last_names(project).map(str::to_owned));
         self.has_unnamed |= ty.is_unnamed;
+        self.can_be_all |= ty.is_unclear;
         self.types.push(ty);
     }
 
@@ -225,29 +279,23 @@ impl Having {
     pub fn of(project: &Project) -> Self {
         let mut having = Having::default();
         let mut blankets = Vec::new();
-        // The last names of traits that a file does not say more about.
-        let mut unknown = HashSet::new();
+        let traits = traits_by_name(project);
         for (id, file) in project.files() {
             for &node in file.names.impls() {
                 let at = Place { file: id, node };
-                blankets.extend(having.read(project, at, &mut unknown));
+                blankets.extend(having.read(project, at, &traits));
             }
         }
         if having.owners.is_empty() {
             return having;
         }
-        having.read_unclear(project, &unknown);
+        having.add_unseen(project);
         having.spread(project, &blankets);
         having
     }
 
     /// Reads one `impl Trait for Type`.
-    fn read<'a>(
-        &mut self,
-        project: &'a Project,
-        at: Place,
-        unknown: &mut HashSet<&'a str>,
-    ) -> Option<Blanket> {
+    fn read(&mut self, project: &Project, at: Place, traits: &ByName) -> Option<Blanket> {
         let file = project.file(at.file);
         let Kind::Impl {
             target,
@@ -257,17 +305,17 @@ impl Having {
         else {
             return None;
         };
-        let interfaces = file.names.globals(interface);
-        let is_short = |name: &&String| !name.contains("::");
-        unknown.extend(interfaces.iter().filter(is_short).map(String::as_str));
-        let traits = interfaces.iter().filter(|name| project.is_trait(name));
-        let traits: Vec<Place> = traits
-            .flat_map(|name| project.defined(name))
-            .copied()
-            .collect();
+        let traits = traits_meant(project, file.names.globals(interface), traits);
+        let mut around = std::iter::once(at.node).chain(file.tree.around(at.node));
+        let is_unclear = is_open(&file.tree, target)
+            || around.any(|id| {
+                let kind = file.tree.kind(id);
+                matches!(kind, Kind::Impl { .. } | Kind::Module { .. })
+                    && unseen::can_change(&file.tree, id)
+            });
         // Now we know that somebody has it.
         for &of in &traits {
-            self.owners.entry(of).or_default();
+            self.owners.entry(of).or_default().can_be_all |= is_unclear;
         }
         let names = file.names.globals(target);
         if let Some(parameter) = names.iter().find(|name| name.starts_with('<')) {
@@ -279,15 +327,9 @@ impl Having {
                 needs: needs.collect(),
             });
         }
-        // The `$ty` of a macro, or something like `<User as Table>::Row`.
-        let text = file.tree.text(file.tree.node(target).span);
-        let is_unclear = text.starts_with(['$', '<']) && !text.starts_with("$crate");
         for of in traits {
             let owners = self.owners.entry(of).or_default();
-            owners.can_be_all |= is_unclear;
-            if names.is_empty() {
-                owners.has_unnamed = true;
-            }
+            owners.has_unnamed |= names.is_empty();
             for name in names {
                 owners.add(project, Type::named(project, name));
             }
@@ -295,25 +337,18 @@ impl Having {
         None
     }
 
-    /// Finds the traits and types that a macro can have an `impl` for.
-    fn read_unclear(&mut self, project: &Project, unknown: &HashSet<&str>) {
-        let names = self.owners.values().flat_map(|owners| &owners.names);
-        let mut names: HashSet<&str> = names.map(String::as_str).collect();
-        names.extend(self.owners.keys().filter_map(|&of| project.name_of(of)));
-        let files: Vec<FileId> = project.files().map(|(id, _)| id).collect();
-        let unclear = files.par_iter().map(|&id| unclear_in(project, id, &names));
-        let (types, unread): (Vec<_>, Vec<_>) = unclear.unzip();
-        let types = types.into_iter().flatten().map(str::to_owned);
-        let unread: HashSet<&str> = unread.into_iter().flatten().collect();
-        let unclear = types
-            .chain(unread.iter().map(|&name| name.to_owned()))
-            .collect();
+    /// Adds what a macro or code that we do not have can say about these traits and types.
+    fn add_unseen(&mut self, project: &Project) {
+        let types = self.owners.values().flat_map(|owners| &owners.names);
+        let types: HashSet<&str> = types.map(String::as_str).collect();
+        let traits = self.owners.keys().filter_map(|&of| project.name_of(of));
+        self.unseen = Unseen::of(project, &types, &traits.collect());
         for (&of, owners) in &mut self.owners {
             let name = project.name_of(of).unwrap_or_default();
-            owners.can_be_all |=
-                project.is_in_a_macro(name) || unread.contains(name) || unknown.contains(name);
+            owners.can_be_all |= self.unseen.traits.contains(name)
+                || self.unseen.is_about(project, of)
+                || unseen::can_change(&project.file(of.file).tree, of.node);
         }
-        self.unclear = unclear;
     }
 
     /// Without the traits that every type can have as far as we can tell. What such a trait
@@ -388,78 +423,11 @@ impl Having {
 
     /// Whether the type with this full name can have all of these traits.
     fn can_have(&self, project: &Project, name: &str, traits: &Traits) -> bool {
-        // The `<T>` of an `impl<T> Num for T` can be any type.
-        if name.starts_with('<') {
-            return true;
-        }
         let ty = Type::named(project, name);
         let mut names = ty.last_names(project);
-        names.any(|name| self.unclear.contains(name)) || self.has_all(project, &ty, traits)
+        ty.is_unclear
+            || names.any(|name| self.unseen.types.contains(name))
+            || ty.own.iter().any(|&at| self.unseen.is_about(project, at))
+            || self.has_all(project, &ty, traits)
     }
-}
-
-/// The names among these in a file that a macro may write an `impl` for, and those in code that
-/// we could not read.
-fn unclear_in<'a>(
-    project: &'a Project,
-    id: FileId,
-    names: &HashSet<&str>,
-) -> (Vec<&'a str>, Vec<&'a str>) {
-    let file = project.file(id);
-    let tree = &file.tree;
-    let words = |span| {
-        let words = tree.tokens(span).iter().map(|&word| tree.text(word));
-        words.filter(|&word| names.contains(word))
-    };
-    let mut found = Vec::new();
-    for node in tree.nodes() {
-        match tree.kind(node) {
-            Kind::Macro { path, .. } if can_write_an_impl(project, id, file, *path) => {
-                found.extend(words(tree.node(node).span));
-            }
-            Kind::TypeDef { name, .. } if has_own_attribute(project, file, node) => {
-                found.push(tree.text(*name));
-            }
-            _ => {}
-        }
-    }
-    let unread = file.unread.iter().flat_map(|unread| words(unread.span));
-    (found, unread.collect())
-}
-
-/// Whether a macro outside of a function can have an `impl` that we do not see. We see those of
-/// the project itself.
-fn can_write_an_impl(project: &Project, id: FileId, file: &File, path: NodeId) -> bool {
-    let tree = &file.tree;
-    let is_function = |id: NodeId| matches!(tree.kind(id), Kind::Function { .. });
-    let text = tree.text(tree.node(path).span);
-    let last = text.rsplit("::").next().unwrap_or(text);
-    !HARMLESS.contains(&last)
-        && !tree.around(path).any(is_function)
-        && project
-            .macro_definitions(Place {
-                file: id,
-                node: path,
-            })
-            .is_empty()
-}
-
-/// Whether a type has something like `#[derive(Offset)]` from a macro of the project. That can
-/// write an `impl` for a trait with any name.
-fn has_own_attribute(project: &Project, file: &File, ty: NodeId) -> bool {
-    let tree: &Tree = &file.tree;
-    let attributes = tree
-        .extra(ty)
-        .iter()
-        .filter_map(|&id| match *tree.kind(id) {
-            Kind::Attribute { path, .. } => Some(path),
-            _ => None,
-        });
-    let mut names = attributes.chain(tree.derived(ty));
-    names.any(|id| {
-        file.names
-            .globals(id)
-            .iter()
-            .any(|name| project.is_own(name))
-    })
 }

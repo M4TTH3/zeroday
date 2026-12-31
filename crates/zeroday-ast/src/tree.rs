@@ -266,6 +266,23 @@ impl Tree {
         }
     }
 
+    /// The `Page` in `<Page as Show<User>>::show`, if the last name is one that it has itself.
+    /// That is not so for the `size` in `<Page as Show>::Row::size`.
+    pub(crate) fn type_in_brackets(&self, path: NodeId) -> Option<NodeId> {
+        let Kind::Path { segments, types } = self.kind(path) else {
+            return None;
+        };
+        let span = self.node(path).span;
+        let before = Span {
+            end: segments.last()?.start,
+            ..span
+        };
+        let owner = self.text(before).trim_end().strip_suffix("::")?;
+        let is_it = self.text(span).starts_with('<') && owner.trim_end().ends_with('>');
+        // Those of the trait come first.
+        types.last().copied().filter(|_| is_it)
+    }
+
     /// Whether this is exactly `self`.
     pub fn is_self(&self, id: NodeId) -> bool {
         match self.kind(id) {

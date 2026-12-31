@@ -206,7 +206,7 @@ fn fill_fields(project: &Project, matcher: &mut Matcher, is_wanted: impl Fn(&Pla
         let mut filled = Filled::default();
         for (function, summaries) in work.functions.iter().zip(&work.summaries) {
             if let Some(summary) = summaries.get(&FixedInputs::new()) {
-                filled.add(project, function.place, summary);
+                filled.add(project, &matcher.fields, function.place, summary);
             }
         }
         if !matcher.filled.add_new(filled) {

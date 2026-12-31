@@ -5,7 +5,7 @@
 
 use super::Search;
 use crate::std_io::can_fail;
-use crate::std_types::future;
+use crate::std_types::{self, future};
 use crate::ty::{LIST, TUPLE, Type};
 use crate::{Kind, NodeId, Place};
 
@@ -43,6 +43,15 @@ fn number(written: &str) -> Option<Type> {
         _ => return None,
     };
     Some(Type::plain(name))
+}
+
+/// How many inputs a method has that `number` knows, as the `3` in `data.get_uint(3)`.
+fn count_inputs(method: &str) -> usize {
+    let has_size = method
+        .split('_')
+        .any(|part| part.trim_end_matches("128").ends_with("int"));
+    let is_writing = method.starts_with("put_") || method.starts_with("write_");
+    usize::from(has_size) + usize::from(is_writing)
 }
 
 fn unit() -> Type {
@@ -84,6 +93,19 @@ impl Library {
             "tokio::io" => Some(Library::Tokio),
             _ => None,
         }
+    }
+
+    /// Whether a type of the standard library has the trait. A `HashMap` has none of them, so its
+    /// `get_int` is one of somebody else.
+    fn is_for(self, ty: &Type) -> bool {
+        let is_bytes = |names| ty.name == LIST || ty.is_one_of(names);
+        !std_types::stands_for_itself(ty)
+            || match self {
+                // Everything that is a `Read` or `Write`, and those are many.
+                Library::Byteorder => true,
+                Library::Bytes => is_bytes(&["Chain", "Cursor", "Take", "Vec", "VecDeque"]),
+                Library::Tokio => is_bytes(&["Cursor", "Vec"]),
+            }
     }
 
     /// What a method gives that has this name and `::<..>` or not.
@@ -149,8 +171,7 @@ impl Search<'_> {
         &self,
         call: Place,
         owner: Option<&Type>,
-        method: &str,
-        types: &[NodeId],
+        (method, types, args): (&str, &[NodeId], &[NodeId]),
     ) -> Option<Type> {
         let has_types = !types.is_empty();
         let given = LIBRARIES.map(|one| Some((one, one.gives(method, has_types)?)));
@@ -160,15 +181,24 @@ impl Search<'_> {
             let given = of_buffer(owner?, method)?;
             return names(Library::Bytes).then_some(given);
         }
+        if args.len() != count_inputs(method) || self.project.some_trait_has(method) {
+            return None;
+        }
         // Without a type, `r` could be one of the project with its own `read_u32`.
         let file = self.project.file(call.file);
         let is_order = |name: &String| name.starts_with("byteorder::");
         let mut orders = types.iter().flat_map(|&ty| file.names.globals(ty));
         let has_order = orders.any(is_order);
+        // Others have a `get_int("key")` too.
+        let is_open = method.starts_with("get_") && count_inputs(method) > 0;
+        let is_for = |library: Library| {
+            let mut types = owner.into_iter().flat_map(Type::with_target);
+            types.all(|ty| library.is_for(ty) && !(is_open && self.is_of_library(ty)))
+        };
         given.retain(|&(library, _)| {
             has_order && library == Library::Byteorder
                 || names(library)
-                || owner.is_some() && self.imports(call, library)
+                || owner.is_some() && is_for(library) && self.imports(call, library)
         });
         if given.len() > 1 {
             // Both have a `read_u8`.

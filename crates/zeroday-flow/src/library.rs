@@ -1208,6 +1208,31 @@ pub fn empties(method: &str) -> bool {
     method == "clear"
 }
 
+/// Methods that write over all of a list, and the number of the list, where 0 is the `x` in
+/// `x.name(y)`. `random.fill(&mut key)` has another one than `key.fill(1)`, so `lends` says
+/// whether the argument is a `&mut`. For a [`fills_a_list`], the list needs the type of one.
+pub fn writes_over(method: &str, args: usize, lends: bool) -> Option<usize> {
+    match (method, args, lends) {
+        ("clone_from" | "clone_from_slice" | "copy_from_slice" | "fill", 1, false)
+        | ("zeroize", 0, _) => Some(0),
+        ("fill" | "fill_bytes" | "read_exact" | "try_fill" | "try_fill_bytes", 1, true) => Some(1),
+        _ => None,
+    }
+}
+
+/// Methods that other types have too, as in `form.fill(name)`.
+pub fn fills_a_list(method: &str) -> bool {
+    matches!(method, "fill" | "try_fill")
+}
+
+/// The same for functions with nothing but the list, by the full name.
+pub fn fills_with_random(function: &str) -> bool {
+    matches!(
+        function,
+        "getrandom::fill" | "getrandom::getrandom" | "rand::fill"
+    )
+}
+
 /// Functions that put something new in the place of their first argument, by the full name.
 pub fn puts_a_new_one(function: &str) -> bool {
     let name = function.strip_prefix("std::mem::");

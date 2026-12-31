@@ -5,10 +5,12 @@ use axum::{Router, middleware};
 
 mod auth;
 mod db;
+mod labels;
 mod orders;
 mod stock;
 #[cfg(windows)]
 mod tray;
+mod vouchers;
 
 fn admin() -> Router<Arc<db::Shop>> {
     Router::new()

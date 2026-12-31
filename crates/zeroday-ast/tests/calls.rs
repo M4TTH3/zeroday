@@ -687,6 +687,7 @@ fn a_type_parameter_is_only_a_type_with_all_its_traits() {
         ("fn f<S: Small>(at: S) { at.size(); }", small),
         ("fn f<S: Num + Small>(at: S) { at.size(); }", small),
         ("fn f<S: Num>(at: S) where S: Small { at.size(); }", small),
+        ("fn f<S: Num + for<'a> Small>(at: S) { at.size(); }", small),
         (
             "fn f<S>(at: &Arc<S>) where S: Copy + Small { at.size(); }",
             small,
@@ -727,6 +728,58 @@ fn a_type_parameter_is_only_a_type_with_all_its_traits() {
     ] {
         check(&format!("{SIZES} {code}"), "size", expected);
     }
+}
+
+/// The types of a trait say nothing about the type that has it.
+#[test]
+fn a_type_parameter_can_have_a_trait_with_types() {
+    let own =
+        "trait Store<C> { fn save(&self); } trait Clock {} trait Small {} struct Mem; struct Db;
+        impl Clock for Mem {} impl Small for Db {} impl<C> Store<C> for Mem { fn save(&self) {} }
+        impl<C> Store<C> for Db { fn save(&self) {} } ";
+    let both = &["one of Db::save", "one of Mem::save"][..];
+    for (code, expected) in [
+        ("<S as Store<C>>::save(&at);", both),
+        ("<S as Store<Vec<C>>>::save(&at);", both),
+        ("<Vec<C> as Store<S>>::save(&at);", both),
+        ("S::save(&at);", both),
+        ("at.save();", both),
+        ("<D as Store<C>>::save(&by);", &["one of Db::save"][..]),
+        // This is one of the type in the trait.
+        ("<Mem as Store<C>>::Row::save(&at);", &[]),
+    ] {
+        let f =
+            format!("fn f<C: Clock, S: Store<C>, D: Store<C> + Small>(at: S, by: D) {{ {code} }}");
+        check(&format!("{own} {f}"), "save", expected);
+    }
+}
+
+/// A trait can have the name of one that everybody knows, and a list can have a name.
+#[test]
+fn only_an_impl_of_the_same_trait_counts() {
+    let own = "trait Num { fn size(&self); } struct One; struct Big; impl Num for One { fn size(&self) {} }";
+    let f = "fn f<S: Num + Display>(at: S) { at.size(); }";
+    let big = "impl Num for Big { fn size(&self) {} }";
+    let display = "trait Display {} impl Display for One {} impl std::fmt::Display for Big {}";
+    check(
+        &format!("{own} {big} {display} {f}"),
+        "size",
+        &["one of One::size"],
+    );
+    let list = "type Data = [u8]; impl Num for Data { fn size(&self) {} }";
+    let display = "trait Display {} impl Display for [u8] {}";
+    let code = format!("{own} {list} {display} {f}");
+    check(&code, "size", &["one of Data::size"]);
+}
+
+/// The `size` in `impl<T: Tiny> Num for T` is one for every type.
+#[test]
+fn a_method_for_all_types_is_never_left_out() {
+    let own = "trait Num { fn size(&self); } trait Small {} trait Tiny {} struct One; struct Big;
+        impl<T: Tiny> Num for T { fn size(&self) {} } impl Small for One {} impl Tiny for One {}
+        impl Num for Big { fn size(&self) {} }";
+    let f = "fn f<S: Num + Small>(at: S) { at.size(); }";
+    check(&format!("{own} {f}"), "size", &["one of <T>::size"]);
 }
 
 /// The type in `H::At` has the traits that the trait of `H` says.
@@ -790,7 +843,7 @@ fn a_trait_can_come_from_another_one() {
         struct Big; struct One; struct Two;
         impl Num for Big { fn size(&self) {} } impl Num for One { fn size(&self) {} }
         impl Num for Two { fn size(&self) {} } impl Num for [u8] { fn size(&self) {} }";
-    let f = "fn f<S: Small>(at: S) { at.size(); }";
+    let f = "fn f<S: Num + Small>(at: S) { at.size(); }";
     let all = &[
         "one of <[ u8 ]>::size",
         "one of Big::size",
@@ -821,6 +874,23 @@ fn a_trait_can_come_from_another_one() {
         ("impl<T: Small> Small for &T {} impl Small for One {}", tiny),
         ("type Uno = One; impl Small for Uno {}", tiny),
         ("impl Small for [u8] {}", &["one of <[ u8 ]>::size"]),
+        (
+            "impl Small for Data {} type Data = [u8];",
+            &["one of <[ u8 ]>::size"],
+        ),
+        // A macro can be about such a type too.
+        (
+            "impl Small for One {} mac::small!([u8]);",
+            &["one of <[ u8 ]>::size", "one of One::size"],
+        ),
+        ("impl Small for One {} mac::small!(Two);", both),
+        // The one type that has it is no `Num` that we see, so there is something that we do not
+        // see.
+        ("impl Small for Other {} struct Other;", all),
+        (
+            "impl<T: Tiny> Small for T {} impl Tiny for [u8] {}",
+            &["one of <[ u8 ]>::size"],
+        ),
         // One leads to the next, in any order.
         (
             "impl<T: A> Small for T {} impl<T: B> A for T {} impl<T: C> B for T {}
@@ -843,6 +913,24 @@ fn a_trait_can_come_from_another_one() {
     ] {
         check(&format!("{own} {code} {f}"), "size", expected);
     }
+    // Nobody follows so many.
+    let steps = (0..30).map(|n| format!("trait A{n} {{}} impl<T: A{}> A{n} for T {{}} ", n + 1));
+    let steps: String = steps.collect();
+    let code = format!(
+        "impl Small for Two {{}} impl<T: A0> Small for T {{}} {steps} trait A30 {{}} impl A30 for One {{}}"
+    );
+    check(&format!("{own} {code} {f}"), "size", all);
+}
+
+/// Nobody has the one in `b`, as far as we see.
+#[test]
+fn a_type_stays_if_the_name_of_the_trait_can_be_two() {
+    let code = "trait Num { fn size(&self); } struct One; impl Num for One { fn size(&self) {} }
+        struct Big; impl Num for Big { fn size(&self) {} } mod a { pub trait Small {} }
+        mod b { pub trait Small {} } #[cfg(unix)] use a::Small; #[cfg(windows)] use b::Small;
+        impl a::Small for One {}
+        fn f<S: Num + Small>(at: S) { at.size(); }";
+    check(code, "size", &["one of Big::size", "one of One::size"]);
 }
 
 /// Nobody can tell what is in some macros, and then each type stays.
@@ -851,7 +939,7 @@ fn a_macro_can_give_a_trait_to_a_type() {
     let own = "trait Num { fn size(&self); } trait Small: Num {} struct One;
         impl Num for One { fn size(&self) {} } impl Small for One {}";
     let big = "impl Num for Big { fn size(&self) {} }";
-    let f = "fn f<S: Small>(at: S) { at.size(); }";
+    let f = "fn f<S: Num + Small>(at: S) { at.size(); }";
     let one = &["one of One::size"][..];
     let both = &["one of Big::size", "one of One::size"][..];
     for (code, expected) in [
@@ -898,7 +986,7 @@ fn the_trait_that_is_asked_for_is_the_right_one() {
     let lib = "mod num; mod a; mod b;";
     let num = "pub trait Num { fn size(&self); } pub trait Small: Num {}
         pub struct One; impl Num for One { fn size(&self) {} } impl Small for One {}
-        pub fn f<S: Small>(at: S) { at.size(); }";
+        pub fn f<S: Num + Small>(at: S) { at.size(); }";
     let a = "use crate::num::Num; pub struct Big; impl Num for Big { fn size(&self) {} }";
     let b = "pub trait Small {} impl Small for super::a::Big {}";
     let files = [
@@ -926,4 +1014,240 @@ fn a_trait_can_have_thousands_of_types() {
         code.join("\n")
     );
     assert_eq!(goes_to(&code, "size").len(), 0);
+}
+
+/// Checks for each piece of code whether the `Big::size` stays in `fn f<S: Num + Small>(at: S)
+/// { at.size(); }`. No code says that a `Big` is `Small`, or only in a way that is hard to see. There
+/// is a package `mac` with macros that are written in Rust.
+#[track_caller]
+fn big_stays(expected: bool, codes: &[&str]) {
+    const START: &str = "pub trait Num { fn size(&self); } struct One; impl Small for One {}
+        impl Num for One { fn size(&self) {} } impl Num for Big { fn size(&self) {} }
+        fn f<S: Num + Small>(at: S) { at.size(); }";
+    const MACROS: &str = "#[proc_macro] pub fn audit(code: TokenStream) -> TokenStream { code }
+        #[proc_macro_attribute] pub fn audited(a: TokenStream, b: TokenStream) -> TokenStream { b }
+        #[proc_macro_derive(Little, attributes(little))] pub fn little(a: TokenStream) -> TokenStream { a }";
+    let package = |(folder, name): (&str, &str)| Package {
+        folder: folder.to_owned(),
+        name: name.to_owned(),
+        ..Package::default()
+    };
+    let is_wrong = |code: &&&str| {
+        let files = [
+            ("src/lib.rs", format!("{START} {code}")),
+            ("mac/src/lib.rs", MACROS.to_owned()),
+        ];
+        let files = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code)));
+        let packages = [("", "app"), ("mac", "mac")].map(package);
+        let project = Project::new(files.into(), packages.into());
+        let call = last_call(&project, "size");
+        let targets = project.calls().targets_of_call(&project, call).functions;
+        let names = |at: &Place| project.full_names(*at).join(" ");
+        let has = |name: &str| targets.iter().any(|at| names(at).contains(name));
+        !has("One::size") || has("Big::size") != expected
+    };
+    let wrong: Vec<_> = codes.iter().filter(is_wrong).collect();
+    assert!(wrong.is_empty(), "should be {expected}: {wrong:#?}");
+}
+
+/// A macro of the project can know the trait by itself, so the code does not name it.
+#[test]
+fn a_type_stays_if_an_own_macro_can_give_it_a_trait() {
+    big_stays(
+        true,
+        &[
+            "trait Small {} struct Big; #[mac::audited] impl Big { fn a() {} }",
+            "trait Small {} struct Big; trait Other {} #[mac::audited] impl Other for Big {}",
+            "trait Small {} use m::Big; #[mac::audited] mod m { pub struct Big; }",
+            "trait Small {} struct Big; #[mac::audited] fn g(at: Big) {}",
+            "trait Small {} struct Big; #[mac::audited(Big)] trait Other {}",
+            "trait Small {} struct Big; #[mac::audited(Big)] struct Two;",
+            "#[mac::audited] trait Small {} struct Big;",
+            "trait Small {} #[cfg_attr(unix, mac::audited)] struct Big;",
+            "trait Small {} #[cfg_attr(unix, derive(mac::Little))] struct Big;",
+            "trait Small {} use mac::*; #[audited] struct Big;",
+            "trait Small {} #[macro_use] extern crate mac; #[audited] struct Big;",
+            "trait Small {} #[macro_use] extern crate mac; struct Big; audit!(Big);",
+            "trait Small {} #[macro_use] extern crate mac; #[derive(Little)] struct Big;",
+            "trait Small {} struct Big; fn g() { mac::audit!(Big); }",
+            // A `macro_rules` can use it.
+            "trait Small {} struct Big; macro_rules! all { ($($t:ident),*) => { $(mac::audit!($t);)* } }
+                all!(Big);",
+            "trait Small {} struct Big; macro_rules! all { () => { mac::audit!(Big); } } all!();",
+            "trait Small {} struct Big; macro_rules! all { ($t:ident) => { one!($t); } }
+                macro_rules! one { ($t:ident) => { mac::audit!($t); } } all!(Big);",
+            "trait Small {} struct Big; macro_rules! all { ($m:path, $t:ident) => { $m!($t); } }
+                all!(mac::audit, Big);",
+            "trait Small {} macro_rules! all { ($t:ident) => { #[mac::audited] struct $t; } } all!(Big);",
+            "trait Small {} macro_rules! all { ($($t:tt)*) => { #[derive(mac::Little)] $($t)* } }
+                all!(struct Big;);",
+            "trait Small {} struct Big; macro_rules! all { ($($t:tt)*) => { #[mac::audited] $($t)* struct A; } }
+                all!(fn g(x: Big) {});",
+        ],
+    );
+}
+
+/// If there are too many names on the way, it can be any type.
+#[test]
+fn a_type_stays_after_many_other_names() {
+    let names = (0..100).map(|n| format!("type A{n} = A{};", n + 1));
+    let names: String = names.collect();
+    let code =
+        format!("trait Small {{}} struct Big; {names} type A100 = Big; impl Small for A0 {{}}");
+    big_stays(true, &[&code]);
+    let macros = (0..100).map(|n| {
+        format!(
+            "macro_rules! m{n} {{ ($t:ident) => {{ m{}!($t); }} }} ",
+            n + 1
+        )
+    });
+    let macros: String = macros.collect();
+    let last = "macro_rules! m100 { ($t:ident) => { mac::audit!($t); } }";
+    let code = format!("trait Small {{}} struct Big; {macros} {last} m0!(Big);");
+    big_stays(true, &[&code]);
+}
+
+/// Each package can write an `impl` for its own traits and for its own types.
+#[test]
+fn a_type_stays_if_its_package_or_that_of_the_trait_has_unseen_code() {
+    let base = "pub trait Small {} pub struct Big; pub struct One; impl Small for One {}";
+    let small = "pub trait Small {}";
+    let types = "pub struct Big; pub struct One; impl base::Small for One {}";
+    let rest = "trait Num { fn size(&self); } impl Num for One { fn size(&self) {} }
+        impl Num for Big { fn size(&self) {} } fn f<S: Num + Small>(at: S) { at.size(); }";
+    let own = "use base::{Big, One}; trait Small {} impl Small for One {}";
+    let unseen = "mod made;";
+    for (base, app, stays) in [
+        (base.to_owned(), "use base::*;".to_owned(), false),
+        (format!("{base} {unseen}"), "use base::*;".to_owned(), true),
+        // The trait is here and the type is there.
+        (
+            "pub struct Big; pub struct One;".to_owned(),
+            own.to_owned(),
+            false,
+        ),
+        (
+            "pub struct Big; pub struct One;".to_owned(),
+            format!("{own} {unseen}"),
+            true,
+        ),
+        // The other way round.
+        (small.to_owned(), format!("use base::Small; {types}"), false),
+        (
+            small.to_owned(),
+            format!("use base::Small; {types} {unseen}"),
+            true,
+        ),
+    ] {
+        let package = |name: &str| Package {
+            folder: name.to_owned(),
+            name: name.to_owned(),
+            ..Package::default()
+        };
+        let app = format!("{app} {rest}");
+        let files = [("app/src/lib.rs", &app), ("base/src/lib.rs", &base)];
+        let files = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code.clone())));
+        let project = Project::new(files.into(), ["app", "base"].map(package).into());
+        let call = last_call(&project, "size");
+        let targets = project.calls().targets_of_call(&project, call).functions;
+        assert_eq!(targets.len(), if stays { 2 } else { 1 }, "{base} {app}");
+    }
+}
+
+/// Macros of others only know the names that they get.
+#[test]
+fn a_type_stays_if_a_macro_of_others_can_give_it_the_trait() {
+    big_stays(
+        true,
+        &[
+            "#[auto_impl(Box)] trait Small {} struct Big;",
+            "trait Small {} struct Big; #[duplicate_item(name; [Big])] impl Small for name {}",
+            "trait Small {} struct Big; #[duplicate_item(name; [Big])] mod m { impl super::Small for name {} }",
+            "trait Small {} struct Big; #[duplicate_item(name; [Small])] impl name for Big {}",
+            "trait Small {} #[derive(Delegate)] #[delegate(Small)] struct Big(One);",
+            "trait Small {} struct Big; other::make!(Small for Big);",
+            "trait Small {} struct Big; fn g() { other::make!(Small for Big); }",
+            "trait Small {} struct Big; fn g() { other::make!(Small, Big); }",
+            "trait Small {} struct Big; use Small as Tiny; other::make!(Tiny);",
+            "trait Small {} struct Big; macro_rules! make { ($a:ident, $t:ty) => { impl $a for $t {} } }
+                make!(Small, Big);",
+            "trait Small {} struct Big; macro_rules! make { ($a:ident, $t:ty) => { impl $a for $t {} } }
+                fn g() { make!(Small, Big); }",
+            "trait Small {} struct Big; macro_rules! make { ($a:ident) => { impl $a for Big {} } }
+                fn g() { make!(Small); }",
+            "trait Small {} struct Big; macro_rules! pass { ($($t:tt)*) => { $($t)* } }
+                pass!(impl Small for Big {});",
+        ],
+    );
+}
+
+#[test]
+fn a_type_stays_if_an_impl_has_names_that_we_cannot_follow() {
+    big_stays(
+        true,
+        &[
+            "mod a { pub trait Small {} } use a::Small; struct Big;
+                mod b { use crate::prelude::Small; impl Small for super::Big {} }",
+            "trait Small {} struct Big; mod b { use facade::Small; impl Small for super::Big {} }",
+            "trait Small {} struct Big; mod b { use facade::*; impl Small for super::Big {} }",
+            "trait Small {} struct Big; mod b { use facade::Big; impl super::Small for Big {} }",
+            "trait Small {} use facade::Big; mod b { struct Big; impl super::Small for Big {} }",
+            // It has several names.
+            "trait Small {} struct Big; type A = Big; type B = A; impl Small for B {}",
+            "trait Small {} struct Big; type A = Big; mac::audit!(A);",
+            "trait Small {} struct Big; type A = B; type B = Big; mac::audit!(A);",
+            "trait Small {} mod m { pub struct Big; } use m::Big; use m::Big as A; mac::audit!(A);",
+            "trait Small {} struct Big; #[cfg(a)] type A = One; #[cfg(b)] type A = One;
+                #[cfg(c)] type A = One; #[cfg(d)] type A = One; #[cfg(e)] type A = One;
+                #[cfg(f)] type A = Big; impl Small for A {}",
+            // It is a type that some other code chooses.
+            "trait Small {} struct Big; trait Table { type Row; } impl Table for One { type Row = Big; }
+                type Row = <One as Table>::Row; impl Small for Row {}",
+            "trait Small {} struct Big; type Id<T> = T; impl Small for Id<Big> {}",
+            "trait Small {} struct Big; impl Small for dyn Num {}",
+            "trait Small {} struct Big; impl Small for Num {}",
+            // It cannot have the one without the other.
+            "trait Small {} struct Big; trait Tiny: Small {} impl Tiny for Big {}",
+        ],
+    );
+}
+
+#[test]
+fn a_type_stays_if_there_is_code_that_nobody_sees() {
+    big_stays(
+        true,
+        &[
+            "trait Small {} struct Big; include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));",
+            "trait Small {} struct Big; mod made { include!(\"made.rs\"); }",
+            "trait Small {} struct Big; mod made;",
+            "trait Small {} struct Big; impl ) Small for Big {}",
+            "trait Small {} struct Big; impl Small for ) {}",
+            "trait Small {} struct Big; impl ) for Big {}",
+            "trait Small {} struct Big; fn g() { impl Small for Big {} }",
+        ],
+    );
+}
+
+/// Otherwise nothing is ever left out.
+#[test]
+fn a_type_goes_if_only_harmless_code_names_it() {
+    big_stays(
+        false,
+        &[
+            "trait Small {} struct Big;",
+            "#[doc = \"a\"] #[async_trait] trait Small {} struct Big;",
+            "trait Small {} #[derive(Debug)] #[serde(a = 5)] struct Big;",
+            "trait Small {} #[other::page] struct Big;",
+            "trait Small {} struct Big; #[tokio::main] async fn g(at: Big) {}",
+            "trait Small {} struct Big; fn g() { info!(\"{}\", Big::new()); vec![Big]; }",
+            "trait Small {} struct Big; macro_rules! hi { ($x:expr) => { println!(\"{}\", $x) } }
+                fn g() { hi!(Big); }",
+            "trait Small {} struct Big; macro_rules! hi { ($x:expr) => { info!(\"{}\", $x) } }
+                fn g() { hi!(Big); }",
+            "trait Small {} struct Big; #[async_trait] impl Clone for Big {}",
+            "trait Small {} struct Big; use std::fmt::Display; impl Display for Big {}",
+            "trait Small {} struct Big; static ALL: &[u8] = include!(concat!(env!(\"OUT_DIR\"), \"/a\"));",
+            "trait Small {} struct Big; type A = One; mac::audit!(A);",
+        ],
+    );
 }

@@ -1,8 +1,9 @@
 //! Finds out which functions always do something, on every way through them.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
-use zeroday_ast::{Certainty, Gives, Guess, Place, Walk};
+use zeroday_ast::{Certainty, ExitKind, Gives, Guess, Place, Walk};
 
 use crate::{Code, Exit, Kind, ProjectCx, RuleRun};
 
@@ -29,9 +30,13 @@ impl<'a> Code<'a> {
     ///
     /// A helper that leaves with an error before the call still counts, because most code then
     /// stops too. One that gives a `StatusCode::FORBIDDEN` without an `Err` does not count, because
-    /// the code after it can go on. But if nobody looks at the `Result`, as in `check();` or
-    /// `let _ = check();`, the code goes on after an error, so the answer is no. If a call can go
-    /// to several functions, all of them have to do it.
+    /// the code after it can go on. If a call can go to several functions, all of them have to do
+    /// it.
+    ///
+    /// **This is for a check, so a call does not count if nobody looks at its error**, as in
+    /// `check();`, `let _ = check();` or `check().ok();`. The code goes on there, whatever the check
+    /// said. For something that only has to run, such as `let _ = remove_file(path);`, use
+    /// [`Code::always_tries`].
     ///
     /// Names work like in [`Code::is_surely_named`]. Only a single name such as `commit` also fits
     /// every method called that. So write `crate::auth::check` for your own function, or somebody
@@ -41,27 +46,60 @@ impl<'a> Code<'a> {
     ///
     /// If nothing can have this name.
     pub fn always_calls(self, name: &str) -> bool {
+        self.always_does("always_calls", name, false)
+    }
+
+    /// Like [`Code::always_calls`], and a call also counts if it fails and nobody looks at that, as
+    /// in `let _ = remove_file(path);`, `remove_file(path).ok();` or `drop(remove_file(path))`. That
+    /// is the usual way to clean up, or to write something down.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Exit, FileCx};
+    ///
+    /// /// Every way out of a function that leaves its temporary file there.
+    /// fn left_there<'a>(cx: &FileCx<'a>) -> Vec<Exit<'a>> {
+    ///     let files = cx.calls("crate::temp::create").into_iter();
+    ///     let exits = files.flat_map(|file| {
+    ///         file.exits_without(|code| code.always_tries("std::fs::remove_file"))
+    ///     });
+    ///     exits.collect()
+    /// }
+    /// ```
+    ///
+    /// If nobody looks at the error of a helper, as in `let _ = clean_up();`, the helper has to do it
+    /// on every way, also before it ends with an error.
+    ///
+    /// Do not use this for a check. After `let _ = check(user);`, the code goes on for everybody. For
+    /// more than a name, use [`Always::also_if_it_fails`].
+    ///
+    /// # Panics
+    ///
+    /// If nothing can have this name.
+    pub fn always_tries(self, name: &str) -> bool {
+        self.always_does("always_tries", name, true)
+    }
+
+    fn always_does(self, question: &'static str, name: &str, also_if_it_fails: bool) -> bool {
         let is_function = matches!(self.kind(), Kind::Function { .. });
         if !is_function && !self.is_call() {
             return false;
         }
-        self.run.check_name("always_calls", name);
-        if self.is_sure_call_to(name) {
+        self.run.check_name(question, name);
+        let is_it = |code: Code| {
+            code.is_call()
+                && (code.has_single_name(name) || code.is_surely_named(name))
+                && (also_if_it_fails || !code.is_error_ignored())
+        };
+        if is_it(self) {
             return true;
         }
-        let find = || functions_that_always(self.run, |code| code.is_sure_call_to(name));
-        let always = self.sources().always_calling(name, find);
-        always.get().is_some_and(|always| match is_function {
-            true => always.contains(&self.place),
-            false => self.only_goes_to(always),
+        let find = || Doers::find(self.run, is_it, also_if_it_fails);
+        let sources = self.sources();
+        let doers = sources.always_calling(name, also_if_it_fails, find);
+        doers.get().is_some_and(|doers| match is_function {
+            true => doers.functions.contains(&self.place),
+            false => doers.do_it_in(self),
         })
-    }
-
-    /// Like [`Code::is_call_to`], for a name that makes code safe.
-    fn is_sure_call_to(self, name: &str) -> bool {
-        self.is_call()
-            && (self.has_single_name(name) || self.is_surely_named(name))
-            && !self.is_error_ignored()
     }
 
     /// Whether the code goes on if this call gives an error, because nobody looks at that. That is
@@ -113,11 +151,8 @@ impl<'a> Code<'a> {
         false
     }
 
-    /// Whether this only goes to these functions, and somebody looks at the error.
+    /// Whether this only goes to these functions.
     fn only_goes_to(self, functions: &HashSet<Place>) -> bool {
-        if self.is_error_ignored() {
-            return false;
-        }
         let targets = self.possible_bodies().unwrap_or_default();
         let mut targets = targets.iter();
         let is_one = |target: &Code| functions.contains(&target.place);
@@ -127,14 +162,18 @@ impl<'a> Code<'a> {
 
 /// Which code always does something, from [`ProjectCx::always`].
 pub struct Always<'a, 's> {
+    run: &'a RuleRun<'a>,
     wanted: Box<dyn Fn(Code<'a>) -> bool + 's>,
-    functions: HashSet<Place>,
+    also_if_it_fails: bool,
+    /// Found with the first question.
+    doers: OnceCell<Doers>,
 }
 
 impl<'a> ProjectCx<'a> {
     /// Finds out which functions of the project always do something that `wanted` accepts before
-    /// they end well. This is [`Code::always_calls`] for more than a name, so a call whose error
-    /// nobody looks at does not count here either:
+    /// they end well. This is [`Code::always_calls`] for more than a name, so a call does not count
+    /// if nobody looks at its error. For something that only has to run, as when you clean up, add
+    /// [`Always::also_if_it_fails`].
     ///
     /// ```
     /// use zeroday_sdk::{Findings, ProjectCx, words};
@@ -172,24 +211,96 @@ impl<'a> ProjectCx<'a> {
     pub fn always<'s>(self, wanted: impl Fn(Code<'a>) -> bool + 's) -> Always<'a, 's> {
         self.assert_whole("always");
         Always {
-            functions: functions_that_always(self.run, |code| {
-                wanted(code) && !code.is_error_ignored()
-            }),
+            run: self.run,
             wanted: Box::new(wanted),
+            also_if_it_fails: false,
+            doers: OnceCell::new(),
         }
     }
 }
 
 impl<'a> Always<'a, '_> {
+    /// Also counts a call that can fail while nobody looks at that, as in
+    /// `let _ = remove_file(path);`. This is [`Code::always_tries`] for more than a name.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Findings, ProjectCx, words};
+    ///
+    /// /// Everything that makes a temporary file also has to remove one.
+    /// fn check_project(cx: &ProjectCx, out: &mut Findings) {
+    ///     let removes = cx
+    ///         .always(|code| words(code.name()).any(|word| word == "remove"))
+    ///         .also_if_it_fails();
+    ///     for file in cx.calls("crate::temp::create") {
+    ///         if !file.exits_without(|code| removes.done_by(code)).is_empty() {
+    ///             out.report(file, "remove this file on every way out");
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Leave it out for a check. After `let _ = check(user);`, the code goes on for everybody.
+    #[must_use]
+    pub fn also_if_it_fails(mut self) -> Self {
+        self.also_if_it_fails = true;
+        self.doers = OnceCell::new();
+        self
+    }
+
     /// Whether this is something wanted, a call of a function that always does it, or such a
     /// function itself. So it also fits into [`Code::is_always_after`] and
     /// [`Code::exits_without`].
     pub fn done_by(&self, code: Code<'a>) -> bool {
+        let is_it = |code: Code<'a>| {
+            (self.wanted)(code) && (self.also_if_it_fails || !code.is_error_ignored())
+        };
+        let find = || Doers::find(self.run, is_it, self.also_if_it_fails);
+        let doers = || self.doers.get_or_init(find);
         match code.kind() {
-            Kind::Function { .. } => self.functions.contains(&code.place),
-            _ if code.is_error_ignored() => false,
-            _ => (self.wanted)(code) || code.is_call() && code.only_goes_to(&self.functions),
+            Kind::Function { .. } => doers().functions.contains(&code.place),
+            _ => is_it(code) || code.is_call() && doers().do_it_in(code),
         }
+    }
+}
+
+/// The functions of the project that always do something.
+#[derive(Default)]
+pub(crate) struct Doers {
+    /// Before they end well.
+    functions: HashSet<Place>,
+    /// On every way, also before an error. It is empty if a call only counts when somebody looks at
+    /// its error.
+    even_before_an_error: HashSet<Place>,
+}
+
+impl Doers {
+    fn find<'a>(
+        run: &'a RuleRun<'a>,
+        wanted: impl Fn(Code<'a>) -> bool,
+        also_if_it_fails: bool,
+    ) -> Self {
+        let mut doers = Doers::default();
+        // We already know about the functions that this one calls.
+        for function in functions_leading_to(run, &wanted) {
+            let is_it = |code: Code<'a>| wanted(code) || code.is_call() && doers.do_it_in(code);
+            let exits = function.exits_without(is_it);
+            if exits.iter().all(Exit::is_error) {
+                doers.functions.insert(function.place);
+            }
+            if also_if_it_fails && exits.iter().all(|exit| exit.kind == ExitKind::Panic) {
+                doers.even_before_an_error.insert(function.place);
+            }
+        }
+        doers
+    }
+
+    /// Whether this call always gets to it. If nobody looks at the error, the code goes on after one
+    /// that came before it.
+    fn do_it_in(&self, call: Code<'_>) -> bool {
+        call.only_goes_to(match call.is_error_ignored() {
+            true => &self.even_before_an_error,
+            false => &self.functions,
+        })
     }
 }
 
@@ -219,21 +330,4 @@ pub(crate) fn functions_leading_to<'a>(
     let leads: HashSet<Place> = leads.functions().collect();
     functions.retain(|place| leads.contains(place));
     functions.into_iter().map(at).collect()
-}
-
-/// Every function of the project that always does something wanted.
-fn functions_that_always<'a>(
-    run: &'a RuleRun<'a>,
-    wanted: impl Fn(Code<'a>) -> bool,
-) -> HashSet<Place> {
-    let mut always = HashSet::new();
-    // We already know about the functions that this one calls.
-    for function in functions_leading_to(run, &wanted) {
-        let is_it = |code: Code<'a>| wanted(code) || code.is_call() && code.only_goes_to(&always);
-        let exits = function.exits_without(is_it);
-        if exits.iter().all(Exit::is_error) {
-            always.insert(function.place);
-        }
-    }
-    always
 }

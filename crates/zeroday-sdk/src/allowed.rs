@@ -15,7 +15,7 @@ use crate::{Code, ProjectCx, RuleRun};
 use goal::{Goal, Says};
 use proof::{Question, is_proven};
 use yes::enough_of;
-pub(crate) use yes::{only_asks_if_good, shape_of};
+pub(crate) use yes::{has_answer_in_field, shape_of};
 
 /// What a call has to give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

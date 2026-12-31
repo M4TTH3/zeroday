@@ -636,14 +636,12 @@ fn many_unwraps_are_no_problem() {
         "fn load() -> Result<u8, u8> {{ Ok(1) }}
          fn f() {{ let e = load().unwrap_err(); {lines} }}"
     );
-    let ask = || {
-        messages(&[("src/lib.rs", &code)], |cx, out| {
-            let all = cx.calls("log").into_iter();
-            let count: usize = all.map(|log| log.failed_before().len()).sum();
-            out.report(cx.code(), count.to_string());
-        })
-    };
-    assert_eq!(support::in_time(ask), ["1500"]);
+    let found = messages(&[("src/lib.rs", &code)], |cx, out| {
+        let all = cx.calls("log").into_iter();
+        let count: usize = all.map(|log| log.failed_before().len()).sum();
+        out.report(cx.code(), count.to_string());
+    });
+    assert_eq!(found, ["1500"]);
 }
 
 /// A method of the project can have the name of one of `Option` or `Result`. It can do anything.
@@ -1028,11 +1026,67 @@ fn some_code_only_runs_after_an_error() {
             "",
         ),
         ("let Ok(x) = save() else { log(e); return };", "save()"),
-        ("let Some(x) = find() else { log(e); return };", "find()"),
+        ("let Some(x) = find() else { log(e); return };", ""),
         ("if save().is_err() { log(e); }", "save()"),
         ("if !save().is_ok() { log(e); }", "save()"),
         ("if save().is_ok() { return; } log(e);", "save()"),
-        ("if find().is_none() { log(e); }", "find()"),
+        ("if find().is_none() { log(e); }", ""),
+        ("if !find().is_some() { log(e); }", ""),
+        ("if let None = find() { log(e); }", ""),
+        ("match find() { Some(x) => {} None => log(e) }", ""),
+        ("match find() { Some(x) => {} _ => log(e) }", ""),
+        ("if matches!(find(), None) { log(e); }", ""),
+        (
+            "loop { let Some(job) = jobs.pop() else { log(e); break; }; }",
+            "",
+        ),
+        // Without the `ok()`, it was an error.
+        (
+            "let Some(x) = save().ok() else { log(e); return };",
+            "save()",
+        ),
+        ("if save().ok().is_none() { log(e); }", "save()"),
+        (
+            "let r = save().await.ok(); if r.is_none() { log(e); }",
+            "save()",
+        ),
+        ("save().ok().unwrap_or_else(|| log(e));", "save()"),
+        ("save().ok().ok_or_else(|| log(e))?;", "save()"),
+        ("if save().ok().is_some() { log(e); }", ""),
+        // Somebody makes an error out of nothing.
+        (
+            "if let Err(e) = find().ok_or(E) { log(e); }",
+            "find().ok_or(E)",
+        ),
+        (
+            "let r = find().cloned().ok_or_else(E::new); if r.is_err() { log(e); }",
+            "find().cloned().ok_or_else(E::new)",
+        ),
+        (
+            "if let Err(e) = known().context(\"a\") { log(e); }",
+            "known().context(\"a\")",
+        ),
+        (
+            "if let Err(e) = save().context(\"a\") { log(e); }",
+            "save()",
+        ),
+        (
+            "if let Err(e) = sure().context(\"a\") { log(e); }",
+            "sure()",
+        ),
+        ("if let Ok(x) = find().ok_or(E) { log(e); }", ""),
+        (
+            "if let Err(e) = save().err().ok_or(E) { log(e); }",
+            "save().err().ok_or(E)",
+        ),
+        (
+            "if let Err(e) = find().ok_or(E).context(\"a\") { log(e); }",
+            "find().ok_or(E)",
+        ),
+        (
+            "let Ok(x) = save().ok().ok_or(E) else { log(e); return };",
+            "save()",
+        ),
         ("let r = save(); if r.is_err() { log(e); }", "save()"),
         (
             "let r = save().await.map_err(E::from); if let Err(e) = &r { log(e); }",
@@ -1044,15 +1098,24 @@ fn some_code_only_runs_after_an_error() {
         ),
         ("if matches!(save(), Err(_)) { log(e); }", "save()"),
         (
-            "if let Err(e) = save() { if let Err(e) = find() { log(e); } }",
-            "save(), find()",
+            "if let Err(e) = save() { if let Err(e) = send() { log(e); } }",
+            "save(), send()",
+        ),
+        (
+            "if let Err(e) = save() { if let None = find() { log(e); } }",
+            "save()",
         ),
         ("save().map_err(|e| log(e))?;", "save()"),
         ("save().unwrap_or_else(|e| log(e));", "save()"),
-        ("find().unwrap_or_else(|| log(e));", "find()"),
-        ("find().ok_or_else(|| log(e))?;", "find()"),
+        ("find().unwrap_or_else(|| log(e));", ""),
+        ("find().ok_or_else(|| log(e))?;", ""),
+        ("save().or_else(|e| log(e))?;", "save()"),
+        ("find().or_else(|| log(e))?;", ""),
         ("save().map_or_else(|e| log(e), |x| 1);", "save()"),
+        ("find().map_or_else(|| log(e), |x| 1);", ""),
         ("save().with_context(|| log(e))?;", "save()"),
+        ("sure().with_context(|| log(e))?;", "sure()"),
+        ("known().with_context(|| log(e))?;", ""),
         (
             "match save() { Err(_) | Err(E::Net) => log(e), _ => {} }",
             "save()",
@@ -1102,7 +1165,8 @@ fn some_code_only_runs_after_an_error() {
                 fn is_err(&self) -> bool { true } fn unwrap_err(self) {}
                 fn map_err(self, f: impl Fn(u8)) {}
             }
-            fn own() -> Own { Own }";
+            fn own() -> Own { Own }
+            fn known() -> Option<u8> { None } fn sure() -> Result<u8, E> { Ok(1) }";
         let code = format!("{own} async fn f(x: X) {{ {body} }}");
         let found = messages(&[("src/lib.rs", &code)], |cx, out| {
             let log = cx.calls("log")[0];

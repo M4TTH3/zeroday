@@ -1,14 +1,17 @@
 //! Which code has the same value.
 
-use zeroday_ast::Kind;
+use std::collections::HashSet;
 
-use super::changed::{all_changes, is_about};
+use zeroday_ast::{Gives, Kind, NodeId, gives};
+
+use super::changed::Variable;
 use crate::Code;
-use crate::maximums::{Name, start};
+use crate::maximums::{self, Owner, start};
 
 /// So that strange code does not take forever.
 const MAX_PARTS: usize = 50;
 const MAX_COPIES: usize = 10;
+const MAX_FUNCTIONS: usize = 20;
 
 /// The types of numbers, with how many bits they have for sure and at most.
 const TYPES: &[(&str, u32, u32)] = &[
@@ -28,39 +31,62 @@ const TYPES: &[(&str, u32, u32)] = &[
 ];
 
 /// What some code stands for, so that two pieces of code with the same one have the same value if
-/// nothing changes in between.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Value<'a> {
+/// nothing changes in between. All rules share it, so it has no link to one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Value {
     /// The code without its names, such as `+ # 4` for `start + 4`.
     shape: String,
-    pub names: Vec<Name<'a>>,
-    code: Same<Code<'a>>,
+    pub names: Vec<Name>,
 }
 
-/// Something that does not count when we compare.
-#[derive(Clone, Copy, Debug)]
-struct Same<T>(T);
+/// The same as a [`maximums::Name`](crate::maximums::Name), without a link to the rule.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Name {
+    pub own: Option<Part>,
+    /// What decides which one it is, such as `i` for `rows[i].count`.
+    pub others: Vec<Part>,
+    /// If it can be something else each time, nothing else has this name.
+    only_here: Option<NodeId>,
+}
 
-impl<T> PartialEq for Same<T> {
-    fn eq(&self, _: &Self) -> bool {
-        true
+/// A variable, or a part of one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Part {
+    pub variable: Variable,
+    /// What comes after the variable, such as `count`.
+    pub field: Vec<String>,
+}
+
+impl Name {
+    fn of(code: Code) -> Self {
+        let name = maximums::Name::of(code);
+        Name {
+            own: name.own.as_ref().map(Part::of),
+            others: name.others.iter().map(Part::of).collect(),
+            only_here: name.only_here.map(|code| code.place.node),
+        }
     }
 }
 
-impl<'a> Value<'a> {
-    pub fn of(code: Code<'a>) -> Self {
-        let only_here = || Value {
-            shape: format!("{:?}", code.place),
-            names: Vec::new(),
-            code: Same(code),
-        };
+impl Part {
+    pub fn of(owner: &Owner) -> Self {
+        let created_by = owner.created_by.map(|code| code.place.node);
+        Part {
+            variable: (owner.variable.to_owned(), created_by),
+            field: owner.field.iter().map(|&part| part.to_owned()).collect(),
+        }
+    }
+}
+
+impl Value {
+    pub fn of(code: Code) -> Self {
         let mut shape = String::new();
         let mut names = Vec::new();
         let mut todo = vec![code];
         for count in 0.. {
             let Some(part) = todo.pop() else { break };
             if count == MAX_PARTS || is_another_each_time(part) {
-                return only_here();
+                return Value::only_here(code);
             }
             let part = without_wrappers(part);
             match *part.kind() {
@@ -69,6 +95,8 @@ impl<'a> Value<'a> {
                     todo.extend([part.at(right), part.at(left)]);
                 }
                 Kind::Unary { op, value } => {
+                    // `-(a - b)` is not `-a - b`.
+                    shape += "only ";
                     shape += part.text_of(op);
                     todo.push(part.at(value));
                 }
@@ -85,11 +113,30 @@ impl<'a> Value<'a> {
             }
             shape.push(' ');
         }
+        Value { shape, names }
+    }
+
+    /// For code that can give something else each time.
+    fn only_here(code: Code) -> Self {
         Value {
-            shape,
-            names,
-            code: Same(code),
+            shape: format!("{:?}", code.place),
+            names: Vec::new(),
         }
+    }
+
+    /// For the other side of a comparison, and whether that gives something else each time. Then
+    /// this has every variable in it, so that somebody can see when the `list` in `list.pop()`
+    /// changes.
+    pub fn of_other(code: Code) -> (Self, bool) {
+        let mut value = Value::of(code);
+        let is_fixed = |name: &Name| name.only_here.is_none();
+        let is_once = value.names.is_empty() || !value.names.iter().all(is_fixed);
+        if is_once {
+            let parts = code.inside().take(MAX_PARTS);
+            let variables = parts.filter(|part| part.created_by().is_some());
+            value.names = variables.map(Name::of).collect();
+        }
+        (value, is_once)
     }
 
     /// Whether it is only a variable or a part of one, and not something like `start + 4`.
@@ -99,39 +146,39 @@ impl<'a> Value<'a> {
 
     /// What `.len()` of this gives.
     pub fn length(mut self) -> Self {
-        self.names = match &self.names[..] {
-            [name] if self.is_name() => vec![name.clone().with_field(&[".len()"])],
-            _ => Vec::new(),
-        };
-        if self.names.is_empty() {
-            self.shape += "len";
+        match &mut self.names[..] {
+            [Name { own: Some(own), .. }] if self.shape == "# " => {
+                own.field.push(".len()".to_owned());
+            }
+            _ => self.shape += "len",
         }
         self
     }
-
-    /// The code that has this value.
-    pub fn code(&self) -> Code<'a> {
-        self.code.0
-    }
-
-    /// Whether nothing in the function changes it.
-    pub fn never_changes(&self) -> bool {
-        let changes = self.code().function().map(all_changes);
-        changes.is_some_and(|changes| !self.names.iter().any(|name| is_about(name, &changes)))
-    }
 }
 
-/// A value, and what its variable was made from if that is all of it. For the `i` after
+/// Some code, and what its variable was made from if that is all of it. For the `i` after
 /// `let i = n;`, that is `i` and `n`.
-pub(super) fn same_values(code: Code<'_>) -> Vec<Value<'_>> {
-    let mut found = vec![Value::of(code)];
-    let mut at = code;
-    while found.len() < MAX_COPIES
-        && !is_another_each_time(at)
-        && let Some(from) = copied_from(without_wrappers(at))
-    {
-        found.push(Value::of(from));
-        at = from;
+pub(super) fn copies<'a>(code: Code<'a>) -> impl Iterator<Item = Code<'a>> {
+    let next = |at: &Code<'a>| copied_from(without_wrappers(*at));
+    std::iter::successors(Some(code), next).take(MAX_COPIES)
+}
+
+/// The variables that a [`Value`] starts with. For `rows[0].count + 4`, that is `rows`.
+pub(super) fn starts_of(code: Code<'_>) -> Vec<Code<'_>> {
+    let mut found = Vec::new();
+    let mut todo = vec![code];
+    for _ in 0..MAX_PARTS {
+        let Some(part) = todo.pop() else { break };
+        let part = without_wrappers(part);
+        match *part.kind() {
+            Kind::Binary { left, right, .. } => todo.extend([part.at(right), part.at(left)]),
+            Kind::Unary { value, .. } | Kind::Cast { value, .. } => todo.push(part.at(value)),
+            Kind::Literal(_) => {}
+            _ => {
+                let all = std::iter::successors(Some(part), |code| code.towards_start());
+                found.extend(all.take(MAX_PARTS).last());
+            }
+        }
     }
     found
 }
@@ -181,6 +228,18 @@ pub(super) fn without_wrappers(code: Code<'_>) -> Code<'_> {
     }
 }
 
+/// Whether a number can be less than zero. `None` if nobody knows its type.
+pub(super) fn has_sign(number: Code) -> Option<bool> {
+    let ty = number.type_of()?;
+    match &*ty.name {
+        "f32" | "f64" => Some(true),
+        name => {
+            let known = TYPES.iter().find(|(ty, ..)| *ty == name);
+            known.map(|(name, ..)| name.starts_with('i'))
+        }
+    }
+}
+
 /// Whether `value as ty` is the same number for each value.
 fn keeps_number(value: Code, ty: Code) -> bool {
     let find = |name: &str| TYPES.iter().find(|(ty, ..)| *ty == name);
@@ -199,16 +258,147 @@ fn keeps_number(value: Code, ty: Code) -> bool {
 }
 
 /// Whether this can be something else each time without a change that we see, as `flag.load(..)`
-/// and `cell.get()`. Another thread can change it, or something behind a `&`.
-fn is_another_each_time(code: Code) -> bool {
-    let mut parts = std::iter::successors(Some(code), |code| code.towards_start());
-    parts.any(|part| match part.kind() {
-        Kind::MethodCall { args, .. } => match part.name() {
-            "get" => args.is_empty(),
-            name => matches!(name, "borrow" | "elapsed" | "load" | "lock" | "write"),
-        },
-        _ => false,
-    })
+/// and `reader.u32()`. Another thread can change it, or something behind a `&`, or it goes on to the
+/// next number.
+pub(super) fn is_another_each_time(code: Code) -> bool {
+    let parts = std::iter::successors(Some(code), |code| code.towards_start());
+    let calls = parts.take(MAX_PARTS);
+    let calls = calls.filter(|part| matches!(part.kind(), Kind::MethodCall { .. }));
+    let mut calls: Vec<Code> = calls.collect();
+    // `list.iter()` cannot change the list, and then nothing after that can.
+    let mut can_change = true;
+    while let Some(call) = calls.pop() {
+        let own = call.sure_targets();
+        if own.is_empty() {
+            if others_can_change(call) || can_change && call.can_change_receiver() {
+                return true;
+            }
+            can_change &= gives(call.name()).is_some();
+            continue;
+        }
+        let is_another = |function: Code| {
+            let is_changed = function
+                .params()
+                .first()
+                .is_some_and(|one| one.is_mutable_input());
+            let find = || looks_at_shared(function);
+            is_changed || function.sources().looks_at_shared(function.place, find)
+        };
+        if own.into_iter().any(is_another) {
+            return true;
+        }
+        can_change = false;
+    }
+    false
+}
+
+/// Whether a method looks at something that others can change at any time.
+fn others_can_change(call: Code) -> bool {
+    let name = call.name();
+    let is_atomic = name.starts_with("fetch_") || name.starts_with("compare_exchange");
+    let is_shared = matches!(
+        name,
+        "borrow"
+            | "borrow_mut"
+            | "elapsed"
+            | "load"
+            | "lock"
+            | "now"
+            | "read"
+            | "recv"
+            | "swap"
+            | "try_borrow"
+            | "try_lock"
+            | "try_read"
+            | "try_recv"
+            | "try_write"
+            | "write"
+    );
+    // Those of a `Cell`.
+    let is_cell = matches!(name, "get" | "take") && call.args().is_empty();
+    is_atomic || is_shared || is_cell
+}
+
+/// The same for a function of the project, also with the help of others.
+fn looks_at_shared(function: Code) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![function];
+    while let Some(function) = todo.pop() {
+        if !seen.insert(function) {
+            continue;
+        }
+        if seen.len() > MAX_FUNCTIONS {
+            return true;
+        }
+        for call in function.inside().filter(|code| code.is_call()) {
+            let own = call.sure_targets();
+            let is_method = call.receiver().is_some() || call.name() == "now";
+            if own.is_empty() && is_method && others_can_change(call) {
+                return true;
+            }
+            todo.extend(own);
+        }
+    }
+    false
+}
+
+/// The name of a value, and the variable or constant that it starts with. After `let b = &a.c;`, the
+/// name of `b.size` is `a.c.size`. `None` if it can be something else each time.
+fn real_name<'a>(code: Code<'a>) -> Option<(maximums::Name<'a>, Code<'a>)> {
+    /// How many references to follow. Real code has one or two.
+    const MAX: usize = 10;
+
+    let mut at = code;
+    let mut after = Vec::new();
+    let mut others = Vec::new();
+    for _ in 0..MAX {
+        if is_another_each_time(at) {
+            return None;
+        }
+        let mut name = maximums::Name::of(at);
+        let own = name.own.as_mut()?;
+        after = std::iter::chain(own.field.drain(..), after).collect();
+        others.append(&mut name.others);
+        let first = start(at);
+        match borrowed_by(first) {
+            Some(next) => at = next,
+            None => {
+                own.field = after;
+                name.others = others;
+                return Some((name, first));
+            }
+        }
+    }
+    None
+}
+
+/// The `a.c` after `let b = &a.c;`, for this `b`. Not after `let b = a;`, since that can be a copy,
+/// and not if `b` can become something else.
+fn borrowed_by(variable: Code<'_>) -> Option<Code<'_>> {
+    let mut at = variable.only_value()?;
+    let mut is_borrowed = false;
+    loop {
+        at = match *at.kind() {
+            Kind::Borrow { value, .. } => {
+                is_borrowed = true;
+                at.at(value)
+            }
+            Kind::Unary { op, value } if at.text_of(op) == "*" => at.at(value),
+            Kind::MethodCall { receiver, .. }
+                if at.gives() == Some(Gives::Same)
+                    && (at.name().starts_with("as_") || at.name().starts_with("deref")) =>
+            {
+                is_borrowed = true;
+                at.at(receiver)
+            }
+            _ => break,
+        };
+    }
+    // In `&rows[i]`, somebody can change the `i` after that.
+    let parts = std::iter::successors(Some(at), |code| code.towards_start());
+    let mut parts = parts.map(Code::kind);
+    let is_name = parts.all(|kind| matches!(kind, Kind::Field { .. } | Kind::Path { .. }));
+    (is_borrowed && is_name).then_some(at)
 }
 
 /// See [`Code::is_same_variable`].
@@ -225,27 +415,24 @@ pub(super) fn is_same_variable<'a>(one: Code<'a>, other: Code<'a>) -> bool {
     if one == other && matches!(one.kind(), Kind::Binding { .. }) {
         return true;
     }
-    let names = [one, other].map(Name::of);
-    let starts = [one, other].map(start);
-    let is_variable = |code: Code| code.created_by().is_some();
-    let has_name = names[0].owners().next().is_some();
-    has_name
-        && match starts.map(is_variable) {
-            [true, true] => names[0] == names[1],
-            [false, false] => {
-                let [one_name, other_name] = starts.map(Code::full_names);
-                let has_same_start = !one_name.is_empty() && one_name == other_name;
-                has_same_start && has_same_parts(one, other)
-            }
-            _ => false,
-        }
-}
-
-/// Whether two parts of the same `static` are the same, such as `CONFIG.size` in two files.
-fn has_same_parts(one: Code, other: Code) -> bool {
-    let after = |code: Code| {
-        let end = start(code).range().end - code.range().start;
-        code.text()[end..].to_owned()
+    let (Some((name, first)), Some((other_name, other_first))) = (real_name(one), real_name(other))
+    else {
+        return false;
     };
-    after(one) == after(other)
+    let names = [name, other_name];
+    let [Some(own), Some(other_own)] = names.each_ref().map(|name| name.own.as_ref()) else {
+        return false;
+    };
+    let starts = [first, other_first];
+    let is_variable = |code: Code| code.created_by().is_some();
+    match starts.map(is_variable) {
+        [true, true] => names[0] == names[1],
+        // `CONFIG.size` in two files.
+        [false, false] => {
+            let [one_name, other_name] = starts.map(Code::full_names);
+            let has_same_start = !one_name.is_empty() && one_name == other_name;
+            has_same_start && own.field == other_own.field && names[0].others == names[1].others
+        }
+        _ => false,
+    }
 }

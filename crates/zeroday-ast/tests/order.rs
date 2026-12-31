@@ -164,33 +164,90 @@ fn what_comes_after_an_answer() {
     }
 }
 
-/// How many `z()` have to run between each other call and `a()`.
+/// The function `f` in some code, for a test that needs its order.
+fn with_order(body: &str, test: impl FnOnce(&Tree, &Order)) {
+    let (project, file) = project(format!("fn f(x: X) {{ {body} }}"));
+    let tree = &project.file(file).tree;
+    let node = function(tree);
+    test(tree, &Order::of(&project, Place { file, node }));
+}
+
+/// Which calls have the same value as `a()`, if only `z()` changes it.
 #[test]
-fn marks_on_the_way_back_are_counted() {
+fn a_value_stays_the_same_until_a_change() {
     for (body, expected) in [
-        ("b(); a(); c();", "b0"),
-        ("b(); z(); c(); a();", "b1 z0 c0"),
-        ("b(); z(); c(); z(); d(); a();", "b2 z1 c1 z0 d0"),
-        ("b(); if x { z(); c(); } a();", "b0 z0 c0"),
-        ("z(); loop { b(); a(); c(); }", "z0 b0 a0 c0"),
-        ("loop { b(); z(); a(); c(); }", "b1 z0 a1 c1"),
+        ("b(); a(); c();", "b a c"),
+        ("b(); z(); c(); a();", "z c a"),
+        ("b(); z(); c(); z(); d(); a();", "z d a"),
+        ("b(); a(); z(); c();", "b a"),
+        // Here, two ways meet.
+        ("b(); if x { z(); c(); } a();", "a"),
+        ("b(); if x { z(); return; } a();", "b a"),
+        ("b(); if x { z(); } else { c(); } d(); a();", "d a"),
+        ("b(); match x { 1 => z(), 2 => c(), _ => {} } a();", "a"),
+        ("b(); if x { z(); a(); } c();", "z a"),
+        ("b(); x && z(); a();", "a"),
+        // The end of a loop leads back to its start.
+        ("b(); loop { c(); a(); z(); }", "c a"),
+        ("b(); loop { a(); z(); break; }", "b a"),
+        ("b(); while c() { d(); a(); z(); } e();", "c d a e"),
+        ("b(); loop { loop { a(); if x { break; } } z(); }", "a"),
+        ("z(); loop { b(); a(); c(); }", "z b a c"),
+        ("b(); loop { if x { z(); break; } } a();", "z a"),
+        (
+            "b(); loop { if x { z(); break; } if y { break; } c(); } a();",
+            "a",
+        ),
+        ("b(); 'one: loop { loop { z(); continue 'one; } } a();", ""),
+        // It can run at any time.
+        ("b(); let c = || z(); a();", "a"),
         ("b(); return; a();", ""),
     ] {
-        let (project, file) = project(format!("fn f(x: X) {{ {body} }}"));
-        let tree = &project.file(file).tree;
-        let root = function(tree);
-        let order = Order::of(&project, Place { file, node: root });
-        let is_call = |&id: &NodeId| calls(tree, id).is_some();
-        let mut all: Vec<NodeId> = tree.nodes().filter(is_call).collect();
-        all.sort_by_key(|&id| tree.node(id).span.end);
-        let marks = all.iter().copied();
-        let marks = marks.filter(|&id| calls(tree, id) == Some("z")).collect();
-        let back = order.back_from(tree, find(tree, "a"), &marks).unwrap();
-        let counted = all.iter().filter_map(|&id| {
-            let count = back.marks_after(tree, id)?;
-            Some(format!("{}{count}", calls(tree, id)?))
+        with_order(body, |tree, order| {
+            let mut all: Vec<NodeId> = tree
+                .nodes()
+                .filter(|&id| calls(tree, id).is_some())
+                .collect();
+            all.sort_by_key(|&id| tree.node(id).span.end);
+            let changes = all
+                .iter()
+                .copied()
+                .filter(|&id| calls(tree, id) == Some("z"));
+            let values = order.values(tree, changes);
+            let a = find(tree, "a");
+            let same = all.iter().filter(|&&id| {
+                let is_inside = Order::root_of(tree, id) != Some(function(tree));
+                !is_inside && values.is_same(order, tree, id, a)
+            });
+            let same = same.filter_map(|&id| calls(tree, id));
+            assert_eq!(same.collect::<Vec<_>>().join(" "), expected, "{body}");
         });
-        assert_eq!(counted.collect::<Vec<_>>().join(" "), expected, "{body}");
+    }
+}
+
+/// The same answers as from [`Order::answers_for`], but it starts with the last one.
+#[test]
+fn points_on_the_way_can_be_sorted_first() {
+    for body in [
+        "if x { a(); }",
+        "if x && y { b(); } a();",
+        "if x { return; } if y || z { return; } while v { if w { a(); } }",
+        "if x { if y { b(); } else { a(); } } else { c(); }",
+        "loop { if x { break; } b(); } a();",
+        "match x { 1 => b(), 2 if y => c(), _ => a() }",
+        "let Some(k) = x else { return }; if k { panic!(); } a();",
+        "return; if x { a(); }",
+    ] {
+        with_order(body, |tree, order| {
+            let all: Vec<(u32, Answer)> = order.answers().collect();
+            let passed = order.passed(all.iter().map(|&(point, _)| point));
+            for node in tree.nodes().filter(|&id| calls(tree, id).is_some()) {
+                let answer = |at| all.iter().find(|(point, _)| *point == at).unwrap().1;
+                let mut found: Vec<Answer> = passed.before(order, tree, node).map(answer).collect();
+                found.reverse();
+                assert_eq!(found, order.answers_for(tree, node), "{body}");
+            }
+        });
     }
 }
 

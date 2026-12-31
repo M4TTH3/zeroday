@@ -140,6 +140,8 @@ pub struct Project {
     /// See [`Project::is_in_a_macro`]. Not in a `OnceLock`, because whoever fills one with
     /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
     in_macros: HashSet<String>,
+    /// See [`Project::is_in_a_trait`].
+    in_traits: HashSet<String>,
     pub(crate) derefs: Derefs,
     pub(crate) builds: Builds,
     pub(crate) interfaces: Interfaces,
@@ -322,6 +324,7 @@ impl Project {
             paths: paths.zip((0..).map(FileId::new)).collect(),
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
             in_macros: files.par_iter().flat_map_iter(names_in_macros).collect(),
+            in_traits: files.par_iter().flat_map_iter(methods_of_traits).collect(),
             derefs,
             builds: Builds::default(),
             interfaces: Interfaces::default(),
@@ -604,6 +607,16 @@ impl Project {
     pub(crate) fn is_in_a_macro(&self, full_name: &str) -> bool {
         let last = full_name.rsplit("::").next().unwrap_or(full_name);
         self.in_macros.contains(last)
+    }
+
+    /// Every name that [`Project::is_in_a_macro`] says yes to.
+    pub(crate) fn names_in_macros(&self) -> &HashSet<String> {
+        &self.in_macros
+    }
+
+    /// Whether a trait of the project has a method with this name. It can be for every type.
+    pub(crate) fn some_trait_has(&self, method: &str) -> bool {
+        self.in_traits.contains(method)
     }
 
     /// Every case of an enum with this full name.
@@ -958,6 +971,20 @@ fn without_folder(full_name: &str) -> &str {
     let package = full_name.split("::").next().unwrap_or(full_name);
     let folder = package.rfind('/').map_or(0, |end| end + 1);
     &full_name[folder..]
+}
+
+/// The names of all methods in the traits of a file.
+fn methods_of_traits(file: &File) -> impl Iterator<Item = String> {
+    let tree = &file.tree;
+    let traits = file.names.definitions().iter();
+    let items = traits.flat_map(|&id| match tree.kind(id) {
+        Kind::Interface { items, .. } => &items[..],
+        _ => &[],
+    });
+    items.filter_map(|&item| match tree.kind(item) {
+        Kind::Function { name, .. } => Some(tree.text(*name).to_owned()),
+        _ => None,
+    })
 }
 
 /// The names of traits and types in the macros of a file, see [`Project::is_in_a_macro`].

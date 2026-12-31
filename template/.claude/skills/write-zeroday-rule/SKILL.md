@@ -70,9 +70,10 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 |---|---|
 | Whether some code only runs if a check said yes, such as a permission | `code.is_allowed_by("crate::auth::may_delete")`, also with the check in a helper. For more than a name, `cx.checks(..).allow(code)`. It does not see what the check was asked about |
 | Whether some code only runs if a call gave no error, such as a change of a cache after one of the database | `code.is_after_success_of("crate::db::save")`, or `cx.successes(..).allow(code)` for more than a name |
-| Which calls gave an error each time some code runs | `code.failed_before()` |
+| Which calls gave an error each time some code runs | `code.failed_before()`. A `None` is no error, as at the end of `while let Some(job) = jobs.pop()`. For that, see `conditions()` |
 | What always runs before some code | `code.is_always_after(is_check)`. `is_check` can be `\|other\| other.is_call_to("crate::check")`, or `always_calls` to also find the call in a helper. It does not matter what the other call says |
-| Whether a function or call always does something | `code.always_calls("crate::audit")`, or `cx.always(..).done_by(code)` for more than a name |
+| Whether a function or call always does something that has to go well, such as a check | `code.always_calls("crate::auth::check")`, or `cx.always(..).done_by(code)` for more than a name. A call does not count if nobody looks at its error, as in `let _ = check(user);` |
+| Whether it always tries something, such as to clean up with `let _ = remove_file(path);` | `code.always_tries("std::fs::remove_file")`, or `cx.always(..).also_if_it_fails()` for more than a name. Never for a check |
 | What a function can end up calling | `function.reaches("sqlx::query")`, or `route_to` for the way there |
 | Which functions a call goes to | `call.possible_targets()`, `call.sure_targets()`, `call.goes_to(function)` |
 | The method in the trait, for one in an `impl` of your own trait | `method.in_trait()`, which often has the docs |
@@ -82,9 +83,9 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 | Which arms of a `match` can take a variant | `one_match.arms_for("crate::Error::Io")`. `arms_for_others()` has the ones that also take a new variant, such as `_` |
 | What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
 | What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it. Leave out the ones with `exit.is_error()`. For what only has to happen if a visitor got what they wanted, keep only `exit.ends_well()`, which also leaves out answers such as `StatusCode::NOT_FOUND`. Never use that one for a `commit`, a lock or a log of what was done, because those also count if a handler refuses |
-| What is known about a value where somebody uses it, such as `<= MAX` after `if MAX < count { return; }` | `count.comparisons()`, with the value always on the left. `least()`, `most()` and `allows(0)` read the numbers. It forgets what a change makes wrong. It does not look into a function such as `check(count)?`, but `cx.maximums()` does |
-| Whether two pieces of code name the same variable or field | `a.is_same_variable(b)`. Do not compare the text, because two variables can have one name |
-| Whether a no of a check ends the function, or what still runs after it | `check.if_it_says(false).exits_without(\|_\| false)`, or `code_after(..)` there. It knows `?`, `!`, guards, `let ok = check()` and more. If `is_known()` is `false`, it gives all ways |
+| What is known about a value where somebody uses it, such as `<= MAX` after `if MAX < count { return; }` | `count.comparisons()`, with the value always on the left. `least()`, `most()` and `allows(0)` read the numbers. If something can change the value on the way, also a method that nobody knows, it is not in the list. It does not look into a function such as `check(count)?`, but `cx.maximums()` does |
+| Whether two pieces of code name the same variable or field | `a.is_same_variable(b)`, also after `let a = &b;`. Do not compare the text, because two variables can have one name. After `let a = b;`, use `is_same_value` |
+| Whether a no of a check ends the function, or what still runs after it | `check.if_it_says(false).exits_without(\|_\| false)`, or `code_after(..)` there. It knows `?`, `!`, guards, `let ok = check()`, functions of the project such as `ensure(ok)?` and more. If `is_known()` is `false`, it could not follow the answer and may give too many ways, so do not report those. That is so for a `lib::check(key)?;` without a known type, `lib::ensure(ok)?`, and an answer in a field or in a variable that changes, as in `if check() { ok = true; }` |
 | Which HTTP status an answer has | `exit.possible_statuses()`, for the exits from `handler.exits_without(\|_\| false)`. `None` if the code does not say it, as for a `Json(x)` |
 | What can run before or after some code, or while a lock is held | `code.code_before(..)`, `code.code_after(..)`, `lock.code_while_alive()`. `code.is_await()` is for `.await`, `join!` and `select!` |
 | What can leave a loop or a block | `one_loop.ways_out()` has each `break`, `return`, `?` and macro such as `bail!`, with its kind |
@@ -118,7 +119,7 @@ Many of these take a name. A single name such as `lock` fits more than a full on
 | `cx.calls(name)`, `code.is_named(name)` | Everything whose full name ends with it. For a method, only if the type of `x` in `x.lock()` is known | What may be a problem |
 | `cx.method_calls(name)`, `code.is_call_to(name)` | Every method called that, whatever the type is. `code.is_call()` is for any call | What may be a problem, if nobody knows the type |
 | `code.is_surely_named(name)` | The same as `is_named`, but never a guess | What makes code fine |
-| `code.always_calls(name)`, `code.is_allowed_by(name)`, `code.is_after_success_of(name)` | Every call and method called that, also in a helper | What makes code fine |
+| `code.always_calls(name)`, `code.always_tries(name)`, `code.is_allowed_by(name)`, `code.is_after_success_of(name)` | Every call and method called that, also in a helper | What makes code fine |
 
 Each of these has more in its docs, such as what it does not know. To read them, look for the name with `grep -rn "pub fn is_allowed_by" SRC/crates/zeroday-sdk/src`. Every `Kind` is in `SRC/crates/zeroday-ast/src/kind.rs`, and `SRC/crates/system-tests/src/shop.rs` has complete rules.
 

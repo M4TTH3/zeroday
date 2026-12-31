@@ -741,6 +741,10 @@ fn a_type_without_the_trait_is_never_called() {
         "macro_rules! small { ($t:ty) => { impl Small for $t {} } } small!(B);",
         "lib::small!(B);",
         "type Bee = B; impl Small for Bee {}",
+        "macro_rules! small { ($t:ty) => { lib::small!($t); } } small!(B);",
+        "#[crate::audited] impl B { fn new() -> B { B } }",
+        "mod c { use crate::made::Small; impl Small for super::B {} }",
+        "mod made;",
     ] {
         let found = ways.map(|way| with(more, way));
         all_are_found(&found.each_ref().map(String::as_str));

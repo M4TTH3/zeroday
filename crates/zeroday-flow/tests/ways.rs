@@ -483,6 +483,22 @@ fn select_runs_one_of_its_branches() {
         &format!("f {{ select! {{ _ = b => {{ {run}(&p.name) }} }} }}"),
         &format!("f {{ let a = select! {{ _ = b => 1, a = go(&p.name) => a }}; {run}(a) }}"),
         &format!(
+            "f {{ let a = tokio::select! {{ a = go(&p.name) => a?, _ = b => return Err(1) }}; {run}(a) }}"
+        ),
+        &format!(
+            "f {{ let a = futures::select! {{ a = go(&p.name).fuse() => a.unwrap(), complete => return }}; {run}(a) }}"
+        ),
+        &format!(
+            "f {{ let a = loop {{ select! {{ Ok(a) = go(&p.name), if c => break a, _ = b => {{}} }} }}; {run}(a) }}"
+        ),
+        &format!(
+            "f {{ let a = select! {{ recv(p.name) -> a => a?, default => return }}; {run}(a) }}"
+        ),
+        &format!("f {{ let a = select! {{ _ = b => {{ x(); p.name }} _ = c => y() }}; {run}(a) }}"),
+        &format!(
+            "g(n) {{ tokio::select! {{ a = go(n) => a, _ = b => x() }} }} f {{ let a = g(&p.name); {run}(a) }}"
+        ),
+        &format!(
             "f {{ let mut a = 1; select! {{ _ = b => a = p.name, _ = c => {{}} }} {run}(a) }}"
         ),
         &format!(
@@ -511,6 +527,9 @@ fn select_runs_one_of_its_branches() {
             "f {{ let mut a = 1; select_biased! {{ _ = b => {{ a = p.name; }} _ = c => {{ {run}(a) }} }} }}"
         ),
         &format!("f {{ let a = select! {{ a = go(&p.name) => 1, b = c => b }}; {run}(a) }}"),
+        &format!(
+            "f {{ let a = tokio::select! {{ a = go(&p.name) => {{ x(a); 1 }} _ = b => return }}; {run}(a) }}"
+        ),
         &format!("f {{ select! {{ a = go(&p.id) => {{ let n: i64 = a; {run}(n) }} }} }}"),
         &format!(
             "struct Q {{ a: S, b: S, c: C, d: S }} f {{ let mut q = Q::new(); q.a = p.name; select_biased! {{ x = q.c.next() => {{ q.d = x; }} }} {run}(&q.b) }}"

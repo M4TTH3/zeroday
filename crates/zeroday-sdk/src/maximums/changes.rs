@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
 
-use super::names::{Field, Name, Owner, start};
+use super::names::{Field, Name, Owner};
+use super::unsure::{By, Can, Variables, has_mut, targets_of};
 use super::uses::is_used;
 use crate::Code;
 
@@ -31,6 +32,9 @@ pub(crate) enum Effect {
     Larger,
     /// Something in it is another one. A method of a library does not change a plain number.
     Inside,
+    /// It can be another one, but nobody knows. Only [`Code::comparisons`] and
+    /// [`Code::if_it_says`] want to be that sure.
+    Unsure(By),
 }
 
 /// The changes in all functions. Each function is only read once.
@@ -66,6 +70,7 @@ impl<'a> ChangesIn<'a> {
     pub fn of(&self, name: &Name<'a>, harmless: Option<Effect>) -> impl Iterator<Item = Code<'a>> {
         let find = |(owner, is_all): (Owner<'a>, bool)| {
             let changes = self.0.get(&owner).into_iter().flatten();
+            let changes = changes.filter(|(_, effect)| !matches!(effect, Effect::Unsure(_)));
             changes.filter(move |(_, effect)| !is_all || *effect != Effect::Inside)
         };
         let list = name.list_of_length();
@@ -177,7 +182,9 @@ impl<'a> Changes<'a> {
         if let Some(known) = self.functions.borrow().get(&function) {
             return known.clone();
         }
-        let found = Rc::new(function.inside().flat_map(changes).collect::<Vec<_>>());
+        let variables = Variables::default();
+        let found = function.inside().flat_map(|code| changes(code, &variables));
+        let found = Rc::new(found.collect::<Vec<_>>());
         let mut functions = self.functions.borrow_mut();
         functions.insert(function, found.clone());
         found
@@ -194,13 +201,15 @@ pub(crate) fn changes_of<'a>(variables: &[Code<'a>]) -> Vec<Code<'a>> {
         };
         let all = changes.in_function(function).0.into_iter();
         let own = all.filter(|(owner, _)| owner.is_a_part_of(*variable));
-        found.extend(own.flat_map(|(_, places)| places).map(|(code, _)| code));
+        let sure = own.flat_map(|(_, places)| places);
+        let sure = sure.filter(|(_, effect)| !matches!(effect, Effect::Unsure(_)));
+        found.extend(sure.map(|(code, _)| code));
     }
     found
 }
 
 /// What some code changes itself.
-fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
+fn changes<'a>(code: Code<'a>, variables: &Variables<'a>) -> Vec<Change<'a>> {
     let change = |value: Code<'a>, how| {
         let (owner, is_cut) = Owner::of_change(value)?;
         let how = if is_cut { INSIDE } else { how };
@@ -230,12 +239,12 @@ fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
         Kind::Call { .. } | Kind::MethodCall { .. } => {
             let mut found = Vec::new();
             if let Some(receiver) = code.receiver() {
-                let all = by_method(code, receiver).into_iter();
+                let all = by_method(code, receiver, variables).into_iter();
                 found.extend(all.filter_map(|how| change(receiver, how)));
             }
             // `fill(header)` with a `header: &mut Header`.
             let mut args = code.args();
-            args.retain(|&arg| arg.is_mutable_reference());
+            args.retain(|&arg| variables.gives_reference(arg) != Can::No);
             for arg in args {
                 let all = by_input(code, arg).into_iter();
                 found.extend(all.filter_map(|how| change(arg, how)));
@@ -244,10 +253,23 @@ fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
         }
         Kind::Macro { .. } => {
             let mut args = code.args();
-            args.retain(|&arg| can_change(arg));
+            args.retain(|&arg| variables.can_change(arg) == Can::Yes);
             args.retain(|_| code.project().macro_inputs(code.place).are_changed);
             let args = args.into_iter();
             args.filter_map(|arg| change(arg, OTHER)).collect()
+        }
+        Kind::Path { .. } => {
+            let unsure = variables.unsure(code);
+            let change = unsure.and_then(|unsure| {
+                let effect = unsure.by.map_or(Effect::Other, Effect::Unsure);
+                let mut change = change(unsure.value, How::Itself(effect))?;
+                change.at = unsure.at;
+                if unsure.is_items {
+                    change.owner.field.push("[]");
+                }
+                Some(change)
+            });
+            change.into_iter().collect()
         }
         _ => Vec::new(),
     }
@@ -267,9 +289,13 @@ fn targets(target: Code<'_>) -> Vec<Code<'_>> {
 }
 
 /// How a method changes what it is called on.
-fn by_method<'a>(call: Code<'a>, receiver: Code<'a>) -> Vec<How<'a>> {
+fn by_method<'a>(call: Code<'a>, receiver: Code<'a>, variables: &Variables<'a>) -> Vec<How<'a>> {
     let sure = call.sure_targets();
-    if sure.is_empty() && !can_change(receiver) {
+    let can_change = match sure.is_empty() {
+        true => variables.can_change(receiver),
+        false => Can::Yes,
+    };
+    if can_change == Can::No {
         return Vec::new();
     }
     let functions = match sure.is_empty() {
@@ -277,9 +303,10 @@ fn by_method<'a>(call: Code<'a>, receiver: Code<'a>) -> Vec<How<'a>> {
         false => sure,
     };
     if functions.is_empty() {
-        let is_change = gives(call.name()) != Some(Gives::Same);
-        let is_change = is_change && (!is_used(call) || can_change_by_name(call.name()));
-        return Vec::from_iter(is_change.then_some(INSIDE));
+        let name = call.name();
+        let is_change =
+            can_change_by_name(name) || gives(name) != Some(Gives::Same) && !is_used(call);
+        return Vec::from_iter((is_change && can_change == Can::Yes).then_some(INSIDE));
     }
     let inputs = functions.into_iter().filter_map(|function| {
         let first = function.params().first().copied()?;
@@ -291,37 +318,24 @@ fn by_method<'a>(call: Code<'a>, receiver: Code<'a>) -> Vec<How<'a>> {
 /// How a call changes the value behind a `&mut` that it gets.
 fn by_input<'a>(call: Code<'a>, arg: Code<'a>) -> Vec<How<'a>> {
     let functions = guessed(call);
+    let is_reference = arg.is_mutable_reference();
     if functions.is_empty() {
-        return vec![OTHER];
+        return Vec::from_iter(is_reference.then_some(OTHER));
     }
     let how = |function: Code<'a>| {
         let inputs = call.args_for(function).into_iter();
         let mut inputs = inputs.filter(|(_, given)| *given == arg);
         match inputs.next() {
-            Some((input, _)) if input.is_mutable_input() => Some(How::Through(input)),
+            Some((input, _)) if has_mut(input) => Some(How::Through(input)),
             // It only looks at it.
             Some((input, _)) if input.is_borrowed() == Some(true) => None,
-            _ => Some(OTHER),
+            _ => is_reference.then_some(OTHER),
         }
     };
     functions.into_iter().filter_map(how).collect()
 }
 
-/// Every function that a call can go to. This does not note in the manifest that a name is too
-/// common, as [`Code::possible_targets`] does, because no rule asked for it.
 fn guessed(call: Code<'_>) -> Vec<Code<'_>> {
-    let project = call.project();
-    let targets = project.calls().targets_of_call(project, call.place);
-    let places = targets.functions.into_iter();
+    let places = targets_of(call).functions.into_iter();
     places.map(|place| Code { place, ..call }).collect()
-}
-
-/// Whether the variable at the start of `header.names` is `mut` or a `&mut`.
-fn can_change(code: Code) -> bool {
-    let first = start(code);
-    let names = &first.source().names;
-    let created = names.variable(first.place.node);
-    let created = created.map(|variable| first.at(names.created_at(variable)));
-    let is_mut = |code: Code| matches!(code.kind(), Kind::Binding { mutable: true, .. });
-    created.is_some_and(is_mut) || first.is_mutable_reference()
 }

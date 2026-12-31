@@ -337,6 +337,35 @@ fn what_goes_into_an_err() {
     assert_eq!(look(&taint, &code).routes.len(), 1);
 }
 
+/// What `lib::run(&mut tx)` gives can have something of `tx` in it. A method of the `Result` still
+/// writes nothing into there.
+#[test]
+fn a_new_error_does_not_get_into_what_a_call_borrows() {
+    let is_clean = [
+        "f { let mut tx = lib::begin(); lib::run(&mut tx).map_err(|e| p.name)?; see(tx); }",
+        "f { let mut tx = lib::begin(); lib::run(&mut tx).map(|x| p.name); see(tx); }",
+        "f { let mut tx = lib::begin(); lib::run(&mut tx).unwrap_or(p.name); see(tx); }",
+        "f { let mut tx = lib::begin(); lib::run(&mut tx).context(p.name)?; see(tx); }",
+        "fn f(mut file: std::fs::File, Query(p): Query<P>) {
+            let mut all = Vec::new(); file.read_to_end(&mut all).map_err(|e| p.name.clone())?; see(all); }",
+        "async fn f(mut dir: tokio::fs::ReadDir, Query(p): Query<P>) {
+            while let Some(x) = dir.next_entry().await.map_err(|e| p.name.clone())? { see(x); } }",
+    ];
+    not_found(&is_clean);
+    each_has(
+        [1, 1],
+        &[
+            // The closure itself does it.
+            "f { let mut all = x(); all.first_mut().map(|x: &mut String| x.push_str(&p.name)); see(all); }",
+            "f { let mut all = x(); all.iter_mut().map(|x| x.push_str(&p.name)).count(); see(all); }",
+            "f { let mut tx = lib::begin(); lib::run(&mut tx).map(|x| tx.push(p.name)); see(tx); }",
+            // Here the call does.
+            "f { let mut tx = lib::begin(); lib::run(&mut tx, p.name).map_err(|e| x())?; see(tx); }",
+            "f { let mut tx = lib::begin(); let x = lib::run(&mut tx).map(|x| p.name); see(x); }",
+        ],
+    );
+}
+
 /// Twice as much code must not take more than about twice as long.
 #[test]
 fn a_function_with_many_errors() {

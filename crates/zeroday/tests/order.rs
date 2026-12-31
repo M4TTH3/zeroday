@@ -336,6 +336,131 @@ fn a_value_without_a_variable_is_soon_gone() {
     ]);
 }
 
+/// The `select!` waited before there was something in `g`.
+#[test]
+fn a_select_can_wait_before_there_is_a_value() {
+    for (body, expected) in [
+        (
+            "let g = select! { g = m.a() => g, _ = s() => return }; c();",
+            false,
+        ),
+        (
+            "let g = select! { _ = s() => m.a(), _ = b() => return }; c();",
+            false,
+        ),
+        (
+            "let y = select! { _ = s() => &m.a(), _ = b() => return }; c();",
+            false,
+        ),
+        ("select! { g = m.a() => c(&g), _ = s() => return }", false),
+        (
+            "loop { let g = select! { g = m.a() => g, _ = s() => return }; }",
+            false,
+        ),
+        (
+            "let g = m.a(); select! { _ = b() => c(&g), _ = s() => return }",
+            true,
+        ),
+        (
+            "let g = m.a(); select! { _ = b() => drop(g), _ = s() => return }",
+            true,
+        ),
+        (
+            "let mut h = None; loop { select! { g = m.a() => { h = Some(g); } _ = s() => b() } }",
+            true,
+        ),
+        (
+            "let g = select! { g = m.a() => g, _ = s() => return }; select! { _ = b() => c() }",
+            true,
+        ),
+    ] {
+        let code = format!("async fn f(m: M) {{ {body} }}");
+        let found = messages(&code, |cx, out| {
+            let first = cx.method_calls("a")[0];
+            let waits = first.code_while_alive().into_iter();
+            let mut waits = waits.filter(|code| matches!(code.kind(), Kind::Macro { .. }));
+            out.report(first, waits.next().is_some().to_string());
+        });
+        assert_eq!(found, [expected.to_string()], "{body}");
+    }
+}
+
+/// It works like a `match`: only one branch runs, and its value is the one of the macro.
+#[test]
+fn a_value_can_come_out_of_a_select() {
+    for name in ["tokio::select!", "futures::select!", "select_biased!"] {
+        for (body, expected) in [
+            (
+                "let g = SELECT { g = m.a() => g?, _ = s() => return b() }; c().await;",
+                "c .await",
+            ),
+            (
+                "let g = SELECT { _ = s() => return b(), g = m.a() => { b(); g } }; c();",
+                "b c",
+            ),
+            (
+                "let g = SELECT { g = m.a() => Some(g), _ = s() => None }; c();",
+                "Some c",
+            ),
+            (
+                "let g = SELECT { Ok(g) = m.a() => g, else => return }; c();",
+                "c",
+            ),
+            (
+                "let g = SELECT { g = m.a(), if x => g.unwrap(), _ = s() => return }; c();",
+                "unwrap c",
+            ),
+            (
+                "let g = SELECT { _ = s() => m.a(), _ = b() => return }; c();",
+                "c",
+            ),
+            (
+                "let g = loop { SELECT { g = m.a() => break g, _ = s() => b() } }; c();",
+                "c",
+            ),
+            (
+                "let g = SELECT { g = m.a() => { b(); drop(g); d() } _ = s() => d() }; c();",
+                "b",
+            ),
+            (
+                "SELECT { g = m.a() => { b(); d(&g); } _ = s() => e() } c();",
+                "b d",
+            ),
+            ("SELECT { _ = m.a() => b(), _ = s() => e() } c();", "b"),
+            (
+                "let g = m.a(); SELECT { g = g => b(), _ = s() => e() } c();",
+                "b",
+            ),
+            (
+                "let mut g = m.a(); SELECT { h = &mut g => b(), _ = s() => e() } c();",
+                "b s e c",
+            ),
+            (
+                "let y = SELECT { _ = s() => &m.a(), _ = b() => return }; c();",
+                "c",
+            ),
+            (
+                "let y = SELECT { _ = s() => m.a().len(), _ = b() => return }; c();",
+                "len",
+            ),
+        ] {
+            let body = body.replace("SELECT", name);
+            check_alive(&[(&body, expected)]);
+        }
+    }
+    check_alive(&[
+        // The one of `crossbeam` gets something out of a channel, and only borrows that.
+        (
+            "let r = m.a(); select! { recv(r) -> y => b(y), default => c() } d();",
+            "b c d",
+        ),
+        (
+            "let g = select! { recv(r) -> _ => m.a(), default => return b() }; d();",
+            "d",
+        ),
+    ]);
+}
+
 #[test]
 fn a_closure_has_values_of_its_own() {
     check_alive(&[
@@ -401,6 +526,27 @@ fn a_forgotten_way_out_is_found() {
     for (body, expected) in [
         ("audit();", vec![]),
         ("save();", vec!["3 End"]),
+        // Each branch at the end has an end of its own.
+        (
+            "match x { 1 => Err(x), _ => { audit(); Ok(1) } }",
+            vec!["2 Error"],
+        ),
+        (
+            "tokio::select! { _ = b() => Err(x), _ = c() => { audit(); Ok(1) } }",
+            vec!["2 Error"],
+        ),
+        (
+            "tokio::select! { _ = b() => Ok(x), _ = c() => { audit(); Ok(1) } }",
+            vec!["2 End"],
+        ),
+        (
+            "return futures::select! { _ = b() => Err(x), complete => { audit(); Ok(1) } };",
+            vec!["2 Error"],
+        ),
+        (
+            "tokio::select! { _ = b() => { audit(); Ok(x) } _ = c() => { audit(); Ok(1) } }",
+            vec![],
+        ),
         ("if x {\nreturn save(); }\naudit();", vec!["3 Return"]),
         ("save()?;\naudit();", vec!["2 Error"]),
         ("audit();\nsave()?;", vec![]),
@@ -848,6 +994,96 @@ fn a_check_in_a_helper_counts() {
     assert!(!is_checked(&with_b("log();"), "h.has();"));
     // Nobody knows what `made` is, so it can also be something else that has a `has`.
     assert!(!is_checked(has, "let made = lib::make(); made.has();"));
+}
+
+/// The functions out of `code` that always remove a file, and the calls in the first one that do.
+fn removers(code: &str) -> String {
+    let rule = |cx: &ProjectCx, out: &mut Findings| {
+        let name = "std::fs::remove_file";
+        let strict = cx.always(|code| code.is_call_to(name));
+        let any = cx.always(|code| code.is_call_to(name)).also_if_it_fails();
+        for function in cx.functions() {
+            let is_strict = function.always_calls(name);
+            let is_any = function.always_tries(name);
+            let calls = function.inside().filter(|code| any.done_by(*code));
+            for call in calls {
+                assert!(call.always_tries(name), "{}", call.text());
+            }
+            let mut calls = function.inside().filter(|code| strict.done_by(*code));
+            assert!(calls.all(|call| call.always_calls(name) && any.done_by(call)));
+            assert_eq!(strict.done_by(function), is_strict, "{}", function.name());
+            assert_eq!(any.done_by(function), is_any, "{}", function.name());
+            assert!(is_any || !is_strict, "{}", function.name());
+            if is_any {
+                let mark = if is_strict { "" } else { "~" };
+                out.report(function, format!("{mark}{}", function.name()));
+            }
+        }
+    };
+    let start = "use std::fs; fn go(p: &Path) -> io::Result<()> { fs::remove_file(p) }
+        fn try_it(p: &Path) { let _ = go(p); }
+        fn late(p: &Path) -> io::Result<()> { open(p)?; go(p) }";
+    let found = zeroday::check(ForProject(rule))
+        .file("src/lib.rs", &format!("{start} {code}"))
+        .run();
+    let found = found.iter().map(|one| one.message().to_owned());
+    let found = found.filter(|name| !matches!(&**name, "go" | "~try_it" | "late"));
+    found.collect::<Vec<_>>().join(" ")
+}
+
+/// A rule for the whole project.
+struct ForProject(fn(&ProjectCx, &mut Findings));
+
+impl Plugin for ForProject {
+    fn id(&self) -> &'static str {
+        "for-project"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        (self.0)(cx, out);
+    }
+}
+
+/// To clean up, most people do not look at the error. A `~` is for functions where that is so.
+#[test]
+fn a_call_can_count_if_it_fails() {
+    for (body, expected) in [
+        ("fs::remove_file(p).unwrap();", "f"),
+        ("if let Err(e) = fs::remove_file(p) { log(e); }", "f"),
+        ("let _ = fs::remove_file(p);", "~f"),
+        ("_ = fs::remove_file(p);", "~f"),
+        ("fs::remove_file(p).ok();", "~f"),
+        ("fs::remove_file(p).unwrap_or_default();", "~f"),
+        ("drop(fs::remove_file(p));", "~f"),
+        ("let _ = tokio::fs::remove_file(p).await;", ""),
+        ("if old(p) { let _ = fs::remove_file(p); }", ""),
+        ("if old(p) { return; } let _ = fs::remove_file(p);", ""),
+        ("if old(p) { panic!(); } let _ = fs::remove_file(p);", "~f"),
+        (
+            "if old(p) { let _ = fs::remove_file(p); } else { fs::remove_file(p).unwrap(); }",
+            "~f",
+        ),
+        ("for p in list { let _ = fs::remove_file(p); }", ""),
+        ("let later = || fs::remove_file(p);", ""),
+        // In a helper, and in a helper of that.
+        ("let _ = go(p);", "~f"),
+        ("go(p).unwrap();", "f"),
+        ("try_it(p);", "~f"),
+        ("late(p).unwrap();", "f"),
+        // Here it can end before it gets to it, and nobody sees that.
+        ("let _ = late(p);", ""),
+        ("late(p).ok();", ""),
+        ("other(p);", ""),
+    ] {
+        let code = format!("fn f(p: &Path) {{ {body} }}");
+        assert_eq!(removers(&code), expected, "{body}");
+    }
+    let deep = "fn c(p: &Path) { b(p) } fn b(p: &Path) { a(p) } fn a(p: &Path) { try_it(p) }
+        async fn d(p: &Path) { let _ = e(p).await; }
+        async fn e(p: &Path) -> io::Result<()> { try_it(p); open(p)?; Ok(()) }
+        fn g(p: &Path) -> io::Result<()> { try_late(p); Ok(()) }
+        fn try_late(p: &Path) { let _ = late(p); }";
+    assert_eq!(removers(deep), "~c ~b ~a ~d ~e");
 }
 
 /// What decides about the first `a()`, with what each question is about if that is not the same.

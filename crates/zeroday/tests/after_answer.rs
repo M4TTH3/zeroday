@@ -28,8 +28,13 @@ fn after(yes: bool, ty: &str, body: &str) -> String {
     };
     let check = match ty {
         "" => "use lib::check;".to_owned(),
-        "async bool" => "async fn check(x: &X) -> bool { x.y }".to_owned(),
-        ty => format!("fn check(x: &X) -> {ty} {{ x.go() }}"),
+        ty => {
+            let (start, ty) = match ty.strip_prefix("async ") {
+                Some(ty) => ("async ", ty),
+                None => ("", ty),
+            };
+            format!("{start}fn check(x: &X) -> {ty} {{ x.go() }}")
+        }
     };
     let code = format!(
         "{check} struct User; enum Verdict {{ Fine, Denied }}
@@ -189,6 +194,13 @@ fn a_guard_of_a_match_is_followed() {
             "b, d, End b(), End d()",
             "a, End a()",
         ),
+        // Two constants can be the same number.
+        (
+            "bool",
+            "match x.n { LOW if check(&x) => a(), MAX => b(), _ => d() }",
+            "b, d, End b(), End d()",
+            "a, End a()",
+        ),
         // An earlier arm that did not fit.
         (
             "bool",
@@ -285,8 +297,8 @@ fn a_variable_keeps_the_answer() {
         (
             "bool",
             "let mut ok = check(&x); ok |= y; if !ok { return Err(E); } a()",
-            "a, Error Err(E), End a()",
-            "a, Error Err(E), End a()",
+            "?, a, Error Err(E), End a()",
+            "?, a, Error Err(E), End a()",
         ),
         // Another variable with this name.
         (
@@ -588,14 +600,19 @@ fn some_answers_are_not_known() {
             "b, Error check(&x)?, End b()",
             "a, End a()",
         ),
+        // There could be a `false` in the `Ok`.
         (
             "",
             "if check(&x).is_err() { b() } else { a() }",
-            "b, End b()",
-            "a, End a()",
+            "?, b, a, End b(), End a()",
+            "?, a, End a()",
         ),
-        ("", "check(&x)?; a()", "Error check(&x)?", "a, End a()"),
-        // The user could be a `false`.
+        (
+            "",
+            "check(&x)?; a()",
+            "?, a, Error check(&x)?, End a()",
+            "?, a, End a()",
+        ),
         (
             "",
             "let user = check(&x)?; a()",
@@ -628,10 +645,14 @@ fn it_does_not_claim_too_much() {
         "match check(&x) { ok if y => {} _ => return Err(E) } a()",
         "while y { if x.go(check(&x)) { return Err(E); } } a()",
     ] {
-        let expected = match body.starts_with("#[cfg") {
-            // Here it says what runs if the check is there.
-            true => "Error Err(E)",
-            false => both,
+        // Here it says what runs if the check is there.
+        let is_there = body.starts_with("#[cfg");
+        // It does not know what somebody made of the answer.
+        let is_lost = body.contains("x.") || body.contains("*ok = true");
+        let expected = match (is_there, is_lost) {
+            (true, _) => "Error Err(E)".to_owned(),
+            (_, true) => format!("?, {both}"),
+            _ => both.to_owned(),
         };
         assert_eq!(after(false, "bool", body), expected, "{body}");
     }
@@ -667,8 +688,9 @@ fn the_last_value_is_an_exit_too() {
         (
             "Result<bool, E>",
             "return Err(check(&x).unwrap_err());",
-            "Error Err(check(&x).unwrap_err())",
-            "Error Err(check(&x).unwrap_err())",
+            // It panics for an `Ok(false)`.
+            "Panic check(&x).unwrap_err(), Error Err(check(&x).unwrap_err())",
+            "Panic check(&x).unwrap_err()",
         ),
         (
             "bool",
@@ -839,6 +861,388 @@ fn a_condition_has_an_answer() {
     }
 }
 
+/// A plain `true` and `false` are asked for as any other pattern.
+#[test]
+fn a_match_can_be_about_true_and_false() {
+    check_all(&[
+        (
+            "bool",
+            "match check(&x) { true => a(), false => b() }",
+            "b, End b()",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "match check(&x) { false => b(), true => a() }",
+            "b, End b()",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "match check(&x) { false => return Err(E), true => {} } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "match check(&x) { false => return Err(E), _ => {} } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "match !check(&x) { true => return Err(E), false => {} } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "if matches!(check(&x), false) { return Err(E); } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "let ok = check(&x); match ok { false => return Err(E), true => {} } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "async bool",
+            "match check(&x).await { false => return Err(E), true => {} } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "Result<bool, E>",
+            "match check(&x)? { true => a(), false => b() }",
+            "b, Error check(&x)?, End b()",
+            "a, End a()",
+        ),
+        (
+            "Result<(), E>",
+            "match check(&x).is_ok() { false => return Err(E), true => {} } a()",
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "match (check(&x), y) { (true, _) => a(), (false, true) => b(), _ => c() }",
+            "b, c, End b(), End c()",
+            "a, End a()",
+        ),
+        (
+            "bool",
+            "match check(&x) { true if y => a(), true => b(), false => c() }",
+            "c, End c()",
+            "a, b, End a(), End b()",
+        ),
+        // The pattern itself is what somebody asks about.
+        (
+            "bool",
+            "match y { true if check(&x) => a(), false => b(), true => c() }",
+            "c, End c()",
+            "a, End a()",
+        ),
+    ]);
+}
+
+/// A value behind a `&mut` can change, although the variable is not `mut`.
+#[test]
+fn a_borrowed_value_can_change() {
+    let run = |inputs: &str, body: &str| {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let check = cx.calls("check")[0];
+            let after = check.if_it_says(false).code_after(|_| false).into_iter();
+            let calls = after.filter(|code| code.is_call() && code.name().len() == 1);
+            out.report(check, calls.map(|call| call.name()).collect::<String>());
+        };
+        let code = format!(
+            "struct User; fn check(user: &User) -> bool {{ user.go() }}
+            fn reset(user: &mut Option<User>) {{ *user = None; }} fn look(user: &Option<User>) {{}}
+            fn f({inputs}) -> R {{ {body} Ok(()) }}"
+        );
+        support::messages(&[("src/lib.rs", &code)], rule).remove(0)
+    };
+    let mutable = "opt: &mut Option<User>";
+    let body = |change: &str| {
+        format!(
+            "match opt {{ Some(s) if check(s) => return Ok(()), _ => {{ {change} }} }}
+            if let Some(s) = opt {{ return b(); }} a();"
+        )
+    };
+    for (inputs, change, expected) in [
+        (mutable, "opt.take();", "ba"),
+        (mutable, "*opt = None;", "ba"),
+        (mutable, "reset(opt);", "ba"),
+        (mutable, "lib::frob(opt);", "ba"),
+        ("opt: &Option<User>", "look(opt);", "b"),
+        ("mut opt: Option<User>", "opt.take();", "ba"),
+    ] {
+        assert_eq!(run(inputs, &body(change)), expected, "{inputs}: {change}");
+    }
+    let some = |inputs: &str, change: &str| {
+        let body = format!(
+            "match opt {{ Some(s) if check(s) => return Ok(()), Some(_) => {{ {change} }} None => return c() }}
+            if let Some(s) = opt {{ return b(); }} a();"
+        );
+        run(inputs, &body)
+    };
+    assert_eq!(some(mutable, "opt.take();"), "ba");
+    assert_eq!(some("opt: &Option<User>", "look(opt);"), "b");
+    check_all(&[
+        (
+            "Option<User>",
+            "let s = &mut check(&x); s.get_or_insert(User); if s.is_none() { return b(); } a()",
+            "?, b, a, Return b(), End a()",
+            "?, b, a, Return b(), End a()",
+        ),
+        (
+            "Option<User>",
+            "let s = &check(&x); if s.is_none() { return b(); } a()",
+            "b, Return b()",
+            "a, End a()",
+        ),
+    ]);
+}
+
+#[test]
+fn a_closure_can_give_more_than_its_last_value() {
+    let soft = "{ if e.soft() { return true; } false }";
+    let hard = "{ log(e); false }";
+    check_all(&[
+        (
+            "Result<bool, E>",
+            &format!(
+                "let ok = check(&x).unwrap_or_else(|e| {soft}); if !ok {{ return Err(E); }} a()"
+            ),
+            "a, Error Err(E), End a()",
+            "a, End a()",
+        ),
+        (
+            "Result<bool, E>",
+            &format!(
+                "let ok = check(&x).unwrap_or_else(|e| {hard}); if !ok {{ return Err(E); }} a()"
+            ),
+            "Error Err(E)",
+            "a, End a()",
+        ),
+        (
+            "Result<(), E>",
+            &format!(
+                "let ok = check(&x).map_or_else(|e| {soft}, |_| true); if !ok {{ return Err(E); }} a()"
+            ),
+            "a, Error Err(E), End a()",
+            "a, Error Err(E), End a()",
+        ),
+        (
+            "Result<(), E>",
+            &format!(
+                "let ok = check(&x).map_or_else(|e| {hard}, |_| true); if !ok {{ return Err(E); }} a()"
+            ),
+            "Error Err(E)",
+            "a, Error Err(E), End a()",
+        ),
+        (
+            "Result<(), E>",
+            "check(&x).or_else(|e| { if e.soft() { return Ok(()); } Err(e) })?; a()",
+            "a, Error check(&x).or_else(|e| { if e.soft() { return Ok(()); } Err(e) })?, End a()",
+            "a, End a()",
+        ),
+    ]);
+}
+
+/// Only an `Err` is an error for the caller. A `None` can be what a search did not find.
+#[test]
+fn a_none_at_the_end_is_no_error() {
+    check_all(&[
+        (
+            "bool",
+            "if !check(&x) { return None; } Some(a())",
+            "Return None",
+            "a, End Some(a())",
+        ),
+        (
+            "Option<User>",
+            "check(&x)",
+            "End check(&x)",
+            "End check(&x)",
+        ),
+        (
+            "Result<(), E>",
+            "check(&x).err()",
+            "End check(&x).err()",
+            "End check(&x).err()",
+        ),
+        (
+            "Result<(), E>",
+            "check(&x).ok()",
+            "End check(&x).ok()",
+            "End check(&x).ok()",
+        ),
+        (
+            "Option<User>",
+            "check(&x).ok_or(E)",
+            "Error check(&x).ok_or(E)",
+            "End check(&x).ok_or(E)",
+        ),
+        (
+            "Result<(), E>",
+            "check(&x).map_err(E::from)",
+            "Error check(&x).map_err(E::from)",
+            "End check(&x).map_err(E::from)",
+        ),
+        // This one leaves early, and `exits_without` calls it an error too.
+        (
+            "Option<User>",
+            "check(&x)?; a()",
+            "Error check(&x)?",
+            "a, End a()",
+        ),
+    ]);
+}
+
+/// A library can give a `Result<bool, _>`, and then a `false` is an `Ok`.
+#[test]
+fn a_question_mark_does_not_say_that_no_bool_is_in_it() {
+    let both = |check: &str| format!("?, a, Error {check}, End a()");
+    for (body, expected) in [
+        ("check(&x)?; a()", both("check(&x)?")),
+        ("let _ = check(&x)?; a()", both("check(&x)?")),
+        (
+            "check(&x).unwrap(); a()",
+            "?, a, Panic check(&x).unwrap(), End a()".to_owned(),
+        ),
+        (
+            "if check(&x).is_ok() { a() }",
+            "?, a, End if check(&x).is_ok() { a() }".to_owned(),
+        ),
+    ] {
+        assert_eq!(after(false, "", body), expected, "{body}");
+    }
+    // Here the code says that there is none.
+    for body in [
+        "let user = check(&x)?; log(user.name); a()",
+        "check(&x)?.go(); a()",
+    ] {
+        assert_eq!(after(false, "", body), "Error check(&x)?", "{body}");
+    }
+}
+
+/// `map` and `then` of a future get what it gives, so they are not the ones of a `Result`.
+#[test]
+fn a_future_has_other_methods() {
+    let both = "a, Error Err(E), End a()";
+    for (ty, body, expected) in [
+        (
+            "async bool",
+            "let ok = check(&x).then(|ok| async move { Some(ok) }).await; if ok.is_none() { return Err(E); } a()",
+            both,
+        ),
+        (
+            "async bool",
+            "let ok = check(&x).map(|ok| !ok).await; if ok { return Err(E); } a()",
+            both,
+        ),
+        (
+            "async bool",
+            "let ok = check(&x).boxed().await; if !ok { return Err(E); } a()",
+            "Error Err(E)",
+        ),
+        (
+            "async bool",
+            "let ok = check(&x).fuse().await; if !ok { return Err(E); } a()",
+            "Error Err(E)",
+        ),
+        (
+            "async Result<(), E>",
+            "check(&x).map(|r| r.or(Ok(()))).await?; a()",
+            "a, Error check(&x).map(|r| r.or(Ok(()))).await?, End a()",
+        ),
+        (
+            "async Result<(), E>",
+            "check(&x).await.map(|r| 1)?; a()",
+            "Error check(&x).await.map(|r| 1)?",
+        ),
+    ] {
+        assert_eq!(after(false, ty, body), expected, "{body}");
+    }
+}
+
+/// A `Decision { allowed: false }` in an `Ok` is a no that we do not look for.
+#[test]
+fn a_struct_can_have_the_answer_in_it() {
+    let run = |types: &str, ty: &str| {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let answer = cx.calls("check")[0].if_it_says(false);
+            let after = answer.code_after(|_| false).into_iter();
+            let goes_on = after.filter(|code| code.is_call_to("a")).count() > 0;
+            out.report(
+                cx.calls("check")[0],
+                format!("{} {goes_on}", answer.is_known()),
+            );
+        };
+        let code = format!(
+            "{types} fn check(x: &X) -> {ty} {{ x.go() }} fn f(x: X) -> R {{ let d = check(&x)?; a() }}"
+        );
+        support::messages(&[("src/lib.rs", &code)], rule).remove(0)
+    };
+    for (types, ty, expected) in [
+        (
+            "struct Decision { allowed: bool }",
+            "Result<Decision, E>",
+            "false true",
+        ),
+        ("struct Allowed(bool);", "Result<Allowed, E>", "false true"),
+        (
+            "enum Verdict { Fine, Denied } struct Decision { verdict: Verdict }",
+            "Result<Decision, E>",
+            "false true",
+        ),
+        (
+            "struct User { name: String, id: u8 }",
+            "Result<User, E>",
+            "true false",
+        ),
+        (
+            "struct User { name: String, id: u8 }",
+            "Option<User>",
+            "true false",
+        ),
+    ] {
+        assert_eq!(run(types, ty), expected, "{types} {ty}");
+    }
+}
+
+/// A method of the project can do anything, also if it is called like one of a `Result`.
+#[test]
+fn an_own_method_is_not_one_of_a_result() {
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let after = cx.calls("check")[0].if_it_says(false).code_after(|_| false);
+        let calls = after.into_iter();
+        let calls = calls.filter(|code| code.is_call() && code.name().len() == 1);
+        out.report(
+            cx.calls("check")[0],
+            calls.map(|call| call.name()).collect::<String>(),
+        );
+    };
+    for (own, expected) in [
+        ("impl Turn for bool { fn ok(self) -> bool { !self } }", "a"),
+        (
+            "impl Turn for bool { fn ok(self) -> bool { lib::turn(self) } }",
+            "ab",
+        ),
+        ("", "b"),
+    ] {
+        let code = format!(
+            "trait Turn {{ fn ok(self) -> bool; }} {own} fn check(x: &X) -> bool {{ x.go() }}
+            fn f(x: X) {{ if check(&x).ok() {{ a() }} else {{ b() }} }}"
+        );
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [expected], "{own}");
+    }
+}
+
 /// Written by somebody who wants us to be slow.
 #[test]
 fn many_answers_are_no_problem() {
@@ -870,15 +1274,353 @@ fn many_answers_are_no_problem() {
         after(false, "bool", &body);
     }
     // One question for each of them.
-    let body = "if !check(&x) { return Err(E); } ".repeat(count / 3);
-    let code = format!("fn check(x: &X) -> bool {{ x.y }} fn f(x: X) -> R {{ {body} go() }}");
     let rule = |cx: FileCx, out: &mut Findings| {
         for check in cx.calls("check") {
-            if check.if_it_says(false).exits_without(|_| false).len() != 1 {
+            let no = check.if_it_says(false);
+            let count = no.exits_without(|_| false).len();
+            if count != 1 || !no.is_known() {
                 out.report(check, "goes on");
             }
         }
     };
-    let found = support::messages(&[("src/lib.rs", &code)], rule);
-    assert_eq!(found.len(), 0);
+    for (body, expected) in [
+        ("if !check(&x) { return Err(E); } ", 0),
+        ("deny(check(&x))?; ", 0),
+        ("lib::deny(check(&x))?; ", count / 3),
+        (
+            "if !check(&x) { n += 1; } if n > 3 { return Err(E); } ",
+            100,
+        ),
+    ] {
+        let body = body.repeat(if expected == 0 { count / 3 } else { expected });
+        let code = format!(
+            "fn check(x: &X) -> bool {{ x.y }} fn deny(ok: bool) -> R {{ if ok {{ Ok(()) }} else {{ Err(E) }} }}
+            fn f(x: X) -> R {{ let mut n = 0; {body} go() }}"
+        );
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found.len(), expected);
+    }
+}
+
+/// What comes after a no, for a check with this type and some more functions of the project.
+#[track_caller]
+fn after_no_with(helpers: &str, cases: &[(&str, &str, &str)]) {
+    let mut wrong = String::new();
+    for (ty, body, expected) in cases {
+        let found = after(false, ty, &format!("{body} }} {helpers} fn last() {{"));
+        if found != *expected {
+            wrong += &format!("{ty}: {body}\n  {found}\n  not: {expected}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// The most usual one is a trait for a `Result` that makes another error of it.
+#[test]
+fn a_function_of_the_project_gets_the_answer() {
+    let helpers = "
+        trait MapResult<S> { fn map_res(self, text: &str) -> Result<S, E>; }
+        impl<S, F: Into<E>> MapResult<S> for Result<S, F> {
+            fn map_res(self, text: &str) -> Result<S, E> { self.map_err(|e| e.into().with(text)) }
+        }
+        trait OrDeny { fn or_deny(self) -> Result<(), E>; fn swapped(self) -> bool; fn must(self); }
+        impl OrDeny for bool {
+            fn or_deny(self) -> Result<(), E> { if self { Ok(()) } else { Err(E::Denied) } }
+            fn swapped(self) -> bool { !self }
+            fn must(self) { assert!(self, \"no\") }
+        }
+        trait Forget { fn forget(self) -> Result<(), E>; fn matched(self) -> Option<u8>; }
+        impl<S> Forget for Result<S, E> {
+            fn forget(self) -> Result<(), E> { if let Err(e) = self { warn!(\"{e}\"); } Ok(()) }
+            fn matched(self) -> Option<u8> { let _ = self.ok()?; Some(1) }
+        }
+        fn ensure(ok: bool, text: &str) -> Result<(), E> { if !ok { return Err(E::new(text)); } Ok(()) }
+        async fn deny(answer: Result<(), E>) -> Result<(), E> {
+            match answer { Ok(()) => Ok(()), Err(e) => { log(&e).await; Err(e) } }
+        }
+        fn audit(db: &Db, ok: bool) -> Result<(), E> { db.write(ok)?; Ok(()) }
+        fn deep(answer: Result<(), E>) -> Result<(), E> { answer.map_res(\"deep\") }
+        fn kept(ok: bool) -> Result<(), E> {
+            let mut bad = None;
+            if !ok { bad = Some(E); }
+            if let Some(e) = bad { return Err(e); }
+            Ok(())
+        }
+        fn noted(ok: bool, db: &mut Db) -> Result<(), E> { db.count += 1; db.open()?; Ok(()) }
+        fn sometimes(ok: bool, y: bool) -> Result<(), E> { if ok || y { Ok(()) } else { Err(E) } }
+    ";
+    let both = |code: &str| format!("a, Error {code}, End a()");
+    after_no_with(
+        helpers,
+        &[
+            (
+                "Result<(), E>",
+                "check(&x).map_res(\"wrong\")?; a()",
+                "Error check(&x).map_res(\"wrong\")?",
+            ),
+            (
+                "async Result<(), E>",
+                "check(&x).await.map_res(\"wrong\")?; a()",
+                "Error check(&x).await.map_res(\"wrong\")?",
+            ),
+            (
+                "Result<(), E>",
+                "let r = check(&x).map_res(\"wrong\"); r?; a()",
+                "Error r?",
+            ),
+            (
+                "Result<bool, E>",
+                "if !check(&x).map_res(\"\")? { return Err(E); } a()",
+                "Error check(&x).map_res(\"\")?, Error Err(E)",
+            ),
+            (
+                "bool",
+                "check(&x).or_deny()?; a()",
+                "Error check(&x).or_deny()?",
+            ),
+            (
+                "bool",
+                "let ok = check(&x); ensure(ok, \"no\")?; a()",
+                "Error ensure(ok, \"no\")?",
+            ),
+            ("bool", "ensure(!check(&x), \"no\")?; a()", "a, End a()"),
+            (
+                "bool",
+                "if check(&x).swapped() { return Err(E); } a()",
+                "Error Err(E)",
+            ),
+            ("bool", "check(&x).must(); a()", "Panic check(&x).must()"),
+            (
+                "Result<(), E>",
+                "deny(check(&x)).await?; a()",
+                "Error deny(check(&x)).await?",
+            ),
+            // They look at it and go on.
+            ("Result<(), E>", "check(&x).forget()?; a()", "a, End a()"),
+            (
+                "Result<(), E>",
+                "check(&x).matched().unwrap(); a()",
+                "Panic check(&x).matched().unwrap()",
+            ),
+            // The `?` is about something else, or both can be.
+            (
+                "bool",
+                "let ok = check(&x); audit(&x.db, ok)?; a()",
+                &both("audit(&x.db, ok)?"),
+            ),
+            (
+                "bool",
+                "sometimes(check(&x), y)?; a()",
+                &both("sometimes(check(&x), y)?"),
+            ),
+            (
+                "bool",
+                "noted(check(&x), &mut x.db)?; a()",
+                &both("noted(check(&x), &mut x.db)?"),
+            ),
+            // A variable has it.
+            (
+                "bool",
+                "kept(check(&x))?; a()",
+                &format!("?, {}", both("kept(check(&x))?")),
+            ),
+            // It only looks into one function, and then it has to say so.
+            (
+                "Result<(), E>",
+                "deep(check(&x))?; a()",
+                &format!("?, {}", both("deep(check(&x))?")),
+            ),
+            ("Result<(), E>", "deep(check(&x)); a()", "a, End a()"),
+        ],
+    );
+}
+
+#[test]
+fn it_says_if_somebody_unknown_gets_the_answer() {
+    let result = "Result<(), E>";
+    let both = |code: &str| format!("a, Error {code}, End a()");
+    let lost = |code: &str| format!("?, {}", both(code));
+    after_no_with(
+        "",
+        &[
+            (
+                result,
+                "check(&x).into_report()?; a()",
+                &lost("check(&x).into_report()?"),
+            ),
+            (
+                result,
+                "let r = check(&x).into_report(); r?; a()",
+                &lost("r?"),
+            ),
+            (
+                result,
+                "lib::wrap(check(&x))?; a()",
+                &lost("lib::wrap(check(&x))?"),
+            ),
+            (
+                result,
+                "if x.is_fine(check(&x)) { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "bool",
+                "if !x.decide(check(&x)) { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "bool",
+                "let ok = x.decide(check(&x)) && y; if ok { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "bool",
+                "lib::ensure(check(&x), 1)?; a()",
+                &lost("lib::ensure(check(&x), 1)?"),
+            ),
+            (
+                "Result<bool, E>",
+                "check(&x).and_then(|ok| x.go(ok))?; a()",
+                &lost("check(&x).and_then(|ok| x.go(ok))?"),
+            ),
+            (
+                "Result<bool, E>",
+                "if check(&x).map(|ok| x.go(ok))? { return Err(E); } a()",
+                "?, a, Error check(&x).map(|ok| x.go(ok))?, Error Err(E), End a()",
+            ),
+            (
+                "bool",
+                "let s = Status { ok: check(&x) }; if !s.ok { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            (
+                "bool",
+                "x.ok = check(&x); if !x.ok { return Err(E); } a()",
+                &lost("Err(E)"),
+            ),
+            // The caller gets it.
+            (
+                result,
+                "check(&x).into_report()",
+                "?, End check(&x).into_report()",
+            ),
+            (
+                result,
+                "let r = lib::wrap(check(&x)); a(); r",
+                "?, a, End r",
+            ),
+            // A `false` that the caller gets is no error.
+            (
+                "bool",
+                "} fn g(x: X) -> bool { lib::turn(check(&x))",
+                "End lib::turn(check(&x))",
+            ),
+            // Nobody asks for it.
+            (result, "check(&x).into_report(); a()", "a, End a()"),
+            (result, "let _ = lib::wrap(check(&x)); a()", "a, End a()"),
+            ("bool", "log(check(&x)); a()", "a, End a()"),
+            (
+                "bool",
+                "let ok = check(&x); info!(\"{ok}\"); x.seen(ok); a()",
+                "a, End a()",
+            ),
+            (
+                "bool",
+                "let s = Status { ok: check(&x) }; x.show(s); a()",
+                "a, End a()",
+            ),
+            // The error is one of the database.
+            (
+                "bool",
+                "let ok = check(&x); x.db.save(ok)?; a()",
+                &both("x.db.save(ok)?"),
+            ),
+            (
+                "bool",
+                "let ok = check(&x); if x.db.save(ok).is_err() { return Err(E); } a()",
+                &both("Err(E)"),
+            ),
+            (
+                "bool",
+                "let ok = check(&x); if let Err(e) = x.db.save(ok) { return Err(E); } a()",
+                &both("Err(E)"),
+            ),
+            // It knows the way anyway.
+            (
+                result,
+                "let r = check(&x); x.db.save(&r); r?; a()",
+                "Error r?",
+            ),
+        ],
+    );
+}
+
+/// `if_it_says` gives both ways, and `is_known` says that this is why.
+#[test]
+fn it_says_if_a_variable_that_changes_has_the_answer() {
+    let both = "a, Error Err(E), End a()";
+    let lost = &format!("?, {both}");
+    after_no_with(
+        "",
+        &[
+            (
+                "bool",
+                "let mut ok = false; for k in x.keys() { if check(k) { ok = true; break; } } if !ok { return Err(E); } a()",
+                lost,
+            ),
+            (
+                "bool",
+                "let mut ok = false; for k in x.keys() { if check(k) { ok = true; } } if !ok { return Err(E); } a()",
+                lost,
+            ),
+            (
+                "bool",
+                "let mut all = true; for k in x.keys() { all &= check(k); } if !all { return Err(E); } a()",
+                lost,
+            ),
+            (
+                "bool",
+                "let mut ok = check(&x); if y { ok = true; } if !ok { return Err(E); } a()",
+                lost,
+            ),
+            (
+                "Result<(), E>",
+                "let mut bad = Vec::new(); if let Err(e) = check(&x) { bad.push(e); } if !bad.is_empty() { return Err(E); } a()",
+                lost,
+            ),
+            (
+                "Result<(), E>",
+                "let mut e = None; match check(&x) { Ok(()) => {} Err(new) => e = Some(new) } if let Some(e) = e { return Err(E); } a()",
+                lost,
+            ),
+            (
+                "bool",
+                "let mut ok = true; if !check(&x) { x.note(&mut ok); } if !ok { return Err(E); } a()",
+                lost,
+            ),
+            // Nobody asks for it.
+            (
+                "bool",
+                "let mut bad = 0; if !check(&x) { bad += 1; } x.show(bad); a()",
+                "a, End a()",
+            ),
+            // Both answers change it, or none does.
+            (
+                "bool",
+                "let mut n = 0; check(&x); n += 1; if n > y { return Err(E); } a()",
+                both,
+            ),
+            (
+                "bool",
+                "let mut n = Vec::new(); if check(&x) { x.show(n.len()); } if n.is_empty() { return Err(E); } a()",
+                both,
+            ),
+            // Only a no gets to the question, and then both can be.
+            (
+                "bool",
+                "let mut n = 0; if !check(&x) { n += 1; if n > 3 { return Err(E); } } a()",
+                both,
+            ),
+        ],
+    );
 }

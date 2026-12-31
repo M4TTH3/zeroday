@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::ends::is_select;
 use crate::holds::{result_holds, takes_self};
 use crate::same::{Gives, gives};
 use crate::{
@@ -43,7 +44,15 @@ pub fn while_alive(project: &Project, order: &Order, root: Place, value: NodeId)
                 todo.push(node);
             }
         }
-        found.extend(after.nodes);
+        // A `select!` is done after its branches, but it waits before them.
+        let waits = after
+            .nodes
+            .iter()
+            .filter_map(|&node| life.select_with(node));
+        let waits: Vec<NodeId> = waits.collect();
+        let waited = life.waited_before(&stay, start);
+        let nodes = after.nodes.into_iter().chain(waits);
+        found.extend(nodes.filter(|node| !waited.contains(node)));
     }
     found.sort_unstable();
     found.dedup();
@@ -88,6 +97,9 @@ pub(crate) struct Stay {
     /// Whether the values come one after another, from the inside to the outside of one line. If
     /// not, they are the uses of a variable.
     pub is_line: bool,
+    /// Each `select!` that takes it from its variable. All branches start before one of them wins, so
+    /// it is not there any more in the others.
+    pub selects: Vec<NodeId>,
 }
 
 impl Stay {
@@ -111,6 +123,7 @@ impl Stay {
             ends: HashSet::new(),
             left_out: Vec::new(),
             is_line: false,
+            selects: Vec::new(),
         }
     }
 
@@ -272,8 +285,47 @@ impl<'a> Life<'a> {
         stay.next.extend(patterns.next);
         stay.also = patterns.also;
         stay.without.extend(patterns.without);
+        stay.without
+            .extend(self.waiting(&stay, self.tree.node(start).span.end));
         stay.without.sort_unstable();
         stay
+    }
+
+    /// Each `select!` around the start of a value. It waited before there was one. In a loop, it can
+    /// wait again while the value is still there.
+    fn waited_before(&self, stay: &Stay, start: NodeId) -> Vec<NodeId> {
+        let mut found = Vec::new();
+        let mut is_there = true;
+        for around in self.tree.around(start) {
+            is_there &= around != stay.scope;
+            match self.tree.kind(around) {
+                Kind::Macro { .. } if self.is_select(around) => found.push(around),
+                Kind::Loop { .. } | Kind::While { .. } | Kind::For { .. } if is_there => {
+                    found.clear();
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// What a branch of a `select!` runs up to `end` to get the value. It can wait again after
+    /// another branch had something, but only as long as there is no value.
+    fn waiting(&self, stay: &Stay, end: u32) -> Option<Span> {
+        self.select_around(stay.scope)?;
+        let Kind::If { condition, .. } = *self.tree.kind(stay.scope) else {
+            return None;
+        };
+        let mut condition = condition;
+        // `x = load(), if is_open`
+        while let Kind::Binary { left, .. } = *self.tree.kind(condition) {
+            condition = left;
+        }
+        let Kind::LetCondition { value, .. } = *self.tree.kind(condition) else {
+            return None;
+        };
+        let start = self.tree.node(value).span.start;
+        (start < end).then_some(Span { start, end })
     }
 
     /// Whether this is all of the code in the function.
@@ -298,6 +350,7 @@ impl<'a> Life<'a> {
                     | Kind::Other { name: "unsafe", .. }
             )
         };
+        let is_around = |id: &&NodeId| is_around(id) || self.is_select(**id);
         let around = values.iter().rev().take_while(is_around).count();
         values[(values.len() - around).saturating_sub(1)]
     }
@@ -338,6 +391,8 @@ impl<'a> Life<'a> {
                 fate: Fate::Returned(parent),
                 ..self.until(parent)
             }),
+            // The value of one of its branches.
+            Kind::Macro { .. } if self.is_select(parent) => to(Has::All),
             Kind::Macro { .. } if self.is_about_ends && self.may_take(parent) => {
                 end(Stay::before(self.tree, parent))
             }
@@ -349,7 +404,9 @@ impl<'a> Life<'a> {
             Kind::If { condition, .. } if *condition != node => to(Has::All),
             Kind::Match { on, .. } if *on != node => to(Has::All),
             Kind::Other { name: "unsafe", .. } => to(Has::All),
-            Kind::For { .. } => self.step_without_name(has, parent, node),
+            Kind::For { .. } | Kind::LetCondition { .. } => {
+                self.step_without_name(has, parent, node)
+            }
             _ if self.takes(parent, node) => to(Has::All),
             _ => self.step_without_name(has, parent, node),
         }
@@ -382,6 +439,7 @@ impl<'a> Life<'a> {
             }
             Kind::If { condition, .. } if *condition != node && is_reference => to(has),
             Kind::Arm { body, .. } if *body == node && is_reference => to(has),
+            Kind::Macro { .. } if is_reference && self.is_select(parent) => to(has),
             Kind::Match { on, .. } if *on != node => to(has),
             Kind::Match { .. } => to(Has::Nothing),
             Kind::For { over, .. } if *over == node => to(Has::Nothing),
@@ -422,6 +480,10 @@ impl<'a> Life<'a> {
         while let Some(parent) = self.tree.node(node).parent {
             match self.tree.kind(parent) {
                 Kind::Binary { .. } => node = parent,
+                // It is gone after this branch.
+                Kind::If { .. } if self.select_around(parent).is_some() => {
+                    return end(self.until(parent));
+                }
                 Kind::If { .. } if is_long => return Step::To(parent, Has::Nothing),
                 Kind::If { otherwise, .. } => {
                     let mut stay = self.until(parent);
@@ -440,6 +502,33 @@ impl<'a> Life<'a> {
             }
         }
         Step::To(node, Has::Nothing)
+    }
+
+    pub fn is_select(&self, node: NodeId) -> bool {
+        is_select(self.project, Place { node, ..self.place })
+    }
+
+    /// The `select!` that this is a branch of.
+    pub fn select_around(&self, branch: NodeId) -> Option<NodeId> {
+        let around = self.tree.node(branch).parent?;
+        self.is_select(around).then_some(around)
+    }
+
+    /// The `select!` with a branch that waits for what is in this condition, as for the `task` in
+    /// `x = task => a()`.
+    fn select_with(&self, condition: NodeId) -> Option<NodeId> {
+        if !matches!(self.tree.kind(condition), Kind::LetCondition { .. }) {
+            return None;
+        }
+        let is_and = |id: &NodeId| matches!(self.tree.kind(*id), Kind::Binary { .. });
+        let branch = self.tree.around(condition).find(|id| !is_and(id));
+        self.select_around(branch?)
+    }
+
+    /// The same for some code that can be deeper in there, as in `x = timeout(limit, task) => a()`.
+    fn select_waiting_for(&self, code: NodeId) -> Option<NodeId> {
+        let mut around = self.tree.around(code);
+        around.find_map(|id| self.select_with(id))
     }
 
     /// Whether what a call gives has this value in it.
@@ -521,6 +610,8 @@ impl<'a> Life<'a> {
                 _ => (before, top) = (top, parent),
             }
         };
+        let end = value.map_or(0, |value| self.tree.node(value).span.end);
+        stay.without.extend(self.waiting(&stay, end));
         // In `let (a, b) = (x, y);`, only `a` has the value of `x`.
         let is_apart = self.is_about_ends
             || match (
@@ -592,6 +683,16 @@ impl<'a> Life<'a> {
                     }
                 }
                 None => {
+                    if !moved.next.is_empty()
+                        && let Some(select) = self.select_waiting_for(node)
+                        && let Kind::Macro { args, .. } = self.tree.kind(select)
+                    {
+                        let is_here = |branch: &Span| branch.contains(self.tree.node(node).span);
+                        let branches = args.iter().map(|&branch| self.tree.node(branch).span);
+                        stay.without
+                            .extend(branches.filter(|branch| !is_here(branch)));
+                        stay.selects.push(select);
+                    }
                     stay.left_out.extend(moved.left_out);
                     stay.next.extend(moved.next);
                     stay.also.extend(moved.also);
@@ -660,6 +761,8 @@ impl<'a> Life<'a> {
                 pattern,
                 value: from,
             } if *from == value => stay.next.extend(created(*pattern)),
+            // `recv(channel) -> x` of `crossbeam` only borrows the channel.
+            Kind::Match { on, .. } if *on == value && self.select_around(around).is_some() => {}
             Kind::Match { on, arms } if *on == value => {
                 for &arm in arms {
                     match self.tree.kind(arm) {
@@ -754,6 +857,10 @@ impl<'a> Life<'a> {
             }
             Kind::Block { value, .. } => *value == Some(node),
             Kind::Arm { body, .. } => *body == node,
+            // If another branch is faster, it is gone after that.
+            Kind::LetCondition { value, .. } => {
+                *value == node && self.select_with(parent).is_some()
+            }
             Kind::For { over, .. } => *over == node,
             Kind::Named { .. } => {
                 let around = self.tree.node(parent).parent;

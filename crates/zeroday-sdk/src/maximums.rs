@@ -17,6 +17,7 @@ mod promises;
 mod ranges;
 mod signs;
 mod smaller;
+mod unsure;
 mod uses;
 mod values;
 
@@ -31,6 +32,7 @@ pub(crate) use changes::{Changes, Effect, changes_of};
 use far::End;
 pub(crate) use names::{Name, Owner, start};
 use signs::Reads;
+pub(crate) use unsure::By;
 use values::is_fixed;
 
 /// A number that cannot be larger than something else. [`ProjectCx::maximums`] finds them.

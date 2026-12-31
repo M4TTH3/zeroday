@@ -704,6 +704,15 @@ impl Fields {
             }
     }
 
+    /// The rest of a way, if it starts with the same names as the other one.
+    pub fn after(&self, way: Path, start: Path) -> Option<Path> {
+        let name = |part: &Part| self.parts[part.0 as usize].name;
+        let count = start.parts().len();
+        let mut pairs = way.parts().iter().zip(start.parts());
+        let is_it = way.parts().len() >= count && pairs.all(|(a, b)| name(a) == name(b));
+        is_it.then(|| way.after(count))
+    }
+
     /// Compares the part `held` with the part `read` of the same value.
     pub fn meet(&self, held: Path, read: Path) -> Meeting {
         if read.leaves_out(FUNCTIONS)

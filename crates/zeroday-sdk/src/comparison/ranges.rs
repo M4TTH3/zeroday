@@ -2,7 +2,7 @@
 
 use zeroday_ast::Kind;
 
-use super::value::{Value, only_creator, without_wrappers};
+use super::value::{only_creator, without_wrappers};
 use super::{Asked, Side, Sign};
 use crate::Code;
 
@@ -10,8 +10,8 @@ use crate::Code;
 const MAX_STEPS: usize = 20;
 
 /// What `for i in 0..count` and `(0..count).map(|i| ..)` say about the `i`.
-pub(super) fn in_loop<'a>(value: &Value<'a>) -> Vec<Asked<'a>> {
-    let variable = without_wrappers(value.code());
+pub(super) fn in_loop(value: Code<'_>) -> Vec<Asked<'_>> {
+    let variable = without_wrappers(value);
     let by = only_creator(variable);
     let by = by.filter(|by| matches!(by.pattern().kind(), Kind::Binding { inner: None, .. }));
     let range = by.and_then(|by| match *by.kind() {
@@ -81,9 +81,7 @@ fn goes_over(input: Code<'_>) -> Option<Code<'_>> {
             | "try_for_each"
     );
     let is_closure = matches!(closure.kind(), Kind::Closure { .. }) && closure.params().len() == 1;
-    let is_library = call.sure_targets().is_empty();
-    call.receiver()
-        .filter(|_| gives_each && is_closure && is_library)
+    call.receiver().filter(|_| gives_each && is_closure)
 }
 
 /// The range that gives each item, as `0..count` does in `(0..count).rev()`.
@@ -112,9 +110,7 @@ fn range_of(code: Code<'_>) -> Option<Code<'_>> {
                 | "take_while"
         );
         at = match at.kind() {
-            Kind::MethodCall { receiver, .. } if is_same && at.sure_targets().is_empty() => {
-                at.at(*receiver)
-            }
+            Kind::MethodCall { receiver, .. } if is_same => at.at(*receiver),
             Kind::Path { .. } => at.always_made_from()?,
             _ => return None,
         };

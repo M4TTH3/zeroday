@@ -9,6 +9,7 @@
 - More checks count: in a variable, in a function of yours, or with a `?`. So do numbers, hashes, encoded text and the rows of a database.
 - What one web handler answers does not go into the next one.
 - What only is near the data does not count, such as the other parts of a tuple, or a field that your own `Debug` leaves out.
+- Nothing is left of a list that a library fills again, as in `random.fill_bytes(&mut key)`.
 - Data in a constant or a `static` is followed.
 - Functions that your own `macro_rules!` makes are followed like all others.
 - More code can be read: attributes on the fields of a pattern and on parameters, `dyn 'a + Load`, and pairs in a macro such as `"name" => user.name`.
@@ -22,14 +23,14 @@
 |---|---|
 | `code.targets()` | `code.sure_targets()`, or `possible_targets` if the call is the problem |
 | `cx.reaches(function, name)`, `cx.route_to(function, name)` | `function.reaches(name)`, `function.route_to(name)` |
-| `cx.surely_reaches(function, name)` | `function.always_calls(name)`, which says no if the call is only in an `if`. If it only has to be somewhere, use `reaches` |
+| `cx.surely_reaches(function, name)` | `function.always_calls(name)`, which says no if the call is only in an `if`, or if nobody looks at its error, as in `let _ = check();`. To clean up, use `always_tries(name)`. If it only has to be somewhere, use `reaches` |
 | `code.is_written_in("std::fs")` | `code.is_from("std::fs")` |
 | `without_library_data()` | `only_named_sinks()` |
 | `Kind::List` for `[item; length]` | `Kind::Repeat` |
 | A place that is a sink and in `cleaned_by` was reported | It is safe |
 | `name()` of an input was empty | It is the name of its variable, so `find` by a name also gives the inputs that are called so |
 | `call.args()[0]` | `call.arg(0)`. `cx.calls` also gives functions that are passed on, and those have no arguments |
-| `must_call` and `no_call_without` | The same, but the other call has to run on every way that does not end in an error |
+| `must_call` and `no_call_without` | The same, but the other call has to run on every way that does not end in an error. One that comes first, and one for `must_call`, does not count if nobody looks at its error |
 | `public_inputs()` | The same, but no functions in a private module that no `pub use` passes on |
 | A call of an `async fn` had the type of its result | It has a `std::future::Future`. `has_type` still finds what it gives |
 | `has_type("crate::Amount")` did not find `type Amount = i64;` | It does |
@@ -41,11 +42,11 @@
 
 A rule can now ask what code does, and not only what it is called. [All questions](docs/rules.md#ask-what-the-code-does)
 
-- What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`. `check.if_it_says(false)` has only the ways after a no. `walk` gives the ways from one function to another, also through `x.into()` and `x?`. `impls_of` finds every `impl` of a trait. `is_error` finds the ways that end with an error or a panic, `ends_well` also leaves out the ones where a web handler refuses, and `possible_statuses` has the number.
-- How code ends: `ways_out` lists every `break`, `return` and `?` that leaves a loop or block. `is_after_success_of` and `failed_before` know if a call went well before some code runs, and `arms_for_others` finds the arm of a `match` for all variants that nobody names.
-- What happens to a value: `value_ends` says if it is dropped, returned, given to a call or put in a field. `made_from` also works for the variable of a closure or an arm, and `made_from_error` says if that is the error.
+- What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`. `check.if_it_says(false)` has only the ways after a no, also through your own `ensure(ok)?` or `.or_deny()?`, and `is_known()` is `false` if it cannot follow the answer. `walk` gives the ways from one function to another, also through `x.into()` and `x?`. `impls_of` finds every `impl` of a trait. `always_calls` is for a check, so `let _ = check(user);` does not count. `always_tries` and `cx.always(..).also_if_it_fails()` also count that, for code that cleans up. `is_error` finds the ways that end with an error or a panic, `ends_well` also leaves out the ones where a web handler refuses, and `possible_statuses` has the number.
+- How code ends: `ways_out` lists every `break`, `return` and `?` that leaves a loop or block. `is_after_success_of` and `failed_before` know if a call went well before some code runs. A `None` is no error there. `arms_for_others` finds the arm of a `match` for all variants that nobody names.
+- What happens to a value: `value_ends` says if it is dropped, returned, given to a call or put in a field. This and `code_while_alive` also follow a value out of a `match` or a `select!`. `made_from` also works for the variable of a closure or an arm, and `made_from_error` says if that is the error.
 - Where data comes from: `numbers_read()` is a source for every number out of a file, a connection or bytes. `through_fields()` also follows data that one function of a library puts into a field and another one reads.
-- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `minimums` find how large or small a number can be, also through a helper such as `check(count)?`. `limited_numbers` and `limited_texts` make data safe that only does harm if there is a lot of it. `count.comparisons()` has what the code around it says, such as `<= MAX`, with the value always on the left, and `is_same_variable` compares two names. `type_of` knows many more types, such as those of files, programs, pointers and what tokio gives. `is_same_value` compares two values, and `field_values` finds what a constructor of yours puts in a field.
+- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `minimums` find how large or small a number can be, also through a helper such as `check(count)?`. `limited_numbers` and `limited_texts` make data safe that only does harm if there is a lot of it. `count.comparisons()` has what the code around it says, such as `<= MAX`, with the value always on the left and only as long as nothing can change it, and `is_same_variable` compares two names, also after `let a = &b;`. `type_of` knows many more types, such as those of files, programs, pointers and what tokio gives. `is_same_value` compares two values, and `field_values` finds what a constructor of yours puts in a field.
 - What is around code: `package` gives the package with its features and dependencies, `comments` those beside the code, and `has_attribute` any attribute.
 - What a web server does: `endpoints` lists every address, with the function that answers and the layers around it, also through your own functions around a `get(load)`. [What a visitor can read](docs/rules.md#what-a-visitor-can-read) is `value_of(endpoint.handlers())`, and with `through_errors` that is also what is in an `Err`.
 - Less guessing: `is_surely_named` and `sure_targets` are for what makes code fine, `is_named` and `possible_targets` for what may be a problem. `problems` in the manifest lists every `crate::` name that does not exist. It also says if a `trusted_check` got something like `count > 0`, which makes nothing safe.

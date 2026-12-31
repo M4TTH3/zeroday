@@ -272,6 +272,66 @@ pub fn has_itself(ty: &str, function: &str) -> bool {
     is_method || of(FUNCTIONS).is_some_and(|own| is_in(own, function))
 }
 
+/// The types whose methods say what somebody means with a name such as `len`, if we do not know the
+/// type. Nobody would call something `trim` that does more than looking.
+const PLAIN_TYPES: &[&str] = &[
+    "BTreeMap", "BTreeSet", "Duration", "Instant", "Option", "Path", "PathBuf", "Result", "String",
+    "Vec", "VecDeque", "char", "u64",
+];
+
+/// The methods from above that write into what they are called on, or that can give a part of it to
+/// somebody who does.
+const WRITES: &str = "append clear clone_from_slice copy_from_slice copy_within dedup dedup_by \
+    dedup_by_key drain entry extend extend_from_slice extract_if fill fill_with first_entry \
+    get_or_insert get_or_insert_with insert insert_str last_entry make_ascii_lowercase \
+    make_ascii_uppercase make_contiguous pop pop_back pop_first pop_front pop_if pop_last push \
+    push_back push_front push_str remove remove_entry replace replace_range reserve resize \
+    resize_with retain reverse rotate_left rotate_right set_extension set_file_name \
+    shrink_to_fit sort sort_by sort_by_cached_key sort_by_key sort_unstable sort_unstable_by \
+    sort_unstable_by_key splice split_off swap swap_remove swap_with_slice take take_if truncate";
+
+/// The types where all methods give a new value.
+const ONE_VALUE: &[&str] = &[
+    "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize", "u128", "u16", "u32",
+    "u64", "u8", "usize",
+];
+
+static ONLY_LOOK: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+    let writes: HashSet<&str> = WRITES.split_whitespace().collect();
+    let all = PLAIN_TYPES.iter().flat_map(|ty| &METHODS[ty]).copied();
+    all.filter(|method| !has_mut(method) && !writes.contains(method))
+        .collect()
+});
+
+/// Whether a method surely leaves what it is called on as it is. `ty` is the full name of the type,
+/// if somebody knows it. This is for code that has to be sure, so a name that nobody knows gives
+/// `false`. [`can_change_by_name`] is for code that wants to be right most of the time.
+///
+/// What is behind a lock or in a `Cell` can still change.
+pub fn only_looks_at(ty: Option<&str>, method: &str) -> bool {
+    if ty.is_some_and(|ty| ONE_VALUE.contains(&ty)) {
+        return true;
+    }
+    let known = ty.and_then(|ty| ty.rsplit("::").next());
+    match known.filter(|ty| has(ty, method)) {
+        // In a text, this makes a new one.
+        Some("String" | "str") if method == "replace" => true,
+        // Most of these go on to the next item, and `size_hint` is not worth a list.
+        Some("Iterator") => false,
+        _ => {
+            // Everybody uses these words like that.
+            let first = method.split('_').next();
+            let is_known = matches!(first, Some("as" | "has" | "into" | "is" | "to"));
+            !has_mut(method) && (is_known || ONLY_LOOK.contains(method))
+        }
+    }
+}
+
+/// Whether a method gives something that can change what it is called on, as `iter_mut` does.
+fn has_mut(method: &str) -> bool {
+    method.split('_').any(|word| word == "mut")
+}
+
 /// The first word of methods that change what they are called on, if nobody knows the method.
 const CHANGES: &[&str] = &[
     "add", "advance", "append", "drain", "extend", "fill", "insert", "next", "pop", "push", "read",
@@ -279,16 +339,40 @@ const CHANGES: &[&str] = &[
     "take", "truncate", "update",
 ];
 
-/// Whether the name of a method sounds as if it changes what it is called on. We cannot say that
-/// of all that we do not know, because most of them only look, as `file.name()` does.
+/// The same for all of the name.
+const CHANGES_BY_ALL: &[&str] = &[
+    "copy_to_bytes",
+    "copy_to_slice",
+    "entry",
+    "get_or_insert",
+    "get_or_insert_with",
+    "split_off",
+    "split_to",
+];
+
+/// Whether the name of a method sounds as if it changes what it is called on, or gives something
+/// that can, as `iter_mut` does. We cannot say that of all that we do not know, because most of them
+/// only look, as `file.name()` does.
 pub fn can_change_by_name(method: &str) -> bool {
     let first = method.split('_').next().unwrap_or_default();
     CHANGES.contains(&first)
+        || CHANGES_BY_ALL.contains(&method)
+        || has_mut(method)
+        || takes_a_number(method)
+}
+
+/// Whether this is something like the `get_u8` and `get_i32_le` of `bytes`, which go on to the next
+/// number.
+fn takes_a_number(method: &str) -> bool {
+    let ty = method
+        .strip_prefix("get_")
+        .and_then(|rest| rest.split('_').next());
+    ty.is_some_and(|ty| ty.starts_with(['f', 'i', 'u']) && ty[1..].parse::<u8>().is_ok())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{has, has_itself};
+    use super::{can_change_by_name, has, has_itself, only_looks_at};
 
     #[test]
     fn own_methods_are_known_by_the_last_name() {
@@ -308,5 +392,60 @@ mod tests {
         assert!(has_itself("String", "push_str") && !has_itself("String", "trim"));
         assert!(has_itself("str", "trim") && !has_itself("str", "to_string"));
         assert!(!has_itself("std::sync::Arc", "clone"));
+    }
+
+    #[test]
+    fn only_a_known_method_surely_looks() {
+        let looks = [
+            (None, "len"),
+            (None, "is_new"),
+            (None, "as_ref"),
+            (None, "iter"),
+            (Some("lib::Buffer"), "len"),
+            (Some("String"), "replace"),
+            (Some("u32"), "rotate_left"),
+            (Some("u32"), "frob"),
+            (Some("std::collections::HashMap"), "contains_key"),
+        ];
+        let others = [
+            (None, "frob"),
+            (None, "as_mut"),
+            (None, "replace"),
+            (None, "get_u8"),
+            (None, "rotate_left"),
+            (Some("lib::Buffer"), "frob"),
+            (Some("dyn Input"), "frob"),
+            (Some("Vec"), "sort"),
+            (Some("Vec"), "iter_mut"),
+            (Some("Vec"), "rotate_left"),
+            (Some("Option"), "take"),
+            (Some("Iterator"), "any"),
+        ];
+        for (ty, method) in looks {
+            assert!(only_looks_at(ty, method), "{ty:?} {method}");
+        }
+        for (ty, method) in others {
+            assert!(!only_looks_at(ty, method), "{ty:?} {method}");
+        }
+    }
+
+    #[test]
+    fn a_name_can_sound_like_a_change() {
+        for method in [
+            "push",
+            "take_all",
+            "iter_mut",
+            "as_mut",
+            "entry",
+            "split_to",
+            "get_i32_le",
+        ] {
+            assert!(can_change_by_name(method), "{method}");
+        }
+        for method in [
+            "name", "get", "get_user", "get_id", "get_i", "split", "mutable", "len",
+        ] {
+            assert!(!can_change_by_name(method), "{method}");
+        }
     }
 }

@@ -13,7 +13,8 @@ use crate::names::{
     Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Origin, STAR, Space,
     UNSURE, join,
 };
-use crate::{Kind, NodeId, Tree, std_names};
+use crate::std_names::{self, AfterStar};
+use crate::{Kind, NodeId, Tree};
 
 /// A file as one of the modules it can be.
 pub struct Part<'a> {
@@ -511,16 +512,21 @@ impl Search<'_> {
         let renamed = self.crates.and_then(|crates| crates.get(first));
         let own = [first.to_owned()];
         let starts = renamed.map_or(&own[..], Vec::as_slice).iter();
-        let names = starts.map(|start| join(&format!("{start}{}", &star[first.len()..]), &[rest]));
-        // After `use std::fmt::*`, a `write!` is still the usual macro.
-        let is_known = |name: &str| space != Space::Macro && std_names::is_known(name);
+        let modules = starts.map(|start| format!("{start}{}", &star[first.len()..]));
         let mut found = Found::default();
-        for name in names {
-            if is_known(&name) {
-                found.sure.push(name);
-            } else {
-                let is_guess = true;
-                found.maybe.push(Maybe { name, is_guess });
+        for module in modules {
+            let after = match space {
+                // After `use std::fmt::*`, a `write!` is still the usual macro.
+                Space::Macro => AfterStar::Unclear,
+                _ => std_names::after_star(&module, rest),
+            };
+            match after {
+                AfterStar::Ours(name) => found.sure.push(name),
+                AfterStar::Other => {}
+                AfterStar::Unclear => found.maybe.push(Maybe {
+                    name: join(&module, &[rest]),
+                    is_guess: true,
+                }),
             }
         }
         found

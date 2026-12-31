@@ -239,7 +239,8 @@ impl Decision {
     /// [`Decision::in_files`] to say where.
     ///
     /// Calls are found like in [`Code::always_calls`], which can miss some, and then a good
-    /// function is reported. It does not say when the call comes. For something that has to be
+    /// function is reported. A call does not count if nobody looks at its error, as in
+    /// `let _ = check();`. It does not say when the call comes. For something that has to be
     /// first, use [`Decision::no_call_without`].
     ///
     /// # Panics
@@ -271,7 +272,9 @@ impl Decision {
     ///     .finds(1);
     /// ```
     ///
-    /// It does not look at what `other` says. Names work like in [`Decision::no_call`] and
+    /// It does not look at what `other` says. But if `other` comes first and nobody looks at its
+    /// error, as in `let _ = check(name);`, that is no check. After the call, it only has to run, so
+    /// `let _ = clean_up(name);` is fine there. Names work like in [`Decision::no_call`] and
     /// [`Decision::must_call`].
     ///
     /// # Panics
@@ -545,22 +548,25 @@ fn is_name_given(function: Code) -> bool {
 
 /// Whether something with the name `other` always runs before a call, or always after it.
 fn is_with(call: Code, other: &str) -> bool {
-    let is_other = |code: Code| does(code, other);
+    // What comes first is often a check, and it is worth nothing if nobody looks at its error.
+    let is_before = |code: Code| does(code, |code| code.always_calls(other), other);
+    // What comes later cleans up or writes something down, as in `let _ = remove_file(path);`.
+    let is_later = |code: Code| does(code, |code| code.always_tries(other), other);
     // A function that always ends with an error has no exit without it either.
     let is_after = || {
-        let runs = call.code_after(|_| false).into_iter().any(is_other);
-        runs && call.exits_without(is_other).iter().all(Exit::is_error)
+        let runs = call.code_after(|_| false).into_iter().any(is_later);
+        runs && call.exits_without(is_later).iter().all(Exit::is_error)
     };
-    call.is_always_after(is_other) || is_after()
+    call.is_always_after(is_before) || is_after()
 }
 
 /// Whether some code always does something with this name. That can also be in a closure that a
 /// call gets, as in `names.map(|name| check(name))`, or by its name, as in `names.map(check)`.
-fn does(code: Code, name: &str) -> bool {
-    code.always_calls(name)
+fn does(code: Code, is_it: impl Fn(Code) -> bool, name: &str) -> bool {
+    is_it(code)
         || code.args().into_iter().any(|arg| match arg.kind() {
             Kind::Closure { .. } => {
-                let exits = arg.exits_without(|code| code.always_calls(name));
+                let exits = arg.exits_without(&is_it);
                 exits.is_empty()
             }
             Kind::Path { .. } => arg.is_surely_named(name),

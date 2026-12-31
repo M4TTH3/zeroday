@@ -115,6 +115,59 @@ impl Project {
         found
     }
 
+    /// What the code asks of the type that a call uses a method on, if that is a type parameter
+    /// or any type with a trait. One list for each trait, with all of its full names. That type
+    /// has to have all of them.
+    pub(crate) fn asked_of_type(&self, call: Place) -> Vec<Vec<String>> {
+        match *self.file(call.file).tree.kind(call.node) {
+            Kind::MethodCall { receiver, .. } => self.asked_of_receiver(Place {
+                node: receiver,
+                ..call
+            }),
+            _ => self.asked_of_owner(call),
+        }
+    }
+
+    /// The same for the `x` in `x.size()`.
+    fn asked_of_receiver(&self, receiver: Place) -> Vec<Vec<String>> {
+        let ty = self.outer_type_of(receiver);
+        let mut all = ty.into_iter().flat_map(|ty| self.with_all_targets(ty));
+        let found = all.find_map(|ty| match self.is_up_to_the_caller(&ty.name) {
+            true => Some(self.names_asked(receiver, &ty.name)),
+            false => self.is_trait(&ty.name).then(|| {
+                let traits = ty.names().filter(|name| self.is_trait(name));
+                traits.map(|name| vec![name.to_owned()]).collect()
+            }),
+        });
+        found.unwrap_or_default()
+    }
+
+    /// The same for the `S` in `S::size(x)` and `<S as Num>::size(x)`.
+    fn asked_of_owner(&self, call: Place) -> Vec<Vec<String>> {
+        let file = self.file(call.file);
+        let path = file.tree.name_node(call.node);
+        let owners: Vec<String> = match file.tree.type_in_brackets(path) {
+            Some(ty) => file.names.globals(ty).to_vec(),
+            None => {
+                let names = file.names.globals(path).iter();
+                let owners = names.filter_map(|name| name.rsplit_once("::"));
+                owners.map(|(owner, _)| owner.to_owned()).collect()
+            }
+        };
+        match &owners[..] {
+            [owner] if !self.is_trait(owner) => self.names_asked(call, owner),
+            // Several names are for the same trait, and nobody knows for which one.
+            _ => vec![owners],
+        }
+    }
+
+    /// The names of each of the [`Project::asked_traits`].
+    fn names_asked(&self, at: Place, ty: &str) -> Vec<Vec<String>> {
+        let traits = self.asked_traits(at, ty).into_iter();
+        let names = traits.map(|at| self.file(at.file).names.globals(at.node).to_vec());
+        names.collect()
+    }
+
     /// These traits and all that they need, such as `Read` for a `trait Store: Read`. What has
     /// a `Store` can call the methods of both.
     pub(crate) fn with_supertraits(&self, mut traits: Vec<String>) -> Vec<String> {

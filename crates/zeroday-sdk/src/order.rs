@@ -7,6 +7,9 @@ use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, while_alive};
 
 use crate::{Code, Kind};
 
+/// How many variables to look into for the conditions of some code. Real code has a few.
+const MAX_VALUES: usize = 100;
+
 /// Where a function can end, or what can leave some code, see [`Code::ways_out`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -208,7 +211,18 @@ impl<'a> Code<'a> {
                 todo.extend(asked.answers_if(true).into_iter().rev());
             }
         }
-        self.each_condition(todo)
+        self.each_condition(todo, MAX_VALUES, Code::answers_if)
+    }
+
+    /// What one answer says, also about what a variable in it was made from.
+    pub(crate) fn said_by(self, answer: Answer) -> Vec<Condition<'a>> {
+        /// Somebody asks this for each answer in a function.
+        const MAX_VALUES: usize = 10;
+
+        self.each_condition(vec![answer], MAX_VALUES, |value, is| match value.order() {
+            Some((order, _)) => order.answers_in(value.place.node, is),
+            None => vec![Answer::new(value.place.node, is)],
+        })
     }
 
     /// The `x` in `x.then(|| ..)`, for this closure. The `then` of a future has an input.
@@ -221,15 +235,18 @@ impl<'a> Code<'a> {
 
     /// The same for the code that runs if this is true, or if it is false.
     pub(crate) fn conditions_if(self, is: bool) -> Vec<Condition<'a>> {
-        self.each_condition(self.answers_if(is).into_iter().rev().collect())
+        let answers = self.answers_if(is).into_iter().rev().collect();
+        self.each_condition(answers, MAX_VALUES, Code::answers_if)
     }
 
     /// The conditions for these answers, and for what variables are made from. It starts with the
-    /// last one.
-    fn each_condition(self, mut todo: Vec<Answer>) -> Vec<Condition<'a>> {
-        /// How many variables to look into. Real code has a few.
-        const MAX_VALUES: usize = 100;
-
+    /// last one. `parts` gives the answers that a value has in it.
+    fn each_condition(
+        self,
+        mut todo: Vec<Answer>,
+        max_values: usize,
+        parts: impl Fn(Code<'a>, bool) -> Vec<Answer>,
+    ) -> Vec<Condition<'a>> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         let mut values = 0;
@@ -239,14 +256,14 @@ impl<'a> Code<'a> {
                 continue;
             }
             let condition = Condition::new(self, answer);
-            let value = condition.value().filter(|_| values < MAX_VALUES);
+            let value = condition.value().filter(|_| values < max_values);
             // `match x { true => .. }` is the same as `if x`.
             if value.is_none() || condition.about == condition.code {
                 found.push(condition);
             }
             if let Some((value, is)) = value {
                 values += 1;
-                todo.extend(value.answers_if(is).into_iter().rev());
+                todo.extend(parts(value, is).into_iter().rev());
             }
         }
         // If `x?` is true or false, that says more than that there was no error.
@@ -358,7 +375,7 @@ impl<'a> Code<'a> {
     /// Where the function ends because this gives its last value, such as each arm of a `match`
     /// at the end. The value is a part of this, so nothing comes after it.
     fn exits_with_its_value(self) -> Vec<Exit<'a>> {
-        let values = self.source().tree.last_values(self.place.node);
+        let values = self.project().last_values(self.place);
         let is_itself = values == [self.place.node] || Order::is_root(self.kind());
         let Some((_, root)) = self.order().filter(|_| !is_itself) else {
             return Vec::new();
@@ -442,6 +459,10 @@ impl<'a> Code<'a> {
     /// `Box::pin(x)` and `MutexGuard::map(x, ..)`, because their result mostly has it inside. In
     /// a field, it is there until the end of the function. For your own functions, the types say
     /// it: after `fn wrap(guard: Guard) -> Locked`, it is still there if `Locked` has a `Guard`.
+    ///
+    /// It also goes on after a `match` or a `select!` that gives it back, as in
+    /// `let lock = select! { lock = m.lock() => lock, _ = stop() => return };`. That `select!` itself
+    /// is not in the list, because it waited before there was a value.
     ///
     /// What a closure does with its input is not known, so the result of `x.map(|x| ..)` does not
     /// count as the value. This does not say why a value is gone. [`Code::value_ends`] does.

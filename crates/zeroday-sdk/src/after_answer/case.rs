@@ -2,30 +2,32 @@
 
 use super::facts::Facts;
 use super::patterns::is_condition;
-use crate::allowed::{only_asks_if_good, shape_of};
+use crate::allowed::{has_answer_in_field, shape_of};
 use crate::{Code, Kind, Literal};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Case<'a> {
     /// How many `Ok(..)` or `Some(..)` are around it for sure.
     pub good: usize,
     pub inside: Inside<'a>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Inside<'a> {
     /// It can be anything, also one more `Ok(..)` or an `Err(..)`.
     Unknown,
     Is(bool),
-    /// An `Err(..)` or a `None`.
-    Bad,
+    /// An `Err(..)`. Also if nobody knows whether it is one or a `None`.
+    Err,
+    None,
     /// It fits this pattern, such as `Event::Login(_)` or `1 | 2`.
     Fits(Code<'a>),
 }
 
 impl<'a> Case<'a> {
     pub const UNKNOWN: Self = Case::good(0, Inside::Unknown);
-    pub const BAD: Self = Case::good(0, Inside::Bad);
+    pub const ERR: Self = Case::good(0, Inside::Err);
+    pub const NONE: Self = Case::good(0, Inside::None);
     pub const GOOD: Self = Case::good(1, Inside::Unknown);
 
     pub const fn good(good: usize, inside: Inside<'a>) -> Self {
@@ -53,13 +55,31 @@ impl<'a> Case<'a> {
         }
     }
 
+    /// Whether we know anything about it.
+    pub fn is_known(self) -> bool {
+        self != Case::UNKNOWN
+    }
+
     /// Whether it is an `Ok` or `Some`, if we know that.
     pub fn is_good(self) -> Option<bool> {
         match self.inside {
             _ if self.good > 0 => Some(true),
-            Inside::Bad => Some(false),
+            Inside::Err | Inside::None => Some(false),
             _ => None,
         }
+    }
+
+    /// The value for a name such as `Err` or `None`.
+    pub fn bad(name: &str) -> Self {
+        match name {
+            "None" => Case::NONE,
+            _ => Case::ERR,
+        }
+    }
+
+    /// Whether it is an error for whoever gets it. A `None` is only something that is not there.
+    pub fn is_error(self) -> bool {
+        self.good == 0 && matches!(self.inside, Inside::Err)
     }
 
     pub fn as_bool(self) -> Option<bool> {
@@ -96,7 +116,7 @@ impl<'a> Case<'a> {
                     args[0]
                 }
                 (Kind::Call { .. } | Kind::Path { .. }, Some(false)) => {
-                    return (Case::BAD.in_good(good), at);
+                    return (Case::bad(at.name()).in_good(good), at);
                 }
                 (Kind::Literal(Literal::Bool), _) => {
                     return (Case::is(at.text() == "true").in_good(good), at);
@@ -133,7 +153,11 @@ pub(super) fn cases_of(code: Code<'_>, yes: bool) -> (Vec<Case<'_>>, bool) {
     let Some((good, has_bool)) = shape else {
         return (anything, false);
     };
+    // The types in it, such as the `User` in an `Option<User>`.
+    let types = std::iter::successors(ty, |ty| ty.args.first());
+    let is_decision = |ty| has_answer_in_field(code, ty);
     let (good, has_bool) = match has_bool {
+        Some(false) if types.clone().nth(good).is_some_and(is_decision) => (good, None),
         Some(has_bool) => (good, Some(has_bool)),
         None => by_use(code, good),
     };
@@ -147,7 +171,20 @@ pub(super) fn cases_of(code: Code<'_>, yes: bool) -> (Vec<Case<'_>>, bool) {
         _ => Some(Inside::Unknown),
     };
     let content = content.map(|inside| Case::good(good, inside));
-    let bad = (0..good).map(|good| Case::BAD.in_good(good));
+    let is_option = |good| {
+        types
+            .clone()
+            .nth(good)
+            .is_some_and(|ty| ty.name.ends_with("Option"))
+    };
+    let bad = |good| {
+        if is_option(good) {
+            Case::NONE
+        } else {
+            Case::ERR
+        }
+    };
+    let bad = (0..good).map(|good| bad(good).in_good(good));
     let cases = bad.filter(|_| !yes).chain(content);
     (cases.collect(), has_bool.is_some())
 }
@@ -155,11 +192,11 @@ pub(super) fn cases_of(code: Code<'_>, yes: bool) -> (Vec<Case<'_>>, bool) {
 /// How many `Ok(..)` or `Some(..)` there are around the answer, and whether there is a `bool` in
 /// there, if the code around it says so.
 fn by_use(code: Code<'_>, at_least: usize) -> (usize, Option<bool>) {
-    let asked = Facts::after(code, Case::UNKNOWN, &[]).asked;
+    let asked = Facts::after(code, Case::UNKNOWN, &[], |_, _, _| None).asked;
     let good = at_least.max(asked.good).max(asked.bool_in.unwrap_or(0));
     let has_bool = match asked.bool_in {
         Some(inside) if inside == good => Some(true),
-        _ if asked.others_in.contains(&good) || only_asks_if_good(code, good.max(1)) => Some(false),
+        _ if asked.others_in.contains(&good) => Some(false),
         _ => None,
     };
     (good, has_bool)

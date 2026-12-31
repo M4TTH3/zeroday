@@ -691,8 +691,9 @@ impl Taint {
     /// The route has all steps, and says where it goes through a field. This finds more, but
     /// also more that is wrong. It does not know which `Header` it is, or whether somebody looks
     /// at the field in between. If several sources fill one field, only the one with the
-    /// shortest route counts. It goes by the type of the inputs, so it misses a `Vec<Header>`.
-    /// The search takes several times as long.
+    /// shortest route counts. It goes by the types that the functions have for their inputs and
+    /// results, so it misses an `impl Iterator<Item = T>` or a type that a macro makes. The search
+    /// takes several times as long.
     pub fn through_fields(mut self) -> Self {
         self.through_fields = true;
         self

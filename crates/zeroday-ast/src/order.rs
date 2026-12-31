@@ -30,7 +30,11 @@ pub struct Order {
     exits: Vec<(u32, NodeId, ExitKind)>,
     /// Sorted by point.
     answers: Vec<Answered>,
+    /// Which of these answers each question has, sorted by question.
+    questions: Vec<(NodeId, u32)>,
     dominators: OnceLock<Dominators>,
+    /// See [`Order::values`].
+    pub(crate) meets: OnceLock<Arrows>,
 }
 
 /// What a question has to say so that a way goes on.
@@ -104,28 +108,13 @@ pub struct Before {
     pub from_start: bool,
 }
 
-/// How far some code is behind other code. [`Order::back_from`] finds it.
-pub struct Back<'o> {
-    order: &'o Order,
-    /// For each point, how many marks are on the way. `None` if there is no way.
-    marks: Vec<Option<u32>>,
-}
-
-impl Back<'_> {
-    /// How many marks have to run after this code to get to the end. That is the fewest of all ways,
-    /// and a mark counts for itself only if there is another one after it. `None` if no way leads
-    /// there.
-    pub fn marks_after(&self, tree: &Tree, code: NodeId) -> Option<u32> {
-        let (_, points) = self.order.piece(tree, code)?;
-        let marks = points.iter().map(|&(_, point)| self.marks[point as usize]);
-        marks.flatten().min()
-    }
-}
-
 /// The point where the function starts.
 pub(crate) const START: u32 = 0;
 
 impl Order {
+    /// The point where the function starts, for [`Order::passed`].
+    pub const START: u32 = START;
+
     /// Whether code runs on its own, and has an order of its own.
     pub fn is_root(kind: &Kind) -> bool {
         matches!(
@@ -267,8 +256,19 @@ impl Order {
 
     /// Whether something in this function depends on what this code says, as on the `x` in `if x`.
     pub fn is_asked(&self, node: NodeId) -> bool {
-        let mut answers = self.answers.iter();
-        answers.any(|one| one.answer == Answer::new(node, one.answer.is))
+        [true, false].map(|is| self.answer_to(Answer::new(node, is)).is_some()) != [false, false]
+    }
+
+    fn answer_to(&self, answer: Answer) -> Option<&Answered> {
+        let first = self
+            .questions
+            .partition_point(|&(node, _)| node < answer.question);
+        let own = self.questions[first..].iter();
+        let mut own = own.take_while(|&&(node, _)| node == answer.question);
+        own.find_map(|&(_, number)| {
+            let answered = &self.answers[number as usize];
+            (answered.answer == answer).then_some(answered)
+        })
     }
 
     /// Where the ways after some code start, if we know something about its value. A condition has
@@ -318,39 +318,6 @@ impl Order {
         })
     }
 
-    /// Goes back from some code to everything that can run before it, and counts the marks on the
-    /// way. So after one walk, this knows for each mark what can run between it and the code. `None`
-    /// if the code is not in this function.
-    pub fn back_from(&self, tree: &Tree, to: NodeId, marks: &HashSet<NodeId>) -> Option<Back<'_>> {
-        let (_, to) = self.piece(tree, to)?;
-        let mut found = vec![None; self.nodes.len()];
-        let mut todo: Vec<u32> = to.iter().map(|&(_, point)| point).collect();
-        for count in 0.. {
-            let mut behind_mark = Vec::new();
-            while let Some(at) = todo.pop() {
-                for &from in self.before.from(at) {
-                    if found[from as usize].is_some() {
-                        continue;
-                    }
-                    found[from as usize] = Some(count);
-                    let node = self.nodes[from as usize];
-                    match node.is_some_and(|node| marks.contains(&node)) {
-                        true => behind_mark.push(from),
-                        false => todo.push(from),
-                    }
-                }
-            }
-            if behind_mark.is_empty() {
-                break;
-            }
-            todo = behind_mark;
-        }
-        Some(Back {
-            order: self,
-            marks: found,
-        })
-    }
-
     /// The answers that are needed to get to some code, in the order of the questions. It only
     /// has those that every way needs. For the `x` in `if a || b { x }`, that is `a || b`, but
     /// not `a`. Empty for code that never runs, or that is not in this function.
@@ -363,8 +330,7 @@ impl Order {
     /// that is what is needed to get there, and then `a` and `b`.
     pub fn answers_if(&self, tree: &Tree, node: NodeId, is: bool) -> Vec<Answer> {
         let answer = Answer::new(node, is);
-        let mut all = self.answers.iter();
-        match all.find(|answered| answered.answer == answer) {
+        match self.answer_to(answer) {
             Some(answered) => self.answers_before(std::iter::once(answered.point)),
             // It is only a value, so nobody asked.
             None => {
@@ -373,6 +339,29 @@ impl Order {
                 all
             }
         }
+    }
+
+    /// Every answer in this function, with the point that a way only gets to with it. If the parts of
+    /// a question say it already, as for a true `a && b`, only those are there.
+    pub fn answers(&self) -> impl Iterator<Item = (u32, Answer)> {
+        let answers = self.answers.iter().filter(|answered| answered.is_new);
+        answers.map(|answered| (answered.point, answered.answer))
+    }
+
+    /// What this code being true or false says about its parts. For a true `a && b`, that is `a` and
+    /// `b`. This is [`Order::answers_if`] without what is needed to get to the code.
+    pub fn answers_in(&self, node: NodeId, is: bool) -> Vec<Answer> {
+        let points = [is, !is].map(|is| self.answer_to(Answer::new(node, is)));
+        let [Some(own), Some(other)] = points.map(|answered| Some(answered?.point)) else {
+            return vec![Answer::new(node, is)];
+        };
+        // The last thing that ran before the two answers went different ways.
+        let start = self.dominators().last_of([own, other].into_iter());
+        if start == Some(own) {
+            return vec![Answer::new(node, is)];
+        }
+        let points = self.on_the_way(std::iter::once(own));
+        self.new_answers(points.take_while(|&point| Some(point) != start))
     }
 
     /// Everything that always ran before some code, from the last one to the first. It is empty for
@@ -385,13 +374,25 @@ impl Order {
     }
 
     /// The points that no way to one of these can avoid, from the last to the first.
-    fn on_the_way(&self, points: impl Iterator<Item = u32>) -> impl Iterator<Item = u32> {
+    pub(crate) fn on_the_way(
+        &self,
+        points: impl Iterator<Item = u32>,
+    ) -> impl Iterator<Item = u32> {
+        self.dominators().before_all(points)
+    }
+
+    pub(crate) fn dominators(&self) -> &Dominators {
         let find = || Dominators::of(&self.next, &self.before);
-        self.dominators.get_or_init(find).before_all(points)
+        self.dominators.get_or_init(find)
     }
 
     fn answers_before(&self, points: impl Iterator<Item = u32>) -> Vec<Answer> {
-        let answers = self.on_the_way(points).filter_map(|point| {
+        self.new_answers(self.on_the_way(points))
+    }
+
+    /// The answers at some points, which start with the last one.
+    fn new_answers(&self, points: impl Iterator<Item = u32>) -> Vec<Answer> {
+        let answers = points.filter_map(|point| {
             let index = self.answers.binary_search_by_key(&point, |one| one.point);
             let answered = &self.answers[index.ok()?];
             answered.is_new.then_some(answered.answer)
@@ -557,7 +558,7 @@ impl Way {
 
 impl Arrows {
     /// Sorts arrows by where they start.
-    fn new(points: usize, all: impl Iterator<Item = (u32, u32)> + Clone) -> Self {
+    pub(crate) fn new(points: usize, all: impl Iterator<Item = (u32, u32)> + Clone) -> Self {
         let mut starts = vec![0; points + 1];
         for (from, _) in all.clone() {
             starts[from as usize + 1] += 1;
@@ -704,7 +705,7 @@ impl<'a> Builder<'a> {
             Kind::Async { body } => (&[][..], Some(*body)),
             _ => return,
         };
-        self.last = body.map_or_else(Vec::new, |body| self.tree.last_values(body));
+        self.last = body.map_or_else(Vec::new, |body| self.last_values(body));
         self.last.sort_unstable();
         let all = params.iter().copied().chain(body);
         self.plan(all.map(Todo::Visit).collect());
@@ -720,6 +721,10 @@ impl<'a> Builder<'a> {
     fn finish(mut self) -> Order {
         self.points.sort_unstable();
         let count = self.nodes.len();
+        let questions = (0..).zip(&self.answers);
+        let questions = questions.map(|(number, one)| (one.answer.question, number));
+        let mut questions: Vec<(NodeId, u32)> = questions.collect();
+        questions.sort_unstable();
         let back = self.arrows.iter().map(|&(from, to)| (to, from));
         Order {
             next: Arrows::new(count, self.arrows.iter().copied()),
@@ -728,7 +733,9 @@ impl<'a> Builder<'a> {
             points: self.points,
             exits: self.exits,
             answers: self.answers,
+            questions,
             dominators: OnceLock::new(),
+            meets: OnceLock::new(),
         }
     }
 
@@ -935,7 +942,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Assign { target, value, .. } => plan.extend([Visit(*value), Visit(*target)]),
             Kind::Return { value: Some(value) } => {
-                let values = tree.last_values(*value);
+                let values = self.last_values(*value);
                 if values.len() > 1 {
                     self.returned.extend(values);
                 }
@@ -1217,7 +1224,7 @@ impl<'a> Builder<'a> {
         self.points.push((node, point));
         match *self.tree.kind(node) {
             Kind::Return { value } => {
-                let values = value.map_or_else(Vec::new, |value| self.tree.last_values(value));
+                let values = value.map_or_else(Vec::new, |value| self.last_values(value));
                 match values[..] {
                     [one] if self.is_error(one) => self.leave(point, node, ExitKind::Error, true),
                     [] | [_] => self.leave(point, node, ExitKind::Return, true),
@@ -1274,6 +1281,10 @@ impl<'a> Builder<'a> {
             let end = self.add_point(None);
             self.leave(end, node, kind, false);
         }
+    }
+
+    fn last_values(&self, node: NodeId) -> Vec<NodeId> {
+        self.project.last_values(Place { node, ..self.root })
     }
 
     /// Whether this is `Err(x)`, of the standard library.

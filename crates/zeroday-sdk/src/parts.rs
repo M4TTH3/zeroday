@@ -156,7 +156,7 @@ impl<'a> Code<'a> {
     }
 
     /// The `Ok` in `Ok(x)`.
-    fn variant(self) -> Code<'a> {
+    pub(crate) fn variant(self) -> Code<'a> {
         match *self.kind() {
             Kind::Pattern {
                 path: Some(path), ..
