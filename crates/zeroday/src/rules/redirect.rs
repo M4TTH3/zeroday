@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use zeroday_sdk::{
-    Code, Example, Findings, FormatPart, Kind, Literal, Plugin, ProjectCx, Taint, any_of, call,
-    method, parse_to_number, value_of, web_request_params,
+    Code, Example, Findings, FormatPart, Kind, Limits, Literal, Plugin, ProjectCx, Taint, any_of,
+    call, method, parse_to_number, value_of, web_request_params,
 };
 
 use super::LONG;
@@ -174,6 +174,12 @@ impl Plugin for OpenRedirect {
             out.report_route(&route, "a visitor can choose where this redirect goes")
                 .dismiss_if_yes("stays_here", STAYS_HERE);
         }
+    }
+
+    /// The model is not always sure that browsers read `/\example.com` like `//example.com`. For a
+    /// check that forgets it, the answer can be 0.80.
+    fn limits(&self) -> Limits {
+        Limits::new().dismiss_at(0.9)
     }
 
     fn examples(&self) -> Vec<Example> {
