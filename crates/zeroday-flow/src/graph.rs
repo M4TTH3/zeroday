@@ -112,7 +112,7 @@ pub struct Change {
     pub var: Var,
     /// The part of it.
     pub part: Path,
-    /// Whether that is surely everything in it, and not only one item of a list.
+    /// Whether that is surely everything in the part, and not only one item of a list.
     pub is_everything: bool,
 }
 

@@ -971,7 +971,10 @@ impl<'a> Follower<'a> {
             if let (Some(change), None) = (targets.next(), targets.next())
                 && change.is_everything
             {
-                self.clear(fact, change.var);
+                match change.part {
+                    Path::WHOLE => self.clear(fact, change.var),
+                    part => fact.marks.clear_part(change.var, part, self.fields()),
+                }
             }
         }
         let shared = call.shared.iter().map(|change| (change, false, true));

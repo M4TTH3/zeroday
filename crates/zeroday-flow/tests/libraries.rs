@@ -490,3 +490,56 @@ fn lookups_by_key() {
         f { let q = load().and_then(|v| v.get(&p.name).cloned()); sqlx::query(&q); }",
     ]);
 }
+
+/// With `unknown_is_clean`, only methods that we know pass anything on.
+#[test]
+fn methods_that_look_at_the_ends_of_a_list() {
+    let taint = support::sql().unknown_is_clean();
+    let all = [
+        (
+            "VecDeque<String>",
+            "all.push_back(p.name)",
+            "all.front().unwrap()",
+        ),
+        (
+            "VecDeque<String>",
+            "all.push_back(p.name)",
+            "all.back_mut().unwrap()",
+        ),
+        (
+            "Vec<String>",
+            "all.push(p.name)",
+            "all.split_first().unwrap().0",
+        ),
+        (
+            "BinaryHeap<String>",
+            "all.push(p.name)",
+            "all.into_sorted_vec()[0]",
+        ),
+        (
+            "BTreeMap<u8, String>",
+            "all.insert(1, p.name)",
+            "all.first_key_value().unwrap().1",
+        ),
+        (
+            "BTreeMap<u8, String>",
+            "all.insert(1, p.name)",
+            "all.pop_last().unwrap().1",
+        ),
+        (
+            "BTreeMap<u8, String>",
+            "all.insert(1, p.name)",
+            "all.range(1..2).next().unwrap().1",
+        ),
+    ];
+    for (ty, add, read) in all {
+        let code = |add: &str| {
+            full(&format!(
+                "use std::collections::*; f {{ let mut all: {ty} = Default::default(); {add}; \
+                 sqlx::query({read}); }}"
+            ))
+        };
+        assert_eq!(look(&taint, &code(add)).routes.len(), 1, "{read}");
+        assert_eq!(look(&taint, &code("")).routes.len(), 0, "{read}");
+    }
+}

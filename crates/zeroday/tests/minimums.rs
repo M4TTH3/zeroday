@@ -5,7 +5,7 @@ mod support;
 use support::{in_time, run_once};
 use zeroday::check;
 use zeroday::sdk::{
-    Code, Comparison, Findings, Maximum, Minimum, Plugin, ProjectCx, Taint, call, value_of,
+    Code, Comparison, Findings, Kind, Maximum, Minimum, Plugin, ProjectCx, Taint, call, value_of,
     web_request_params,
 };
 
@@ -2845,6 +2845,33 @@ fn what_is_made_of_a_number() {
             ("if w < 5 { return Err(E); } it(usize::from(w));", "5 by 5"),
         ],
     );
+}
+
+/// `n -= 1` reads the old number, and `n = 1` does not.
+#[test]
+fn the_number_that_an_assignment_changes() {
+    let ends = |change: &str| {
+        let code = format!("{LIB} fn f(k: u64) {{ let mut n = k.clamp(4, 9); {change}; it(n); }}");
+        let found = run_once(&[("src/lib.rs", &code)], |cx, out| {
+            let all = cx.find(|code| matches!(code.kind(), Kind::Assign { .. }));
+            let Kind::Assign { target, .. } = *all[0].kind() else {
+                return;
+            };
+            let at = all[0].at(target);
+            let least = in_time(|| cx.minimums()).into_iter();
+            let least = least.filter(|one| one.uses().contains(&at));
+            let least = least.filter_map(|one| one.number()).max();
+            let most = in_time(|| cx.maximums()).into_iter();
+            let most = most.filter(|one| one.uses().contains(&at));
+            let most = most.filter_map(|one| one.number()).min();
+            out.report(at, format!("{least:?} {most:?}"));
+        });
+        found[0].message().to_owned()
+    };
+    for change in ["n -= 1", "n += 1", "n *= 2"] {
+        assert_eq!(ends(change), "Some(4) Some(9)", "{change}");
+    }
+    assert_eq!(ends("n = 1"), "None None");
 }
 
 /// There is no `xs.len()` in the code, so nobody can say what it is less than.

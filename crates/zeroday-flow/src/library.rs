@@ -337,6 +337,19 @@ pub fn function(name: &str) -> Option<Effect> {
         | "first"
         | "last_mut"
         | "first_mut"
+        | "front"
+        | "front_mut"
+        | "back"
+        | "back_mut"
+        | "split_first"
+        | "split_last"
+        | "first_key_value"
+        | "last_key_value"
+        | "pop_first"
+        | "pop_last"
+        | "into_sorted_vec"
+        | "range"
+        | "range_mut"
         | "rev"
         | "enumerate"
         | "zip"
@@ -1419,11 +1432,14 @@ pub enum OfResult {
 /// Whether a type is an `Option` or a `Result`, by its full name. The `Result` of a library such as
 /// `anyhow` is only another name for the usual one. A `lib::Option` is something else.
 pub fn is_a_result(ty: &str) -> bool {
-    let is_option = matches!(
+    is_an_option(ty) || ty.rsplit("::").next() == Some("Result")
+}
+
+pub fn is_an_option(ty: &str) -> bool {
+    matches!(
         ty,
         "Option" | "std::option::Option" | "core::option::Option"
-    );
-    is_option || ty.rsplit("::").next() == Some("Result")
+    )
 }
 
 /// See [`OfResult`]. `None` for all methods that do not tell the two apart.

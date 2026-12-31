@@ -3,6 +3,7 @@
 mod support;
 
 use support::{full, look, sql, work_time};
+use zeroday_ast::{Package, Project};
 use zeroday_flow::{Options, find_routes, value_of};
 
 const OWN: &str = "
@@ -15,7 +16,26 @@ const OWN: &str = "
 /// How many routes there are, if `go` can give an error.
 fn count(code: &str) -> usize {
     let code = format!("{OWN}\n{}", full(code));
-    look(&sql().through_errors(), &code).routes.len()
+    let package = Package {
+        name: "app".to_owned(),
+        dependencies: [
+            "axum",
+            "derive_more",
+            "displaydoc",
+            "lib",
+            "sqlx",
+            "thiserror",
+        ]
+        .map(str::to_owned)
+        .into(),
+        ..Package::default()
+    };
+    let files = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code))];
+    let project = Project::new(files, vec![package]);
+    let taint = sql().through_errors();
+    find_routes(&project, &taint, Options::default())
+        .routes
+        .len()
 }
 
 #[track_caller]

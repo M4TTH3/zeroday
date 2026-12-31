@@ -109,7 +109,8 @@ impl<'a> Same<'a> {
     }
 }
 
-/// The `count = other` for the `count` in it, also in `(count, size) = others`.
+/// The `count = other` for the `count` in it, also in `(count, size) = others`. But `count += 1`
+/// still reads the old one.
 fn assignment_to(target: Code<'_>) -> Option<Code<'_>> {
     /// So that strange code does not take forever.
     const MAX_AROUND: usize = 9;
@@ -117,7 +118,9 @@ fn assignment_to(target: Code<'_>) -> Option<Code<'_>> {
     let mut last = target;
     for next in target.around().take(MAX_AROUND) {
         match *next.kind() {
-            Kind::Assign { target, .. } if next.at(target) == last => return Some(next),
+            Kind::Assign {
+                target, op: None, ..
+            } if next.at(target) == last => return Some(next),
             Kind::List { .. } | Kind::Other { .. } | Kind::Unary { .. } => last = next,
             _ => break,
         }

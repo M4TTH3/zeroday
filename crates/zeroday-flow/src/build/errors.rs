@@ -48,7 +48,7 @@ impl Builder<'_> {
         // In `timeout(time, load()).await??`, only the second `?` is about the error of `load`.
         let has_another = match self.result_type(code, depth) {
             Some(ty) if ty.args.first().is_none_or(Type::is_known) => {
-                ty.args.first().is_some_and(is_result)
+                ty.args.first().is_some_and(has_an_error)
             }
             _ => self.is_opened_twice(code),
         };
@@ -309,6 +309,14 @@ impl Builder<'_> {
         };
         Cow::Owned(given)
     }
+}
+
+/// Whether this is a `Result`, or an `Option` with one in it.
+fn has_an_error(ty: &Type) -> bool {
+    let mut inside = std::iter::successors(Some(ty), |ty| {
+        ty.args.first().filter(|_| library::is_an_option(&ty.name))
+    });
+    inside.any(|ty| is_result(ty) && !library::is_an_option(&ty.name))
 }
 
 fn is_result(ty: &Type) -> bool {

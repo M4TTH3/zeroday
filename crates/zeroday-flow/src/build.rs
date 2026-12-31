@@ -999,7 +999,7 @@ impl<'a> Builder<'a> {
             at: link.at,
             var: link.to,
             part: link.part,
-            is_everything: link.part == Path::WHOLE && !link.is_an_item,
+            is_everything: !link.part.is_vague() && !link.is_an_item,
         });
         changes.collect()
     }

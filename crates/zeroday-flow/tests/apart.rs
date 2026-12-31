@@ -415,6 +415,12 @@ fn nothing_is_left_of_a_list_that_is_filled_again() {
         "f { let mut b = [p.name; 4]; random.try_fill(&mut b).expect(\"a\"); sqlx::query(&b); }",
         "f { let mut b = p.name; file.read_exact(&mut b).await.map_err(|e| x())?; sqlx::query(&b); }",
         "f { let mut b = p.name; file.read_exact(&mut b).context(\"a\")?; sqlx::query(&b); }",
+        // In a field.
+        "f { let mut k = K { key: p.name }; random.fill_bytes(&mut k.key); sqlx::query(&k.key); }",
+        "f { let mut k = K { key: [p.name; 4] }; k.key.fill(x()); sqlx::query(&k.key); }
+         struct K { key: [S; 4] }",
+        "f { let mut k = K { key: p.name }; k.key.copy_from_slice(&other); sqlx::query(&k.key); }",
+        "f { let mut k = K { key: p.name }; k.key.clear(); sqlx::query(&k.key); }",
     ]);
     all_are_found(&[
         "f { let mut b = x(); b.copy_from_slice(&p.name); sqlx::query(&b); }",
@@ -440,6 +446,11 @@ fn nothing_is_left_of_a_list_that_is_filled_again() {
         "f { let mut b = p.name; if file.read_exact(&mut b).is_err() { sqlx::query(&b); } }",
         "f { let mut b = p.name; let r = getrandom::fill(&mut b); sqlx::query(&b); }",
         "f { let mut b = p.name; file.read_exact(&mut b).unwrap_or_default(); sqlx::query(&b); }",
+        // Another field, or only a part of this one.
+        "f { let mut k = K { key: p.name, id: x() }; k.id.clear(); sqlx::query(&k.key); }",
+        "f { let mut k = K { key: p.name }; k.key[..4].copy_from_slice(&other); \
+         sqlx::query(&k.key); }",
+        "f { let mut k = K { key: p.name }; if x() { k.key.clear(); } sqlx::query(&k.key); }",
         // This is no list.
         "f { let mut b = Form::new(p.name); b.fill(x()); sqlx::query(&b); }",
         "struct T { x: String } impl T { fn zeroize(&mut self) {} } \

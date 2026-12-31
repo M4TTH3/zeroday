@@ -13,6 +13,8 @@ const OWN: &str = "
     fn check(name: String) -> Result<u8, String> { Err(name) }
     fn find(name: String) -> Result<String, Fault> { Err(Fault { text: name, code: 1 }) }
     fn load(name: String) -> Result<String, Fault> { Ok(name) }
+    fn maybe(name: String) -> Result<Option<u8>, String> { Err(name) }
+    fn nested(name: String) -> Result<Option<Result<u8, String>>, u8> { Ok(Some(Err(name))) }
     fn see<T>(x: T) { sqlx::query(x); }";
 
 /// How many routes there are to `sqlx::query`, without and with the option.
@@ -69,6 +71,7 @@ fn an_error_goes_on_to_who_looks_at_it() {
          async fn later(name: String) -> Result<u8, String> { Err(name) }",
         "f { let x = std::result::Result::<u8, String>::Err(p.name); see(x.unwrap_err()) }",
         "f { let x: Result<u8, _> = Err(p.name); if let Err(e) = x { see(e) } }",
+        "f { if let Ok(Some(Err(e))) = nested(p.name) { see(e) } }",
     ]);
 }
 
@@ -90,6 +93,11 @@ fn the_data_and_the_error_are_apart() {
         "f { if let Err(e) = load(p.name) { see(e) } }",
         "f { load(p.name).map_err(|e| see(e)); }",
         "f { see(load(p.name).unwrap_err()) }",
+        // An `Option` in the `Ok` has no error of its own.
+        "f { if let Ok(x) = maybe(p.name) { see(x) } }",
+        "f { if let Ok(Some(x)) = maybe(p.name) { see(x) } }",
+        "f { see(maybe(p.name).unwrap()) }",
+        "fn f(Query(p): Query<P>) -> Result<(), String> { see(maybe(p.name)?); Ok(()) }",
         // Nobody uses the old error.
         "f { if let Err(e) = check(p.name).map_err(|_| 1) { see(e) } }",
         "f { if let Err(e) = check(p.name).or_else(|_| Err(1)) { see(e) } }",
@@ -117,6 +125,8 @@ fn the_data_and_the_error_are_apart() {
             "f { see(Some(1).map_or(p.name, |x| other(x))) }",
             "f { Own.map_or(p.name, |x| see(x)); } struct Own; impl Own { fn map_or(self, a: S, f: impl Fn(S)) { f(a) } }",
             "fn f(Query(p): Query<P>) -> Result<(), Fault> { see(load(p.name)?); Ok(()) }",
+            "f { if let Ok(Some(x)) = maybe_text(p.name) { see(x) } }
+             fn maybe_text(name: String) -> Result<Option<String>, String> { Ok(Some(name)) }",
             // Nobody can read this one, so its error can have anything.
             "f { if let Err(e) = lib::check(p.name) { see(e) } }",
             "f { lib::check(p.name).map_err(|e| see(e)); }",
