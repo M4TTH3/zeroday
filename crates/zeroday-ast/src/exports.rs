@@ -163,6 +163,8 @@ fn space_of(tree: &Tree, id: NodeId) -> Space {
                 Some(Kind::Macro { path, .. } | Kind::Attribute { path, .. }) if *path == id => {
                     Space::Macro
                 }
+                // The `User` in `query_as!(User, "..")` can be a type or a value.
+                Some(Kind::Macro { .. }) => Space::Any,
                 _ => Space::Value,
             }
         }

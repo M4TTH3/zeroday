@@ -155,6 +155,19 @@ fn comments_beside() {
             "fn f() {\n    a\n        // One.\n        .it;\n}",
             "// One.",
         ),
+        (
+            "fn f() {\n    a\n        .b() // One.\n        .it();\n}",
+            "",
+        ),
+        (
+            "fn f() {\n    a\n        .b() // One.\n        // Two.\n        .it();\n}",
+            "// Two.",
+        ),
+        ("fn f() {\n    a.b() /* One. */ .it();\n}", "/* One. */"),
+        (
+            "fn f() {\n    a\n        .b() /* One.\n        */ .it();\n}",
+            "",
+        ),
         // Right after a bracket, it is about what the bracket belongs to.
         (
             "fn f() {\n    it( // One.\n        1,\n    );\n}",
@@ -612,6 +625,14 @@ fn whether_an_attribute_is_there() {
         ("#[cfg_attr(deprecated, inline)] fn it() {}", "false"),
         ("#[doc = \"deprecated\"] fn it() {}", "false"),
         ("#[inline] fn it() {}", "false"),
+        ("#[unsafe(deprecated)] fn it() {}", "true"),
+        ("#[unsafe(deprecated = \"a\")] fn it() {}", "true"),
+        ("#[cfg_attr(a, unsafe(deprecated))] fn it() {}", "true"),
+        ("#[unsafe(inline)] fn it() {}", "false"),
+        (
+            "#[unsafe(link_section = \"deprecated\")] fn it() {}",
+            "false",
+        ),
         ("fn it() { #![deprecated] }", "true"),
         ("#[deprecated] fn a() {} fn it() {}", "false"),
     ] {
@@ -640,6 +661,19 @@ fn the_value_of_an_attribute() {
         assert_eq!(about(&code, value), expected, "{code}");
         let code = format!("#[cfg_attr(a, serde({settings}))] struct it;");
         assert_eq!(about(&code, value), expected, "{code}");
+    }
+    let args = |code: Code| {
+        let args = code.attribute_args("export_name").into_iter();
+        args.map(Code::text).collect::<Vec<_>>().join(", ")
+    };
+    for attribute in [
+        "export_name = \"x\"",
+        "unsafe(export_name = \"x\")",
+        "cfg_attr(a, export_name = \"x\")",
+        "cfg_attr(a, unsafe(export_name = \"x\"))",
+    ] {
+        let code = format!("#[{attribute}] fn it() {{}}");
+        assert_eq!(about(&code, args), "\"x\"", "{code}");
     }
 }
 

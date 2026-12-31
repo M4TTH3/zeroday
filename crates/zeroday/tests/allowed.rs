@@ -185,6 +185,9 @@ fn a_result_has_to_be_ok() {
             ("may(user).unwrap(); delete();", true),
             ("may(user).expect(\"no\"); delete();", true),
             ("if a { may(user).unwrap(); } delete();", false),
+            ("may(delete()).unwrap();", false),
+            ("may(user).unwrap_err(); delete();", false),
+            ("may(user).err().unwrap(); delete();", false),
             ("let _ = || may(user).unwrap(); delete();", false),
             ("let _ = may(user); delete();", false),
             ("may(user).ok(); delete();", false),
@@ -270,6 +273,15 @@ fn an_ok_can_have_a_no_in_it() {
         "crate::can",
         &[
             ("can(user)?; delete();", false),
+            ("can(user).unwrap(); delete();", false),
+            ("can(user).expect(\"no\"); delete();", false),
+            ("if can(user).unwrap() { delete(); }", true),
+            ("if !can(user).unwrap() { delete(); }", false),
+            (
+                "if !can(user).expect(\"no\") { return Ok(()); } delete();",
+                true,
+            ),
+            ("assert!(can(user).unwrap()); delete();", true),
             ("let yes = can(user)?; delete();", false),
             ("log(can(user)?); delete();", false),
             ("let yes = can(user)?; if yes { delete(); }", true),
@@ -339,6 +351,8 @@ fn an_ok_can_have_a_no_in_it() {
         &[
             ("if let Some(false) = maybe(user) { delete(); }", false),
             ("if maybe(user).is_some() { delete(); }", false),
+            ("maybe(user).unwrap(); delete();", false),
+            ("if maybe(user).unwrap() { delete(); }", true),
             ("if maybe(user) == Some(true) { delete(); }", true),
             (
                 "match maybe(user) { Some(false) | None => return Err(Error), _ => {} } delete();",
@@ -503,6 +517,8 @@ fn a_check_of_a_library_can_give_anything() {
         "lib::check",
         &[
             ("lib::check(user)?; delete();", true),
+            ("lib::check(user)??; delete();", true),
+            ("lib::check(user).unwrap(); delete();", true),
             (
                 "if lib::check(user).is_err() { return Err(Error); } delete();",
                 true,
@@ -524,6 +540,19 @@ fn a_check_of_a_library_can_give_anything() {
             ("lib::check(user).map(|()| delete());", true),
             (
                 "match lib::check(user) { Ok(_) => delete(), Err(e) => log(e) }",
+                true,
+            ),
+            // It looks at what is in the `Ok`, so that can be a `false` or a `None`.
+            ("lib::check(user)?.then(|| log()); delete();", false),
+            ("lib::check(user).unwrap().then(|| log()); delete();", false),
+            ("if lib::check(user)?.is_none() { log(); } delete();", false),
+            ("if lib::check(user)?.is_some() { delete(); }", true),
+            (
+                "match lib::check(user)? { None => log(), Some(_) => {} } delete();",
+                false,
+            ),
+            (
+                "match lib::check(user)? { None => {}, Some(_) => delete() }",
                 true,
             ),
             // It asks for the opposite, or only writes it down.
@@ -597,6 +626,76 @@ fn an_answer_can_have_a_no_in_it() {
     }
     let asks = "match check(user)? { Access::Denied => delete(), _ => {} }";
     assert!(!gives("Access", asks));
+}
+
+/// Written by somebody who wants us to be slow.
+#[test]
+fn many_unwraps_are_no_problem() {
+    let lines = "let a = load().unwrap(); log(a);\n".repeat(1_500);
+    let code = format!(
+        "fn load() -> Result<u8, u8> {{ Ok(1) }}
+         fn f() {{ let e = load().unwrap_err(); {lines} }}"
+    );
+    let ask = || {
+        messages(&[("src/lib.rs", &code)], |cx, out| {
+            let all = cx.calls("log").into_iter();
+            let count: usize = all.map(|log| log.failed_before().len()).sum();
+            out.report(cx.code(), count.to_string());
+        })
+    };
+    assert_eq!(support::in_time(ask), ["1500"]);
+}
+
+/// A method of the project can have the name of one of `Option` or `Result`. It can do anything.
+#[test]
+fn an_own_method_is_not_the_one_of_a_result() {
+    let own = "pub struct Answer { ok: bool }
+        impl Answer {
+            pub fn unwrap(self) -> bool { self.ok }
+            pub fn expect(&mut self, kind: Token) -> Result<u8, Error> { read(kind) }
+            pub fn is_ok(&self) -> bool { true }
+            pub fn is_err(&self) -> bool { false }
+            pub fn map(self, then: impl Fn(u8) -> u8) -> Answer { self }
+            pub fn then(self, then: impl Fn() -> u8) -> Answer { self }
+        }
+        pub fn answer(user: &User) -> Answer { Answer { ok: user.is_admin } }
+        pub trait Say { fn unwrap(self) -> bool; }
+        impl Say for u8 { fn unwrap(self) -> bool { self > 1 } }
+        impl Say for u16 { fn unwrap(self) -> bool { self > 1 } }
+        pub fn say(user: &User) -> Box<dyn Say> { Box::new(1_u8) }
+        pub enum Reply { Ok(u8), Err(u8), Later }";
+    for (by, body) in [
+        ("crate::answer", "answer(user).unwrap(); delete();"),
+        ("crate::answer", "answer(user).expect(Token::A)?; delete();"),
+        (
+            "crate::answer",
+            "let mut a = answer(user); a.expect(Token::A)?; delete();",
+        ),
+        ("crate::answer", "if answer(user).is_ok() { delete(); }"),
+        (
+            "crate::answer",
+            "if answer(user).is_err() { return Ok(()); } delete();",
+        ),
+        ("crate::answer", "answer(user).map(|x| delete());"),
+        ("crate::answer", "answer(user).then(|| delete());"),
+        ("crate::say", "say(user).unwrap(); delete();"),
+        // Not an `Err` can also be a `Later`.
+        (
+            "lib::check",
+            "if let Reply::Err(_) = lib::check(user) { return Ok(()); } delete();",
+        ),
+    ] {
+        assert!(!is_allowed_with(own, body, by), "{body}");
+        assert!(!is_after_success(own, body, by), "{body}");
+    }
+    let own = "pub fn check(user: &User) -> Result<(), Error> { load(user) }
+        pub struct Answer;
+        impl Answer { pub fn unwrap(self) -> bool { false } }";
+    for by in ["crate::check", "lib::check"] {
+        let body = format!("{}(user).unwrap(); delete();", by.replace("crate::", ""));
+        assert!(is_allowed_with(own, &body, by), "{body}");
+        assert!(is_after_success(own, &body, by), "{body}");
+    }
 }
 
 #[test]
@@ -954,6 +1053,39 @@ fn some_code_only_runs_after_an_error() {
         ("find().ok_or_else(|| log(e))?;", "find()"),
         ("save().map_or_else(|e| log(e), |x| 1);", "save()"),
         ("save().with_context(|| log(e))?;", "save()"),
+        (
+            "match save() { Err(_) | Err(E::Net) => log(e), _ => {} }",
+            "save()",
+        ),
+        ("match save() { Err(_) | Ok(0) => log(e), _ => {} }", ""),
+        // Only an error has something for these.
+        ("let e = save().unwrap_err(); log(e);", "save()"),
+        ("let e = save().await.expect_err(\"a\"); log(e);", "save()"),
+        ("if let Some(e) = save().err() { log(e); }", "save()"),
+        ("if save().err().is_some() { log(e); }", "save()"),
+        ("let e = save().err()?; log(e);", "save()"),
+        ("let e = save().err().unwrap(); log(e);", "save()"),
+        ("save().err().map(|e| log(e));", "save()"),
+        (
+            "let r = save().err(); if let Some(e) = r { log(e); }",
+            "save()",
+        ),
+        ("if save().err().is_none() { log(e); }", ""),
+        ("let None = save().err() else { log(e); return };", "save()"),
+        ("let Some(e) = save().err() else { log(e); return };", ""),
+        // With these, it is a `Some` that the closure did not like.
+        ("if find().is_none_or(|v| v > 1) { return; } log(e);", ""),
+        ("if !find().is_none_or(|v| v > 1) { log(e); }", ""),
+        ("if find().is_none_or(|v| v > 1) { log(e); }", ""),
+        ("if save().is_ok_and(|v| v > 1) { return; } log(e);", ""),
+        ("if save().is_err_and(|e| e > 1) { log(e); }", "save()"),
+        // These are not the ones of an `Option` or a `Result`.
+        ("if own().is_err() { log(e); }", ""),
+        ("own().map_err(|e| log(e));", ""),
+        ("own().unwrap_err(); log(e);", ""),
+        ("if let Level::None = own() { log(e); }", ""),
+        ("let Level::Ok = own() else { log(e); return };", ""),
+        ("if let Reply::Err(e) = save() { log(e); }", "save()"),
         // It also runs if all is well.
         ("save()?; log(e);", ""),
         ("save().map(|e| log(e))?;", ""),
@@ -965,7 +1097,13 @@ fn some_code_only_runs_after_an_error() {
         ("match save() { _ => log(e) }", ""),
         ("log(e);", ""),
     ] {
-        let code = format!("async fn f(x: X) {{ {body} }}");
+        let own = "pub struct Own;
+            impl Own {
+                fn is_err(&self) -> bool { true } fn unwrap_err(self) {}
+                fn map_err(self, f: impl Fn(u8)) {}
+            }
+            fn own() -> Own { Own }";
+        let code = format!("{own} async fn f(x: X) {{ {body} }}");
         let found = messages(&[("src/lib.rs", &code)], |cx, out| {
             let log = cx.calls("log")[0];
             let failed: Vec<&str> = log.failed_before().into_iter().map(Code::text).collect();

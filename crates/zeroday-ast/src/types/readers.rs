@@ -185,7 +185,7 @@ impl Search<'_> {
     }
 
     /// The same for a function, as in `LittleEndian::read_u32(&data)` and `Buf::get_u8(&mut b)`.
-    pub(super) fn function_of_library(&self, call: Place, name: &str) -> Option<Type> {
+    pub(super) fn read_by_function(&self, call: Place, name: &str) -> Option<Type> {
         let (owner, function) = name.rsplit_once("::")?;
         let of_order = || {
             let given = number(function.strip_prefix("read_")?);

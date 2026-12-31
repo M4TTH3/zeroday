@@ -97,12 +97,34 @@ fn arms_for_all_others() {
         ),
         ("e @ Error::Io(_) => a(), e @ _ => b()", &["e"]),
         ("e @ (Error::Io(_) | Error::Done) => a(), e => b()", &["e"]),
+        // With `&` and brackets around it.
+        ("&Error::Io(_) => a(), &_ => b()", &["&_"]),
+        ("&Error::Io(_) => a(), &other => b()", &["other"]),
+        (
+            "Some(&Error::Io(_)) => a(), Some(&_) => b(), None => c()",
+            &["Some(&_)"],
+        ),
+        ("Error::Io(_) => a(), (_) => b()", &["(_)"]),
+        ("(Error::Io(_)) => a(), (((_))) => b()", &["(((_)))"]),
+        ("Error::Io(_) => a(), (other) => b()", &["(other)"]),
+        ("Error::Io(_) => a(), other @ (_) => b()", &["other @ (_)"]),
+        ("(Error::Io(_),) => a(), (_,) => b(), _ => c()", &["(_,)"]),
+        (
+            "(Error::Done, ..) => a(), (.., false) => b(), _ => c()",
+            &["(.., false)", "_"],
+        ),
+        // Nobody knows which part this is.
+        ("[.., Error::Io(_)] => a(), _ => b()", &[]),
         // From an import, and from a library.
         ("Open => a(), _ => b()", &["_"]),
         ("Shut(_) => a(), _ => b()", &["_"]),
         ("ErrorKind::NotFound => a(), _ => b()", &["_"]),
         ("std::io::ErrorKind::NotFound => a(), _ => b()", &["_"]),
         ("lib::Shape::Round { size: 1 } => a(), _ => b()", &["_"]),
+        ("IpAddr::V4(x) => a(), _ => b()", &["_"]),
+        ("std::net::SocketAddr::V6(x) => a(), _ => b()", &["_"]),
+        ("Limits::MAX => a(), _ => b()", &[]),
+        ("Limits::B => a(), _ => b()", &[]),
         // These are no variants.
         ("Some(x) => a(), _ => b()", &[]),
         ("Ok(x) => a(), Err(_) => b()", &[]),

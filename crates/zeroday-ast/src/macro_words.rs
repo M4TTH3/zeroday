@@ -317,7 +317,9 @@ impl<'t> Words<'t> {
 
 /// Whether this is `$x`, and not the `$` of `$( .. )*`.
 pub(crate) fn is_input(word: &str) -> bool {
-    word.len() > 1 && word.starts_with('$') && word != "$crate"
+    let name = word.strip_prefix('$').unwrap_or_default();
+    let is_word = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    is_word && !matches!(name, "" | "crate")
 }
 
 /// Whether code after these words is only run, such as the block after `if a > 3`.

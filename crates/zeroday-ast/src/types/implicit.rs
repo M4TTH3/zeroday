@@ -7,22 +7,21 @@ use super::{Fit, Search};
 use crate::ends::macro_name;
 use crate::project::{Place, Project};
 use crate::ty::Type;
-use crate::{Kind, NodeId, std_types};
+use crate::{Certainty, Kind, NodeId, std_types};
 
 /// The methods that some code calls without their name.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Implicit {
     /// One list for each call. If one has several, it goes to one of them.
     pub calls: Vec<Vec<Place>>,
-    /// Whether the types do not say enough to be sure.
-    pub is_unsure: bool,
+    pub certainty: Certainty,
 }
 
 impl Implicit {
     fn sure(calls: Vec<Vec<Place>>) -> Self {
         Implicit {
             calls,
-            is_unsure: false,
+            certainty: Certainty::Sure,
         }
     }
 }
@@ -48,18 +47,35 @@ impl Project {
             Kind::Call { callee, args } if args.is_empty() && has("Default") => {
                 search.of_default(at, on(*callee))
             }
+            Kind::Await { value } if has("Future") || has("IntoFuture") => {
+                search.of_future(on(*value))
+            }
+            // `spawn(driver)` awaits it too, and nobody sees that `.await`.
+            Kind::Call { callee, args } if has("Future") => {
+                let work = self.only_name(file.names.globals(*callee));
+                let work = work.and_then(|name| std_types::work_of(name));
+                let future = work.filter(|work| work.is_future());
+                let future = future.and_then(|work| args.get(work.arg()));
+                future.and_then(|&node| search.of_future(on(node)))
+            }
             Kind::OrReturn { value } if has("From") => search.of_question_mark(at, on(*value)),
             Kind::Binary { .. } => search.of_comparison(at, has),
             Kind::For { over, .. } if has("Iterator") || has("IntoIterator") => {
                 search.of_loop(on(*over))
             }
-            Kind::Macro { path, args } if has("Display") || has("Debug") => {
-                let is_text = macro_name(self, file, *path).is_some_and(makes_a_text);
-                is_text.then(|| search.of_text(at, args))
-            }
+            Kind::Macro { path, args } => match macro_name(self, file, *path) {
+                Some("join" | "try_join") if has("Future") => {
+                    let futures = args.iter().filter_map(|&node| search.of_future(on(node)));
+                    Some(Implicit::sure(futures.flat_map(|one| one.calls).collect()))
+                }
+                Some(name) if (has("Display") || has("Debug")) && makes_a_text(name) => {
+                    Some(search.of_text(at, args))
+                }
+                _ => None,
+            },
             _ => None,
         };
-        found.unwrap_or_default()
+        found.unwrap_or_else(|| Implicit::sure(Vec::new()))
     }
 }
 
@@ -155,7 +171,10 @@ impl Search<'_> {
                 let is_other = ty.as_ref().is_some_and(|ty| !is_text(ty));
                 (!is_other).then(|| Implicit {
                     calls: vec![ways],
-                    is_unsure: ty.is_none(),
+                    certainty: match ty {
+                        Some(_) => Certainty::Sure,
+                        None => Certainty::OneOfFew,
+                    },
                 })
             }
             "to_string" if has("Display") => Some(Implicit::sure(vec![
@@ -173,46 +192,11 @@ impl Search<'_> {
         interface: &str,
         method: &str,
     ) -> Option<Implicit> {
-        /// Nobody writes so many without a macro.
-        const MAX_WAYS: usize = 100;
-
-        // A type can always be made out of itself, and then nothing happens.
-        if from.as_ref() == Some(to) {
-            return None;
-        }
         let ways = self.of_trait(to, interface, method);
-        let Some(from) = from.filter(Type::is_known) else {
-            return Some(Implicit {
-                calls: vec![ways],
-                is_unsure: true,
-            });
-        };
-        let (mut same, mut maybe, mut all) = (Vec::new(), Vec::new(), Vec::new());
-        for &way in ways.iter().take(MAX_WAYS) {
-            let tree = &self.project.file(way.file).tree;
-            let Kind::Function { params, .. } = tree.kind(way.node) else {
-                continue;
-            };
-            let input = params.first();
-            let input = input.and_then(|&node| self.value(Place { node, ..way }));
-            match input {
-                Some(input) if input.parameter().is_some() => all.push(way),
-                Some(input) if input.name != from.name => {}
-                Some(input) if input == from => {
-                    let is_borrowed = input.is_borrowed().zip(from.is_borrowed());
-                    if is_borrowed.is_none_or(|(input, from)| input == from) {
-                        same.push(way);
-                    }
-                }
-                Some(input) if input.is_complete() && from.is_complete() => {}
-                _ => maybe.push(way),
-            }
-        }
-        let is_unsure = same.is_empty() && !maybe.is_empty() || !from.is_clear();
-        let ways = [same, maybe, all].into_iter().find(|ways| !ways.is_empty());
+        let chosen = self.chosen_for(from, &ways);
         Some(Implicit {
-            calls: ways.into_iter().collect(),
-            is_unsure,
+            calls: vec![chosen.ways],
+            certainty: chosen.certainty,
         })
     }
 
@@ -231,7 +215,10 @@ impl Search<'_> {
         let way = self.only_for_any_error(&to)?;
         Some(Implicit {
             calls: vec![vec![way]],
-            is_unsure: !self.has_error_of_library(value),
+            certainty: match self.has_error_of_library(value) {
+                true => Certainty::Sure,
+                false => Certainty::OneOfFew,
+            },
         })
     }
 
@@ -272,6 +259,32 @@ impl Search<'_> {
             Some(self.shown(&ty, interface))
         });
         Implicit::sure(ways.collect())
+    }
+
+    /// The `poll` of an own future that somebody waits for. For something with an own
+    /// `IntoFuture`, that is its `into_future`, and the `poll` of what that gives.
+    fn of_future(&self, value: Place) -> Option<Implicit> {
+        let ty = self.value(value)?;
+        let poll = |ty: &Type| {
+            let mut ways = ty
+                .with_target()
+                .map(|ty| self.of_trait(ty, "Future", "poll"));
+            ways.find(|ways| !ways.is_empty())
+        };
+        if let Some(ways) = poll(&ty) {
+            return Some(Implicit::sure(vec![ways]));
+        }
+        let ways = self.of_trait(&ty, "IntoFuture", "into_future");
+        let made = ways.first().and_then(|&way| self.result_of(way, Some(&ty)));
+        let made = made.and_then(|made| poll(&made));
+        Some(Implicit::sure(std::iter::once(ways).chain(made).collect()))
+    }
+
+    /// What `.await` gives for an own future, by the `type Output` that it has.
+    pub(super) fn output_of(&self, future: &Type) -> Option<Type> {
+        let mut types = future.with_target();
+        let own = types.find(|ty| !self.of_trait(ty, "Future", "poll").is_empty())?;
+        self.own_part(own, "Output")
     }
 
     /// The `into_iter` and `next` of a `for`.

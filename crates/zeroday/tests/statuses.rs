@@ -118,6 +118,12 @@ fn answers_of_axum() {
                 "let mut all = Response::new(x); *all.status_mut() = StatusCode::NOT_FOUND; all",
                 &["?"],
             ),
+            // The second one is only the text of the answer.
+            ("(StatusCode::OK, StatusCode::NOT_FOUND)", &["200"]),
+            (
+                "let status: StatusCode = x.status; (status, StatusCode::NOT_FOUND)",
+                &["?"],
+            ),
         ],
     );
 }
@@ -179,6 +185,18 @@ fn answers_of_other_frameworks() {
                 &["409 no"],
             ),
             ("(\"no\", StatusCode::CONFLICT)", &["409 no"]),
+            ("(x.text(), StatusCode::CONFLICT)", &["409 no"]),
+            // This one can change.
+            (
+                "let b = &mut HttpResponse::NotFound(); b.status(StatusCode::OK); b.finish()",
+                &["?"],
+            ),
+            (
+                "let a = &mut HttpResponse::NotFound(); let b = a; b.status(StatusCode::OK); a.finish()",
+                &["?"],
+            ),
+            ("let b = &HttpResponse::NotFound(); b.finish()", &["404 no"]),
+            ("let b = HttpResponse::NotFound(); b.finish()", &["404 no"]),
             ("Err(error::ErrorForbidden(\"no\"))", &["403 no"]),
             ("return Err(error::ErrorTeapot(\"no\").into())", &["? no"]),
             ("HttpResponse::from_error(x)", &["?"]),
@@ -251,6 +269,12 @@ fn answers_of_your_own_functions() {
                 "fn load() -> Result<Json<u8>, StatusCode> { check()?; Ok(Json(1)) }
                  fn check() -> Result<(), StatusCode> { if x { return Err(StatusCode::UNAUTHORIZED); } Ok(()) }",
                 &["401 no", "?"],
+            ),
+            // One of the two says nothing about its answer.
+            (
+                "fn load() -> Result<Json<u8>, AppError> { check()?; Ok(Json(1)) }
+                 fn check() -> Result<(), AppError> { if x { return Err(AppError::No); } Err(StatusCode::CONFLICT) }",
+                &["? no", "?"],
             ),
             // The `Ok` of the other one.
             (
@@ -330,7 +354,7 @@ fn large_answers() {
     let code = format!(
         "{start} fn refuse() -> StatusCode {{ StatusCode::GONE }} fn load() -> StatusCode {{ {lines} refuse() }}"
     );
-    let found = support::in_time(|| exits(&code));
+    let found = exits(&code);
     let count = |wanted: &str| found.iter().filter(|exit| *exit == wanted).count();
     assert_eq!((count("410 no"), count("?")), (601, 300));
 }

@@ -99,6 +99,8 @@ impl<'a> ProjectCx<'a> {
     /// The definitions with this name in the project, such as `crate::db::save`, `User` or
     /// `State::Open`, also a `macro_rules` such as `fail!`. Empty for a library.
     ///
+    /// If an own macro makes it, as with `make!(User)`, this is the code in the `macro_rules`.
+    ///
     /// ```
     /// use zeroday_sdk::{Code, ProjectCx};
     ///
@@ -117,6 +119,9 @@ impl<'a> ProjectCx<'a> {
         // A `macro_rules` is known by its last name only.
         let short = name.strip_prefix("crate::").unwrap_or(name);
         places.extend(project.macros(short.trim_end_matches('!')));
+        if places.is_empty() {
+            self.run.note_unclear_macros();
+        }
         self.sorted(places)
     }
 
@@ -150,7 +155,9 @@ impl<'a> ProjectCx<'a> {
     /// ```
     ///
     /// A `#[derive(Debug)]` has no `impl` in the code, so ask [`Code::derives`] for that. An
-    /// `impl` that a macro writes is missing too.
+    /// `impl` in an own `macro_rules` comes once. After `wipe!(Key, Password)`, the
+    /// [`Code::definitions`] of its `$name` are both types. One from a macro of a library is
+    /// missing.
     ///
     /// This looks at all code of the project, so call it once, and not for each type.
     ///
@@ -159,6 +166,7 @@ impl<'a> ProjectCx<'a> {
     /// If nothing can have this name, such as `my-lib::Job` or `self::Job`.
     pub fn impls_of(self, name: &str) -> Vec<Code<'a>> {
         self.run.check_name("impls_of", name);
+        self.run.note_unclear_macros();
         let is_it = |code: Code| code.interface().is_some_and(|of| of.is_named(name));
         self.find(is_it)
     }
@@ -520,12 +528,32 @@ impl<'a> FileCx<'a> {
     }
 
     /// Every function and method, including those that are only declared.
+    ///
+    /// One in an own `macro_rules` comes once, with everything that a call gives it as
+    /// [`Code::full_names`]. Its [`Code::name`] is what is written there, such as `$name`.
     pub fn functions(self) -> Vec<Code<'a>> {
+        self.all.run.note_unclear_macros();
         self.all_at(&self.all.run.sources.defined_in(self.file).functions)
     }
 
     /// Every struct, enum, union and trait.
+    ///
+    /// For one that an own macro makes, ask for the [`Code::full_names`] of the type and of its
+    /// [`Code::parts`], and not for the name. After `config!(Mail { password: String })`, the
+    /// `$name` in the macro is `crate::Mail`, and its `$field` is `crate::Mail::password`.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, ProjectCx};
+    ///
+    /// /// The fields that hold a password, also in types from a macro.
+    /// fn passwords<'a>(cx: &ProjectCx<'a>) -> Vec<Code<'a>> {
+    ///     let is_it = |name: &String| name.ends_with("::password");
+    ///     let fields = cx.types().into_iter().flat_map(Code::parts);
+    ///     fields.filter(|field| field.full_names().iter().any(is_it)).collect()
+    /// }
+    /// ```
     pub fn types(self) -> Vec<Code<'a>> {
+        self.all.run.note_unclear_macros();
         self.all_at(&self.all.run.sources.defined_in(self.file).types)
     }
 

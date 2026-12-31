@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Certainty, Gives, Guess, Place, Walk, gives};
+use zeroday_ast::{Certainty, Gives, Guess, Place, Walk};
 
 use crate::{Code, Exit, Kind, ProjectCx, RuleRun};
 
@@ -29,9 +29,9 @@ impl<'a> Code<'a> {
     ///
     /// A helper that leaves with an error before the call still counts, because most code then
     /// stops too. One that gives a `StatusCode::FORBIDDEN` without an `Err` does not count, because
-    /// the code after it can go on. But if nobody looks at the `Result`, as in `check();` or `let _ = check();`, the
-    /// code goes on after an error, so the answer is no. If a call can go to several functions,
-    /// all of them have to do it.
+    /// the code after it can go on. But if nobody looks at the `Result`, as in `check();` or
+    /// `let _ = check();`, the code goes on after an error, so the answer is no. If a call can go
+    /// to several functions, all of them have to do it.
     ///
     /// Names work like in [`Code::is_surely_named`]. Only a single name such as `commit` also fits
     /// every method called that. So write `crate::auth::check` for your own function, or somebody
@@ -78,7 +78,7 @@ impl<'a> Code<'a> {
             match *parent.kind() {
                 Kind::Await { .. } => {}
                 Kind::MethodCall { receiver, .. } if receiver == at.place.node => {
-                    match gives(parent.name()) {
+                    match parent.gives() {
                         // Only a `Result` has these.
                         Some(Gives::OtherError | Gives::InsideOr) => is_sure = true,
                         Some(Gives::Itself) => is_sure |= is_result(at) == Some(true),

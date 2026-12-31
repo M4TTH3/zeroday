@@ -42,11 +42,15 @@ pub enum InMap {
     Keys,
     /// `map.entry(key)`, which also has the key.
     Entry,
+    /// `let (key, value) = map.remove("a")?` of a `DashMap`.
+    Pair,
 }
 
-/// See [`InMap`]. `args` is how many arguments the method gets.
-pub fn in_map(method: &str, args: usize) -> Option<InMap> {
+/// See [`InMap`]. `ty` is the full name of the map, and `args` is how many arguments the method
+/// gets.
+pub fn in_map(ty: &str, method: &str, args: usize) -> Option<InMap> {
     match (method, args) {
+        ("remove", 1) if ty == "dashmap::DashMap" => Some(InMap::Pair),
         ("insert", 2) => Some(InMap::Puts),
         ("get" | "get_mut" | "remove" | "shift_remove" | "swap_remove", 1)
         | ("into_values" | "values" | "values_mut", 0) => Some(InMap::Values),
@@ -71,6 +75,16 @@ pub fn is_a_map(ty: &str) -> bool {
             | "std::collections::BTreeMap"
             | "std::collections::HashMap"
     )
+}
+
+/// Whether what a map gives for a key also has that key, as in `map.get("a")?.key()`.
+pub fn also_gives_the_key(ty: &str) -> bool {
+    ty == "dashmap::DashMap"
+}
+
+/// The methods that ask for it. See [`also_gives_the_key`].
+pub fn asks_for_the_key(method: &str) -> bool {
+    matches!(method, "key" | "pair" | "pair_mut")
 }
 
 /// Whether a method of an entry only gives the value, as in `map.entry(key).or_default()`.
@@ -943,6 +957,37 @@ pub fn may_run_later(name: &str) -> bool {
     spawns(name) || function(name).is_none()
 }
 
+/// Whether a method runs the function that it gets right there, as in `list.map(show)`.
+/// `list.push(show)` keeps it for somebody else.
+pub fn runs_it_here(method: &str) -> bool {
+    let effect = function(method);
+    matches!(
+        effect,
+        Some(Effect::First | Effect::Closure | Effect::ClosureOrOther)
+    ) || matches!(method, "all" | "any" | "for_each" | "position")
+}
+
+/// Whether an attribute only says something about a function. Another one, such as
+/// `#[pymethods]`, can give the function to somebody who calls it.
+pub fn is_only_a_note(attribute: &str) -> bool {
+    matches!(
+        attribute,
+        "allow"
+            | "cfg"
+            | "cold"
+            | "deny"
+            | "deprecated"
+            | "doc"
+            | "expect"
+            | "forbid"
+            | "inline"
+            | "instrument"
+            | "must_use"
+            | "track_caller"
+            | "warn"
+    )
+}
+
 /// Methods that give another way to the same data, if it can change without
 /// `mut`.
 pub fn is_same_place(method: &str) -> bool {
@@ -954,6 +999,7 @@ pub fn is_same_place(method: &str) -> bool {
 pub fn gives_a_part(method: &str) -> bool {
     opens(method)
         || method.ends_with("_mut")
+        || method.starts_with("as_mut_")
         || matches!(
             method,
             "by_ref" | "drain" | "entry" | "into_iter" | "or_default"
@@ -964,7 +1010,9 @@ pub fn gives_a_part(method: &str) -> bool {
 
 /// Those of them that give all of it, such as `text.as_mut()`.
 pub fn gives_all(method: &str) -> bool {
-    opens(method) || matches!(method, "as_mut" | "by_ref" | "deref_mut")
+    opens(method)
+        || method.starts_with("as_mut_")
+        || matches!(method, "as_mut" | "by_ref" | "deref_mut")
 }
 
 /// Methods that give the same parts, or some of them.
@@ -1094,8 +1142,10 @@ pub fn gives_an_item(method: &str) -> bool {
 /// Methods with a closure that gets the error of a `Result` first.
 pub fn gives_the_error(method: &str) -> bool {
     matches!(
-        method,
-        "inspect_err" | "map_err" | "map_or_else" | "or_else" | "unwrap_or_else"
+        of_result(method),
+        Some(
+            OfResult::Both | OfResult::InsteadOfError | OfResult::OtherError | OfResult::SeesError
+        )
     )
 }
 
@@ -3238,12 +3288,14 @@ pub fn is_from_a_visitor(ty: &str) -> bool {
         || ONLY_THERE.iter().any(is_it)
 }
 
-/// Who has a value of a type from the `http` crate, which servers and clients
-/// share.
+/// Who has a value of a type that servers and clients share, such as those of the `http` crate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HeldBy {
     /// Only a client.
     Client,
+    /// A server. A client only gives it to a function that fills it in, as in
+    /// `fn sign(request: &mut tonic::Request<T>)`.
+    Server,
     /// A server or a client.
     Both,
     /// A server or a client, and nothing in the type says which one.
@@ -3325,6 +3377,9 @@ pub const PARTS_OF_A_SERVER: &[&str] = &[
     "actix_web::Scope",
     "actix_web::web::ServiceConfig",
     "axum::Router",
+    "salvo::Router",
+    "salvo::prelude::Router",
+    "salvo::routing::Router",
     "tonic::service::Routes",
     "tonic::service::RoutesBuilder",
     "tonic::transport::Server",
@@ -3395,7 +3450,32 @@ pub fn takes_a_handler(function: &str) -> bool {
     is_verb && matches!(module, "actix_web::web" | "axum::routing")
 }
 
-/// `None` if the type is only for servers. `body` is the `T` of a `Request<T>`.
+/// How a function of the `http` package makes a request.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NewRequest {
+    /// It starts a new one, as in `Request::builder()` and `Request::get(url)`.
+    Empty,
+    /// It has all that is in the first argument, as in `Request::from_parts(parts, body)`.
+    OutOfTheFirst,
+}
+
+/// See [`NewRequest`]. `name` is the full name of the function.
+pub fn new_request(name: &str) -> Option<NewRequest> {
+    let (ty, function) = name.rsplit_once("::")?;
+    let package = ty.split("::").next()?;
+    let is_request = ty.ends_with("::Request") || ty.ends_with("::request::Builder");
+    if !is_request || !matches!(package, "axum" | "http" | "hyper") {
+        return None;
+    }
+    match function {
+        "builder" | "connect" | "default" | "delete" | "get" | "head" | "new" | "options"
+        | "patch" | "post" | "put" | "trace" => Some(NewRequest::Empty),
+        "from" | "from_parts" | "try_from" => Some(NewRequest::OutOfTheFirst),
+        _ => None,
+    }
+}
+
+/// `None` if a client never has the type. `body` is the `T` of a `Request<T>`.
 pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
     let ends = |full: &str| {
         let (path, name) = full.rsplit_once("::").unwrap_or(("", full));
@@ -3405,6 +3485,9 @@ pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
     let (package, name) = ends(ty);
     if name == "Uri" && matches!(&*package, "" | "axum" | "http" | "hyper" | "tonic") {
         return Some(HeldBy::Function);
+    }
+    if package == "tonic" && name == "Request" {
+        return Some(HeldBy::Server);
     }
     if !matches!(&*package, "" | "axum" | "http" | "hyper") {
         return None;

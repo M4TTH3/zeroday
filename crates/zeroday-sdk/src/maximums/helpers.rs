@@ -303,7 +303,7 @@ fn with_answer_inside(mut code: Code) -> Code {
     loop {
         code = match *code.kind() {
             Kind::Await { value } | Kind::OrReturn { value } => code.at(value),
-            Kind::MethodCall { receiver, .. } if gives(code.name()) == Some(Gives::Inside) => {
+            Kind::MethodCall { receiver, .. } if code.gives() == Some(Gives::Inside) => {
                 code.at(receiver)
             }
             _ => return code,

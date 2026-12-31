@@ -1,7 +1,7 @@
 //! Rules for the example shop, written like those of a user.
 
 use zeroday::plugins;
-use zeroday::sdk::{Code, Exit, FileCx, Findings, Kind, Plugin, ProjectCx, on_windows};
+use zeroday::sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx, on_windows};
 
 pub fn all() -> Vec<Box<dyn Plugin>> {
     plugins![
@@ -87,8 +87,9 @@ impl Plugin for TransactionNeedsAnEnd {
                 && matches!(code.name(), "commit" | "rollback")
         };
         for start in cx.method_calls("begin") {
-            let mut exits = start.exits_without(is_end);
-            exits.retain(Exit::ends_well);
+            // Only if there is a transaction. A handler can still refuse after that.
+            let mut exits = start.if_it_says(true).exits_without(is_end);
+            exits.retain(|exit| !exit.is_error());
             if let Some(exit) = exits.first() {
                 let line = exit.code.line();
                 out.report(start, format!("line {line} leaves it open"));

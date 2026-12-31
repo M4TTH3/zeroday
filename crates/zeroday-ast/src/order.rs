@@ -172,7 +172,8 @@ impl Order {
         Leaving {
             exits,
             goes_on: !builder.current.is_empty(),
-            leaves_loop: builder.leaves_loop,
+            has_break: builder.has_break,
+            has_continue: builder.has_continue,
         }
     }
 
@@ -658,7 +659,8 @@ struct Builder<'a> {
     /// The same for a `return` with several branches, as in `return match x { .. }`.
     returned: HashSet<NodeId>,
     /// Whether there is a `break` or `continue` for a loop that is not in here.
-    leaves_loop: bool,
+    has_break: bool,
+    has_continue: bool,
     /// See [`Order::leaving`].
     optional: &'a [Span],
     /// The points that lead to the next one. Empty after a `return`.
@@ -689,7 +691,8 @@ impl<'a> Builder<'a> {
             groups: Vec::new(),
             todo: Vec::new(),
             returned: HashSet::new(),
-            leaves_loop: false,
+            has_break: false,
+            has_continue: false,
             optional: &[],
         }
     }
@@ -1235,14 +1238,14 @@ impl<'a> Builder<'a> {
             Kind::Break { label, .. } => {
                 match self.frame(label) {
                     Some(frame) => frame.leaves.push(point),
-                    None => self.leaves_loop = true,
+                    None => self.has_break = true,
                 }
                 self.current.clear();
             }
             Kind::Continue { label } => {
                 match self.frame(label).and_then(|frame| frame.again) {
                     Some(again) => self.lead_to(again),
-                    None => self.leaves_loop = true,
+                    None => self.has_continue = true,
                 }
                 self.current.clear();
             }
@@ -1299,13 +1302,15 @@ impl<'a> Builder<'a> {
         for &kind in &leaving.exits {
             self.leave(point, node, kind, false);
         }
-        if leaving.leaves_loop
+        if leaving.has_break
             && let Some(frame) = self.frame(None)
         {
             frame.leaves.push(point);
-            if let Some(again) = frame.again {
-                self.lead_to(again);
-            }
+        }
+        if leaving.has_continue
+            && let Some(again) = self.frame(None).and_then(|frame| frame.again)
+        {
+            self.lead_to(again);
         }
         if !leaving.goes_on {
             self.current.clear();

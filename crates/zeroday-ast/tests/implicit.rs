@@ -407,6 +407,54 @@ fn signs_and_loops_go_to_their_methods() {
 }
 
 #[test]
+fn an_await_goes_to_the_poll_of_an_own_future() {
+    let own = "struct Task(u8); struct Plan; struct Id(u8);
+        impl std::future::Future for Task { type Output = Id; fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Id> { todo!() } }
+        impl IntoFuture for Plan { type Output = Id; type IntoFuture = Task; fn into_future(self) -> Task { Task(1) } }
+        impl Id { fn save(&self) {} }";
+    check(
+        own,
+        &[
+            ("async fn f(x: Task) { x.await; }", &["sure poll 2"][..]),
+            (
+                "async fn f(mut x: Task) { (&mut x).await; }",
+                &["sure poll 2"],
+            ),
+            (
+                "async fn f(x: Pin<Box<Task>>) { x.await; }",
+                &["sure poll 2"],
+            ),
+            (
+                "async fn f() { let x = Task(1); x.await; }",
+                &["sure poll 2"],
+            ),
+            (
+                "async fn f(x: Task) { x.await.save(); }",
+                &["sure save 4", "sure poll 2"],
+            ),
+            (
+                "async fn f(x: Plan) { x.await; }",
+                &["sure poll 2", "sure into_future 3"],
+            ),
+            ("fn f(x: Task) { tokio::spawn(x); }", &["sure poll 2"]),
+            (
+                "async fn f(x: Task) { tokio::time::timeout(TIME, x).await; }",
+                &["sure poll 2"],
+            ),
+            (
+                "async fn f(x: Task, y: Vec<u8>) { tokio::join!(x, y); }",
+                &["sure poll 2"],
+            ),
+            // Nobody waits for it here.
+            ("fn f(x: Task) { keep(x); }", &[]),
+            ("async fn f(x: Vec<Task>) { x.await; }", &[]),
+            ("async fn f() { lib::load().await; }", &[]),
+            ("async fn f(x: Id) { x.await; }", &[]),
+        ],
+    );
+}
+
+#[test]
 fn a_derived_default_goes_to_the_one_of_each_field() {
     let own = "struct Id; #[derive(Default)] struct Page { id: Id, all: Vec<Id>, one: Option<Id> }
         impl Default for Id { fn default() -> Id { Id } }

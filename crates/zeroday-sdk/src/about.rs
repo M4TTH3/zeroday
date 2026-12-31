@@ -141,7 +141,15 @@ impl<'a> Code<'a> {
             Kind::Await { value } | Kind::OrReturn { value } => (value, self.span().end),
             _ => return &[],
         };
-        comments_in(tree, tree.node(of).span.end, end)
+        let start = tree.node(of).span.end;
+        let found = comments_in(tree, start, end);
+        // In `map.get(k) // why`, with the `.unwrap()` in a later line, that is about the `get`.
+        let line = tree.line(start.saturating_sub(1));
+        if tree.line(end.saturating_sub(1)) == line {
+            return found;
+        }
+        let above = found.partition_point(|comment| tree.line(comment.start) == line);
+        &found[above..]
     }
 
     /// Those in the lines where this starts and ends. A line can have thousands of comments, so this
@@ -214,6 +222,28 @@ impl<'a> Code<'a> {
         self.project().is_built(self.place, &ask)
     }
 
+    /// Whether some build has this code and the other one too. `None` if nobody can say.
+    ///
+    /// It knows the same as [`Code::is_built`], and that no computer has both `unix` and `windows`,
+    /// or two values of `target_os` and such. A feature counts for one package, because another
+    /// one can have it off.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Two constants of the same name and value, where one of them would be enough.
+    /// fn is_double(one: Code, other: Code) -> bool {
+    ///     let is_same = one.name() == other.name() && one.text() == other.text();
+    ///     is_same && one != other && one.is_built_with(other) == Some(true)
+    /// }
+    /// ```
+    ///
+    /// Calls already go by this. A call in code for Windows never goes to a function that is only
+    /// there for Linux.
+    pub fn is_built_with(self, other: Code) -> Option<bool> {
+        self.project().are_together(self.place, other.place)
+    }
+
     /// Whether `#[derive(..)]` above a type has this name, such as `Debug` or
     /// `serde::Serialize`. It also looks into `#[cfg_attr(..)]`.
     pub fn derives(self, wanted: &str) -> bool {
@@ -238,14 +268,51 @@ impl<'a> Code<'a> {
     /// ```
     pub fn attribute_args(self, attribute: &str) -> Vec<Code<'a>> {
         let mut found = Vec::new();
-        for one in self.attributes() {
-            if one.is_named(attribute) {
-                found.extend(one.args());
+        for one in self.each_attribute() {
+            if one.has_name_of_attribute(attribute) {
+                found.extend(one.args_of_attribute());
             } else {
-                found.extend(one.settings_of_cfg_attr(attribute).flat_map(Code::args));
+                let settings = one.settings_of_cfg_attr(attribute);
+                found.extend(settings.flat_map(Code::args_of_attribute));
             }
         }
         found
+    }
+
+    /// Every attribute, without the `unsafe(..)` around it as in `#[unsafe(no_mangle)]`.
+    fn each_attribute(self) -> Vec<Code<'a>> {
+        let all = self.attributes().into_iter();
+        let inside = all.flat_map(|one| match one.written_name() {
+            "unsafe" => one.args(),
+            _ => vec![one],
+        });
+        inside.collect()
+    }
+
+    fn has_name_of_attribute(self, attribute: &str) -> bool {
+        // What is in an `unsafe(..)` has no full name.
+        self.is_named(attribute) || self.is_in_unsafe() && self.is_setting(attribute)
+    }
+
+    /// Whether this is the `doc = ".."` or `serde(..)` inside of another attribute.
+    fn is_setting(self, name: &str) -> bool {
+        match self.kind() {
+            Kind::Named { .. } => self.name() == name,
+            _ => self.written_name() == name,
+        }
+    }
+
+    /// What is in the brackets of an attribute, or after its `=`.
+    fn args_of_attribute(self) -> Vec<Code<'a>> {
+        match *self.kind() {
+            Kind::Named { value, .. } => vec![self.at(value)],
+            _ => self.args(),
+        }
+    }
+
+    fn is_in_unsafe(self) -> bool {
+        let is_unsafe = |around: Code| around.written_name() == "unsafe";
+        self.parent().is_some_and(is_unsafe)
     }
 
     /// The `serde(..)` in `#[cfg_attr(test, serde(..))]`.
@@ -256,7 +323,7 @@ impl<'a> Code<'a> {
         };
         // The first one is the condition.
         let inner = args.into_iter().skip(1);
-        inner.filter(move |inner| inner.written_name() == attribute)
+        inner.filter(move |inner| inner.is_setting(attribute))
     }
 
     /// Whether this has an attribute such as `#[deprecated]` or `#[deprecated(note = "..")]`. It also
@@ -274,9 +341,10 @@ impl<'a> Code<'a> {
     /// ```
     pub fn has_attribute(self, attribute: &str) -> bool {
         let is_it = |one: &Code| {
-            one.is_named(attribute) || one.settings_of_cfg_attr(attribute).next().is_some()
+            one.has_name_of_attribute(attribute)
+                || one.settings_of_cfg_attr(attribute).next().is_some()
         };
-        self.attributes().iter().any(is_it)
+        self.each_attribute().iter().any(is_it)
     }
 
     /// The value of one setting, such as the text in `#[serde(rename = "id")]` for `serde` and

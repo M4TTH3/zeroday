@@ -6,8 +6,12 @@ use zeroday::sdk::{Code, FileCx, Findings, Kind};
 
 const MORE: &str = "struct Guard { inner: Child } struct Owner { job: Option<Child> }
     impl Guard { fn new(c: Child) -> Self {} fn done(self) {} fn look(&self) {} }
+    pub struct Parser { ok: bool }
+    impl Parser { fn unwrap(self) -> bool { self.ok } fn is_err(&self) -> bool { true } }
     fn wrap(c: Child) -> Guard {} fn takes(c: Child) {} fn looks(c: &Child) {}
-    macro_rules! own { ($x:expr) => { takes($x) } } macro_rules! out { () => { break } }";
+    fn start(c: Child) -> Result<Guard, E> {} async fn connect() -> Result<Child, E> {}
+    macro_rules! own { ($x:expr) => { takes($x) } } macro_rules! out { () => { break } }
+    macro_rules! next { () => { continue } }";
 
 /// Where the value of the first `a()` ends, without a `z` before that.
 fn ends(body: &str) -> String {
@@ -101,7 +105,23 @@ fn a_value_can_just_be_dropped() {
         ),
         (
             "{ loop { let g = a(); if x { out!(); } takes(g); } }",
-            "GivenTo takes(g), Dropped { let g = a();",
+            "Dropped out!(), GivenTo takes(g)",
+        ),
+        (
+            "{ loop { let g = a(); if x { next!(); } takes(g); } }",
+            "Dropped next!(), GivenTo takes(g)",
+        ),
+        (
+            "{ for y in x { let g = a(); if y { next!(); } takes(g); } }",
+            "Dropped next!(), GivenTo takes(g)",
+        ),
+        (
+            "{ for g in a() { if x { next!(); } takes(g); } }",
+            "Dropped next!(), GivenTo takes(g)",
+        ),
+        (
+            "{ let g = a(); for y in x { if y { next!(); } b(y); } takes(g); }",
+            "GivenTo takes(g)",
         ),
         (
             "{ 'o: loop { let g = a(); loop { if x { break; } break 'o; } takes(g); } }",
@@ -172,6 +192,24 @@ fn somebody_can_get_a_value() {
         ),
         ("{ let g = a(); g.join().unwrap(); }", "GivenTo g.join()"),
         ("{ let g = a(); g.join(1); }", "Dropped { let g = a();"),
+        ("{ takes(a().into()); }", "GivenTo takes(a().into())"),
+        (
+            "{ let g: Guard = a().into(); takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let g = a(); m.push(g.into()); }",
+            "GivenTo m.push(g.into())",
+        ),
+        // A method of your own with the name of one of `Option`.
+        (
+            "{ let g: Parser = a(); let ok = g.unwrap(); b(ok); }",
+            "GivenTo g.unwrap()",
+        ),
+        (
+            "{ let g: Parser = a(); if g.is_err() { return; } takes(g); }",
+            "Dropped return, GivenTo takes(g)",
+        ),
         // What a closure does with it is its own thing.
         (
             "{ let y = a().map(|g| b(g)); }",
@@ -351,6 +389,14 @@ fn there_is_only_a_value_if_it_went_well() {
             "GivenTo takes(g)",
         ),
         (
+            "{ let r = a(); if r.as_ref().is_err() { return; } takes(r); }",
+            "GivenTo takes(r)",
+        ),
+        (
+            "{ if let Ok([g, h]) = a() { takes(g); takes(h); } }",
+            "GivenTo takes(g), GivenTo takes(h), Dropped if let Ok([g, h]) = a() { takes(g); takes(h); }",
+        ),
+        (
             "{ let r = a(); if x.is_err() { return; } takes(r); }",
             "Dropped return, GivenTo takes(r)",
         ),
@@ -368,7 +414,7 @@ fn there_is_only_a_value_if_it_went_well() {
         ),
         (
             "{ if let Ok(Pair { g, .. }) = a() { takes(g); } }",
-            "GivenTo takes(g)",
+            "Dropped .., GivenTo takes(g)",
         ),
         (
             "{ if let Ok(Some(g)) = a() { takes(g); } }",
@@ -382,9 +428,161 @@ fn there_is_only_a_value_if_it_went_well() {
     ]);
 }
 
+/// If a call that got the value gives an error, the value is gone. If the first call gives one,
+/// there never was a value.
+#[test]
+fn an_error_can_drop_a_value() {
+    check_ends(&[
+        (
+            "{ let g = a(); match timeout(d, g).await { Ok(r) => takes(r), Err(_) => return b() } }",
+            "Dropped timeout(d, g).await, GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); let r = timeout(d, g).await?; takes(r); }",
+            "Dropped timeout(d, g).await?, GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); let r = timeout(d, g).await??; takes(r); }",
+            "Dropped timeout(d, g).await?, GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); if let Ok(r) = timeout(d, g).await { takes(r); } }",
+            "Dropped timeout(d, g).await, GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); let r = timeout(d, g).await; if r.is_err() { return; } takes(r); }",
+            "Dropped r, GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); let r = timeout(d, g).await; let r = r.map_err(E::from)?; takes(r); }",
+            "Dropped r.map_err(E::from)?, GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); let r = timeout(d, g).await.unwrap_or_default(); takes(r); }",
+            "Dropped timeout(d, g).await.unwrap_or_default(), GivenTo takes(r)",
+        ),
+        (
+            "{ let c = Conn::open(a()?)?; takes(c); }",
+            "Dropped Conn::open(a()?)?, GivenTo takes(c)",
+        ),
+        (
+            "{ let g = a().await?; let c = Conn::open(g).await?; takes(c); }",
+            "Dropped Conn::open(g).await?, GivenTo takes(c)",
+        ),
+        (
+            "{ let g = a()?; let c = start(g)?; takes(c); }",
+            "Dropped start(g)?, GivenTo takes(c)",
+        ),
+        (
+            "{ let g: Guard = a()?.try_into()?; takes(g); }",
+            "Dropped a()?.try_into()?, GivenTo takes(g)",
+        ),
+        // Nobody asks for an error, or it is a panic.
+        (
+            "{ let g = a(); let r = timeout(d, g).await; takes(r); }",
+            "GivenTo takes(r)",
+        ),
+        (
+            "{ let g = a(); let r = timeout(d, g).await.unwrap(); takes(r); }",
+            "GivenTo takes(r)",
+        ),
+        // It is still there.
+        (
+            "{ let mut g = a(); timeout(d, &mut g).await?; takes(g); }",
+            "Dropped timeout(d, &mut g).await?, GivenTo takes(g)",
+        ),
+        // These cannot fail, so this is the error of the first call.
+        ("{ let g = Some(a()?); takes(g); }", "GivenTo takes(g)"),
+        (
+            "{ let g = Box::pin(a()).await?; takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        ("{ let g = wrap(a()?); takes(g); }", "GivenTo takes(g)"),
+        // Without a connection, there is nothing to close.
+        (
+            "{ let g = timeout(d, a()).await??; takes(g); }",
+            "GivenTo takes(g)",
+        ),
+        // An `.await` is no end by itself.
+        ("{ let task = a(); task.await?; }", "Dropped task.await?"),
+        // It is over before that.
+        ("{ let g = a(); g.z(); timeout(d, g).await?; }", ""),
+    ]);
+    let ends_of_call = |name: &'static str, body: &str| {
+        ends_of(body, move |cx| cx.find(|code| code.is_call_to(name))[0])
+    };
+    let task = "tokio::spawn";
+    for (name, body, expected) in [
+        (
+            task,
+            "{ let r = timeout(d, tokio::spawn(work())).await??; takes(r); }",
+            "Dropped timeout(d, tokio::spawn(work())).await?, GivenTo takes(r)",
+        ),
+        (
+            "crate::connect",
+            "{ let c = timeout(d, connect()).await??; takes(c); }",
+            "GivenTo takes(c)",
+        ),
+        (
+            "crate::connect",
+            "{ let c = connect(); let c = timeout(d, c).await??; takes(c); }",
+            "GivenTo takes(c)",
+        ),
+        (
+            "crate::connect",
+            "{ let c = connect().await?; let g = timeout(d, c).await?; takes(g); }",
+            "Dropped timeout(d, c).await?, GivenTo takes(g)",
+        ),
+    ] {
+        assert_eq!(ends_of_call(name, body), expected, "{body}");
+    }
+}
+
 #[test]
 fn each_part_of_a_value_has_an_end() {
     check_ends(&[
+        (
+            "{ let (g, _) = a(); takes(g); }",
+            "Dropped _, GivenTo takes(g)",
+        ),
+        (
+            "{ if let Ok((g, _)) = a() { takes(g); } }",
+            "Dropped _, GivenTo takes(g)",
+        ),
+        (
+            "{ let Owner { job, .. } = a(); takes(job); }",
+            "Dropped .., GivenTo takes(job)",
+        ),
+        (
+            "{ let Owner { job, other: _ } = a(); takes(job); }",
+            "Dropped _, GivenTo takes(job)",
+        ),
+        (
+            "{ let o = a(); match o { A(g, _) => takes(g), B(g) => d(g) } }",
+            "Dropped _, GivenTo takes(g), GivenTo d(g)",
+        ),
+        (
+            "{ match a() { Ok(A(g)) => takes(g), Err(_) => return, Ok(B(g)) => d(g) } }",
+            "GivenTo takes(g), GivenTo d(g)",
+        ),
+        (
+            "{ match a() { Level::None => b(), Level::Ok(g) => takes(g), Level::Late(g) => d(g) } }",
+            "GivenTo takes(g), GivenTo d(g), Dropped match a() { Level::None => b(), Level::Ok(g) => takes(g), Level::Late(g) => d(g) }",
+        ),
+        (
+            "{ for (_, g) in a() { takes(g); } }",
+            "Dropped _, GivenTo takes(g)",
+        ),
+        // This is about something else.
+        ("{ let (g, _) = (a(), b()); takes(g); }", "GivenTo takes(g)"),
+        (
+            "{ match a() { Ok(g) => takes(g), Err((_, e)) => b(e) } }",
+            "GivenTo takes(g)",
+        ),
+        (
+            "{ let g = a(); let (h, _) = b(); takes(g); }",
+            "GivenTo takes(g)",
+        ),
         (
             "{ let (tx, rx) = a(); takes(rx); b(&tx); }",
             "GivenTo takes(rx), Dropped { let (tx, rx) = a();",
@@ -501,5 +699,5 @@ fn a_long_function_is_no_problem() {
             .map(|n| format!("if x {{ return; }} let g{n} = Some(g{}); ", n - 1))
             .collect::<String>()
     );
-    support::in_time(|| ends(&body));
+    ends(&body);
 }

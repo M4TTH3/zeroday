@@ -159,7 +159,7 @@ fn by_use(code: Code<'_>, at_least: usize) -> (usize, Option<bool>) {
     let good = at_least.max(asked.good).max(asked.bool_in.unwrap_or(0));
     let has_bool = match asked.bool_in {
         Some(inside) if inside == good => Some(true),
-        _ if asked.others_in.contains(&good) || only_asks_if_good(code) => Some(false),
+        _ if asked.others_in.contains(&good) || only_asks_if_good(code, good.max(1)) => Some(false),
         _ => None,
     };
     (good, has_bool)

@@ -1,4 +1,6 @@
-use zeroday_ast::ExitKind;
+use std::collections::HashSet;
+
+use zeroday_ast::{ExitKind, NodeId};
 
 use crate::{Code, Kind};
 
@@ -33,8 +35,8 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     ///
-    /// There can be several, for each branch of the constructor. It goes through variables without
-    /// `mut`, `Ok(..)`, `Some(..)`, `Box::new(..)`, `Arc::new(..)`, `?` and `..base`. It is empty if
+    /// There can be several, for each branch of the constructor and for each `#[cfg(..)]`. It goes
+    /// through variables without `mut`, `Ok(..)`, `Some(..)`, `Box::new(..)`, `Arc::new(..)`, `?` and `..base`. It is empty if
     /// it does not know all of them, as for a `..Default::default()` from a derive, a constructor
     /// that changes the struct before it returns it, and one of a library. For a struct with
     /// numbers, the name is `0` or `1`.
@@ -49,11 +51,11 @@ impl<'a> Code<'a> {
                 found.dedup();
                 return found;
             };
-            match made.step(field) {
-                Some(Step::Value(value)) => found.push(value),
-                Some(Step::Go(next)) => todo.extend(next.into_iter().rev()),
-                None => break,
-            }
+            let Some(step) = made.step(field) else {
+                break;
+            };
+            found.extend(step.values);
+            todo.extend(step.next.into_iter().rev());
         }
         Vec::new()
     }
@@ -62,17 +64,73 @@ impl<'a> Code<'a> {
     /// we cannot follow.
     fn given_values(self) -> Option<Vec<Code<'a>>> {
         let mut found = Vec::new();
+        let mut known = HashSet::new();
         for exit in self.exits_without(|_| false) {
             let value = match (exit.kind, exit.code.kind()) {
                 (ExitKind::Panic | ExitKind::Error, _) => continue,
                 (ExitKind::Return, Kind::Return { value }) => exit.code.at((*value)?),
                 _ => exit.code,
             };
-            if value.is_for_good() != Some(false) {
-                found.push(value);
+            let others = match exit.kind {
+                ExitKind::End => value.ends_of_other_builds(),
+                _ => Vec::new(),
+            };
+            for value in others.into_iter().chain([value]) {
+                if value.is_for_good() != Some(false) && known.insert(value) {
+                    found.push(value);
+                }
             }
         }
         (!found.is_empty()).then_some(found)
+    }
+
+    /// If this is a last value of the function, those in the same place for other systems, as the `a`
+    /// for the `b` in `{ #[cfg(unix)] { a } #[cfg(windows)] { b } }`.
+    fn ends_of_other_builds(self) -> Vec<Code<'a>> {
+        let mut found = Vec::new();
+        let mut last = self;
+        for around in self.around() {
+            match *around.kind() {
+                Kind::Function { .. } | Kind::Closure { .. } => break,
+                Kind::Block { value, .. } if value == Some(last.place.node) => {
+                    let ends = around.ends_of_block().into_iter();
+                    found.extend(ends.filter(|end| *end != last));
+                }
+                _ => {}
+            }
+            last = around;
+        }
+        found
+    }
+
+    /// The last value of a block, and before it the ones for other systems.
+    fn ends_of_block(self) -> Vec<Code<'a>> {
+        let Kind::Block {
+            ref body,
+            value: Some(last),
+            ..
+        } = *self.kind()
+        else {
+            return Vec::new();
+        };
+        let tree = &self.source().tree;
+        let mut ends = Vec::new();
+        if tree.is_conditional(last) {
+            // Without a `;`, only these can be a value.
+            let has_value = |&node: &NodeId| match tree.kind(node) {
+                Kind::Block { value, .. } => value.is_some(),
+                Kind::If { otherwise, .. } => otherwise.is_some(),
+                Kind::Match { .. } => true,
+                _ => false,
+            };
+            let others = body
+                .iter()
+                .copied()
+                .filter(|&node| tree.is_conditional(node));
+            ends.extend(others.filter(has_value));
+        }
+        ends.push(last);
+        ends.into_iter().map(|node| self.at(node)).collect()
     }
 
     /// The `x` in `Ok(x)`, `Box::new(x)`, `x?` and `&x`.
@@ -106,27 +164,53 @@ fn module_of(name: &str) -> &'static str {
     }
 }
 
-enum Step<'a> {
-    Value(Code<'a>),
-    /// All of these have the field.
-    Go(Vec<Made<'a>>),
+#[derive(Default)]
+struct Step<'a> {
+    /// What the field gets.
+    values: Vec<Code<'a>>,
+    /// All of these have the field too.
+    next: Vec<Made<'a>>,
+}
+
+impl<'a> Step<'a> {
+    fn go(next: Vec<Made<'a>>) -> Self {
+        Step {
+            next,
+            ..Step::default()
+        }
+    }
 }
 
 impl<'a> Made<'a> {
     fn step(self, field: &str) -> Option<Step<'a>> {
         let code = self.code.without_boxes();
-        let same = |next: Code<'a>, calls| Step::Go(vec![Made { code: next, calls }]);
+        let same = |next: Code<'a>, calls| Step::go(vec![Made { code: next, calls }]);
         Some(match *code.kind() {
+            // A way that gives an error makes no struct.
+            _ if code.is_for_good() == Some(false) => Step::default(),
             Kind::New {
                 ref fields, base, ..
             } => {
-                let fields = fields.iter().map(|&field| code.at(field).name_and_value());
-                let mut fields = fields.filter(|(name, _)| *name == field);
-                match fields.next() {
-                    Some((_, value)) => Step::Value(self.outside(value)),
-                    None => same(code.at(base?), self.calls),
+                let tree = &code.source().tree;
+                let mut values = Vec::new();
+                // With `#[cfg(..)]`, there can be several with this name.
+                let mut has_always = false;
+                for &node in fields {
+                    let (name, value) = code.at(node).name_and_value();
+                    if name == field {
+                        values.push(self.outside(value));
+                        has_always |= !tree.is_conditional(node);
+                    }
                 }
+                let next = match base {
+                    Some(base) if !has_always => same(code.at(base), self.calls).next,
+                    None if values.is_empty() => return None,
+                    _ => Vec::new(),
+                };
+                Step { values, next }
             }
+            // Who knows what somebody wrote into it before.
+            Kind::Path { .. } if code.is_mutable_reference() => return None,
             Kind::Path { .. } => match self.given(code) {
                 Some((given, calls)) => same(given, calls),
                 None => same(code.only_value()?, self.calls),
@@ -143,13 +227,20 @@ impl<'a> Made<'a> {
             }
             Kind::Block {
                 label: None,
-                value: Some(value),
+                value: Some(_),
                 ..
-            } => same(code.at(value), self.calls),
+            } => {
+                let ends = code.ends_of_block().into_iter();
+                let ends: Vec<_> = ends.map(|end| end.place.node).collect();
+                self.each(code, &ends)
+            }
             // `Pair(1, 2)`
             Kind::Call { .. } if code.makes_numbered_struct() => {
                 let value = code.arg(field.parse().ok()?)?;
-                Step::Value(self.outside(value))
+                Step {
+                    values: vec![self.outside(value)],
+                    ..Step::default()
+                }
             }
             Kind::Call { .. } | Kind::MethodCall { .. } => {
                 let functions = code.sure_targets();
@@ -170,20 +261,20 @@ impl<'a> Made<'a> {
                         next.push(Made { code: value, calls });
                     }
                 }
-                Step::Go(next)
+                Step::go(next)
             }
             // A branch with a `return` gives nothing here.
-            _ if code.always_leaves() => Step::Go(Vec::new()),
+            _ if code.always_leaves() => Step::default(),
             _ => return None,
         })
     }
 
-    fn each(self, code: Code<'a>, nodes: &[zeroday_ast::NodeId]) -> Step<'a> {
+    fn each(self, code: Code<'a>, nodes: &[NodeId]) -> Step<'a> {
         let next = nodes.iter().map(|&node| Made {
             code: code.at(node),
             calls: self.calls.clone(),
         });
-        Step::Go(next.collect())
+        Step::go(next.collect())
     }
 
     /// If some code is an input of the function that it is in, what the call gives for that.
@@ -217,6 +308,10 @@ impl<'a> Made<'a> {
         let mut found = value;
         for _ in 0..MAX_STEPS {
             let code = at.code.unwrapped();
+            // What the function wrote into it is only known in there.
+            if code.is_mutable_reference() {
+                break;
+            }
             if let Some((given, calls)) = at.given(code) {
                 found = given;
                 at = Made { code: given, calls };

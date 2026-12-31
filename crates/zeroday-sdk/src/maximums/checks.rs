@@ -388,7 +388,10 @@ fn limited_by<'a>(question: Code<'a>, is: bool, helpers: &CheckHelpers<'a>) -> V
                 "is_err" | "is_none" => !is,
                 _ => false,
             };
-            if let Some(value) = question.receiver().filter(|_| is_good) {
+            if let Some(value) = question
+                .receiver()
+                .filter(|_| is_good && !question.is_own_method())
+            {
                 found.extend(helpers.limited_after(value, Outcome::Good));
             }
             found

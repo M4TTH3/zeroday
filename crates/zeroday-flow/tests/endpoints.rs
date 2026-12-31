@@ -879,6 +879,67 @@ fn own_methods_that_add_a_route() {
     );
 }
 
+/// A closure that runs the function is what answers. The docs say so.
+#[test]
+fn own_functions_with_a_closure() {
+    axum(&[(
+        r#"let app = Router::new().route("/a", read(load)); }
+        fn read<H>(run: H) -> MethodRouter { get(move |r| run(r)) } fn b() {"#,
+        &["GET /a move |r| run(r) !"],
+    )]);
+}
+
+/// The same for a name that no library has.
+#[test]
+fn own_methods_with_any_name() {
+    let has = |body: &str, app: &str, wanted: &[&str]| {
+        let code = format!(
+            "let app = Router::new(){app}; }}
+            trait Open {{ fn open<H>(self, path: &str, run: H) -> Self; }}
+            impl Open for Router {{ fn open<H>(self, path: &str, run: H) -> Self {{ {body} }} }} fn b() {{"
+        );
+        axum(&[(&code, wanted)]);
+    };
+    let plain = "self.route(path, get(run))";
+    let two = r#".open("/a", load).open("/b", save)"#;
+    has(plain, two, &["GET /a load !", "GET /b save !"]);
+    has(
+        plain,
+        r#".nest("/v1", Router::new().open("/a", load))"#,
+        &["GET /v1/a load !"],
+    );
+    has(
+        "self.route(path, get(run).layer(auth))",
+        two,
+        &["GET /a load [auth] !", "GET /b save [auth] !"],
+    );
+    has(
+        plain,
+        r#"; let app = app.open("/a", load); let app = app.route("/b", get(save))"#,
+        &["GET /a load !", "GET /b save !"],
+    );
+    has(
+        plain,
+        r#"; } fn f(r: Router) { axum::serve(l, r.open("/a", load));"#,
+        &["GET /a load"],
+    );
+    // A file is no router, so nobody calls this one.
+    let nobody = &["GET {?} run? !"];
+    has(
+        plain,
+        r#"; let f = lib::File::new(); f.open("/a", load)"#,
+        nobody,
+    );
+    has(
+        plain,
+        r#"; } fn f(f: lib::File) { f.open("/a", load);"#,
+        nobody,
+    );
+    // This can be a router or not, so the function is not known.
+    has(plain, r#"; other.open("/a", load)"#, &["GET /a run? !"]);
+    has("self", two, &[]);
+}
+
 /// The router can also be an own type.
 #[test]
 fn own_routers() {
@@ -1058,6 +1119,28 @@ fn own_functions_around_a_verb() {
         );
         axum(&[(&code, wanted)]);
     }
+}
+
+/// Without the type, nobody knows which `close` this is, and only one of them asks for a login.
+#[test]
+fn own_methods_of_two_types_with_a_router() {
+    let code = |own: &str| {
+        format!(
+            "async fn load() {{}} fn same<T>(x: T) -> T {{ x }}
+            struct Two {{ router: Router }}
+            impl Two {{ fn close(self) -> Router {{ self.router.layer(auth) }} }}
+            struct One {{ router: Router }} impl One {{ {own} }}
+            async fn main() {{
+                let one = same(One {{ router: Router::new().route(\"/a\", get(load)) }});
+                axum::serve(listener, one.close()).await.unwrap(); }}"
+        )
+    };
+    let found = |own: &str| found(&[("src/main.rs", &code(own))]);
+    assert_eq!(
+        found("fn close(self) -> Router { self.router }"),
+        ["GET /a load !"]
+    );
+    assert_eq!(found(""), ["GET /a load [auth]"]);
 }
 
 /// The project has its own types around the routers, and remembers more in there.

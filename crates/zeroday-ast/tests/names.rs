@@ -1737,6 +1737,11 @@ fn a_derived_default_has_a_type() {
             "u8",
         ),
         (
+            "macro_rules! make { ($t:ident) => { impl $t { fn default() -> u8 { 1 } } } } make!(Page);
+            fn f() { Page::default(); }",
+            "u8",
+        ),
+        (
             "impl Page { #[cfg(a)] fn default() -> u8 { 1 } #[cfg(b)] fn default() -> Self { x() } }
             fn f() { Page::default(); }",
             "unknown",
@@ -1744,13 +1749,11 @@ fn a_derived_default_has_a_type() {
     ] {
         assert_eq!(type_in_package(&format!("{page} {code}")), expected, "{code}");
     }
-    // It could be from a trait or a macro.
+    // It could be from a trait.
     for page in [
         "pub struct Page { name: String }",
         "#[derive(Clone)] #[doc = \"Default\"] pub struct Page { name: String }",
         "trait Make { fn default() -> u8 { 1 } } struct Page; impl Make for Page {}",
-        "macro_rules! make { ($t:ident) => { impl $t { fn default() -> u8 { 1 } } } }
-         struct Page; make!(Page);",
         "#[cfg(a)] #[derive(Default)] struct Page(u8); #[cfg(b)] #[derive(Default)] struct Page(u16);",
     ] {
         let code = format!("{page} fn f() {{ Page::default(); }}");

@@ -342,7 +342,10 @@ fn the_error_of_a_result_has_a_type() {
                 "names.iter().map(|name| name.trim()).map(str::to_owned).next()",
                 "Option<String>",
             ),
-            ("names.iter().map(serde_json::to_string)", "-"),
+            (
+                "names.iter().map(serde_json::to_string)",
+                "Iterator<Result<String, serde_json::Error>>",
+            ),
             ("ids.iter().map(unknown)", "-"),
         ],
     );

@@ -514,6 +514,9 @@ fn requests_with_any_body() {
         &with(
             "fn post(&self, to: S) { let r = http::Request::post(to).body(\"a\")?; self.send(r) }",
         ),
+        &with(
+            "fn copy(&self, to: S) { let (parts, _) = http::Request::get(to).body(())?.into_parts(); self.send(http::Request::from_parts(parts, \"a\")) }",
+        ),
     ]);
     all_are_found(&[
         &with(""),
@@ -522,6 +525,15 @@ fn requests_with_any_body() {
         &with(&format!(
             "{made} fn pass(&self, c: C) {{ self.send(c.accept()?) }}"
         )),
+        // A proxy.
+        &with(
+            "fn start(self) { service_fn(move |r| { let (parts, body) = r.into_parts(); self.send(http::Request::from_parts(parts, Body::wrap(body))) }) }",
+        ),
+        &with("fn pass(&self, c: C) { self.send(http::Request::try_from(c.recv())?) }"),
+        &with("fn pass(&self, c: C) { self.send(Request::parse(c.recv())?) }"),
+        &with(
+            "async fn pass(&self, c: C) { let r = http::Request::read(&mut c.stream).await?; self.send(r) }",
+        ),
         "async fn check<B>(r: http::Request<B>, next: Next<B>) -> Response { sqlx::query(r.uri().path()); next.run(r).await }",
     ]);
 }
@@ -534,12 +546,50 @@ fn headers_that_a_function_fills_in() {
         sign,
         &sign.replace("&mut", "&'a mut"),
         "impl Key { pub fn sign(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
+        "fn sign<T>(r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); }",
+        "impl Key { fn sign<B>(&self, r: &mut http::Request<B>) { sqlx::query(r.headers()); } }",
     ]);
     all_are_found(&[
         &format!("{sign} async fn list(mut h: http::HeaderMap) {{ sign(&mut h); }}"),
         &format!("{sign} fn main() {{ server.before_each(sign); }}"),
         &sign.replace("&mut", "&"),
         "impl Filter for Key { fn before(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
+        "impl Filter for Key { fn before<T>(&self, r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); } }",
+        "fn check(r: tonic::Request<()>) { sqlx::query(r.metadata()); }",
+        "fn sign<T>(r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); }
+         impl Greeter for App { async fn hello(&self, mut r: tonic::Request<Hello>) { sign(&mut r); } }",
+    ]);
+}
+
+/// Headers of a visitor are there too, if nobody wrote down where they are from.
+#[test]
+fn headers_that_a_function_gets_from_a_visitor() {
+    let sign = "fn sign(h: &mut http::HeaderMap) { sqlx::query(h.remove(\"a\")); }";
+    let with = |code: &str| format!("{sign} {code}");
+    all_are_found(&[
+        &with("fn start() { service_fn(move |mut r| { sign(r.headers_mut()); send(r) }); }"),
+        &with(
+            "async fn start(c: C) { while let Some(r) = c.accept().await { let (mut r, _) = r?; sign(r.headers_mut()); } }",
+        ),
+        &with("async fn start(l: L) { let mut r = l.recv().await?; sign(&mut r.headers); }"),
+        "fn check(r: &mut http::Request<Bytes>) { sqlx::query(r.uri().path()); }
+         async fn start(l: L) { let mut r = l.accept().await?; check(&mut r); }",
+        "fn check<T>(r: &mut tonic::Request<T>) { sqlx::query(r.metadata()); }
+         fn start(s: S) { s.intercept(|mut r| check(&mut r)); }",
+        // Somebody can keep it, and call it later.
+        &with("fn start(all: &mut Vec<F>) { all.push(sign); }"),
+        &with("fn start(s: &mut S) { s.before = Some(sign); }"),
+        &with("fn start(s: &mut S) { s.before(Box::new(sign)); }"),
+        &with("fn start(s: &mut S) { s.hook = Hook { before: sign }; }"),
+        "trait Filter { fn before(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
+        "#[export_module] mod hooks { fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
+        "#[pyfunction] fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
+    ]);
+    none_are_found(&[
+        &with("fn ask() { let mut h = HeaderMap::new(); sign(&mut h); }"),
+        &with("fn ask() { let mut all = load(); all.iter_mut().for_each(sign); }"),
+        &with("fn ask(c: C) { c.get(url).map(|mut r| sign(r.headers_mut())); }"),
+        "#[inline] #[must_use] fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }",
     ]);
 }
 
@@ -680,6 +730,43 @@ fn a_router_with_many_routes() {
     none_are_found(&[&code]);
 }
 
+/// The same for salvo, where a router takes its handlers itself.
+#[test]
+fn answers_do_not_get_into_a_router_of_salvo() {
+    let code = |uses: &str, router: &str| {
+        format!(
+            "use {uses}; #[handler] async fn load(req: &mut Request) -> String {{ req.path() }}
+            fn app() {{ let r = {router}; sqlx::query(&r.x()); }}"
+        )
+    };
+    none_are_found(&[
+        &code("salvo::prelude::*", "Router::new().post(load)"),
+        &code(
+            "salvo::prelude::*",
+            "Router::with_path(\"a\").post(load).goal(load)",
+        ),
+        &code(
+            "salvo::prelude::*",
+            "Router::new().push(Router::with_path(\"a\").post(load))",
+        ),
+        &code(
+            "salvo::{Request, Router, handler}",
+            "Router::new().post(load)",
+        ),
+        &code(
+            "salvo::{Request, handler, routing::Router}",
+            "Router::new().post(load)",
+        ),
+    ]);
+    all_are_found(&[
+        &code("own::prelude::*", "Router::new().post(load)"),
+        &code(
+            "salvo::{Request, handler}; use own::Router",
+            "Router::new().post(load)",
+        ),
+    ]);
+}
+
 /// Not only `get(load)` takes the code that answers.
 #[test]
 fn handlers_for_all_other_addresses() {
@@ -752,6 +839,8 @@ fn handlers_that_a_function_passes_on() {
             "impl Api { fn read<H>(&self, run: H) -> MethodRouter { get(run) } }",
             "api.read(load)",
         ),
+        // Nobody runs it.
+        ("fn read<H>(run: H) -> String { x() }", "read(load)"),
         (
             "macro_rules! verb { ($name:ident) => { fn $name<H>(run: H) -> MethodRouter { axum::routing::$name(run) } } } verb!(put);",
             "put(load)",
@@ -771,6 +860,26 @@ fn handlers_that_a_function_passes_on() {
         ),
         (
             "fn read<F>(run: F) -> String { lib::now(run) }",
+            "read(load)",
+        ),
+        // The router gets the answer, and not the function.
+        (
+            "fn read<F>(run: F) -> String { get(run.answer()) }",
+            "read(load)",
+        ),
+        // One of the two runs it.
+        (
+            "#[cfg(unix)] fn read<F>(run: F) -> String { get(run) }
+             #[cfg(windows)] fn read<F: Fn() -> String>(run: F) -> String { run() }",
+            "read(load)",
+        ),
+        // Nobody can read this one, so it can do anything.
+        (
+            "fn read<F>(run: F) -> String { lib::go!(run => now) }",
+            "read(load)",
+        ),
+        (
+            "fn read<F>(run: F) -> String { macro_rules! go { () => { run() } } go!() }",
             "read(load)",
         ),
         (

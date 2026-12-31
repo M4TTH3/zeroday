@@ -1,3 +1,4 @@
+use axum::http::StatusCode;
 use sqlx::PgPool;
 
 use crate::auth::User;
@@ -59,6 +60,42 @@ impl Shop {
         }
         tx.commit().await?; // expect: commit-needs-a-note
         Ok(true)
+    }
+
+    /// Gives an order to somebody else, and answers with how that went.
+    pub async fn give_away(&self, id: i64, to: i64) -> StatusCode {
+        let Ok(tx) = self.pool.begin().await else { // expect: transaction-needs-an-end
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        let Ok(1) = change_customer(&tx, id, to).await else {
+            return StatusCode::NOT_FOUND;
+        };
+        if note_change(&tx, id).await.is_err() {
+            return StatusCode::CONFLICT;
+        }
+        match tx.commit().await {
+            Ok(()) => StatusCode::OK,
+            Err(_) => StatusCode::CONFLICT,
+        }
+    }
+
+    /// The same, but each way says how it ends.
+    pub async fn take_back(&self, id: i64, to: i64) -> StatusCode {
+        let Ok(tx) = self.pool.begin().await else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        if !matches!(change_customer(&tx, id, to).await, Ok(1)) {
+            let _ = tx.rollback().await;
+            return StatusCode::NOT_FOUND;
+        }
+        if note_change(&tx, id).await.is_err() {
+            let _ = tx.rollback().await;
+            return StatusCode::CONFLICT;
+        }
+        match tx.commit().await {
+            Ok(()) => StatusCode::OK,
+            Err(_) => StatusCode::CONFLICT,
+        }
     }
 
     pub async fn rename(&self, id: i64, name: &str) -> anyhow::Result<()> {

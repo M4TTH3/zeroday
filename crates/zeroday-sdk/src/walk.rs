@@ -23,6 +23,7 @@ type Ask<'a, 's> = Box<dyn Fn(Code<'a>) -> bool + 's>;
 /// | `x?` | The `from` that makes the error of the function |
 /// | `x.to_string()`, `format!("{x}")`, `info!("{x:?}")` | The `fmt` of `Display` or `Debug` |
 /// | `for x in list` | `into_iter` and `next` |
+/// | `task.await`, `spawn(task)`, `join!(task)` | The `poll` of an own `impl Future`, and `into_future` |
 /// | `Page::default()` with a `#[derive(Default)]` | The own `default` of each field |
 ///
 /// It does not know when a value ends, so it never goes to a `drop`, and it does not go to the
@@ -60,7 +61,7 @@ impl<'a, 's> Walk<'a, 's> {
 
     /// How sure each call on the way has to be. Without this it is [`Certainty::OneOfFew`]. With
     /// [`Certainty::SameName`], it also follows an `x.save()` to each `save` if nobody wrote down
-    /// what `x` is.
+    /// what `x` is, and a `String::from(x)` to the `from` of an own `impl From<Id> for String`.
     pub fn at_least(mut self, least: Certainty) -> Self {
         self.least = least;
         self

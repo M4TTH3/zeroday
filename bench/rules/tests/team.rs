@@ -68,6 +68,21 @@ fn ask_before_delete() {
     ] {
         tries("ask-before-delete", "", &[(1, &shop(body))]);
     }
+    // It is gone, whatever the visitor gets to see.
+    let handler = |body: &str| {
+        format!(
+            "{start} pub fn a(user: User, id: u64) -> axum::http::StatusCode {{
+                if ask(&user).is_err() {{ return StatusCode::FORBIDDEN; }}
+                if store::delete(id).is_err() {{ return StatusCode::NOT_FOUND; }} {body} StatusCode::CONFLICT }}
+            use axum::http::StatusCode;"
+        )
+    };
+    tries("ask-before-delete", "", &[(1, &handler(""))]);
+    tries(
+        "ask-before-delete",
+        "",
+        &[(0, &handler("audit::write(\"a\");"))],
+    );
 }
 
 #[test]

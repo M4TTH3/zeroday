@@ -36,8 +36,10 @@ impl Plugin for AskBeforeDelete {
             if !delete.is_allowed_by("crate::auth::may_delete") {
                 out.report(delete, "ask auth::may_delete before this");
             }
-            for exit in delete.exits_without(|code| code.always_calls("crate::audit::write")) {
-                if exit.ends_well() {
+            let is_noted = |code: Code| code.always_calls("crate::audit::write");
+            for exit in delete.if_it_says(true).exits_without(is_noted) {
+                // A handler can delete something and then still refuse.
+                if !exit.is_error() {
                     out.report(
                         exit.code,
                         "call audit::write, because this deleted something",

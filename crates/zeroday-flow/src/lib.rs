@@ -43,6 +43,7 @@ mod foreign;
 mod functions;
 mod graph;
 mod handlers;
+mod lent;
 mod letters;
 mod library;
 mod marks;

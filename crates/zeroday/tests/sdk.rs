@@ -432,7 +432,9 @@ fn targets(code: &str) -> Vec<String> {
             assert!(function.possible_callers().contains(&call));
             out.report(function, format!("{how:?}"));
         }
+        // One without a body is in a trait, and `tests/traits.rs` is about those.
         let others = cx.functions().into_iter();
+        let others = others.filter(|other| other.body().is_some());
         let mut others = others.filter(|other| !call.possible_targets().contains(other));
         assert!(others.all(|other| call.goes_to(other).is_none()));
     });

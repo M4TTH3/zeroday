@@ -693,7 +693,9 @@ fn calls_an_input(body: &str) -> bool {
         let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
         let after = after.trim_start();
         let word_before = body[..dollar].split_whitespace().next_back();
+        // `fn $name()` makes a function, and calls none.
         !matches!(name, "" | "crate")
+            && word_before != Some("fn")
             && (after.starts_with('(') || after.starts_with("!(") || after.starts_with("::"))
             || word_before == Some("impl") && after.starts_with("for ")
     })
@@ -702,6 +704,8 @@ fn calls_an_input(body: &str) -> bool {
 /// In a `macro_rules`, `let $x = 1` is only fine for us as `let _x = 1`, and
 /// `$( run($x); )*` as `run(_x);`. Every letter keeps its place. `None` if there is nothing
 /// like that.
+///
+/// The `$vis` in `$vis fn load()` is no name, so that one is left out.
 fn names_for_inputs(body: &str) -> Option<String> {
     let is_input = |rest: &str| {
         rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -709,8 +713,12 @@ fn names_for_inputs(body: &str) -> Option<String> {
     };
     let mut names = body.as_bytes().to_vec();
     for (dollar, _) in body.match_indices('$') {
-        if is_input(&body[dollar + 1..]) {
+        let rest = &body[dollar + 1..];
+        if is_input(rest) {
             names[dollar] = b'_';
+            if let Some(length) = visibility(rest) {
+                names[dollar..=dollar + length].fill(b' ');
+            }
         }
     }
     for (open, close, end) in repeated(body) {
@@ -723,6 +731,41 @@ fn names_for_inputs(body: &str) -> Option<String> {
         }
     }
     String::from_utf8(names).ok().filter(|new| new != body)
+}
+
+/// How long the name of an input is that can only stand for a `pub`, as in `$vis fn load()` and
+/// `$vis $field: u8`. `rest` is the code after its `$`.
+fn visibility(rest: &str) -> Option<usize> {
+    let word = |text: &str| {
+        let is_other = |c: char| !c.is_alphanumeric() && c != '_';
+        text.find(is_other).unwrap_or(text.len())
+    };
+    let length = word(rest);
+    let after = &rest[length..];
+    let next = after.trim_start();
+    if next.len() == after.len() {
+        return None;
+    }
+    let is_item = matches!(
+        &next[..word(next)],
+        "async"
+            | "const"
+            | "enum"
+            | "extern"
+            | "fn"
+            | "mod"
+            | "static"
+            | "struct"
+            | "trait"
+            | "type"
+            | "union"
+            | "unsafe"
+            | "use"
+    );
+    let name = next.strip_prefix('$').unwrap_or(next);
+    let after_name = name[word(name)..].trim_start();
+    let is_field = word(name) > 0 && after_name.starts_with(':') && !after_name.starts_with("::");
+    (is_item || is_field).then_some(length)
 }
 
 /// In a `macro_rules`, `$x` can be the brackets with everything in them, as in `Event $x` for

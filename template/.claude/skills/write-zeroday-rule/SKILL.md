@@ -49,6 +49,7 @@ To ask about a piece of code:
 | What it derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.has_attribute("deprecated")`, `code.attribute_args("serde")`, `code.attribute_value("serde", "rename")`, `code.docs()`, `code.comments()`, or `code.comments_above()` without those beside it |
 | Whether it is there on Windows, or with a feature, or is test code | `code.is_built(on_windows)`, or a closure of your own for a feature. `code.is_test()` |
 | Its package, with what the `Cargo.toml` says | `code.package()` with `name()`, `folder()`, `features()` and `dependencies()`, or `cx.packages()` for all of them |
+| Whether two pieces of code are ever in one build, so not one for Windows and one for Linux | `one.is_built_with(other)` |
 | A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
 | Every text that it can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{?}` for what nobody can know. A rule can compare with `UNKNOWN` |
@@ -74,12 +75,13 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 | Whether a function or call always does something | `code.always_calls("crate::audit")`, or `cx.always(..).done_by(code)` for more than a name |
 | What a function can end up calling | `function.reaches("sqlx::query")`, or `route_to` for the way there |
 | Which functions a call goes to | `call.possible_targets()`, `call.sure_targets()`, `call.goes_to(function)` |
+| The method in the trait, for one in an `impl` of your own trait | `method.in_trait()`, which often has the docs |
 | Who calls a function, and what they give it | `function.possible_callers()` or `sure_callers`, then `call.args_for(function)` |
 | Who gets to a function that code can call without its name, such as the `from` in `x.into()` and `x?` | `function.possible_callers()`, or `cx.walk().down_to(\|code\| code.goes_to(function).is_some())`. Questions by name do not find these, such as `reaches`, `always_calls` and `cx.calls("crate::Id::from")` |
 | The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..).shortest_from(function)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
 | Which arms of a `match` can take a variant | `one_match.arms_for("crate::Error::Io")`. `arms_for_others()` has the ones that also take a new variant, such as `_` |
 | What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
-| What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it. Keep only `exit.ends_well()` to leave out errors and answers such as `StatusCode::NOT_FOUND` |
+| What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it. Leave out the ones with `exit.is_error()`. For what only has to happen if a visitor got what they wanted, keep only `exit.ends_well()`, which also leaves out answers such as `StatusCode::NOT_FOUND`. Never use that one for a `commit`, a lock or a log of what was done, because those also count if a handler refuses |
 | What is known about a value where somebody uses it, such as `<= MAX` after `if MAX < count { return; }` | `count.comparisons()`, with the value always on the left. `least()`, `most()` and `allows(0)` read the numbers. It forgets what a change makes wrong. It does not look into a function such as `check(count)?`, but `cx.maximums()` does |
 | Whether two pieces of code name the same variable or field | `a.is_same_variable(b)`. Do not compare the text, because two variables can have one name |
 | Whether a no of a check ends the function, or what still runs after it | `check.if_it_says(false).exits_without(\|_\| false)`, or `code_after(..)` there. It knows `?`, `!`, guards, `let ok = check()` and more. If `is_known()` is `false`, it gives all ways |

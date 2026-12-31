@@ -1,6 +1,6 @@
 //! When the answer of a check is a yes.
 
-use zeroday_ast::gives;
+use zeroday_ast::Gives;
 
 use super::Wanted;
 use super::goal::Says;
@@ -101,8 +101,8 @@ fn can_fail(ty: &Type) -> Option<usize> {
 /// Whether what a check says is what somebody wants.
 pub(super) fn says_enough(check: Code, says: Says, wanted: Wanted) -> bool {
     let is_no_error = wanted == Wanted::NoError;
-    let is_enough =
-        || says.is == Some(true) || says.is_good() && (is_no_error || only_asks_if_good(check));
+    let is_good = || says.is_good() && (is_no_error || only_asks_if_good(check, says.good));
+    let is_enough = || says.is == Some(true) || is_good();
     let Some(ty) = check.type_of() else {
         return is_enough();
     };
@@ -115,11 +115,15 @@ pub(super) fn says_enough(check: Code, says: Says, wanted: Wanted) -> bool {
     if is_no_error {
         return match can_fail(ty) {
             Some(good) => says.good >= good,
+            // This type has no error. So whatever was asked, it was not that.
+            None if ty.is_known() => says.is == Some(true),
             None => is_enough(),
         };
     }
     match Yes::of(check, ty) {
         Yes::Is(yes) => says.good == yes.good && says.is == yes.is,
+        // A struct is never an `Ok`.
+        Yes::AtLeast(yes) if !yes.is_good() && ty.is_known() => false,
         Yes::AtLeast(yes) => says.good >= yes.good && is_enough(),
         Yes::Unclear => false,
     }
@@ -127,17 +131,30 @@ pub(super) fn says_enough(check: Code, says: Says, wanted: Wanted) -> bool {
 
 /// Whether the code only asks if a check went well, and does not look at what it gave, as in
 /// `check(user)?;` and `check(user).is_err()`. That could be a `false`.
-pub(crate) fn only_asks_if_good(check: Code) -> bool {
+///
+/// We know that there are `good` times an `Ok(..)` around the value. After as many `?`, all that comes
+/// next looks at what the check gave, such as the `then` in `check(user)?.then(..)`.
+pub(crate) fn only_asks_if_good(check: Code, good: usize) -> bool {
     let mut at = check;
+    let mut opened = 0;
     for around in check.around() {
-        let skips = |pattern| skips_what_is_inside(around.at(pattern));
+        let is_open = opened >= good;
+        let skips = |pattern| match is_open {
+            true => matches!(around.at(pattern).text(), "_" | "()"),
+            false => skips_what_is_inside(around.at(pattern)),
+        };
         match *around.kind() {
-            Kind::Await { .. } | Kind::OrReturn { .. } => {}
+            Kind::Await { .. } => {}
+            Kind::OrReturn { .. } => opened += 1,
             Kind::MethodCall { receiver, .. } if receiver == at.place.node => {
-                match around.name() {
-                    "is_ok" | "is_err" | "is_some" | "is_none" => return true,
+                match (around.name(), around.gives()) {
+                    // Only a `Result` or an `Option` has these, so it was no `bool`.
+                    (_, Some(Gives::Inside | Gives::InsideOr)) => opened += 1,
+                    (_, Some(Gives::OtherError)) => {}
+                    _ if is_open || around.is_own_method() => return false,
+                    ("is_ok" | "is_err" | "is_some" | "is_none", _) => return true,
                     // What the closure in `map_err(|error| ..)` gets is the error.
-                    name if name == "and" || gives(name).is_some() => {}
+                    ("and", _) | (_, Some(_)) => {}
                     _ if around.args().into_iter().all(is_closure_without_input) => {}
                     _ => return false,
                 }
@@ -153,7 +170,7 @@ pub(crate) fn only_asks_if_good(check: Code) -> bool {
                 });
             }
             // `check(user) == Ok(())`
-            Kind::Binary { left, right, .. } => {
+            Kind::Binary { left, right, .. } if !is_open => {
                 let mut sides = [left, right].map(|side| around.at(side)).into_iter();
                 let is_nothing = |side: Code| {
                     let args = side.args();

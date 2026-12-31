@@ -200,8 +200,30 @@ impl<'a> RouterWalk<'a> {
     pub fn calls_of(&mut self, function: Place) -> Vec<Place> {
         let (project, all) = (self.project, self.callers_of(function, false));
         let targets = |at: Place| project.calls().named_targets(project, at);
-        let sure = all.iter().filter(|&&at| targets(at).contains(&function));
-        sure.copied().collect()
+        let mut sure = all.to_vec();
+        sure.retain(|&at| targets(at).contains(&function) || self.adds_with(at, function));
+        sure
+    }
+
+    /// Whether this is something like `app.open("/a", load)`, where `open` is a method that the
+    /// project adds to the router of a library.
+    fn adds_with(&mut self, call: Place, function: Place) -> bool {
+        let tree = &self.project.file(call.file).tree;
+        let Kind::MethodCall { receiver, .. } = *tree.kind(call.node) else {
+            return false;
+        };
+        if added_method(self.project, call) != Some(function) {
+            return false;
+        }
+        // A `file.open("/a", load)` has nothing to do with it.
+        let names = self.project.full_names(call);
+        let mut types = names.iter().filter_map(|name| name.rsplit_once("::"));
+        let on = Place {
+            node: receiver,
+            ..call
+        };
+        types.any(|(ty, name)| self.project.calls().is_added_to(name, ty))
+            || self.chains.read(self.project, &mut self.lists, on).part == RouterPart::Router
     }
 
     /// Follows everything that was added, and gives the arrows from each spot.

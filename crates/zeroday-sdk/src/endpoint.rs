@@ -36,6 +36,9 @@ impl<'a> Endpoint<'a> {
 
     /// The function or closure that answers. Empty if we do not know it, for example because it
     /// is from a library. There can be several, such as one for each `#[cfg]`.
+    ///
+    /// If a function of yours makes the route with `get(move |r| async move { run(r).await })`,
+    /// this is that closure, and not what `run` is.
     pub fn handlers(self) -> Vec<Code<'a>> {
         self.all(&self.found.code)
     }

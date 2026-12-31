@@ -18,7 +18,8 @@ impl Calls {
         for ways in implicit.calls {
             found.add(self.of_places(project, &ways));
         }
-        found.is_unsure |= implicit.is_unsure;
+        found.limit(implicit.certainty);
+        self.keep_together(project, at, &mut found);
         found
     }
 

@@ -163,6 +163,10 @@ impl<'a> Code<'a> {
     /// There can be several after an import such as `use sqlx::*`. Empty for a
     /// variable, and for `x.method()` if the type of `x` is not known. A field has the name
     /// `my_app::User::email`, as in `user.email`, `User { email: text }` and the definition.
+    /// The first one of `struct Token(String)` is `my_app::Token::0`, and one in a variant has a
+    /// name such as `my_app::Failed::Text::reason`.
+    ///
+    /// A `$name` in an own `macro_rules` has all names that the calls of the macro give it.
     ///
     /// Your own names start with the package, or with `my_app` in a test. Do not compare
     /// them with a text such as `crate::db::save`. [`Code::is_named`] knows both.
@@ -188,7 +192,16 @@ impl<'a> Code<'a> {
             .calls()
             .sure_targets(project, self.place)
             .into_iter();
-        places.map(|place| Code { place, ..self }).collect()
+        let mut found: Vec<Code> = places.map(|place| Code { place, ..self }).collect();
+        // If no type of the project has the trait, only the method in there is left.
+        if found.is_empty()
+            && let Some(targets) = self.all_targets().filter(Targets::is_sure)
+        {
+            let places = targets.functions.into_iter();
+            found = places.map(|place| Code { place, ..self }).collect();
+            found.retain(|function| function.body().is_none());
+        }
+        found
     }
 
     /// Every function of the project that a call can go to. Use it if a rule must not miss
@@ -196,7 +209,8 @@ impl<'a> Code<'a> {
     ///
     /// For `store.save()` with a `store: &dyn Store`, `impl Store` or `S: Store`, that is the
     /// `save` of each type with this trait. If nobody wrote down what `store` is, it is every
-    /// `save` that can be used there. [`Code::goes_to`] says which of these it is.
+    /// `save` that can be used there. [`Code::goes_to`] says which of these it is. If the project
+    /// has no `save` with a body, it is the one in the trait.
     ///
     /// ```
     /// use zeroday_sdk::Code;
@@ -219,6 +233,11 @@ impl<'a> Code<'a> {
     /// it goes somewhere else. Also `None` for an `x.save()` where nobody wrote down what `x` is
     /// if more than 16 types have a `save`, and then `problems` in the manifest says so.
     ///
+    /// The function can also be one without a body, such as the `save` in `trait Store`. Every call
+    /// through the trait surely goes there, also if [`Code::possible_targets`] only has the `save`
+    /// of each type. A `file.save()` with a `file: File` goes to the one of `File`, and
+    /// [`Code::in_trait`] leads from there to the trait.
+    ///
     /// ```
     /// use zeroday_sdk::{Certainty, Code};
     ///
@@ -229,6 +248,11 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn goes_to(self, function: Code<'a>) -> Option<Certainty> {
+        if function.body().is_none()
+            && let Some((declared, certainty)) = self.declarations()
+        {
+            return declared.contains(&function.place).then_some(certainty);
+        }
         let targets = self.all_targets()?;
         targets
             .functions
@@ -241,15 +265,15 @@ impl<'a> Code<'a> {
     /// do not know them all, or can only go by the name of a method.
     pub(crate) fn possible_bodies(self) -> Option<Vec<Code<'a>>> {
         let targets = self.all_targets()?;
-        let is_guess = targets.certainty == Certainty::SameName && !targets.functions.is_empty();
+        let functions = targets.functions.into_iter();
+        let mut functions: Vec<Code> = functions.map(|place| Code { place, ..self }).collect();
+        functions.retain(|function| function.body().is_some());
+        let is_guess = targets.certainty == Certainty::SameName && !functions.is_empty();
         if targets.is_cut || is_guess {
             return None;
         }
-        let functions = targets.functions.into_iter();
-        let mut functions: Vec<Code> = functions.map(|place| Code { place, ..self }).collect();
         let is_in_test = self.is_test();
-        functions
-            .retain(|function| function.body().is_some() && (is_in_test || !function.is_test()));
+        functions.retain(|function| is_in_test || !function.is_test());
         Some(functions)
     }
 
@@ -285,11 +309,49 @@ impl<'a> Code<'a> {
         if let Kind::Function { .. } = self.kind() {
             return None;
         }
-        let targets = project.calls().targets_of_call(project, self.place);
+        let mut targets = project.calls().targets_of_call(project, self.place);
         if targets.is_cut {
             self.run.note_missed(&[self.name().to_owned()]);
+        } else if targets.functions.is_empty()
+            && let Some((declared, certainty)) = self.declarations()
+        {
+            targets.functions = declared;
+            targets.certainty = certainty;
         }
         Some(targets)
+    }
+
+    /// The functions in a trait, and others without a body, that a call names. `None` if this is
+    /// no call, or if it names none.
+    pub(crate) fn declarations(self) -> Option<(Vec<Place>, Certainty)> {
+        let is_call = matches!(
+            self.kind(),
+            Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Path { .. }
+        );
+        let project = self.project();
+        let all = || project.calls().declarations(project, self.place);
+        is_call.then(all).filter(|(found, _)| !found.is_empty())
+    }
+
+    /// The same method in the trait, for one in an `impl` of a trait of yours. That is often the
+    /// one with the docs and the attributes. It works for a constant in there too.
+    /// `None` if the trait is from a library, and for anything that is in no such `impl`.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Whether somebody wrote down what a method is for, there or in the trait.
+    /// fn has_docs(method: Code) -> bool {
+    ///     let all = [Some(method), method.in_trait()];
+    ///     all.into_iter().flatten().any(|method| !method.docs().is_empty())
+    /// }
+    /// ```
+    ///
+    /// The other way around, [`ProjectCx::impls_of`](crate::ProjectCx::impls_of) gives each `impl`
+    /// of a trait.
+    pub fn in_trait(self) -> Option<Code<'a>> {
+        let place = self.project().in_trait(self.place)?;
+        Some(Code { place, ..self })
     }
 
     /// What it is. A match on this gives numbers for the parts, which

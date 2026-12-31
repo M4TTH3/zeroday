@@ -1,6 +1,6 @@
 //! Whether two pieces of code stand for the same value.
 
-use zeroday_ast::{Gives, Literal, gives};
+use zeroday_ast::{Gives, Literal};
 
 use crate::{Code, Kind};
 
@@ -47,8 +47,8 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     ///
-    /// It knows numbers, texts, variants, structs, tuples and arrays, and `&`, `*` and `.clone()`
-    /// make no difference. A call can give something else each time, so two calls of `now()` are
+    /// It knows numbers, texts, letters, variants, structs, tuples and arrays, and `&`, `*` and
+    /// `.clone()` make no difference. What somebody can change, such as a `static mut`, is `None`. A call can give something else each time, so two calls of `now()` are
     /// `None`. Only what a constant is made with, `Duration` and `String::new()` always give the
     /// same.
     pub fn is_same_value(self, other: Code<'a>) -> Option<bool> {
@@ -81,12 +81,18 @@ impl<'a> Code<'a> {
         const MAX: usize = 50;
 
         let mut at = self;
+        let mut to_string = None;
         for _ in 0..MAX {
             let next = match *at.kind() {
                 Kind::Borrow { value, .. } => Some(at.at(value)),
                 Kind::Unary { op, value } if at.text_of(op) == "*" => Some(at.at(value)),
-                Kind::MethodCall { receiver, .. } if gives(at.name()) == Some(Gives::Same) => {
-                    at.sure_targets().is_empty().then(|| at.at(receiver))
+                // What is in a `RefCell` can be something else the next time.
+                Kind::MethodCall { .. } if at.name() == "borrow" => None,
+                Kind::MethodCall { receiver, .. } if at.gives() == Some(Gives::Same) => {
+                    if at.name() == "to_string" {
+                        to_string.get_or_insert(at);
+                    }
+                    Some(at.at(receiver))
                 }
                 Kind::Block {
                     value: Some(value),
@@ -105,7 +111,32 @@ impl<'a> Code<'a> {
                 None => break,
             }
         }
-        at
+        // `1.to_string()` is no number any more.
+        match to_string {
+            Some(call) if at.only_text().is_none() => call,
+            _ => at,
+        }
+    }
+
+    /// The number of a letter such as `'a'`, `b'/'` and `'\u{61}'`.
+    fn letter(self) -> Option<u32> {
+        let is_letter = matches!(self.kind(), Kind::Literal(Literal::Char));
+        let text = self.text().trim_start_matches('b');
+        let text = text.strip_prefix('\'')?.strip_suffix('\'')?;
+        let text = crate::texts::unescape(text);
+        let mut letters = text.chars().map(u32::from);
+        let letter = letters.next().filter(|_| is_letter)?;
+        letters.next().is_none().then_some(letter)
+    }
+
+    /// The same as [`Code::number`], and also for a `b'/'`, which is a number too.
+    fn number_or_byte(self) -> Option<u128> {
+        let byte = || self.letter().filter(|_| self.is_byte()).map(u128::from);
+        self.number().or_else(byte)
+    }
+
+    fn is_byte(self) -> bool {
+        self.text().starts_with("b'")
     }
 
     /// Not for the `a` in `let Some(a) = b`, which is only a part of the `b`.
@@ -193,7 +224,7 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
         true => Compared::Same,
         false => Compared::Different,
     };
-    if let (Some(a), Some(b)) = (a.number(), b.number()) {
+    if let (Some(a), Some(b)) = (a.number_or_byte(), b.number_or_byte()) {
         return known(a == b);
     }
     if let (Some(a), Some(b)) = (a.duration(), b.duration()) {
@@ -223,7 +254,7 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
         (Kind::Unary { op, value }, Kind::Unary { op: o, value: v })
             if a.text_of(*op) == b.text_of(*o) =>
         {
-            all(vec![a.at(*value)], vec![b.at(*v)], true)
+            compare_signs(a.text_of(*op), a.at(*value), b.at(*v))
         }
         (Kind::Cast { value, ty }, Kind::Cast { value: v, ty: t })
             if a.at(*ty).text() == b.at(*t).text() =>
@@ -279,6 +310,21 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>) -> Compared<'a> {
     }
 }
 
+/// For the `a` and `b` in `-a` and `-b`, or with another sign.
+fn compare_signs<'a>(sign: &str, a: Code<'a>, b: Code<'a>) -> Compared<'a> {
+    let both = |is: fn(&Kind) -> bool| [a, b].iter().all(|side| is(side.fixed().kind()));
+    let is_bool = both(|kind| matches!(kind, Kind::Literal(Literal::Bool)));
+    let is_name = both(|kind| matches!(kind, Kind::Path { .. }));
+    // What `!0` is depends on the type.
+    match sign != "!" || is_bool || is_name {
+        true => Compared::Parts {
+            pairs: vec![(a, b)],
+            is_exact: both(|kind| matches!(kind, Kind::Literal(_))),
+        },
+        false => Compared::Unknown,
+    }
+}
+
 /// For what is no whole number and no text: `true`, `'a'` and `0.5`.
 fn compare_literals<'a>(a: Code, b: Code, kind: &Literal) -> Compared<'a> {
     let is_same = match kind {
@@ -290,7 +336,10 @@ fn compare_literals<'a>(a: Code, b: Code, kind: &Literal) -> Compared<'a> {
             };
             number(a).zip(number(b)).map(|(a, b)| a == b)
         }
-        Literal::Bool | Literal::Char => Some(a.text() == b.text()),
+        Literal::Bool => Some(a.text() == b.text()),
+        // `b'a'` and `'a'` are of other types.
+        Literal::Char if a.is_byte() != b.is_byte() => None,
+        Literal::Char => a.letter().zip(b.letter()).map(|(a, b)| a == b),
         // One of them has something in it that we cannot read.
         Literal::Text => (a.text() == b.text()).then_some(true),
     };
@@ -330,6 +379,14 @@ fn compare_names<'a>(a: Code, b: Code) -> Compared<'a> {
     let is_none = |code: Code| code.name() == "None" && code.definitions().is_empty();
     if is_none(a) && is_none(b) {
         return Compared::Same;
+    }
+    // Somebody can write to a `static mut` in between.
+    let can_change = |code: Code| {
+        let is_mutable = |one: &Code| matches!(one.kind(), Kind::Global { mutable: true, .. });
+        code.definitions().iter().any(is_mutable)
+    };
+    if can_change(a) || can_change(b) {
+        return Compared::Unknown;
     }
     let is_variable = |code: Code| code.created_by().is_some();
     let is_same = match (is_variable(a), is_variable(b)) {

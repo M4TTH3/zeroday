@@ -1,6 +1,6 @@
 //! What belongs to some code: its fields, inputs, value and body, and what its names stand for.
 
-use zeroday_ast::{Kind, NodeId, Place, Span, VariableId};
+use zeroday_ast::{Certainty, Kind, NodeId, Place, Span, VariableId};
 
 use crate::Code;
 use crate::maximums::changes_of;
@@ -138,25 +138,41 @@ impl<'a> Code<'a> {
     }
 
     /// Whether a pattern is for a good answer such as `Ok(x)`, or for a bad one such as `Err(x)`.
+    /// A `Reply::Err` counts too, but a `Level::None` is no error.
     pub(crate) fn is_for_good(self) -> Option<bool> {
-        let name = match *self.kind() {
+        match self.variant().name() {
+            "Ok" => Some(true),
+            "Err" => Some(false),
+            "Some" if self.is_of_usual_enum() => Some(true),
+            "None" if self.is_of_usual_enum() => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether an `Ok(x)` or `None` is the one of a `Result` or an `Option`. An enum of your own can
+    /// have more than a good and a bad answer.
+    pub(crate) fn is_of_usual_enum(self) -> bool {
+        !zeroday_ast::is_of_other_enum(self.source(), self.variant().place.node)
+    }
+
+    /// The `Ok` in `Ok(x)`.
+    fn variant(self) -> Code<'a> {
+        match *self.kind() {
             Kind::Pattern {
                 path: Some(path), ..
-            } => self.at(path).name(),
-            _ => self.name(),
-        };
-        match name {
-            "Ok" | "Some" => Some(true),
-            "Err" | "None" => Some(false),
-            _ => None,
+            }
+            | Kind::Call { callee: path, .. } => self.at(path),
+            _ => self,
         }
     }
 
     /// What the name in this code stands for in this project, such as the struct for a type, the
     /// variant for `State::Open`, or the function for a call. For a macro such as `fail!(x)`, that is
-    /// its `macro_rules`. For a function that such a macro makes, it is the one in there. There can
-    /// be several, for example one for each system. Empty for a library, and for code without a
-    /// name.
+    /// its `macro_rules`. For a function that such a macro makes, it is the one in there. For
+    /// `store.save()` with a `store: &dyn Store`, it is the `save` in the trait. There can
+    /// be several, for example one for each system, but only what can be
+    /// [in one build](Code::is_built_with) with this code. Empty for a library, and for code
+    /// without a name.
     ///
     /// [`ProjectCx::definitions_of`](crate::ProjectCx::definitions_of) does this for a name that
     /// you know, and [`ProjectCx::definitions_of_type`](crate::ProjectCx::definitions_of_type)
@@ -184,7 +200,15 @@ impl<'a> Code<'a> {
             Kind::Call { .. } | Kind::New { .. } => {
                 self.at(self.source().tree.name_node(self.place.node))
             }
-            Kind::MethodCall { .. } => return self.sure_targets(),
+            Kind::MethodCall { .. } => {
+                let mut found = self.sure_targets();
+                if let Some((declared, Certainty::Sure)) =
+                    self.declarations().filter(|_| found.is_empty())
+                {
+                    found.extend(declared.into_iter().map(|place| Code { place, ..self }));
+                }
+                return found;
+            }
             _ => return Vec::new(),
         };
         let mut found: Vec<Place> = Vec::new();
@@ -197,8 +221,10 @@ impl<'a> Code<'a> {
         }
         found.sort_unstable();
         found.dedup();
-        let found = found.into_iter();
-        found.map(|place| Code { place, ..self }).collect()
+        let found = found.into_iter().map(|place| Code { place, ..self });
+        found
+            .filter(|code| project.can_mean(self.place, code.place))
+            .collect()
     }
 
     /// All code that says how to use a definition, from top to bottom. For a function, that is

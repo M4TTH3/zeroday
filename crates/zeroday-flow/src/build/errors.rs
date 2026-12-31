@@ -41,7 +41,8 @@ impl Builder<'_> {
 
     /// What is in the `Ok`. For `depth`, see [`Builder::result_type`].
     pub(super) fn data_in(&self, code: NodeId, depth: usize, value: Value) -> Value {
-        if !self.follows_errors() {
+        // In `Some(load())?`, the error is still in what comes out.
+        if !self.follows_errors() || depth == 0 && self.is_option(code) {
             return value;
         }
         // In `timeout(time, load()).await??`, only the second `?` is about the error of `load`.
@@ -141,6 +142,13 @@ impl Builder<'_> {
             && names
                 .iter()
                 .all(|name| is_it(name) && !self.project.is_own(name))
+    }
+
+    /// What `Err` gives if another function calls it, as in `text.map_or(Ok(1), Err)`.
+    pub(super) fn new_error(&mut self, node: NodeId, error: Value) -> Value {
+        let made = self.new_value();
+        self.set(node, made, Vec::new());
+        self.with_error(node, Value::In(made, node, Path::WHOLE), error)
     }
 
     /// Adds the error to a value that is already there.
@@ -254,8 +262,8 @@ impl Builder<'_> {
         }
     }
 
-    /// What a method can give to the closure in one argument. Only `map_or_else` has one for the
-    /// error and one for the data.
+    /// What a method can give to the closure in one argument. `map_or_else` has one for the error
+    /// and one for the data.
     pub(super) fn given_to<'g>(
         &mut self,
         open: &OpenCall,
@@ -265,6 +273,11 @@ impl Builder<'_> {
         let (Some(&receiver), Some(&first)) = (open.receiver(), given.first()) else {
             return Cow::Borrowed(given);
         };
+        // The `a` in `map_or(a, |x| ..)` is for when there is no `x`. For a function of your own,
+        // its body says what the closure gets.
+        if number == 2 && self.name_of(open.node) == Some("map_or") {
+            return Cow::Owned(vec![first]);
+        }
         if self.of_result(open.node, receiver, &open.args[1..]) != Some(OfResult::Both) {
             return Cow::Borrowed(given);
         }

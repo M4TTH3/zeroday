@@ -10,12 +10,12 @@
 //! counts as a function without inputs, and each use of it as a call.
 
 mod around;
+mod declared;
 mod having;
 mod implicit;
 mod inputs;
 mod leads;
 mod macros;
-mod made;
 mod operators;
 mod same_name;
 
@@ -34,7 +34,6 @@ use crate::{Kind, NodeId, Tree, std_methods};
 use having::{Asked, Having};
 use macros::Macros;
 pub(crate) use macros::has_one_rule;
-use made::Made;
 use same_name::{Homes, Methods, Others, Question, SameName, count};
 
 pub use leads::{Leads, Walk};
@@ -54,6 +53,10 @@ struct Call {
 /// How many functions one call can go to. Real calls have a few at most.
 pub const MAX_TARGETS: usize = 16;
 
+/// How many functions with one name each call looks at. Somebody can write thousands, and call each
+/// of them.
+pub(crate) const MAX_COMPARED: usize = 200;
+
 /// In place of the name of a type.
 const ANY: &str = "";
 
@@ -63,6 +66,9 @@ struct Found {
     functions: Vec<usize>,
     /// Whether we could not tell which one it is.
     is_unsure: bool,
+    /// Whether it most likely goes to none of them, as a `String::from(x)` does if nobody wrote
+    /// down what `x` is. Then it is unsure too.
+    is_guess: bool,
     /// Whether there are more.
     is_cut: bool,
 }
@@ -76,7 +82,16 @@ impl Found {
         }
     }
 
+    /// Adds others that it can go to. A guess says nothing next to one that is none.
     fn add(&mut self, other: Found) {
+        if other.is_empty() || other.is_guess && !self.is_guess && !self.is_empty() {
+            self.is_cut |= other.is_cut;
+            return;
+        }
+        if self.is_guess && !other.is_guess {
+            *self = Found::default();
+        }
+        self.is_guess = other.is_guess;
         self.functions.extend(other.functions);
         self.functions.sort_unstable();
         self.functions.dedup();
@@ -90,11 +105,17 @@ impl Found {
     }
 
     fn certainty(&self) -> Certainty {
-        match (self.is_empty(), self.is_unsure) {
-            (true, _) => Certainty::SameName,
-            (false, true) => Certainty::OneOfFew,
-            (false, false) => Certainty::Sure,
+        match () {
+            _ if self.is_empty() || self.is_guess => Certainty::SameName,
+            _ if self.is_unsure => Certainty::OneOfFew,
+            _ => Certainty::Sure,
         }
+    }
+
+    /// Says that it is no surer than this.
+    fn limit(&mut self, certainty: Certainty) {
+        self.is_unsure |= certainty < Certainty::Sure;
+        self.is_guess |= certainty == Certainty::SameName;
     }
 }
 
@@ -102,7 +123,8 @@ impl Found {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Certainty {
     /// Nobody wrote down what `x` is in `x.save()`, and the function is a `save` that can be
-    /// used there. So many of these are wrong.
+    /// used there. So many of these are wrong. It is the same for `String::from(x)` and the
+    /// `from` of an own `impl From<Id> for String`.
     SameName,
     /// To this function or to a few others, such as the `save` of each type with the trait
     /// `Store` if `x` is a `&dyn Store`.
@@ -374,11 +396,12 @@ pub struct Calls {
     /// All functions and methods by their name.
     by_name: HashMap<String, Vec<Place>>,
     /// The names of those that a trait has without code.
-    declared: HashSet<String>,
+    declared: HashMap<String, Vec<Place>>,
+    /// The names of all functions in traits, also with a body. One that a macro names is a `$`.
+    in_traits: HashSet<String>,
     /// For each function, every call that can go to it.
     callers: OnceLock<Vec<Vec<Caller>>>,
     macros: OnceLock<Macros>,
-    made: Made,
     /// Which types a type parameter can be.
     having: Having,
     /// The names in calls that can go to too many functions.
@@ -431,7 +454,7 @@ impl Calls {
 
     /// Whether a trait of the project has a method with this name, but no code for it.
     pub fn is_declared(&self, method: &str) -> bool {
-        self.declared.contains(method)
+        self.declared.contains_key(method)
     }
 
     /// Every function and method of the project that has code and this last name.
@@ -442,9 +465,8 @@ impl Calls {
     pub(crate) fn of(project: &Project) -> Self {
         let mut calls = Calls::default();
         let methods = calls.read_definitions(project);
-        calls.made = Made::of(project);
         calls.having = Having::of(project);
-        for (name, functions) in calls.made.given_names() {
+        for (name, functions) in project.made().given_names() {
             let is_own = |place| {
                 let number = calls.numbers.get(place);
                 number.is_some_and(|number| calls.own.contains(number))
@@ -527,11 +549,19 @@ impl Calls {
             }
             for &node in file.names.definitions() {
                 let place = Place { file: id, node };
+                if let Kind::Function { name, .. } = file.tree.kind(node)
+                    && project.is_in_a_trait(place)
+                {
+                    let name = file.tree.text(*name);
+                    let name = if name.starts_with('$') { "$" } else { name };
+                    calls.in_traits.insert(name.to_owned());
+                }
                 if let Kind::Function {
                     body: None, name, ..
                 } = file.tree.kind(node)
                 {
-                    calls.declared.insert(file.tree.text(*name).to_owned());
+                    let same = calls.declared.entry(file.tree.text(*name).to_owned());
+                    same.or_default().push(place);
                 }
                 if let Kind::Global { value: Some(_), .. } = file.tree.kind(node) {
                     calls.add_function(place, true);
@@ -681,9 +711,26 @@ impl Calls {
         all
     }
 
-    /// The functions a call can go to. What another program knows never replaces what is
-    /// written, because it only sees the code for one computer.
+    /// The functions a call can go to in the builds that have the call.
     fn targets(&self, project: &Project, call: Place, names: &[String]) -> Found {
+        let mut found = self.in_any_build(project, call, names);
+        self.keep_together(project, call, &mut found);
+        found
+    }
+
+    /// Leaves out what is never there together with the call, such as a `make` for Windows in
+    /// code for Linux.
+    fn keep_together(&self, project: &Project, call: Place, found: &mut Found) {
+        let is_there = |&number: &usize| {
+            let function = self.functions[number].place;
+            project.can_mean(call, function)
+        };
+        found.functions.retain(is_there);
+    }
+
+    /// The same without a look at the builds. What another program knows never replaces what is
+    /// written, because it only sees the code for one computer.
+    fn in_any_build(&self, project: &Project, call: Place, names: &[String]) -> Found {
         if let Some(found) = self.of_operator(project, call) {
             return found;
         }
@@ -692,8 +739,9 @@ impl Calls {
             for &known in project.known_method(call).unwrap_or_default() {
                 let known = self.of_known(project, call, known);
                 known.into_iter().for_each(|function| {
-                    found.is_unsure |= !found.is_empty();
+                    let has_others = !found.is_empty() && !found.is_guess;
                     found.add(function);
+                    found.is_unsure |= has_others;
                 });
             }
         }
@@ -732,7 +780,7 @@ impl Calls {
 
     /// The functions that a call can go to if a macro makes them.
     fn of_macro(&self, project: &Project, call: Place, names: &[String]) -> Found {
-        let made = self.made.find(project, call, names);
+        let made = project.made().find(project, call, names);
         let mut found = self.of_places(project, &made.places);
         found.is_unsure |= made.is_unsure;
         found
@@ -832,13 +880,53 @@ impl Calls {
         let fits: Vec<Fit> = found.functions.iter().map(|&number| fit(number)).collect();
         // An `impl Page<Ready>` has nothing for a `Page<Draft>`, also if there is no other one.
         let can_fit = !fits.contains(&Fit::No);
-        if fits.iter().all(|&fit| fit == Fit::Yes) || can_fit && self.is_only_one(project, name) {
+        if !fits.iter().all(|&fit| fit == Fit::Yes) && !(can_fit && self.is_only_one(project, name))
+        {
+            let mut each = fits.iter();
+            found.functions.retain(|_| each.next() != Some(&Fit::No));
+            found.is_unsure |= fits.contains(&Fit::Maybe);
+        }
+        self.by_input(project, call, name, found)
+    }
+
+    /// Those of the functions that take what a call gives, such as one of many `from`.
+    fn by_input(&self, project: &Project, call: Place, name: &str, mut found: Found) -> Found {
+        let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
+        // The ones for a trait are those of many types.
+        if found.is_empty() || project.is_trait(owner) {
             return found;
         }
-        let mut each = fits.iter();
-        found.functions.retain(|_| each.next() != Some(&Fit::No));
-        found.is_unsure |= fits.contains(&Fit::Maybe);
+        if found.is_cut {
+            return self.out_of_many(project, call, name).unwrap_or(found);
+        }
+        let places = found.functions.iter();
+        let places: Vec<Place> = places.map(|&number| self.functions[number].place).collect();
+        let chosen = project.chosen(call, &places);
+        let mut each = places.iter();
         found
+            .functions
+            .retain(|_| each.next().is_some_and(|place| chosen.ways.contains(place)));
+        found.is_unsure &= chosen.ways.len() == places.len();
+        found.limit(chosen.certainty);
+        found
+    }
+
+    /// The same if there are too many to keep all of them. A type can have a hundred `from`, and
+    /// what the call gives still fits only one.
+    fn out_of_many(&self, project: &Project, call: Place, name: &str) -> Option<Found> {
+        let all = project.defined(name);
+        if all.len() > MAX_COMPARED {
+            return None;
+        }
+        let mut all = pick(project, all, Whose::Itself).into_owned();
+        all.retain(|&function| project.can_mean(call, function));
+        let chosen = project.chosen(call, &all);
+        let is_enough = !chosen.ways.is_empty() && chosen.ways.len() <= MAX_TARGETS;
+        is_enough.then(|| {
+            let mut found = self.of_places(project, &chosen.ways);
+            found.limit(chosen.certainty);
+            found
+        })
     }
 
     /// Whether a type of the project has only one method with this name. Then a call can go to
@@ -907,7 +995,8 @@ impl Calls {
             let mut of_traits =
                 of_traits.map(|name| self.with_name(project, &full, Whose::Trait(name)));
             let of_trait = of_traits.find(|found| !found.is_empty());
-            of_trait.unwrap_or_else(|| self.named(project, &full, None))
+            let found = of_trait.unwrap_or_else(|| self.named(project, &full, None));
+            self.by_input(project, call, &full, found)
         });
         found.find(|found| !found.is_empty()).unwrap_or_default()
     }
@@ -1013,7 +1102,7 @@ impl Calls {
             all.add(Found {
                 functions: unnamed,
                 is_unsure: true,
-                is_cut: false,
+                ..Found::default()
             });
         }
         all
@@ -1056,6 +1145,7 @@ impl Calls {
         Found {
             functions: numbers.copied().collect(),
             is_unsure: is_cut || owners.any(|other| Some(other) != first),
+            is_guess: false,
             is_cut,
         }
     }
@@ -1126,7 +1216,11 @@ impl Calls {
         can_guess: impl Fn() -> Guess,
     ) -> Cow<'c, [usize]> {
         let same = call.same_name.filter(|_| call.found.is_empty());
-        let Some(same) = same.map(|same| &self.same_name[same]) else {
+        let same = match call.found.is_guess {
+            true => Some(&call.found.functions),
+            false => same.map(|same| &self.same_name[same]),
+        };
+        let Some(same) = same else {
             return Cow::Borrowed(&call.found.functions);
         };
         match can_guess() {
@@ -1266,13 +1360,13 @@ impl Calls {
                         same_name: None,
                         is_too_common: false,
                     },
-                    || Guess::Nothing,
+                    || Guess::Any,
                 )
             }
         };
         // The name of a method can say less than the types, as for `x.into()`.
         if let Some(implicit) = implicit.filter(|_| known.is_some()) {
-            let implicit = self.all_targets(implicit, || Guess::Nothing);
+            let implicit = self.all_targets(implicit, || Guess::Any);
             if targets.functions.is_empty() || implicit.is_sure() {
                 targets = implicit;
             } else {
@@ -1338,7 +1432,8 @@ impl Calls {
             let tree = &project.file(from.place.file).tree;
             for call in &from.calls {
                 let node = call.node;
-                let places = call.found.functions.iter();
+                let functions = self.functions_of(call, || Guess::Nothing);
+                let places = functions.iter();
                 let places = places.map(|&to| self.functions[to].place);
                 for to in places.filter(|&to| to != from.place) {
                     if let Kind::Path { .. } = tree.kind(node) {
@@ -1442,10 +1537,7 @@ fn others(project: &Project, call: Place, names: &[String]) -> Others {
 
 /// The functions among those with the same full name that a call means.
 fn pick<'p>(project: &Project, places: &'p [Place], whose: Whose) -> Cow<'p, [Place]> {
-    /// More than that is not looked at again for each call.
-    const MAX: usize = 200;
-
-    if places.len() < 2 && matches!(whose, Whose::Itself) || places.len() > MAX {
+    if places.len() < 2 && matches!(whose, Whose::Itself) || places.len() > MAX_COMPARED {
         return Cow::Borrowed(places);
     }
     // The trait of the `impl` that it is in, or `None` for a function that is in no `impl`.

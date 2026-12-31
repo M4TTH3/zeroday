@@ -36,6 +36,9 @@ pub struct Notes {
     pub common_names: BTreeSet<String>,
     /// Names that too many functions have to find every call of them.
     pub missed_calls: BTreeSet<String>,
+    /// Own macros that make functions or types, if the rule asked for those and a call of the
+    /// macro does not say which name they get.
+    pub unclear_macros: BTreeSet<String>,
     /// Whether there were too many routes to keep all of them.
     pub is_cut: bool,
     /// How many ways between two places it did not get, because there are thousands.
@@ -101,6 +104,15 @@ impl<'a> RuleRun<'a> {
     pub(crate) fn note_missed(&self, names: &[String]) {
         if !names.is_empty() {
             self.note(|notes| notes.missed_calls.extend(names.iter().cloned()));
+        }
+    }
+
+    /// Notes that a rule asked for functions or types, and can miss some from macros.
+    pub(crate) fn note_unclear_macros(&self) {
+        let mut names = self.sources.project().unclear_macros().peekable();
+        if names.peek().is_some() {
+            let names = names.map(|name| format!("{name}!"));
+            self.note(|notes| notes.unclear_macros.extend(names));
         }
     }
 

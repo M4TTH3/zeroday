@@ -1844,6 +1844,7 @@ impl<'a> CallOutput<'a> {
         };
         let mut result = match does {
             InMap::Keys => part(map, key),
+            InMap::Pair => part(map, Path::WHOLE),
             InMap::Puts | InMap::Values | InMap::Entry => part(map, value),
         };
         if does == InMap::Entry {

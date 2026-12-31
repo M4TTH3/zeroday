@@ -826,6 +826,21 @@ fn a_check_in_a_helper_counts() {
     ] {
         assert_eq!(is_checked("", body), expected, "{body}");
     }
+    // After an answer that refuses, the code goes on. After an `Err`, it does not.
+    let refuse = |result: &str, no: &str, ok: &str| {
+        format!(
+            "use axum::http::StatusCode;
+            fn refuse(x: X) -> {result} {{ if x.old {{ return {no}; }} check(x).unwrap(); {ok} }}"
+        )
+    };
+    let plain = refuse("StatusCode", "StatusCode::FORBIDDEN", "StatusCode::OK");
+    assert!(!is_checked(&plain, "let y = refuse(x); log(y);"));
+    let error = refuse(
+        "Result<(), StatusCode>",
+        "Err(StatusCode::FORBIDDEN)",
+        "Ok(())",
+    );
+    assert!(is_checked(&error, "refuse(x)?;"));
     let has = "trait Has { fn has(&self); } struct A; struct B;
         impl Has for A { fn has(&self) { check(self).unwrap(); } }";
     let with_b = |body: &str| format!("{has} impl Has for B {{ fn has(&self) {{ {body} }} }}");
@@ -1111,7 +1126,9 @@ fn a_block_can_end_the_function_too() {
 #[test]
 fn everything_that_can_leave_some_code() {
     let own = "macro_rules! out { () => { break } } macro_rules! stop { () => { return } }
-        macro_rules! plain { () => { b() } }";
+        macro_rules! plain { () => { b() } } macro_rules! next { () => { continue } }
+        macro_rules! skip { ($e:expr) => { match $e { Ok(x) => x, Err(e) => { warn(e); continue; } } } }
+        macro_rules! either { () => { if c() { continue } else { break } } }";
     // What can leave the first loop or block after `a();`.
     for (code, expected) in [
         ("loop { b(); }", ""),
@@ -1150,6 +1167,9 @@ fn everything_that_can_leave_some_code() {
         ("loop { if y { out!(); } }", "Break out!()"),
         ("loop { if y { stop!(); } }", "Return stop!()"),
         ("loop { loop { if y { out!(); } } }", ""),
+        ("loop { let z = skip!(y.next()); b(z); }", ""),
+        ("loop { if y { next!(); } b(); }", ""),
+        ("loop { if y { either!(); } b(); }", "Break either!()"),
         // Each of these is one way out.
         (
             "loop { if y { return match z { 1 => b(), 2 => format!(1), _ => Err(1) }; } }",
@@ -1173,6 +1193,9 @@ fn everything_that_can_leave_some_code() {
     // The body of a loop is also left with a `continue` for a loop further outside.
     let inner = "fn f(y: Y) { 'o: loop { a(); { if y { continue 'o; } if z { break; } } } }";
     assert_eq!(ways_out(inner), "Continue continue 'o, Break break");
+    let inner = "macro_rules! next { () => { continue } }
+        fn f(y: Y) { loop { a(); { if y { next!(); } b(); } } }";
+    assert_eq!(ways_out(inner), "Continue next!()");
 }
 
 /// What can leave the first loop or block after `a();`.

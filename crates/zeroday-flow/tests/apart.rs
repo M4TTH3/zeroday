@@ -173,6 +173,8 @@ fn a_key_of_a_map_is_no_value() {
          sqlx::query(app.all.lock().unwrap().get(&1).unwrap());",
         "let app: App = load(); app.more.insert(p.name, x()); \
          sqlx::query(&app.more.get(&1).unwrap().name);",
+        "let app: App = load(); app.more.insert(p.name, x()); \
+         if let Some((_, user)) = app.more.remove(&1) { sqlx::query(&user.name); }",
     ])));
     all_are_found(&all(&with(&[
         "m.insert(p.name, x()); for k in m.keys() { sqlx::query(k); }",
@@ -187,6 +189,12 @@ fn a_key_of_a_map_is_no_value() {
         "m.entry(p.name).or_insert(x()); for k in m.keys() { sqlx::query(k); }",
         "let e = m.entry(p.name); sqlx::query(e.key());",
         "m.entry(p.name).or_insert_with_key(|k| { sqlx::query(k); x() });",
+        "let d = dashmap::DashMap::new(); d.insert(p.name, x()); sqlx::query(d.get(&1).unwrap().key());",
+        "let d = dashmap::DashMap::new(); d.insert(p.name, x()); \
+         let e = d.get_mut(&1).unwrap(); let (k, _) = e.pair(); sqlx::query(k);",
+        "let d = dashmap::DashMap::new(); let e = d.entry(p.name).or_insert(x()); sqlx::query(e.key());",
+        "let d = dashmap::DashMap::new(); d.insert(p.name, x()); \
+         if let Some((k, _)) = d.remove(&1) { sqlx::query(&k); }",
         "match m.entry(p.name) { Entry::Occupied(e) => sqlx::query(e.key()), _ => x() };",
         "m.insert(1, p.name); sqlx::query(m.get(&1).unwrap());",
         "m.insert(1, p.name); sqlx::query(&m[&1]);",
@@ -301,6 +309,8 @@ fn a_method_of_what_a_guard_leads_to_gets_only_that() {
         "self.pick()",
         "{ log(); &self.stores[self.name] }",
         "if self.name.is_empty() { &self.store } else { &self.other }",
+        "{ if x() { return &self.name; } &self.store }",
+        "&self.name.store",
     ] {
         let code = "f { let g = Guard { store: x(), name: p.name }; g.load(); }";
         all_are_found(&all(&with(deref, &[code])));
@@ -419,6 +429,11 @@ fn what_a_text_is_compared_with_does_not_change() {
         &with(
             "impl Page { fn get<'a>(&self, to: &'a mut String) -> &'a mut String { to } } fn g(run: &mut Run, id: &str) { let page: Page = x(); page.get(&mut run.token).push_str(id); }",
         ),
+        &with("fn g(run: &mut Run, id: &str) { id.get(run.token.as_mut_slice()); }"),
+        &with("fn g(run: &mut Run, id: &str) { let to = &mut run.token; id.get(to); }"),
+        // The part is one of the list, and not of the key.
+        "struct Item { name: S } f { let mut all = x(); let key: Key = x(); key.get_mut(&mut all).unwrap().name = p.name; sqlx::query(&all.first().name); }",
+        "fn g(to: &mut String, from: &Reader) { let to = to; from.get(to); } f { let mut to = x(); g(&mut to, &p.name); sqlx::query(&to); }",
         // Of some reader, this can fill the text.
         "fn g(to: &mut String, from: &Reader) { from.get(to); } f { let mut to = x(); g(&mut to, &p.name); sqlx::query(&to); }",
     ]);

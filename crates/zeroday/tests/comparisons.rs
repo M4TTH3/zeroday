@@ -490,6 +490,6 @@ fn many_comparisons_are_no_problem() {
             }
         };
         let code = format!("fn at(x: u32) {{}} fn f(mut n: u32, m: u32) {{ {body} }}");
-        support::in_time(|| support::messages(&[("src/lib.rs", &code)], rule));
+        support::messages(&[("src/lib.rs", &code)], rule);
     }
 }

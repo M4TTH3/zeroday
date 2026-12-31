@@ -13,15 +13,18 @@ pub struct Leaving {
     pub exits: Vec<ExitKind>,
     /// Whether the code after it can run.
     pub goes_on: bool,
-    /// Whether it has a `break` or `continue` for a loop around it.
-    pub leaves_loop: bool,
+    /// Whether it has a `break` for a loop around it.
+    pub has_break: bool,
+    /// Whether it has a `continue` for one.
+    pub has_continue: bool,
 }
 
 /// A macro that never does it, or that we know nothing about.
 const NOT: Leaving = Leaving {
     exits: Vec::new(),
     goes_on: true,
-    leaves_loop: false,
+    has_break: false,
+    has_continue: false,
 };
 
 impl Leaving {
@@ -31,7 +34,8 @@ impl Leaving {
         self.exits.sort_unstable();
         self.exits.dedup();
         self.goes_on |= other.goes_on;
-        self.leaves_loop |= other.leaves_loop;
+        self.has_break |= other.has_break;
+        self.has_continue |= other.has_continue;
         self
     }
 

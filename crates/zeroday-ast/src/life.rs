@@ -83,6 +83,11 @@ pub(crate) struct Stay {
     pub also: HashSet<NodeId>,
     /// Where another value takes its place.
     pub ends: HashSet<NodeId>,
+    /// Each `_` and `..` of a pattern that takes the value apart, which drop what is there.
+    pub left_out: Vec<NodeId>,
+    /// Whether the values come one after another, from the inside to the outside of one line. If
+    /// not, they are the uses of a variable.
+    pub is_line: bool,
 }
 
 impl Stay {
@@ -104,6 +109,8 @@ impl Stay {
             next: HashSet::new(),
             also: HashSet::new(),
             ends: HashSet::new(),
+            left_out: Vec::new(),
+            is_line: false,
         }
     }
 
@@ -180,7 +187,7 @@ fn end(stay: Stay) -> Step {
 }
 
 pub(crate) struct Life<'a> {
-    project: &'a Project,
+    pub project: &'a Project,
     file: &'a File,
     tree: &'a Tree,
     root: NodeId,
@@ -260,6 +267,8 @@ impl<'a> Life<'a> {
             }
         };
         stay.values = values;
+        stay.is_line = true;
+        stay.left_out = patterns.left_out;
         stay.next.extend(patterns.next);
         stay.also = patterns.also;
         stay.without.extend(patterns.without);
@@ -307,7 +316,7 @@ impl<'a> Life<'a> {
             }
             Kind::MethodCall {
                 receiver, method, ..
-            } if *receiver == node && !keeps_it(self.tree.text(*method)) => {
+            } if *receiver == node && !self.keeps(parent, self.tree.text(*method)) => {
                 match self.taken_by(parent, self.tree.text(*method)) {
                     Taken::No => self.step_without_name(has, parent, node),
                     Taken::AndGone => end(self.given_to(parent)),
@@ -435,13 +444,8 @@ impl<'a> Life<'a> {
 
     /// Whether what a call gives has this value in it.
     fn keeps_value(&self, call: NodeId, callee: NodeId, args: &[NodeId], value: NodeId) -> bool {
-        let call = Place {
-            node: call,
-            ..self.place
-        };
         let input = args.iter().position(|&arg| arg == value).unwrap_or(0);
-        let functions = self.project.calls().named_targets(self.project, call);
-        let functions = functions.into_iter();
+        let functions = self.own_functions(call).into_iter();
         let answers: Vec<Option<bool>> = functions
             .map(|function| result_holds(self.project, function, input))
             .collect();
@@ -466,7 +470,9 @@ impl<'a> Life<'a> {
                 }
                 Kind::MethodCall {
                     receiver, method, ..
-                } if *receiver == top && keeps_it(self.tree.text(*method)) => top = parent,
+                } if *receiver == top && self.keeps(parent, self.tree.text(*method)) => {
+                    top = parent;
+                }
                 Kind::Call { callee, args }
                     if args.contains(&top) && keeps_input(self.tree, *callee) =>
                 {
@@ -586,6 +592,7 @@ impl<'a> Life<'a> {
                     }
                 }
                 None => {
+                    stay.left_out.extend(moved.left_out);
                     stay.next.extend(moved.next);
                     stay.also.extend(moved.also);
                     stay.without.extend(moved.without);
@@ -625,14 +632,23 @@ impl<'a> Life<'a> {
     /// If `around` compares `value` with patterns, their variables have it from then on. `before`
     /// is the part of `value` that we come from.
     fn take_apart(&self, stay: &mut Stay, around: NodeId, value: NodeId, before: NodeId) {
-        let created = |pattern: NodeId| {
+        let mut left_out: Vec<NodeId> = Vec::new();
+        let mut created = |pattern: NodeId| {
             let pattern = self.part_for(pattern, value, before);
             let inside = self.tree.inside(pattern);
-            inside.filter(|&id| {
-                matches!(self.tree.kind(id), Kind::Binding { .. })
-                    && !is_ref(self.tree, id)
-                    && !(self.is_about_ends && self.is_error(id))
-            })
+            let mut created: Vec<NodeId> = inside.collect();
+            if self.is_about_ends {
+                created.retain(|&id| !self.is_error(id));
+                let all = created.iter().filter(|&&id| id != pattern);
+                left_out.extend(all.filter(|&&id| {
+                    let text = self.tree.text(self.tree.node(id).span);
+                    matches!(text, "_" | "..")
+                }));
+            }
+            created.retain(|&id| {
+                matches!(self.tree.kind(id), Kind::Binding { .. }) && !is_ref(self.tree, id)
+            });
+            created
         };
         match self.tree.kind(around) {
             Kind::Let {
@@ -670,6 +686,7 @@ impl<'a> Life<'a> {
             }
             _ => {}
         }
+        stay.left_out.extend(left_out);
     }
 
     /// Whether this variable is the `e` in `Err(e)`.
@@ -721,7 +738,8 @@ impl<'a> Life<'a> {
                 let method = self.tree.text(*method);
                 args.contains(&node)
                     || *receiver == node
-                        && (keeps_it(method) || self.taken_by(parent, method) != Taken::No)
+                        && (self.keeps(parent, method)
+                            || self.taken_by(parent, method) != Taken::No)
             }
             Kind::Macro { path, .. } => {
                 let name = self.tree.kind(*path).name();
@@ -753,18 +771,29 @@ impl<'a> Life<'a> {
         }
     }
 
-    /// What a method does with the value that it is called on.
-    fn taken_by(&self, call: NodeId, method: &str) -> Taken {
+    /// The functions of the project that a call surely goes to.
+    pub fn own_functions(&self, call: NodeId) -> Vec<Place> {
         let call = Place {
             node: call,
             ..self.place
         };
-        let functions = self.project.calls().named_targets(self.project, call);
+        self.project.calls().named_targets(self.project, call)
+    }
+
+    /// Whether what a method gives still holds the value it is called on. An `unwrap` of the project
+    /// can do anything.
+    fn keeps(&self, call: NodeId, method: &str) -> bool {
+        keeps_it(method) && self.own_functions(call).is_empty()
+    }
+
+    /// What a method does with the value that it is called on.
+    fn taken_by(&self, call: NodeId, method: &str) -> Taken {
+        let functions = self.own_functions(call);
         if functions.is_empty() {
             // Libraries have these for a value that is done.
             return match method {
                 "close" | "commit" | "finish" | "rollback" => Taken::AndGone,
-                _ if self.is_about_ends => self.taken_by_library(call.node, method),
+                _ if self.is_about_ends => self.taken_by_library(call, method),
                 _ => Taken::No,
             };
         }
@@ -789,7 +818,9 @@ impl<'a> Life<'a> {
             // These give it to a function. For an iterator, that gets what is in it.
             ("and_then" | "is_ok_and" | "is_some_and" | "map" | "then" | "for_each", 1)
             | ("map_or" | "map_or_else", 2) => Taken::AndGone,
-            ("take", 0) | ("or" | "or_else" | "xor" | "filter", 1) => Taken::AndGivenBack,
+            ("into" | "take" | "try_into", 0) | ("or" | "or_else" | "xor" | "filter", 1) => {
+                Taken::AndGivenBack
+            }
             (name, 0) if name.starts_with("into_") => Taken::AndGivenBack,
             _ => Taken::No,
         }
@@ -860,7 +891,7 @@ fn keeps_input(tree: &Tree, callee: NodeId) -> bool {
 }
 
 /// Whether this is a name such as `Some` or `Wrapper`, and not a function.
-fn is_case(tree: &Tree, callee: NodeId) -> bool {
+pub(crate) fn is_case(tree: &Tree, callee: NodeId) -> bool {
     let name = tree.kind(callee).name();
     name.is_some_and(|name| tree.text(name).starts_with(char::is_uppercase))
 }

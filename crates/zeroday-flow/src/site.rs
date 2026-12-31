@@ -12,6 +12,7 @@ use crate::filled::Filled;
 use crate::fixed;
 use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
+use crate::lent::is_lent_to_write;
 use crate::letters::{Filter, Letters};
 use crate::library::{self, Effect, InMap, OfResult, SINKS};
 use crate::origins::{MadeBy, MadeFrom, Origins, Through};
@@ -1519,15 +1520,19 @@ impl<'a> Sites<'a> {
         }
         if is_method && library::function(name) == Some(Effect::First) {
             // `id.strip_prefix(&run.token)` only reads the token. But the `buf` in
-            // `reader.get(buf)` can be a `&mut Vec<u8>` that the caller gave.
+            // `reader.get(buf)` can be a `&mut Vec<u8>`, also from the caller.
             let tree = &self.file().tree;
             let is_a_place = |number: usize| {
                 matches!(args[number], Value::In(var, node, Path::WHOLE)
                     if self.graph.var(var).is_seen_by_caller
                         && matches!(tree.kind(node), Kind::Path { .. }))
             };
+            let is_lent = |number: usize| {
+                matches!(tree.kind(call), Kind::MethodCall { args, .. }
+                    if is_lent_to_write(self.file(), args[number - 1]))
+            };
             let others = 1..args.len();
-            let is_kept = |&number: &usize| !borrowed.contains(&number) && !is_a_place(number);
+            let is_kept = |&number: &usize| !is_a_place(number) && !is_lent(number);
             return others.filter(is_kept).collect();
         }
         if !self.matcher.has_database || !is_method {
@@ -1951,10 +1956,17 @@ impl<'a> Sites<'a> {
         let Kind::MethodCall { receiver, args, .. } = tree.kind(node) else {
             return None;
         };
-        let does = library::in_map(self.name(node), args.len())?;
+        let does = |ty: &str| library::in_map(ty, self.name(node), args.len());
+        // Most methods are none of a map, and it takes time to find a type.
+        does("")?;
         let ty = self.type_of(*receiver)?;
-        let is_map = ty.with_target().any(|ty| library::is_a_map(&ty.name));
-        if !is_map || self.is_own(node) {
+        let mut types = ty.with_target();
+        let map = types.find(|ty| library::is_a_map(&ty.name))?;
+        let does = does(&map.name)?;
+        let has_the_key = matches!(does, InMap::Values | InMap::Entry)
+            && library::also_gives_the_key(&map.name)
+            && self.asks_for_a_key(node);
+        if has_the_key || self.is_own(node) {
             return None;
         }
         // Nobody can ask for the key in `map.entry(key).or_default()`.
@@ -1967,6 +1979,18 @@ impl<'a> Sites<'a> {
             InMap::Entry if tree.node(node).parent.is_some_and(is_value) => Some(InMap::Puts),
             _ => Some(does),
         }
+    }
+
+    /// Whether the function around some code asks for the key of something that it found, as in
+    /// `found.key()`. What `map.get(name)` gives there cannot leave the function in most code.
+    fn asks_for_a_key(&self, node: NodeId) -> bool {
+        let tree = &self.file().tree;
+        let is_function = |&id: &NodeId| matches!(tree.kind(id), Kind::Function { .. });
+        let function = tree.around(node).find(is_function);
+        let words = tree.tokens(tree.node(function.unwrap_or(node)).span);
+        words
+            .windows(2)
+            .any(|pair| tree.text(pair[0]) == "." && library::asks_for_the_key(tree.text(pair[1])))
     }
 
     /// Whether the last argument is a `params![id]` of a library for databases. The rows that

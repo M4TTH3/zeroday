@@ -1,6 +1,6 @@
 //! What is known about values where some code runs.
 
-use zeroday_ast::{Gives, gives};
+use zeroday_ast::Gives;
 
 use super::goal::{Goal, Needs, Says};
 use crate::order::Condition;
@@ -33,11 +33,11 @@ pub(super) fn before(code: Code) -> Vec<Goal> {
     facts
 }
 
-/// After `check(x).unwrap()`, it was an `Ok`.
+/// After `check(x).unwrap()`, it was an `Ok`. A parser of the project can have an `expect` too, and
+/// that says nothing.
 fn unwrapped_before(code: Code) -> impl Iterator<Item = Goal> {
     let all = code.always_before().into_iter();
-    let stops =
-        |code: &Code| code.receiver().is_some() && gives(code.name()) == Some(Gives::Inside);
+    let stops = |code: &Code| code.gives() == Some(Gives::Inside);
     let on = all.filter(stops).filter_map(Code::receiver);
     on.map(|on| Goal::Value(on, Says::GOOD))
 }
@@ -116,7 +116,7 @@ fn is_any_error(pattern: Code) -> bool {
         }),
         _ => true,
     };
-    pattern.is_for_good() == Some(false) && is_all
+    pattern.is_for_good() == Some(false) && pattern.is_of_usual_enum() && is_all
 }
 
 /// What a variable was made from. If there is one for each system, all of them have to do.
@@ -172,14 +172,8 @@ fn made_from(created: Code, says: Says) -> Option<Goal> {
 
 /// The `x` in `x.map(|y| ..)`, where `y` is what is in the `Ok(..)`.
 fn gives_what_is_inside(closure: Code) -> Option<Code> {
-    let call = closure.parent()?;
-    let is_inside = match call.name() {
-        "and_then" | "filter" | "inspect" | "is_ok_and" | "is_some_and" | "map" => true,
-        // The first one is for an `Err`.
-        "map_or" | "map_or_else" => call.args().last() == Some(&closure),
-        _ => false,
-    };
-    call.receiver().filter(|_| is_inside)
+    let (on, is_good) = closure.runs_for()?;
+    is_good.then_some(on)
 }
 
 /// What is known in a closure that only runs for a good answer, as in

@@ -16,7 +16,13 @@ fn is_same(items: &str, a: &str, b: &str) -> String {
          enum State {{ Open, Shut(u8) }}
          struct Pair {{ x: u8, y: u8 }}
          {items}
-         fn f(x: X, mut m: M) {{ let one = 1; it({a}, {b}); it({b}, {a}); }}"
+         const NOT: u32 = !0; const NOT_LONG: u64 = !0; const NO: bool = !true;
+         impl From<u8> for Pair {{ fn from(x: u8) -> Self {{ Pair {{ x, y: 0 }} }} }}
+         fn f(x: X, mut m: M, r: &mut u8) {{
+             let one = 1; let count = COUNT; let held = *x.borrow();
+             #[cfg(unix)] let each = 1; #[cfg(windows)] let each = 2;
+             it({a}, {b}); it({b}, {a});
+         }}"
     );
     let rule = |cx: FileCx, out: &mut Findings| {
         for it in cx.calls("it") {
@@ -44,6 +50,19 @@ fn some_code_can_be_the_same_value() {
         ("true", "true", yes),
         ("true", "false", no),
         ("'a'", "'b'", no),
+        ("'a'", "'\\u{61}'", yes),
+        ("'\\0'", "'\\x00'", yes),
+        ("'\\''", "'\"'", no),
+        ("'\\n'", "'n'", no),
+        ("b'/'", "47", yes),
+        ("b'/'", "b'\\x2f'", yes),
+        ("b'/'", "'/'", unknown),
+        ("b'/'", "48", no),
+        ("!true", "!true", yes),
+        ("!true", "!false", no),
+        ("!x", "!x", yes),
+        ("NO", "!true", yes),
+        ("\"1\".to_string()", "\"1\"", yes),
         ("\"a\"", "\"a\".to_owned()", yes),
         ("\"a\"", "concat!(\"a\", \"b\")", no),
         ("\"a\"", "1", no),
@@ -84,6 +103,17 @@ fn some_code_can_be_the_same_value() {
         ("SIZE", "1", unknown),
         ("SIZE", "SIZE", yes),
         ("COUNT", "1", unknown),
+        ("COUNT", "COUNT", unknown),
+        ("count", "COUNT", unknown),
+        ("held", "*x.borrow()", unknown),
+        ("r", "r", unknown),
+        ("*r", "*r", unknown),
+        ("each", "each", unknown),
+        ("each", "1", unknown),
+        ("NOT", "NOT_LONG", unknown),
+        ("!0", "!0", unknown),
+        ("!0", "!1", unknown),
+        ("1.to_string()", "\"1\"", unknown),
         ("n()", "n()", unknown),
         ("n(1)", "n(1)", unknown),
         ("Instant::now()", "Instant::now()", unknown),
@@ -197,6 +227,47 @@ fn a_field_gets_a_value() {
             "Limits::new(x)",
             "1, x",
         ),
+        (
+            "fn new(a: u64) -> Result<Self, E> { check(a)?; Ok(Self { delay: a, size: 1 }) }",
+            "Limits::new(x)?",
+            "x",
+        ),
+        (
+            "fn new(a: u64) -> Result<Self, E> { if a > 9 { Err(E) } else { Ok(Self { delay: a, size: 1 }) } }",
+            "Limits::new(x)?",
+            "x",
+        ),
+        // One for each system.
+        (
+            "fn new(a: u64) -> Self { Self { #[cfg(unix)] delay: a, #[cfg(not(unix))] delay: 0, size: 1 } }",
+            "Limits::new(x)",
+            "x, 0",
+        ),
+        (
+            "fn new() -> Self { #[cfg(unix)] { Self { delay: 1, size: 1 } } #[cfg(not(unix))] { Self { delay: 2, size: 1 } } }",
+            "Limits::new()",
+            "1, 2",
+        ),
+        (
+            "fn new(a: u64) -> Result<Self, E> { #[cfg(unix)] { if a > 9 { Err(E) } else { Ok(Self { delay: a, size: 1 }) } } #[cfg(not(unix))] { Err(E) } }",
+            "Limits::new(x)?",
+            "x",
+        ),
+        (
+            "fn new() -> Self { let new = { #[cfg(unix)] { Self { delay: 1, size: 1 } } #[cfg(windows)] { Self { delay: 2, size: 1 } } }; new }",
+            "Limits::new()",
+            "1, 2",
+        ),
+        (
+            "fn new() -> Self { #[cfg(unix)] { setup(); } #[cfg(unix)] { Self { delay: 1, size: 1 } } #[cfg(windows)] { Self { delay: 2, size: 1 } } }",
+            "Limits::new()",
+            "1, 2",
+        ),
+        (
+            "fn new(a: Self) -> Self { Self { #[cfg(unix)] delay: 3, ..a } }",
+            "Limits::new(Limits { delay: x, size: 1 })",
+            "3, x",
+        ),
         // A base, and a method on one.
         (
             "fn new(a: u64) -> Self { Self { delay: a, size: 1 } } fn small(a: u64) -> Self { Self { size: 0, ..Self::new(a) } }",
@@ -214,6 +285,36 @@ fn a_field_gets_a_value() {
             "x",
         ),
         // Nobody knows.
+        (
+            "fn wait(&mut self, a: u64) -> &mut Self { self.delay = a; self }",
+            "Limits { delay: 1, size: 1 }.wait(x)",
+            "",
+        ),
+        (
+            "fn wait(mut self, a: u64) -> Self { self.delay = a; self }",
+            "Limits { delay: 1, size: 1 }.wait(x)",
+            "",
+        ),
+        (
+            "fn fix(l: &mut Limits, a: u64) -> &mut Limits { l.delay = a; l }",
+            "Limits::fix(&mut Limits { delay: 1, size: 1 }, x)",
+            "",
+        ),
+        (
+            "fn new(a: u64) -> Self { let new = &mut Self { delay: 1, size: 1 }; new.delay = a; *new }",
+            "Limits::new(x)",
+            "",
+        ),
+        (
+            "fn new(a: &mut u64) -> Self { *a = 5; Self { delay: *a, size: 1 } }",
+            "Limits::new(&mut x)",
+            "*a",
+        ),
+        (
+            "fn new() -> Self { #[cfg(unix)] { Self { delay: 1, size: 1 } } #[cfg(windows)] { lib::make() } }",
+            "Limits::new()",
+            "",
+        ),
         (
             "fn new(a: u64) -> Self { Self { size: 1, ..Default::default() } }",
             "Limits::new(x)",

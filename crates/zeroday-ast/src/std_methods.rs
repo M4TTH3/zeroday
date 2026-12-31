@@ -210,6 +210,68 @@ pub fn has(ty: &str, method: &str) -> bool {
         .is_some_and(|methods| methods.contains(method))
 }
 
+/// Functions of these types that need no value, such as `Vec::new()`.
+const FUNCTIONS: &[(&str, &str)] = &[
+    (
+        "String",
+        "from_utf8 from_utf8_lossy from_utf16 new with_capacity",
+    ),
+    (
+        "Arc BTreeMap BTreeSet BinaryHeap Box HashMap HashSet Mutex Rc RefCell RwLock Vec VecDeque",
+        "new with_capacity",
+    ),
+    ("Command OsString Path PathBuf", "new"),
+    ("File", "create create_new open options"),
+    ("Instant SystemTime", "now"),
+    (
+        "Duration",
+        "from_millis from_mins from_nanos from_secs from_secs_f64 new",
+    ),
+    ("TcpListener UdpSocket UnixListener", "bind"),
+    ("TcpStream UnixStream", "connect"),
+];
+
+/// The methods that these types do not have from what they point to. The `first` of a `Vec` is the
+/// one of a `[T]`, so one that a trait gives to the `Vec` comes before it.
+const WITH_A_TARGET: &[(&str, &str)] = &[
+    (
+        "Vec",
+        "append as_mut_ptr as_mut_slice as_ptr as_slice capacity clear dedup dedup_by \
+         dedup_by_key drain extend_from_slice extract_if insert is_empty leak len pop pop_if push \
+         remove reserve resize resize_with retain retain_mut shrink_to_fit splice split_off \
+         swap_remove truncate",
+    ),
+    (
+        "String",
+        "as_bytes as_mut_str as_str capacity clear drain insert insert_str into_boxed_str \
+         into_bytes is_empty len pop push push_str remove replace_range reserve retain \
+         shrink_to_fit split_off truncate",
+    ),
+    (
+        "PathBuf",
+        "as_mut_os_string as_path capacity clear into_boxed_path into_os_string pop push \
+         set_extension set_file_name",
+    ),
+    ("OsString", "as_os_str capacity clear into_string push"),
+    ("Arc Box Rc", ""),
+];
+
+/// Whether a type of the standard library has a function itself, so that the one of a trait with
+/// this name only counts if somebody names the trait. A `clone` is always the one of a trait.
+pub fn has_itself(ty: &str, function: &str) -> bool {
+    let last = ty.rsplit("::").next().unwrap_or(ty);
+    let is_in = |names: &str, name: &str| names.split_whitespace().any(|own| own == name);
+    let of = |table: &[(&str, &'static str)]| {
+        let own = table.iter().find(|(types, _)| is_in(types, last));
+        own.map(|(_, functions)| *functions)
+    };
+    let is_method = match of(WITH_A_TARGET) {
+        Some(own) => is_in(own, function),
+        None => has(ty, function) && !is_in(OF_ALL, function),
+    };
+    is_method || of(FUNCTIONS).is_some_and(|own| is_in(own, function))
+}
+
 /// The first word of methods that change what they are called on, if nobody knows the method.
 const CHANGES: &[&str] = &[
     "add", "advance", "append", "drain", "extend", "fill", "insert", "next", "pop", "push", "read",
@@ -226,7 +288,7 @@ pub fn can_change_by_name(method: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::has;
+    use super::{has, has_itself};
 
     #[test]
     fn own_methods_are_known_by_the_last_name() {
@@ -237,5 +299,14 @@ mod tests {
         assert!(!has("reqwest::Client", "get"));
         // Reading is in a trait, and a trait of the project can have a `read` as well.
         assert!(!has("std::fs::File", "read"));
+    }
+
+    #[test]
+    fn what_a_type_points_to_has_its_own_methods() {
+        assert!(has_itself("Vec", "len") && has_itself("Vec", "new"));
+        assert!(!has_itself("Vec", "first") && has_itself("std::collections::VecDeque", "front"));
+        assert!(has_itself("String", "push_str") && !has_itself("String", "trim"));
+        assert!(has_itself("str", "trim") && !has_itself("str", "to_string"));
+        assert!(!has_itself("std::sync::Arc", "clone"));
     }
 }

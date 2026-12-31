@@ -119,7 +119,7 @@ impl Search<'_> {
         if args.iter().any(|&id| file.tree.is_conditional(id)) {
             return None;
         }
-        if let Some(place) = self.called(call) {
+        if let Some(place) = self.called_with_all(call) {
             let tree = &self.project.file(place.file).tree;
             if let Kind::Function { params, .. } = tree.kind(place.node) {
                 let is_after = callee.is_none() && tree.is_method(place.node);

@@ -169,6 +169,11 @@ fn a_walk_goes_through_calls_without_a_name() {
             "fn f() { Page::default(); }",
             "Page::default() > end()",
         ),
+        (
+            "impl Future for Id { type Output = (); fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> { end() } }",
+            "async fn f(x: Id) { x.await; }",
+            "x.await > end()",
+        ),
         // The types do not say it, or nobody can see it.
         (from, "fn f(x: u8) { let y = x.into(); }", ""),
         (show, "fn f(x: Id) { g(x); }", ""),
@@ -185,6 +190,54 @@ fn a_walk_goes_through_calls_without_a_name() {
             "{code}"
         );
     }
+}
+
+/// A project can add a `from` to a type of others. Most calls still go to one of the others.
+#[test]
+fn a_walk_only_goes_to_the_from_that_takes_the_input() {
+    let own = "use std::{fmt, io}; struct Id(u8); enum Error { Io, Text }
+        impl From<Id> for String { fn from(x: Id) -> String { end(1) } }
+        impl From<io::Error> for Error { fn from(x: io::Error) -> Error { end(2) } }
+        impl From<fmt::Error> for Error { fn from(x: fmt::Error) -> Error { end(3) } }";
+    for (code, expected) in [
+        (
+            "fn f(x: Id) { String::from(x); }",
+            "String::from(x) > end(1)",
+        ),
+        ("fn f(x: Id) -> String { x.into() }", "x.into() > end(1)"),
+        (
+            "fn f(x: Option<Id>) { x.map(String::from); }",
+            "String::from > end(1)",
+        ),
+        ("fn f() { String::from(\"a\"); }", ""),
+        ("fn f() -> String { \"a\".into() }", ""),
+        ("fn f(x: Option<&str>) { x.map(String::from); }", ""),
+        // Nobody knows what this gives. It is most likely some text.
+        ("fn f() { String::from(library::load()); }", ""),
+        ("fn f() -> String { library::load().into() }", ""),
+        (
+            "fn f(x: io::Error) { Error::from(x); }",
+            "Error::from(x) > end(2)",
+        ),
+        (
+            "fn f(x: fmt::Error) { Error::from(x); }",
+            "Error::from(x) > end(3)",
+        ),
+        // There is one way for each call.
+        (
+            "fn f() { Error::from(library::load()); }",
+            "Error::from(library::load()) > end(2)",
+        ),
+    ] {
+        assert_eq!(
+            ways(&format!("{own} {code}")).join(", "),
+            expected,
+            "{code}"
+        );
+    }
+    let guessed = "fn f() { String::from(library::load()); }";
+    let guessed = ways_with(&format!("{own} {guessed}"), Certainty::SameName);
+    assert_eq!(guessed, ["String::from(library::load()) > end(1)"]);
 }
 
 /// There is no `from` in `x.into()`, so only questions about the function itself find it.
@@ -367,12 +420,19 @@ fn a_function_can_be_from_a_macro() {
             "mod c { make!(); } mod d { use super::c::*; fn a() { save(secret()); } }",
             sure,
         ),
-        // Any of the two can have the name, and not each rule makes one.
+        // The first input is the name of the first one, and only one rule makes a function.
         (
             "mod c { two!(save, load); fn a() { save(secret()); } }",
-            "2 Some(OneOfFew)",
+            sure,
         ),
-        ("mod c { maybe!(); fn a() { save(secret()); } }", unsure),
+        ("mod c { maybe!(); fn a() { save(secret()); } }", sure),
+        ("mod c { maybe!(no); fn a() { save(secret()); } }", none),
+        // Another macro says what the name is, so it can be each of the two.
+        (
+            "macro_rules! outer { ($n:ident) => { two!($n, save); } }
+            mod c { outer!(load); fn a() { save(secret()); } }",
+            none,
+        ),
         // Another macro with this name makes none.
         (
             "mod c { on_unix!(save); fn a() { save(secret()); } }",

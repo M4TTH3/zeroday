@@ -1,6 +1,6 @@
 //! Where the value of some code comes from.
 
-use zeroday_ast::{Gives, Kind, gives};
+use zeroday_ast::{Certainty, Gives, Kind};
 
 use crate::Code;
 
@@ -76,14 +76,61 @@ impl<'a> Code<'a> {
 
     /// Whether a method gives what it is called on, or what is in that.
     fn gives_the_same(self) -> bool {
-        match gives(self.name()) {
+        match zeroday_ast::gives(self.name()) {
             Some(Gives::Same) => true,
-            // The `context` of a type in the project can be anything.
             Some(
                 Gives::Inside | Gives::OtherError | Gives::Swapped | Gives::Itself | Gives::Held,
-            ) => self.sure_targets().is_empty(),
+            ) => !self.is_own_method(),
             Some(Gives::InsideOr | Gives::Around) | None => false,
         }
+    }
+
+    /// Whether this calls a method of the project, as far as the types say. Then it is not the
+    /// `unwrap` or the `map` of an `Option` or a `Result`, and can do anything.
+    pub(crate) fn is_own_method(self) -> bool {
+        let project = self.project();
+        let is_method = matches!(self.kind(), Kind::MethodCall { .. });
+        let targets = || project.calls().targets_of_call(project, self.place);
+        is_method && targets().certainty > Certainty::SameName
+    }
+
+    /// What a method of a library gives. `None` for all that can give anything, such as an `unwrap`
+    /// of the project.
+    pub(crate) fn gives(self) -> Option<Gives> {
+        let gives = zeroday_ast::gives(self.name())?;
+        let is_method = matches!(self.kind(), Kind::MethodCall { .. });
+        (is_method && !self.is_own_method()).then_some(gives)
+    }
+
+    /// For a closure that a method of an `Option` or a `Result` gets, what that is called on, and
+    /// whether the closure only runs if there is a good value in it. With `false`, it only runs for
+    /// an `Err` or a `None`.
+    ///
+    /// A future and an iterator also have a `map`. The one of a future runs for an error too.
+    pub(crate) fn runs_for(self) -> Option<(Code<'a>, bool)> {
+        if !matches!(self.kind(), Kind::Closure { .. }) {
+            return None;
+        }
+        let call = self.parent()?;
+        let number = call.args().iter().position(|arg| *arg == self)?;
+        let is_good = match (call.name(), number) {
+            (
+                "inspect_err" | "is_err_and" | "map_err" | "map_or_else" | "ok_or_else" | "or_else"
+                | "unwrap_or_else",
+                0,
+            ) => false,
+            // The one of `anyhow`.
+            ("with_context" | "wrap_err_with", 0) if self.params().is_empty() => false,
+            (
+                "and_then" | "filter" | "inspect" | "is_none_or" | "is_ok_and" | "is_some_and"
+                | "map",
+                0,
+            )
+            | ("map_or" | "map_or_else", 1) => true,
+            _ => return None,
+        };
+        let on = call.receiver()?;
+        (!call.is_own_method()).then_some((on, is_good))
     }
 
     /// What a variable was made from: the `b` in `let a = b`, `if let Some(a) = b`,
@@ -170,7 +217,8 @@ impl<'a> Code<'a> {
         }
         // An `Option` with the error in it, or the error itself.
         let gives_error = matches!(from.name(), "err" | "expect_err" | "unwrap_err");
-        from.receiver().filter(|_| gives_error)
+        let on = from.receiver().filter(|_| gives_error)?;
+        (!from.is_own_method()).then_some(on)
     }
 
     /// Whether this is a pattern such as `Err(e)`.
@@ -186,23 +234,8 @@ impl<'a> Code<'a> {
     /// For the input of a closure, the `b` in `b.map(|a| ..)`, and whether it gets the error of it.
     fn given_by_method(self) -> Option<(Code<'a>, bool)> {
         let closure = self.parent()?;
-        let call = closure.parent()?;
-        let is_first = closure.params().first() == Some(&self);
-        let is_closure = matches!(closure.kind(), Kind::Closure { .. });
-        let number = call.args().iter().position(|arg| *arg == closure)?;
-        let is_error = match (call.name(), number) {
-            ("inspect_err" | "is_err_and" | "map_err" | "or_else" | "unwrap_or_else", 0)
-            | ("map_or_else", 0) => true,
-            (
-                "and_then" | "filter" | "inspect" | "is_none_or" | "is_ok_and" | "is_some_and"
-                | "map",
-                0,
-            )
-            | ("map_or" | "map_or_else", 1) => false,
-            _ => return None,
-        };
-        let from = call.receiver().filter(|_| is_first && is_closure)?;
-        Some((from, is_error))
+        let (from, is_good) = closure.runs_for()?;
+        (closure.params().first() == Some(&self)).then_some((from, !is_good))
     }
 
     /// The same, but only if the variable is all of `b` or what is in its `Some(..)`, and cannot
@@ -317,7 +350,7 @@ impl<'a> Code<'a> {
 /// Whether a method gives what is in a value, and no copy of it.
 fn only_opens(method: &str) -> bool {
     let is_copy = method.starts_with("to_") || matches!(method, "clone" | "cloned" | "copied");
-    let gives = gives(method).filter(|_| !is_copy);
+    let gives = zeroday_ast::gives(method).filter(|_| !is_copy);
     matches!(
         gives,
         Some(

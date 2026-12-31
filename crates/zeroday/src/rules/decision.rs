@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use regex::Regex;
-use zeroday_sdk::{Code, ExitKind, FileCx, Findings, Kind, Plugin, ProjectCx, Scope, check_name};
+use zeroday_sdk::{Code, Exit, FileCx, Findings, Kind, Plugin, ProjectCx, Scope, check_name};
 
 /// Something your team decided about its code, such as "no recursion".
 ///
@@ -546,14 +546,10 @@ fn is_name_given(function: Code) -> bool {
 /// Whether something with the name `other` always runs before a call, or always after it.
 fn is_with(call: Code, other: &str) -> bool {
     let is_other = |code: Code| does(code, other);
-    let is_bad = |kind| matches!(kind, ExitKind::Error | ExitKind::Panic);
     // A function that always ends with an error has no exit without it either.
     let is_after = || {
         let runs = call.code_after(|_| false).into_iter().any(is_other);
-        runs && call
-            .exits_without(is_other)
-            .iter()
-            .all(|exit| is_bad(exit.kind))
+        runs && call.exits_without(is_other).iter().all(Exit::is_error)
     };
     call.is_always_after(is_other) || is_after()
 }

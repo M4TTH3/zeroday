@@ -12,7 +12,12 @@ fn each(cases: &[(&str, &str)], ask: for<'a> fn(Code<'a>) -> Option<Code<'a>>) {
         let code = format!(
             "mod git;
              pub struct Own;
-             impl Own {{ fn context(&self) -> Name {{ Name }} fn ok(&self) -> bool {{ true }} }}
+             impl Own {{
+                 fn context(&self) -> Name {{ Name }}
+                 fn ok(&self) -> bool {{ true }}
+                 fn err(&self) -> Option<u8> {{ None }}
+                 fn map(&self, f: impl Fn(u8)) {{}}
+             }}
              pub async fn f(x: X, own: Own) -> Result<(), E> {{ {body}; Ok(()) }}"
         );
         let rule = move |cx: FileCx, out: &mut Findings| {
@@ -102,6 +107,7 @@ fn what_a_variable_was_made_from() {
         ("x.fold(1, |_, a| it(a))", ""),
         ("x.frobnicate(|a| it(a))", ""),
         ("each(|a| it(a))", ""),
+        ("own.map(|a| it(a))", ""),
         // Not a variable, or something else makes it.
         ("it(x)", ""),
         ("let a = x; it(a.b)", ""),
@@ -147,6 +153,8 @@ fn what_an_error_was_made_from() {
         ("if let Ok(a) = read(x) { it(a) }", ""),
         ("match read(x) { Ok(a) => it(a), Err(_) => {} }", ""),
         ("match read(x) { a => it(a) }", ""),
+        ("match read(x) { Ok(a) | Err(a) => it(a) }", ""),
+        ("let a = own.err(); it(a)", ""),
         ("let a = read(x); it(a)", ""),
         ("read(x).map(|a| it(a))", ""),
         ("read(x).map_or_else(|_| 1, |a| it(a))", ""),

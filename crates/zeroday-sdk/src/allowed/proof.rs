@@ -270,6 +270,10 @@ fn call_needs<'a>(call: Code<'a>, says: Says, question: &Question<'_, 'a>) -> Ne
             false => Needs::NEVER,
         };
     }
+    // A method of a trait that nobody has here.
+    if call.is_own_method() {
+        return Needs::NEVER;
+    }
     let args = call.args();
     // `Ok(x)`
     if call.is_for_good() == Some(true) && says.is_good() && args.len() == 1 {

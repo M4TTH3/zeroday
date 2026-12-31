@@ -110,6 +110,18 @@ impl Unknown {
                     let name = end - last_word(before()).len()..end;
                     found.others.push((name, b'_'));
                 }
+                "::" if skip_space_and_comments(&text[node.end_byte()..]).starts_with('<') => {
+                    let before = before();
+                    let name = last_word(before);
+                    if is_basic_type(name) {
+                        // Such as the `char` of a parser library in `char::<_, E>('+')`.
+                        let name = before.len() - name.len()..before.len();
+                        found.others.push((name, b'_'));
+                    } else if is_surely_a_type(before) {
+                        // For the grammar, only a value can have the signs in `Arc::<u8>`.
+                        found.others.push((node.byte_range(), b' '));
+                    }
+                }
                 _ => {}
             }
             Next::Children
@@ -184,6 +196,34 @@ fn is_in_word(letter: char) -> bool {
 
 fn last_word(text: &str) -> &str {
     &text[text.trim_end_matches(is_in_word).len()..]
+}
+
+/// Whether the path at the end is a type, as in `x as sync::Arc`, `-> Arc` and `let x: &Arc`.
+/// After another `:`, it can also be the value of a field.
+fn is_surely_a_type(text: &str) -> bool {
+    let is_in_path = |letter: char| is_in_word(letter) || letter == ':';
+    let mut before = text.trim_end_matches(is_in_path).trim_end();
+    loop {
+        let without = before.strip_suffix('&').or_else(|| {
+            let start = without_last_word(before, "mut").or(without_last_word(before, "const"))?;
+            start.strip_suffix(['&', '*'])
+        });
+        match without {
+            Some(rest) => before = rest.trim_end(),
+            None => break,
+        }
+    }
+    let is_of_let = || {
+        let name = before.strip_suffix(':')?.trim_end();
+        let start = name[..name.len() - last_word(name).len()].trim_end();
+        let start = without_last_word(start, "mut").unwrap_or(start);
+        Some(last_word(start) == "let")
+    };
+    last_word(before) == "as" || before.ends_with("->") || is_of_let() == Some(true)
+}
+
+fn without_last_word<'t>(text: &'t str, word: &str) -> Option<&'t str> {
+    (last_word(text) == word).then(|| text[..text.len() - word.len()].trim_end())
 }
 
 /// Whether the grammar has its own kind for the name of this type.

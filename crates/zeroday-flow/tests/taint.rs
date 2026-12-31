@@ -870,6 +870,22 @@ fn a_short_name_that_is_not_trusted_is_listed() {
     assert_eq!(outcome.short_names, expected);
 }
 
+/// Your trait can also give the type of the library a method with this name.
+#[test]
+fn a_method_that_a_trait_adds_is_not_trusted() {
+    let taint = sql().cleaned_by(method("tidied"));
+    let run = "fn f(Query(p): Query<P>) { let w = std::io::BufWriter::new(p.name); sqlx::query(w.tidied()); }";
+    let own = "trait Tidy { fn tidied(&self) -> String; }
+        impl Tidy for Vec<u8> { fn tidied(&self) -> String { x() } }";
+    for (own, expected) in [("", vec![]), (own, vec![("cleaned_by", "tidied")])] {
+        let (_, outcome) = look(&taint, &format!("{own} {run}"));
+        let not_trusted = outcome.not_trusted.iter();
+        let not_trusted: Vec<_> = not_trusted.map(|(by, name, _)| (*by, &**name)).collect();
+        assert_eq!(not_trusted, expected, "{own}");
+        assert_eq!(outcome.routes.len(), expected.len(), "{own}");
+    }
+}
+
 #[test]
 #[should_panic = "a Taint needs a sink"]
 fn a_rule_without_a_sink_is_a_mistake() {

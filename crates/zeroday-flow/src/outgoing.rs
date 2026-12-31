@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Span, Tree, Type};
+use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Tree, Type};
 
-use crate::library::{self, Effect, HeldBy};
+use crate::handlers::attributes;
+use crate::library::{self, Effect, HeldBy, NewRequest};
 
 /// What the program sends.
 #[derive(Default)]
@@ -37,7 +38,8 @@ impl Outgoing {
         };
         match held_by {
             HeldBy::Client => true,
-            HeldBy::Both if is_filled_in(project, param) => true,
+            _ if is_filled_in(project, param) => true,
+            HeldBy::Server => false,
             HeldBy::Both => {
                 self.is_made_by_callers(project, param, |arg| !is_received(project, arg))
             }
@@ -86,58 +88,67 @@ impl Outgoing {
         let Some(node) = tree.around(param.node).next() else {
             return false;
         };
-        let Kind::Function { params, .. } = tree.kind(node) else {
-            return false;
-        };
         if interface_of(tree, node) == Some("Service") || has_route(tree, node) {
             return false;
         }
         let Some(calls) = self.calls_of(project, Place { node, ..param }) else {
             return false;
         };
-        // Counted from the end, the `self` of a method makes no difference.
-        let from_end = params.iter().rev().position(|&id| id == param.node);
-        let from_end = from_end.unwrap_or_default();
-        calls.iter().all(|&call| {
-            let args = match project.file(call.file).tree.kind(call.node) {
-                Kind::Call { args, .. } | Kind::MethodCall { args, .. } => &args[..],
-                _ => &[],
-            };
-            let arg = args.iter().rev().nth(from_end);
-            arg.is_none_or(|&node| is_made(Place { node, ..call }))
-        })
+        let mut args = calls.iter().filter_map(|&call| given(project, param, call));
+        args.all(is_made)
     }
 }
 
-/// The name of the trait that a method is for, as in `impl Service<R> for App`.
-fn interface_of(tree: &Tree, method: NodeId) -> Option<&str> {
-    let Kind::Impl { interface, .. } = tree.kind(tree.around(method).next()?) else {
+/// What a call gives to an input of the function that it calls.
+fn given(project: &Project, param: Place, call: Place) -> Option<Place> {
+    let tree = &project.file(param.file).tree;
+    let Kind::Function { params, .. } = tree.kind(tree.around(param.node).next()?) else {
         return None;
     };
-    let name = tree.kind((*interface)?).name()?;
+    // Counted from the end, the `self` of a method makes no difference.
+    let from_end = params.iter().rev().position(|&id| id == param.node)?;
+    let args = match project.file(call.file).tree.kind(call.node) {
+        Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
+        _ => return None,
+    };
+    let node = *args.iter().rev().nth(from_end)?;
+    Some(Place { node, ..call })
+}
+
+/// The name of the trait that a method is for, as in `impl Service<R> for App`, or that it is in.
+fn interface_of(tree: &Tree, method: NodeId) -> Option<&str> {
+    let name = match tree.kind(tree.around(method).next()?) {
+        Kind::Impl { interface, .. } => tree.kind((*interface)?).name()?,
+        Kind::Interface { name, .. } => *name,
+        _ => return None,
+    };
     Some(tree.text(name))
 }
 
 /// Whether an input is what a function changes for its caller, as in
-/// `fn sign(&self, headers: &mut HeaderMap)`. If those are the ones of a visitor, the caller
-/// has them from there. Somebody else can call the method of a trait.
+/// `fn sign(&self, headers: &mut HeaderMap)`. If a caller has it from a visitor, we find it there.
+/// We only do not if nobody wrote down its type, so then it is not filled in. Somebody else can
+/// call the method of a trait.
 fn is_filled_in(project: &Project, param: Place) -> bool {
-    let tree = &project.file(param.file).tree;
-    let Kind::Param { pattern, .. } = *tree.kind(param.node) else {
+    let file = project.file(param.file);
+    let tree = &file.tree;
+    let Kind::Param { mutable: true, .. } = tree.kind(param.node) else {
         return false;
     };
-    // After the name comes `: &'a mut`.
-    let after_name = Span {
-        start: tree.node(pattern).span.end,
-        end: tree.node(param.node).span.end,
+    let Some(node) = tree.around(param.node).next() else {
+        return false;
     };
-    let mut words = tree.tokens(after_name).iter().map(|&word| tree.text(word));
-    let is_changed = words.nth(1) == Some("&") && words.take(2).any(|word| word == "mut");
-    let function = tree.around(param.node).next();
-    is_changed
-        && function.is_some_and(|node| interface_of(tree, node).is_none())
+    let around = std::iter::once(node).chain(tree.around(node));
+    let mut attributes = around.flat_map(|id| attributes(file, id));
+    let callers = project.calls().callers(Place { node, ..param });
+    let mut args = callers
+        .iter()
+        .filter_map(|one| given(project, param, one.call));
+    interface_of(tree, node).is_none()
+        && attributes.all(|(_, name)| library::is_only_a_note(name))
         && cannot_answer(project, param)
         && !is_passed_on(project, param)
+        && !args.any(|arg| is_received(project, arg))
 }
 
 /// Whether a value surely starts with a request that the program makes, as in
@@ -152,12 +163,17 @@ fn is_built(project: &Project, value: Place) -> bool {
         node = match tree.kind(node) {
             Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
             Kind::MethodCall { receiver, .. } => *receiver,
-            Kind::Call { callee, .. } => {
-                let mut names = file.names.globals(*callee).iter();
-                return names.any(|name| {
-                    let ty = name.rsplit("::").nth(1);
-                    ty == Some("Request")
-                });
+            Kind::Call { callee, args } => {
+                let names = file.names.globals(*callee);
+                let mut made = names.iter().map(|name| library::new_request(name));
+                let first = made.next().flatten();
+                match (first, args.first()) {
+                    // The names of different builds have to agree.
+                    _ if made.any(|other| other != first) => return false,
+                    (Some(NewRequest::Empty), _) => return true,
+                    (Some(NewRequest::OutOfTheFirst), Some(&arg)) => arg,
+                    _ => return false,
+                }
             }
             Kind::Path { .. } => {
                 let mut versions = file.names.versions_of(node);
@@ -232,10 +248,13 @@ fn is_passed_on(project: &Project, param: Place) -> bool {
     callers.any(|caller| {
         let at = caller.call;
         let tree = &project.file(at.file).tree;
-        let to = tree.around(at.node).next().map(|id| tree.name_node(id));
-        let to = to.and_then(|id| tree.kind(id).name());
+        let runs_it = |id: NodeId| {
+            let name = tree.kind(tree.name_node(id)).name();
+            matches!(tree.kind(id), Kind::MethodCall { args, .. } if args.contains(&at.node))
+                && name.is_some_and(|name| library::runs_it_here(tree.text(name)))
+        };
         matches!(tree.kind(at.node), Kind::Path { .. })
-            && to.is_none_or(|name| library::function(tree.text(name)).is_none())
+            && !tree.around(at.node).next().is_some_and(runs_it)
     })
 }
 

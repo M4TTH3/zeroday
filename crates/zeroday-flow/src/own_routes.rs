@@ -134,11 +134,9 @@ pub fn only_answers(project: &Project, function: Place, number: usize) -> bool {
         };
         let names = &project.file(file).names;
         let created = names.created_at(variable);
-        let uses = names.uses_of(variable).iter();
-        let mut uses = uses.filter(|&&node| node != created).peekable();
-        let mut goes = |&node: &NodeId| goes_to_a_server(project, Place { file, node }, &mut todo);
-        // Without any, the code that uses it can be in a macro.
-        if uses.peek().is_none() || !uses.all(&mut goes) {
+        let mut uses = names.uses_of(variable).iter();
+        let mut goes = |node: NodeId| goes_to_a_server(project, Place { file, node }, &mut todo);
+        if !uses.all(|&node| node == created || goes(node)) {
             return false;
         }
     }

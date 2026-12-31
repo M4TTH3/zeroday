@@ -136,7 +136,7 @@ A rule does not have to go by names alone:
 | What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()` |
 | Whether two pieces of code name the same variable or field | `a.is_same_variable(b)` |
 | Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(..)` |
-| Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number |
+| Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number. For a rule about something that has to end, such as a transaction, `exit.is_error()` is the right one, because a handler can refuse and still leave it open |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
 | What can leave a loop or a block: `break`, `return`, `?` and macros such as `bail!` | `one_loop.ways_out()` |
@@ -154,6 +154,7 @@ A rule does not have to go by names alone:
 | Where a text or a list is not too long | `cx.limited_texts()` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
 | The package that some code is in, with its features and dependencies | `code.package()`, or `cx.packages()` for all |
+| Whether two pieces of code are ever in one build | `one.is_built_with(other)` |
 | Which types have a trait | `cx.impls_of("crate::jobs::Job")`, with `self_type()` for each |
 | What a type derives, and what its attributes and comments say | `ty.derives("Serialize")`, `ty.has_attribute("deprecated")`, `ty.attribute_args("serde")`, `ty.docs()` |
 | Whether somebody wrote a reason above some code, beside it, or in the middle of a chain | `code.comments()` |
@@ -183,7 +184,7 @@ It knows axum with `utoipa-axum` and `aide`, actix, rocket and warp, and the usu
 
 | You want to know | Use |
 |---|---|
-| Which function or closure answers | `handlers()`. Empty if it is from a library |
+| Which function or closure answers | `handlers()`. Empty if it is from a library, or if zeroday does not know it |
 | The method and the address | `method()` and `path()`, such as `/api/users/{id}`. `pattern()` is `/api/users/{}`, to find two that are the same. It only leaves out the names, so `/{id}.json` and `/{id}.xml` stay different, and `/{id:[0-9]+}` is `/{:[0-9]+}` |
 | Whether it has an input such as `user: User` | `has_input("crate::auth::User")`. It also counts in `Extension`, `ReqData`, `Arc`, `Box`, `Rc` and tuples. Not in others such as `Option<User>` or `Json<User>`, because that can be anybody |
 | Whether a layer or `wrap` keeps others out | `is_behind("crate::auth::require_login")`. Not if it is only data, as in `Extension(auth)`, if it can be left out, as in `auth.unless("/open")`, or if a function of yours gets it as an input |
@@ -200,7 +201,7 @@ If it cannot know something, it says so, and a rule should not count that as goo
 - `is_served()` is `false` if it does not see where the server starts. Then there can be more in front of the address, and more layers.
 - The list is sorted by the place in the files, and not by the order in which a server looks at its routes. In actix the first one that fits wins, so there a `/{name}` can hide an `/about` that comes after it. zeroday does not tell you that.
 
-It does not find a server that a macro of a library makes. A router of your own is found if a method such as `app.get("/a", load)`, with the address first, stores the function or gives it to a router of a library. Your own functions around a `get(load)` are followed too, as in `route("/a", read(load))` with a `fn read<H>(run: H) -> MethodRouter { get(run).layer(limit) }`, also if a `macro_rules!` makes them.
+It does not find a server that a macro of a library makes. A router of your own is found if a method such as `app.get("/a", load)`, with the address first, stores the function or gives it to a router of a library. Your own functions around a `get(load)` are followed too, as in `route("/a", read(load))` with a `fn read<H>(run: H) -> MethodRouter { get(run).layer(limit) }`, also if a `macro_rules!` makes them. But if yours puts the function into a closure, as in `get(move |r: Request| async move { run(r).await })`, `handlers()` has that closure and not `load`.
 
 ### What a visitor can read
 
@@ -255,7 +256,7 @@ The issue then lists each step on the way. zeroday reports too much on purpose, 
 It still misses
 
 - data that goes through another server, or a function that is stored in a table
-- data that goes through an error, as in `Err(format!("no {name}"))`. A rule can ask for it with `.through_errors()`, and then the `Ok` and the `Err` count by themselves
+- data that goes through an error, as in `Err(format!("no {name}"))`. A rule can ask for it with `.through_errors()`, and then the `Ok` and the `Err` count by themselves. Even then, it does not see an error that your own `macro_rules` returns, one that a library makes, as in `BadNameSnafu { name }.fail()`, and one in a `Result` that goes through a channel or `partition(Result::is_ok)`
 - a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
 - data that a handler sends to a worker through a channel in the state of the server, as in `state.jobs.send(Job::Run { query })`
 - data that one function puts into a field and another one reads, if no code of the project calls both. That is common in a library, where `Header::read` fills `end` and `Header::size` uses it. A rule of yours can follow it with `through_fields()`, which finds more, but also more that is wrong

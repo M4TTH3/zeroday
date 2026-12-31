@@ -14,15 +14,19 @@ use crate::derefs::Derefs;
 use crate::exports::{self, Part};
 use crate::for_others::Exported;
 use crate::hidden::Hidden;
+use crate::imported::Imported;
 use crate::known::{KnownMethods, NameAt};
 use crate::leaving::LeavingMacros;
 use crate::macro_inputs::{AllMacroInputs, MacroInputs};
+use crate::made::Made;
 use crate::modules::{self, Above, Home, NO_PACKAGE, Package};
 use crate::names::{MAX_LENGTH, Names, Surroundings};
 use crate::orders::Orders;
 use crate::passed_on::PassedOn;
 use crate::passing_macros::PassingMacros;
 use crate::reach::Reach;
+use crate::together::Builds;
+use crate::types::Interfaces;
 use crate::{Kind, NodeId, Order, Span, Tree, Unread, Why, std_names, unseen};
 
 /// The number of a file in its [`Project`].
@@ -83,6 +87,11 @@ impl File {
         self.is_test && !self.is_example || self.tree.is_test(id)
     }
 
+    /// Whether both are part of one program or library. One package can have several.
+    pub(crate) fn is_in_one_crate_with(&self, other: &File) -> bool {
+        self.roots.iter().any(|root| other.roots.contains(root))
+    }
+
     /// The same as [`File::is_test`] for a piece of the text.
     pub fn is_test_at(&self, span: Span) -> bool {
         self.is_test || self.tree.is_test_at(span)
@@ -120,6 +129,7 @@ pub struct Project {
     pub(crate) reach: Reach,
     /// The functions that a method is, for those that we were told about.
     known: HashMap<Place, Vec<Place>>,
+    made: Made,
     calls: Calls,
     hidden: OnceLock<Hidden>,
     orders: Orders,
@@ -131,6 +141,9 @@ pub struct Project {
     /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
     in_macros: HashSet<String>,
     pub(crate) derefs: Derefs,
+    pub(crate) builds: Builds,
+    pub(crate) interfaces: Interfaces,
+    pub(crate) imported: Imported,
 }
 
 /// What the names in each file mean. A file can be several modules.
@@ -310,6 +323,9 @@ impl Project {
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
             in_macros: files.par_iter().flat_map_iter(names_in_macros).collect(),
             derefs,
+            builds: Builds::default(),
+            interfaces: Interfaces::default(),
+            imported: Imported::of(&files),
             files,
             definitions: named.definitions,
             cases: named.cases,
@@ -324,11 +340,36 @@ impl Project {
             reach: Reach::of(&packages),
             packages,
             known: HashMap::new(),
+            made: Made::default(),
             calls: Calls::default(),
         };
         project.known = project.places_of(known);
+        project.made = Made::of(&project);
+        project.add_made_types();
+        // What we found out before did not know these types.
+        project.interfaces = Interfaces::default();
         project.calls = Calls::of(&project);
         project
+    }
+
+    /// Adds the types that macros make to the others. The functions are not in there, because it
+    /// is not always sure where one belongs to.
+    fn add_made_types(&mut self) {
+        let mut found = Vec::new();
+        for (name, places) in self.made.all_defined() {
+            let is_type = |at: &&Place| {
+                let kind = self.file(at.file).tree.kind(at.node);
+                matches!(kind, Kind::TypeDef { .. } | Kind::Interface { .. })
+            };
+            let types = places.iter().filter(is_type);
+            found.extend(types.map(|&at| (name.to_owned(), at)));
+        }
+        for (name, at) in found {
+            let places = self.definitions.entry(name).or_default();
+            if !places.contains(&at) {
+                places.push(at);
+            }
+        }
     }
 
     /// Finds the calls and functions with these names.
@@ -415,6 +456,17 @@ impl Project {
         &self.calls
     }
 
+    /// The own macros that make functions or types, where a call does not say which names they
+    /// get. An example is a call in another macro, as in `make!($name)`.
+    pub fn unclear_macros(&self) -> impl Iterator<Item = &str> {
+        self.made.unclear()
+    }
+
+    /// What the project's own macros make.
+    pub(crate) fn made(&self) -> &Made {
+        &self.made
+    }
+
     /// Everything defined with this full name. There can be several, for
     /// example one for each operating system.
     pub fn defined(&self, full_name: &str) -> &[Place] {
@@ -429,7 +481,9 @@ impl Project {
 
     /// Whether something in the project has this full name.
     pub(crate) fn is_defined(&self, full_name: &str) -> bool {
-        self.definitions.contains_key(full_name) || self.cases.contains_key(full_name)
+        self.definitions.contains_key(full_name)
+            || self.cases.contains_key(full_name)
+            || !self.made.defined(full_name).is_empty()
     }
 
     /// The full name of everything in the project that has one.
@@ -463,7 +517,10 @@ impl Project {
 
     fn all_defined(&self, fits: impl Fn(&str) -> bool) -> Vec<Place> {
         let found = self.definitions.iter().filter(|(name, _)| fits(name));
-        found.flat_map(|(_, places)| places).copied().collect()
+        let made = self.made.all_defined().filter(|(name, _)| fits(name));
+        let made = made.flat_map(|(_, places)| places);
+        let found = found.flat_map(|(_, places)| places);
+        found.chain(made).copied().collect()
     }
 
     /// The full names of the project's structs, enums and unions.
@@ -673,16 +730,35 @@ impl Project {
 
     /// The full names a call, macro, definition or name may have, such as
     /// `sqlx::query`. Empty for `x.f()` and `x.name` if the type of `x` is not known.
+    ///
+    /// A `$name` in an own macro has the names of everything that the calls of the macro give.
     pub fn full_names(&self, at: Place) -> Vec<String> {
+        let mut names = self.names_as_written(at);
+        for name in &mut names {
+            if let Some(full) = self.made.name_from_here(self, at, name) {
+                *name = full;
+            }
+        }
+        self.made.full_names(self, at, &names).unwrap_or(names)
+    }
+
+    fn names_as_written(&self, at: Place) -> Vec<String> {
         let file = self.file(at.file);
         match file.tree.kind(at.node) {
             Kind::MethodCall { .. } => self.method_names(at),
             Kind::Field { .. } | Kind::FieldDef { .. } => self.field_name(at).into_iter().collect(),
+            Kind::Variant { .. } => self.case_name(at).into_iter().collect(),
             Kind::Named { .. } if self.is_named_field(at) => {
                 self.field_name(at).into_iter().collect()
             }
             _ => {
-                let names = file.names.globals(file.tree.name_node(at.node));
+                let name = file.tree.name_node(at.node);
+                // A `$name` in a macro, also in `$name(x)`.
+                if matches!(file.tree.kind(name), Kind::Other { name, .. } if *name == "metavariable")
+                {
+                    return vec![file.tree.text(file.tree.node(name).span).to_owned()];
+                }
+                let names = file.names.globals(name);
                 match self.of_parameter(at, names) {
                     needed if needed.is_empty() => names.to_vec(),
                     needed => needed,
@@ -741,6 +817,9 @@ impl Project {
 
     fn has_name(&self, at: Place, wanted: &str, fits: impl Fn(&str) -> bool) -> bool {
         let file = self.file(at.file);
+        if self.is_named_by_a_call(at) {
+            return self.full_names(at).iter().any(|name| fits(name));
+        }
         match file.tree.kind(at.node) {
             // Finding the type takes longer than comparing the name.
             Kind::MethodCall { method, .. } => {
@@ -751,15 +830,31 @@ impl Project {
                 if !matches!(kind, Kind::Named { .. }) || self.is_named_field(at) =>
             {
                 let name = kind.name().map(|name| file.tree.text(name));
-                name.is_some_and(|name| wanted.ends_with(name))
+                name.is_none_or(|name| wanted.ends_with(name))
                     && self.field_name(at).is_some_and(|name| fits(&name))
             }
+            Kind::Variant { .. } => self.case_name(at).is_some_and(|name| fits(&name)),
             _ => {
                 let node = file.tree.name_node(at.node);
                 file.names.globals(node).iter().any(|name| fits(name))
                     || file.names.written(node).any(|written| fits(written.name))
             }
         }
+    }
+
+    /// Whether this has its name from the call of a macro, as with `fn $name()` or `$name::new()`,
+    /// or as the `Key` after a `make!(Key)`.
+    fn is_named_by_a_call(&self, at: Place) -> bool {
+        if !self.made.can_name(at) {
+            return false;
+        }
+        let file = self.file(at.file);
+        let tree = &file.tree;
+        let own = tree.kind(at.node).name().map(|name| tree.text(name));
+        let mut names = file.names.globals(tree.name_node(at.node)).iter();
+        matches!(tree.kind(at.node), Kind::Other { name, .. } if *name == "metavariable")
+            || own.is_some_and(|name| name.starts_with('$'))
+            || names.any(|name| name.contains('$') || self.made.is_from_here(name))
     }
 
     /// Whether a full name ends with `wanted`, so `sqlx::query` is found by

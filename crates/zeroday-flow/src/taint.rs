@@ -665,6 +665,10 @@ impl Taint {
     /// If a function of a library fails, its error counts where your code names it, as in
     /// `lib::parse(text).map_err(|e| Fault(e.to_string()))`. A plain `lib::parse(text)?` does not
     /// give the `text` away.
+    ///
+    /// It does not see an error that your own `macro_rules` returns, one that a library makes, as
+    /// in `BadNameSnafu { name }.fail()`, and one in a `Result` that goes through a channel or
+    /// `partition(Result::is_ok)`.
     pub fn through_errors(mut self) -> Self {
         self.through_errors = true;
         self

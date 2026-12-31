@@ -12,8 +12,10 @@ use crate::Code;
 pub struct ValueEnd<'a> {
     /// The code where it ends:
     ///
-    /// - For a dropped one, the `return`, `x?`, `break`, `continue`, `drop(x)` or `x = other`. If
-    ///   it is only gone at the end of a block or a line, all of that.
+    /// - For a dropped one, the `return`, `x?`, `break`, `continue`, `drop(x)` or `x = other`. In a
+    ///   pattern, the `_` or `..`. If a call that got the value can fail, what somebody asks for the
+    ///   error, such as the `timeout(limit, x).await` in a `match`. If it is only gone at the end
+    ///   of a block or a line, all of that.
     /// - The call or macro that gets it.
     /// - The `return`, or the last value of the function.
     /// - The field, such as `self.job` for `self.job = job`.
@@ -30,13 +32,14 @@ impl<'a> Code<'a> {
     /// ```
     /// use zeroday_sdk::{Code, FileCx, ValueEndKind};
     ///
-    /// /// Every task that nobody keeps, so nobody sees if it had a panic.
-    /// fn forgotten<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
-    ///     let mut spawns = cx.calls("tokio::spawn");
-    ///     spawns.retain(|spawn| {
-    ///         spawn.value_ends().iter().any(|end| end.kind == ValueEndKind::Dropped)
+    /// /// Every directory that can be gone after the function, although somebody can still have its
+    /// /// path.
+    /// fn gone_too_soon<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut all = cx.calls("tempfile::tempdir");
+    ///     all.retain(|dir| {
+    ///         dir.value_ends().iter().any(|end| end.kind == ValueEndKind::Dropped)
     ///     });
-    ///     spawns
+    ///     all
     /// }
     /// ```
     ///
@@ -46,12 +49,27 @@ impl<'a> Code<'a> {
     ///
     /// You can also ask a variable or an input, such as each [`Code::params`] of a function that
     /// gets the value. If a pattern takes it apart, as in `let (tx, rx) = channel()`, each variable
-    /// has its own end. Ask the variable if only one of them matters.
+    /// has its own end, and a `_` or `..` next to them drops the rest. Ask the variable if only one
+    /// of them matters.
+    ///
+    /// It is empty if every way ends in a panic or never ends, and also if nobody knows, as for
+    /// code that is in no function. After 200 variables on the way it stops, so then some ends are
+    /// missing.
     ///
     /// - A panic ends every value, so that is not in the list. Neither is a `process::exit()`.
     /// - A call only gets what is written without a `&`. For a macro that is not known, nobody can
     ///   say, so that gets it too.
+    /// - An `.await` is no end. After `task.await?;`, the task is `Dropped` like all others. Name the
+    ///   `.await` in [`Code::value_ends_without`] if it matters whether somebody waits.
+    /// - If a call that got the value gives an error, as `timeout(limit, task).await?` can, the value
+    ///   is gone too. For `timeout(limit, connect()).await?` there was none yet. If the type is not
+    ///   known, a variable is taken for a value, and a call that is written right in there for a
+    ///   future.
+    /// - What a function of a library type gives is taken to have the value in it, as with
+    ///   `Box::pin(x)` and `Conn::open(x)`. Most other functions of a library only get it.
     /// - `job.map(|job| ..)` gets the value. Ask the input of the closure what happens to it there.
+    /// - It does not follow one field that goes somewhere, as in `takes(app.job)`. Then `app` is
+    ///   still `Dropped`.
     /// - The type is not known for most methods of a library. Those that take `self` count if they
     ///   are called `close`, `commit`, `finish`, `join`, `rollback`, `wait_with_output` or
     ///   `into_..`. For others, see [`Code::value_ends_without`].
@@ -62,6 +80,21 @@ impl<'a> Code<'a> {
     /// The same, but only for the ways where `done` says no to all that runs before the end. This
     /// finds what somebody forgot to end. [`Code::value_uses`] says whether something is done with
     /// this value, and not with another one.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx, ValueEndKind};
+    ///
+    /// /// Every task that nobody keeps or waits for, so nobody sees if it had a panic.
+    /// fn forgotten<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut spawns = cx.calls("tokio::spawn");
+    ///     spawns.retain(|spawn| {
+    ///         let task = spawn.value_uses();
+    ///         let ends = spawn.value_ends_without(|code| code.is_await() && task.contains(&code));
+    ///         ends.iter().any(|end| end.kind == ValueEndKind::Dropped)
+    ///     });
+    ///     spawns
+    /// }
+    /// ```
     ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx, ValueEndKind};

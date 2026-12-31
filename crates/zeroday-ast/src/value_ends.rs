@@ -3,24 +3,29 @@
 //! This follows a value like [`while_alive`](crate::while_alive), but only on the ways where it is
 //! there. After `if let Ok(x) = make()`, there is no value in the `else`.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
-use crate::life::{Fate, Life, Stay, left_by};
-use crate::{After, Answer, ExitKind, Kind, NodeId, Order, Place, Project, Tree};
+use crate::life::{Fate, Life, Stay, is_case, left_by};
+use crate::same::is_of_other_enum;
+use crate::ways_out::MacroJump;
+use crate::{After, Answer, ExitKind, Gives, Kind, NodeId, Order, Place, Project, Tree, gives};
 
 /// What happens to a value in the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum ValueEndKind {
     /// Nobody has it any more. That is at the end of a block or a line, with a `return`, `x?` or
-    /// `break`, with `drop(x)`, or if another value takes its place.
+    /// `break`, with `drop(x)`, or if another value takes its place. It is also so for a `_` or `..`
+    /// in a pattern, and if a call that got it gives an error, as in `timeout(limit, x).await?`.
     Dropped,
     /// A function, a method or a macro gets it, and what that gives does not have it.
     GivenTo,
     /// The function, closure or `async` block gives it back.
     Returned,
     /// It is in a field from then on, as after `self.job = job`, or in something like `*x` or
-    /// `list[0]`.
+    /// `list[0]`. That can also be a field of a variable, which can be gone soon. Then ask that
+    /// variable what happens to it.
     InField,
 }
 
@@ -57,15 +62,16 @@ pub fn value_ends(
     let follow = Follow {
         tree,
         life: Life::new(project, root, true),
-        root: root.node,
+        place: root,
+        first: value,
         body,
         last: tree.last_values(body).into_iter().collect(),
         is_drop: &|call| is_drop(project, Place { node: call, ..root }),
     };
     let mut found = ValueEnds::default();
     let mut known = HashSet::from([value]);
-    let mut todo = vec![value];
-    while let Some(start) = todo.pop() {
+    let mut todo = vec![(value, Past::default())];
+    while let Some((start, past)) = todo.pop() {
         if let Kind::Assign { target, .. } = *tree.kind(start)
             && project.file(root.file).names.variable(target).is_none()
         {
@@ -77,18 +83,28 @@ pub fn value_ends(
             continue;
         }
         let stay = follow.life.stay(start);
-        let values: HashSet<NodeId> = stay.values.iter().copied().collect();
+        let values = follow.pasts(&stay, past);
         let stop = |node| done(node) || stay.is_left_at(tree, node);
-        let never = |answer| is_without(project, root, &values, answer);
+        // Values that somebody asked for an error.
+        let asked = RefCell::new(Vec::new());
+        let never = |answer| {
+            let without = is_without(project, root, &values, answer);
+            asked.borrow_mut().extend(without);
+            without.is_some()
+        };
         let Some(after) = order.after_unless(tree, start, &stop, &never) else {
             continue;
         };
-        for next in follow.next(&stay, &after, done) {
+        let next = follow.next(&stay, &after, done);
+        found.ends.extend(follow.left_out(&stay, &next));
+        let lost = follow.lost(&values, asked.into_inner(), &after);
+        found.ends.extend(lost);
+        found.ends.extend(follow.ends(&stay, &values, &after, done));
+        for next in next {
             if known.len() < MAX_STAYS && known.insert(next) {
-                todo.push(next);
+                todo.push((next, follow.past_of(next, &stay, &values, past)));
             }
         }
-        found.ends.extend(follow.ends(&stay, &values, &after, done));
         found.values.extend(follow.used(&stay, start, &after));
     }
     found.ends.sort_unstable();
@@ -98,10 +114,34 @@ pub fn value_ends(
     found
 }
 
+/// What we know about a value from the places where it was before.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Past {
+    /// Somebody waited for it or opened it, so it is no future.
+    is_ready: bool,
+    /// It went into a call that can fail, as in `timeout(limit, x)`. If that gives an error, there
+    /// was a value, and it is gone now. For an error of the first call, there never was one.
+    can_be_lost: bool,
+    /// Whether that call got it right from another call, as in `timeout(limit, connect())`.
+    is_direct: bool,
+}
+
+impl Past {
+    /// After a `?` or an `Ok(x)`.
+    const OPEN: Past = Past {
+        is_ready: true,
+        can_be_lost: false,
+        is_direct: false,
+    };
+}
+
 struct Follow<'a> {
     tree: &'a Tree,
     life: Life<'a>,
-    root: NodeId,
+    /// The function that all of it is in.
+    place: Place,
+    /// The code that somebody asked about.
+    first: NodeId,
     body: NodeId,
     /// The last values of the function.
     last: HashSet<NodeId>,
@@ -117,22 +157,35 @@ impl Follow<'_> {
         let is_passed = |node: &&NodeId| after.nodes.binary_search(node).is_ok();
         found.extend(stay.also.iter().filter(is_passed));
         // In `let (a, b) = make();`, the way stops at the `a`, but the `b` has a part too.
-        let patterns = found.iter().filter_map(|&node| self.pattern_around(node));
-        let patterns: HashSet<NodeId> = patterns.collect();
+        let patterns = self.patterns_of(&found);
         let others = stay.next.iter().chain(&stay.also);
-        let is_in_same = |&&node: &&NodeId| {
-            let pattern = self.pattern_around(node);
-            pattern.is_some_and(|pattern| patterns.contains(&pattern))
+        let is_in_same = |node: &&NodeId| {
+            self.is_variable(node) && patterns.contains(&self.pattern_around(**node))
         };
         found.extend(others.filter(is_in_same));
         found
     }
 
-    /// All of the pattern that a new variable is in.
-    fn pattern_around(&self, node: NodeId) -> Option<NodeId> {
-        if !matches!(self.tree.kind(node), Kind::Binding { .. }) {
-            return None;
-        }
+    /// Each `_` and `..` next to a variable that gets a part of the value.
+    fn left_out(&self, stay: &Stay, next: &[NodeId]) -> Vec<(NodeId, ValueEndKind)> {
+        let patterns = self.patterns_of(next);
+        let left_out = stay.left_out.iter().copied();
+        let left_out = left_out.filter(|&node| patterns.contains(&self.pattern_around(node)));
+        left_out.map(|node| (node, ValueEndKind::Dropped)).collect()
+    }
+
+    /// The patterns that these variables are in.
+    fn patterns_of(&self, variables: &[NodeId]) -> HashSet<NodeId> {
+        let variables = variables.iter().filter(|node| self.is_variable(node));
+        variables.map(|&node| self.pattern_around(node)).collect()
+    }
+
+    fn is_variable(&self, node: &NodeId) -> bool {
+        matches!(self.tree.kind(*node), Kind::Binding { .. })
+    }
+
+    /// All of the pattern that a part of it is in.
+    fn pattern_around(&self, node: NodeId) -> NodeId {
         let is_part = |&id: &NodeId| {
             !matches!(
                 self.tree.kind(id),
@@ -140,14 +193,177 @@ impl Follow<'_> {
             )
         };
         let around = self.tree.around(node).take_while(is_part);
-        Some(around.last().unwrap_or(node))
+        around.last().unwrap_or(node)
+    }
+
+    /// All code that has the value here, with what we know about it there.
+    fn pasts(&self, stay: &Stay, start: Past) -> HashMap<NodeId, Past> {
+        let mut past = start;
+        let mut before = None;
+        let pasts = stay.values.iter().map(|&node| {
+            if let Some(before) = before.filter(|_| stay.is_line) {
+                past = self.past_after(past, before, node);
+            }
+            before = Some(node);
+            (node, past)
+        });
+        pasts.collect()
+    }
+
+    /// What we know about `node`, which has the value `before` in it or gives it back.
+    fn past_after(&self, past: Past, before: NodeId, node: NodeId) -> Past {
+        let into_call = |can_be_lost| Past {
+            can_be_lost,
+            is_direct: matches!(
+                self.tree.kind(before),
+                Kind::Call { .. } | Kind::MethodCall { .. }
+            ),
+            ..past
+        };
+        match self.tree.kind(node) {
+            Kind::Await { .. } => {
+                let is_same = past.can_be_lost && !past.is_ready && self.waits_for_it(past, before);
+                Past {
+                    is_ready: true,
+                    can_be_lost: past.can_be_lost && !is_same,
+                    ..past
+                }
+            }
+            Kind::OrReturn { .. } => Past::OPEN,
+            Kind::Call { callee, .. } => {
+                into_call(!is_case(self.tree, *callee) && self.can_fail(node, true))
+            }
+            Kind::MethodCall {
+                receiver, method, ..
+            } if *receiver == before => match (self.tree.text(*method), self.gives(node)) {
+                (_, Some(Gives::Inside | Gives::InsideOr | Gives::Swapped)) => Past::OPEN,
+                (_, Some(_)) => past,
+                (name, None) => into_call(self.can_fail(node, name == "try_into")),
+            },
+            Kind::MethodCall { .. } | Kind::New { .. } | Kind::Macro { .. } => Past::OPEN,
+            _ => past,
+        }
+    }
+
+    /// What a method of a library gives.
+    fn gives(&self, call: NodeId) -> Option<Gives> {
+        let Kind::MethodCall { method, .. } = *self.tree.kind(call) else {
+            return None;
+        };
+        let gives = gives(self.tree.text(method))?;
+        self.life.own_functions(call).is_empty().then_some(gives)
+    }
+
+    /// Whether a call can give an error. `or` is for one that is not in the project.
+    fn can_fail(&self, call: NodeId, or: bool) -> bool {
+        let functions = self.life.own_functions(call);
+        let mut results = functions.iter().map(|function| {
+            let tree = &self.life.project.file(function.file).tree;
+            match *tree.kind(function.node) {
+                Kind::Function { result, .. } => {
+                    result.map_or("", |result| tree.text(tree.node(result).span))
+                }
+                _ => "",
+            }
+        });
+        match functions.is_empty() {
+            true => or,
+            false => results.any(|ty| ty.contains("Result") || ty.contains("Option")),
+        }
+    }
+
+    /// Whether the `.await` after a call such as `Box::pin(x)` or `timeout(limit, x)` waits for a
+    /// future `x`. Until then, there is only the future and no value.
+    fn waits_for_it(&self, past: Past, call: NodeId) -> bool {
+        // These only pass on what the future gives.
+        let is_around = match self.tree.kind(call) {
+            Kind::Call { callee, .. } => {
+                let name = self.tree.kind(*callee).name();
+                let name = name.map_or("", |name| self.tree.text(name));
+                matches!(name, "from" | "new" | "pin")
+            }
+            _ => false,
+        };
+        let first = Place {
+            node: self.first,
+            ..self.place
+        };
+        // If nobody knows, a variable has something like a task. Futures seldom have a name.
+        let ty = self.life.project.type_of(first);
+        is_around || ty.map_or(past.is_direct, |ty| ty.awaited().is_some())
+    }
+
+    /// What we know about the next place of a value.
+    fn past_of(
+        &self,
+        next: NodeId,
+        stay: &Stay,
+        values: &HashMap<NodeId, Past>,
+        start: Past,
+    ) -> Past {
+        let last = stay.values.last().filter(|_| stay.is_line);
+        let last = last.and_then(|last| values.get(last)).copied();
+        let from = last.unwrap_or(start);
+        if !self.is_variable(&next) {
+            return values.get(&next).copied().unwrap_or(from);
+        }
+        let mut around = self.tree.around(next);
+        // After `Ok(x)`, all that could go wrong did not.
+        let is_opened = |id: NodeId| match self.tree.kind(id) {
+            Kind::Pattern {
+                path: Some(path), ..
+            } => {
+                let name = self.tree.kind(*path).name();
+                name.is_some_and(|name| matches!(self.tree.text(name), "Ok" | "Some"))
+            }
+            _ => false,
+        };
+        let on = around.find_map(|id| match *self.tree.kind(id) {
+            _ if is_opened(id) => Some(None),
+            Kind::Let { value, .. } => Some(value),
+            Kind::LetCondition { value, .. } => Some(Some(value)),
+            Kind::Match { on, .. } => Some(Some(on)),
+            _ => None,
+        });
+        match on.flatten() {
+            Some(on) => values.get(&on).copied().unwrap_or(from),
+            None => Past::OPEN,
+        }
+    }
+
+    /// Where a call that got the value gave an error, so that nobody has it any more. `asked` are the
+    /// values that somebody asked for it.
+    fn lost(
+        &self,
+        values: &HashMap<NodeId, Past>,
+        asked: Vec<NodeId>,
+        after: &After,
+    ) -> Vec<(NodeId, ValueEndKind)> {
+        // The `x.unwrap_or(y)` and `x?` after such a call.
+        let opened = values.keys().copied().filter(|&node| {
+            let value = match *self.tree.kind(node) {
+                Kind::OrReturn { value } => value,
+                Kind::MethodCall { receiver, .. } if self.gives(node) == Some(Gives::InsideOr) => {
+                    receiver
+                }
+                _ => return false,
+            };
+            values.get(&value).is_some_and(|past| past.can_be_lost)
+        });
+        let asked = asked.into_iter();
+        let asked = asked.filter(|value| values.get(value).is_some_and(|past| past.can_be_lost));
+        let is_reached = |node: &NodeId| {
+            after.nodes.binary_search(node).is_ok() || after.stops.binary_search(node).is_ok()
+        };
+        let lost = opened.chain(asked).filter(is_reached);
+        lost.map(|node| (node, ValueEndKind::Dropped)).collect()
     }
 
     /// Where the value ends while it is here.
     fn ends(
         &self,
         stay: &Stay,
-        values: &HashSet<NodeId>,
+        values: &HashMap<NodeId, Past>,
         after: &After,
         done: &dyn Fn(NodeId) -> bool,
     ) -> Vec<(NodeId, ValueEndKind)> {
@@ -160,8 +376,8 @@ impl Follow<'_> {
                 _ => kind == ExitKind::End,
             };
             if is_last {
-                is_over |= stay.scope == self.root;
-            } else if kind == ExitKind::Panic || values.contains(&node) {
+                is_over |= stay.scope == self.place.node;
+            } else if kind == ExitKind::Panic || values.contains_key(&node) {
                 // There is no value in an `x?` that ends the function.
             } else if node == stay.scope && matches!(stay.fate, Fate::Returned(_)) {
                 is_over = true;
@@ -169,13 +385,29 @@ impl Follow<'_> {
                 found.push(node);
             }
         }
+        // The ones of your own macros that go on with the next round.
+        let mut again = Vec::new();
         for &node in &after.nodes {
-            if let Kind::Break { label, .. } = *self.tree.kind(node)
-                && let Some(left) = left_by(self.tree, node, label)
-                && (!stay.has(self.tree, left) || left == stay.scope && stay.is_each_round)
-                && !values.contains(&node)
-            {
-                found.push(node);
+            let is_left = |left: NodeId| {
+                !stay.has(self.tree, left) || left == stay.scope && stay.is_each_round
+            };
+            match *self.tree.kind(node) {
+                _ if values.contains_key(&node) => {}
+                Kind::Break { label, .. } => {
+                    let left = left_by(self.tree, node, label);
+                    found.extend(left.filter(|&left| is_left(left)).map(|_| node));
+                }
+                Kind::Macro { .. } => {
+                    // Most macros are in no loop, and this is faster to find out.
+                    let left = left_by(self.tree, node, None).filter(|&left| is_left(left));
+                    let call = Place { node, ..self.place };
+                    match left.and_then(|_| MacroJump::of(self.life.project, call)) {
+                        Some(jump) if jump.has_break => found.push(node),
+                        Some(_) => again.push(node),
+                        None => {}
+                    }
+                }
+                _ => {}
             }
         }
         let has_break = !found.is_empty();
@@ -192,16 +424,17 @@ impl Follow<'_> {
         }
         // After the last round of `for x in list`, there is nothing left.
         let is_apart = match *self.tree.kind(stay.scope) {
-            Kind::For { over, .. } => values.contains(&over) && !stay.next.is_empty(),
+            Kind::For { over, .. } => values.contains_key(&over) && !stay.next.is_empty(),
             _ => false,
         };
         let is_passed = after.nodes.binary_search(&stay.scope).is_ok();
-        is_over |= is_passed && !is_apart && !(stay.is_each_round && has_break);
+        let has_jump = has_break || !again.is_empty();
+        is_over |= is_passed && !is_apart && !(stay.is_each_round && has_jump);
         // After a guard that says no, the next arm has it.
         let has_guard = matches!(self.tree.kind(stay.scope), Kind::Arm { guard: Some(_), .. });
-        // Such as one of your own macros with a `break`.
-        let is_lost =
-            is_elsewhere && !is_passed && !has_break && !has_guard && stay.also.is_empty();
+        found.extend(again);
+        // It went on somewhere else, and nobody knows how.
+        let is_lost = is_elsewhere && !is_passed && !has_jump && !has_guard && stay.also.is_empty();
         let mut found: Vec<_> = found
             .into_iter()
             .map(|node| (node, ValueEndKind::Dropped))
@@ -222,7 +455,7 @@ impl Follow<'_> {
 
     fn at_the_end(&self, stay: &Stay) -> (NodeId, ValueEndKind) {
         match stay.fate {
-            Fate::Dropped if stay.scope == self.root => (self.body, ValueEndKind::Dropped),
+            Fate::Dropped if stay.scope == self.place.node => (self.body, ValueEndKind::Dropped),
             Fate::Dropped => (stay.scope, ValueEndKind::Dropped),
             Fate::GivenTo(call) if (self.is_drop)(call) => (call, ValueEndKind::Dropped),
             Fate::GivenTo(call) => (call, ValueEndKind::GivenTo),
@@ -237,7 +470,7 @@ impl Follow<'_> {
         };
         // A closure is one piece of code here, so what is in it is not in the list.
         let is_here = |node: &NodeId| {
-            let root = Order::root_of(self.tree, *node).filter(|&root| root != self.root);
+            let root = Order::root_of(self.tree, *node).filter(|&root| root != self.place.node);
             is_seen(root.as_ref().unwrap_or(node))
         };
         let is_value = |&node: &NodeId| {
@@ -272,22 +505,27 @@ fn is_drop(project: &Project, call: Place) -> bool {
         || !names.is_empty() && names.iter().all(is_it)
 }
 
-/// Whether there is no value if a question has this answer. That is so for a yes to `Err(_)` or
-/// `x.is_none()`, and for a no to `Ok(_)`.
-fn is_without(project: &Project, root: Place, values: &HashSet<NodeId>, answer: Answer) -> bool {
+/// The value that is not there if a question has this answer. That is the `x` for a yes to
+/// `x.is_none()` and to `Err(_)`, and for a no to `Ok(_)`.
+fn is_without(
+    project: &Project,
+    root: Place,
+    values: &HashMap<NodeId, Past>,
+    answer: Answer,
+) -> Option<NodeId> {
     let tree = &project.file(root.file).tree;
-    let is_value = |node: NodeId| {
+    let value_in = |node: NodeId| {
         let mut node = node;
         loop {
-            if values.contains(&node) {
-                return true;
+            if values.contains_key(&node) {
+                return Some(node);
             }
             node = match tree.kind(node) {
                 Kind::Borrow { value, .. } => *value,
                 Kind::MethodCall {
                     receiver, method, ..
                 } if matches!(tree.text(*method), "as_deref" | "as_mut" | "as_ref") => *receiver,
-                _ => return false,
+                _ => return None,
             };
         }
     };
@@ -296,11 +534,19 @@ fn is_without(project: &Project, root: Place, values: &HashSet<NodeId>, answer: 
         Kind::MethodCall {
             receiver, method, ..
         } => {
-            return match tree.text(method) {
-                "is_err" | "is_none" => answer.is && is_value(receiver),
-                "is_ok" | "is_some" => !answer.is && is_value(receiver),
+            let is_missing = match tree.text(method) {
+                "is_err" | "is_none" => answer.is,
+                "is_ok" | "is_some" => !answer.is,
                 _ => false,
             };
+            let value = value_in(receiver).filter(|_| is_missing)?;
+            // One of your own can say anything.
+            let call = Place {
+                node: question,
+                ..root
+            };
+            let functions = project.calls().named_targets(project, call);
+            return functions.is_empty().then_some(value);
         }
         Kind::LetCondition { pattern, value }
         | Kind::Let {
@@ -316,24 +562,38 @@ fn is_without(project: &Project, root: Place, values: &HashSet<NodeId>, answer: 
             });
             match on.map(|on| tree.kind(on)) {
                 Some(&Kind::Match { on, .. }) => (question, on),
-                _ => return false,
+                _ => return None,
             }
         }
     };
-    let fits = || {
-        Fits::of(
-            project,
-            Place {
-                node: pattern,
-                ..root
-            },
-        )
+    let value = value_in(on)?;
+    let pattern = Place {
+        node: pattern,
+        ..root
     };
-    is_value(on)
-        && match answer.is {
-            true => !fits().some,
-            false => fits().all,
-        }
+    let fits = Fits::of(project, pattern);
+    let is_missing = match answer.is {
+        true => !fits.some,
+        false => fits.all && !has_other_case(project, pattern),
+    };
+    is_missing.then_some(value)
+}
+
+/// Whether the `match` of this pattern has another arm for a good value with a name in it. Then the
+/// `A(x)` of a library is no struct, but one of a few cases.
+fn has_other_case(project: &Project, pattern: Place) -> bool {
+    let tree = &project.file(pattern.file).tree;
+    let arm = tree.node(pattern.node).parent;
+    let on = arm.and_then(|arm| tree.node(arm).parent);
+    let Some(Kind::Match { arms, .. }) = on.map(|on| tree.kind(on)) else {
+        return false;
+    };
+    let later = arms.iter().skip_while(|&&other| Some(other) != arm).skip(1);
+    let mut patterns = later.filter_map(|&arm| match *tree.kind(arm) {
+        Kind::Arm { pattern, .. } => Some(pattern),
+        _ => None,
+    });
+    patterns.any(|node| Fits::of(project, Place { node, ..pattern }).has_name)
 }
 
 /// For which good values a pattern is.
@@ -342,15 +602,21 @@ struct Fits {
     some: bool,
     /// For all of them, as `Ok(x)` is.
     all: bool,
+    /// Whether a good value has to be of some type or case, as in `Ok(Point { x, y })`.
+    has_name: bool,
 }
 
 impl Fits {
     fn of(project: &Project, pattern: Place) -> Self {
-        let tree = &project.file(pattern.file).tree;
+        let file = project.file(pattern.file);
+        let tree = &file.tree;
         let mut fits = Fits {
             some: false,
             all: false,
+            has_name: false,
         };
+        // An enum of your own with an `Ok` can have more than an `Err` next to it.
+        let mut is_other = false;
         let mut todo = vec![pattern.node];
         while let Some(node) = todo.pop() {
             let path = match tree.kind(node) {
@@ -360,16 +626,24 @@ impl Fits {
                 _ => node,
             };
             let name = tree.kind(path).name().map_or("", |name| tree.text(name));
+            let is_own = matches!(name, "Ok" | "Some" | "None") && is_of_other_enum(file, path);
+            is_other |= is_own;
             match (tree.kind(node), name) {
-                (_, "Err" | "None") => {}
+                (_, "Err") => {}
+                (_, "None") if !is_own => {}
                 (Kind::Pattern { parts, .. }, "Ok" | "Some") => todo.extend(parts),
                 (Kind::AnyOf { options }, _) => todo.extend(options),
-                _ => {
+                (kind, _) => {
                     fits.some = true;
                     fits.all |= always_fits(project, Place { node, ..pattern });
+                    fits.has_name |= matches!(
+                        kind,
+                        Kind::Path { .. } | Kind::Pattern { path: Some(_), .. }
+                    );
                 }
             }
         }
+        fits.all &= !is_other;
         fits
     }
 }

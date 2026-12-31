@@ -85,6 +85,7 @@ fn the_data_and_the_error_are_apart() {
         "f { check(p.name).map(|x| see(x)); }",
         "f { check(p.name).and_then(|x| see(x)); }",
         "f { check(p.name).map_or_else(|_| (), |x| see(x)); }",
+        "f { Some(1).map_or(p.name, |x| see(x)); }",
         "fn f(Query(p): Query<P>) -> Result<(), String> { let x = check(p.name)?; see(x); Ok(()) }",
         "f { if let Err(e) = load(p.name) { see(e) } }",
         "f { load(p.name).map_err(|e| see(e)); }",
@@ -112,6 +113,9 @@ fn the_data_and_the_error_are_apart() {
             "f { see(load(p.name).unwrap_or_else(|_| String::new())) }",
             "f { see(load(p.name).map(|x| x.len2()).unwrap()) }",
             "f { load(p.name).map_or_else(|_| (), |x| see(x)); }",
+            "f { load(p.name).map_or((), |x| see(x)); }",
+            "f { see(Some(1).map_or(p.name, |x| other(x))) }",
+            "f { Own.map_or(p.name, |x| see(x)); } struct Own; impl Own { fn map_or(self, a: S, f: impl Fn(S)) { f(a) } }",
             "fn f(Query(p): Query<P>) -> Result<(), Fault> { see(load(p.name)?); Ok(()) }",
             // Nobody can read this one, so its error can have anything.
             "f { if let Err(e) = lib::check(p.name) { see(e) } }",
@@ -234,6 +238,19 @@ fn a_result_in_other_code() {
         "f { show(check(p.name)) } fn show(r: Result<u8, String>) { if let Ok(x) = r { see(x) } }",
         "f { show(load(p.name)) } fn show(r: Result<String, Fault>) { if let Err(e) = r { see(e) } }",
     ]);
+}
+
+/// A `?` gives a `None` to the caller, and there is nothing in that.
+#[test]
+fn a_none_that_goes_up() {
+    let up = |body: &str| {
+        format!(
+            "f {{ if let Some(Err(e)) = up(p.name) {{ see(e) }} }}
+             fn up(name: String) -> Option<Result<u8, String>> {{ {body} }}"
+        )
+    };
+    not_found(&[&up("let r = Some(check(name))?; None")]);
+    found(&[&up("let r = Some(check(name))?; Some(r)")]);
 }
 
 /// A check of the project still counts if somebody changes its error.
@@ -365,6 +382,28 @@ fn other_ways_to_write_an_error() {
          fn each(name: String, n: u8) -> Result<u8, String> { if n == 0 { return Err(name) } each(name, n - 1)?; Ok(1) }",
     ] {
         assert_eq!(up(code), [0, 1], "{code}");
+    }
+    // `Err` is a function too.
+    for code in [
+        "fn up(name: String) -> Result<u8, String> { Some(name).map_or(Ok(1), Err) }",
+        "fn up(name: String) -> Result<u8, String> { Some(name).map_or_else(|| Ok(1), Result::Err) }",
+        "fn up(name: String) -> Result<u8, String> { check(name).map_or_else(Err, Ok) }",
+        "fn up(name: String) -> Result<u8, String> { check(name).or_else(Err) }",
+        "fn up(name: String) -> Result<u8, String> { load(name).map(Err::<u8, String>)? }",
+        "fn up(name: String) -> Result<u8, String> { load(name).and_then(Err) }",
+        "fn up(name: String) -> Result<u8, String> { Some(name).map(Err::<u8, String>).transpose()?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { match Some(name).map(Err::<u8, String>) { Some(r) => r, None => Ok(1) } }",
+        "fn up(name: String) -> Result<Vec<u8>, String> { vec![name].into_iter().map(Err::<u8, String>).collect() }",
+    ] {
+        assert_eq!(up(code), [0, 1], "{code}");
+    }
+    for code in [
+        "fn up(name: String) -> Result<u8, String> { Some(name).map_or(Ok(1), |_| Err(1)) }",
+        "fn up(name: String) -> Result<u8, String> { Some(1).map_or(Ok(name), Err) }",
+        "fn up(name: String) -> Result<u8, String> { load(name).map_or_else(Err, |_| Ok(1)) }",
+        "fn up(name: String) -> Result<u8, String> { load(name).or_else(Err) }",
+    ] {
+        assert_eq!(up(code), [0, 0], "{code}");
     }
     // An `Option` has no error, and neither has your own type with an `Err`.
     for code in [

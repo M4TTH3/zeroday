@@ -4,6 +4,8 @@
 //! value can still be `x`, but it does not have to be. So this is one table with what a method
 //! does, and each question says which of that it means.
 
+use crate::{File, Kind, NodeId};
+
 /// What a method gives, by the value that it is called on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gives {
@@ -46,6 +48,26 @@ pub fn gives(method: &str) -> Option<Gives> {
         "into_inner" => Gives::Held,
         _ => return None,
     })
+}
+
+/// Whether a name such as `None` is a variant of something other than an `Option` or a `Result`, as
+/// in `Level::None`.
+pub fn is_of_other_enum(file: &File, name: NodeId) -> bool {
+    let is_other = |owner: &str| {
+        let is_usual = owner.ends_with("Option") || owner.ends_with("Result");
+        owner.starts_with(char::is_uppercase) && !is_usual
+    };
+    let owner_in = |name: &str| {
+        let owner = name.rsplit("::").nth(1);
+        owner.is_some_and(|owner| is_other(owner.trim()))
+    };
+    let names = file.names.globals(name);
+    match (names, file.tree.kind(name)) {
+        ([], Kind::Path { .. } | Kind::NamedType { .. }) => {
+            owner_in(file.tree.text(file.tree.node(name).span))
+        }
+        (names, _) => names.iter().any(|name| owner_in(name)),
+    }
 }
 
 #[cfg(test)]

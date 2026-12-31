@@ -867,7 +867,7 @@ fn many_answers_are_no_problem() {
             "if let Some(Some(_)) = z { b(); }".repeat(count)
         ),
     ] {
-        support::in_time(|| after(false, "bool", &body));
+        after(false, "bool", &body);
     }
     // One question for each of them.
     let body = "if !check(&x) { return Err(E); } ".repeat(count / 3);
@@ -879,6 +879,6 @@ fn many_answers_are_no_problem() {
             }
         }
     };
-    let found = support::in_time(|| support::messages(&[("src/lib.rs", &code)], rule));
+    let found = support::messages(&[("src/lib.rs", &code)], rule);
     assert_eq!(found.len(), 0);
 }

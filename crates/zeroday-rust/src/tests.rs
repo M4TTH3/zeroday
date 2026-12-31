@@ -996,6 +996,49 @@ fn names_that_mean_something_else_can_be_bound() {
     )]);
 }
 
+#[test]
+fn a_type_can_have_the_signs_of_a_value() {
+    let arc = "Binding y, Cast(Path x, NamedType Arc(NamedType Log))";
+    let code = |text: &str| format!("let y = x as {text};");
+    for text in [
+        "Arc::<Log>",
+        "Arc :: <Log>",
+        "&Arc::<Log>",
+        "&mut Arc::<Log>",
+    ] {
+        check(&[(&code(text), &format!("Let({arc})"))]);
+    }
+    check(&[
+        (
+            "let y = x as std::Arc::<Log>;",
+            "Let(Binding y, Cast(Path x, NamedType std::Arc(NamedType Log)))",
+        ),
+        (
+            "let mut y: Vec::<Log> = z;",
+            "Let(Binding y, NamedType Vec(NamedType Log), Path z)",
+        ),
+        // A value next to it stays as it is.
+        (
+            "f(x as Arc::<Log>, Vec::<u8>::new());",
+            "Call(Path f, Cast(Path x, NamedType Arc(NamedType Log)), Call(Path Vec::new(NamedType u8)))",
+        ),
+    ]);
+}
+
+#[test]
+fn a_function_can_have_the_name_of_a_type() {
+    check(&[
+        (
+            "char::<_, E>('+')(x);",
+            "Call(Call(Path char(NamedType _, NamedType E), '+'), Path x)",
+        ),
+        (
+            "alt((char::<_, E>('+'), char('-')));",
+            "Call(Path alt, List(Call(Path char(NamedType _, NamedType E), '+'), Call(Path char, '-')))",
+        ),
+    ]);
+}
+
 /// Looking for attributes must not read the rest of the file for each one.
 #[test]
 fn a_macro_can_have_the_name_of_a_type() {
@@ -1040,6 +1083,9 @@ fn unknown_attributes_are_found_fast() {
         format!("fn f({}) {{}}", "#[a] #[b] x: u8, ".repeat(5_000)),
         format!("fn f(x: Box<dyn {} A>) {{}}", "'a + ".repeat(30_000)),
         format!("struct S {{ {} }} +", "#[a] x: u8, ".repeat(10_000)),
+        format!("fn f() {{ {}x }} +", "x as Arc::<A> as ".repeat(10_000)),
+        format!("fn f() {{ a::{}::<A> }} +", "b::".repeat(100_000)),
+        format!("fn f() {{ x as {}Arc::<A> }} +", "&".repeat(100_000)),
     ] {
         let start = crate::thread_time();
         tree(&code);

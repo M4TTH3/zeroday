@@ -44,14 +44,37 @@ impl<'a> Exit<'a> {
     ///
     /// The value can be from another function of yours. After `return refuse();` this is `false` if
     /// all that `refuse` can give is an `Err(..)` or a refusal.
+    ///
+    /// This is for what only has to happen if the visitor got what they wanted. A transaction or a
+    /// lock also has to end if a handler refuses, so ask [`Exit::is_error`] for those.
     pub fn ends_well(&self) -> bool {
         let is_good = |answer: &Answer| matches!(answer, Answer::Status(..400));
         !self.is_error()
             && answers(self).is_none_or(|all| all.is_empty() || all.iter().any(is_good))
     }
 
-    /// Whether the code that called this function surely sees an error, or does not go on at all.
-    pub(crate) fn is_error(&self) -> bool {
+    /// Whether the function stops with an error or a panic here, such as `Err(..)`, `x?` or
+    /// `bail!(..)`. An answer such as `StatusCode::NOT_FOUND` is none, and neither is
+    /// `return save()`, which can give an error.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Exit, FileCx, Findings};
+    ///
+    /// /// After an error, everybody knows that nothing was saved. All other ways have to say how
+    /// /// the transaction ends, also if the visitor gets a "not found".
+    /// fn check_file(cx: &FileCx, out: &mut Findings) {
+    ///     for begin in cx.method_calls("begin") {
+    ///         let is_open = begin.if_it_says(true);
+    ///         let mut exits =
+    ///             is_open.exits_without(|code| matches!(code.name(), "commit" | "rollback"));
+    ///         exits.retain(|exit| !exit.is_error());
+    ///         if let Some(exit) = exits.first() {
+    ///             out.report(exit.code, "this leaves the transaction open");
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    pub fn is_error(&self) -> bool {
         matches!(self.kind, ExitKind::Error | ExitKind::Panic)
     }
 
@@ -230,9 +253,10 @@ fn read(job: Job<'_>) -> Found<'_> {
         }
         Kind::Async { .. } => read_functions(job, vec![code]),
         Kind::Path { .. } => read_name(job),
-        // In axum, the status is the first one of a tuple. In actix, it is the last one of a pair.
+        // In axum, the status is the first one of a tuple, whatever comes after it. In actix, it is
+        // the last one of a pair.
         Kind::List { ref items } if code.text().starts_with('(') => match items[..] {
-            [_, last] if named(code.at(last)).is_some() => {
+            [first, last] if !is_status(code.at(first)) && named(code.at(last)).is_some() => {
                 Found::AnyOf(vec![job.to(code.at(last), Part::Answer)])
             }
             [first, _, ..] => Found::AnyOf(vec![job.to(code.at(first), Part::Answer)]),
@@ -290,6 +314,8 @@ fn read_name(job: Job<'_>) -> Found<'_> {
     }
     let project = code.project();
     let values = match code.source().names.variable(code.place.node) {
+        // After `let b = &mut HttpResponse::NotFound();`, a `b.status(..)` changes it.
+        Some(_) if code.is_mutable_reference() => return Found::Unknown,
         Some(_) => code.each_made_from(),
         None => {
             let constants = project.calls().constants(project, code.place);
@@ -465,6 +491,10 @@ fn named(code: Code) -> Option<u16> {
         status_called(name).filter(|_| is_it)
     };
     names.iter().find_map(status).filter(|_| !is_own)
+}
+
+fn is_status(code: Code) -> bool {
+    named(code).is_some() || code.has_type("StatusCode")
 }
 
 /// The status with a name such as `NOT_FOUND`, `NotFound` or `not_found`.

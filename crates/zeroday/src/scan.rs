@@ -500,6 +500,15 @@ pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
             "data was not followed into functions with these names, because too many share them: {names}"
         )));
     }
+    let names = notes.iter().flat_map(|notes| &notes.unclear_macros);
+    let names: BTreeSet<&String> = names.collect();
+    if !names.is_empty() {
+        let names = list(names.into_iter().cloned().collect());
+        problems.push(Problem::anywhere(format!(
+            "rules can miss functions and types from these macros, because it is not clear which \
+             names they get: {names}"
+        )));
+    }
     // Several rules can skip the same function.
     let mut functions: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
     for (path, line) in notes.iter().flat_map(|notes| &notes.too_long) {

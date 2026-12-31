@@ -81,7 +81,9 @@ impl<'a> Code<'a> {
     /// ```
     ///
     /// `Option` and `Result` do not count, since they never get a new variant, and neither do numbers
-    /// and texts. A variant of a library counts if it is written like `ErrorKind::NotFound`.
+    /// and texts. A variant of a library counts if it is written like `ErrorKind::NotFound` or
+    /// `IpAddr::V4`. What comes after a `..` in a pattern does not count, because nobody knows which
+    /// part that is.
     pub fn arms_for_others(self) -> Vec<Code<'a>> {
         let places = self.places_with(|code| code.is_variant());
         self.arms_that(&places, |_| false)
@@ -139,6 +141,7 @@ impl<'a> Code<'a> {
         for (_, pattern, _) in self.arms() {
             let mut todo = vec![(pattern, Vec::new())];
             while let Some((pattern, place)) = todo.pop() {
+                let pattern = pattern.without_brackets();
                 match pattern.kind() {
                     Kind::AnyOf { options } => {
                         let options = options.iter().map(|&option| pattern.at(option));
@@ -202,6 +205,7 @@ impl<'a> Code<'a> {
         let mut found = Vec::new();
         let mut todo = vec![(self, 0, true)];
         while let Some((pattern, depth, is_sure)) = todo.pop() {
+            let pattern = pattern.without_brackets();
             match pattern.kind() {
                 Kind::AnyOf { options } => {
                     let options = options.iter().map(|&option| pattern.at(option));
@@ -246,9 +250,30 @@ impl<'a> Code<'a> {
         found
     }
 
-    /// Whether this is a `_` or a variable.
+    /// Whether this is a `_` or a variable, also as `&_`.
     fn takes_all(self) -> bool {
-        matches!(self.kind(), Kind::Binding { inner: None, .. }) || self.text() == "_"
+        let pattern = self.without_brackets();
+        let is_any = |text: &str| {
+            let is_around = |one: char| one == '&' || one == '(' || one.is_whitespace();
+            let inside = text.trim_start_matches(is_around);
+            inside.trim_end_matches([')', ' ']) == "_"
+        };
+        matches!(pattern.kind(), Kind::Binding { inner: None, .. }) || is_any(pattern.text())
+    }
+
+    /// The `x` in the pattern `(x)`. `(x,)` is a tuple.
+    fn without_brackets(self) -> Code<'a> {
+        let mut at = self;
+        while let Kind::Pattern { path: None, parts } = at.kind()
+            && let [only] = parts[..]
+            && let Some(inside) = at.text().strip_prefix('(')
+            && let Some(inside) = inside.strip_suffix(')')
+            && !inside.trim_end().ends_with(',')
+            && at.at(only).text() != ".."
+        {
+            at = at.at(only);
+        }
+        at
     }
 
     /// Whether this takes a variant with whatever is in it, as `Io(_)` does.
@@ -283,8 +308,14 @@ impl<'a> Code<'a> {
         // Nobody can look into a library, so this goes by how it is written.
         let is_type =
             |name: &str| name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase);
+        // Such as the `V4` in `IpAddr::V4`. A constant has more letters.
+        let is_version = |name: &str| {
+            let digits = name.strip_prefix(char::is_uppercase).unwrap_or("");
+            !digits.is_empty() && digits.chars().all(|one| one.is_ascii_digit())
+        };
         let mut names = self.text().rsplit("::").map(str::trim);
-        names.next().is_some_and(is_type) && names.next().is_some_and(is_type)
+        let is_variant = |name: &str| is_type(name) || is_version(name);
+        names.next().is_some_and(is_variant) && names.next().is_some_and(is_type)
     }
 
     /// Whether this name in a pattern is a variant of the enum with this name.

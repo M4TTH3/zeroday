@@ -77,23 +77,21 @@ enum Foreign {
     Unknown,
 }
 
+/// How many steps of a chain to look at. No real one is longer.
+const MAX_STEPS: usize = 100;
+
 /// Looks if a value is made by another package, as in `Client::new().post(url).json(&form)`.
 fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
-    /// No real chain is longer.
-    const MAX_STEPS: usize = 100;
-
     let file = project.file(value.file);
     let mut node = value.node;
     let mut is_direct = true;
     let mut is_built = false;
-    let mut is_builder = false;
+    let mut is_known_builder = false;
     // Whether somebody takes something out, as in `x.read()?`.
     let mut is_opened = false;
+    // The methods that get something.
+    let mut setters = Vec::new();
     for _ in 0..MAX_STEPS {
-        // Something came out of what we said is a builder.
-        if is_builder && !is_part_of_a_builder(file, node) {
-            return None;
-        }
         node = match file.tree.kind(node) {
             Kind::Borrow { value, .. } => *value,
             Kind::OrReturn { value } => {
@@ -127,11 +125,16 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 let is_same = matches!(name, "build" | "expect" | "unwrap");
                 // `x.json(&form)` adds something, and `x.json()` gives something. Only a builder
                 // has methods such as `no_proxy()` that say what to do.
-                if !is_same && (args.is_empty() || !types.is_empty()) {
-                    is_builder = types.is_empty() && !project.calls().is_added(name);
-                    if !is_builder || is_opened {
+                let gives_something = !is_same && (args.is_empty() || !types.is_empty());
+                if gives_something && !is_known_builder {
+                    let made = Place { node, ..value };
+                    is_known_builder = !is_opened && is_a_builder(project, made);
+                    if !is_known_builder {
                         return None;
                     }
+                }
+                if !is_same && !args.is_empty() {
+                    setters.push(name);
                 }
                 is_direct = false;
                 is_built |= name == "build";
@@ -146,14 +149,22 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 return Some(Foreign::Type(name.to_owned()));
             }
             Kind::Call { callee, .. } => {
-                if is_builder && !makes_a_builder(file, *callee) {
-                    return None;
-                }
-                return made_by_a_call(project, Place { node, ..value }, is_direct, is_built);
+                let call = Place { node, ..value };
+                let callee = Place {
+                    node: *callee,
+                    ..value
+                };
+                let made = made_by_a_call(project, call, is_direct, is_built);
+                let may_be_yours = || {
+                    let ty = has_a_made_up_builder(project, call, callee);
+                    ty.is_some_and(|ty| !setters.iter().all(|name| is_a_setter(project, ty, name)))
+                };
+                // `Job::builder().name(x).finish(y)` can be your `Job` already.
+                let is_builder = matches!(made, Some(Foreign::Builder(_)));
+                return made.filter(|_| !is_builder || !may_be_yours());
             }
             Kind::Path { .. } => match let_of(file, node)? {
                 (value, false) => value,
-                (_, true) if is_builder => return None,
                 (both, true) => {
                     let both = Place {
                         node: both,
@@ -189,15 +200,50 @@ fn let_of(file: &File, path: NodeId) -> Option<(NodeId, bool)> {
     }
 }
 
-/// Whether some code can still be a builder, before anybody calls `build()`.
-fn is_part_of_a_builder(file: &File, node: NodeId) -> bool {
-    match file.tree.kind(node) {
-        Kind::OrReturn { .. } | Kind::Await { .. } => false,
-        Kind::MethodCall { method, .. } => {
-            !matches!(file.tree.text(*method), "build" | "expect" | "unwrap")
-        }
-        _ => true,
+/// Whether a value is still the builder of a library, as in `Client::builder().no_proxy()`. After
+/// `build()` it is not, and for the one that a macro made for your own type, nobody knows. There, a
+/// `finish()` can be what gives your type.
+fn is_a_builder(project: &Project, value: Place) -> bool {
+    let file = project.file(value.file);
+    let mut node = value.node;
+    for _ in 0..MAX_STEPS {
+        node = match file.tree.kind(node) {
+            Kind::Borrow { value, .. }
+            | Kind::Block {
+                value: Some(value), ..
+            } => *value,
+            Kind::MethodCall {
+                receiver,
+                method,
+                args,
+                types,
+            } => {
+                let name = file.tree.text(*method);
+                // Your own trait can give anything.
+                let is_added = args.is_empty() && project.calls().is_added(name);
+                let comes_out = matches!(name, "build" | "expect" | "unwrap");
+                if is_added || comes_out || !types.is_empty() {
+                    return false;
+                }
+                *receiver
+            }
+            Kind::Path { .. } => match let_of(file, node) {
+                Some((value, false)) => value,
+                _ => return false,
+            },
+            Kind::Call { callee, .. } => {
+                let call = Place { node, ..value };
+                let callee = Place {
+                    node: *callee,
+                    ..value
+                };
+                return makes_a_builder(file, callee.node)
+                    && with_a_made_up_builder(project, call, callee).is_none();
+            }
+            _ => return false,
+        };
     }
+    false
 }
 
 /// Whether a function gives a builder, as `Client::builder` and `ClientBuilder::new` do.
@@ -327,33 +373,44 @@ fn is_connection(project: &Project, value: Place) -> bool {
     })
 }
 
+/// The last name of the type in [`has_a_made_up_builder`].
+fn with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<String> {
+    let ty = has_a_made_up_builder(project, call, callee)?;
+    let tree = &project.file(ty.file).tree;
+    let name = tree.kind(ty.node).name()?;
+    Some(tree.text(name).to_owned())
+}
+
 /// The `User` if this calls `User::builder` or `User::admin_builder` of your own `User`, and a
 /// macro for builders made it. Then it also made the methods of the builder.
-fn with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<String> {
+fn has_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<Place> {
     let mut names = project.file(callee.file).names.globals(callee.node).iter();
     names.find_map(|name| {
         let (ty, function) = name.rsplit_once("::")?;
         let is_it = (function == "builder" || function.ends_with("_builder"))
-            && project.defined(ty).iter().any(|&ty| gets_a_builder(project, ty))
             && project.defined(name).is_empty()
             // It can also be in a trait.
             && project.calls().named_targets(project, call).is_empty();
-        is_it.then(|| ty.rsplit("::").next().unwrap_or(ty).to_owned())
+        let mut types = project.defined(ty).iter().copied();
+        types.find(|&ty| is_it && (says_builder(project, ty) || !built_by(project, ty).is_empty()))
     })
 }
 
-/// Whether a type has something like `#[derive(Builder)]`, or one of its functions has
-/// `#[builder]`. Your own macro can give any type.
-fn gets_a_builder(project: &Project, ty: Place) -> bool {
+/// Whether some code has something like `#[derive(Builder)]` or `#[builder]`. Your own macro can
+/// give any type.
+fn says_builder(project: &Project, code: Place) -> bool {
+    let tree = &project.file(code.file).tree;
+    let mut extra = tree.extra(code.node).iter();
+    extra.any(|&extra| {
+        let is_attribute = matches!(tree.kind(extra), Kind::Attribute { .. });
+        is_attribute && tree.text(tree.node(extra).span).contains("uilder")
+    })
+}
+
+/// The functions of a type that have a `#[builder]`.
+fn built_by(project: &Project, ty: Place) -> Vec<NodeId> {
     let file = project.file(ty.file);
     let tree = &file.tree;
-    let says_so = |node: NodeId| {
-        let mut extra = tree.extra(node).iter();
-        extra.any(|&extra| {
-            let is_attribute = matches!(tree.kind(extra), Kind::Attribute { .. });
-            is_attribute && tree.text(tree.node(extra).span).contains("uilder")
-        })
-    };
     let is_of_it = |function: NodeId| {
         let owner = tree.around(function).next().map(|id| tree.kind(id));
         let Some(Kind::Impl { target, .. }) = owner else {
@@ -362,16 +419,38 @@ fn gets_a_builder(project: &Project, ty: Place) -> bool {
         let mut names = file.names.globals(*target).iter();
         names.any(|name| project.defined(name).contains(&ty))
     };
-    let mut functions = file.names.definitions().iter();
-    says_so(ty.node) || functions.any(|&function| says_so(function) && is_of_it(function))
+    let functions = file.names.definitions().iter().copied();
+    let says_so = |&node: &NodeId| says_builder(project, Place { node, ..ty }) && is_of_it(node);
+    functions.filter(says_so).collect()
+}
+
+/// Whether a method of the builder that a macro made only sets something: a field of your type,
+/// or an input of its function with a `#[builder]`.
+fn is_a_setter(project: &Project, ty: Place, method: &str) -> bool {
+    let tree = &project.file(ty.file).tree;
+    let functions = built_by(project, ty);
+    let inputs = functions.iter().flat_map(|&id| match tree.kind(id) {
+        Kind::Function { params, .. } => &params[..],
+        _ => &[],
+    });
+    let inputs = inputs.filter_map(|&id| match *tree.kind(id) {
+        Kind::Param { pattern, .. } => Some(tree.text(tree.node(pattern).span)),
+        _ => None,
+    });
+    let parts = match tree.kind(ty.node) {
+        Kind::TypeDef { parts, .. } => &parts[..],
+        _ => &[],
+    };
+    let fields = parts.iter().filter_map(|&id| tree.kind(id).name());
+    let mut all = fields.map(|name| tree.text(name)).chain(inputs);
+    // `maybe_name(None)` sets the `name` too.
+    let set = method.strip_prefix("maybe_").unwrap_or(method);
+    all.any(|name| name == set)
 }
 
 /// Whether this is how tower gives a request to a client or a server, as in
 /// `service.call(request)`. The answer is not what the visitor sent.
 pub fn sends_a_request(project: &Project, call: Place) -> bool {
-    /// No real chain is longer.
-    const MAX_STEPS: usize = 100;
-
     let file = project.file(call.file);
     let Kind::MethodCall { args, types, .. } = file.tree.kind(call.node) else {
         return false;

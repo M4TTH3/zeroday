@@ -216,7 +216,7 @@ impl<'a> Code<'a> {
         let call = self.parent()?;
         let is_closure = matches!(self.kind(), Kind::Closure { .. });
         let is_then = is_closure && self.params().is_empty() && call.name() == "then";
-        call.receiver().filter(|_| is_then)
+        call.receiver().filter(|_| is_then && !call.is_own_method())
     }
 
     /// The same for the code that runs if this is true, or if it is false.
@@ -302,7 +302,7 @@ impl<'a> Code<'a> {
     /// ```
     /// use zeroday_sdk::{Code, Exit};
     ///
-    /// /// Where a handler ends well, but wrote nothing into the log.
+    /// /// Where a visitor gets what they asked for, but the log says nothing about it.
     /// fn silent<'a>(handler: Code<'a>) -> Vec<Exit<'a>> {
     ///     let mut exits = handler.exits_without(|code| code.is_call_to("crate::audit"));
     ///     exits.retain(Exit::ends_well);
@@ -332,7 +332,7 @@ impl<'a> Code<'a> {
     /// /// Every `loop` that only an error or a panic can end.
     /// fn endless<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
     ///     let mut all = cx.find(|code| matches!(code.kind(), Kind::Loop { .. }));
-    ///     all.retain(|one| !one.ways_out().iter().any(Exit::ends_well));
+    ///     all.retain(|one| one.ways_out().iter().all(Exit::is_error));
     ///     all
     /// }
     /// ```

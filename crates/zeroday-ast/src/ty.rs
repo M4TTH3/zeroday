@@ -147,6 +147,20 @@ impl Type {
         std::iter::once(self.name.as_str()).chain(aliases)
     }
 
+    /// What this has in common with another type, such as `Result<User, unknown>` if two results
+    /// have different errors.
+    pub(crate) fn in_common(mut self, other: &Type) -> Option<Type> {
+        if self.name != other.name || self.args.len() != other.args.len() {
+            return None;
+        }
+        for (own, other) in self.args.iter_mut().zip(&other.args) {
+            if own != other {
+                *own = Type::unknown();
+            }
+        }
+        Some(self)
+    }
+
     /// Whether we know all of it.
     pub(crate) fn is_complete(&self) -> bool {
         self.with_parts().all(|ty| ty.is_known() && !ty.is_open)

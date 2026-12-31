@@ -14,6 +14,7 @@ use crate::graph::{
     About, Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var,
     Variable,
 };
+use crate::lent::is_lent_to_write;
 use crate::letters;
 use crate::library::{self, Effect};
 use crate::shared::SharedTypes;
@@ -2069,7 +2070,10 @@ impl<'a> Builder<'a> {
     fn run_passed(&mut self, open: &mut OpenCall) -> Vec<usize> {
         let mut given = self.given_to_closures(open);
         let mut numbers: Vec<usize> = (0..open.passed.len()).collect();
-        numbers.retain(|&number| !open.passed[number].closures.is_empty());
+        // `map(Err)` is the same as `map(|e| Err(e))`.
+        numbers.retain(|&number| {
+            !open.passed[number].closures.is_empty() || self.is_err(open.args[number])
+        });
         // `pipe(|| read(), |x| run(x))` can give the result of one to another, so
         // those without an input come first.
         let has_input = |&code: &NodeId| match self.tree.kind(code) {
@@ -2171,7 +2175,10 @@ impl<'a> Builder<'a> {
         };
         let by = (node, number);
         let Passed { of, closures, .. } = &open.passed[number];
-        let results = self.run_closures(of, closures, Some(by), input);
+        let results = match self.is_err(open.args[number]) {
+            true => vec![self.new_error(open.args[number], any)],
+            false => self.run_closures(of, closures, Some(by), input),
+        };
         if self.late.is_some() && name.is_some_and(library::may_run_later) {
             let used = closures.iter().filter(|&&code| self.uses_shared(code));
             let used: Vec<_> = used.map(|&code| Late::Closure(code, any, by)).collect();
@@ -2258,11 +2265,15 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether this is a method of a library that gives a part of its value, or only says
-    /// something about it.
+    /// something about it. In `key.get_mut(&mut list)`, the part is one of the `list`.
     fn only_gives_the_first(&self, call: NodeId) -> bool {
         let effect = self.name_of(call).and_then(library::function);
         let calls = self.project.calls();
+        let Kind::MethodCall { args, .. } = self.tree.kind(call) else {
+            return false;
+        };
         matches!(effect, Some(Effect::First | Effect::Clean))
+            && !args.iter().any(|&arg| is_lent_to_write(self.file, arg))
             && calls
                 .named_targets(self.project, self.place(call))
                 .is_empty()

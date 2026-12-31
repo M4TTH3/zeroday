@@ -152,6 +152,11 @@ fn opposite(one: Option<bool>) -> Option<bool> {
 }
 
 impl Tree {
+    /// Whether anything in it has a condition.
+    pub(crate) fn has_conditions(&self) -> bool {
+        !self.conditions.choices.is_empty()
+    }
+
     /// Whether some code is part of a build that has its file. `None` if that depends on
     /// options that `ask` does not know.
     pub fn is_built(&self, node: NodeId, ask: Ask) -> Option<bool> {
@@ -199,7 +204,8 @@ impl Tree {
         choice.is_some() && choice != parent.and_then(|parent| self.choice_around(parent))
     }
 
-    fn choice_around(&self, id: NodeId) -> Option<usize> {
+    /// The number of the smallest condition around some code.
+    pub(crate) fn choice_around(&self, id: NodeId) -> Option<usize> {
         // The only item in a file can be as long as the file.
         let code = match id == self.root() {
             true => Span::WHOLE_FILE,

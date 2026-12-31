@@ -135,12 +135,17 @@ fn a_lock_can_be_written_to() {
 #[test]
 fn every_version_of_a_function_is_read() {
     let save = "fn save(q: &str) { sqlx::query(q); }";
-    let empty = "#[cfg(any())] fn save(q: &str) {} ";
     let call = "fn f(Query(p): Query<P>) { save(&p.name); } ";
-    let code = |count| format!("{call}{}{save}", empty.repeat(count));
-    assert_eq!(look(&sql(), &code(15)).routes.len(), 1);
+    let code = |condition: &str, count| {
+        let empty = format!("#[cfg({condition})] fn save(q: &str) {{}} ");
+        format!("{call}{}{save}", empty.repeat(count))
+    };
+    assert_eq!(look(&sql(), &code("windows", 15)).routes.len(), 1);
     // More than this is noted.
-    assert!(look(&sql(), &code(16)).common_names.contains("save"));
+    let found = look(&sql(), &code("windows", 16));
+    assert!(found.common_names.contains("save"));
+    // No build has these, so they do not count.
+    assert_eq!(look(&sql(), &code("any()", 16)).routes.len(), 1);
 
     let code = "impl Db { fn save(q: &str) { sqlx::query(q); } }
         #[cfg(any())]

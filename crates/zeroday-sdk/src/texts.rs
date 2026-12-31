@@ -404,7 +404,7 @@ fn ends_of<'a>(function: Code<'a>) -> Option<Vec<Code<'a>>> {
 }
 
 /// Reads `\n`, `\u{e9}` and so on.
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     let mut all = String::new();
     let mut rest = text;
     while let Some((before, after)) = rest.split_once('\\') {

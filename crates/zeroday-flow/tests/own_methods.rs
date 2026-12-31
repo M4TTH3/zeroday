@@ -3,6 +3,7 @@
 mod support;
 
 use support::{all_are_found, look, none_are_found, sql, work_time};
+use zeroday_flow::method;
 
 /// The only `go` of a type is not for a `Page<Draft>` if it is in an `impl Page<Ready>`.
 #[test]
@@ -340,6 +341,43 @@ fn what_a_made_up_builder_builds_is_yours() {
             f {{ User::builder().run(&p.name); }}"
         ),
     ]);
+}
+
+/// The macro can give any name to the function that gives a `Job`.
+#[test]
+fn builders_that_end_with_another_name() {
+    let job = "struct Job { a: S } impl Job { fn body(&self) { sqlx::query(&self.a); } fn run(&self, q: &str) { sqlx::query(q); } }";
+    let derived = format!("#[derive(bon::Builder)] #[builder(finish_fn = finish)] {job}");
+    let of_a_function = format!(
+        "{job} #[bon] impl Job {{ #[builder(finish_fn = finish)] fn new(a: S) -> Self {{ Job {{ a }} }} }}"
+    );
+    for job in [&derived, &of_a_function] {
+        all_are_found(&[
+            &format!("{job} f {{ Job::builder().a(p.name).finish().body(); }}"),
+            &format!("{job} f {{ let j = Job::builder().a(p.name).finish(); j.body(); }}"),
+            &format!(
+                "{job} f {{ let b = Job::builder().a(p.name); let j = b.finish(); j.body(); }}"
+            ),
+            &format!("{job} f {{ Job::builder().a(p.name).quiet().finish().body(); }}"),
+            &format!("{job} f {{ Job::builder().a(p.name).finish()?.body(); }}"),
+            &format!("{job} f {{ Job::builder().a(p.name).finish(x()).body(); }}"),
+            &format!("{job} f {{ Job::builder().a(x()).finish().run(&p.name); }}"),
+        ]);
+        // Nothing of the visitor is in there.
+        none_are_found(&[&format!(
+            "{job} f {{ Job::builder().a(x()).finish().body(); }}"
+        )]);
+    }
+    // Your own `build` is not the one that the rule trusts.
+    let trusts = sql().cleaned_by(method("build"));
+    let count = |end: &str| {
+        let own = "#[derive(bon::Builder)] #[builder(finish_fn = finish)] struct Job { a: S }
+            impl Job { fn build(&self) -> S { self.a.clone() } }";
+        let code = format!("{own} fn f(Query(p): Query<P>) {{ sqlx::query({end}); }}");
+        look(&trusts, &code).routes.len()
+    };
+    assert_eq!(count("Job::builder().a(p.name).finish().build()"), 1);
+    assert_eq!(count("lib::Job::builder().a(p.name).quiet().build()"), 0);
 }
 
 /// `call` and `oneshot` are from tower, but only in an `impl Service`.

@@ -50,9 +50,8 @@ impl Order {
                     };
                     let own = own.filter(|&kind| !is_value(kind));
                     found.extend(own.map(|kind| (node, kind)));
-                    if self.is_break(project, Place { node, ..code }, code.node) {
-                        found.push((node, ExitKind::Break));
-                    }
+                    let call = Place { node, ..code };
+                    found.extend(leaves_loop(project, call, code.node).map(|kind| (node, kind)));
                 }
                 // For `Err(x)` at the end, the kind is another one.
                 Kind::Call { .. } | Kind::MethodCall { .. } => {
@@ -65,15 +64,44 @@ impl Order {
         found.dedup();
         found
     }
+}
 
-    /// Whether this is one of your own macros with a `break` for a loop that is not in `code`, or
-    /// that is all of it.
-    fn is_break(&self, project: &Project, call: Place, code: NodeId) -> bool {
+/// Whether one of your own macros has a `break` or a `continue` that leaves `code`. A `continue` for
+/// a loop that is all of the code does not.
+fn leaves_loop(project: &Project, call: Place, code: NodeId) -> impl Iterator<Item = ExitKind> {
+    let tree = &project.file(call.file).tree;
+    let jump = MacroJump::of(project, call);
+    let kinds = jump.into_iter().flat_map(move |jump| {
+        let is_left = !is_in(tree, jump.left, code);
+        let is_break = jump.has_break && (is_left || jump.left == code);
+        let is_continue = jump.has_continue && is_left;
+        [
+            is_break.then_some(ExitKind::Break),
+            is_continue.then_some(ExitKind::Continue),
+        ]
+    });
+    kinds.flatten()
+}
+
+/// One of your own macros with a `break` or a `continue` for a loop around it.
+pub(crate) struct MacroJump {
+    /// The loop.
+    pub left: NodeId,
+    pub has_break: bool,
+    pub has_continue: bool,
+}
+
+impl MacroJump {
+    pub fn of(project: &Project, call: Place) -> Option<Self> {
+        let leaving = project.leaving_macros().at(project, call)?;
+        let is_jump = leaving.has_break || leaving.has_continue;
         let tree = &project.file(call.file).tree;
-        let leaving = project.leaving_macros().at(project, call);
-        leaving.is_some_and(|leaving| leaving.leaves_loop)
-            && left_by(tree, call.node, None)
-                .is_some_and(|left| left == code || !is_in(tree, left, code))
+        let left = left_by(tree, call.node, None).filter(|_| is_jump)?;
+        Some(MacroJump {
+            left,
+            has_break: leaving.has_break,
+            has_continue: leaving.has_continue,
+        })
     }
 }
 

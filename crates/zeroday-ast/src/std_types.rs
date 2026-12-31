@@ -137,6 +137,26 @@ pub fn is_wrapper(ty: &Type) -> bool {
     ty.is_one_of(WRAPPERS) && !ty.name.starts_with("std::")
 }
 
+/// Whether `name(..)` makes a type of a library with this full name, as in `Json(user)`.
+pub fn is_made_by_its_name(name: &str) -> bool {
+    let Some((module, last)) = name.rsplit_once("::") else {
+        return WRAPPERS.contains(&name);
+    };
+    let package = name.split("::").next().unwrap_or(name);
+    // The functions of C and Windows have such names too, as in `CloseHandle(file)`.
+    let is_of_c = matches!(
+        package,
+        "libc" | "ntapi" | "winapi" | "windows" | "windows_sys"
+    ) || package.ends_with("_sys")
+        || module.split("::").any(|part| matches!(part, "ffi" | "sys"));
+    let is_type = last.starts_with(char::is_uppercase)
+        && last.contains(char::is_lowercase)
+        && !last.contains('_');
+    // `Value::Text(x)` is a case of an enum.
+    let around = module.rsplit("::").next().unwrap_or(module);
+    is_type && !is_of_c && !around.starts_with(char::is_uppercase)
+}
+
 /// Whether we know what a type or a case is by its last name, wherever it comes from. `is_alone` is set
 /// if there is nothing in front of the name, as in `Vec<u8>`.
 pub fn is_usual(last: &str, is_alone: bool) -> bool {

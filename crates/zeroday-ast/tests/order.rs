@@ -482,10 +482,21 @@ fn an_own_macro_can_leave_the_function() {
             "b c own d | end error",
         ),
         // In a loop, it can go on after it or in the next round.
+        ("() => { continue }", "loop { own!(); b(); } c();", "own |"),
         (
             "() => { continue }",
+            "while x { own!(); b(); } c();",
+            "own c | end",
+        ),
+        (
+            "() => { break }",
             "loop { own!(); b(); } c();",
             "own c | end",
+        ),
+        (
+            "() => { if x { continue; } }",
+            "loop { own!(); b(); } c();",
+            "own b |",
         ),
         (
             "() => { if x { break; } }",
@@ -652,8 +663,13 @@ fn what_comes_before() {
         ("select! { _ = b() => z(), _ = c() => z() } a();", "select"),
         // It is never compiled without `z`.
         (
-            "#[cfg(unix)] { #[cfg(unix)] z(); #[cfg(windows)] b(); a(); }",
+            "#[cfg(unix)] { #[cfg(unix)] z(); #[cfg(other)] b(); a(); }",
             "b",
+        ),
+        // No build has both of these.
+        (
+            "#[cfg(unix)] { #[cfg(unix)] z(); #[cfg(windows)] b(); a(); }",
+            "",
         ),
     ] {
         assert_eq!(around_a(body)[1], expected, "{body}");
