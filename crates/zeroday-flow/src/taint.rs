@@ -8,6 +8,7 @@ use std::sync::Arc;
 use zeroday_ast::{Place, Project};
 
 use crate::graph;
+use crate::numbers::NumbersRead;
 
 /// A function, method or macro, found by its name. Made with [`call`] or [`method`]. It
 /// can also be code that you found by yourself with `any_of`.
@@ -86,6 +87,9 @@ pub(crate) struct Picked {
     pub maybe: HashSet<Place>,
     /// Calls where it is about what they give back, and not about what goes in.
     pub results: HashSet<Place>,
+    /// Where a function returns with an error, as the `?` in `load()?`. Only if the rule follows
+    /// errors.
+    pub errors: HashSet<Place>,
 }
 
 impl Picked {
@@ -96,6 +100,7 @@ impl Picked {
             sure: HashSet::new(),
             maybe: HashSet::new(),
             results: HashSet::new(),
+            errors: HashSet::new(),
         }
     }
 
@@ -116,6 +121,7 @@ impl Picked {
         self.sure.extend(other.sure);
         self.maybe.extend(other.maybe);
         self.results.extend(other.results);
+        self.errors.extend(other.errors);
     }
 
     /// Whether it is about the value of this code.
@@ -229,7 +235,7 @@ pub fn any_of(places: impl IntoIterator<Item = Place>) -> Function {
 }
 
 /// What some code gives, that a rule found by itself. For a function or closure as a sink,
-/// that is everything it returns, except errors.
+/// that is everything it returns. Errors only count with [`Taint::through_errors`].
 #[track_caller]
 pub fn value_of(places: impl IntoIterator<Item = Place>) -> ValueOf {
     let places = places.into_iter().collect();
@@ -251,6 +257,11 @@ impl Function {
             own: None,
             fit: NameFit::Possible,
         }
+    }
+
+    /// Some code of the project.
+    pub(crate) fn found(picked: Picked) -> Self {
+        Function::new(Called::Picked(Arc::new(picked)))
     }
 
     /// How the rule calls it.
@@ -343,8 +354,11 @@ impl From<ValueOf> for Argument {
     }
 }
 
-/// Where untrusted data comes from. Either [`web_request_params`], [`input_of_type`],
-/// [`public_inputs`], `inputs_of`, a [`field`], or what a [`Function`] gives back.
+/// Where untrusted data comes from. Either [`web_request_params`], [`numbers_read`],
+/// [`input_of_type`], [`public_inputs`], `inputs_of`, a [`field`], or what a [`Function`] gives
+/// back.
+///
+/// [`numbers_read`]: crate::numbers_read
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source(pub(crate) Origin);
 
@@ -352,6 +366,7 @@ impl Source {
     fn label(&self) -> String {
         match &self.0 {
             Origin::WebRequest => "web_request_params".to_owned(),
+            Origin::Numbers(_) => "numbers_read".to_owned(),
             Origin::InputOfType(ty) => (*ty).to_owned(),
             Origin::PublicInputs => "public_inputs".to_owned(),
             Origin::InputsOf(_, line) => label("inputs_of", line),
@@ -363,6 +378,7 @@ impl Source {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Origin {
     WebRequest,
+    Numbers(NumbersRead),
     InputOfType(&'static str),
     PublicInputs,
     /// Every input of these functions, which the rule passed on in this line.
@@ -495,6 +511,8 @@ pub struct Taint {
     pub(crate) speed: Speed,
     pub(crate) unknown_is_clean: bool,
     pub(crate) every_source: bool,
+    pub(crate) through_errors: bool,
+    pub(crate) through_fields: bool,
     pub(crate) no_library_sinks: bool,
     pub(crate) safe_letters: Option<String>,
     /// What a rule had, until somebody changed it.
@@ -574,7 +592,9 @@ impl Taint {
     /// `user` counts as safe too.
     ///
     /// With `any_of`, it can also be an `a == b` or `a != b` that you found. Then both sides
-    /// are safe where they are the same.
+    /// are safe where they are the same. It cannot be an `a > b`, because nobody knows if a yes is
+    /// good, and for which side. The manifest says so if a rule tries it. Find the values that are
+    /// fine with `Code::comparisons` instead, and use [`Taint::cleaned_by`] with their `value_of`.
     pub fn trusted_check(mut self, check: impl Into<Argument>) -> Self {
         self.checks.push(check.into());
         self
@@ -618,6 +638,59 @@ impl Taint {
     /// not for a rule that asks which data gets there. It takes longer.
     pub fn every_source(mut self) -> Self {
         self.every_source = true;
+        self
+    }
+
+    /// Also follows what somebody puts into an error, as in `Err(Fault::Database(text))`.
+    ///
+    /// Without this, an error is a message, and nothing in there counts as data. With it, the data
+    /// goes on to `Err(e)`, `map_err(|e| ..)`, `unwrap_err()` and similar methods, and through `?`
+    /// with your own `impl From`. It also gets into macros such as `bail!`. What is in the `Ok`
+    /// does not get into the error, and the other way around.
+    ///
+    /// A function or closure in a [`value_of`] then also gives its errors. So this finds secrets
+    /// that a caller can read, whether all went well or not:
+    ///
+    /// ```
+    /// # use zeroday_ast::Place;
+    /// use zeroday_flow::{Taint, call, value_of};
+    ///
+    /// # let handlers: Vec<Place> = Vec::new();
+    /// let shown = Taint::new()
+    ///     .source(call("crate::config::password"))
+    ///     .sink(value_of(handlers))
+    ///     .through_errors();
+    /// ```
+    ///
+    /// If a function of a library fails, its error counts where your code names it, as in
+    /// `lib::parse(text).map_err(|e| Fault(e.to_string()))`. A plain `lib::parse(text)?` does not
+    /// give the `text` away.
+    pub fn through_errors(mut self) -> Self {
+        self.through_errors = true;
+        self
+    }
+
+    /// Also follows data that one function puts into a field and another one reads, if no code
+    /// of the project calls both. In a library, only its users do that.
+    ///
+    /// ```
+    /// use zeroday_flow::{Taint, call, numbers_read};
+    ///
+    /// // Finds `reserve(self.end)` in `Header::load`, after `Header { end: data.get_u64() }` in
+    /// // `Header::read`.
+    /// let sizes = Taint::new()
+    ///     .source(numbers_read())
+    ///     .sink(call("reserve"))
+    ///     .through_fields();
+    /// ```
+    ///
+    /// The route has all steps, and says where it goes through a field. This finds more, but
+    /// also more that is wrong. It does not know which `Header` it is, or whether somebody looks
+    /// at the field in between. If several sources fill one field, only the one with the
+    /// shortest route counts. It goes by the type of the inputs, so it misses a `Vec<Header>`.
+    /// The search takes several times as long.
+    pub fn through_fields(mut self) -> Self {
+        self.through_fields = true;
         self
     }
 

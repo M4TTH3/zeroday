@@ -33,6 +33,7 @@
 //! that one. Test it with `zeroday::check`.
 
 mod about;
+mod after_answer;
 mod allowed;
 mod always;
 mod any_of;
@@ -40,6 +41,7 @@ mod arms;
 mod callers;
 mod code;
 mod compared;
+mod comparison;
 mod context;
 mod endpoint;
 mod example;
@@ -63,6 +65,7 @@ mod scope;
 #[doc(hidden)]
 pub mod secrets;
 mod sources;
+mod statuses;
 mod text;
 mod texts;
 mod value_ends;
@@ -70,16 +73,18 @@ mod walk;
 mod words;
 
 pub use about::on_windows;
+pub use after_answer::AfterAnswer;
 pub use allowed::Checks;
 pub use always::Always;
 pub use any_of::{any_of, inputs_of, value_of};
 pub use code::Code;
+pub use comparison::{Comparison, Sign};
 pub use context::{FileCx, ProjectCx};
 pub use endpoint::Endpoint;
 pub use example::Example;
 pub use findings::{Finding, Findings, Found, Question, Spot, Step};
 pub use limits::Limits;
-pub use maximums::Maximum;
+pub use maximums::{Maximum, Minimum};
 pub use order::{Condition, Exit};
 pub use package::Package;
 pub use plugin::{Plugin, Trust};
@@ -99,8 +104,8 @@ pub use zeroday_ast::{
     Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type, ValueEndKind,
 };
 pub use zeroday_flow::{
-    Argument, Cleaner, Function, HttpMethod, Source, Taint, ValueOf, call, field, input_of_type,
-    method, parse_to_number, public_inputs, web_request_params,
+    Argument, Cleaner, Function, HttpMethod, NumbersRead, Source, Taint, ValueOf, call, field,
+    input_of_type, method, numbers_read, parse_to_number, public_inputs, web_request_params,
 };
 #[doc(hidden)]
 pub use zeroday_flow::{Options, check_name, guess};

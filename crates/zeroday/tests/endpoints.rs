@@ -127,6 +127,24 @@ fn what_changes_something_needs_a_login() {
             r#"struct App(Router); impl App { fn post<H>(self, path: &str, run: H) -> Self { Self(self.0.route(path, routing::post(run))) } }
                pub fn router() -> Router { App(Router::new()).post("/a", add).0 }"#,
         ),
+        // Your own function around the `post` of axum.
+        (
+            1,
+            r#"fn write<H>(run: H) -> MethodRouter { post(run) } pub fn router() -> Router { Router::new().route("/a", write(add)) }"#,
+        ),
+        (
+            0,
+            r#"fn write<H>(run: H) -> MethodRouter { post(run).layer(axum::middleware::from_fn(require_login)) }
+               pub fn router() -> Router { Router::new().route("/a", write(add)).route("/b", write(sent)) }"#,
+        ),
+        // A verb of your own, with something about who may use it.
+        (
+            1,
+            r#"pub struct Verb { inner: MethodRouter, open: bool } impl From<MethodRouter> for Verb { fn from(inner: MethodRouter) -> Self { Self { inner, open: false } } }
+               macro_rules! verb { ($name:ident, $axum:ident) => { pub fn $name<H>(run: H) -> Verb { Verb { inner: axum::routing::$axum(run), open: false } } } } verb!(write, post); verb!(erase, delete);
+               struct Gate(Router); impl Gate { fn route(self, path: &str, verb: impl Into<Verb>) -> Self { let Verb { inner, open } = verb.into(); Gate(self.0.route(path, inner)) } }
+               pub fn router() -> Router { Gate(Router::new()).route("/a", write(add)).route("/{id}", erase(remove)).route("/b", get(list)).0 }"#,
+        ),
         // This one sends something.
         (
             0,

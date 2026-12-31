@@ -672,6 +672,62 @@ fn a_rule_can_describe_functions() {
     );
 }
 
+/// `n.checked_add(5)` still is what the visitor chose, as `n + 5` is.
+#[test]
+fn a_number_keeps_its_data_in_arithmetic() {
+    let runs = || {
+        Taint::new()
+            .source(web_request_params())
+            .sink(call("other::run").arg(0))
+            .unknown_is_clean()
+    };
+    for (count, codes) in [
+        (
+            1,
+            &[
+                "p.page + 5",
+                "p.page.saturating_add(5)",
+                "p.page.checked_add(5).unwrap()",
+                "p.page.checked_add_signed(-5)?",
+                "p.page.wrapping_mul(5)",
+                "p.page.overflowing_sub(5).0",
+                "p.page.strict_shl(5)",
+                "p.page.checked_next_multiple_of(8)?",
+                "p.page.pow(2)",
+                "p.page.abs_diff(7)",
+                "p.page.div_ceil(7) as usize",
+                "p.page.to_usize().unwrap()",
+                "5_u32.saturating_add(p.page)",
+                "u32::saturating_add(p.page, 5)",
+                "u32::from_be_bytes(p.page.to_be_bytes())",
+                "(p.page as f64).sqrt().round() as u32",
+            ][..],
+        ),
+        (
+            0,
+            &[
+                "p.page.frobnicate(5)",
+                "p.page.checked_frobnicate(5)",
+                "p.page.leading_zeros()",
+                "p.page.is_power_of_two()",
+                "own.checked_add(p.page)",
+                "own.saturating_pow()",
+            ][..],
+        ),
+    ] {
+        for code in codes {
+            let code = format!(
+                "fn f(Query(p): Query<P>, own: Own) {{ other::run({code}); }} struct P {{ page: u32 }}
+                 struct Own; impl Own {{ fn checked_add(&self, n: u32) -> u32 {{ log(n); 5 }}
+                     fn saturating_pow(&self) -> u32 {{ 5 }} }}"
+            );
+            assert_eq!(look(&runs(), &code).1.routes.len(), count, "{code}");
+            let only_text = runs().cleaned_by(parse_to_number());
+            assert_eq!(look(&only_text, &code).1.routes.len(), 0, "{code}");
+        }
+    }
+}
+
 #[test]
 fn strict_ignores_what_hides_bugs() {
     let code = "fn f(Query(p): Query<P>) { sqlx::query(&other::clean(&p.name)); }";

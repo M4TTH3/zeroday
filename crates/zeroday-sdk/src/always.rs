@@ -28,7 +28,8 @@ impl<'a> Code<'a> {
     /// closure, because nobody knows whether it runs.
     ///
     /// A helper that leaves with an error before the call still counts, because most code then
-    /// stops too. But if nobody looks at the `Result`, as in `check();` or `let _ = check();`, the
+    /// stops too. One that gives a `StatusCode::FORBIDDEN` without an `Err` does not count, because
+    /// the code after it can go on. But if nobody looks at the `Result`, as in `check();` or `let _ = check();`, the
     /// code goes on after an error, so the answer is no. If a call can go to several functions,
     /// all of them have to do it.
     ///
@@ -229,7 +230,8 @@ fn functions_that_always<'a>(
     // We already know about the functions that this one calls.
     for function in functions_leading_to(run, &wanted) {
         let is_it = |code: Code<'a>| wanted(code) || code.is_call() && code.only_goes_to(&always);
-        if !function.exits_without(is_it).iter().any(Exit::ends_well) {
+        let exits = function.exits_without(is_it);
+        if exits.iter().all(Exit::is_error) {
             always.insert(function.place);
         }
     }

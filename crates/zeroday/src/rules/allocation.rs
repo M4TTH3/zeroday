@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use zeroday_sdk::{
     Code, Example, Findings, Kind, Limits, Maximum, Plugin, ProjectCx, Route, Taint, any_of, call,
-    method, value_of, words,
+    method, numbers_read, value_of, words,
 };
 
 /// Reports memory for as many items as a file or a message says it has, before they are
@@ -25,57 +25,6 @@ const LIMITED: &str = "Before the memory is reserved, is the size in `matched` m
                        bytes that are left in the input? Another number that was read from the \
                        same data is not a limit.";
 
-/// What comes before the type in the name of a method or function that reads a number. The
-/// first two are of `bytes::Buf`, `read_` of `byteorder` and `tokio::io::AsyncReadExt`, and
-/// the others of `nom` and `winnow`.
-const READS: &[&str] = &["get_", "try_get_", "read_", "be_", "le_"];
-
-/// What comes after that, for a number of 24 bits or more. Then there can be `_le`.
-const TYPES: &[&str] = &[
-    "i128", "i24", "i32", "i48", "i64", "int", "int128", "u128", "u24", "u32", "u48", "u64",
-    "uint", "uint128",
-];
-
-/// The same for numbers that take up more bytes if they are larger, and for how long a
-/// value in MessagePack is.
-const LENGTHS: &[&str] = &[
-    // `rmp`
-    "read_array_len",
-    "read_bin_len",
-    "read_data_i32",
-    "read_data_i64",
-    "read_data_u32",
-    "read_data_u64",
-    "read_map_len",
-    "read_str_len",
-    // `prost`, `integer_encoding`, `gimli`, `wasmparser`, `protobuf` and others
-    "decode_leb128",
-    "decode_length_delimiter",
-    "decode_var",
-    "decode_varint",
-    "get_varint",
-    "read_leb128",
-    "read_raw_varint32",
-    "read_raw_varint64",
-    "read_uleb128",
-    "read_var_u32",
-    "read_var_u64",
-    "read_varint",
-    "read_varint32",
-    "read_varint64",
-    "read_varint_async",
-];
-
-/// More of those, with names that alone could be anything.
-const FULL_NAMES: &[&str] = &[
-    "leb128::read::signed",
-    "leb128::read::unsigned",
-    "unsigned_varint::decode::u128",
-    "unsigned_varint::decode::u32",
-    "unsigned_varint::decode::u64",
-    "unsigned_varint::decode::usize",
-];
-
 /// Those of `nom` that read less. They also give back the rest of the bytes, and that can
 /// come from a function that did read a large number.
 const SMALL_READS: &[&str] = &[
@@ -88,29 +37,7 @@ const SMALL: &[&str] = &["bool", "i16", "i8", "u16", "u8"];
 /// Types with `with_capacity`, `reserve` and `resize`.
 const LISTS: &[&str] = &["BytesMut", "SmallVec", "String", "Vec", "VecDeque"];
 
-/// Methods of a number that give another one, made of both.
-const ARITHMETIC: &[&str] = &[
-    "abs",
-    "abs_diff",
-    "checked_add",
-    "checked_mul",
-    "checked_next_multiple_of",
-    "checked_shl",
-    "next_multiple_of",
-    "next_power_of_two",
-    "pow",
-    "saturating_add",
-    "saturating_mul",
-    "strict_add",
-    "strict_mul",
-    "to_usize",
-    "unsigned_abs",
-    "wrapping_add",
-    "wrapping_mul",
-    "wrapping_sub",
-];
-
-/// Those that only make a number smaller, whatever the other one is.
+/// Methods that only make a number smaller, whatever the other one is.
 const MAKES_SMALLER: &[&str] = &["checked_sub", "div_ceil", "saturating_sub", "strict_sub"];
 
 /// Types that have a number from the data in them at most as text or as a time.
@@ -139,20 +66,29 @@ impl Plugin for HugeAllocation {
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let reserves = cx.find(|code| size(code).is_some());
         let numbers = numbers(cx, &reserves);
-        let limits = cx.maximums().into_iter().filter(is_trusted);
+        let limits = trusted(cx.maximums()).into_iter();
         // It is also fine if the program stops because there is less data.
-        let is_sure = |limit: &Maximum| limit.is_constant() || limit.by().is_empty();
+        let is_sure = |limit: &Maximum| limit.is_constant() || limit.compared_with().is_empty();
         let (sure, others): (Vec<Maximum>, Vec<Maximum>) = limits.partition(is_sure);
 
         // A limit that comes from the data itself is none, as in `if count > total`.
-        let by: HashSet<Code> = others.iter().flat_map(Maximum::by).copied().collect();
+        let by: HashSet<Code> = others
+            .iter()
+            .flat_map(Maximum::compared_with)
+            .copied()
+            .collect();
         let safe: Vec<Code> = sure.iter().flat_map(Maximum::uses).copied().collect();
         let routes = cx.taint(with_sinks(numbers.clone(), &reserves, &by, &safe));
         let (from_data, mut routes): (Vec<Route>, Vec<Route>) = routes
             .into_iter()
             .partition(|route| by.contains(&route.sink()));
         let from_data: HashSet<Code> = from_data.iter().map(Route::sink).collect();
-        let is_limit = |limit: &&Maximum| limit.by().iter().any(|by| !from_data.contains(by));
+        let is_limit = |limit: &&Maximum| {
+            limit
+                .compared_with()
+                .iter()
+                .any(|by| !from_data.contains(by))
+        };
         let more = others.iter().filter(is_limit);
         let more: Vec<Code> = more.flat_map(Maximum::uses).copied().collect();
         if !routes.is_empty() && !more.is_empty() {
@@ -327,16 +263,9 @@ fn read_index(input: &mut impl Read, size: usize) -> Result<Vec<u64>, Error> {
 
 /// Where the numbers come from, and what makes them safe in every project.
 fn numbers(cx: &ProjectCx, reserves: &[Code]) -> Taint {
-    let mut numbers = Taint::new().unknown_is_clean();
-    for &name in FULL_NAMES {
-        numbers = numbers.source(call(name));
-    }
-    // An empty list would look like a mistake, but many projects read no numbers.
-    let reads = cx.find(|code| reads_a_number(code) || puts_bytes_together(code));
-    if !reads.is_empty() {
-        numbers = numbers.source(value_of(reads));
-    }
-    numbers = with_arithmetic(numbers);
+    let read = numbers_read().larger_than(u16::MAX.into());
+    let mut numbers = Taint::new().unknown_is_clean().source(read);
+    numbers = without_subtracted(numbers);
     // A list is not a number, even if a number says how long it is.
     let mut safe = cx.find(|code| is_small(code) || is_put_in_a_list(code));
     safe.extend(reserves);
@@ -346,26 +275,34 @@ fn numbers(cx: &ProjectCx, reserves: &[Code]) -> Taint {
     numbers.names_so_far_are_from_libraries()
 }
 
-/// Follows a number through the methods that make another one out of it.
-pub(super) fn with_arithmetic(mut numbers: Taint) -> Taint {
-    for &name in ARITHMETIC {
-        numbers = numbers.only_passes(method(name));
-    }
-    for &name in ARITHMETIC.iter().chain(MAKES_SMALLER) {
+/// Leaves out the `count` in `rest.saturating_sub(count)`. A large one makes that small.
+pub(super) fn without_subtracted(mut numbers: Taint) -> Taint {
+    for &name in MAKES_SMALLER {
         numbers = numbers.only_passes(method(name).receiver());
     }
     numbers
 }
 
-/// Whether the model does not have to look at a limit.
-fn is_trusted(limit: &Maximum) -> bool {
-    let check = limit.check();
-    let is_cut = limit.uses() == [check];
-    // `-1 as usize` is huge.
-    let is_enough = is_cut || !limit.can_be_negative();
-    // What another function does is for the question.
-    let is_call = matches!(check.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
-    is_enough && !(is_call && !check.sure_targets().is_empty())
+/// The limits that the model does not have to look at.
+fn trusted(mut limits: Vec<Maximum>) -> Vec<Maximum> {
+    // The same check can be there for many variables, and it takes time to find out where a call
+    // goes.
+    let mut is_own: HashMap<Code, bool> = HashMap::new();
+    limits.retain(|limit| {
+        let check = limit.check();
+        // `-1 as usize` is huge.
+        let is_enough = limit.uses() == [check] || !limit.can_be_negative();
+        // Without uses, it is about how long a text is.
+        if !is_enough || limit.uses().is_empty() || limit.is_huge() {
+            return false;
+        }
+        // What another function does is for the question.
+        !*is_own.entry(check).or_insert_with(|| {
+            let is_call = matches!(check.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
+            is_call && !check.sure_targets().is_empty()
+        })
+    });
+    limits
 }
 
 /// Follows the numbers to where they decide how much memory is reserved, and to `others`.
@@ -397,66 +334,6 @@ fn with_sinks<'a>(
         numbers = numbers.cleaned_by(value_of(safe.iter().copied()));
     }
     numbers
-}
-
-/// Whether some code reads a number that can be large, such as `r.read_u32()`.
-pub(super) fn reads_a_number(code: Code) -> bool {
-    let reader = match code.kind() {
-        // `be_u32.parse_next(input)`
-        Kind::MethodCall { receiver, .. } if code.name() == "parse_next" => code.at(*receiver),
-        // `bytes.try_into().map(u32::from_be_bytes)`
-        Kind::MethodCall { args, .. } if code.name() == "map" && args.len() == 1 => {
-            code.at(args[0])
-        }
-        Kind::Call { .. } | Kind::MethodCall { .. } => code,
-        _ => return false,
-    };
-    let name = reader.name();
-    if matches!(name, "from_be_bytes" | "from_le_bytes" | "from_ne_bytes") {
-        return LARGE
-            .iter()
-            .any(|ty| reader.is_named(&format!("{ty}::{name}")));
-    }
-    LENGTHS.contains(&name) || reads_one_of(TYPES, name)
-}
-
-/// Whether a function with this name reads a number of one of these types, as `read_u32_le`
-/// does for `u32`.
-pub(super) fn reads_one_of(types: &[&str], name: &str) -> bool {
-    let mut read = READS.iter().filter_map(|start| name.strip_prefix(start));
-    read.any(|ty| {
-        let ends = ["_le", "_ne"].iter().find_map(|end| ty.strip_suffix(end));
-        types.contains(&ends.unwrap_or(ty))
-    })
-}
-
-/// Whether some code puts a number together out of bytes, as in `(byte as u32) << shift`.
-pub(super) fn puts_bytes_together(code: Code) -> bool {
-    let Kind::Binary { op, left, right } = *code.kind() else {
-        return false;
-    };
-    let [left, right] = [left, right].map(|side| code.at(side));
-    let is_large = |code: Code| {
-        code.type_of()
-            .is_some_and(|ty| LARGE.contains(&ty.name.as_str()))
-    };
-    // In `(shard as u64) << 32`, a `shard: u32` is no byte of a number.
-    let is_wide = |code: Code| match *code.kind() {
-        Kind::Cast { value, .. } => is_large(code) && !is_large(code.at(value)),
-        Kind::Call { .. } => {
-            let is_it = LARGE.iter().any(|ty| code.is_named(&format!("{ty}::from")));
-            is_it && !code.args().into_iter().any(is_large)
-        }
-        _ => false,
-    };
-    // `let byte = r.read_u8()? as u64;`
-    let is_made_wide = || left.made_from().is_some_and(is_wide);
-    // Two bytes are not a lot.
-    let is_far = match right.kind() {
-        Kind::Literal(_) => right.text().parse().is_ok_and(|bits: u32| bits >= 16),
-        _ => true,
-    };
-    code.text_of(op) == "<<" && is_far && (is_wide(left) || is_made_wide())
 }
 
 /// Whether a number becomes one of many in a list. After that, we no longer know which one

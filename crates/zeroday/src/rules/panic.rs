@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use zeroday_sdk::{
-    Code, Example, Findings, FormatPart, Kind, Plugin, ProjectCx, Taint, value_of, words,
+    Code, Example, Findings, FormatPart, Kind, Plugin, ProjectCx, Taint, numbers_read, value_of,
+    words,
 };
 
-use super::allocation::{puts_bytes_together, reads_a_number, reads_one_of, with_arithmetic};
+use super::allocation::without_subtracted;
 use super::{LOGS, LONG};
 
 /// Reports code that panics if a file, a message or a text is not as expected. Somebody can
@@ -153,8 +154,6 @@ const FROM_SLICE: &[&str] = &[
     "XNonce::from_slice",
 ];
 
-const SMALL_TYPES: &[&str] = &["i16", "i8", "u16", "u8"];
-
 /// Methods of a `Result` or an `Option` that a number does not have.
 const OPENS: &[&str] = &[
     "and_then",
@@ -234,22 +233,16 @@ impl PanicOnInput {
                 sinks.push(end);
             }
         }
-        let sources = cx.find(|code| {
-            reads_a_number(code)
-                || puts_bytes_together(code)
-                || reads_a_small_number(code)
-                || is_a_byte(code)
-        });
-        if sinks.is_empty() || sources.is_empty() {
+        if sinks.is_empty() {
             return;
         }
         let safe = cx.find(is_safe);
         let mut numbers = Taint::new()
             .fast()
             .unknown_is_clean()
-            .source(value_of(sources))
+            .source(numbers_read())
             .sink(value_of(sinks));
-        numbers = with_arithmetic(numbers);
+        numbers = without_subtracted(numbers);
         if !safe.is_empty() {
             numbers = numbers.cleaned_by(value_of(safe));
         }
@@ -776,43 +769,6 @@ fn is_enough(cut: Code, data: Code, end: Code, checks: &[Code]) -> bool {
         || checks
             .iter()
             .any(|&code| code.is_written_before(cut) && is_check(code))
-}
-
-/// Whether some code reads a number of one or two bytes, such as `r.read_u16()`. See
-/// [`reads_a_number`] for the larger ones.
-fn reads_a_small_number(code: Code) -> bool {
-    let name = code.name();
-    let is_call = matches!(code.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
-    let is_made = || {
-        let is_it = matches!(name, "from_be_bytes" | "from_le_bytes" | "from_ne_bytes");
-        let mut types = SMALL_TYPES.iter().map(|ty| format!("{ty}::{name}"));
-        is_it && types.any(|name| code.is_named(&name))
-    };
-    is_call && (reads_one_of(SMALL_TYPES, name) || is_made())
-}
-
-/// Whether it is a byte of an input as a number, such as `data[4] as usize`.
-fn is_a_byte(code: Code) -> bool {
-    let value = match *code.kind() {
-        Kind::Cast { value, .. } => code.at(value),
-        Kind::Call { ref args, .. } if code.is_named("usize::from") => match args[..] {
-            [value] => code.at(value),
-            _ => return false,
-        },
-        _ => return false,
-    };
-    let Kind::Index { of, index } = *value.kind() else {
-        return false;
-    };
-    let by = value.at(of).without_casts().created_by();
-    let is_bytes = by.is_some_and(|by| match *by.kind() {
-        Kind::Param { ty: Some(ty), .. } => {
-            let ty = by.at(ty).text();
-            BYTES.iter().any(|bytes| ty.contains(bytes)) || ty.contains("[u8;")
-        }
-        _ => false,
-    });
-    is_bytes && value.at(index).range_ends().is_none()
 }
 
 /// Whether it is the `size` in `let (number, size) = decode_varint(data)?`. That is how many

@@ -86,6 +86,15 @@ pub struct After {
     pub exits: Vec<(NodeId, ExitKind)>,
 }
 
+/// What somebody knows about the values in some code, for [`Order::after_if`].
+pub trait Known {
+    /// Whether this answer is still possible.
+    fn can_be(&self, answer: Answer) -> bool;
+
+    /// Whether this always panics, as `x.unwrap()` does if `x` is an error.
+    fn panics(&self, code: NodeId) -> bool;
+}
+
 /// What can run before some code.
 #[derive(Debug, Default, PartialEq)]
 pub struct Before {
@@ -93,6 +102,24 @@ pub struct Before {
     pub nodes: Vec<NodeId>,
     /// Whether one of the ways comes from the start of the function.
     pub from_start: bool,
+}
+
+/// How far some code is behind other code. [`Order::back_from`] finds it.
+pub struct Back<'o> {
+    order: &'o Order,
+    /// For each point, how many marks are on the way. `None` if there is no way.
+    marks: Vec<Option<u32>>,
+}
+
+impl Back<'_> {
+    /// How many marks have to run after this code to get to the end. That is the fewest of all ways,
+    /// and a mark counts for itself only if there is another one after it. `None` if no way leads
+    /// there.
+    pub fn marks_after(&self, tree: &Tree, code: NodeId) -> Option<u32> {
+        let (_, points) = self.order.piece(tree, code)?;
+        let marks = points.iter().map(|&(_, point)| self.marks[point as usize]);
+        marks.flatten().min()
+    }
 }
 
 /// The point where the function starts.
@@ -175,23 +202,104 @@ impl Order {
         never: &dyn Fn(Answer) -> bool,
     ) -> Option<After> {
         let (_, from) = self.piece(tree, from)?;
-        let mut seen = vec![false; self.nodes.len()];
+        let from = from.iter().map(|&(_, point)| point).collect();
         let closed = self.answers.iter().filter(|one| never(one.answer));
         let closed: Vec<usize> = closed.map(|one| one.point as usize).collect();
+        let mut way = self.no_way();
         for &point in &closed {
-            seen[point] = true;
+            way.seen[point] = true;
         }
-        let mut way = self.walk(from, stop, &self.next, seen);
+        let mut way = self.walk(from, stop, &self.next, way);
         for point in closed {
             way.seen[point] = false;
         }
+        Some(self.after_way(way, |_, _| true))
+    }
+
+    /// The same, but only the ways that fit to what is known about the value of `from`.
+    ///
+    /// In a loop, `from` can run again. Then it can give something else, so nothing is known in the
+    /// next round. The second part is what runs from there on.
+    pub fn after_if(
+        &self,
+        tree: &Tree,
+        from: NodeId,
+        known: &dyn Known,
+        stop: &dyn Fn(NodeId) -> bool,
+    ) -> Option<[After; 2]> {
+        let mut way = self.no_way();
+        let mut todo = self.points_if(tree, from, known)?;
+        let first = todo.iter().copied().min().unwrap_or(START);
+        let mut next_round = Vec::new();
+        let mut panics = Vec::new();
+        while let Some(at) = todo.pop() {
+            for &to in self.next.from(at) {
+                // Only a loop leads back.
+                if to <= first {
+                    next_round.push(to);
+                    continue;
+                }
+                let is_possible = self.answer_at(to).is_none_or(|answer| known.can_be(answer));
+                if !is_possible || !way.go_to(to, self.nodes[to as usize], stop) {
+                    continue;
+                }
+                match self.nodes[to as usize].filter(|&node| known.panics(node)) {
+                    Some(node) => panics.push((node, ExitKind::Panic)),
+                    None => todo.push(to),
+                }
+            }
+        }
+        // After `x?` with an `Ok`, the function goes on.
+        let can_leave = |node, kind| {
+            let is_question = matches!(tree.kind(node), Kind::OrReturn { .. });
+            let answer = Answer {
+                only_no_error: true,
+                ..Answer::new(node, false)
+            };
+            !is_question || kind == ExitKind::End || known.can_be(answer)
+        };
+        let mut after = self.after_way(way.sorted(), can_leave);
+        after.exits.extend(panics);
+        let next_round = self.walk(next_round, stop, &self.next, self.no_way());
+        Some([after, self.after_way(next_round, |_, _| true)])
+    }
+
+    /// Whether something in this function depends on what this code says, as on the `x` in `if x`.
+    pub fn is_asked(&self, node: NodeId) -> bool {
+        let mut answers = self.answers.iter();
+        answers.any(|one| one.answer == Answer::new(node, one.answer.is))
+    }
+
+    /// Where the ways after some code start, if we know something about its value. A condition has
+    /// a point for each answer.
+    fn points_if(&self, tree: &Tree, from: NodeId, known: &dyn Known) -> Option<Vec<u32>> {
+        let answers = self.answers.iter();
+        let own = answers.filter(|one| one.answer == Answer::new(from, one.answer.is));
+        let (possible, others): (Vec<&Answered>, Vec<_>) =
+            own.partition(|one| known.can_be(one.answer));
+        if !possible.is_empty() || !others.is_empty() {
+            return Some(possible.into_iter().map(|one| one.point).collect());
+        }
+        let (_, points) = self.piece(tree, from)?;
+        Some(points.iter().map(|&(_, point)| point).collect())
+    }
+
+    /// What is on a way, with the exits where `can_leave` says yes.
+    fn after_way(&self, way: Way, can_leave: impl Fn(NodeId, ExitKind) -> bool) -> After {
         let exits = self.exits.iter();
-        let exits = exits.filter(|(point, ..)| way.seen[*point as usize]);
-        Some(After {
+        let exits =
+            exits.filter(|&&(point, node, kind)| way.seen[point as usize] && can_leave(node, kind));
+        After {
             exits: exits.map(|&(_, node, kind)| (node, kind)).collect(),
             nodes: way.nodes,
             stops: way.stops,
-        })
+        }
+    }
+
+    /// The answer that a way needs to get to a point.
+    fn answer_at(&self, point: u32) -> Option<Answer> {
+        let index = self.answers.binary_search_by_key(&point, |one| one.point);
+        index.ok().map(|index| self.answers[index].answer)
     }
 
     /// All ways that lead to some code. They go back until `stop` says so. `None` if nothing
@@ -201,11 +309,44 @@ impl Order {
         if to[0].1 == START {
             return None;
         }
-        let seen = vec![false; self.nodes.len()];
-        let way = self.walk(to, stop, &self.before, seen);
+        let to = to.iter().map(|&(_, point)| point).collect();
+        let way = self.walk(to, stop, &self.before, self.no_way());
         Some(Before {
             from_start: way.seen[START as usize],
             nodes: way.nodes,
+        })
+    }
+
+    /// Goes back from some code to everything that can run before it, and counts the marks on the
+    /// way. So after one walk, this knows for each mark what can run between it and the code. `None`
+    /// if the code is not in this function.
+    pub fn back_from(&self, tree: &Tree, to: NodeId, marks: &HashSet<NodeId>) -> Option<Back<'_>> {
+        let (_, to) = self.piece(tree, to)?;
+        let mut found = vec![None; self.nodes.len()];
+        let mut todo: Vec<u32> = to.iter().map(|&(_, point)| point).collect();
+        for count in 0.. {
+            let mut behind_mark = Vec::new();
+            while let Some(at) = todo.pop() {
+                for &from in self.before.from(at) {
+                    if found[from as usize].is_some() {
+                        continue;
+                    }
+                    found[from as usize] = Some(count);
+                    let node = self.nodes[from as usize];
+                    match node.is_some_and(|node| marks.contains(&node)) {
+                        true => behind_mark.push(from),
+                        false => todo.push(from),
+                    }
+                }
+            }
+            if behind_mark.is_empty() {
+                break;
+            }
+            todo = behind_mark;
+        }
+        Some(Back {
+            order: self,
+            marks: found,
         })
     }
 
@@ -353,41 +494,29 @@ impl Order {
         &self.points[first..first + count]
     }
 
-    /// Follows arrows until `stop` says yes, but not to a point that is already in `seen`.
-    fn walk(
-        &self,
-        from: &[(NodeId, u32)],
-        stop: &dyn Fn(NodeId) -> bool,
-        arrows: &Arrows,
-        seen: Vec<bool>,
-    ) -> Way {
-        let mut way = Way {
-            seen,
+    /// The start of a way that has nothing yet.
+    fn no_way(&self) -> Way {
+        Way {
+            seen: vec![false; self.nodes.len()],
             nodes: Vec::new(),
             stops: Vec::new(),
-        };
-        let mut todo: Vec<u32> = from.iter().map(|&(_, point)| point).collect();
+        }
+    }
+
+    /// Follows arrows until `stop` says yes, but not to a point that `way` already has.
+    fn walk(
+        &self,
+        from: Vec<u32>,
+        stop: &dyn Fn(NodeId) -> bool,
+        arrows: &Arrows,
+        mut way: Way,
+    ) -> Way {
+        let mut todo = from;
         while let Some(at) = todo.pop() {
-            for &to in arrows.from(at) {
-                let place = to as usize;
-                if way.seen[place] {
-                    continue;
-                }
-                let node = self.nodes[place];
-                if let Some(node) = node.filter(|&node| stop(node)) {
-                    way.stops.push(node);
-                    continue;
-                }
-                way.nodes.extend(node);
-                way.seen[place] = true;
-                todo.push(to);
-            }
+            let next = arrows.from(at).iter().copied();
+            todo.extend(next.filter(|&to| way.go_to(to, self.nodes[to as usize], stop)));
         }
-        for nodes in [&mut way.nodes, &mut way.stops] {
-            nodes.sort_unstable();
-            nodes.dedup();
-        }
-        way
+        way.sorted()
     }
 }
 
@@ -399,6 +528,30 @@ struct Way {
     nodes: Vec<NodeId>,
     /// Where it stopped, sorted too.
     stops: Vec<NodeId>,
+}
+
+impl Way {
+    /// Goes to a point with this code. Whether that is new, and `stop` did not say yes.
+    fn go_to(&mut self, to: u32, node: Option<NodeId>, stop: &dyn Fn(NodeId) -> bool) -> bool {
+        if self.seen[to as usize] {
+            return false;
+        }
+        if let Some(node) = node.filter(|&node| stop(node)) {
+            self.stops.push(node);
+            return false;
+        }
+        self.nodes.extend(node);
+        self.seen[to as usize] = true;
+        true
+    }
+
+    fn sorted(mut self) -> Self {
+        for nodes in [&mut self.nodes, &mut self.stops] {
+            nodes.sort_unstable();
+            nodes.dedup();
+        }
+        self
+    }
 }
 
 impl Arrows {

@@ -8,13 +8,15 @@ use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Guess, Kind, NodeId, Place, Project, Type, fits_end, macro_name};
 
 use crate::fields::{Fields, Path};
+use crate::filled::Filled;
 use crate::fixed;
 use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
 use crate::letters::{Filter, Letters};
-use crate::library::{self, Effect, InMap, SINKS};
+use crate::library::{self, Effect, InMap, OfResult, SINKS};
 use crate::origins::{MadeBy, MadeFrom, Origins, Through};
 use crate::outgoing::{self, Outgoing};
+use crate::own_routes::{only_answers, takes_a_handler};
 use crate::route::Trail;
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Speed, Taint, Which};
@@ -32,6 +34,9 @@ pub struct Matcher<'a> {
     pub picked: HashMap<Place, bool>,
     /// Every `a == b` and `a != b` that a rule trusts.
     pub compared: HashSet<Place>,
+    /// Where a function returns with an error, as with a `?`, if a sink is about all that it
+    /// gives. `None` if the rule does not follow errors.
+    pub errors: Option<HashSet<Place>>,
     /// Whether a sink is about where a request goes.
     is_about_urls: bool,
     /// Whether every sink is a path.
@@ -48,6 +53,8 @@ pub struct Matcher<'a> {
     visitors: Visitors,
     /// What the project's own types get from a request. `None` until we know.
     made: Option<HashMap<Place, Made>>,
+    /// What other functions put into the fields of an input.
+    pub filled: Filled,
     pub shared_types: SharedTypes,
     pub fields: Fields,
     /// Whether the project uses a database.
@@ -62,6 +69,8 @@ pub type Made = Vec<(Path, Trail)>;
 pub enum Untrusted<'a> {
     All,
     Parts(&'a [(Path, Trail)]),
+    /// The same if another function put it there.
+    Fields(&'a [(Path, Trail)]),
 }
 
 /// A dangerous function.
@@ -151,6 +160,10 @@ impl<'a> Matcher<'a> {
             picked_sinks,
             picked: picked_values(project, taint),
             compared: compared(project, taint),
+            errors: taint.through_errors.then(|| {
+                let picked = taint.sinks.iter().filter_map(|sink| sink.function.picked());
+                picked.flat_map(|picked| &picked.errors).copied().collect()
+            }),
             is_about_urls: kinds.contains("url"),
             is_about_paths,
             has_uploads: gets_uploads(project),
@@ -166,6 +179,7 @@ impl<'a> Matcher<'a> {
                 false => Visitors::default(),
             },
             made: None,
+            filled: Filled::default(),
         };
         matcher.dangerous_macros = matcher.find_macros(project);
         matcher
@@ -308,6 +322,14 @@ impl<'a> Matcher<'a> {
 
     /// Which part of a function or closure input is untrusted.
     pub fn untrusted(&self, project: &Project, param: Place) -> Option<Untrusted<'_>> {
+        let by_itself = self.untrusted_by_itself(project, param);
+        by_itself.or_else(|| {
+            let fields = self.filled.of_input(project.file(param.file), param.node);
+            fields.map(Untrusted::Fields)
+        })
+    }
+
+    fn untrusted_by_itself(&self, project: &Project, param: Place) -> Option<Untrusted<'_>> {
         let file = project.file(param.file);
         if self.visitors.has_input(param) || self.is_picked_source(param) {
             return Some(Untrusted::All);
@@ -396,7 +418,7 @@ impl<'a> Matcher<'a> {
 
     /// Whether a type cannot hold any text that does harm, such as a number.
     pub fn is_harmless(&self, project: &Project, ty: &Type) -> bool {
-        library::is_harmless(project, ty, self.is_about_urls)
+        library::is_harmless(project, ty, self.is_about_urls, self.taint.through_errors)
     }
 
     /// Whether a call gives untrusted data. Does not check where the value comes
@@ -486,7 +508,7 @@ fn lookalikes(project: &Project) -> HashSet<&str> {
                 matches!(library::function(name), Some(effect) if effect != Effect::Passes);
             let gives_text = || {
                 let ty = project.type_of(place);
-                ty.is_none_or(|ty| !library::is_harmless(project, &ty, true))
+                ty.is_none_or(|ty| !library::is_harmless(project, &ty, true, false))
             };
             (is_known && gives_text()).then_some(name)
         })
@@ -518,41 +540,71 @@ fn pairs<'a, A, B>(a: &'a [A], b: &'a [B]) -> impl Iterator<Item = (&'a A, &'a B
     a.iter().flat_map(move |a| b.iter().map(move |b| (a, b)))
 }
 
+/// Whether this is `a == b` or `a != b`.
+fn is_comparison(project: &Project, place: Place) -> bool {
+    let tree = &project.file(place.file).tree;
+    match tree.kind(place.node) {
+        Kind::Binary { op, .. } => matches!(tree.text(*op), "==" | "!="),
+        _ => false,
+    }
+}
+
+/// See [`Outcome::no_checks`](crate::Outcome::no_checks).
+pub fn no_checks(project: &Project, taint: &Taint) -> Vec<(&'static str, String, Vec<Place>)> {
+    let settings = [
+        ("trusted_check", &taint.checks),
+        ("trusted_check_of_part", &taint.part_checks),
+    ];
+    let checks = settings.into_iter().flat_map(|(setting, checks)| {
+        let functions = checks.iter().map(|check| &check.function);
+        functions.map(move |function| (setting, function))
+    });
+    let found = checks.filter_map(|(setting, function)| {
+        let picked = function.picked()?;
+        let places = picked.sure.iter().chain(&picked.maybe).copied();
+        let mut places: Vec<Place> = places
+            .filter(|&place| is_plain_value(project, place) && !is_comparison(project, place))
+            .collect();
+        places.sort_unstable();
+        (!places.is_empty()).then(|| (setting, function.label(), places))
+    });
+    found.collect()
+}
+
+/// Whether this code is only a value, and no function or call.
+fn is_plain_value(project: &Project, place: Place) -> bool {
+    let file = project.file(place.file);
+    match file.tree.kind(place.node) {
+        // `list.map(run)` calls it, and a constant is a value.
+        Kind::Path { .. } => {
+            file.names.variable(place.node).is_some()
+                || project.calls().named_targets(project, place).is_empty()
+        }
+        Kind::Param { .. } => false,
+        code => !graph::runs(code),
+    }
+}
+
 /// See [`Matcher::compared`].
 fn compared(project: &Project, taint: &Taint) -> HashSet<Place> {
-    let is_comparison = |place: &Place| {
-        let tree = &project.file(place.file).tree;
-        match tree.kind(place.node) {
-            Kind::Binary { op, .. } => matches!(tree.text(*op), "==" | "!="),
-            _ => false,
-        }
-    };
     let checks = taint.checks.iter().chain(&taint.part_checks);
     let picked = checks.filter_map(|check| check.function.picked());
     let picked = picked.flat_map(|picked| picked.sure.iter().chain(&picked.maybe));
-    picked.copied().filter(is_comparison).collect()
+    let picked = picked.copied();
+    picked
+        .filter(|&place| is_comparison(project, place))
+        .collect()
 }
 
 /// See [`Matcher::picked`].
 fn picked_values(project: &Project, taint: &Taint) -> HashMap<Place, bool> {
-    let is_value = |place: &&Place| {
-        let file = project.file(place.file);
-        match file.tree.kind(place.node) {
-            // `list.map(run)` calls it, and a constant is a value.
-            Kind::Path { .. } => {
-                file.names.variable(place.node).is_some()
-                    || project.calls().named_targets(project, **place).is_empty()
-            }
-            Kind::Param { .. } => false,
-            code => !graph::runs(code),
-        }
-    };
     let mut roles: HashMap<Place, HashSet<&str>> = HashMap::new();
     for (setting, function) in taint.functions() {
         let Some(picked) = function.picked() else {
             continue;
         };
-        let plain = picked.sure.iter().chain(&picked.maybe).filter(is_value);
+        let plain = picked.sure.iter().chain(&picked.maybe);
+        let plain = plain.filter(|&&place| is_plain_value(project, place));
         for &place in plain.chain(&picked.results) {
             roles.entry(place).or_default().insert(setting);
         }
@@ -613,6 +665,9 @@ pub struct PassedFunction {
     /// `from_fn_with_state(app, guard)`. Each says whether it gets all of `app`, and not only a
     /// part of it. `None` if any input can get them.
     pub gets: Option<HashMap<usize, bool>>,
+    /// Whether it only answers the requests of a server, as in `read(load)` with a
+    /// `fn read<H>(run: H) -> MethodRouter { get(run) }`. Then nobody here gets what it gives.
+    pub only_answers: bool,
 }
 
 /// What the first argument of a call is.
@@ -1033,6 +1088,7 @@ impl<'a> Sites<'a> {
             About::Run => {}
             About::Compared => return self.compared(node, call),
             About::Value | About::Source => return self.picked(node, call.about),
+            About::NewError | About::Error => return self.error(node, call.about),
         }
         let args: &[NodeId] = match tree.kind(node) {
             Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
@@ -1056,6 +1112,7 @@ impl<'a> Sites<'a> {
             is_sink: !self.dangers(function, None).is_empty(),
             outputs: self.outputs(function, &[]),
             gets: self.inputs_with_state(node, function),
+            only_answers: self.only_answers(node, number),
         });
         let mut passed: Vec<_> = passed.collect();
         let sinks = self.sinks(node, call);
@@ -1123,6 +1180,14 @@ impl<'a> Sites<'a> {
         }
     }
 
+    /// See [`PassedFunction::only_answers`].
+    fn only_answers(&self, call: NodeId, number: usize) -> bool {
+        let own = self.project.calls();
+        let own = own.named_targets(self.project, self.place(call));
+        let mut functions = own.iter();
+        !own.is_empty() && functions.all(|&at| only_answers(self.project, at, number))
+    }
+
     /// The value of code that a rule found by itself.
     fn picked(&self, node: NodeId, about: About) -> Site {
         let place = self.place(node);
@@ -1151,6 +1216,21 @@ impl<'a> Sites<'a> {
             outputs: vec![outcome.unwrap_or(Output::Library(Effect::Passes))],
             sinks: is_sink.then_some(0).into_iter().collect(),
             checked: checked.into_iter().collect(),
+            keeps_fields: true,
+            ..Site::default()
+        }
+    }
+
+    /// See [`About::NewError`] and [`About::Error`].
+    fn error(&self, node: NodeId, about: About) -> Site {
+        let is_new = about == About::NewError;
+        Site {
+            outputs: vec![match self.own_functions(node) {
+                own if is_new && !own.is_empty() => Output::Own(own.to_vec()),
+                // Without an own `impl From`, it can be the same error, or one with `#[from]`.
+                _ => Output::Library(Effect::Passes),
+            }],
+            sinks: (!is_new).then_some(0).into_iter().collect(),
             keeps_fields: true,
             ..Site::default()
         }
@@ -1542,7 +1622,7 @@ impl<'a> Sites<'a> {
         if let Some(output) = self.outcome_by_rule(node, args) {
             return vec![output];
         }
-        if self.makes_a_hash(node, args) || self.takes_a_handler(node) {
+        if self.makes_a_hash(node, args) || takes_a_handler(self.project, self.place(node)) {
             return vec![Output::Library(Effect::Clean)];
         }
         match self.own_functions(node) {
@@ -1731,29 +1811,6 @@ impl<'a> Sites<'a> {
         !names.is_empty() && names.iter().all(|name| library::runs_a_query(name))
     }
 
-    /// Whether this is something like `get(load)`, or a method of it.
-    fn takes_a_handler(&self, node: NodeId) -> bool {
-        /// No real chain is longer.
-        const MAX_STEPS: usize = 100;
-
-        let file = self.file();
-        let mut start = node;
-        for _ in 0..MAX_STEPS {
-            match *file.tree.kind(start) {
-                Kind::MethodCall { receiver, .. } => start = receiver,
-                Kind::Call { callee, .. } => {
-                    let names = file.names.globals(callee);
-                    let mut all = names.iter();
-                    return !names.is_empty()
-                        && all.all(|name| library::takes_a_handler(name))
-                        && !self.is_own(node);
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
     /// Whether a function or macro is one of the project's, by its full name.
     fn is_own(&self, node: NodeId) -> bool {
         let names = self.project.full_names(self.place(node));
@@ -1780,14 +1837,12 @@ impl<'a> Sites<'a> {
     fn library(&self, node: NodeId) -> Output {
         let name = self.name(node);
         let known = match *self.file().tree.kind(node) {
-            Kind::Macro { path, .. } => {
-                let name = macro_name(self.project, self.file(), path);
-                name.and_then(library::macro_)
-            }
+            Kind::Macro { path, .. } => self.library_macro(path),
             Kind::MethodCall {
                 receiver, ref args, ..
             } => {
-                let known = library::function(name);
+                let known = self.with_an_error(name);
+                let known = known.or_else(|| library::function(name));
                 let has_many = library::has_many_meanings(name);
                 let tree = &self.file().tree;
                 let field = tree.kind(tree.name_node(receiver)).name();
@@ -1873,6 +1928,21 @@ impl<'a> Sites<'a> {
             None if self.matcher.taint.unknown_is_clean => Output::Library(Effect::Clean),
             None => Output::Guess,
         }
+    }
+
+    fn library_macro(&self, path: NodeId) -> Option<Effect> {
+        let name = macro_name(self.project, self.file(), path)?;
+        match self.matcher.taint.through_errors && library::makes_an_error(name) {
+            true => Some(Effect::Passes),
+            false => library::macro_(name),
+        }
+    }
+
+    /// What a method does if the rule follows errors, and only if that is something else.
+    fn with_an_error(&self, name: &str) -> Option<Effect> {
+        let way = library::of_result(name).filter(|_| self.matcher.taint.through_errors)?;
+        // What the function in it leaves as it is comes back in a step of its own.
+        matches!(way, OfResult::InsteadOfError | OfResult::OtherError).then_some(Effect::Closure)
     }
 
     /// What a method does with the keys and values of a map, if this surely is one.

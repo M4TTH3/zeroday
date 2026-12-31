@@ -1270,9 +1270,10 @@ fn a_maximum_says_where_it_comes_from() {
             (true, true) => "constant, maybe negative",
             (false, _) => "unknown",
         };
+        let size = if maximum.is_huge() { ", huge" } else { "" };
         let check = maximum.check().text();
         format!(
-            "{check}: {} by {}, {kind}",
+            "{check}: {} by {}, {kind}{size}",
             texts(maximum.uses()),
             texts(maximum.by())
         )
@@ -1292,15 +1293,38 @@ fn a_maximum_says_where_it_comes_from() {
         ),
         (
             "g(n.min(u32::MAX));",
-            "n.min(u32::MAX): n.min(u32::MAX) by n, unknown",
+            "n.min(u32::MAX): n.min(u32::MAX) by n u32::MAX, constant, huge",
         ),
-        ("g(&data[..n]); g(n);", "data[..n]: n by , unknown"),
+        // This one is about how long the data is, and `n` is not larger than all of it.
+        (
+            "g(&data[..n]); g(n);",
+            "data[..n]:  by n, unknown; data[..n]: n by , unknown",
+        ),
         ("check(n); g(n);", "check(n): n by MAX, constant"),
         (
             "if i > MAX { return; } g(i);",
             "i > MAX: i by MAX, constant, maybe negative",
         ),
-        ("if n > u32::MAX { return; } g(n);", ""),
+        (
+            "if n > u32::MAX { return; } g(n);",
+            "n > u32::MAX: n by u32::MAX, constant, huge",
+        ),
+        (
+            "if n > usize::MAX / size_of::<Row>() { return; } g(n);",
+            "n > usize::MAX / size_of::<Row>(): n by usize::MAX / size_of::<Row>(), unknown, huge",
+        ),
+        // The number can be larger than `m` here.
+        (
+            "if n / 9 > m { return; } g(n);",
+            "n / 9 > m: n by , unknown",
+        ),
+        // A variable that gets the number is a maximum of its own.
+        (
+            "let k = n.min(m); g(k);",
+            "n.min(m): n.min(m) by n m, unknown; n.min(m): k by n m, unknown",
+        ),
+        // Nobody uses it any more.
+        ("g(n); if n > MAX { return; }", ""),
     ] {
         let code = format!(
             "const MAX: u32 = 9; fn f(n: u32, m: u32, i: i32, data: &[u8]) {{ {body} }}
@@ -1362,8 +1386,27 @@ fn the_number_in_some_code() {
         ("it(HUGE)", u32::MAX.into()),
         ("it(ALSO_HUGE)", 2 * u128::from(u32::MAX)),
         ("let y = 3 * MAX; it(y + 1)", 301),
+        // In another type.
+        ("it(u64::from(SMALL))", 500),
+        ("it(u64::from(SMALL) * 2)", 1000),
+        ("it(usize::try_from(SMALL).unwrap())", 500),
+        ("it(u8::try_from(5_u64)?)", 5),
+        ("it(std::primitive::u64::from(SMALL))", 500),
+        ("it(SMALL.into())", 500),
+        ("it(SMALL.try_into().expect(\"small\"))", 500),
+        ("let y: u64 = u64::from(SMALL); it(y)", 500),
+        // Methods that people use in constants.
+        ("it(10_u64.pow(6))", 1_000_000),
+        ("it(2_u64.pow(4000))", u128::MAX),
+        ("it(MAX.min(7))", 7),
+        ("it(std::cmp::max(MAX, 7))", 100),
+        // Each branch says the same, or it never gets here.
+        ("it(if x > 1 { 5 } else { 2 + 3 })", 5),
+        ("it(match x { 0 => return, 1 => panic!(), _ => 5 })", 5),
+        ("it({ log(); 5 })", 5),
     ] {
-        assert_eq!(number(code, ""), Some(expected), "{code}");
+        let small = "const SMALL: u32 = 500;";
+        assert_eq!(number(code, small), Some(expected), "{code}");
     }
     for code in [
         "it(x)",
@@ -1380,9 +1423,87 @@ fn the_number_in_some_code() {
         "it(HUGE_PARTS)",
         "let mut y = 3; y = x; it(y)",
         "it(read(5))",
+        "it(u8::try_from(300)?)",
+        "it(u64::from(x))",
+        "it(Money::from(5))",
+        "it(x.pow(2))",
+        "it(own::min(3, 5))",
+        "it(MAX.checked_sub(5))",
+        "it(if x > 1 { 5 })",
+        "it(loop { break 5 })",
+        "it('a: { if x > 1 { break 'a 6; } 5 })",
     ] {
-        assert_eq!(number(code, ""), None, "{code}");
+        let own = "mod own { pub fn min(a: u64, b: u64) -> u64 { read() } }";
+        assert_eq!(number(code, own), None, "{code}");
     }
+}
+
+/// A variable that is made with an `if` or a `match` can be the number of each branch.
+#[test]
+fn a_number_from_each_branch() {
+    let all = |numbers: &[u128]| numbers.iter().copied().map(Some).collect::<Vec<_>>();
+    for (code, expected) in [
+        ("let y = match x { 0 => 60, _ => 1 }; it(y)", all(&[1, 60])),
+        ("it(if x > 1 { 60 } else { 1 })", all(&[1, 60])),
+        (
+            "it(if x > 1 { 60 } else if x > 0 { MAX } else { 1 } * 2)",
+            all(&[2, 120, 200]),
+        ),
+        (
+            "it(match x { 0 | 1 => { log(); 60 } 2 => if y { 5 } else { 6 }, _ => 1 } as u64)",
+            all(&[1, 5, 6, 60]),
+        ),
+        (
+            "for x in all { it(match x { 0 => continue, 1 => break, 2 => return, _ => 5 }) }",
+            all(&[5]),
+        ),
+        ("it(match x { #[cfg(unix)] 0 => 7, _ => 5 })", all(&[5, 7])),
+        // Nobody knows one of them.
+        ("it(match x { 0 => 60, y => y })", vec![None, Some(60)]),
+        ("it(if x > 1 { 60 } else { x })", vec![None, Some(60)]),
+        ("it(match x { 0 => 60, _ => 0.5 })", vec![None, Some(60)]),
+        (
+            "it(match x { 0 => 60, _ => loop { break 5 } })",
+            vec![None, Some(60)],
+        ),
+        (
+            "let mut y = match x { 0 => 60, _ => 1 }; y += x; it(y)",
+            vec![None],
+        ),
+        ("it(match x { 0 => return, _ => panic!() })", vec![None]),
+    ] {
+        assert_eq!(numbers(code, ""), expected, "{code}");
+    }
+    let arms = |count| (0..count).map(|n| format!("{n} => {},", n % 7));
+    let many = |count| {
+        format!(
+            "it(match x {{ {} _ => 0 }})",
+            arms(count).collect::<String>()
+        )
+    };
+    assert_eq!(numbers(&many(50), "").len(), 7);
+    assert_eq!(numbers(&many(5000), ""), [None]);
+}
+
+/// The branches of a maximum count too.
+#[test]
+fn a_maximum_from_a_branch() {
+    each(
+        0,
+        "",
+        &[
+            "let most = if a { 10 } else { 20 }; if n > most { return Err(E); } load(n);",
+            "load(n.min(match a { true => 10, false => MAX }));",
+        ],
+    );
+    each(
+        1,
+        "",
+        &[
+            "let most = if a { 10 } else { other }; if n > most { return Err(E); } load(n);",
+            "load(n.min(match a { true => 10, false => HUGE }));",
+        ],
+    );
 }
 
 #[test]

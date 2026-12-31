@@ -334,7 +334,7 @@ fn compare_names<'a>(a: Code, b: Code) -> Compared<'a> {
     let is_variable = |code: Code| code.created_by().is_some();
     let is_same = match (is_variable(a), is_variable(b)) {
         (false, false) => a.is_same_name(b),
-        (true, true) => a.is_same_variable(b).then_some(true),
+        (true, true) => a.is_same_fixed_variable(b).then_some(true),
         _ => None,
     };
     match is_same {
@@ -346,7 +346,7 @@ fn compare_names<'a>(a: Code, b: Code) -> Compared<'a> {
 
 impl<'a> Code<'a> {
     /// Whether both are the same variable, and nothing can change it in between.
-    fn is_same_variable(self, other: Code<'a>) -> bool {
+    fn is_same_fixed_variable(self, other: Code<'a>) -> bool {
         let versions = |code: Code| {
             let names = &code.source().names;
             let all = names.versions_of(code.place.node);

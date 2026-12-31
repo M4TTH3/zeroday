@@ -237,6 +237,8 @@ pub struct Names {
     definitions: Vec<NodeId>,
     /// Every `impl Trait for Type`.
     impls: Vec<NodeId>,
+    /// Every import, one for each name.
+    imports: Vec<NodeId>,
     /// How the names were found, if that is not clear from the names.
     pub(crate) origins: HashMap<NodeId, Arc<Origin>>,
     /// For a `use a::*`, other packages that `a` has a `pub use b::*` for.
@@ -428,6 +430,11 @@ impl Names {
     /// Every `macro_rules` in the file.
     pub(crate) fn macros(&self) -> &[NodeId] {
         &self.macros
+    }
+
+    /// Every import in the file, such as the `a::b` and the `a::c` of `use a::{b, c}`.
+    pub(crate) fn imports(&self) -> &[NodeId] {
+        &self.imports
     }
 
     /// Every `impl Trait for Type` in the file.
@@ -711,6 +718,7 @@ impl<'t> Resolver<'t> {
                 let passed = full.iter().cloned();
                 list.extend(passed.map(|name| Passed { name, access }));
                 self.names.meanings.insert(id, Meaning::Global(full));
+                self.names.imports.push(id);
             }
         }
     }

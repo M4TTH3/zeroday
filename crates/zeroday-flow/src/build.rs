@@ -20,6 +20,8 @@ use crate::shared::SharedTypes;
 use crate::shown;
 use crate::values;
 
+mod errors;
+
 /// How many steps, and how many blocks, a function can have. The longest ones in
 /// real code have about 20,000 steps, and are written by programs.
 const MAX_STEPS: usize = 100_000;
@@ -46,6 +48,9 @@ pub struct Setting<'a> {
     pub compared: &'a HashSet<Place>,
     /// Whether data can start at a call.
     pub may_be_source: &'a dyn Fn(Place) -> bool,
+    /// See [`Matcher::errors`](crate::site::Matcher::errors). `None` if the rule does not follow
+    /// errors.
+    pub errors: Option<&'a HashSet<Place>>,
 }
 
 impl Graph {
@@ -525,13 +530,8 @@ impl<'a> Builder<'a> {
         /// Real code needs a few.
         const MAX_STEPS: usize = 20;
 
-        let ty = self.project.type_of(self.place(result));
-        let mut ty = ty.as_ref().filter(|ty| ty.name.ends_with("Result"));
-        for _ in 0..depth {
-            let inner = ty.and_then(|ty| ty.args.first());
-            ty = inner.filter(|ty| ty.name.ends_with("Result"));
-        }
-        let error = ty.and_then(|ty| ty.args.get(1));
+        let ty = self.result_type(result, depth);
+        let error = ty.as_ref().and_then(|ty| ty.args.get(1));
         let is_own_error = error.is_some_and(|error| {
             self.project.is_own(&error.name) || only_says_that_it_stopped(&error.name)
         });
@@ -992,8 +992,10 @@ impl<'a> Builder<'a> {
             }
             Kind::Pattern { path, parts } => {
                 // For `Err(error)`, the data is in the `Ok`.
-                let is_error = path.is_some_and(|path| self.name_of(path) == Some("Err"))
-                    && self.is_yes(pattern) == Some(false);
+                let is_one = |name| path.is_some_and(|path| self.name_of(path) == Some(name));
+                let is_error = is_one("Err") && self.is_yes(pattern) == Some(false);
+                let is_fine =
+                    self.follows_errors() && is_one("Ok") && self.is_yes(pattern) == Some(true);
                 let depth = || {
                     let around = self.tree.around(pattern);
                     around
@@ -1001,9 +1003,13 @@ impl<'a> Builder<'a> {
                         .count()
                 };
                 let value = match value {
+                    Value::In(_, node, _) if is_error && self.follows_errors() => {
+                        self.error_in(step, node, depth(), value)
+                    }
                     Value::In(_, node, _) if is_error && self.has_harmless_error(node, depth()) => {
                         FIXED
                     }
+                    Value::In(_, node, _) if is_fine => self.data_in(node, depth(), value),
                     value => value,
                 };
                 let is_apart = self.takes_apart(pattern, *path, parts);
@@ -1490,7 +1496,7 @@ impl<'a> Builder<'a> {
             Kind::New { ty, fields, base } => self.new_struct(node, *ty, fields, *base),
             Kind::Call { callee, args } => {
                 let value = self.call(node, *callee, args);
-                self.end(node);
+                self.end(node, value);
                 value
             }
             Kind::MethodCall { receiver, args, .. } => match args[..] {
@@ -1501,7 +1507,7 @@ impl<'a> Builder<'a> {
             },
             Kind::Macro { path, args } => {
                 let value = self.macro_call(node, *path, args);
-                self.end(node);
+                self.end(node, value);
                 value
             }
             Kind::Closure { body, .. } => {
@@ -1615,6 +1621,10 @@ impl<'a> Builder<'a> {
     fn or_return(&mut self, node: NodeId, code: NodeId) -> Value {
         let value = self.value(code);
         let leave = self.failed();
+        if self.follows_errors() {
+            self.return_error(node, code, value, leave);
+            return self.data_in(code, 0, value).read_at(node);
+        }
         // An error is not data, so it does not count as a result.
         self.go(leave, Some(Test::is(value, false)));
         self.split(Some(Test::is(value, true)));
@@ -1755,6 +1765,13 @@ impl<'a> Builder<'a> {
             let values: Vec<Value> = args.iter().map(|&arg| self.value(arg)).collect();
             return self.closure(callee, None, |_, number| values.get(number).copied());
         }
+        if let [error] = *args
+            && self.is_err(callee)
+        {
+            let value = self.value(error);
+            let result = self.add_call(node, vec![(error, Some(value))], None, false);
+            return self.with_error(node, result, value);
+        }
         let function = self.value(callee);
         let Value::In(var, ..) = function else {
             let values = args.iter().map(|&arg| (arg, None)).collect();
@@ -1822,13 +1839,18 @@ impl<'a> Builder<'a> {
             }],
             _ => Vec::new(),
         };
-        let mut all = vec![(receiver, Some(value))];
+        let way = self.of_result(node, receiver, args);
+        let part = self.before_method(node, receiver, way, value);
+        let mut all = vec![(receiver, Some(part))];
         all.extend(args.iter().map(|&arg| (arg, None)));
         let result = self.add_call(node, all, None, true);
         if let Value::In(var, ..) = result {
             self.point_to(var, opened);
         }
-        self.end(node);
+        self.end(node, result);
+        if let Some(way) = way {
+            return self.after_method(node, receiver, way, value, result);
+        }
         let is_error = matches!(name, Some("err" | "expect_err" | "unwrap_err"));
         match is_error && self.has_harmless_error(receiver, 0) {
             true => FIXED,
@@ -2096,7 +2118,9 @@ impl<'a> Builder<'a> {
     fn run_argument(&mut self, open: &OpenCall, number: usize, given: &[Value]) -> Value {
         let node = open.node;
         let name = self.name_of(node);
+        let given = &*self.given_to(open, number, given);
         let gets_an_error = number == 1
+            && !self.follows_errors()
             && name.is_some_and(library::gives_the_error)
             && open
                 .receiver()
@@ -2473,13 +2497,16 @@ impl<'a> Builder<'a> {
             // From `anyhow` and `eyre`. It returns an error if the test fails.
             (Some("ensure"), [test, rest @ ..]) => {
                 let leave = self.failed();
-                self.check(*test, rest, Some(leave));
+                self.check(*test, rest, Some((node, leave)));
                 return FIXED;
             }
             _ => {}
         }
         if matches!(name, Some("stream" | "try_stream")) {
             return self.run_later(node, args);
+        }
+        if name == Some("try_join") && self.follows_errors() {
+            return self.try_join(node, args);
         }
         if self.match_in(node).is_some() {
             let after = self.new_block();
@@ -2530,11 +2557,26 @@ impl<'a> Builder<'a> {
         self.add_call(node, values, None, is_write)
     }
 
-    /// Stops here after something like `panic!()` or `exit(1)`.
-    fn end(&mut self, node: NodeId) {
+    /// The value of `try_join!(a, b)`, which has the data of all, or one of the errors.
+    fn try_join(&mut self, node: NodeId, args: &'a [NodeId]) -> Value {
+        let values = self.values(args);
+        let all = args.iter().zip(&values);
+        let data = all.map(|(&arg, &value)| (arg, Some(self.data_in(arg, 0, value))));
+        let result = self.add_call(node, data.collect(), None, false);
+        values.iter().fold(result, |result, value| {
+            self.with_error(node, result, value.part(Path::ERROR))
+        })
+    }
+
+    /// Stops here after something like `panic!()` or `exit(1)`. The `value` is what the code gives,
+    /// which is the error for `bail!(text)`.
+    fn end(&mut self, node: NodeId, value: Value) {
         match ends(self.project, self.place(node)) {
             Some((ExitKind::Error, true)) => {
                 let leave = self.failed();
+                if self.follows_errors() {
+                    self.fail_with(node, value);
+                }
                 self.leave(Some(leave));
             }
             Some((_, true)) => self.leave(None),
@@ -2586,14 +2628,19 @@ impl<'a> Builder<'a> {
         Value::In(result, node, Path::WHOLE)
     }
 
-    /// Goes on if a test is true, and to `otherwise` if not.
-    fn check(&mut self, test: NodeId, rest: &[NodeId], otherwise: Option<usize>) {
+    /// Goes on if a test is true, and to `otherwise` if not. That comes with the macro, which then
+    /// returns an error with `rest` in it.
+    fn check(&mut self, test: NodeId, rest: &[NodeId], otherwise: Option<(NodeId, usize)>) {
         let no = self.new_block();
         self.condition(test, no);
         let yes = self.current;
         self.current = no;
-        self.values(rest);
-        self.leave(otherwise);
+        let values = self.values(rest);
+        if let Some((node, _)) = otherwise.filter(|_| self.follows_errors()) {
+            let error = self.mixed(node, values);
+            self.fail_with(node, error);
+        }
+        self.leave(otherwise.map(|(_, leave)| leave));
         self.current = yes;
     }
 
@@ -3420,6 +3467,7 @@ mod tests {
             project: &project,
             fields: &fields,
             shared_types: &SharedTypes::default(),
+            errors: None,
             picked: &HashMap::new(),
             compared: &HashSet::new(),
             may_be_source: &|_| false,

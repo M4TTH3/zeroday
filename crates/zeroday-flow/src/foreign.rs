@@ -2,7 +2,7 @@
 //! the project's own.
 
 use zeroday_ast::{
-    Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, VariableId, is_text_or_list,
+    File, Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, VariableId, is_text_or_list,
 };
 
 use crate::library;
@@ -86,9 +86,20 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
     let mut node = value.node;
     let mut is_direct = true;
     let mut is_built = false;
+    let mut is_builder = false;
+    // Whether somebody takes something out, as in `x.read()?`.
+    let mut is_opened = false;
     for _ in 0..MAX_STEPS {
+        // Something came out of what we said is a builder.
+        if is_builder && !is_part_of_a_builder(file, node) {
+            return None;
+        }
         node = match file.tree.kind(node) {
-            Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
+            Kind::Borrow { value, .. } => *value,
+            Kind::OrReturn { value } => {
+                is_opened = true;
+                *value
+            }
             // `let client = { let mut b = Client::builder(); b.timeout(1) };`
             Kind::Block {
                 value: Some(value), ..
@@ -114,12 +125,17 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
             } => {
                 let name = file.tree.text(*method);
                 let is_same = matches!(name, "build" | "expect" | "unwrap");
-                // `x.json(&form)` adds something, and `x.json()` gives something.
+                // `x.json(&form)` adds something, and `x.json()` gives something. Only a builder
+                // has methods such as `no_proxy()` that say what to do.
                 if !is_same && (args.is_empty() || !types.is_empty()) {
-                    return None;
+                    is_builder = types.is_empty() && !project.calls().is_added(name);
+                    if !is_builder || is_opened {
+                        return None;
+                    }
                 }
                 is_direct = false;
                 is_built |= name == "build";
+                is_opened = matches!(name, "expect" | "unwrap");
                 *receiver
             }
             // A tuple or an array only has the methods that a trait adds to it.
@@ -129,40 +145,72 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
                 let name = if is_tuple { TUPLE } else { LIST };
                 return Some(Foreign::Type(name.to_owned()));
             }
-            Kind::Call { .. } => {
-                return made_by_a_call(project, Place { node, ..value }, is_direct, is_built);
-            }
-            Kind::Path { .. } => {
-                let variable = file.names.variable(node)?;
-                // In another build, it can be from somewhere else.
-                if file.names.otherwise(variable).is_some() {
+            Kind::Call { callee, .. } => {
+                if is_builder && !makes_a_builder(file, *callee) {
                     return None;
                 }
-                let created = file.names.created_at(variable);
-                let mut around = file.tree.around(created);
-                match around.next().map(|id| file.tree.kind(id)) {
-                    Some(&Kind::Let {
-                        value: Some(value), ..
-                    }) => value,
-                    // After `let (tx, rx) = channel()`, a `tx` has its own methods.
-                    Some(Kind::Pattern { path: None, .. }) => {
-                        let Kind::Let {
-                            value: Some(node), ..
-                        } = *file.tree.kind(around.next()?)
-                        else {
-                            return None;
-                        };
-                        let both = Place { node, ..value };
-                        let is_one = is_channel(project, both) || is_connection(project, both);
-                        return is_one.then_some(Foreign::Unknown);
-                    }
-                    _ => return None,
-                }
+                return made_by_a_call(project, Place { node, ..value }, is_direct, is_built);
             }
+            Kind::Path { .. } => match let_of(file, node)? {
+                (value, false) => value,
+                (_, true) if is_builder => return None,
+                (both, true) => {
+                    let both = Place {
+                        node: both,
+                        ..value
+                    };
+                    let is_one = is_channel(project, both) || is_connection(project, both);
+                    return is_one.then_some(Foreign::Unknown);
+                }
+            },
             _ => return None,
         };
     }
     None
+}
+
+/// The value in the `let` of a variable, and whether that is taken apart, as in
+/// `let (tx, rx) = channel()`. A `tx` has its own methods.
+fn let_of(file: &File, path: NodeId) -> Option<(NodeId, bool)> {
+    let variable = file.names.variable(path)?;
+    // In another build, it can be from somewhere else.
+    if file.names.otherwise(variable).is_some() {
+        return None;
+    }
+    let mut around = file.tree.around(file.names.created_at(variable));
+    let mut next = || Some(file.tree.kind(around.next()?));
+    match *next()? {
+        Kind::Let { value, .. } => Some((value?, false)),
+        Kind::Pattern { path: None, .. } => match *next()? {
+            Kind::Let { value, .. } => Some((value?, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether some code can still be a builder, before anybody calls `build()`.
+fn is_part_of_a_builder(file: &File, node: NodeId) -> bool {
+    match file.tree.kind(node) {
+        Kind::OrReturn { .. } | Kind::Await { .. } => false,
+        Kind::MethodCall { method, .. } => {
+            !matches!(file.tree.text(*method), "build" | "expect" | "unwrap")
+        }
+        _ => true,
+    }
+}
+
+/// Whether a function gives a builder, as `Client::builder` and `ClientBuilder::new` do.
+fn makes_a_builder(file: &File, callee: NodeId) -> bool {
+    let names = file.names.globals(callee);
+    let is_one = |name: &String| {
+        let mut parts = name.rsplit("::");
+        let function = parts.next().unwrap_or("");
+        function == "builder"
+            || function.ends_with("_builder")
+            || parts.next().is_some_and(|ty| ty.ends_with("Builder"))
+    };
+    !names.is_empty() && names.iter().all(is_one)
 }
 
 /// The same for what a function gives. `is_direct` is false after more calls, as in

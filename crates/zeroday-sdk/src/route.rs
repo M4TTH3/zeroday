@@ -198,6 +198,11 @@ fn note(run: &RuleRun, stop: &Stop) -> Option<String> {
     if stop.has_others {
         notes.push("Data can also get here through other functions.".to_owned());
     }
+    if stop.is_through_field {
+        notes.push(
+            "Another function puts the data into a field, and this one can read it.".to_owned(),
+        );
+    }
     if stop.is_unsure {
         let call = Code::new(run, stop.place);
         notes.push(format!(

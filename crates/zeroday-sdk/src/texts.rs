@@ -290,7 +290,7 @@ fn read_name(code: Code<'_>) -> Vec<Job<'_>> {
 }
 
 /// The value of a constant that nothing changes.
-fn constant(defined: Code<'_>) -> Option<Code<'_>> {
+pub(crate) fn constant(defined: Code<'_>) -> Option<Code<'_>> {
     match defined.kind() {
         Kind::Global { mutable: false, .. } => defined.value(),
         _ => None,

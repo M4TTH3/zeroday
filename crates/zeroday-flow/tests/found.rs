@@ -144,3 +144,31 @@ fn a_call_that_gets_nothing_is_a_value() {
         assert_eq!(!outcome.routes.is_empty(), expected, "{code}");
     }
 }
+
+/// A rule that asks for the `x` in `x.send()` gets it, with or without arguments.
+#[test]
+fn the_receiver_of_a_call_that_gets_nothing() {
+    for (code, expected) in [
+        ("let x = read(); x.set(1)", 1),
+        ("let x = read(); x.set()", 1),
+        ("read().set()", 1),
+        ("let x = read(); x.set().unwrap()", 1),
+        ("let x = read(); x.set(); x.set(1)", 2),
+        ("let x = read(); store.set()", 0),
+        ("store.set(read())", 0),
+        // What comes out is something else.
+        ("let x = store.set(); read()", 0),
+    ] {
+        let code = format!("fn f(store: Store) {{ {code}; }}");
+        let is_wanted = |tree: &Tree, code: &Kind| match code {
+            Kind::MethodCall { method, .. } => tree.text(*method) == "set",
+            _ => false,
+        };
+        let rule = |calls| {
+            let taint = Taint::new().source(call("read"));
+            taint.sink(any_of(calls).receiver()).every_source()
+        };
+        let outcome = look(&code, is_wanted, rule);
+        assert_eq!(outcome.routes.len(), expected, "{code}");
+    }
+}

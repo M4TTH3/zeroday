@@ -266,6 +266,25 @@ fn a_walk_goes_through_traits() {
     assert_eq!(ways_with(&unsure, Certainty::Sure), [""; 0]);
 }
 
+/// A type without the trait that a function asks for never comes in there.
+#[test]
+fn a_walk_only_goes_to_types_with_the_right_trait() {
+    let own = "trait Load { fn go(&self); } trait Safe: Load {} struct A; struct B;
+        impl Load for A { fn go(&self) {} } impl Safe for A {}
+        impl Load for B { fn go(&self) { end(1); } }";
+    for (code, expected) in [
+        ("fn f<T: Safe>(x: T) { x.go(); }", &[][..]),
+        ("fn f(x: &dyn Safe) { x.go(); }", &[]),
+        ("fn f<T: Load>(x: T) { x.go(); }", &["x.go() > end(1)"]),
+        (
+            "fn f<T: Safe>(x: T) { x.go(); } impl<T: Load> Safe for T {}",
+            &["x.go() > end(1)"],
+        ),
+    ] {
+        assert_eq!(ways(&format!("{code} {own}")), expected, "{code}");
+    }
+}
+
 #[test]
 fn a_walk_goes_through_own_macros() {
     let macros =

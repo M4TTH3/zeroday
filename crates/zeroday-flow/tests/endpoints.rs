@@ -953,3 +953,167 @@ fn both_sides_of_a_filter() {
         ],
     );
 }
+
+/// A function that only gives its input to `get` is like that `get`.
+#[test]
+fn own_functions_around_a_verb() {
+    let read = "fn read<H: Handler<T, ()>, T: 'static>(run: H) -> MethodRouter { get(run) }";
+    let one = r#"Router::new().route("/a/{id}", read(load))"#;
+    let two = r#"Router::new().route("/a", read(load)).route("/b", read(save).layer(auth))"#;
+    let own = "mod web { pub fn get<H>(run: H) -> MethodRouter { axum::routing::get(run) } }";
+    let cases: [(&str, &str, &[&str]); 17] = [
+        (read, one, &["GET /a/{id} load"]),
+        (read, two, &["GET /a load", "GET /b save [auth]"]),
+        (
+            read,
+            r#"Router::new().route("/a", read(|| async { "x" }))"#,
+            &[r#"GET /a || async { "x" }"#],
+        ),
+        (
+            read,
+            r#"Router::new().route("/a", read(load.layer(auth))).route("/b", read(other::run))"#,
+            &["GET /a load.layer(auth) [auth]", "GET /b other::run?"],
+        ),
+        // The same name as the one of axum.
+        (
+            own,
+            r#"Router::new().route("/a", web::get(load))"#,
+            &["GET /a load"],
+        ),
+        (
+            "mod web { pub fn get<H>(run: H) -> MethodRouter { axum::routing::post(run).layer(crate::auth) } }",
+            r#"Router::new().route("/a", web::get(load))"#,
+            &["POST /a load [crate::auth]"],
+        ),
+        // That `get` is only a word for the attribute.
+        (
+            "use web::get; mod web { pub fn get<H>(run: H) -> MethodRouter { axum::routing::get(run) } }
+            #[utoipa::path(get, path = \"/x\")] fn other() {}",
+            r#"Router::new().route("/a", get(load))"#,
+            &["GET /a load"],
+        ),
+        // What it puts around the function counts too, and only there.
+        (
+            "fn read<H>(run: H) -> MethodRouter { get(run).layer(auth) }",
+            r#"Router::new().route("/a", read(load)).route("/b", get(save))"#,
+            &["GET /a load [auth]", "GET /b save"],
+        ),
+        (
+            "fn read<H>(run: H, open: bool) -> MethodRouter { if open { get(run) } else { get(run).layer(auth) } }",
+            r#"Router::new().route("/a", read(load, x))"#,
+            &["GET /a load", "GET /a load [auth]"],
+        ),
+        (
+            "fn both<H, G>(one: H, two: G) -> MethodRouter { get(one).post(two) }",
+            r#"Router::new().route("/a", both(load, save))"#,
+            &["GET /a load", "POST /a save"],
+        ),
+        // One calls the other one.
+        (
+            "fn read<H>(run: H) -> MethodRouter { inner(run) } fn inner<H>(run: H) -> MethodRouter { get(run) }",
+            r#"Router::new().route("/a", read(load)).route("/b", inner(save))"#,
+            &["GET /a load", "GET /b save"],
+        ),
+        (
+            "fn read<H>(run: H) -> MethodRouter { if x() { read(run) } else { get(run) } }",
+            r#"Router::new().route("/a", read(load))"#,
+            &["GET /a load"],
+        ),
+        // It remembers something else too.
+        (
+            "struct Verb { name: &'static str, inner: MethodRouter }
+             fn read<H>(run: H) -> Verb { Verb { name: \"GET\", inner: get(run) } }",
+            r#"Router::new().route("/a", read(load).inner)"#,
+            &["GET /a load"],
+        ),
+        // A function that adds it to a router.
+        (
+            "fn add<H>(app: Router, path: &str, run: H) -> Router { app.route(path, post(run)) }",
+            r#"add(add(Router::new(), "/a", load), "/b", save)"#,
+            &["POST /a load", "POST /b save"],
+        ),
+        (
+            "macro_rules! verb { ($name:ident, $axum:ident) => {
+                 fn $name<H>(run: H) -> MethodRouter { axum::routing::$axum(run) } } }
+             verb!(read, get); verb!(write, post);",
+            r#"Router::new().route("/a", read(load)).route("/b", write(save))"#,
+            &["? /a load", "? /b save"],
+        ),
+        // Nobody knows which one that is.
+        (
+            read,
+            r#"all().map(read).fold(Router::new(), |app, one| app.route("/a", one))"#,
+            &["GET /a run?"],
+        ),
+        // It does nothing with it.
+        (
+            "fn read<H>(run: H) -> MethodRouter { get(save) }",
+            r#"Router::new().route("/a", read(load))"#,
+            &["GET /a save"],
+        ),
+    ];
+    for (own, app, wanted) in cases {
+        let code = format!(
+            "{own} async fn main() {{ let app = {app}; axum::serve(listener, app).await.unwrap(); }}"
+        );
+        axum(&[(&code, wanted)]);
+    }
+}
+
+/// The project has its own types around the routers, and remembers more in there.
+#[test]
+fn own_verbs_with_a_policy() {
+    let has = |verbs: &str, route: &str, routes: &str, wanted: &[&str]| {
+        let code = format!(
+            "use axum::{{Router, routing::MethodRouter}}; async fn load() {{}} async fn save() {{}}
+            struct Verb {{ name: Option<&'static str>, inner: MethodRouter, all: Vec<u8> }}
+            impl Verb {{ fn policy(mut self, x: u8) -> Self {{ self.all = vec![x]; self }}
+                fn layer<L>(self, layer: L) -> Self {{ Verb {{ name: self.name, inner: self.inner.layer(layer), all: self.all }} }} }}
+            impl From<MethodRouter> for Verb {{ fn from(inner: MethodRouter) -> Self {{ Verb {{ name: None, inner, all: Vec::new() }} }} }}
+            impl From<u8> for Verb {{ fn from(x: u8) -> Self {{ todo!() }} }}
+            {verbs}
+            struct Gate {{ router: Router, seen: Vec<u8> }}
+            impl Gate {{ fn new() -> Self {{ Self {{ router: Router::new(), seen: Vec::new() }} }}
+                fn policy(mut self, x: u8) -> Self {{ self.seen.push(x); self }}
+                fn route(mut self, path: &'static str, verb: impl Into<Verb>) -> Self {{ {route} self }}
+                fn finish(self) -> (Router, Vec<u8>) {{ (self.router, self.seen) }} }}
+            async fn main() {{ let (app, seen) = Gate::new(){routes}.finish(); axum::serve(listener, app).await.unwrap(); }}"
+        );
+        assert_eq!(found(&[("src/main.rs", &code)]), wanted, "{code}");
+    };
+    let plain = |name: &str| {
+        format!(
+            "fn {name}<H>(run: H) -> Verb {{ Verb {{ name: Some(\"x\"), inner: axum::routing::{name}(run), all: Vec::new() }} }}"
+        )
+    };
+    let plain = plain("get") + &plain("post");
+    let made = "macro_rules! verb { ($name:ident, $axum:ident, $text:literal) => { fn $name<H>(run: H) -> Verb {
+            Verb { name: Some($text), inner: axum::routing::$axum(run), all: Vec::new() } } } }
+        verb!(get, get, \"GET\"); verb!(post, post, \"POST\");";
+    for verbs in [&plain, made] {
+        for route in [
+            "self.router = self.router.route(path, verb.into().inner);",
+            "let Verb { name, inner, all } = verb.into(); self.router = self.router.route(path, inner);",
+        ] {
+            has(
+                verbs,
+                route,
+                r#".route("/a", get(load)).route("/b", post(save).policy(1)).policy(2)"#,
+                &["GET /a load", "POST /b save"],
+            );
+            has(
+                verbs,
+                route,
+                r#".route("/a", get(load).policy(1).layer(auth)).route("/b", post(save))"#,
+                &["GET /a load [layer]", "POST /b save"],
+            );
+        }
+    }
+    // One of the library is still fine.
+    has(
+        "",
+        "self.router = self.router.route(path, verb.into().inner);",
+        r#".route("/a", axum::routing::get(load))"#,
+        &["GET /a load"],
+    );
+}

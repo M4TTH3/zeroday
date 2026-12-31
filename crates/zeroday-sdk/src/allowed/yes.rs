@@ -56,6 +56,17 @@ fn can_say_no(code: Code, ty: &Type) -> bool {
     ty.with_parts().any(|ty| ty.name == "bool" || has_cases(ty))
 }
 
+/// How many `Ok(..)` or `Some(..)` there are around the answer of this type, and whether there is a
+/// `bool` in there. If nobody knows the latter, there can also be more of the first. `None` if
+/// nobody can say what a no is, or if there is none.
+pub(crate) fn shape_of(code: Code, ty: &Type) -> Option<(usize, Option<bool>)> {
+    match Yes::of(code, ty) {
+        Yes::Is(says) => Some((says.good, Some(says.is.is_some()))),
+        Yes::AtLeast(says) if says.is_good() || !ty.is_known() => Some((says.good, None)),
+        Yes::AtLeast(_) | Yes::Unclear => None,
+    }
+}
+
 /// What a function has to give for what somebody wants. `None` if it never can, or nobody knows.
 pub(super) fn enough_of(function: Code, wanted: Wanted) -> Option<Says> {
     let ty = function.result()?.type_of()?;
@@ -116,7 +127,7 @@ pub(super) fn says_enough(check: Code, says: Says, wanted: Wanted) -> bool {
 
 /// Whether the code only asks if a check went well, and does not look at what it gave, as in
 /// `check(user)?;` and `check(user).is_err()`. That could be a `false`.
-fn only_asks_if_good(check: Code) -> bool {
+pub(crate) fn only_asks_if_good(check: Code) -> bool {
     let mut at = check;
     for around in check.around() {
         let skips = |pattern| skips_what_is_inside(around.at(pattern));

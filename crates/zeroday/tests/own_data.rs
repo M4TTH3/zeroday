@@ -4,7 +4,7 @@ use zeroday::check;
 use zeroday::rules::{Adjust, SqlInjection};
 use zeroday::sdk::{
     Code, Findings, Kind, Plugin, ProjectCx, Taint, any_of, call, field, input_of_type, inputs_of,
-    method, parse_to_number, public_inputs, value_of,
+    method, numbers_read, parse_to_number, public_inputs, value_of, web_request_params,
 };
 
 struct Follows(fn(&ProjectCx) -> Taint);
@@ -501,6 +501,61 @@ fn a_check_works_for_what_a_rule_finds() {
     let codes = codes.map(|(count, code)| (count, format!("{own} {code}")));
     let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
     finds(taint, &codes);
+}
+
+/// A rule for a number that says where to look in a list.
+#[test]
+fn a_number_out_of_a_file_can_be_a_source() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let taint = to_log().source(numbers_read().larger_than(u16::MAX.into()));
+        taint.cleaned_by(value_of(cx.limited_numbers()))
+    }
+    let read = "let n = r.read_u32::<LE>()?;";
+    let codes = [
+        (1, format!("fn f(r: &mut File) {{ {read} log(n); }}")),
+        (
+            1,
+            format!("fn f(r: &mut File) {{ {read} g(n as usize); }} fn g(n: usize) {{ log(n); }}"),
+        ),
+        (
+            1,
+            "fn f(b: [u8; 4]) { log(u32::from_be_bytes(b)); }".to_owned(),
+        ),
+        (
+            0,
+            format!("fn f(r: &mut File) {{ {read} if n > 9 {{ return; }} log(n); }}"),
+        ),
+        (
+            0,
+            "fn f(r: &mut File) { log(r.read_u16::<LE>()?); }".to_owned(),
+        ),
+        (0, "fn f(n: u32) { log(n); }".to_owned()),
+    ];
+    let codes: Vec<_> = codes.iter().map(|(n, code)| (*n, code.as_str())).collect();
+    finds(taint, &codes);
+}
+
+/// A library that reads a file. Only its users call both functions.
+const HEADER: &str = "pub struct Header { start: u64, end: u64 }
+    impl Header {
+        pub fn read(b: &mut Bytes) -> Self { Header { start: 0, end: b.get_u64() } }
+        pub fn size(&self) { log(self.end) }
+        pub fn start(&self) { log(self.start) }
+    }";
+
+#[test]
+fn a_rule_can_follow_data_through_fields() {
+    let code = format!("use bytes::{{Buf, Bytes}}; {HEADER}");
+    finds(|_| to_log().source(numbers_read()), &[(0, &code)]);
+    let taint = |_: &ProjectCx| to_log().source(numbers_read()).through_fields();
+    finds(taint, &[(1, &code)]);
+    // The issue shows all of the way.
+    let found = check(Follows(taint)).file("src/lib.rs", &code).run();
+    let steps: Vec<_> = found[0].steps().iter().map(|step| step.line()).collect();
+    assert_eq!(steps, [3, 4, 4]);
+    let notes: Vec<_> = found[0].steps().iter().map(|step| step.note()).collect();
+    let through = "Another function puts the data into a field, and this one can read it.";
+    assert_eq!(notes, [None, Some(through), None]);
 }
 
 #[test]
@@ -1382,6 +1437,126 @@ fn a_type_that_is_a_guess_only_finds_more() {
                 0,
                 "use lib::Other; fn f(i: Input) { Other::new().part(1).send(i.text); }",
             ),
+        ],
+    );
+}
+
+/// Most rules leave out what is in an `Err`, so one that needs it has to say so.
+#[test]
+fn a_rule_can_follow_errors() {
+    fn plain(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(call("crate::secret"));
+        taint.sink(call("crate::see").arg(0)).every_source()
+    }
+    let code = "fn secret() -> String { read() } fn see<T>(x: T) {}
+        fn find() -> Result<u8, String> { Err(secret()) }
+        fn a() { match find() { Ok(x) => see(x), Err(e) => see(e) } }
+        fn b() { if let Err(e) = find() { see(e) } }
+        fn c() { find().map_err(|e| see(e)).ok(); }
+        fn d() { see(find().unwrap_err()) }
+        fn e() -> Result<(), String> { see(find()?); Ok(()) }";
+    finds(plain, &[(0, code)]);
+    finds(|cx| plain(cx).through_errors(), &[(4, code)]);
+}
+
+#[test]
+fn a_rule_can_ask_what_a_visitor_reads() {
+    fn plain(cx: &ProjectCx) -> Taint {
+        let endpoints = cx.endpoints().into_iter();
+        let handlers = endpoints.flat_map(|endpoint| endpoint.handlers());
+        let taint = Taint::new().source(call("crate::secret"));
+        taint.sink(value_of(handlers))
+    }
+    let with = |code: &str| {
+        format!(
+            "use axum::{{Router, routing::get, http::StatusCode}}; fn secret() -> String {{ read() }}
+             async fn main() {{ axum::serve(listener, Router::new().route(\"/\", get(load))).await; }} {code}"
+        )
+    };
+    let bad = with(
+        "async fn load() -> Result<String, (StatusCode, String)> { Err((StatusCode::BAD_GATEWAY, secret())) }",
+    );
+    let far = with(
+        "async fn load() -> Result<String, String> { let x = find().map_err(|e| format!(\"no {e}\"))?; Ok(x) }
+         fn find() -> Result<String, String> { Err(secret()) }",
+    );
+    let only_logs = with(
+        "async fn load() -> Result<String, StatusCode> {
+             let x = find().map_err(|e| { log(e); StatusCode::BAD_GATEWAY })?; Ok(x) }
+         fn find() -> Result<String, String> { Err(secret()) }",
+    );
+    let fine = with("async fn load() -> Result<String, String> { Ok(secret()) }");
+    finds(plain, &[(0, &bad), (0, &far), (0, &only_logs), (1, &fine)]);
+    let all = [(1, &*bad), (1, &far), (0, &only_logs), (1, &fine)];
+    finds(|cx| plain(cx).through_errors(), &all);
+}
+
+/// `read(list)` does not call `list`. A visitor does that later, and gets the answer.
+#[test]
+fn a_handler_that_is_passed_on_is_not_called() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(web_request_params());
+        taint.sink(call("crate::run").arg(0))
+    }
+    let with = |code: &str| {
+        format!(
+            "use axum::{{Router, extract::Path, routing::{{get, MethodRouter}}}}; fn run(routes: MethodRouter) {{}}
+             async fn list(Path(id): Path<String>) -> String {{ id }} {code}"
+        )
+    };
+    let axum = with("pub fn app() { run(get(list)); }");
+    let own = with(
+        "fn read<H>(handler: H) -> MethodRouter { get(handler) } pub fn app() { run(read(list)); }",
+    );
+    let calls = with(
+        "async fn now<F: AsyncFn(Path<String>) -> String>(f: F, id: Path<String>) -> String { f(id).await }
+         pub async fn app(id: Path<String>) { run(now(list, id).await); }",
+    );
+    finds(taint, &[(0, &axum), (0, &own), (1, &calls)]);
+}
+
+/// What a library makes has no methods of the project.
+#[test]
+fn a_method_of_a_library_is_trusted_although_you_have_one_too() {
+    fn taint(_: &ProjectCx) -> Taint {
+        let taint = Taint::new().source(call("reqwest::Client::builder"));
+        let taint = taint.cleaned_by(method("build"));
+        taint.sink(method("build").receiver()).every_source()
+    }
+    let own =
+        "struct Package { build: String } impl Package { fn build(&self) -> &str { &self.build } }";
+    let look = |code: &str| {
+        let check = check(Follows(taint)).file("src/lib.rs", &format!("{own} {code}"));
+        let said = check.problems().concat();
+        (
+            check.run().len(),
+            said.contains("does not count in src/lib.rs line 1"),
+        )
+    };
+    let sure = "fn a() { let client = reqwest::Client::builder().no_gzip().build().unwrap();
+        let request = client.get(\"a\").build().unwrap(); }";
+    assert_eq!(look(sure), (1, false));
+    // Here it can be yours, and then a problem says that it does not count.
+    let unsure = "fn a() { let client = change(reqwest::Client::builder()).build();
+        let request = client.get(\"a\").build().unwrap(); }";
+    assert_eq!(look(unsure), (2, true));
+}
+
+#[test]
+fn a_rule_can_ask_what_a_call_without_arguments_is_called_on() {
+    fn taint(cx: &ProjectCx) -> Taint {
+        let sends = cx.method_calls("send");
+        let taint = Taint::new().source(call("lib::make"));
+        taint.sink(any_of(sends).receiver()).every_source()
+    }
+    finds(
+        taint,
+        &[
+            (
+                2,
+                "fn f() { let x = lib::make(); x.send(1); let y = lib::make(); y.send(); }",
+            ),
+            (0, "fn f(x: X) { x.send(lib::make()); x.send(); }"),
         ],
     );
 }

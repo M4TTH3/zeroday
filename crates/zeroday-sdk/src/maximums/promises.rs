@@ -4,18 +4,20 @@ use std::collections::HashMap;
 
 use zeroday_ast::{ExitKind, Kind, Literal};
 
+use super::bounds::harmless;
 use super::changes::{Changes, ChangesIn, Effect};
 use super::checked::Checked;
 use super::checks::{Check, limited_if};
 use super::helpers::{By, CheckHelpers, Limited, Outcome, Promise};
 use super::names::{Field, Name};
+use super::values::is_signed;
 use crate::{Code, Exit, ProjectCx};
 
 /// How many functions can be between a number and its check.
 const MAX_DEPTH: usize = 3;
 
 /// So that strange code does not take forever. What is over this makes sure of nothing.
-const MAX_CHECKS: usize = 100;
+const MAX_CHECKS: usize = 200;
 
 /// What each function says about its numbers, also with the help of other functions.
 pub(super) fn checked<'a>(cx: &ProjectCx<'a>, changes: &Changes<'a>) -> Vec<Checked<'a>> {
@@ -153,34 +155,42 @@ struct Inputs<'a> {
 
 impl<'a> Inputs<'a> {
     /// The inputs that a check limits, or a part of one such as `self.count`.
-    fn promises(&self, limited: &Limited<'a>, is_signed: bool) -> Vec<Promise<'a>> {
+    fn promises(&self, limited: &Limited<'a>, can_be_negative: bool) -> Vec<Promise<'a>> {
         let by = match limited.by {
-            None => By::Data,
+            None => By::Nothing,
             Some(by) => {
-                let input = self.input(&Name::of(by.without_casts()));
+                let input = self.input(&Name::of(by.without_casts()), limited, || None);
                 let input = input.filter(|(_, field)| field.is_empty());
                 input.map_or(By::Code(by), |(input, _)| By::Input(input))
             }
         };
         let names = limited.names().into_iter();
-        let all = names.filter_map(|(name, is_sure)| {
-            let (input, field) = self.input(&name)?;
+        let all = names.filter_map(|known| {
+            let harmless = || harmless(known.end, || is_signed(limited.number));
+            let (input, field) = self.input(&known.name, limited, harmless)?;
             Some(Promise {
                 outcome: Outcome::Any,
                 input,
                 field,
-                by: by.clone(),
+                parts_of_length: known.parts_of_length,
+                by,
+                end: known.end,
                 check: limited.check,
-                is_sure,
-                is_signed,
+                is_sure: known.is_sure,
+                is_signed: can_be_negative,
             })
         });
         all.collect()
     }
 
     /// The input that a name starts with, and the rest of the name. `None` if it can be another
-    /// value than the one that the caller has.
-    fn input(&self, name: &Name<'a>) -> Option<(Code<'a>, Field<'a>)> {
+    /// value than the one that the caller has. After the check, a change can be `harmless`.
+    fn input(
+        &self,
+        name: &Name<'a>,
+        limited: &Limited<'a>,
+        harmless: impl FnOnce() -> Option<Effect>,
+    ) -> Option<(Code<'a>, Field<'a>)> {
         let (created_by, field) = name.parts()?;
         if !self.params.contains(&created_by) {
             return None;
@@ -195,8 +205,13 @@ impl<'a> Inputs<'a> {
             created_by.at(pattern).kind(),
             Kind::Binding { inner: None, .. }
         );
-        let is_changed = self.changes.of(name, Effect::Smaller).next().is_some();
-        let is_same = is_plain && !is_changed && (field.is_empty() || !mutable);
+        let place = limited.check.range().start;
+        let is_before = |change: Code| change.range().start < place;
+        let is_changed = || {
+            self.changes.of(name, None).any(is_before)
+                || self.changes.of(name, harmless()).next().is_some()
+        };
+        let is_same = is_plain && (field.is_empty() || !mutable) && !is_changed();
         is_same.then(|| (created_by, field.clone()))
     }
 }

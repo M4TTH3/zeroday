@@ -19,14 +19,6 @@ pub struct Exit<'a> {
     pub kind: ExitKind,
 }
 
-impl Exit<'_> {
-    /// Whether the function did not stop with an error or panic. Its last value can still be an
-    /// `Err(..)` that somebody else made.
-    pub fn ends_well(&self) -> bool {
-        !matches!(self.kind, ExitKind::Error | ExitKind::Panic)
-    }
-}
-
 /// Something that has to be so, or must not be so, for some code to run. See
 /// [`Code::conditions`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,6 +110,8 @@ impl<'a> Code<'a> {
     /// Everything that can run after this in the same function, until `stop` says yes. That code
     /// is not in the list. For a function or closure, it starts at the top of it.
     ///
+    /// For what runs after a check said no, ask [`Code::if_it_says`] first.
+    ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx};
     ///
@@ -180,7 +174,8 @@ impl<'a> Code<'a> {
     /// These are only the ones that have to be so each time. In `if a || b { x }`, that is
     /// `a || b`, but not `a`. In `if a && !b { x }`, it is `a`, and `b` with `is: false`. For a
     /// variable from a simple `let`, what its value says is in the list too. Nobody knows here if
-    /// something changed between the question and the code.
+    /// something changed between the question and the code. To know how a number compares to others,
+    /// ask it for its [`Code::comparisons`].
     ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx};
@@ -272,6 +267,14 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// What has to be known to get to this in its function.
+    pub(crate) fn answers_before(self) -> Vec<Answer> {
+        let order = self.order().map(|(order, _)| order);
+        order.map_or_else(Vec::new, |order| {
+            order.answers_for(&self.source().tree, self.place.node)
+        })
+    }
+
     /// The value of a variable that never changes. `None` if there is one for each system.
     pub(crate) fn only_value(self) -> Option<Code<'a>> {
         let [value] = self.each_made_from()[..] else {
@@ -293,7 +296,8 @@ impl<'a> Code<'a> {
     ///
     /// After `make()`, that also is the `return` in `if let Err(e) = make() { return; }`. If you
     /// only want the ways where it went well, ask the name that got the value, such as the `a` in
-    /// `let a = make()?` or `if let Ok(a) = make()`.
+    /// `let a = make()?` or `if let Ok(a) = make()`. Or ask `make().if_it_says(true)`. See
+    /// [`Code::if_it_says`], which is also for what a no of a check ends.
     ///
     /// ```
     /// use zeroday_sdk::{Code, Exit};
@@ -493,7 +497,7 @@ impl<'a> Code<'a> {
 
     /// The order of the function that this is in, and that function. For a function or closure,
     /// this is its own.
-    fn order(self) -> Option<(Arc<Order>, NodeId)> {
+    pub(crate) fn order(self) -> Option<(Arc<Order>, NodeId)> {
         let tree = &self.source().tree;
         let root = match Order::is_root(self.kind()) {
             true => self.place.node,
@@ -504,7 +508,7 @@ impl<'a> Code<'a> {
 
     /// The order of the function around this, with that function and with where this is in it. For
     /// a closure or an `async` block, the next ones are about the code that makes it.
-    fn orders_around(self) -> impl Iterator<Item = (Arc<Order>, NodeId, NodeId)> {
+    pub(crate) fn orders_around(self) -> impl Iterator<Item = (Arc<Order>, NodeId, NodeId)> {
         let tree = &self.source().tree;
         let mut next = Some(self.place.node);
         std::iter::from_fn(move || {

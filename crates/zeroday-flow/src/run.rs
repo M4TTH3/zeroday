@@ -4,18 +4,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Guess, Kind, NodeId, Place, Project, Tree};
+use zeroday_ast::{Kind, NodeId, Place, Project, Targets, Tree};
 
 use crate::build::Setting;
 use crate::constants::{FixedInputs, InputFinder};
 use crate::fields::Fields;
+use crate::filled::Filled;
 use crate::follow::{Hits, Summary, follow};
 use crate::foreign;
 use crate::graph::Graph;
 use crate::marks::Label;
 use crate::picked;
 use crate::route::Route;
-use crate::site::{Made, Matcher, Sites, may_be};
+use crate::site::{Made, Matcher, Sites, may_be, no_checks};
 use crate::taint::{Called, Function, NameFit, Origin, Speed, Taint, call};
 use crate::walk::walk;
 use crate::ways::Ways;
@@ -37,9 +38,15 @@ pub struct Outcome {
     /// Settings that make data safe with a short name or with `method`, which one of the
     /// project's own functions has too. That one is not trusted. Each with its setting.
     pub short_names: Vec<(&'static str, String)>,
+    /// Settings with a `method` that makes data safe, and the first call where that does not
+    /// count, because it can be one of the project's own methods.
+    pub not_trusted: Vec<(&'static str, String, Place)>,
     /// Names in settings that the project does not have, and searches of a rule that
     /// found nothing. Each with its setting.
     pub unused: Vec<(&'static str, String)>,
+    /// Code in `trusted_check` that is no check, such as `n > 0`. It makes nothing safe. Each with
+    /// its setting, and what the rule calls it.
+    pub no_checks: Vec<(&'static str, String, Vec<Place>)>,
 }
 
 /// How many different sets of `true` and `false` a function is read for. If
@@ -100,6 +107,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
         settings: taint.risky_settings(),
         short_names: short_names(project, used),
         unused: unused(project, used),
+        no_checks: no_checks(project, used),
         ..Outcome::default()
     };
     let is_wanted = |function: &Place| {
@@ -107,6 +115,9 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
         options.with_tests || !file.is_only_a_test(function.node)
     };
     matcher.set_made(made_from_requests(project, &matcher, is_wanted));
+    if used.through_fields {
+        fill_fields(project, &mut matcher, is_wanted);
+    }
     let mut sources = functions_with_a_source(project, &matcher);
     sources.retain(is_wanted);
     if sources.is_empty() {
@@ -115,6 +126,7 @@ pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcom
     let ends = functions_with_a_sink(project, &matcher);
     let mut work = Work::new(project, &matcher, &sources, Some(&ends), is_wanted);
     let mut ways = Ways::new(options.every_way, MAX_ROUTES);
+    outcome.not_trusted = work.not_trusted();
     work.read_all(&mut ways, &HashSet::new());
     let mut ways = ways.sorted();
     outcome.is_cut = ways.len() > MAX_ROUTES;
@@ -147,11 +159,10 @@ fn made_from_requests(
 ) -> HashMap<Place, Made> {
     let mut makers = matcher.makers();
     makers.retain(&is_wanted);
-    let can_guess = |call: Place| foreign::guess(project, call);
     let mut used = makers.clone();
     let mut todo: Vec<Place> = makers.iter().copied().collect();
     while let Some(function) = todo.pop() {
-        for call in project.calls().targets_of(function, can_guess) {
+        for call in targets_of(project, matcher, function) {
             let new = call.functions.into_iter();
             todo.extend(new.filter(|&to| is_wanted(&to) && used.insert(to)));
         }
@@ -177,6 +188,31 @@ fn made_from_requests(
         (!summary.is_cut).then(|| (function.place, parts.collect()))
     });
     made.collect()
+}
+
+/// Reads all functions to find out what they put into the fields of the project's own types.
+/// Another function can take that out again, and put it into another type.
+fn fill_fields(project: &Project, matcher: &mut Matcher, is_wanted: impl Fn(&Place) -> bool) {
+    /// How many types the data can go through, one after the other.
+    const MAX_TYPES: usize = 3;
+
+    for _ in 0..MAX_TYPES {
+        let mut sources = functions_with_a_source(project, matcher);
+        sources.retain(&is_wanted);
+        let mut work = Work::new(project, matcher, &sources, None, &is_wanted);
+        let all = work.functions.iter().map(|function| function.place);
+        let all: HashSet<Place> = all.collect();
+        work.read_all(&mut Ways::new(false, 0), &all);
+        let mut filled = Filled::default();
+        for (function, summaries) in work.functions.iter().zip(&work.summaries) {
+            if let Some(summary) = summaries.get(&FixedInputs::new()) {
+                filled.add(project, function.place, summary);
+            }
+        }
+        if !matcher.filled.add_new(filled) {
+            break;
+        }
+    }
 }
 
 /// The functions with something that a rule calls a source.
@@ -215,6 +251,31 @@ fn functions_with_a_sink(project: &Project, matcher: &Matcher) -> HashSet<Place>
 fn function_around(tree: &Tree, node: NodeId) -> Option<NodeId> {
     let mut around = tree.around(node);
     around.find(|&id| matches!(tree.kind(id), Kind::Function { .. } | Kind::Global { .. }))
+}
+
+/// The calls in a function, each with the functions of the project that it can go to. If the rule
+/// follows errors, the `from` that a `?` runs is one too.
+fn targets_of(
+    project: &Project,
+    matcher: &Matcher,
+    function: Place,
+) -> impl Iterator<Item = Targets> {
+    let calls = project.calls();
+    let unnamed = matcher.taint.through_errors.then_some(function);
+    let unnamed = unnamed.into_iter();
+    let unnamed = unnamed.flat_map(move |function| calls.unnamed_targets_of(function));
+    let unnamed = unnamed.filter(move |call| {
+        let node = call.node;
+        returns_an_error(project, Place { node, ..function })
+    });
+    let guess = |call: Place| foreign::guess(project, call);
+    calls.targets_of(function, guess).chain(unnamed)
+}
+
+/// Whether this is something like `load()?`.
+fn returns_an_error(project: &Project, code: Place) -> bool {
+    let tree = &project.file(code.file).tree;
+    matches!(tree.kind(code.node), Kind::OrReturn { .. })
 }
 
 /// See [`Outcome::short_names`].
@@ -394,21 +455,24 @@ impl Known {
 /// are functions without inputs here.
 fn functions_that_matter(
     project: &Project,
-    can_guess: &(impl Fn(Place) -> Guess + Copy),
+    matcher: &Matcher,
     sources: &HashSet<Place>,
     sinks: Option<&HashSet<Place>>,
     is_wanted: impl Fn(&Place) -> bool,
 ) -> Vec<Vec<Place>> {
-    let calls = project.calls();
-    let mut order = calls.in_order(can_guess);
+    let with_errors = matcher.taint.through_errors;
+    let mut order = project.calls().in_order_with(
+        |call| foreign::guess(project, call),
+        |call| with_errors && returns_an_error(project, call),
+    );
+    let targets_of = |&place: &Place| targets_of(project, matcher, place);
     order.iter_mut().for_each(|group| group.retain(&is_wanted));
     order.retain(|group| !group.is_empty());
     // Those that lead to one of `ends`.
     let leads_to = |ends: &HashSet<Place>, with_unknown: bool| {
         let mut found = ends.clone();
         for group in &order {
-            let targets = group.iter();
-            let mut targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
+            let mut targets = group.iter().flat_map(targets_of);
             let is_it = group.iter().any(|place| ends.contains(place))
                 || targets.any(|call| {
                     let is_known = call.functions.iter().any(|to| found.contains(to));
@@ -431,8 +495,7 @@ fn functions_that_matter(
     for group in order.iter().rev() {
         if group.iter().any(|place| needed.contains(place)) {
             needed.extend(group);
-            let targets = group.iter();
-            let targets = targets.flat_map(|&place| calls.targets_of(place, can_guess));
+            let targets = group.iter().flat_map(targets_of);
             let targets = targets.flat_map(|call| call.functions);
             // Nothing can come out of the other constants.
             let matters = |to: &Place| with_source.contains(to) || !project.is_constant(*to);
@@ -451,9 +514,7 @@ impl<'a> Work<'a> {
         sinks: Option<&HashSet<Place>>,
         is_wanted: impl Fn(&Place) -> bool,
     ) -> Self {
-        let calls = project.calls();
-        let can_guess = |call: Place| foreign::guess(project, call);
-        let groups = functions_that_matter(project, &can_guess, sources, sinks, is_wanted);
+        let groups = functions_that_matter(project, matcher, sources, sinks, is_wanted);
         let places = groups.iter().flatten();
         let numbers: HashMap<Place, usize> = places.zip(0..).map(|(&p, n)| (p, n)).collect();
         let mut functions: Vec<Job> = Vec::new();
@@ -463,7 +524,7 @@ impl<'a> Work<'a> {
         for (number, group) in groups.iter().enumerate() {
             let mut level = 0;
             for &place in group {
-                let targets = calls.targets_of(place, can_guess).map(|call| {
+                let targets = targets_of(project, matcher, place).map(|call| {
                     if call.is_cut {
                         let tree = &project.file(place.file).tree;
                         let name = tree.kind(tree.name_node(call.node)).name();
@@ -513,6 +574,47 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// See [`Outcome::not_trusted`].
+    fn not_trusted(&self) -> Vec<(&'static str, String, Place)> {
+        let safe = self.matcher.taint.functions();
+        let safe = safe.filter(|(_, function)| function.fit == NameFit::Sure);
+        let mut settings: BTreeMap<&str, Vec<&'static str>> = BTreeMap::new();
+        for (setting, function) in safe {
+            if let Called::Method(name) = function.called {
+                settings.entry(name).or_default().push(setting);
+            }
+        }
+        if settings.is_empty() {
+            return Vec::new();
+        }
+        let calls = self.project.calls();
+        let mut first: BTreeMap<(&'static str, &str), Place> = BTreeMap::new();
+        for Job { place, targets, .. } in &self.functions {
+            let tree = &self.project.file(place.file).tree;
+            for (&node, to) in targets {
+                let Kind::MethodCall { method, .. } = *tree.kind(node) else {
+                    continue;
+                };
+                let name = tree.text(method);
+                let Some(settings) = settings.get(name) else {
+                    continue;
+                };
+                if to.is_empty() && !calls.is_added(name) {
+                    continue;
+                }
+                let call = Place { node, ..*place };
+                for &setting in settings {
+                    let first = first.entry((setting, name)).or_insert(call);
+                    *first = call.min(*first);
+                }
+            }
+        }
+        let first = first.into_iter();
+        first
+            .map(|((setting, name), call)| (setting, name.to_owned(), call))
+            .collect()
+    }
+
     fn graph(&self, number: usize) -> Option<Graph> {
         let Job { place, targets, .. } = &self.functions[number];
         let tree = &self.project.file(place.file).tree;
@@ -528,6 +630,7 @@ impl<'a> Work<'a> {
             picked: &self.matcher.picked,
             compared: &self.matcher.compared,
             may_be_source: &|call| self.matcher.may_be_source(self.project, call),
+            errors: self.matcher.errors.as_ref(),
         };
         Graph::of(setting, &constants, *place)
     }

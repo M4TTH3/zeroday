@@ -5,6 +5,7 @@
 //! [`std_types`](crate::std_types). For the rest the answer is `None`.
 
 mod implicit;
+mod readers;
 mod wanted;
 
 use std::cell::{Cell, RefCell};
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 
 use crate::ends::macro_name;
 use crate::names::VariableId;
-use crate::project::{File, Place, Project};
+use crate::project::{File, FileId, Place, Project};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
 use crate::{Kind, Literal, NodeId, Span, Tree, std_io, std_types};
 
@@ -53,14 +54,22 @@ impl Project {
         // An `Arc` has its own `clone`, whatever is in it.
         let is_of_pointer = |ty: &Type| method == "clone" && ty.is_one_of(&["Rc", "Arc"]);
         let ty = self.outer_type_of(place);
-        let Some(ty) = ty.filter(|ty| ty.is_clear() || is_of_pointer(ty)) else {
+        let is_enough = |ty: &Type| {
+            let mut all = ty.with_target();
+            all.all(|ty| ty.is_known() && (!ty.is_open() || self.is_up_to_the_caller(&ty.name)))
+        };
+        let Some(ty) = ty.filter(|ty| is_enough(ty) || is_of_pointer(ty)) else {
             return Vec::new();
         };
         let mut names = Vec::new();
         for ty in self.with_all_targets(ty) {
             // The `T` of `fn save<T: Store>(store: T)` can be any type that is a `Store`.
-            if let Some(parameter) = ty.parameter() {
-                names.extend(self.needed_methods(call, parameter, method));
+            if self.is_up_to_the_caller(&ty.name) {
+                let needed = self.needed_methods(call, &ty.name, method);
+                if needed.is_empty() && ty.is_open() {
+                    return Vec::new();
+                }
+                names.extend(needed);
                 break;
             }
             let name = format!("{}::{method}", ty.name);
@@ -74,8 +83,64 @@ impl Project {
             if is_it {
                 break;
             }
+            // An `impl Read + Store` has the methods of both.
+            let others = ty.names().skip(1).filter(|name| self.is_trait(name));
+            names.extend(others.map(|name| format!("{name}::{method}")));
         }
         names
+    }
+
+    /// What the code asks of the type that a call uses a method on, if that is a type parameter
+    /// or any type with a trait. One list for each trait, with all of its full names. That type
+    /// has to have all of them.
+    pub(crate) fn asked_of_type(&self, call: Place) -> Vec<Vec<String>> {
+        let file = self.file(call.file);
+        let asked = |ty: &str| {
+            if self.is_trait(ty) {
+                return vec![vec![ty.to_owned()]];
+            }
+            let traits = self.asked_traits(call, ty).into_iter();
+            let names = traits.map(|at| self.file(at.file).names.globals(at.node).to_vec());
+            names.collect::<Vec<_>>()
+        };
+        let Kind::MethodCall { receiver, .. } = *file.tree.kind(call.node) else {
+            // `S::size(x)` or `<S as Num>::size(x)`
+            let name = file.tree.name_node(call.node);
+            let ty = match file.tree.kind(name) {
+                Kind::Path { types, .. } if self.is_in_brackets(call.file, name) => types.first(),
+                _ => None,
+            };
+            return match ty {
+                Some(&ty) => file
+                    .names
+                    .globals(ty)
+                    .iter()
+                    .flat_map(|ty| asked(ty))
+                    .collect(),
+                None => {
+                    let names = file.names.globals(name).iter();
+                    let owners = names.filter_map(|name| Some(name.rsplit_once("::")?.0));
+                    owners.flat_map(asked).collect()
+                }
+            };
+        };
+        let node = receiver;
+        let ty = self.outer_type_of(Place { node, ..call });
+        let mut all = ty.into_iter().flat_map(|ty| self.with_all_targets(ty));
+        let found = all.find_map(|ty| match self.is_up_to_the_caller(&ty.name) {
+            true => Some(asked(&ty.name)),
+            false => self.is_trait(&ty.name).then(|| {
+                let traits = ty.names().filter(|name| self.is_trait(name));
+                traits.map(|name| vec![name.to_owned()]).collect()
+            }),
+        });
+        found.unwrap_or_default()
+    }
+
+    /// Whether a path starts with a type in brackets, as `<S as Num>::size` does.
+    fn is_in_brackets(&self, file: FileId, path: NodeId) -> bool {
+        let tree = &self.file(file).tree;
+        tree.text(tree.node(path).span).starts_with('<')
     }
 
     /// The names a method may have if nobody says what the type is, but a library made the value.
@@ -257,8 +322,9 @@ impl Project {
 
     /// The full names that a method of a type parameter has in the traits of the project that
     /// the code asks for. A macro can write code that we cannot see, so then there are none.
-    pub(crate) fn needed_methods(&self, call: Place, parameter: &str, method: &str) -> Vec<String> {
-        let traits = self.needed_traits(call, parameter).into_iter();
+    /// The type can be anything that [`Project::is_up_to_the_caller`].
+    pub(crate) fn needed_methods(&self, call: Place, ty: &str, method: &str) -> Vec<String> {
+        let traits = self.needed_traits(call, ty).into_iter();
         let traits = traits.filter(|name| !self.is_in_a_macro(name));
         let names = traits.map(|name| format!("{name}::{method}"));
         names
@@ -426,7 +492,8 @@ impl<'a> Search<'a> {
             } => self.declared(at(*ty), value.map(at)),
             Kind::Literal(literal) => {
                 let text = file.tree.text(file.tree.node(place.node).span);
-                literal_type(literal, text).or_else(|| self.plain_number(place, text))
+                let plain = || self.plain_number(place, std_types::is_fraction(text));
+                literal_type(literal, text).or_else(plain)
             }
             Kind::Path { .. } | Kind::Binding { .. } => self.named(place),
             Kind::Call { callee, args } => self.call(place, at(*callee), args),
@@ -597,39 +664,42 @@ impl<'a> Search<'a> {
         types.find_map(|ty| std_types::at_index(ty, is_range).filter(Type::is_known))
     }
 
-    /// The type of a number such as `1` or `0.5`, by the code around it.
-    fn plain_number(&self, number: Place, text: &str) -> Option<Type> {
+    /// The type of a number such as `1`, `0.5` or `0.5 + 1.0`, by the code around it.
+    fn plain_number(&self, number: Place, mut is_fraction: bool) -> Option<Type> {
         let tree = &self.project.file(number.file).tree;
-        let is_fraction = std_types::is_fraction(text);
-        // An `f32` that it meets later makes it one too, as with `total += x`.
-        let fraction = || is_fraction.then(|| Type::plain("f64").open());
-        let is_sign = |&id: &NodeId| matches!(tree.kind(id), Kind::Unary { .. });
         let mut inner = number.node;
-        let mut around = tree.around(inner).skip_while(|&id| {
-            let is_it = is_sign(&id);
-            inner = if is_it { id } else { inner };
-            is_it
-        });
-        match *tree.kind(around.next()?) {
-            // It is what the other side is. Without one, it could also be an `f32`.
-            Kind::Binary { op, left, right } if !matches!(tree.text(op), "<<" | ">>") => {
-                let node = if left == inner { right } else { left };
-                if std_types::is_plain_number(tree, node) {
-                    return None;
+        for around in tree.around(number.node) {
+            // An `f32` that it meets later makes it one too, as with `total += x`.
+            let fraction = || is_fraction.then(|| Type::plain("f64").open());
+            match *tree.kind(around) {
+                Kind::Unary { .. } => {}
+                // It is what the other side is.
+                Kind::Binary { op, left, right } if !matches!(tree.text(op), "<<" | ">>") => {
+                    let node = if left == inner { right } else { left };
+                    if !std_types::is_plain_number(tree, node) {
+                        let other = self.value(Place { node, ..number })?;
+                        let is_float = other.is_one_of(&["f32", "f64"]);
+                        let fits = std_types::is_number(&other) && (is_float || !is_fraction);
+                        return fits.then(|| other.owned());
+                    }
+                    is_fraction |= std_types::is_plain_fraction(tree, node);
+                    if std_types::binary_operator(tree.text(op)).is_none() {
+                        // Nothing after `0.5 < 1.0` can make them an `f32`.
+                        return is_fraction.then(|| Type::plain("f64"));
+                    }
+                    self.step()?;
                 }
-                let other = self.value(Place { node, ..number })?;
-                let is_float = other.is_one_of(&["f32", "f64"]);
-                let fits = std_types::is_number(&other) && (is_float || !is_fraction);
-                fits.then(|| other.owned())
+                Kind::Let { ty: Some(node), .. } => {
+                    let ty = self.written(Place { node, ..number });
+                    return ty.filter(std_types::is_number);
+                }
+                Kind::Let { ty: None, .. } | Kind::Cast { .. } => return fraction(),
+                // The function, list or field that gets it can want an `f32`.
+                _ => return None,
             }
-            Kind::Let { ty: Some(node), .. } => {
-                let ty = self.written(Place { node, ..number });
-                ty.filter(std_types::is_number)
-            }
-            Kind::Let { ty: None, .. } | Kind::Cast { .. } => fraction(),
-            // The function, list or field that gets it can want an `f32`.
-            _ => None,
+            inner = around;
         }
+        None
     }
 
     fn unary(&self, op: &str, value: Place) -> Option<Type> {
@@ -655,9 +725,15 @@ impl<'a> Search<'a> {
         let tree = &self.project.file(right.file).tree;
         let is_plain = |side: Place| std_types::is_plain_number(tree, side.node);
         let is_shift = matches!(op, "<<" | ">>" | "<<=" | ">>=");
+        if is_plain(left) && is_plain(right) && !is_shift {
+            // In `0.1 + 0.2`, no side says what it is.
+            let node = tree.node(left.node).parent?;
+            let is_fraction = std_types::is_plain_fraction(tree, node);
+            return self.plain_number(Place { node, ..left }, is_fraction);
+        }
         if is_plain(left) {
             // In `2 * size`, only the right side says what it is.
-            let other = self.value(right).filter(|_| !is_shift && !is_plain(right));
+            let other = self.value(right).filter(|_| !is_shift);
             return other.filter(std_types::is_number).map(Type::owned);
         }
         let ty = self.value(left)?;
@@ -823,8 +899,9 @@ impl<'a> Search<'a> {
         if let ("std::cmp", "max" | "min", &[one, other]) = (owner, function, args) {
             return self.same_of_two([one, other].map(|node| Place { node, ..call }));
         }
-        if let Some(ty) = std_io::of_function(name) {
-            return Some(ty);
+        let known = std_io::of_function(name).or_else(|| self.function_of_library(call, name));
+        if known.is_some() {
+            return known;
         }
         let last = owner.rsplit("::").next()?;
         match (function, arg) {
@@ -1044,13 +1121,12 @@ impl<'a> Search<'a> {
         let mut is_std = true;
         // A type hides what it points to, so the first one that has the method is it.
         for ty in owner.iter().flat_map(Type::with_target) {
-            let of_trait = |name| self.project.needed_methods(call, name, method);
-            let needed = ty.parameter().map(of_trait).unwrap_or_default();
-            if !needed.is_empty() {
-                return self.result_of(self.project.only_place(&needed)?, None);
-            }
-            if let Some(name) = ty.parameter() {
-                let traits = self.project.needed_traits(call, name);
+            if self.project.is_up_to_the_caller(&ty.name) {
+                let needed = self.project.needed_methods(call, &ty.name, method);
+                if !needed.is_empty() {
+                    return self.result_of(self.project.only_place(&needed)?, None);
+                }
+                let traits = self.project.needed_traits(call, &ty.name);
                 let given = |name: &String| std_io::of_trait(name, ty, method);
                 if let Some(ty) = traits.iter().find_map(given) {
                     return Some(ty);
@@ -1067,6 +1143,9 @@ impl<'a> Search<'a> {
             if is_std && let Some(ty) = self.std_method(call, ty, method, args) {
                 return Some(ty).filter(Type::is_known);
             }
+        }
+        if let Some(ty) = self.read_by_library(call, owner.as_ref(), method, types) {
+            return Some(ty);
         }
         if let [node] = types[..] {
             let ty = self.written(Place { node, ..call });
@@ -1146,7 +1225,12 @@ impl<'a> Search<'a> {
 
     /// The `Item` of an iterator of the project, or of something that a `for` can go through.
     fn own_item(&self, ty: &Type) -> Option<Type> {
-        let [place] = self.project.defined(&format!("{}::Item", ty.name))[..] else {
+        self.own_part(ty, "Item")
+    }
+
+    /// The `User` of a type with `type Row = User;` in an `impl`, by the name `Row`.
+    fn own_part(&self, ty: &Type, part: &str) -> Option<Type> {
+        let [place] = self.project.defined(&format!("{}::{part}", ty.name))[..] else {
             return None;
         };
         let tree = &self.project.file(place.file).tree;
@@ -1245,9 +1329,9 @@ impl<'a> Search<'a> {
         let file = self.project.file(place.file);
         let types = match file.tree.kind(place.node) {
             Kind::NamedType { types, .. } => types,
-            // For `impl Store + Send`, that is `Store`. A `&Store` can also be one.
+            // A `&Store` can also be an `impl Store`.
             Kind::Other {
-                name: name @ ("bounded_type" | "dyn" | "impl"),
+                name: name @ ("dyn" | "impl"),
                 children,
             } => {
                 let node = *children.first()?;
@@ -1255,6 +1339,10 @@ impl<'a> Search<'a> {
                 let is_clear = *name != "impl" || ty.name == FUTURE;
                 return Some(if is_clear { ty } else { ty.maybe_borrowed() });
             }
+            Kind::Other {
+                name: "bounded_type",
+                children,
+            } => return self.with_several_traits(place, children),
             // The `Target = Store` in `impl Deref<Target = Store>`.
             Kind::Other {
                 name: "type_binding",
@@ -1329,6 +1417,29 @@ impl<'a> Search<'a> {
             false if ty.parameter().is_some() => ty.maybe_borrowed(),
             false => ty,
         })
+    }
+
+    /// The type of `impl Store + Send`, which is `Store`. One of a library, such as `Send`, only
+    /// counts if there is none of the project. For `impl Store + Load`, the other is one more
+    /// name of the type.
+    fn with_several_traits(&self, place: Place, traits: &[NodeId]) -> Option<Type> {
+        let (&first, others) = traits.split_first()?;
+        let first = self.written(Place {
+            node: first,
+            ..place
+        })?;
+        let is_own = |ty: &Type| self.project.is_trait(&ty.name);
+        let others = others
+            .iter()
+            .filter_map(|&node| self.written(Place { node, ..place }));
+        let mut own = others.filter(is_own);
+        let is_unclear = first.is_borrowed().is_none();
+        let main = match is_own(&first) || !is_unclear && first.name == FUTURE {
+            true => first,
+            false => own.next().unwrap_or(first),
+        };
+        let ty = own.fold(main, |ty, other| ty.also_called(other.name));
+        Some(if is_unclear { ty.maybe_borrowed() } else { ty })
     }
 
     /// Where the type is defined that a name means. `Self::Output` is about the `impl` that it is
@@ -1451,6 +1562,19 @@ impl<'a> Search<'a> {
             } else {
                 arg
             });
+        }
+        // The `<T>::Row` of a function is `<K>::Row` for somebody who calls it with a `K`.
+        if let Some((owner, part)) = ty.name.split_once(">::")
+            && let Some(index) = generics
+                .iter()
+                .position(|&name| tree.text(name) == &owner[1..])
+        {
+            let given = given.get(index);
+            if let Some(ty) = given.and_then(|given| self.own_part(given, part)) {
+                return Some(ty);
+            }
+            let given = given.and_then(Type::parameter).unwrap_or("_");
+            ty.name = format!("<{given}>::{part}");
         }
         let args = std::mem::take(&mut ty.args).into_iter();
         let filled = args.map(|arg| self.fill_in(arg, definition, given));

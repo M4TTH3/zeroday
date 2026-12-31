@@ -9,6 +9,7 @@ const CODE: &str = "
     impl T for A { fn run(&self) {} }
     impl T for B { fn run(&self) {} }
     fn f() { x().go(); x().run(); }
+    trait Few: T {} impl Few for A {} fn g<S: Few>(s: S) { s.run(); }
 ";
 
 /// The lines of the functions that a call in `f` is for sure, and those it may be. `known`
@@ -75,6 +76,9 @@ fn one_answer_replaces_the_guess() {
 fn a_trait_stands_for_all_of_its_types() {
     let of_trait: &[(&str, &[&str])] = &[("x().|run", &["trait T { fn |run"])];
     assert_eq!(targets("x().run()", of_trait), (vec![], vec![5, 6]));
+    // The other program does not say that `B` is no `Few`.
+    let of_trait: &[(&str, &[&str])] = &[("s.|run", &["trait T { fn |run"])];
+    assert_eq!(targets("s.run()", of_trait), (vec![], vec![5]));
 }
 
 /// Whether the call in `last` can only be `A::go`. The index says so, but it has not seen the

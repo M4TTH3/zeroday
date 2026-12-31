@@ -289,6 +289,13 @@ impl Search<'_> {
                 break;
             }
         }
+        if found.sure.iter().any(|name| std_names::is_known(name)) {
+            // After `use std::fs::*; use std::net::*;`, a `TcpStream` is not from `std::fs`.
+            let is_std = |name: &str| std_names::without_core(name).starts_with("std::");
+            found
+                .maybe
+                .retain(|maybe| !maybe.is_guess || !is_std(&maybe.name));
+        }
         let mut all = found.all();
         if all.is_empty() {
             // It is in code that we do not have.
@@ -502,15 +509,19 @@ impl Search<'_> {
         let renamed = self.crates.and_then(|crates| crates.get(first));
         let own = [first.to_owned()];
         let starts = renamed.map_or(&own[..], Vec::as_slice).iter();
-        Found {
-            sure: Vec::new(),
-            maybe: starts
-                .map(|start| Maybe {
-                    name: join(&format!("{start}{}", &star[first.len()..]), &[rest]),
-                    is_guess: true,
-                })
-                .collect(),
+        let names = starts.map(|start| join(&format!("{start}{}", &star[first.len()..]), &[rest]));
+        // After `use std::fmt::*`, a `write!` is still the usual macro.
+        let is_known = |name: &str| space != Space::Macro && std_names::is_known(name);
+        let mut found = Found::default();
+        for name in names {
+            if is_known(&name) {
+                found.sure.push(name);
+            } else {
+                let is_guess = true;
+                found.maybe.push(Maybe { name, is_guess });
+            }
         }
+        found
     }
 }
 

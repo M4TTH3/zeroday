@@ -724,3 +724,267 @@ fn a_number_with_a_dot_can_be_an_f32() {
         check(&format!("{own} {code}"), "half", expected);
     }
 }
+
+/// What the tests below start with. Each type has a `size`, but only some are `Small`.
+const SIZES: &str = "use std::sync::Arc;
+    trait Num { fn size(&self) {} fn make() {} } trait Small: Num { fn tell(&self) { } }
+    struct Big; struct One; struct Two;
+    impl Num for Big { fn size(&self) {} fn make() {} }
+    impl Num for One { fn size(&self) {} fn make() {} } impl Small for One {}
+    impl Num for i32 { fn size(&self) {} fn make() {} } impl Small for i32 {}";
+
+/// With `S: Small`, the `size` of a type that is no `Small` cannot be meant.
+#[test]
+fn a_type_parameter_is_only_a_type_with_all_its_traits() {
+    let small = &["one of Num::size", "one of One::size", "one of i32::size"][..];
+    let all = &[
+        "one of Big::size",
+        "one of Num::size",
+        "one of One::size",
+        "one of i32::size",
+    ][..];
+    for (code, expected) in [
+        ("fn f<S: Num>(at: S) { at.size(); }", all),
+        ("fn f<S: Small>(at: S) { at.size(); }", small),
+        ("fn f<S: Num + Small>(at: S) { at.size(); }", small),
+        ("fn f<S: Num>(at: S) where S: Small { at.size(); }", small),
+        (
+            "fn f<S>(at: &Arc<S>) where S: Copy + Small { at.size(); }",
+            small,
+        ),
+        ("fn f<S: Small>(all: &[S]) { all[0].size(); }", small),
+        (
+            "fn f<S: Small>(at: S) { let g = || at.size(); g(); }",
+            small,
+        ),
+        ("async fn f<S: Small>(at: S) { at.size(); }", small),
+        // These are types that can be any `Small` too.
+        ("fn f(at: &dyn Small) { at.size(); }", small),
+        ("fn f(at: Box<dyn Small + Send>) { at.size(); }", small),
+        ("fn f(at: Box<dyn Send + Small>) { at.size(); }", small),
+        ("fn f(at: impl Small) { at.size(); }", small),
+        ("fn f(at: &(impl Num + Small)) { at.size(); }", small),
+        ("fn f(at: impl Send + Num) { at.size(); }", all),
+        (
+            "fn make() -> impl Small { One } fn f() { make().size(); }",
+            small,
+        ),
+        ("trait Show: Small { fn f(&self) { self.size(); } }", small),
+        (
+            "impl<S: Small> Drop for Page<S> { fn f(&self) { self.0.size(); } } struct Page<S>(S);",
+            small,
+        ),
+        (
+            "struct Page<S>(S); impl<S: Num> Page<S> { fn f(&self) where S: Small { self.0.size(); } }",
+            small,
+        ),
+        // Without an instance.
+        ("fn f<S: Small>(at: S) { S::size(&at); }", small),
+        ("fn f<S: Small>(at: S) { <S as Num>::size(&at); }", small),
+        (
+            "trait Show: Small { fn f(&self) { Self::size(self); } }",
+            small,
+        ),
+    ] {
+        check(&format!("{SIZES} {code}"), "size", expected);
+    }
+}
+
+/// The type in `H::At` has the traits that the trait of `H` says.
+#[test]
+fn a_type_in_a_trait_has_its_own_traits() {
+    let own = format!(
+        "{SIZES} trait Holder {{ type At: Small; type Any; fn at(&self) -> Self::At; }}
+        trait More: Holder {{}} struct Both<H: Holder> {{ at: H::At }}
+        struct Real; impl Holder for Real {{ type At = One; type Any = u8; }}"
+    );
+    let small = &["one of Num::size", "one of One::size", "one of i32::size"][..];
+    let any = &[
+        "maybe Big::size",
+        "maybe Num::size",
+        "maybe One::size",
+        "maybe i32::size",
+    ][..];
+    for (code, expected) in [
+        ("fn f<H: Holder>(at: H::At) { at.size(); }", small),
+        ("fn f<H: More>(at: H::At) { at.size(); }", small),
+        (
+            "fn f<H: Holder>(at: <H as Holder>::At) { at.size(); }",
+            small,
+        ),
+        ("fn f<H: Holder>(all: &[H::At]) { all[0].size(); }", small),
+        (
+            "fn f<H: Holder>(at: H::Any) where H::Any: Small { at.size(); }",
+            small,
+        ),
+        (
+            "fn f<H: Holder>(at: H::Any) where <H as Holder>::Any: Small { at.size(); }",
+            small,
+        ),
+        ("fn f<H: Holder>(of: H) { of.at().size(); }", small),
+        ("fn f<K: Holder>(of: Both<K>) { of.at.size(); }", small),
+        (
+            "trait Show: Holder { fn f(&self, at: Self::At) { at.size(); } }",
+            small,
+        ),
+        ("fn f<H: Holder>(at: H::At) { H::At::size(&at); }", small),
+        (
+            "fn f(of: Both<Real>) { of.at.size(); }",
+            &["sure One::size"],
+        ),
+        // Nobody says anything about this one.
+        ("fn f<H: Holder>(at: H::Any) { at.size(); }", any),
+        // The `H` over there is not the one here.
+        (
+            "fn make<H>() -> H::Any { x } fn f<H: Holder>() where H::Any: Small { make().size(); }",
+            any,
+        ),
+    ] {
+        check(&format!("{own} {code}"), "size", expected);
+    }
+}
+
+/// An `impl<T: Num> Small for T` gives the trait to others.
+#[test]
+fn a_trait_can_come_from_another_one() {
+    let own = "trait Num { fn size(&self); } trait Small: Num {} trait Tiny {}
+        struct Big; struct One; struct Two;
+        impl Num for Big { fn size(&self) {} } impl Num for One { fn size(&self) {} }
+        impl Num for Two { fn size(&self) {} } impl Num for [u8] { fn size(&self) {} }";
+    let f = "fn f<S: Small>(at: S) { at.size(); }";
+    let all = &[
+        "one of <[ u8 ]>::size",
+        "one of Big::size",
+        "one of One::size",
+        "one of Two::size",
+    ][..];
+    let tiny = &["one of One::size"][..];
+    let both = &["one of One::size", "one of Two::size"][..];
+    for (code, expected) in [
+        ("impl<T: Num> Small for T {}", all),
+        ("impl<T: Tiny> Small for T {} impl Tiny for One {}", tiny),
+        (
+            "impl<T: Num + Tiny> Small for T {} impl Tiny for One {}",
+            tiny,
+        ),
+        (
+            "impl<T: Num> Small for T where T: Tiny {} impl Tiny for One {}",
+            tiny,
+        ),
+        (
+            "impl<T: Tiny> Small for T {} impl Tiny for One {} impl Small for Two {}",
+            both,
+        ),
+        (
+            "impl Small for One {} impl Small for Two where Big: Copy {}",
+            both,
+        ),
+        ("impl<T: Small> Small for &T {} impl Small for One {}", tiny),
+        ("type Uno = One; impl Small for Uno {}", tiny),
+        ("impl Small for [u8] {}", &["one of <[ u8 ]>::size"]),
+        // One leads to the next, in any order.
+        (
+            "impl<T: A> Small for T {} impl<T: B> A for T {} impl<T: C> B for T {}
+            impl C for One {} trait A {} trait B {} trait C {}",
+            tiny,
+        ),
+        (
+            "impl<T: A> Small for T {} impl<T: Small> A for T {} impl A for One {} trait A {}",
+            tiny,
+        ),
+        // We do not know who has this, or which type is meant.
+        ("impl<T: Copy> Small for T {}", all),
+        ("impl<T> Small for T {}", all),
+        (
+            "impl<T: Table> Small for T::Row {} trait Table { type Row; }",
+            all,
+        ),
+        ("impl Small for <Big as Table>::Row {}", all),
+        ("", all),
+    ] {
+        check(&format!("{own} {code} {f}"), "size", expected);
+    }
+}
+
+/// Nobody can tell what is in some macros, and then each type stays.
+#[test]
+fn a_macro_can_give_a_trait_to_a_type() {
+    let own = "trait Num { fn size(&self); } trait Small: Num {} struct One;
+        impl Num for One { fn size(&self) {} } impl Small for One {}";
+    let big = "impl Num for Big { fn size(&self) {} }";
+    let f = "fn f<S: Small>(at: S) { at.size(); }";
+    let one = &["one of One::size"][..];
+    let both = &["one of Big::size", "one of One::size"][..];
+    for (code, expected) in [
+        ("struct Big;", one),
+        ("#[derive(Debug, Clone)] struct Big;", one),
+        (
+            "struct Big; macro_rules! hi { ($x:expr) => { $x } } fn g() { hi!(Big); }",
+            one,
+        ),
+        (
+            "struct Big; lazy_static! { static ref ALL: Vec<Big> = Vec::new(); }",
+            one,
+        ),
+        (
+            "struct Big; macro_rules! small { ($t:ty) => { impl Small for $t {} } } small!(Big);",
+            both,
+        ),
+        (
+            "struct Big; macro_rules! small { () => { impl Small for Big {} } } small!();",
+            both,
+        ),
+        ("struct Big; other::small!(Big);", both),
+        ("struct Big; other::make! { impl for Big, One }", both),
+        (
+            "mod own { pub use other::small; } #[derive(own::Little)] struct Big;",
+            both,
+        ),
+        ("#[crate::own::little] struct Big;", both),
+        ("#[cfg(unix)] impl Small for Big {} struct Big;", both),
+    ] {
+        check(&format!("{own} {code} {big} {f}"), "size", expected);
+    }
+    // The macro has the method too.
+    let code = "trait Num { fn size(&self); } trait Small: Num {} struct One; struct Big;
+        macro_rules! num { ($t:ty) => { impl Num for $t { fn size(&self) {} } } } num!(One);
+        impl Num for Big { fn size(&self) {} } impl Small for One {}";
+    let found = goes_to(&format!("{code} {f}"), "size");
+    assert_eq!(found, ["one of <$t>::size"]);
+}
+
+/// Two traits with one name are still two, and one file can be in several packages.
+#[test]
+fn the_trait_that_is_asked_for_is_the_right_one() {
+    let lib = "mod num; mod a; mod b;";
+    let num = "pub trait Num { fn size(&self); } pub trait Small: Num {}
+        pub struct One; impl Num for One { fn size(&self) {} } impl Small for One {}
+        pub fn f<S: Small>(at: S) { at.size(); }";
+    let a = "use crate::num::Num; pub struct Big; impl Num for Big { fn size(&self) {} }";
+    let b = "pub trait Small {} impl Small for super::a::Big {}";
+    let files = [
+        ("src/lib.rs", lib),
+        ("src/main.rs", "mod num; fn main() {}"),
+        ("src/num.rs", num),
+        ("src/a.rs", a),
+        ("src/b.rs", b),
+    ];
+    let one = "one of num::One::size or main::num::One::size 2";
+    assert_eq!(targets(&files, "size"), [one]);
+}
+
+/// A trait with very many types does not take long, and is not looked at in full.
+#[test]
+fn a_trait_can_have_thousands_of_types() {
+    let types = (0..3_000).map(|n| {
+        format!("struct S{n}; impl Num for S{n} {{ fn size(&self) {{}} }} impl Small for S{n} {{}}")
+    });
+    let calls = (0..3_000).map(|n| format!("fn g{n}<S: Small>(at: S) {{ at.size(); }}"));
+    let code: Vec<String> = types.chain(calls).collect();
+    let code = format!(
+        "trait Num {{ fn size(&self); }} trait Small {{}} impl<T: Small> Num for T {{}}
+        {} fn f<S: Small + Num>(at: S) {{ at.size(); }}",
+        code.join("\n")
+    );
+    assert_eq!(goes_to(&code, "size").len(), 0);
+}

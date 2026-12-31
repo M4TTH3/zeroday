@@ -20,20 +20,22 @@ type FieldEffects<'a> = Rc<Vec<(Field<'a>, Effect)>>;
 
 /// What a value is after a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Effect {
+pub(crate) enum Effect {
     /// Another value, as after `count = other`.
     Other,
     /// A number that is written in the code, as after `count = 3`. That is never below zero.
     Written,
     /// Smaller, as after `count -= 1`.
     Smaller,
+    /// Larger, as after `count += 1`.
+    Larger,
     /// Something in it is another one. A method of a library does not change a plain number.
     Inside,
 }
 
 /// The changes in all functions. Each function is only read once.
 #[derive(Default)]
-pub(super) struct Changes<'a> {
+pub(crate) struct Changes<'a> {
     functions: RefCell<HashMap<Code<'a>, Rc<Vec<Change<'a>>>>>,
     inputs: RefCell<HashMap<Code<'a>, FieldEffects<'a>>>,
 }
@@ -56,21 +58,59 @@ const OTHER: How = How::Itself(Effect::Other);
 
 /// The changes in one function.
 #[derive(Default)]
-pub(super) struct ChangesIn<'a>(HashMap<Owner<'a>, Vec<(Code<'a>, Effect)>>);
+pub(crate) struct ChangesIn<'a>(pub HashMap<Owner<'a>, Vec<(Code<'a>, Effect)>>);
 
 impl<'a> ChangesIn<'a> {
     /// Every place where a value can be another one, but not those with an effect that does no
     /// harm. For `rows[i].count`, that is also a change of `rows` or `i`.
-    pub fn of(&self, name: &Name<'a>, harmless: Effect) -> impl Iterator<Item = Code<'a>> {
+    pub fn of(&self, name: &Name<'a>, harmless: Option<Effect>) -> impl Iterator<Item = Code<'a>> {
         let find = |(owner, is_all): (Owner<'a>, bool)| {
             let changes = self.0.get(&owner).into_iter().flatten();
             changes.filter(move |(_, effect)| !is_all || *effect != Effect::Inside)
         };
-        let own = name.owners().flat_map(find);
-        let own = own.filter(move |(_, effect)| *effect != harmless);
+        let list = name.list_of_length();
+        let own = name.owners().enumerate().flat_map(move |(parts, owner)| {
+            let is_list = Some(parts) == list;
+            find(owner).filter(move |&&(code, effect)| match effect {
+                Effect::Inside if is_list => {
+                    let effect = effect_on_length(code.name());
+                    effect.is_none_or(|effect| effect != Effect::Inside && Some(effect) != harmless)
+                }
+                _ => Some(effect) != harmless,
+            })
+        });
         own.chain(name.owners_of_others().flat_map(find))
             .map(|&(code, _)| code)
     }
+}
+
+/// What a method of a library does to the length of a list or text. With [`Effect::Inside`], it
+/// stays the same. `None` if nobody knows.
+fn effect_on_length(method: &str) -> Option<Effect> {
+    Some(match method {
+        "copy_from_slice"
+        | "copy_within"
+        | "fill"
+        | "make_ascii_lowercase"
+        | "make_ascii_uppercase"
+        | "reserve"
+        | "reverse"
+        | "rotate_left"
+        | "rotate_right"
+        | "shrink_to_fit"
+        | "sort"
+        | "sort_by"
+        | "sort_by_key"
+        | "sort_unstable"
+        | "sort_unstable_by"
+        | "sort_unstable_by_key"
+        | "swap" => Effect::Inside,
+        "advance" | "clear" | "dedup" | "drain" | "pop" | "pop_back" | "pop_front" | "remove"
+        | "retain" | "split_off" | "split_to" | "swap_remove" | "truncate" => Effect::Smaller,
+        "append" | "extend" | "extend_from_slice" | "insert" | "push" | "push_back"
+        | "push_front" | "push_str" => Effect::Larger,
+        _ => return None,
+    })
 }
 
 impl<'a> Changes<'a> {
@@ -174,6 +214,7 @@ fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
         Kind::Assign { target, op, value } => {
             let effect = match op.map(|op| code.text_of(op)) {
                 Some("-=" | "/=" | "%=" | ">>=" | "&=") => Effect::Smaller,
+                Some("+=" | "|=") => Effect::Larger,
                 None if code.at(value).is_known_number() => Effect::Written,
                 _ => Effect::Other,
             };

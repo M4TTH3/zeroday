@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{File, FileId, Kind, Place, Project, VariableId};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, VariableId};
 
 use crate::library::{self, RouterMethod};
 
@@ -84,6 +84,99 @@ pub fn input_of(project: &Project, at: Place) -> Option<(Place, usize)> {
     };
     let number = params.iter().position(|&one| one == param)?;
     Some((Place { node, ..at }, number))
+}
+
+/// Whether a call is something like `get(load)`, or a method of it.
+pub fn takes_a_handler(project: &Project, call: Place) -> bool {
+    /// No real chain is longer.
+    const MAX_STEPS: usize = 100;
+
+    let file = project.file(call.file);
+    let is_own = || {
+        let names = project.full_names(call);
+        let known = project.known_method(call);
+        names.iter().any(|name| project.is_own(name)) || known.is_some_and(|all| !all.is_empty())
+    };
+    let mut start = call.node;
+    for _ in 0..MAX_STEPS {
+        match *file.tree.kind(start) {
+            Kind::MethodCall { receiver, .. } => start = receiver,
+            Kind::Call { callee, .. } => {
+                let names = file.names.globals(callee);
+                let mut all = names.iter();
+                return !names.is_empty()
+                    && all.all(|name| library::takes_a_handler(name))
+                    && !is_own();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether all that a function does with an input is to give it to a server, as in
+/// `fn read<H>(run: H) -> MethodRouter { get(run) }`. Then only a visitor gets what `run` answers.
+pub fn only_answers(project: &Project, function: Place, number: usize) -> bool {
+    /// How many functions to look at.
+    const MAX: usize = 20;
+
+    let mut todo = vec![(function, number)];
+    let mut seen = HashSet::new();
+    for _ in 0..MAX {
+        let Some((function, number)) = todo.pop() else {
+            return true;
+        };
+        if !seen.insert((function, number)) {
+            continue;
+        }
+        let Some((file, variable)) = variable_of(project, function, number) else {
+            return false;
+        };
+        let names = &project.file(file).names;
+        let created = names.created_at(variable);
+        let uses = names.uses_of(variable).iter();
+        let mut uses = uses.filter(|&&node| node != created).peekable();
+        let mut goes = |&node: &NodeId| goes_to_a_server(project, Place { file, node }, &mut todo);
+        // Without any, the code that uses it can be in a macro.
+        if uses.peek().is_none() || !uses.all(&mut goes) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Whether a function goes to a server here. If a function of the project gets it, that is added to
+/// `todo`.
+fn goes_to_a_server(project: &Project, usage: Place, todo: &mut Vec<(Place, usize)>) -> bool {
+    let tree = &project.file(usage.file).tree;
+    let mut last = usage.node;
+    for node in tree.around(usage.node) {
+        let (args, before) = match tree.kind(node) {
+            Kind::MethodCall {
+                receiver, method, ..
+            } if *receiver == last => match tree.text(*method) {
+                "clone" | "layer" | "with_state" => {
+                    last = node;
+                    continue;
+                }
+                _ => return false,
+            },
+            Kind::MethodCall { args, .. } => (args, 1),
+            Kind::Call { args, .. } => (args, 0),
+            _ => return false,
+        };
+        let Some(number) = args.iter().position(|&arg| arg == last) else {
+            return false;
+        };
+        let call = Place { node, ..usage };
+        if takes_a_handler(project, call) {
+            return true;
+        }
+        let own = project.calls().named_targets(project, call);
+        todo.extend(own.iter().map(|&function| (function, number + before)));
+        return !own.is_empty();
+    }
+    false
 }
 
 /// Whether a function puts an input into a list, as in `self.all.push((path, Box::new(run)))`. A

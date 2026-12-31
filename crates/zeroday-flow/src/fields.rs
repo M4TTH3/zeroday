@@ -18,6 +18,11 @@ const MAX_TUPLE: usize = 16;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Part(u32);
 
+impl Part {
+    /// See [`Path::ERROR`].
+    const ERROR: Part = Part(1);
+}
+
 /// The way from a value to a part of it, such as `.user.name`. An empty one is the
 /// value itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,9 +33,15 @@ pub struct Path {
     is_vague: bool,
     /// Whether it is about what comes out if somebody calls the value, as in `run(name)`.
     is_answer: bool,
-    /// Whether it leaves out the functions in there, as nobody calls them.
-    is_uncalled: bool,
+    /// What it leaves out. That is [`FUNCTIONS`], [`ERROR`] or both. A path must stay small, as
+    /// there are millions of them.
+    without: u8,
 }
+
+/// The functions in there, as nobody calls them.
+const FUNCTIONS: u8 = 1;
+/// The error of the value at the end of the path, but not those of what is in there.
+const ERROR: u8 = 2;
 
 impl Path {
     /// The value itself.
@@ -39,7 +50,7 @@ impl Path {
         len: 0,
         is_vague: false,
         is_answer: false,
-        is_uncalled: false,
+        without: 0,
     };
 
     /// Comes after all others when they are sorted.
@@ -48,7 +59,7 @@ impl Path {
         len: u8::MAX,
         is_vague: true,
         is_answer: true,
-        is_uncalled: true,
+        without: u8::MAX,
     };
 
     /// Something in a value.
@@ -59,8 +70,22 @@ impl Path {
 
     /// Something in a value, but not in the functions that it holds.
     pub const UNCALLED: Path = Path {
-        is_uncalled: true,
+        without: FUNCTIONS,
         ..Path::VAGUE
+    };
+
+    /// What is in the `Err` of a `Result`. All other paths are about what is in the `Ok`, so
+    /// `Ok(name)` is like the `name` itself.
+    pub const ERROR: Path = Path {
+        parts: [Part::ERROR, Part(0), Part(0)],
+        len: 1,
+        ..Path::WHOLE
+    };
+
+    /// All of a value but its error, for somebody who only gets what is in the `Ok`.
+    pub const FINE: Path = Path {
+        without: ERROR,
+        ..Path::WHOLE
     };
 
     /// What comes out of a function.
@@ -84,6 +109,15 @@ impl Path {
         self.is_answer
     }
 
+    /// Whether it is about the error of the value, or a part of that.
+    pub fn is_error(&self) -> bool {
+        self.parts().first() == Some(&Part::ERROR)
+    }
+
+    fn leaves_out(&self, what: u8) -> bool {
+        self.without & what != 0
+    }
+
     /// The first few parts, with everything in there.
     pub fn first(self, count: usize) -> Path {
         if self.parts().len() <= count {
@@ -94,7 +128,7 @@ impl Path {
         Path {
             is_vague: true,
             is_answer: self.is_answer,
-            is_uncalled: self.is_uncalled,
+            without: self.without & FUNCTIONS,
             ..first
         }
     }
@@ -115,9 +149,12 @@ impl Path {
     /// Goes further into the value.
     pub fn then(mut self, next: Path) -> Path {
         self.is_answer |= next.is_answer;
-        self.is_uncalled |= next.is_uncalled;
+        if !next.parts().is_empty() {
+            self.without &= FUNCTIONS;
+        }
         for &part in next.parts() {
             if self.is_vague {
+                self.without |= next.without & FUNCTIONS;
                 return self;
             }
             match self.parts.get_mut(usize::from(self.len)) {
@@ -129,6 +166,7 @@ impl Path {
             }
         }
         self.is_vague |= next.is_vague;
+        self.without |= next.without;
         self
     }
 
@@ -148,7 +186,7 @@ impl Path {
         }
         rest.is_vague = self.is_vague;
         rest.is_answer = self.is_answer;
-        rest.is_uncalled = self.is_uncalled;
+        rest.without = self.without;
         rest
     }
 }
@@ -248,6 +286,10 @@ impl Fields {
         });
         fields.plain.push(Part(0));
         fields.names.insert(String::new(), 0);
+        // Number 1 is for the error of a `Result`. No field can have this name.
+        let error = fields.name("(error)");
+        fields.plain.push(Part::ERROR);
+        fields.new_part(error, 0);
         for length in 0..=MAX_TUPLE {
             let names = (0..length).map(|number| number.to_string());
             let names: BTreeSet<u32> = names.map(|name| fields.name(&name)).collect();
@@ -650,7 +692,12 @@ impl Fields {
         pairs.all(|(a, b)| name(a) == name(b))
             // A function can do more than what comes out of it.
             && (inner.is_answer || !outer.is_answer)
-            && (inner.is_uncalled || !outer.is_uncalled)
+            && (inner.leaves_out(FUNCTIONS) || !outer.leaves_out(FUNCTIONS))
+            && match inner.parts().get(length) {
+                _ if !outer.leaves_out(ERROR) => true,
+                Some(next) => *next != Part::ERROR,
+                None => inner.leaves_out(ERROR),
+            }
             && match outer.is_vague {
                 true => length <= longer,
                 false => length == longer && !inner.is_vague,
@@ -659,7 +706,7 @@ impl Fields {
 
     /// Compares the part `held` with the part `read` of the same value.
     pub fn meet(&self, held: Path, read: Path) -> Meeting {
-        if read.is_uncalled
+        if read.leaves_out(FUNCTIONS)
             && held
                 .parts()
                 .iter()
@@ -668,6 +715,10 @@ impl Fields {
             return Meeting::Apart;
         }
         for (&one, &two) in held.parts().iter().zip(read.parts()) {
+            // Nothing else is next to an error. A `Result` has no fields.
+            if one != two && [one, two].contains(&Part::ERROR) {
+                return Meeting::Apart;
+            }
             let are_fixed = self.fixed.contains(&one) && self.fixed.contains(&two);
             let (one, two) = (&self.parts[one.0 as usize], &self.parts[two.0 as usize]);
             if one.name == two.name && one.name != 0 {
@@ -683,11 +734,28 @@ impl Fields {
             };
         }
         let shared = held.parts().len().min(read.parts().len());
-        let rest = match read.is_vague {
+        let [next, wanted] = [held, read].map(|path| path.parts().get(shared).copied());
+        let is_error = next == Some(Part::ERROR);
+        if is_error && read.leaves_out(ERROR)
+            || wanted == Some(Part::ERROR) && held.leaves_out(ERROR)
+        {
+            return Meeting::Apart;
+        }
+        let mut rest = match read.is_vague {
+            // What is made of a `Result` is mostly one too, as in `timeout(time, load())`.
+            true if is_error => Path::ERROR.then(Path::VAGUE),
             true => Path::VAGUE,
             false => held.after(shared),
         };
-        Meeting::Together(rest, read.after(shared))
+        let mut beyond = read.after(shared);
+        // Who goes on into the data has already left the error behind.
+        if next.is_none() && (wanted.is_some() || read.leaves_out(ERROR)) {
+            rest.without &= FUNCTIONS;
+        }
+        if next.is_some() || wanted.is_none() && held.leaves_out(ERROR) {
+            beyond.without &= FUNCTIONS;
+        }
+        Meeting::Together(rest, beyond)
     }
 }
 
@@ -1009,6 +1077,45 @@ mod tests {
         assert_ne!(get(of("Names", "all")), Meeting::Apart);
         assert!(fields.is_in(Path::UNCALLED, Path::VAGUE));
         assert!(!fields.is_in(Path::VAGUE, Path::UNCALLED));
+    }
+
+    /// Only what is made with `Err(..)` is in the error, and that is next to everything else.
+    #[test]
+    fn an_error_is_apart() {
+        let fields = fields("struct User { name: A, id: B }");
+        let name = fields.part("name");
+        let meet = |held, read| fields.meet(held, read);
+        let whole = Path::WHOLE;
+        assert_eq!(meet(Path::ERROR, Path::FINE), Meeting::Apart);
+        assert_eq!(meet(Path::ERROR, name), Meeting::Apart);
+        assert_eq!(meet(name, Path::ERROR), Meeting::Apart);
+        assert_eq!(meet(Path::ERROR, Path::FINE.then(name)), Meeting::Apart);
+        let error = Meeting::Together(Path::ERROR, whole);
+        assert_eq!(meet(Path::ERROR, whole), error);
+        assert_eq!(
+            meet(whole, Path::FINE),
+            Meeting::Together(whole, Path::FINE)
+        );
+        assert_eq!(
+            meet(Path::FINE, whole),
+            Meeting::Together(Path::FINE, whole)
+        );
+        assert_eq!(meet(Path::FINE, name), Meeting::Together(whole, name));
+        assert_eq!(meet(Path::FINE, Path::ERROR), Meeting::Apart);
+        assert_eq!(meet(name, Path::FINE), Meeting::Together(name, whole));
+        // The `name` can have an error too, which is another one.
+        let inside = name.then(Path::ERROR);
+        assert_eq!(meet(inside, Path::FINE), Meeting::Together(inside, whole));
+        assert_eq!(meet(inside, name.then(Path::FINE)), Meeting::Apart);
+        // It stays one if nobody knows what is done with it.
+        let vague = Path::ERROR.then(Path::VAGUE);
+        let unknown = Meeting::Together(vague, Path::VAGUE);
+        assert_eq!(meet(Path::ERROR.then(name), Path::VAGUE), unknown);
+        let is_in = |inner, outer| fields.is_in(inner, outer);
+        let fine = Path::FINE.then(Path::VAGUE);
+        assert!(is_in(Path::FINE, Path::VAGUE) && is_in(name, fine));
+        assert!(!is_in(whole, fine) && !is_in(Path::ERROR, fine));
+        assert_eq!(std::mem::size_of::<Path>(), 16);
     }
 
     #[test]

@@ -95,7 +95,7 @@ impl Visitors {
         // A database connection holds nothing from the visitor.
         let holds_text = |name: &&String| {
             let ty = Type::new(*name, Vec::new());
-            !library::is_harmless(project, &ty, true)
+            !library::is_harmless(project, &ty, true, false)
         };
         for &node in file.names.impls() {
             let Kind::Impl {

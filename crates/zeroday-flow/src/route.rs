@@ -20,6 +20,9 @@ pub struct Stop {
     /// Whether data can also get here through other functions, which are not on
     /// the route.
     pub has_others: bool,
+    /// Whether another function puts the data into a field, and this one reads the field. See
+    /// [`Taint::through_fields`](crate::Taint::through_fields).
+    pub is_through_field: bool,
 }
 
 impl Stop {
@@ -31,6 +34,7 @@ impl Stop {
             is_unsure: false,
             is_after_gap: false,
             has_others: false,
+            is_through_field: false,
         }
     }
 
@@ -40,6 +44,7 @@ impl Stop {
         self.is_unsure |= other.is_unsure;
         self.is_after_gap |= other.is_after_gap;
         self.has_others |= other.has_others;
+        self.is_through_field |= other.is_through_field;
     }
 }
 
@@ -81,6 +86,8 @@ struct Steps {
     count: usize,
     /// How many of those are a guess.
     guesses: usize,
+    /// Whether one of them is through a field.
+    is_through_field: bool,
 }
 
 impl Drop for Steps {
@@ -104,6 +111,8 @@ impl Trail {
         let guesses = inside
             .clone()
             .fold(guesses, |sum, trail| sum.saturating_add(trail.0.guesses));
+        let is_through_field = steps.iter().any(|(stop, _)| stop.is_through_field)
+            || inside.clone().any(|trail| trail.0.is_through_field);
         let inside = inside.map(|trail| trail.0.count);
         let first = steps.first().map(|(stop, inside)| {
             let inside = inside.as_ref().and_then(|trail| trail.0.ends);
@@ -117,6 +126,7 @@ impl Trail {
             ends: first.zip(last),
             count: inside.fold(steps.len(), usize::saturating_add),
             guesses,
+            is_through_field,
             all: steps,
         }))
     }
@@ -129,6 +139,11 @@ impl Trail {
     /// How many stops it has.
     pub fn len(&self) -> usize {
         self.0.count
+    }
+
+    /// Whether nobody has to call the functions on it one after the other.
+    pub fn is_through_field(&self) -> bool {
+        self.0.is_through_field
     }
 
     /// Tells it apart from others. Only the same while we look at one function.

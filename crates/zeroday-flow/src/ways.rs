@@ -72,6 +72,17 @@ impl Ways {
             return;
         };
         let pair = self.found.entry(ends).or_default();
+        // If the project goes all the way itself, nobody has to guess that its users do.
+        // So a pair never has both kinds.
+        if let Some(known) = pair.kept.first()
+            && known.is_through_field() != trail.is_through_field()
+        {
+            if trail.is_through_field() {
+                return;
+            }
+            self.count -= pair.kept.len();
+            *pair = Pair::default();
+        }
         let before = pair.kept.len();
         let at = pair
             .kept

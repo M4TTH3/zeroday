@@ -705,8 +705,9 @@ impl Project {
     /// For `T::save(x)` in `fn f<T: Store>()`, the name `crate::Store::save`.
     fn of_parameter(&self, at: Place, names: &[String]) -> Vec<String> {
         let parts = names.iter().filter_map(|name| {
-            let (parameter, method) = name.strip_prefix('<')?.split_once(">::")?;
-            Some(self.needed_methods(at, parameter, method))
+            let (owner, method) = name.rsplit_once("::")?;
+            let is_it = owner.starts_with('<');
+            is_it.then(|| self.needed_methods(at, owner, method))
         });
         parts.flatten().collect()
     }

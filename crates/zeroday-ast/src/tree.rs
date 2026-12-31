@@ -298,7 +298,7 @@ impl Tree {
     }
 
     /// Whether the name of a node is `self`.
-    pub(crate) fn is_self_name(&self, id: NodeId) -> bool {
+    pub fn is_self_name(&self, id: NodeId) -> bool {
         let name = self.kind(id).name();
         name.is_some_and(|name| self.text(name) == "self")
     }
@@ -319,6 +319,34 @@ impl Tree {
     /// for the `T` in `fn f<T: Into<String>>(name: T)`. That can also be the `impl`.
     /// `None` if there is too much to look at.
     pub fn bounds(&self, inside: NodeId, parameter: &str) -> Option<Vec<NodeId>> {
+        self.bounds_about(inside, parameter, |about| about == parameter)
+    }
+
+    /// The same for something that a type parameter has, as in `where T::Row: Load`.
+    pub(crate) fn bounds_of_part(
+        &self,
+        inside: NodeId,
+        parameter: &str,
+        part: &str,
+    ) -> Option<Vec<NodeId>> {
+        self.bounds_about(inside, parameter, |about| {
+            let owner = about.strip_suffix(part);
+            let owner = owner.and_then(|owner| owner.strip_suffix("::"));
+            // It can also be `<T as Table>::Row`.
+            owner.is_some_and(|owner| {
+                let long = owner.strip_prefix('<');
+                let long = long.and_then(|long| long.trim_start().strip_prefix(parameter));
+                owner == parameter || long.is_some_and(|rest| rest.starts_with([' ', '>']))
+            })
+        })
+    }
+
+    fn bounds_about(
+        &self,
+        inside: NodeId,
+        parameter: &str,
+        is_it: impl Fn(&str) -> bool,
+    ) -> Option<Vec<NodeId>> {
         /// How much code there can be in all the `where` clauses. Real ones are far
         /// shorter, and this is looked at again for each call.
         const MAX_NODES: usize = 500;
@@ -334,16 +362,21 @@ impl Tree {
             let mut names = self.generics(id).iter();
             names.any(|&name| self.text(name) == parameter)
         };
-        let extra = self.around(inside).filter(has_it);
-        let extra = extra.flat_map(|id| self.extra(id)).copied();
+        let owner = self.around(inside).find(has_it);
+        let extra = owner.into_iter().flat_map(|id| self.extra(id)).copied();
+        // In an `impl<T> Page<T>`, one method can ask for more, as in `fn show() where T: Show`.
+        let is_where = |id: &NodeId| matches!(self.kind(*id), Kind::Other { name, .. } if *name == "where_clause");
+        let between = self.around(inside).take_while(|id| Some(*id) != owner);
+        let more = between.filter(|_| owner.is_some());
+        let more = more.flat_map(|id| self.extra(id)).copied().filter(is_where);
+        let extra = extra.chain(more);
         // Both `<T: A>` and `where T: A` have a node with `T` and what it needs.
         let is_about = |&id: &NodeId| {
             let mut first = None;
             self.each_child(id, &mut |child| {
                 first.get_or_insert(child);
             });
-            matches!(self.kind(id), Kind::Other { .. })
-                && first.is_some_and(|id| text(id) == parameter)
+            matches!(self.kind(id), Kind::Other { .. }) && first.is_some_and(|id| is_it(text(id)))
         };
         let mut nodes = extra.flat_map(|id| self.inside(id));
         let found = nodes.by_ref().take(MAX_NODES).filter(is_about).collect();

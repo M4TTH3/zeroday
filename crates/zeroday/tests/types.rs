@@ -76,6 +76,54 @@ fn some_types_stand_for_an_unknown_one() {
     );
 }
 
+/// It does not matter whether somebody writes out what they need of `std`.
+#[test]
+fn a_star_import_of_the_standard_library_gives_its_types() {
+    let types = seen(&[(
+        "src/lib.rs",
+        "use std::{collections::*, time::*}; struct Duration;
+        fn f(at: Instant, ttl: Duration, all: HashMap<u8, String>, page: Page) {
+            at.see(); Instant::now().see(); ttl.see(); all.see(); page.see();
+        }",
+    )]);
+    assert_eq!(
+        types,
+        [
+            "std::time::Instant",
+            "std::time::Instant",
+            "my_app::Duration",
+            "std::collections::HashMap<u8, String>",
+            "-",
+        ]
+    );
+}
+
+/// These libraries read numbers from a file, a connection or bytes.
+#[test]
+fn numbers_that_a_library_reads_have_types() {
+    let types = seen(&[
+        (
+            "src/lib.rs",
+            "use byteorder::{BigEndian, ReadBytesExt};
+            fn f(r: &mut impl std::io::Read) -> std::io::Result<()> {
+                let n = r.read_u32::<BigEndian>()?; n.see(); Ok(())
+            }",
+        ),
+        (
+            "src/net.rs",
+            "use tokio::io::AsyncReadExt; struct Peer { from: tokio::net::TcpStream }
+            impl Peer {
+                async fn f(&mut self) -> std::io::Result<()> { self.from.read_u64_le().await?.see(); Ok(()) }
+            }",
+        ),
+        (
+            "src/frame.rs",
+            "use bytes::Buf; fn f(mut data: bytes::Bytes) { data.get_u16().see(); data.remaining().see(); }",
+        ),
+    ]);
+    assert_eq!(types, ["u16", "usize", "u32", "u64"]);
+}
+
 /// A macro such as `db_object!` of a project often has all structs of a table in it.
 #[test]
 fn a_type_in_a_macro_is_known_behind_a_star() {

@@ -25,6 +25,11 @@ pub struct Notes {
     /// Settings that make data safe, with a name that one of the project's own functions
     /// has too. That one is not trusted without its full name.
     pub short_names: BTreeSet<(String, String)>,
+    /// Settings with code that is no check, and where the first of it is.
+    pub no_checks: BTreeSet<(String, String, String)>,
+    /// Settings that make data safe with a `method`, and the path and line of the first call
+    /// where that does not count, because it can be one of the project's own methods.
+    pub not_trusted: BTreeMap<(String, String), (String, usize)>,
     /// The path and line of each function with too much in it.
     pub too_long: BTreeSet<(String, usize)>,
     /// Names that too many functions have to follow data into each of them.

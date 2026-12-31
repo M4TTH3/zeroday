@@ -160,7 +160,7 @@ fn is_built(project: &Project, value: Place) -> bool {
                 });
             }
             Kind::Path { .. } => {
-                let mut versions = file.names.versions_of(node).into_iter();
+                let mut versions = file.names.versions_of(node);
                 let made = versions
                     .next()
                     .and_then(|one| made_from(tree, file.names.created_at(one)));

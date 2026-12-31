@@ -148,6 +148,11 @@ pub enum About {
     Value,
     /// The same, for code that is a source and a sink. This is the source, and comes first.
     Source,
+    /// The code returns with an error, and this turns it into the one that the function gives, as
+    /// a `?` does with an `impl From`. Only if a rule follows errors.
+    NewError,
+    /// A rule asks for everything that a function returns, and this is such an error.
+    Error,
     /// A rule says that both arguments are fine if they are the same, as for the
     /// `file.owner == user.id` that it found. The answer is a yes if they are.
     Compared,

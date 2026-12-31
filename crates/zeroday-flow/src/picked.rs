@@ -3,17 +3,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId, macro_name};
+use zeroday_ast::{
+    ExitKind, File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId, ends, macro_name,
+};
 
 use crate::foreign;
 use crate::library;
 use crate::shown;
-use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Picked, Taint, label};
+use crate::taint::{
+    Argument, Called, Clean, Function, NameFit, Origin, Picked, Taint, Which, label,
+};
 
 /// Looks up the code for everything in a rule that is not the name of a function. For one
 /// of your own functions, it also finds the calls where that name is not enough.
 pub fn find(project: &Project, mut taint: Taint) -> Taint {
-    let look = |function: &mut Function, role: Role| {
+    let through_errors = taint.through_errors;
+    let look = |function: &mut Function, role: Role, which: Which| {
         function.fit = role.fit();
         let picked = match function.called {
             Called::Name(name) => match name.strip_suffix('!') {
@@ -25,11 +30,18 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
             },
             Called::Method(_) | Called::Picked(_) => return,
             Called::Field(name) => field(project, name, role),
-            Called::AnyOf(ref places, _) => any_of(project, places, function.label(), role),
+            Called::AnyOf(ref places, _) => any_of(project, places, function.label(), role, which),
             Called::ValueOf(ref places, _) if matches!(role, Role::Source | Role::Cleaner) => {
-                any_of(project, places, function.label(), role)
+                any_of(project, places, function.label(), role, which)
             }
-            Called::ValueOf(ref places, _) => value_of(project, places, function.label()),
+            Called::ValueOf(ref places, _) => {
+                let mut picked = value_of(project, places, function.label());
+                if through_errors {
+                    let errors = places.iter().flat_map(|&place| errors_of(project, place));
+                    picked.errors.extend(errors);
+                }
+                picked
+            }
         };
         function.called = Called::Picked(Arc::new(picked));
     };
@@ -44,13 +56,14 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
                 let picked = inputs_of(project, all, label("inputs_of", line));
                 source.0 = origin(with_names(project, picked, functions));
             }
-            Origin::Function(function) => look(function, Role::Source),
+            Origin::Function(function) => look(function, Role::Source, Which::All),
+            Origin::Numbers(numbers) => *source = numbers.find(project),
             Origin::WebRequest | Origin::InputOfType(_) => {}
         }
     }
     let each = |arguments: &mut Vec<Argument>, role: Role| {
         for argument in arguments {
-            look(&mut argument.function, role);
+            look(&mut argument.function, role, argument.which);
         }
     };
     each(&mut taint.sinks, Role::Sink);
@@ -65,8 +78,9 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
     each(&mut taint.passes, Role::Check);
     for cleaner in &mut taint.cleaners {
         match &mut cleaner.0 {
-            Clean::Function(function) | Clean::Argument(Argument { function, .. }) => {
-                look(function, Role::Cleaner);
+            Clean::Function(function) => look(function, Role::Cleaner, Which::All),
+            Clean::Argument(Argument { function, which }) => {
+                look(function, Role::Cleaner, *which);
             }
             Clean::Numbers => {}
         }
@@ -200,7 +214,7 @@ fn with_names(project: &Project, mut picked: Picked, places: &[Place]) -> Picked
     picked
 }
 
-fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Picked {
+fn any_of(project: &Project, places: &[Place], label: String, role: Role, which: Which) -> Picked {
     let mut picked = Picked::new(label, true);
     let mut functions = HashSet::new();
     let mut values = HashSet::new();
@@ -218,9 +232,10 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role) -> Pic
             Kind::Global { .. } => values.insert(place),
             // Nothing happens there, so without any other code the rule has a mistake.
             Kind::Param { .. } if role != Role::Source => false,
-            // Nothing goes in, so it can only be about what comes out.
+            // Nothing goes in, so it can only be about what comes out. But the `x` in `x.send()`
+            // is still there for a rule that names it.
             Kind::Call { args, .. } | Kind::MethodCall { args, .. }
-                if role == Role::Sink && args.is_empty() =>
+                if role == Role::Sink && which == Which::All && args.is_empty() =>
             {
                 picked.results.insert(place)
             }
@@ -308,17 +323,52 @@ fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
             Kind::Return { .. } | Kind::Block { label: None, .. }
         )
     });
+    each_in_body(tree, body, |node| {
+        if let Kind::Return { value } = tree.kind(node) {
+            found.extend(*value);
+        }
+    });
+    found
+}
+
+/// Where a function or closure returns with an error without a `return`, as with a `?`.
+fn errors_of(project: &Project, function: Place) -> Vec<Place> {
+    let file = project.file(function.file);
+    let mut found = Vec::new();
+    let body = match *file.tree.kind(function.node) {
+        Kind::Function { body, .. } => body,
+        Kind::Closure { body, .. } => Some(body),
+        _ => None,
+    };
+    let Some(body) = body else {
+        return found;
+    };
+    each_in_body(&file.tree, body, |node| {
+        let place = Place { node, ..function };
+        let is_exit = match file.tree.kind(node) {
+            Kind::OrReturn { .. } => true,
+            Kind::Macro { .. } => matches!(ends(project, place), Some((ExitKind::Error, _))),
+            _ => false,
+        };
+        found.extend(is_exit.then_some(place));
+    });
+    found
+}
+
+/// Looks at all code of a function, but not at that of others in there. A `return` in one of
+/// those is not one of this function.
+fn each_in_body(tree: &Tree, body: NodeId, mut look: impl FnMut(NodeId)) {
     let mut todo = vec![body];
     while let Some(node) = todo.pop() {
-        match tree.kind(node) {
-            // A `return` in there is not one of this function.
-            Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. } => continue,
-            Kind::Return { value } => found.extend(*value),
-            _ => {}
+        if matches!(
+            tree.kind(node),
+            Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. }
+        ) {
+            continue;
         }
+        look(node);
         tree.each_child(node, &mut |child| todo.push(child));
     }
-    found
 }
 
 /// Every use of a macro. `name` has no `!`.
@@ -386,7 +436,7 @@ fn inputs_of(
 }
 
 fn origin(picked: Picked) -> Origin {
-    Origin::Function(Function::new(Called::Picked(Arc::new(picked))))
+    Origin::Function(Function::found(picked))
 }
 
 fn inputs(project: &Project, function: Place) -> impl Iterator<Item = Place> {

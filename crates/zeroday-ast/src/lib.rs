@@ -67,7 +67,7 @@ pub use looking_macros::only_looks;
 pub use macro_inputs::MacroInputs;
 pub use modules::{Package, Written, clean_path};
 pub use names::{Meaning, Names, VariableId};
-pub use order::{After, Answer, Before, Order};
+pub use order::{After, Answer, Back, Before, Known, Order};
 pub use project::{File, FileId, Place, Project};
 pub use same::{Gives, gives};
 pub use std_methods::can_change_by_name;

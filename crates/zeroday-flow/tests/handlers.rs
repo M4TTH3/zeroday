@@ -714,3 +714,74 @@ fn handlers_from_a_macro() {
         mod made { saves!(User); } fn app() { axum::Router::new().route(\"/a\", axum::routing::post(made::save)); }",
     ]);
 }
+
+/// A function that is only given to `get` is not called here, although it goes through a function
+/// of the project.
+#[test]
+fn handlers_that_a_function_passes_on() {
+    let code = |own: &str, run: &str| {
+        format!(
+            "use axum::{{extract::Query, routing::{{get, post, MethodRouter}}}};
+            async fn load(Query(p): Query<P>) -> String {{ p.name }}
+            struct Own<H>(H); struct Api; {own} fn f(api: Api) {{ sqlx::query({run}); }}"
+        )
+    };
+    let none = [
+        (
+            "fn read<H>(run: H) -> MethodRouter { get(run) }",
+            "read(load)",
+        ),
+        (
+            "fn read<H>(run: H) -> MethodRouter { get(run.clone()).post(run).layer(x()) }",
+            "read(load)",
+        ),
+        ("fn read<H>(run: H) -> Own { Own(get(run)) }", "read(load)"),
+        (
+            "fn read<H>(run: H) -> MethodRouter { one(run) } fn one<H>(run: H) -> MethodRouter { get(run) }",
+            "read(load)",
+        ),
+        (
+            "fn read<H>(run: H) -> MethodRouter { if x() { read(run) } else { get(run) } }",
+            "read(load)",
+        ),
+        (
+            "fn read<H>(run: H, other: u8) -> MethodRouter { post(run) }",
+            "read(load, 1)",
+        ),
+        (
+            "impl Api { fn read<H>(&self, run: H) -> MethodRouter { get(run) } }",
+            "api.read(load)",
+        ),
+        (
+            "macro_rules! verb { ($name:ident) => { fn $name<H>(run: H) -> MethodRouter { axum::routing::$name(run) } } } verb!(put);",
+            "put(load)",
+        ),
+    ];
+    let none = none.map(|(own, run)| code(own, run));
+    none_are_found(&none.iter().map(String::as_str).collect::<Vec<_>>());
+    let all = [
+        (
+            "fn read<F: Fn() -> String>(run: F) -> String { run() }",
+            "read(load)",
+        ),
+        ("fn read<F>(run: F) -> Own<F> { Own(run) }", "read(load)"),
+        (
+            "fn read<F>(run: F) -> String { let router = get(run.clone()); run() }",
+            "read(load)",
+        ),
+        (
+            "fn read<F>(run: F) -> String { lib::now(run) }",
+            "read(load)",
+        ),
+        (
+            "fn read<F>(run: F) -> String { get(run) } mod own { pub fn get<F>(run: F) -> String { run() } } use own::get;",
+            "own::get(load)",
+        ),
+        (
+            "trait Run { fn read<F>(&self, run: F) -> String; } impl Run for Api { fn read<F>(&self, run: F) -> String { run() } }",
+            "api.read(load)",
+        ),
+    ];
+    let all = all.map(|(own, run)| code(own, run));
+    all_are_found(&all.iter().map(String::as_str).collect::<Vec<_>>());
+}

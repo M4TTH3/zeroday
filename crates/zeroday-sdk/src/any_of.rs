@@ -29,7 +29,8 @@ use crate::Code;
 ///   constant or `static` also does, but not as a sink.
 /// - With an `Assign`, it is about what is written there.
 /// - As a `trusted_check`, an `a == b` or `a != b` is about both sides, where they are the
-///   same. See [`ProjectCx::compared_with`](crate::ProjectCx::compared_with).
+///   same. See [`ProjectCx::compared_with`](crate::ProjectCx::compared_with). An `a > b` makes
+///   nothing safe there. For that, use [`value_of`] with [`Code::comparisons`].
 /// - Anything else is about its value, such as `user.name` or `a + b`.
 /// - What has no value, such as a `use` or a `let`, is left out.
 ///
@@ -47,7 +48,7 @@ pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
 ///
 /// - As a sink, `any_of(calls)` is about what goes into a call. This is about what comes out.
 /// - As a sink, `any_of(functions)` is about every call. This is about what the function
-///   returns, such as the text of a web page. Errors do not count.
+///   returns, such as the text of a web page. Errors only count with [`Taint::through_errors`].
 ///
 /// ```
 /// use zeroday_sdk::{ProjectCx, Taint, value_of, web_request_params};

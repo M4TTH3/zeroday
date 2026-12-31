@@ -159,6 +159,50 @@ fn methods_of_another_package() {
     ]);
 }
 
+/// Methods such as `no_proxy()` say what a builder has to do, so it is still the same builder.
+#[test]
+fn builders_of_another_package() {
+    let own = "struct Job; impl Job { fn body(&self, q: &str) { sqlx::query(q); } }";
+    let with = |own: &str, value: &str| {
+        let code = format!("{own} fn f(Query(p): Query<P>) {{ {value}.body(&p.name); }}");
+        look(&sql(), &code).routes.len()
+    };
+    for value in [
+        "reqwest::Client::builder().no_proxy()",
+        "reqwest::Client::builder().no_proxy().timeout(1).no_gzip()",
+        "reqwest::Client::builder().no_proxy().build()?",
+        "reqwest::Client::builder().no_proxy().build().unwrap().post(U)",
+        "reqwest::ClientBuilder::new().no_proxy().build().unwrap()",
+        "let b = reqwest::Client::builder(); let b = b.no_proxy(); b",
+        "other::Server::http_builder().quiet()",
+    ] {
+        assert_eq!(with(own, value), 0, "{value}");
+    }
+    for value in [
+        // Only a builder has methods like that.
+        "reqwest::Client::new().next()",
+        "other::Jobs::open().next()",
+        // Something comes out of these.
+        "other::Jobs::builder().next()?",
+        "other::Jobs::builder().next().unwrap()",
+        "other::Jobs::builder().next().await",
+        "let job = other::Jobs::builder().next(); job.unwrap()",
+        "other::Jobs::builder().build().next()",
+        "other::Jobs::builder().open()?.next()",
+        "other::Jobs::builder().next::<Job>()",
+        "other::Jobs::builder(Job::new()).next()",
+        "Job::builder().next()",
+        "jobs().builder().next()",
+    ] {
+        assert_eq!(with(own, value), 1, "{value}");
+    }
+    // Your trait can give you anything.
+    let added = format!(
+        "{own} trait More {{ fn job(self) -> Job; }} impl More for other::Builder {{ fn job(self) -> Job {{ Job }} }}"
+    );
+    assert_eq!(with(&added, "other::Jobs::builder().job()"), 1);
+}
+
 /// A trait can add a method to a type of others, but then only this type has it.
 #[test]
 fn methods_that_a_trait_adds() {
@@ -628,6 +672,41 @@ fn tuples_and_wrappers_have_few_methods() {
             code("(1, p.id).save_all()")
         ),
     ]);
+}
+
+/// Only a type with every trait that a function asks for can come in there.
+#[test]
+fn a_type_without_the_trait_is_never_called() {
+    let own = "trait W { fn run(&self, a: String); } trait Small: W {} struct A; struct B;
+        trait Has { type At: Small; type Any; }
+        impl W for A { fn run(&self, a: String) {} } impl Small for A {}
+        impl W for B { fn run(&self, a: String) { sqlx::query(&a); } }";
+    let ways = [
+        "fn go<T: Small>(w: T, a: String) { w.run(a); }",
+        "fn go<T: W>(w: &T, a: String) where T: Small + Send { w.run(a); }",
+        "fn go<T: Small>(w: Arc<T>, a: String) { T::run(&w, a); }",
+        "fn go(w: &dyn Small, a: String) { w.run(a); }",
+        "fn go(w: impl Small + Send, a: String) { w.run(a); }",
+        "fn go<H: Has>(w: H::At, a: String) { w.run(a); }",
+        "fn go<H: Has>(w: H::Any, a: String) where H::Any: Small { w.run(a); }",
+        "struct S<T> { w: T } impl<T: Small> S<T> { fn go(&self, a: String) { self.w.run(a); } }
+         fn go(w: S<A>, a: String) { w.go(a); }",
+    ];
+    let with = |more: &str, way: &str| format!("{own} {more} {way} f {{ go(w(), p.name); }}");
+    none_are_found(&ways.map(|way| with("", way)).each_ref().map(String::as_str));
+    // Now it has it, or at least it could.
+    for more in [
+        "impl Small for B {}",
+        "#[cfg(unix)] impl Small for B {}",
+        "impl<T: W> Small for T {}",
+        "impl<T: Big> Small for T {} trait Big {} impl Big for B {}",
+        "macro_rules! small { ($t:ty) => { impl Small for $t {} } } small!(B);",
+        "lib::small!(B);",
+        "type Bee = B; impl Small for Bee {}",
+    ] {
+        let found = ways.map(|way| with(more, way));
+        all_are_found(&found.each_ref().map(String::as_str));
+    }
 }
 
 /// Data goes into a method, whatever the other types in the call are called.

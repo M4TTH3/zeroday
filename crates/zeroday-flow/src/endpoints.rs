@@ -54,6 +54,9 @@ struct Start {
     is_sure: bool,
     /// Whether it can also be something for the code that answers, as `warp::any().map(|| db)`.
     can_be_data: bool,
+    /// The call, if it goes to a function of the project that is named like a verb. What it does is
+    /// in its body.
+    own_call: Option<Place>,
 }
 
 /// Something with a name that fits, which can also be a router with endpoints that we know.
@@ -141,6 +144,7 @@ impl Finder<'_> {
             input: None,
             is_sure: true,
             can_be_data: false,
+            own_call: None,
         });
     }
 
@@ -150,7 +154,14 @@ impl Finder<'_> {
         let tree = &file.tree;
         let path = tree.name_node(call.node);
         let name = tree.kind(path).name().map_or("", |name| tree.text(name));
-        let method = library::router_method(name);
+        let names = file.names.globals(path);
+        let part = |name: &String| library::router_part(name);
+        // The project makes a `get` and a `post` with a macro.
+        let is_made = name.starts_with('$') && names.iter().any(|n| part(n) == RouterPart::Methods);
+        let method = match is_made {
+            true => Some(RouterMethod::Adds),
+            false => library::router_method(name),
+        };
         let is_verb = library::is_router(name) || library::can_get_a_handler(name);
         let is_warp = library::maps_a_filter(name);
         let Some(&last) = args
@@ -185,10 +196,8 @@ impl Finder<'_> {
         let has_nothing = |branch: &Branch| branch.address.is_none() && branch.methods.is_empty();
         let can_be_data =
             is_warp && chain.branches.iter().all(has_nothing) && self.has_no_input(last, call);
-        let names = file.names.globals(path);
-        let part = names.iter().map(|name| library::router_part(name));
         let is_of_methods =
-            receiver.is_none() && part.into_iter().any(|p| p == RouterPart::Methods);
+            receiver.is_none() && names.iter().any(|name| part(name) == RouterPart::Methods);
         let is_sure = !can_be_data
             && (is_of_methods || !matches!(chain.part, RouterPart::Other | RouterPart::Layers));
         let has_address = matches!(method, Some(RouterMethod::Route | RouterMethod::Nest));
@@ -220,6 +229,7 @@ impl Finder<'_> {
                     input: branch.input,
                     is_sure,
                     can_be_data,
+                    own_call: None,
                 });
             }
         }
@@ -233,7 +243,7 @@ impl Finder<'_> {
             return;
         }
         match method {
-            Some(RouterMethod::Adds) if library::is_router(name) => {
+            Some(RouterMethod::Adds) if library::is_router(name) || is_made => {
                 self.add_unknown_code(starts, call, place(last));
             }
             _ => self.add_routers(&starts, call, args, method),
@@ -257,6 +267,7 @@ impl Finder<'_> {
                 at,
                 spot,
                 layers,
+                own_call: self.own_verb(call),
                 ..start
             });
         }
@@ -295,38 +306,57 @@ impl Finder<'_> {
         targets
     }
 
-    /// Adds the routes of own methods, with what each call gives to them. What the method puts
-    /// around a route counts for that call too.
+    /// Adds the routes that an own function or method makes from its inputs, with what each call
+    /// gives to it. What the function puts around a route counts for that call too.
     fn add_own_routes(&mut self) {
+        /// How many functions can pass on the code that answers.
+        const MAX_DEPTH: usize = 5;
+        /// How many routes to add. No real project has so many.
+        const MAX_ROUTES: usize = 100_000;
+
         let mut have_a_route = HashSet::new();
-        for start in std::mem::take(&mut self.starts) {
+        let mut done = HashSet::new();
+        let starts = std::mem::take(&mut self.starts).into_iter();
+        // Each with the calls that lead to it, from the inside to the outside.
+        let mut todo: Vec<(Start, Vec<Place>)> = starts.rev().map(|one| (one, vec![])).collect();
+        while let Some((start, inner)) = todo.pop() {
             let input = input_of(self.project, start.at).filter(|_| start.code.is_empty());
-            let calls = input.and_then(|(function, _)| self.own_calls.get(&function));
-            let (Some((function, number)), Some(calls)) = (input, calls.cloned()) else {
-                self.starts.push(start);
+            let is_too_much = inner.len() == MAX_DEPTH || self.starts.len() > MAX_ROUTES;
+            let calls = input.filter(|_| !is_too_much).map(|(function, number)| {
+                let own = self.own_calls.get(&function).cloned();
+                (function, number, own)
+            });
+            let calls = calls.map(|(function, number, own)| {
+                let calls = own.unwrap_or_else(|| self.walk.calls_of(function));
+                (function, number, calls)
+            });
+            let Some((function, number, calls)) = calls.filter(|(.., calls)| !calls.is_empty())
+            else {
+                self.add_for(start, &inner);
                 continue;
             };
             have_a_route.insert(function);
             for call in calls {
-                let tree = &self.project.file(call.file).tree;
-                let given = argument(tree, call.node, number);
-                let given = given.map(|node| Place { node, ..call });
-                let Some((at, handler)) =
-                    given.and_then(|at| Some((at, handlers::read(self.project, at)?)))
-                else {
+                done.insert(call);
+                // Functions that call each other.
+                if inner.contains(&call) {
                     continue;
-                };
-                let layers = self.with_layers(&handler, start.layers);
-                let spot = start.spot.map(|spot| self.walk.start_for(spot, call));
-                self.starts.push(Start {
-                    at,
-                    spot,
-                    code: handler.code,
-                    layers,
-                    ..start.clone()
-                });
+                }
+                let mut inner = inner.clone();
+                inner.push(call);
+                match self.project.file(call.file).tree.kind(call.node) {
+                    // Such as `all.map(read)`.
+                    Kind::Path { .. } => self.add_for(start.clone(), &inner),
+                    _ => todo.extend(
+                        self.given_by(&start, call, number)
+                            .map(|start| (start, inner)),
+                    ),
+                }
             }
         }
+        // Their names say that they are a `get`, but we know better what they do.
+        self.starts
+            .retain(|start| start.own_call.is_none_or(|call| !done.contains(&call)));
         for (function, calls) in std::mem::take(&mut self.own_calls) {
             if !have_a_route.contains(&function) {
                 for call in calls {
@@ -334,6 +364,36 @@ impl Finder<'_> {
                 }
             }
         }
+    }
+
+    /// Adds something for only these calls, from the inside to the outside.
+    fn add_for(&mut self, start: Start, calls: &[Place]) {
+        let outer: Vec<Place> = calls.iter().rev().copied().collect();
+        let spot = start.spot.map(|spot| self.walk.start_for(spot, &outer));
+        self.starts.push(Start { spot, ..start });
+    }
+
+    /// The same start with what a call gives to an input. `None` if that answers nothing.
+    fn given_by(&mut self, start: &Start, call: Place, number: usize) -> Option<Start> {
+        let tree = &self.project.file(call.file).tree;
+        let node = argument(tree, call.node, number)?;
+        let at = Place { node, ..call };
+        let handler = handlers::read(self.project, at)?;
+        let layers = self.with_layers(&handler, start.layers);
+        // If a macro made the function, its name says more.
+        let name = tree.kind(tree.name_node(call.node)).name();
+        let named = name.and_then(|name| HttpMethod::named(tree.text(name)));
+        let methods = match (named, &start.methods[..]) {
+            (Some(method), [HttpMethod::Unknown]) => vec![method],
+            _ => start.methods.clone(),
+        };
+        Some(Start {
+            at,
+            code: handler.code,
+            methods,
+            layers,
+            ..start.clone()
+        })
     }
 
     /// Adds `app.get("/a", load)` for a router of your own that keeps `load` in a list. We do not
@@ -378,6 +438,7 @@ impl Finder<'_> {
                 input: None,
                 is_sure: true,
                 can_be_data: false,
+                own_call: None,
             }));
         }
     }
@@ -437,8 +498,15 @@ impl Finder<'_> {
             code: handler.code.clone(),
             layers,
             is_sure,
+            own_call: self.own_verb(call),
             ..start.clone()
         });
+    }
+
+    /// The call, if it goes to a function of the project.
+    fn own_verb(&self, call: Place) -> Option<Place> {
+        let own = self.project.calls().named_targets(self.project, call);
+        (!own.is_empty()).then_some(call)
     }
 
     /// Whether a project calls its own `get(load)`, which can give `load` to the `get` of axum.
@@ -568,6 +636,7 @@ impl Finder<'_> {
                     input: None,
                     is_sure: true,
                     can_be_data: false,
+                    own_call: None,
                 });
             }
             has_some |= has_mark;
@@ -611,6 +680,7 @@ impl Finder<'_> {
             input: None,
             is_sure: true,
             can_be_data: false,
+            own_call: None,
         }));
     }
 
@@ -868,6 +938,7 @@ fn methods_of(
         ("on", &[filter, _, ..]) => HttpMethod::all_in(tree, filter),
         _ if !before.is_empty() => before.to_vec(),
         ("to", _) if !is_sure => vec![HttpMethod::Unknown],
+        _ if name.starts_with('$') => vec![HttpMethod::Unknown],
         _ => vec![HttpMethod::Any],
     }
 }

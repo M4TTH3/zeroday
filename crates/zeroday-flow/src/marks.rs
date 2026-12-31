@@ -54,6 +54,9 @@ impl Mark {
         let Meeting::Together(rest, beyond) = fields.meet(self.at, part) else {
             return None;
         };
+        if !self.is_also_about(beyond) {
+            return None;
+        }
         let mark = Mark {
             at: rest,
             ..self.beyond(beyond)
@@ -71,10 +74,27 @@ impl Mark {
     }
 
     /// The same for a value that is made of this one, but can look different.
+    ///
+    /// If it is in the error of a `Result`, it still is. Most of what is made of one gives the
+    /// error too, as `try_join_all(all)` does.
     pub fn vague(self) -> Mark {
         Mark {
-            at: Path::WHOLE,
+            at: match self.at.is_error() {
+                true => Path::ERROR,
+                false => Path::WHOLE,
+            },
             ..self.beyond(Path::VAGUE)
+        }
+    }
+
+    /// The same after somebody wrote the value into a text. That has no error by itself.
+    pub fn in_a_text(self) -> Mark {
+        match self.at.is_error() {
+            true => Mark {
+                at: Path::WHOLE,
+                ..self
+            },
+            false => self,
         }
     }
 
@@ -87,6 +107,14 @@ impl Mark {
     /// The same for what comes out if somebody calls this.
     pub fn answered(self) -> Mark {
         self.beyond(Path::ANSWER)
+    }
+
+    /// Whether what is said about a value is also so for this part of it. That is not so for the
+    /// error, since `load(name)?` does not put the `name` into it. But what a caller gives to a
+    /// function can have one.
+    fn is_also_about(self, part: Path) -> bool {
+        let is_given = matches!(self.label, Label::Input(_)) && !self.from.is_vague();
+        !part.is_error() || is_given
     }
 
     /// The same for a part of what it comes from.
@@ -104,7 +132,7 @@ impl Mark {
     pub fn covers(self, other: Mark, fields: &Fields) -> bool {
         self.label == other.label
             && match fields.meet(self.at, other.at) {
-                Meeting::Together(Path::WHOLE, beyond) => {
+                Meeting::Together(Path::WHOLE, beyond) if self.is_also_about(beyond) => {
                     let from = self.beyond(beyond).from;
                     fields.is_in(other.from, from)
                 }
@@ -114,9 +142,11 @@ impl Mark {
 
     /// Says the same with less detail, so it is about more.
     fn shortened(self, from: usize, at: usize) -> Mark {
+        // Without its first part, the error would be the data.
+        let count = |path: Path, count: usize| count.max(usize::from(path.is_error()));
         Mark {
-            from: self.from.first(from),
-            at: self.at.first(at).all_of_it(),
+            from: self.from.first(count(self.from, from)),
+            at: self.at.first(count(self.at, at)).all_of_it(),
             ..self
         }
     }
@@ -341,6 +371,28 @@ mod tests {
         assert_eq!(marks.len(), 1);
         // One part in the whole value is something else.
         assert_eq!(marks.put(1, mark(part, Path::WHOLE), 'd', &fields), None);
+        assert_eq!(marks.len(), 2);
+    }
+
+    /// Not even `format!("{result:?}")` is about both without a mark for each.
+    #[test]
+    fn the_whole_value_does_not_say_what_the_error_is() {
+        let fields = fields(1);
+        let source = Mark {
+            label: Label::Source(None),
+            ..mark(Path::WHOLE, Path::WHOLE)
+        };
+        assert_eq!(source.read(Path::ERROR, &fields), None);
+        let error = Mark {
+            at: Path::ERROR,
+            ..source
+        };
+        assert_eq!(error.read(Path::ERROR, &fields), Some(source));
+        assert_eq!(error.read(Path::FINE, &fields), None);
+        assert_eq!(error.in_a_text(), source);
+        let mut marks = Marked::default();
+        assert_eq!(marks.put(1, source, 'a', &fields), None);
+        assert_eq!(marks.put(1, error, 'b', &fields), None);
         assert_eq!(marks.len(), 2);
     }
 

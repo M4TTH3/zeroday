@@ -52,7 +52,8 @@ To ask about a piece of code:
 | A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
 | Every text that it can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{?}` for what nobody can know. A rule can compare with `UNKNOWN` |
-| The number that `4 * 1024` or a constant stands for, or the ends of `..200` | `code.number()`, or `code.possible_numbers()` if a constant has one for each system or feature. `code.range_ends()` |
+| The number that `4 * 1024` or a constant stands for | `code.number()`, or `code.possible_numbers()` if there are several, as in a `match` or for a constant with one for each system |
+| The ends of `..200`, and whether it is `..=200` | `code.range_ends()`, `code.range_includes_end()` |
 | Whether it is the same value as other code, such as `from_secs(60)` and `from_secs(MINUTE)` | `a.is_same_value(b)`, with `None` if nobody can know |
 | What a field has in a struct, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Whether it has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
@@ -78,7 +79,11 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 | The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..).shortest_from(function)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
 | Which arms of a `match` can take a variant | `one_match.arms_for("crate::Error::Io")`. `arms_for_others()` has the ones that also take a new variant, such as `_` |
 | What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
-| What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it |
+| What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it. Keep only `exit.ends_well()` to leave out errors and answers such as `StatusCode::NOT_FOUND` |
+| What is known about a value where somebody uses it, such as `<= MAX` after `if MAX < count { return; }` | `count.comparisons()`, with the value always on the left. `least()`, `most()` and `allows(0)` read the numbers. It forgets what a change makes wrong. It does not look into a function such as `check(count)?`, but `cx.maximums()` does |
+| Whether two pieces of code name the same variable or field | `a.is_same_variable(b)`. Do not compare the text, because two variables can have one name |
+| Whether a no of a check ends the function, or what still runs after it | `check.if_it_says(false).exits_without(\|_\| false)`, or `code_after(..)` there. It knows `?`, `!`, guards, `let ok = check()` and more. If `is_known()` is `false`, it gives all ways |
+| Which HTTP status an answer has | `exit.possible_statuses()`, for the exits from `handler.exits_without(\|_\| false)`. `None` if the code does not say it, as for a `Json(x)` |
 | What can run before or after some code, or while a lock is held | `code.code_before(..)`, `code.code_after(..)`, `lock.code_while_alive()`. `code.is_await()` is for `.await`, `join!` and `select!` |
 | What can leave a loop or a block | `one_loop.ways_out()` has each `break`, `return`, `?` and macro such as `bail!`, with its kind |
 | What happens to a value in the end, such as a task or a transaction | `spawn.value_ends()` says for each way if it is dropped, given to a call, returned or in a field. `value_ends_without(..)` leaves out the ways where somebody ended it, and `value_uses()` has all code with this value |
@@ -92,7 +97,9 @@ To look at the whole project, in `check_project`. They are too slow to ask again
 | Every address of a web server, with its method, the function that answers, and the layers around it | `cx.endpoints()`, see "Look at every address" in `SRC/docs/rules.md` |
 | Whether one of those needs a login | `endpoint.is_behind("crate::auth::require_login")` for a layer, and `endpoint.has_input("crate::auth::User")` for an input |
 | More about one of those | `endpoint.method()`, `path()`, `pattern()`, `handlers()`, `layers()`, `server()`. If it is not sure, `possible_layers()` and `is_served()` say so |
-| Where a number has a maximum, as after `if count > MAX { return; }` | `cx.maximums()`, or `cx.limited_numbers()` for `cleaned_by` |
+| Where a number has a maximum, as after `if count > MAX { return; }` or in `for i in 0..count` | `cx.maximums()`, or `cx.limited_numbers()` for `cleaned_by`. Each says `number()`, `by()`, `is_less()` and the `uses()` |
+| Where a number has a minimum or is not zero, as after `if count == 0 { return; }` or `if names.is_empty() { return; }` | `cx.minimums()`, with `is_not_zero()` for a division |
+| Where a text or a list is not too long, as after `if name.len() > MAX { return; }` | `cx.limited_texts()` for `cleaned_by`, or `lists()` of a maximum or minimum |
 | Where a value is compared with data of the visitor, such as the owner of an invoice | `cx.compared_with(..)`, for `trusted_check_of_part` |
 | Recursion, and modules that need each other | `cx.call_loops()`, or `call_loops_through` for only some calls, and `cx.module_loops("crate")` |
 
@@ -157,6 +164,7 @@ These can only be a source:
 | You mean | Use |
 |---|---|
 | What a visitor of a website sends | `web_request_params()` |
+| A whole number out of a file, a connection or bytes, as in `r.read_u32::<LE>()`, `data.get_u8()` and `u32::from_be_bytes(..)` | `numbers_read()`, or `numbers_read().larger_than(65_535)` if small ones do no harm |
 | An input with some type, also inside of another one such as `Option<&SignedJson>` | `input_of_type("crate::web::SignedJson")` |
 | The inputs of functions that you find yourself | `inputs_of(functions)` |
 | Everything that others can give to your library | `public_inputs()` |
@@ -164,13 +172,15 @@ These can only be a source:
 - The sink has to be the place that does harm. Dangerous functions of the same kind in known libraries are added for you.
 - Report every route that you get. To leave some out, change the source or the sink.
 - A sink can have several routes, but two sources that meet, as in `format!("{a}{b}")`, can share one. For one from every source, such as a list of all fields that end up in a log, add `.every_source()`, and see `route.source()`.
+- In a library, one function can put data into a field that another one reads, such as `Header::read` and `Header::size`, and only its users call both. Add `.through_fields()` to follow that too. It finds more, but also more that is wrong, and takes longer.
 - Read the routes. If many have the same guess in `note`, describe that function. Use `.cleaned_by(..)` if its result is safe, or `.only_passes(call(..).arg(1))` if only that argument reaches the result.
-- Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`.
+- Use `.trusted_check(..)` for a function that says whether a value is safe, such as `is_allowed(&x)`. If it also gets something else, name the argument, as in `call("crate::can_read").arg(1)`. It does not take a comparison such as `count > 0`. For that, find each `count` that is fine with `cx.find(|code| code.comparisons().iter().any(|one| !one.allows(0)))`, and give them to `.cleaned_by(value_of(fine))` if there are any.
 - Read the code of a function before you describe it. A wrong description hides bugs. For a function or method of your project, write `crate::` and its full path, as in `call("crate::db::escape")` or `call("crate::Text::clean")`. A short name, and `method("clean")`, do not make data safe if they are your own. For a method, the type of `x` in `x.clean()` has to be written down in the code.
 - A typo finds nothing, and that looks like good news. So look at `problems` in the manifest, or `check(Rule).file(path, code).problems()` in a test. They list names of this project that do not exist, but not a typo in the name of a library or in `method`. So also test the rule on code that it has to find. One test with code for every name is enough. If it has no code for what makes data safe, use `source_and_sink_problems()`.
 - If a helper takes a `true` or `false` that decides whether it is safe, use `.precise()`.
 - It knows that a value is safe after `if ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`, if the values are written in the code. That can also be in a function of the project, as in `if !is_known(&x) { return; }` or `check(&x)?`. Leave other checks, such as a list from a database, to a question for the AI model.
-- If a number only does harm when it is large, add `.cleaned_by(value_of(cx.limited_numbers()))`. It is then safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. This does not count if the maximum is a variable or more than 1 GB, or for `if count * 4 > MAX`, because that can overflow.
+- If a number only does harm when it is large, add `.cleaned_by(value_of(cx.limited_numbers()))`. It is then safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. This does not count if the maximum is a variable or more than 1 GB, or for `if count * 4 > MAX`, because that can overflow. If a text only does harm when it is long, use `cx.limited_texts()` in the same way.
+- What is in an `Err` is left out. If your rule is about that too, such as one about what a visitor can read with `value_of(endpoint.handlers())`, add `.through_errors()`.
 - If a text is harmless when it only has letters, digits and a few characters, name those with `.safe_letters("_")`. Then `x.chars().all(|c| c.is_alphanumeric() || c == '_')` counts as a check, and so does a `filter` like it.
 - `Z scan . --out zeroday-out/strict --strict` ignores your descriptions. Compare it with the normal results to see what they hide.
 

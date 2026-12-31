@@ -695,7 +695,11 @@ impl<'a> Follower<'a> {
                 }
             }
             Some(Untrusted::All) => self.mark_new(fact, step, var, source, stop, None),
-            Some(Untrusted::Parts(parts)) => {
+            Some(Untrusted::Parts(parts) | Untrusted::Fields(parts)) => {
+                let stop = Stop {
+                    is_through_field: matches!(untrusted, Some(Untrusted::Fields(_))),
+                    ..stop
+                };
                 for &(part, ref trail) in parts {
                     let part = if is_all_of_it { part } else { Path::WHOLE };
                     self.mark_new(fact, step, var, source.inside(part), stop, Some(trail));
@@ -813,8 +817,14 @@ impl<'a> Follower<'a> {
         let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
         let is_text = is_macro || self.name_of(id) == "to_string";
         let own_args = self.own_args(node, call);
+        // `join!(load(), save())` gives what goes in, and no text.
+        let is_new_text = is_text && !site.keeps_fields && site.places.is_empty();
         let args = call.args.iter().enumerate().map(|(number, &arg)| {
             let marks = self.read(fact, arg, is_text);
+            let marks = match is_new_text && marks.keys().any(|mark| mark.at.is_error()) {
+                true => in_a_text(&marks),
+                false => marks,
+            };
             match number < own_args {
                 true => marks,
                 // Something that `f` holds can come out of `f(name)`.
@@ -851,13 +861,14 @@ impl<'a> Follower<'a> {
         let mut came = CallOutput::new(self.fields());
         self.come_out(&mut came, &given, site);
         self.hand_on(fact, id, node, call, &given);
-        let before = (came.result.len(), came.sources.len());
+        let drops_answers = site.drops_answers();
         for passed in &site.passed {
+            let before = (came.result.len(), came.sources.len());
             self.run_passed(&mut came, fact, id, node, passed, &given);
-        }
-        if site.drops_answers() {
-            came.result.truncate(before.0);
-            came.sources.truncate(before.1);
+            if drops_answers || passed.only_answers {
+                came.result.truncate(before.0);
+                came.sources.truncate(before.1);
+            }
         }
         for (kept, other) in std::mem::take(&mut came.met) {
             self.meet(kept, other);
@@ -1710,6 +1721,14 @@ impl CallInput<'_> {
 fn vague(marks: &Marks) -> Marks {
     let marks = marks.iter();
     marks.map(|(mark, &trace)| (mark.vague(), trace)).collect()
+}
+
+/// The same after they are written into a text.
+fn in_a_text(marks: &Marks) -> Marks {
+    let marks = marks.iter();
+    marks
+        .map(|(mark, &trace)| (mark.in_a_text(), trace))
+        .collect()
 }
 
 /// For each mark, the numbers of the arguments that have it.

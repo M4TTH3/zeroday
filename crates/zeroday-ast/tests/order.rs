@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Answer, ExitKind, FileId, Kind, NodeId, Order, Place, Project, Tree, Unread};
+use zeroday_ast::{
+    Answer, ExitKind, FileId, Kind, Known, NodeId, Order, Place, Project, Tree, Unread,
+};
 
 /// The first call or macro with this name.
 fn find(tree: &Tree, name: &str) -> NodeId {
@@ -74,6 +76,122 @@ fn around_a(body: &str) -> [String; 2] {
     let mut back = Vec::from_iter(before.from_start.then_some("(start)"));
     back.extend(shown(tree, before.nodes));
     [all.join(" "), back.join(" ")]
+}
+
+/// Only knows whether `a()` is true or went well.
+struct Said {
+    a: NodeId,
+    is: bool,
+    /// The `a()?` or `a().unwrap()`.
+    around: NodeId,
+    unwraps: bool,
+}
+
+impl Known for Said {
+    fn can_be(&self, answer: Answer) -> bool {
+        let is_known = match answer.only_no_error {
+            true => self.around == answer.question,
+            false => self.a == answer.question,
+        };
+        !is_known || answer.is == self.is
+    }
+
+    fn panics(&self, code: NodeId) -> bool {
+        !self.is && self.unwraps && self.around == code
+    }
+}
+
+/// The same as in [`around_a`] if `a()` said this, and then what can run in the next round.
+fn after_said(body: &str, is: bool) -> [String; 2] {
+    let (project, file) = project(format!("fn f(x: X) {{ {body} }}"));
+    let tree = &project.file(file).tree;
+    let root = function(tree);
+    let order = Order::of(&project, Place { file, node: root });
+    let a = find(tree, "a");
+    let around = tree.around(a).next().unwrap();
+    let known = Said {
+        a,
+        is,
+        around,
+        unwraps: calls(tree, around) == Some("unwrap"),
+    };
+    let stop = |id: NodeId| calls(tree, id) == Some("z");
+    let ways = order.after_if(tree, a, &known, &stop);
+    ways.unwrap().map(|after| {
+        let mut exits: Vec<&str> = after.exits.iter().map(|&(_, kind)| name(kind)).collect();
+        exits.sort_unstable();
+        exits.dedup();
+        let mut all = shown(tree, after.nodes);
+        all.push("|");
+        all.extend(exits);
+        all.join(" ")
+    })
+}
+
+#[test]
+fn what_comes_after_an_answer() {
+    for (body, is, now, later) in [
+        ("if a() { b(); } c();", true, "b c | end", "|"),
+        ("if a() { b(); } c();", false, "c | end", "|"),
+        ("if a() { z(); } c();", true, "|", "|"),
+        ("a()?; b();", true, "b | end", "|"),
+        ("a()?; b();", false, "| error", "|"),
+        ("a()?", true, "| end", "|"),
+        ("a().unwrap(); b();", true, "unwrap b | end", "|"),
+        ("a().unwrap(); b();", false, "unwrap | panic", "|"),
+        ("a(); b();", false, "b | end", "|"),
+        ("while !a() { b(); } c();", true, "c | end", "|"),
+        ("while !a() { b(); } c();", false, "b", "a b c | end"),
+        (
+            "loop { b(); if a() { return; } }",
+            false,
+            "|",
+            "b a | return",
+        ),
+        ("loop { b(); if a() { return; } }", true, "| return", "|"),
+        (
+            "loop { b(); a()?; if x { break; } z(); }",
+            true,
+            "| end",
+            "|",
+        ),
+    ] {
+        let now = match now.contains('|') {
+            true => now.to_owned(),
+            false => format!("{now} |"),
+        };
+        assert_eq!(after_said(body, is), [now, later.to_owned()], "{body}");
+    }
+}
+
+/// How many `z()` have to run between each other call and `a()`.
+#[test]
+fn marks_on_the_way_back_are_counted() {
+    for (body, expected) in [
+        ("b(); a(); c();", "b0"),
+        ("b(); z(); c(); a();", "b1 z0 c0"),
+        ("b(); z(); c(); z(); d(); a();", "b2 z1 c1 z0 d0"),
+        ("b(); if x { z(); c(); } a();", "b0 z0 c0"),
+        ("z(); loop { b(); a(); c(); }", "z0 b0 a0 c0"),
+        ("loop { b(); z(); a(); c(); }", "b1 z0 a1 c1"),
+        ("b(); return; a();", ""),
+    ] {
+        let (project, file) = project(format!("fn f(x: X) {{ {body} }}"));
+        let tree = &project.file(file).tree;
+        let root = function(tree);
+        let order = Order::of(&project, Place { file, node: root });
+        let is_call = |&id: &NodeId| calls(tree, id).is_some();
+        let mut all: Vec<NodeId> = tree.nodes().filter(is_call).collect();
+        all.sort_by_key(|&id| tree.node(id).span.end);
+        let marks = all.iter().copied();
+        let marks = marks.filter(|&id| calls(tree, id) == Some("z")).collect();
+        let back = order.back_from(tree, find(tree, "a"), &marks).unwrap();
+        let counted = all.iter().filter_map(|&id| {
+            let count = back.marks_after(tree, id)?;
+            Some(format!("{}{count}", calls(tree, id)?))
+        });
+        assert_eq!(counted.collect::<Vec<_>>().join(" "), expected, "{body}");
+    }
 }
 
 #[test]

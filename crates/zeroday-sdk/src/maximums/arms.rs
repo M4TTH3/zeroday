@@ -1,4 +1,4 @@
-//! Finds the maximum that a `match` makes sure of, as in `match count { 0..=100 => .., _ => return }`.
+//! Finds the maximum or minimum that a `match` makes sure of, as in `match count { 0..=100 => .., _ => return }`.
 
 use zeroday_ast::{Answer, Kind};
 
@@ -89,5 +89,5 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
 }
 
 fn is_same(a: &Limited, b: &Limited) -> bool {
-    (a.number, a.by, a.check, &a.field) == (b.number, b.by, b.check, &b.field)
+    (a.number, a.by, a.check, a.end, &a.field) == (b.number, b.by, b.check, b.end, &b.field)
 }

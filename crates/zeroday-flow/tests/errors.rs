@@ -1,0 +1,378 @@
+//! Checks what a rule with `through_errors` follows.
+
+mod support;
+
+use support::{full, look, sql, work_time};
+use zeroday_flow::{Taint, call, value_of, web_request_params};
+
+/// What each piece of code has before it.
+const OWN: &str = "
+    use axum::extract::Query;
+    pub struct Fault { text: String, code: u8 }
+    pub enum AppError { Database(String), Other(Fault), Gone }
+    fn check(name: String) -> Result<u8, String> { Err(name) }
+    fn find(name: String) -> Result<String, Fault> { Err(Fault { text: name, code: 1 }) }
+    fn load(name: String) -> Result<String, Fault> { Ok(name) }
+    fn see<T>(x: T) { sqlx::query(x); }";
+
+/// How many routes there are to `sqlx::query`, without and with the option.
+fn count(code: &str) -> [usize; 2] {
+    let code = format!("{OWN}\n{}", full(code));
+    let found = |taint: &Taint| look(taint, &code).routes.len();
+    [found(&sql()), found(&sql().through_errors())]
+}
+
+#[track_caller]
+fn each_has(expected: [usize; 2], codes: &[&str]) {
+    let wrong = codes.iter().filter(|code| count(code) != expected);
+    let wrong: Vec<String> = wrong
+        .map(|code| format!("{:?} {code}", count(code)))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "should have {expected:?}:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// Only the option finds these.
+#[track_caller]
+fn found(codes: &[&str]) {
+    each_has([0, 1], codes);
+}
+
+#[track_caller]
+fn not_found(codes: &[&str]) {
+    each_has([0, 0], codes);
+}
+
+#[test]
+fn an_error_goes_on_to_who_looks_at_it() {
+    found(&[
+        "f { match check(p.name) { Ok(_) => {} Err(e) => see(e) } }",
+        "f { if let Err(e) = check(p.name) { see(e) } }",
+        "f { if let Err(ref e) = check(p.name) { see(e) } }",
+        "f { let Err(e) = check(p.name) else { return }; see(e) }",
+        "f { let r = check(p.name); if let Err(e) = &r { see(e) } }",
+        "f { let r = check(p.name); match r { Ok(x) => see(x), Err(e) => see(e) } }",
+        "f { see(check(p.name)) }",
+        "f { check(p.name).map_err(|e| see(e)); }",
+        "f { check(p.name).map_err(see); }",
+        "f { check(p.name).inspect_err(|e| see(e)); }",
+        "f { check(p.name).or_else(|e| see(e)); }",
+        "f { check(p.name).unwrap_or_else(|e| { see(e); 1 }); }",
+        "f { check(p.name).map_or_else(|e| see(e), |_| ()); }",
+        "f { see(check(p.name).unwrap_err()) }",
+        "f { see(check(p.name).expect_err(\"no\")) }",
+        "f { if let Some(e) = check(p.name).err() { see(e) } }",
+        "async fn f(Query(p): Query<P>) { if let Err(e) = later(p.name).await { see(e) } }
+         async fn later(name: String) -> Result<u8, String> { Err(name) }",
+        "f { let x = std::result::Result::<u8, String>::Err(p.name); see(x.unwrap_err()) }",
+        "f { let x: Result<u8, _> = Err(p.name); if let Err(e) = x { see(e) } }",
+    ]);
+}
+
+#[test]
+fn the_data_and_the_error_are_apart() {
+    not_found(&[
+        "f { match check(p.name) { Ok(x) => see(x), Err(_) => {} } }",
+        "f { let Ok(x) = check(p.name) else { return }; see(x) }",
+        "f { see(check(p.name).unwrap()) }",
+        "f { see(check(p.name).unwrap_or_default()) }",
+        "f { see(check(p.name).unwrap_or(1)) }",
+        "f { see(check(p.name).unwrap_or_else(|_| 1)) }",
+        "f { see(check(p.name).ok()) }",
+        "f { check(p.name).map(|x| see(x)); }",
+        "f { check(p.name).and_then(|x| see(x)); }",
+        "f { check(p.name).map_or_else(|_| (), |x| see(x)); }",
+        "fn f(Query(p): Query<P>) -> Result<(), String> { let x = check(p.name)?; see(x); Ok(()) }",
+        "f { if let Err(e) = load(p.name) { see(e) } }",
+        "f { load(p.name).map_err(|e| see(e)); }",
+        "f { see(load(p.name).unwrap_err()) }",
+        // Nobody uses the old error.
+        "f { if let Err(e) = check(p.name).map_err(|_| 1) { see(e) } }",
+        "f { if let Err(e) = check(p.name).or_else(|_| Err(1)) { see(e) } }",
+        // One part of the error, and one of the data.
+        "f { if let Err(e) = find(p.name) { see(e.code) } }",
+        "f { for x in all(p.name).into_iter().flatten() { see(x) } }
+         fn all(name: String) -> Vec<Result<u8, String>> { vec![Err(name)] }",
+        "f { for x in all(p.name).into_iter().filter_map(Result::ok) { see(x) } }
+         fn all(name: String) -> Vec<Result<u8, String>> { vec![Err(name)] }",
+        // Your own type with the same names.
+        "f { let Reply::Ok(x) = reply(p.name) else { return }; see(x) }
+         enum Reply { Ok(u8), Err(String) } fn reply(name: String) -> Reply { Reply::Err(name) }",
+    ]);
+    each_has(
+        [1, 1],
+        &[
+            "f { match load(p.name) { Ok(x) => see(x), Err(e) => see(e) } }",
+            "f { see(load(p.name).unwrap()) }",
+            "f { see(load(p.name).map_err(|_| 1).unwrap()) }",
+            "f { see(load(p.name).or_else(|_| other()).unwrap()) }",
+            "f { see(load(p.name).unwrap_or_else(|_| String::new())) }",
+            "f { see(load(p.name).map(|x| x.len2()).unwrap()) }",
+            "f { load(p.name).map_or_else(|_| (), |x| see(x)); }",
+            "fn f(Query(p): Query<P>) -> Result<(), Fault> { see(load(p.name)?); Ok(()) }",
+            // Nobody can read this one, so its error can have anything.
+            "f { if let Err(e) = lib::check(p.name) { see(e) } }",
+            "f { lib::check(p.name).map_err(|e| see(e)); }",
+        ],
+    );
+}
+
+#[test]
+fn an_error_keeps_its_parts() {
+    found(&[
+        "f { if let Err(e) = find(p.name) { see(e.text) } }",
+        "f { if let Err(Fault { text, .. }) = find(p.name) { see(text) } }",
+        "f { find(p.name).map_err(|e| see(e.text)); }",
+        "f { if let Err(AppError::Database(x)) = store(p.name) { see(x) } }
+         fn store(name: String) -> Result<u8, AppError> { Err(AppError::Database(name)) }",
+        "f { if let Err(AppError::Other(x)) = store(p.name) { see(x.text) } }
+         fn store(name: String) -> Result<u8, AppError> { Err(AppError::Other(find(name).unwrap_err())) }",
+    ]);
+    not_found(&[
+        "f { if let Err(AppError::Other(x)) = store(p.name) { see(x) } }
+         fn store(name: String) -> Result<u8, AppError> { Err(AppError::Database(name)) }",
+    ]);
+}
+
+#[test]
+fn an_error_goes_up_with_a_question_mark() {
+    let up = |codes: &[&str], expected: usize| {
+        for code in codes {
+            let code = format!("f {{ if let Err(e) = up(p.name) {{ see(e) }} }} {code}");
+            assert_eq!(count(&code), [0, expected], "{code}");
+        }
+    };
+    let all = [
+        "fn up(name: String) -> Result<(), String> { check(name)?; Ok(()) }",
+        "fn up(name: String) -> Result<u8, String> { let x = check(name)?; Ok(x) }",
+        "fn up(name: String) -> Result<u8, String> { check(name) }",
+        "fn up(name: String) -> Result<u8, String> { return check(name); }",
+        "fn up(name: String) -> Result<u8, String> { match check(name) { Ok(x) => Ok(x), Err(e) => return Err(e) } }",
+        "fn up(name: String) -> Result<u8, String> { for _ in 0..3 { check(name)?; } Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { let run = || { check(name)?; Ok(1) }; run() }",
+        "fn up(name: String) -> Result<u8, AppError> { check(name).map_err(AppError::Database)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, AppError> { check(name).map_err(|e| AppError::Database(e))?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { check(name).map(|x| x + 1) }",
+        "fn up(name: String) -> Result<u8, String> { check(name).and_then(|x| Ok(x + 1)) }",
+        "fn up(name: String) -> Result<u8, String> { None.ok_or(name)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { None.ok_or_else(|| name)?; Ok(1) }",
+        "fn up(name: String) -> anyhow::Result<u8> { lib::go().context(name)?; Ok(1) }",
+        "fn up(name: String) -> anyhow::Result<u8> { lib::go().with_context(|| format!(\"no {name}\"))?; Ok(1) }",
+        "fn up(name: String) -> anyhow::Result<u8> { check(name).context(\"no\")?; Ok(1) }",
+        "fn up(name: String) -> anyhow::Result<u8> { anyhow::bail!(\"no {name}\") }",
+        "fn up(name: String) -> anyhow::Result<u8> { Err(anyhow::anyhow!(\"no {name}\")) }",
+        "fn up(name: String) -> anyhow::Result<u8> { anyhow::ensure!(name.len() > 1, \"no {name}\"); Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { Err(1).map_err(|_| name)?; Ok(1) }",
+    ];
+    up(&all, 1);
+    let none = [
+        "fn up(name: String) -> Result<u8, String> { load(name)?; Ok(1) }",
+        "fn up(name: String) -> Result<String, String> { Ok(load(name)?) }",
+        "fn up(name: String) -> Result<u8, Error> { lib::check(name)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, Error> { check(name).map_err(|_| Error)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, Error> { Some(name).ok_or(Error)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, Error> { let _ = check(name); Ok(1) }",
+        "fn up(name: String) -> Result<u8, Error> { let run = || { check(name)?; Ok(1) }; run().ok(); Ok(1) }",
+        "fn up(name: String) -> anyhow::Result<u8> { anyhow::bail!(\"no\") }",
+    ];
+    up(&none, 0);
+}
+
+/// The one of the project can say as little as it wants.
+#[test]
+fn an_own_from_makes_the_new_error() {
+    let own = |from: &str| {
+        let code = format!(
+            "f {{ if let Err(e) = up(p.name) {{ see(e) }} }}
+             fn up(name: String) -> Result<u8, AppError> {{ check(name)?; Ok(1) }}
+             {from}"
+        );
+        count(&code)
+    };
+    let keeps =
+        "impl From<String> for AppError { fn from(x: String) -> Self { AppError::Database(x) } }";
+    assert_eq!(own(keeps), [0, 1]);
+    let hides = "impl From<String> for AppError { fn from(x: String) -> Self { AppError::Gone } }";
+    assert_eq!(own(hides), [0, 0]);
+    let of_another = "impl From<u8> for AppError { fn from(x: u8) -> Self { AppError::Gone } }";
+    assert_eq!(own(of_another), [0, 1]);
+    // It can do harm by itself.
+    let runs = "impl From<String> for AppError { fn from(x: String) -> Self { sqlx::query(x); AppError::Gone } }";
+    assert_eq!(own(runs), [0, 1]);
+    // `?` needs none for the same type.
+    assert_eq!(own(""), [0, 1]);
+}
+
+#[test]
+fn a_result_in_other_code() {
+    found(&[
+        "async fn f(Query(p): Query<P>) -> Result<(), String> { go(p.name).await.map_err(|e| see(e)) }
+         async fn go(name: String) -> Result<(), String> { tokio::time::timeout(TIME, later(name)).await.unwrap()?; Ok(()) }
+         async fn later(name: String) -> Result<u8, String> { Err(name) }",
+        "async fn f(Query(p): Query<P>) -> Result<(), String> { go(p.name).await.map_err(|e| see(e)) }
+         async fn go(name: String) -> Result<(), String> { tokio::spawn(later(name)).await??; Ok(()) }
+         async fn later(name: String) -> Result<u8, String> { Err(name) }",
+        "async fn f(Query(p): Query<P>) -> Result<(), String> { go(p.name).await.map_err(|e| see(e)) }
+         async fn go(name: String) -> Result<(), String> { let (a, b) = tokio::try_join!(later(name), other())?; Ok(()) }
+         async fn later(name: String) -> Result<u8, String> { Err(name) }",
+        "f { let all: Result<Vec<u8>, String> = p.names.into_iter().map(|x| check(x)).collect(); if let Err(e) = all { see(e) } }",
+        "f { for r in all(p.name) { if let Err(e) = r { see(e) } } }
+         fn all(name: String) -> Vec<Result<u8, String>> { vec![Err(name)] }",
+        "f { let text = format!(\"{:?}\", check(p.name)); see(Some(text).unwrap()) }",
+        "f { let job = Job { last: check(p.name) }; if let Err(e) = job.last { see(e) } }
+         struct Job { last: Result<u8, String> }",
+        "f { show(check(p.name)) } fn show(r: Result<u8, String>) { if let Err(e) = r { see(e) } }",
+        "f { let mut last = Ok(1); last = check(p.name); if let Err(e) = last { see(e) } }",
+    ]);
+    not_found(&[
+        "async fn f(Query(p): Query<P>) -> Result<(), String> { let (a, b) = tokio::try_join!(later(p.name), other())?; see(a); Ok(()) }
+         async fn later(name: String) -> Result<u8, String> { Err(name) }",
+        "f { let all: Result<Vec<u8>, String> = p.names.into_iter().map(|x| check(x)).collect(); see(all.unwrap()) }",
+        "f { show(check(p.name)) } fn show(r: Result<u8, String>) { if let Ok(x) = r { see(x) } }",
+        "f { show(load(p.name)) } fn show(r: Result<String, Fault>) { if let Err(e) = r { see(e) } }",
+    ]);
+}
+
+/// A check of the project still counts if somebody changes its error.
+#[test]
+fn a_check_with_another_error() {
+    for check in ["crate::is_fine", "lib::is_fine"] {
+        let end = check.replace("crate::", "");
+        for after in [
+            "?",
+            ".map_err(|e| Fault::from(e))?",
+            ".map_err(Fault::from)?",
+            ".inspect_err(|e| log(e))?",
+        ] {
+            let code = format!(
+                "{OWN} fn is_fine(x: &str) -> Result<(), u8> {{ todo!() }}
+                 fn f(Query(p): Query<P>) -> Result<(), Fault> {{ let name = p.name; {end}(&name){after}; see(name); Ok(()) }}"
+            );
+            let taint = sql().through_errors();
+            assert_eq!(look(&taint, &code).routes.len(), 1, "{code}");
+            let check: &'static str = check.to_owned().leak();
+            let taint = taint.trusted_check(call(check));
+            assert_eq!(look(&taint, &code).routes.len(), 0, "{code}");
+        }
+    }
+}
+
+/// With `value_of`, a function gives all errors that leave it.
+#[test]
+fn all_that_a_function_gives() {
+    let count = |body: &str, with_errors: bool| {
+        let code = format!(
+            "{OWN} impl From<Fault> for AppError {{ fn from(x: Fault) -> Self {{ AppError::Gone }} }}
+             async fn shown(Query(p): Query<P>) -> Result<String, AppError> {{ {body} }}"
+        );
+        let project = support::project(&code);
+        let shown = project.named("crate::shown");
+        assert_eq!(shown.len(), 1);
+        let taint = Taint::new()
+            .source(web_request_params())
+            .sink(value_of(shown));
+        let taint = if with_errors {
+            taint.through_errors()
+        } else {
+            taint
+        };
+        let options = zeroday_flow::Options::default();
+        zeroday_flow::find_routes(&project, &taint, options)
+            .routes
+            .len()
+    };
+    for (body, expected) in [
+        ("Ok(p.name)", [1, 1]),
+        ("Err(p.name)", [0, 1]),
+        ("check(p.name)?; Ok(x)", [0, 1]),
+        ("if a { check(p.name)?; } Err(p.name)", [0, 2]),
+        (
+            "check(p.name).map_err(|e| AppError::Database(e))?; Ok(x)",
+            [0, 1],
+        ),
+        ("anyhow::bail!(p.name)", [0, 1]),
+        ("anyhow::ensure!(a, \"no {}\", p.name); Ok(x)", [0, 1]),
+        ("lib::run(p.name)?; Ok(x)", [0, 0]),
+        // The own `From` hides it.
+        ("find(p.name)?; Ok(x)", [0, 0]),
+        // This one only leaves the closure.
+        (
+            "let run = || { check(p.name)?; Ok(1) }; run().ok(); Ok(x)",
+            [0, 0],
+        ),
+    ] {
+        assert_eq!([count(body, false), count(body, true)], expected, "{body}");
+    }
+}
+
+/// A rule can still ask for what goes into the `Err` itself.
+#[test]
+fn what_goes_into_an_err() {
+    let code = format!(
+        "{OWN} {}",
+        full("f { let x: Result<u8, String> = Err(p.name); }")
+    );
+    let taint = Taint::new().source(web_request_params());
+    let taint = taint.sink(call("Err").arg(0)).through_errors();
+    assert_eq!(look(&taint, &code).routes.len(), 1);
+}
+
+/// Twice as much code must not take more than about twice as long.
+#[test]
+fn a_function_with_many_errors() {
+    let time = |count: usize| {
+        let calls =
+            "let x = check(name.clone()).map_err(|e| Fault { text: e, code: 1 })?;".repeat(count);
+        let code = format!(
+            "{OWN} fn up(name: String) -> Result<(), Fault> {{ {calls} Ok(()) }} {}",
+            full("f { if let Err(e) = up(p.name) { see(e) } }")
+        );
+        let taint = sql().through_errors();
+        work_time(|| assert_eq!(look(&taint, &code).routes.len(), 1))
+    };
+    let (few, many) = (time(500), time(2_000));
+    assert!(many < few * 12, "{few:?} {many:?}");
+}
+
+#[test]
+fn other_ways_to_write_an_error() {
+    let up = |code: &str| {
+        count(&format!(
+            "f {{ if let Err(e) = up(p.name) {{ see(e) }} }} {code}"
+        ))
+    };
+    for code in [
+        "fn up(name: String) -> Result<u8, AppError> { Err(name)? }",
+        "fn up(name: String) -> Result<u8, AppError> { Err(name.into()) }",
+        "fn up(name: String) -> Result<u8, Box<dyn Error>> { return Err(name.into()); }",
+        "fn up(name: String) -> Result<u8, Box<dyn Error>> { Err(Box::new(Fault { text: name, code: 1 })) }",
+        "fn up(name: String) -> Result<u8, AppError> { check(name).map_err(Into::into) }",
+        "fn up(name: String) -> Result<u8, AppError> { check(name).map_err(AppError::from) }",
+        "fn up<E: From<String>>(name: String) -> Result<u8, E> { check(name)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { let r = check(name); if r.is_err() { return r; } Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { let r = check(name); r?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, AppError> { Err(AppError::Other(Fault { text: format!(\"no {name}\"), code: 1 })) }",
+        "type Res<T> = Result<T, String>; fn up(name: String) -> Res<u8> { check(name)?; Ok(1) }",
+        "#[cfg(unix)] fn up(name: String) -> Result<u8, String> { Ok(1) }
+         #[cfg(windows)] fn up(name: String) -> Result<u8, String> { Err(name) }",
+        "fn up(name: String) -> Result<u8, String> { Store.save(name) }
+         struct Store; trait Save { fn save(&self, x: String) -> Result<u8, String>; }
+         impl Save for Store { fn save(&self, x: String) -> Result<u8, String> { check(x)?; Ok(1) } }",
+        "fn up(name: String) -> Result<u8, String> { each(name, 3) }
+         fn each(name: String, n: u8) -> Result<u8, String> { if n == 0 { return Err(name) } each(name, n - 1)?; Ok(1) }",
+    ] {
+        assert_eq!(up(code), [0, 1], "{code}");
+    }
+    // An `Option` has no error, and neither has your own type with an `Err`.
+    for code in [
+        "fn up(name: String) -> Option<String> { let x = Some(name)?; None }",
+        "fn up(name: String) -> Result<u8, String> { let part = name.split_once(1)?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { name.parse::<u8>()?; Ok(1) }",
+        "fn up(name: String) -> Result<u8, String> { let x: Result<u8, String> = Err(name); Ok(x.unwrap_or(1)) }",
+    ] {
+        assert_eq!(up(code), [0, 0], "{code}");
+    }
+}

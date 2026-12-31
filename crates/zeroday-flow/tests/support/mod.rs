@@ -27,10 +27,13 @@ pub fn sql() -> Taint {
         .cleaned_by(parse_to_number())
 }
 
-pub fn look(taint: &Taint, code: &str) -> Outcome {
+pub fn project(code: &str) -> Project {
     let tree = zeroday_rust::read(code.to_owned());
-    let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
-    find_routes(&project, taint, Options::default())
+    Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new())
+}
+
+pub fn look(taint: &Taint, code: &str) -> Outcome {
+    find_routes(&project(code), taint, Options::default())
 }
 
 /// `f {` is short for a function that gets `p` from a visitor.

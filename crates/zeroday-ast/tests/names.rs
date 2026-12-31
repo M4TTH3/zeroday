@@ -98,6 +98,60 @@ fn a_star_import_adds_a_possible_name() {
     assert_eq!(names, ["query or sqlx::query"]);
 }
 
+/// We know what is in the modules of the standard library.
+#[test]
+fn a_star_import_of_the_standard_library_is_exact() {
+    for (code, expected) in [
+        (
+            "use std::time::*; fn f() { Instant::now(); }",
+            "std::time::Instant::now",
+        ),
+        (
+            "use core::time::*; fn f() { Duration::from_secs(1); }",
+            "core::time::Duration::from_secs",
+        ),
+        (
+            "use std::{fs::*, net::*}; fn f() { TcpStream::connect(x); }",
+            "std::net::TcpStream::connect",
+        ),
+        ("fn f() { use std::fs::*; read(x); }", "std::fs::read"),
+        (
+            "use std::io::*; use other::*; fn f() { stdin(); }",
+            "std::io::stdin",
+        ),
+        (
+            "use a::*; mod a { pub use std::time::*; } fn f() { Instant::now(); }",
+            "std::time::Instant::now",
+        ),
+        ("use std::*; fn f() { fs::read(x); }", "std::fs::read"),
+        (
+            "extern crate std as s; use s::fs::*; fn f() { read(x); }",
+            "std::fs::read",
+        ),
+        // An own one is closer.
+        (
+            "use std::time::*; struct Instant; fn f() { Instant::now(); }",
+            "crate::Instant::now",
+        ),
+        (
+            "use std::time::*; mod a { pub struct Instant; } use a::Instant; fn f() { Instant::now(); }",
+            "crate::a::Instant::now",
+        ),
+        // It has no such thing, so it can be from anywhere.
+        (
+            "use std::time::*; fn f() { Page::now(); }",
+            "Page::now or std::time::Page::now",
+        ),
+        // The other one can be there too.
+        (
+            "#[cfg(unix)] use std::time::*; #[cfg(windows)] use lib::*; fn f() { Instant::now(); }",
+            "std::time::Instant::now or lib::Instant::now",
+        ),
+    ] {
+        assert_eq!(called_in(code)[0], expected, "{code}");
+    }
+}
+
 #[test]
 fn a_star_import_of_our_own_module_is_exact() {
     let user = "use crate::a::*; fn f() { g(); h(); }";
@@ -446,7 +500,7 @@ fn other_ways_to_name_something_are_followed() {
         ),
         (
             "use std::process::*; enum Shape { Circle } use Shape::*; fn f() { exit(1); }",
-            "exit or std::process::exit",
+            "std::process::exit",
         ),
         ("fn f() { <(Option<u8>)>::unwrap(x); }", "Option::unwrap"),
         ("mod a { fn f() { self::super::g(); } }", "crate::g"),
@@ -1701,6 +1755,40 @@ fn a_derived_default_has_a_type() {
     ] {
         let code = format!("{page} fn f() {{ Page::default(); }}");
         assert_eq!(type_in_package(&code), "unknown", "{page}");
+    }
+}
+
+#[test]
+fn a_star_import_of_the_standard_library_gives_types() {
+    for (code, expected) in [
+        (
+            "use std::time::*; fn f() { let x = Instant::now(); x; }",
+            "std::time::Instant",
+        ),
+        (
+            "use std::time::*; fn f(x: Duration) { x; }",
+            "std::time::Duration",
+        ),
+        (
+            "use std::time::*; use other::*; fn f(x: Duration) { x; }",
+            "std::time::Duration",
+        ),
+        (
+            "use std::collections::*; fn f(x: HashMap<u8, String>) { x; }",
+            "std::collections::HashMap",
+        ),
+        ("use std::collections::*; fn f(x: Vec<u8>) { x; }", "Vec"),
+        (
+            "use std::time::*; mod a { pub struct Duration; } use a::*; fn f(x: Page) { x; }",
+            "unknown",
+        ),
+        (
+            "use std::time::*; struct Duration; fn f(x: Duration) { x; }",
+            "crate::Duration",
+        ),
+    ] {
+        let project = project(&[("src/lib.rs", code)]);
+        assert_eq!(last_value(&project), expected, "{code}");
     }
 }
 

@@ -57,16 +57,37 @@ pub(super) fn is_signed(value: Code) -> bool {
     has_one_of(value, &["i32", "i64", "i128", "isize"])
 }
 
+/// Whether we know that a number is never less than zero, because of its type.
+pub(super) fn is_unsigned(value: Code) -> bool {
+    is_length(value) || has_one_of(value, &["u8", "u16", "u32", "u64", "u128", "usize"])
+}
+
 /// Whether we know that something like `count * 4` can be too large for its type, so that it
 /// starts again at zero. `is_wider` says that `count` gets a type with 64 bits first.
 pub(super) fn can_overflow(value: Code, is_wider: bool) -> bool {
-    // Nobody has that much data. A `len` of the project can be a number that somebody sent.
-    let is_length = matches!(value.name(), "capacity" | "len")
-        && value.receiver().is_some()
-        && value.sure_targets().is_empty();
-    !is_length
+    !is_length(value.without_casts())
         && (has_one_of(value, &["i64", "i128", "isize", "u64", "u128", "usize"])
             || !is_wider && has_one_of(value, &["i32", "u32"]))
+}
+
+/// Whether it is something like `names.len()`. Nobody has so much data that this gets too large.
+/// A `len` of the project can be a number that somebody sent.
+fn is_length(value: Code) -> bool {
+    value.name() == "capacity" && value.receiver().is_some() && value.sure_targets().is_empty()
+        || parts_of_length(value) > 0
+}
+
+/// How many parts at the end of `page.name.len()` have to go for the text or list with this
+/// length. 0 if it is no length.
+pub(super) fn parts_of_length(value: Code) -> usize {
+    let of = value.receiver().map(Code::name);
+    let parts = match (value.name(), of) {
+        ("len", Some(_)) => 1,
+        ("count", Some("bytes" | "chars" | "iter")) => 2,
+        _ => 0,
+    };
+    let is_own = || !value.sure_targets().is_empty();
+    if parts > 0 && is_own() { 0 } else { parts }
 }
 
 /// Whether we know that a value has one of these types.

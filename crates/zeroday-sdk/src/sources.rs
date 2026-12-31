@@ -8,7 +8,8 @@ use zeroday_ast::{FileId, Kind, Leads, NodeId, Place, Project};
 use zeroday_flow::Endpoint;
 
 use crate::allowed::{Helpers, Wanted};
-use crate::maximums::FoundMaximum;
+use crate::comparison::ChangesIn;
+use crate::maximums::FoundNumber;
 use crate::{Texts, secrets};
 
 /// Everything a scan reads.
@@ -26,10 +27,12 @@ pub struct Sources<'a> {
     always: Mutex<HashMap<String, SharedPlaces>>,
     /// The functions that go by what a check with a name says, or by whether it had an error.
     helpers: Mutex<HashMap<(String, Wanted), SharedHelpers>>,
+    /// What each function changes.
+    changes: Mutex<HashMap<Place, SharedChanges>>,
     /// The endpoints of web servers, found the first time somebody asks.
     endpoints: OnceLock<Vec<Endpoint>>,
-    /// The numbers that have a maximum, found the first time somebody asks.
-    maximums: OnceLock<Vec<FoundMaximum>>,
+    /// The numbers that have a maximum or minimum, found the first time somebody asks.
+    known_numbers: OnceLock<Vec<FoundNumber>>,
 }
 
 /// The functions and types in a file, from top to bottom.
@@ -43,15 +46,16 @@ pub(crate) struct Defined {
 type SharedLeads = Arc<OnceLock<Leads>>;
 type SharedPlaces = Arc<OnceLock<HashSet<Place>>>;
 type SharedHelpers = Arc<OnceLock<Helpers>>;
+type SharedChanges = Arc<OnceLock<ChangesIn>>;
 
-/// What is known for a name. Others can look up another name while `find` works.
+/// What is known for a name or a function. Others can look up another one while `find` works.
 fn find_once<K: Eq + Hash, T>(
     all: &Mutex<HashMap<K, Arc<OnceLock<T>>>>,
-    name: K,
+    key: K,
     find: impl FnOnce() -> T,
 ) -> Arc<OnceLock<T>> {
     let mut all = all.lock().unwrap_or_else(PoisonError::into_inner);
-    let one = Arc::clone(all.entry(name).or_default());
+    let one = Arc::clone(all.entry(key).or_default());
     drop(all);
     one.get_or_init(find);
     one
@@ -76,8 +80,9 @@ impl<'a> Sources<'a> {
             leads: Mutex::default(),
             always: Mutex::default(),
             helpers: Mutex::default(),
+            changes: Mutex::default(),
             endpoints: OnceLock::new(),
-            maximums: OnceLock::new(),
+            known_numbers: OnceLock::new(),
         }
     }
 
@@ -87,9 +92,9 @@ impl<'a> Sources<'a> {
         self.endpoints.get_or_init(find)
     }
 
-    /// Every number with a maximum. `find` looks for them the first time.
-    pub(crate) fn maximums(&self, find: impl FnOnce() -> Vec<FoundMaximum>) -> &[FoundMaximum] {
-        self.maximums.get_or_init(find)
+    /// Every number with a maximum or minimum. `find` looks for them the first time.
+    pub(crate) fn known_numbers(&self, find: impl FnOnce() -> Vec<FoundNumber>) -> &[FoundNumber] {
+        self.known_numbers.get_or_init(find)
     }
 
     /// Which functions lead to something with this name. `find` works it out the
@@ -126,6 +131,15 @@ impl<'a> Sources<'a> {
         find: impl FnOnce() -> Helpers,
     ) -> SharedHelpers {
         find_once(&self.helpers, (name.to_owned(), wanted), find)
+    }
+
+    /// Everything that a function changes. `find` works it out the first time.
+    pub(crate) fn changes_in(
+        &self,
+        function: Place,
+        find: impl FnOnce() -> ChangesIn,
+    ) -> SharedChanges {
+        find_once(&self.changes, function, find)
     }
 
     /// The functions and types in a file. Rules can ask this for one function after another.

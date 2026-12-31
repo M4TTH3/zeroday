@@ -406,13 +406,24 @@ impl Found<'_, '_> {
 /// Settings that could mean one of the project's own functions, but do not.
 pub fn hints(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     let all = rules.iter().zip(notes).flat_map(|(rule, notes)| {
-        notes.short_names.iter().map(|(setting, value)| {
-            Problem::anywhere(format!(
+        let at_a_call = notes.not_trusted.iter();
+        let at_a_call = at_a_call.map(|((setting, value), (path, line))| {
+            format!(
+                "{setting}({value:?}) in rule {} does not count in {path} line {line}, because \
+                 that can be your own method. Start with crate:: if you mean that one",
+                rule.id
+            )
+        });
+        let names = notes.short_names.iter();
+        let names = names.filter(|&name| !notes.not_trusted.contains_key(name));
+        let others = names.map(|(setting, value)| {
+            format!(
                 "{setting}({value:?}) in rule {} does not trust your own function with that \
                  name. Start with crate:: if you mean that one, or with the name of a library",
                 rule.id
-            ))
-        })
+            )
+        });
+        at_a_call.chain(others).map(Problem::anywhere)
     });
     all.collect()
 }
@@ -436,6 +447,15 @@ pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
                     "{setting}({value:?}) in rule {id} matches nothing it could check. Is it a typo?"
                 ),
             }));
+        }
+        for (setting, value, place) in &notes.no_checks {
+            let id = rule.id;
+            problems.push(Problem::anywhere(format!(
+                "{setting}({value:?}) in rule {id} also got the code at {place}, which makes \
+                 nothing safe. It can be a call, a macro, `a == b` or `a != b`. For something \
+                 like `count > 0`, use cleaned_by with the value_of each `count` that is fine, \
+                 which `count.comparisons()` can tell"
+            )));
         }
         // A setting in `unused` says why.
         if notes.covers_nothing && notes.unused.is_empty() {

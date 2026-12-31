@@ -9,12 +9,12 @@ use crate::Code;
 const MAX_PARTS: usize = 50;
 
 /// What comes after a variable. For `rows[0].count`, that is `[0]` and `.count`.
-pub(super) type Field<'a> = Vec<&'a str>;
+pub(crate) type Field<'a> = Vec<&'a str>;
 
 /// A variable, or a part of one such as `header.count`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Owner<'a> {
-    variable: &'a str,
+pub(crate) struct Owner<'a> {
+    pub variable: &'a str,
     /// Two variables can have the same name.
     pub created_by: Option<Code<'a>>,
     pub field: Field<'a>,
@@ -57,7 +57,7 @@ impl<'a> Owner<'a> {
 
 /// What is always the same number, as long as nothing changes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct Name<'a> {
+pub(crate) struct Name<'a> {
     own: Option<Owner<'a>>,
     /// What decides which one it is, such as `i` for `rows[i].count`.
     others: Vec<Owner<'a>>,
@@ -85,6 +85,32 @@ impl<'a> Name<'a> {
             own.field.extend(field);
         }
         self
+    }
+
+    /// The text or list, if this is the name of its length. `parts` is how many parts at the end
+    /// have to go for that.
+    pub fn without_length(&self, parts: usize) -> Option<Self> {
+        let mut list = self.clone();
+        let own = list.own.as_mut().filter(|_| parts > 0)?;
+        let left = own.field.len().checked_sub(parts)?;
+        own.field.truncate(left);
+        Some(list)
+    }
+
+    /// For the length of a text or list, how many parts the name of that has after its variable.
+    pub fn list_of_length(&self) -> Option<usize> {
+        let field = &self.own.as_ref()?.field;
+        match field[..] {
+            [.., ".len()"] => Some(field.len() - 1),
+            [.., ".bytes()" | ".chars()" | ".iter()", ".count()"] => Some(field.len() - 2),
+            _ => None,
+        }
+    }
+
+    /// Whether both are the same variable, or a part of it.
+    pub fn is_same_variable(&self, other: &Self) -> bool {
+        let own = |name: &Self| name.own.as_ref().map(|own| (own.variable, own.created_by));
+        own(self).is_some() && own(self) == own(other)
     }
 
     /// Everything that changes this number if it changes, and whether that is all of it. For
@@ -203,7 +229,7 @@ fn owners_in<'a>(inputs: &[Code<'a>]) -> Option<Vec<Owner<'a>>> {
 
 /// The variable at the start of some code, such as the `header` in `header.names[0]`. If there is
 /// none, this is what else it starts with.
-pub(super) fn start(code: Code) -> Code {
+pub(crate) fn start(code: Code) -> Code {
     let all = std::iter::successors(Some(code), |code| code.towards_start());
     all.last().unwrap_or(code)
 }

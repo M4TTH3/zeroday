@@ -1155,6 +1155,19 @@ fn numbers_have_types() {
             ("-0.5 * a", "f64"),
             ("let half = 0.5; half * b", "f32"),
             ("let half = 0.5; b * half", "f32"),
+            ("let sum = 0.1 + 0.2; sum", "f64"),
+            ("let sum = 1 + 0.2 * 3.0 - 1e3; sum", "f64"),
+            ("let sum = -(0.1 + 0.2); sum", "f64"),
+            ("let sum = (0.1 + 0.2) / (3.0 - 1.0); sum", "f64"),
+            ("let mut sum = 0.1 + 0.2; sum", "f64"),
+            ("let sum: f32 = 0.1 + 0.2; sum", "f32"),
+            ("let sum = 0.1 + 0.2_f32; sum", "f32"),
+            ("let sum = 0.1 + 0.2; sum * b", "f32"),
+            ("(0.1 + 0.2) * b", "f32"),
+            ("b * (0.1 + 0.2)", "f32"),
+            ("0.1 + 0.2 + b", "f32"),
+            ("n * (60 * 60)", "u64"),
+            ("60 * 60 * n", "u64"),
             ("1 + n", "u64"),
             (
                 "n + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1",
@@ -1166,6 +1179,10 @@ fn numbers_have_types() {
             ),
             // Nobody says what these are.
             ("let n = 1; n", "-"),
+            ("let n = 1 + 2; n", "-"),
+            ("let n = (1 + 2) * (3 + 4); n", "-"),
+            ("set(0.1 + 0.2)", "-"),
+            ("(0.1 + 0.2) * x", "-"),
             ("0.5 * x", "-"),
             ("1 << n", "-"),
             ("let n = 0x1f64; n", "-"),
@@ -1214,6 +1231,12 @@ fn numbers_have_types() {
     };
     for (code, expected) in [
         ("a == 0.5", "f64"),
+        // Nothing else can say more about these.
+        ("0.5 == 0.25", "f64"),
+        ("0.5 + 1.0 == b", "f32"),
+        ("let y = 0.5 + 1.0", "f64"),
+        ("let y: f32 = 1.0 + 0.5", "f32"),
+        ("1 + 2 == n", "u64"),
         ("b < 0.5", "f32"),
         ("0.5 + a", "f64"),
         ("-0.5 + b", "f32"),
@@ -1229,7 +1252,6 @@ fn numbers_have_types() {
         ("if n == n { 0.5 } else { b }", "-"),
         ("n << 2", "-"),
         ("let y = 5", "-"),
-        ("0.5 == 0.25", "-"),
     ] {
         assert_eq!(of_literal(code), expected, "{code}");
     }
@@ -1337,6 +1359,144 @@ fn reading_and_writing_have_types() {
             ("load.read()", "crate::Db"),
         ],
     );
+}
+
+/// `byteorder`, `bytes` and `tokio` read numbers from anything with bytes in it.
+#[test]
+fn a_number_that_a_library_reads_has_a_type() {
+    let error = "std::io::Error";
+    let now = |ty: &str| format!("Result<{ty}, {error}>");
+    let later = |ty: &str| format!("std::future::Future<Result<{ty}, {error}>>");
+    let own = "struct Own; impl Own { fn read_u32(&mut self) -> u8 { 1 } fn get_u32(&mut self) -> u8 { 1 }
+        fn remaining(&self) -> u8 { 1 } } struct Page(Vec<u8>); impl Read for Page {}";
+    let start = format!(
+        "use byteorder::{{ReadBytesExt, WriteBytesExt, LittleEndian}}; use std::{{fs::File, io::{{Cursor, Read}}}}; {own}
+        fn f<R: Read, E: byteorder::ByteOrder>(r: &mut R, i: impl Read, file: File, c: Cursor<Vec<u8>>, b: &[u8], o: Own, p: Page) {{"
+    );
+    let result = [
+        ("r.read_u32::<LittleEndian>()", now("u32")),
+        ("r.read_u24::<byteorder::BE>()", now("u32")),
+        ("r.read_uint::<E>(5)", now("u64")),
+        ("i.read_i16::<E>()", now("i16")),
+        ("file.read_f64::<LittleEndian>()", now("f64")),
+        ("c.read_u8()", now("u8")),
+        ("b.read_i48::<LittleEndian>()", now("i64")),
+        ("p.read_u32::<LittleEndian>()", now("u32")),
+        ("x.read_u32::<LittleEndian>()", now("u32")),
+        ("r.read_u32::<LittleEndian>()?", "u32".to_owned()),
+        ("file.write_u32::<LittleEndian>(1)", now("(tuple)")),
+        ("LittleEndian::read_u32(b)", "u32".to_owned()),
+        ("byteorder::BigEndian::read_uint(b, 3)", "u64".to_owned()),
+        ("E::read_u16(b)", "u16".to_owned()),
+        ("ReadBytesExt::read_u8(&mut file)", now("u8")),
+        ("o.read_u32()", "u8".to_owned()),
+        // The type is missing, or this can be of anybody.
+        ("r.read_u32()", "-".to_owned()),
+        ("x.read_u8()", "-".to_owned()),
+        ("r.read_name::<LittleEndian>()", "-".to_owned()),
+        ("b.get_u32()", "-".to_owned()),
+    ];
+    let checked = |start: &str, table: &[(&str, String)]| {
+        let table = table.iter().map(|(code, ty)| (*code, ty.as_str()));
+        check(start, &table.collect::<Vec<_>>());
+    };
+    checked(&start, &result);
+    let start = format!(
+        "use tokio::{{io::{{AsyncReadExt, AsyncWriteExt, AsyncRead, BufReader}}, net::TcpStream}}; {own}
+        async fn f<R: AsyncRead + Unpin>(r: &mut R, s: TcpStream, b: BufReader<TcpStream>, o: Own, p: Page) {{"
+    );
+    let result = [
+        ("s.read_u32()", later("u32")),
+        ("s.read_u32().await?", "u32".to_owned()),
+        ("s.read_u64_le().await.unwrap()", "u64".to_owned()),
+        ("r.read_i128().await?", "i128".to_owned()),
+        ("b.read_u8().await?", "u8".to_owned()),
+        ("p.read_f32().await?", "f32".to_owned()),
+        ("s.write_u16(5)", later("(tuple)")),
+        ("AsyncReadExt::read_u16(&mut s).await?", "u16".to_owned()),
+        ("o.read_u32()", "u8".to_owned()),
+        ("s.read_u24()", "-".to_owned()),
+        ("s.read_u32_be()", "-".to_owned()),
+        ("x.read_u32()", "-".to_owned()),
+    ];
+    checked(&start, &result);
+    let start = format!(
+        "use bytes::{{Buf, BufMut, Bytes, BytesMut}}; {own}
+        fn f<B: Buf>(b: B, i: &mut impl Buf, data: Bytes, all: BytesMut, list: &[u8], o: Own) {{"
+    );
+    let result = [
+        ("data.get_u32()", "u32".to_owned()),
+        ("all.get_i64_le()", "i64".to_owned()),
+        ("b.get_u16_ne()", "u16".to_owned()),
+        ("i.get_uint(3)", "u64".to_owned()),
+        ("list.get_f32()", "f32".to_owned()),
+        (
+            "data.try_get_u32()",
+            "Result<u32, bytes::TryGetError>".to_owned(),
+        ),
+        ("data.try_get_u32()?", "u32".to_owned()),
+        ("b.remaining()", "usize".to_owned()),
+        ("i.has_remaining()", "bool".to_owned()),
+        ("all.len()", "usize".to_owned()),
+        ("b.copy_to_bytes(4)", "bytes::Bytes".to_owned()),
+        ("all.split_to(4)", "bytes::BytesMut".to_owned()),
+        ("all.split_to(4).freeze()", "bytes::Bytes".to_owned()),
+        ("all.put_u32(4)", "(tuple)".to_owned()),
+        ("Buf::get_u8(&mut data)", "u8".to_owned()),
+        ("o.get_u32()", "u8".to_owned()),
+        ("o.remaining()", "u8".to_owned()),
+        ("x.get_u32()", "-".to_owned()),
+        ("x.remaining()", "-".to_owned()),
+        ("data.get_u24()", "-".to_owned()),
+    ];
+    checked(&start, &result);
+    // The trait can come in another way, and then it is still there.
+    for (code, expected) in [
+        (
+            "use byteorder::*; fn f(r: &[u8]) { r.read_u8() }",
+            "Result<u8, std::io::Error>",
+        ),
+        (
+            "use tokio::io::*; fn f(r: &[u8]) { r.read_u8() }",
+            "std::future::Future<Result<u8, std::io::Error>>",
+        ),
+        (
+            "use bytes::Buf as _; fn f(r: axum::body::Bytes) { r.get_u8() }",
+            "u8",
+        ),
+        ("fn f(r: impl bytes::Buf) { r.get_u8() }", "u8"),
+        ("fn f(r: &mut dyn bytes::Buf) { r.get_u8() }", "u8"),
+        (
+            "mod a { pub use bytes::Buf; } use a::Buf; fn f(r: &[u8]) { r.get_u8() }",
+            "u8",
+        ),
+        (
+            "mod a { pub use bytes::*; } use a::*; fn f(r: &[u8]) { r.get_u8() }",
+            "u8",
+        ),
+        // Both have this one, and the type tells them apart.
+        (
+            "use byteorder::ReadBytesExt; use tokio::io::AsyncReadExt; fn f(r: tokio::net::TcpStream) { r.read_u8() }",
+            "std::future::Future<Result<u8, std::io::Error>>",
+        ),
+        (
+            "use byteorder::ReadBytesExt; use tokio::io::AsyncReadExt; fn f(r: &[u8]) { r.read_u8() }",
+            "Result<u8, std::io::Error>",
+        ),
+        (
+            "use byteorder::ReadBytesExt; use tokio::io::AsyncReadExt; fn f(r: lib::Any) { r.read_u8() }",
+            "-",
+        ),
+        // An own trait, and one that nobody imports.
+        (
+            "trait Buf { fn get_u8(&mut self) -> char; } fn f(r: impl Buf) { r.get_u8() }",
+            "char",
+        ),
+        ("trait Buf {} fn f(r: impl Buf) { r.get_u8() }", "-"),
+        ("use bytes::Bytes; fn f(r: lib::Row) { r.get_u8() }", "-"),
+    ] {
+        assert_eq!(type_in(code), expected, "{code}");
+    }
 }
 
 #[test]

@@ -318,8 +318,29 @@ impl<'a> ProjectCx<'a> {
             let function = Code::new(self.run, place);
             (function.file().to_owned(), function.line())
         });
+        let no_checks = outcome
+            .no_checks
+            .into_iter()
+            .map(|(setting, value, places)| {
+                let first = Code::new(self.run, places[0]);
+                let place = format!("{}:{}", first.file(), first.line());
+                (setting.to_owned(), value, place)
+            });
+        let not_trusted = outcome.not_trusted.into_iter();
+        let not_trusted: Vec<_> = not_trusted
+            .map(|(setting, name, place)| {
+                let call = Code::new(self.run, place);
+                let at = (call.file().to_owned(), call.line());
+                ((setting.to_owned(), name), at)
+            })
+            .collect();
         self.run.note(|notes| {
+            for (setting, at) in not_trusted {
+                let first = notes.not_trusted.entry(setting).or_insert(at.clone());
+                *first = at.min(first.clone());
+            }
             notes.settings.extend(outcome.settings);
+            notes.no_checks.extend(no_checks);
             let unused = outcome.unused.iter();
             let owned = |(setting, value): &(&str, String)| (setting.to_string(), value.clone());
             notes.unused.extend(unused.map(owned));

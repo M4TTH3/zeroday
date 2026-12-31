@@ -6,8 +6,10 @@ use std::ops::Range;
 
 use zeroday_ast::{Gives, Kind, gives};
 
+use super::far::{End, Far};
 use super::names::{Field, Name};
-use super::smaller::smaller_names;
+use super::others::{Known, known_names};
+use super::ranges::largest;
 use super::values::{is_signed, is_value};
 use crate::Code;
 
@@ -16,59 +18,142 @@ use crate::Code;
 /// that limits nothing.
 const MAX_QUESTIONS: usize = 2000;
 
-/// A number that is not larger than something else.
+/// A number that is not larger than something else, or not smaller.
 #[derive(Clone, Debug)]
 pub(super) struct Limited<'a> {
     pub number: Code<'a>,
     /// What comes after `number`. For `header.check()?`, that can be `.count`.
     pub field: Field<'a>,
-    /// What it is not larger than. `None` if that is how much data there is.
+    /// If the number says how long something is, this is how many parts of `field` have to go
+    /// for that. In `name.len()`, it is the last one.
+    pub parts_of_length: usize,
+    /// What it was compared with. `None` if a maximum is how much data there is, or if somebody
+    /// asked for a zero without writing one.
     pub by: Option<Code<'a>>,
+    pub end: End,
     /// What makes sure of it, such as `count > MAX` or `check(count)`.
     pub check: Code<'a>,
     /// Whether nothing else decides how large it can be.
     pub is_sure: bool,
-    /// Whether it has a sign, as far as we know.
+    /// Whether it has a sign, as far as we know. Only a maximum says so.
     pub is_signed: bool,
+    /// Whether we know that it is not less than zero, without any other check.
+    pub is_positive: bool,
+    /// Whether `by` was another value before that, as in `let size = count.min(left); left = 0;`.
+    pub is_by_changed: bool,
+    /// Whether it is about the `size` in `let size = count.min(left);`. What that comes from is
+    /// known already.
+    pub is_copy: bool,
     /// What runs between the comparison and what it decides, as the `count = 9` does in
     /// `if count <= MAX && { count = 9; true }`. After a change in there, nothing is limited.
     pub between: Range<usize>,
 }
 
-/// A `number` that a check compares with something.
-pub(super) fn compared<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>) -> Limited<'a> {
+/// What a check says about a number, without what else it knows.
+fn limited<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>, end: End) -> Limited<'a> {
     Limited {
         number,
         field: Field::new(),
+        parts_of_length: 0,
         by,
+        end,
         check,
         is_sure: true,
-        is_signed: is_value(number) && is_signed(number),
+        is_signed: end.is_most() && is_value(number) && is_signed(number),
+        is_positive: false,
+        is_by_changed: false,
+        is_copy: false,
         between: 0..0,
     }
 }
 
+/// What a check says about both numbers if `low` is not larger than `high`. With `is_less`, they
+/// are not the same either.
+pub(super) fn compared<'a>(
+    check: Code<'a>,
+    low: Code<'a>,
+    high: Code<'a>,
+    is_less: bool,
+) -> [Limited<'a>; 2] {
+    let [most, least] = match is_less {
+        true => [Far::LESS, Far::MORE],
+        false => [Far::SAME; 2],
+    };
+    [
+        limited(check, low, Some(high), End::Most(most.of(largest(high)))),
+        limited(check, high, Some(low), End::Least(least.at_least(low))),
+    ]
+}
+
+/// A number that is not zero. `zero` is where somebody wrote that.
+pub(super) fn not_zero<'a>(
+    check: Code<'a>,
+    number: Code<'a>,
+    zero: Option<Code<'a>>,
+) -> Limited<'a> {
+    limited(check, number, zero, End::NotZero)
+}
+
+/// The `count` in `&data[..count]`, which stops the program if there is less data.
+pub(super) fn in_data<'a>(check: Code<'a>, count: Code<'a>) -> Limited<'a> {
+    limited(check, count, None, End::Most(Far::SAME))
+}
+
+/// What a check says about the length of a text or list.
+pub(super) fn length<'a>(
+    check: Code<'a>,
+    of: Code<'a>,
+    by: Option<Code<'a>>,
+    end: End,
+) -> Limited<'a> {
+    Limited {
+        field: vec![".len()"],
+        parts_of_length: 1,
+        ..limited(check, of, by, end)
+    }
+}
+
+/// What some code says about the number that it gives, as `count.min(MAX)` does.
+pub(super) fn given<'a>(code: Code<'a>, by: Code<'a>, end: End) -> Limited<'a> {
+    limited(code, code, Some(by), end)
+}
+
+/// The same for the length of the text or list that it gives, as for `text[..100]`.
+pub(super) fn given_length<'a>(code: Code<'a>, by: Code<'a>, end: End) -> Limited<'a> {
+    length(code, code, Some(by), end)
+}
+
 impl<'a> Limited<'a> {
-    /// The names of all numbers that this limits, and whether nothing else decides how large
-    /// they can be.
-    pub fn names(&self) -> HashMap<Name<'a>, bool> {
+    /// All numbers that we know something about because of this.
+    pub fn names(&self) -> Vec<Known<'a>> {
         let mut names = match &self.field[..] {
-            [] => smaller_names(self.number, self.by),
-            field => HashMap::from([(
-                Name::of(self.number.without_casts()).with_field(field),
-                true,
-            )]),
+            [] if !self.is_copy => known_names(self.number, self.end),
+            field => vec![Known {
+                name: self.name(),
+                // The function that checks a field said already whether it has a sign.
+                end: match field.is_empty() {
+                    true => self.end.of(self.number),
+                    false => self.end,
+                },
+                is_sure: true,
+                since: None,
+                parts_of_length: self.parts_of_length,
+            }],
         };
         names
-            .values_mut()
-            .for_each(|is_sure| *is_sure &= self.is_sure);
+            .iter_mut()
+            .for_each(|known| known.is_sure &= self.is_sure);
         names
     }
 
-    /// The `count` in `0 < count`. That is as if `count` limits the zero.
+    /// The `count` in `0 < count`.
     pub fn not_negative(&self) -> Option<Name<'a>> {
-        let by = self.by.filter(|_| self.number.is_known_number())?;
-        is_value(by).then(|| Name::of(by))
+        let is_it = match self.end {
+            End::Least(far) => far.number.is_some(),
+            End::Most(_) | End::NotZero => false,
+        };
+        let is_named = !self.field.is_empty() || is_value(self.number);
+        (is_it && is_named).then(|| self.name())
     }
 
     /// The name of the number itself.
@@ -92,13 +177,16 @@ pub(super) enum Outcome {
 }
 
 /// What the outcome of a call says about one of its inputs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Promise<'a> {
     pub outcome: Outcome,
     pub input: Code<'a>,
     /// What comes after the input in the name of the number, such as `.count`.
     pub field: Field<'a>,
+    /// See [`Limited::parts_of_length`].
+    pub parts_of_length: usize,
     pub by: By<'a>,
+    pub end: End,
     /// The check in the function.
     pub check: Code<'a>,
     pub is_sure: bool,
@@ -108,15 +196,16 @@ pub(super) struct Promise<'a> {
 impl Promise<'_> {
     /// Whether the same check says this about the same number.
     pub fn is_same(&self, other: &Self) -> bool {
-        let parts = |one: &Self| (one.input.place, one.check.place);
-        parts(self) == parts(other) && self.field == other.field
+        let parts = |one: &Self| (one.input, one.check, one.end);
+        parts(self) == parts(other) && self.field == other.field && self.by == other.by
     }
 }
 
-/// What a number in a function is not larger than.
-#[derive(Clone, Debug)]
+/// What a number in a function was compared with.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum By<'a> {
-    Data,
+    /// See [`Limited::by`].
+    Nothing,
     /// Another input, as in `check(count, MAX)`.
     Input(Code<'a>),
     Code(Code<'a>),
@@ -156,7 +245,7 @@ impl<'a> CheckHelpers<'a> {
 
     /// The numbers that are limited after some code had this outcome.
     pub fn limited_after(&self, code: Code<'a>, outcome: Outcome) -> Vec<Limited<'a>> {
-        let end = code.range().end;
+        let place = code.range().end;
         let (call, since) = match outcome {
             Outcome::Any => (code, None),
             Outcome::Good => with_same_answer(code),
@@ -182,19 +271,27 @@ impl<'a> CheckHelpers<'a> {
         let promises = promises.into_iter().flatten();
         let promises = promises.filter(|promise| promise.outcome == outcome);
         let limited = promises.filter_map(|promise| {
-            let by = match promise.by {
-                By::Data => None,
-                By::Input(input) => Some(given(input)?),
-                By::Code(code) => Some(code),
+            let (by, end) = match promise.by {
+                By::Nothing => (None, promise.end),
+                By::Input(input) => {
+                    let by = given(input)?;
+                    (Some(by), promise.end.with(by))
+                }
+                By::Code(code) => (Some(code), promise.end),
             };
             Some(Limited {
                 number: given(promise.input)?,
                 field: promise.field.clone(),
+                parts_of_length: promise.parts_of_length,
                 by,
+                end,
                 check: call,
                 is_sure: promise.is_sure,
                 is_signed: promise.is_signed,
-                between: since.unwrap_or(end)..end,
+                is_positive: false,
+                is_by_changed: false,
+                is_copy: false,
+                between: since.unwrap_or(place)..place,
             })
         });
         limited.collect()

@@ -38,16 +38,19 @@ enum Step<'a> {
     Fit(&'a str),
     /// Each of the last ones is possible.
     Any(usize),
+    /// Nobody knows the last number if this goes to a function of the project.
+    Call(Code<'a>),
 }
 
 impl<'a> Code<'a> {
     /// The number that this code stands for, if somebody wrote it down. That is 4096 for
     /// `4 * 1024`, 255 for `0xff_usize` and 65535 for `u16::MAX`. It also looks up a constant of
-    /// the project, and a variable without `mut`.
+    /// the project, and a variable without `mut`. Another type does not matter, as in
+    /// `u64::from(MAX)`.
     ///
     /// `None` for everything else, such as `count + 1`, a constant of a library, `-1` or `0.5`.
-    /// It is also `None` if a constant has another value for each system or feature.
-    /// [`Code::possible_numbers`] gives all of those.
+    /// It is also `None` if there are several, as for a constant with another value for each
+    /// system, or for `if fast { 10 } else { 60 }`. [`Code::possible_numbers`] gives all of those.
     ///
     /// ```
     /// use zeroday_sdk::{Code, ProjectCx};
@@ -70,10 +73,13 @@ impl<'a> Code<'a> {
     }
 
     /// Every number that this code can stand for, from small to large. A constant can have
-    /// several, one for each `#[cfg(..)]`. For the rest this works like [`Code::number`].
+    /// several, one for each `#[cfg(..)]`, and so can an `if` and a `match`, one for each branch.
+    /// A branch that ends with `return` or `panic!` has none. For the rest this works like
+    /// [`Code::number`].
     ///
     /// `None` stands for a value that we cannot know, and comes first. There is always at least
-    /// one, so this is `[None]` for `count + 1`.
+    /// one, so this is `[None]` for `count + 1`, and `[None, Some(60)]` for
+    /// `if fast { count } else { 60 }`.
     ///
     /// ```
     /// use zeroday_sdk::{Code, ProjectCx};
@@ -123,6 +129,15 @@ impl<'a> Code<'a> {
                 Step::Any(count) => {
                     let start = done.len().saturating_sub(count);
                     done.drain(start..).flatten().collect()
+                }
+                Step::Call(code) => {
+                    let numbers = done.pop().unwrap_or_default();
+                    let is_known = numbers.iter().any(Option::is_some);
+                    // To find out where a call goes can take long.
+                    match is_known && !code.sure_targets().is_empty() {
+                        true => vec![None],
+                        false => numbers,
+                    }
                 }
             };
             numbers.sort_unstable();
@@ -207,16 +222,56 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
             if values.is_empty() || values.iter().any(|value| value.is_in_trait()) {
                 return None;
             }
-            let any = Step::Any(values.len());
-            let values = values.into_iter().map(Step::Read);
-            std::iter::once(any).chain(values).collect()
+            any_of(values)
         }
+        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => any_of(branches(code)?),
         // `&MAX` and `MAX.into()`
-        _ => {
-            let inside = code.unwrapped();
-            vec![Step::Read(Some(inside).filter(|&inside| inside != code)?)]
-        }
+        _ => match code.unwrapped() {
+            inside if inside == code => steps_of_call(code)?,
+            inside => vec![Step::Read(inside)],
+        },
     })
+}
+
+fn any_of(codes: Vec<Code<'_>>) -> Vec<Step<'_>> {
+    let any = Step::Any(codes.len());
+    let codes = codes.into_iter().map(Step::Read);
+    std::iter::once(any).chain(codes).collect()
+}
+
+/// What each branch of an `if` or a `match` gives. `None` if one of them can give anything.
+fn branches(code: Code<'_>) -> Option<Vec<Code<'_>>> {
+    let values = code.source().tree.last_values(code.place.node);
+    if values.contains(&code.place.node) || values.len() > MAX_PARTS {
+        return None;
+    }
+    let mut values: Vec<Code> = values.into_iter().map(|value| code.at(value)).collect();
+    values.retain(|value| !value.always_leaves());
+    (!values.is_empty()).then_some(values)
+}
+
+/// The same for `u64::from(MAX)`, `MAX.pow(2)`, `cmp::min(MAX, 10)` and the like.
+fn steps_of_call(code: Code<'_>) -> Option<Vec<Step<'_>>> {
+    let args = code.args();
+    let mut steps = vec![Step::Call(code)];
+    steps.extend(match (code.kind(), code.name(), &args[..]) {
+        (&Kind::Call { callee, .. }, "from" | "try_from", &[value]) => {
+            let mut path = code.at(callee).text().rsplit("::");
+            let ty = path.nth(1).filter(|&ty| largest(ty).is_some())?;
+            vec![Step::Fit(ty), Step::Read(value)]
+        }
+        (Kind::Call { .. }, sign @ ("max" | "min"), &[left, right]) => {
+            vec![Step::Join(sign), Step::Read(right), Step::Read(left)]
+        }
+        (Kind::MethodCall { .. }, sign @ ("max" | "min" | "pow"), &[right]) => {
+            let left = code.receiver()?;
+            vec![Step::Join(sign), Step::Read(right), Step::Read(left)]
+        }
+        // It fails if the number does not fit.
+        (Kind::MethodCall { .. }, "try_into", []) => vec![Step::Read(code.receiver()?)],
+        _ => return None,
+    });
+    Some(steps)
 }
 
 /// The number if there is nothing more to look up, as for `4_096` and `u32::MAX`.
@@ -255,7 +310,8 @@ fn written_number(text: &str) -> Option<u128> {
     number.filter(|_| is_whole)
 }
 
-/// What `4 * 1024` gives. If it is too large for all types, that is the largest number.
+/// What `4 * 1024` gives, or `4.pow(5)`. If it is too large for all types, that is the largest
+/// number.
 fn join(sign: &str, left: u128, right: u128) -> Option<u128> {
     let shift = u32::try_from(right).unwrap_or(u32::MAX);
     Some(match sign {
@@ -271,6 +327,9 @@ fn join(sign: &str, left: u128, right: u128) -> Option<u128> {
         "&" => left & right,
         "|" => left | right,
         "^" => left ^ right,
+        "max" => left.max(right),
+        "min" => left.min(right),
+        "pow" => left.saturating_pow(shift),
         _ => return None,
     })
 }

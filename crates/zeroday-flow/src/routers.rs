@@ -15,7 +15,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{Kind, Literal, NodeId, Order, Place, Project, Tree, VariableId, macro_name};
+use zeroday_ast::{
+    File, Kind, Literal, NodeId, Order, Place, Project, Tree, VariableId, macro_name,
+};
 
 use crate::addresses::{self, UNKNOWN, join};
 use crate::chains::{Branch, Chains, Layer, List, Lists};
@@ -110,6 +112,8 @@ pub struct RouterWalk<'a> {
     wide: HashMap<Place, usize>,
     /// Who calls each function, without and with the callers in test code.
     callers: HashMap<(Place, bool), Rc<[Place]>>,
+    /// Every `from` of the project that gets a router of a library.
+    from_routers: Option<Vec<Place>>,
 }
 
 /// What is done with a variable.
@@ -160,6 +164,7 @@ impl<'a> RouterWalk<'a> {
             fields: HashMap::new(),
             wide: HashMap::new(),
             callers: HashMap::new(),
+            from_routers: None,
         }
     }
 
@@ -179,16 +184,24 @@ impl<'a> RouterWalk<'a> {
     }
 
     /// The same spot for only one call of the function that it is in, such as `routing::post(run)`
-    /// in a `fn post(self, path: &str, run: H)` for `app.post("/a", add)`.
-    pub fn start_for(&mut self, spot: u32, call: Place) -> u32 {
-        let spot = self.spots[spot as usize];
-        let calls = self.enter(spot, call);
-        let in_tests = self.project.file(call.file).is_test(call.node);
-        self.number(RouterSpot {
-            calls,
-            in_tests,
-            ..spot
-        })
+    /// in a `fn post(self, path: &str, run: H)` for `app.post("/a", add)`. If that call is in
+    /// another function, there can be one more for that, and so on. The last one is the closest.
+    pub fn start_for(&mut self, spot: u32, calls: &[Place]) -> u32 {
+        let mut spot = self.spots[spot as usize];
+        for &call in calls {
+            spot.calls = self.enter(spot, call);
+            spot.in_tests |= self.project.file(call.file).is_test(call.node);
+        }
+        self.number(spot)
+    }
+
+    /// Every call that surely goes to a function, and where it is only named. Those in test code
+    /// are left out.
+    pub fn calls_of(&mut self, function: Place) -> Vec<Place> {
+        let (project, all) = (self.project, self.callers_of(function, false));
+        let targets = |at: Place| project.calls().named_targets(project, at);
+        let sure = all.iter().filter(|&&at| targets(at).contains(&function));
+        sure.copied().collect()
     }
 
     /// Follows everything that was added, and gives the arrows from each spot.
@@ -638,12 +651,22 @@ impl<'a> RouterWalk<'a> {
             node: function,
             ..spot.at
         };
+        let callers = self.callers_of(function, spot.in_tests);
+        callers.iter().map(|&at| (at, 0)).collect()
+    }
+
+    fn callers_of(&mut self, function: Place, in_tests: bool) -> Rc<[Place]> {
         let project = self.project;
         let read = || {
             let calls = project.calls();
-            let is_used = |at: &&Place| spot.in_tests || !project.file(at.file).is_test(at.node);
+            let is_used = |at: &&Place| in_tests || !project.file(at.file).is_test(at.node);
             let all = calls.callers(function).iter();
-            let all = all.map(|caller| &caller.call).filter(is_used);
+            // Next to an own `get`, that is also the `get` in `#[utoipa::path(get)]`.
+            let is_code = |at: &&Place| !is_word_in_attribute(&project.file(at.file).tree, at.node);
+            let all = all
+                .map(|caller| &caller.call)
+                .filter(is_used)
+                .filter(is_code);
             let mut all: Vec<Place> = all.copied().collect();
             all.sort_unstable();
             all.dedup();
@@ -652,12 +675,8 @@ impl<'a> RouterWalk<'a> {
             let sure: Rc<[Place]> = all.iter().filter(is_sure).copied().collect();
             if sure.is_empty() { all.into() } else { sure }
         };
-        let callers = self.callers.entry((function, spot.in_tests));
-        callers
-            .or_insert_with(read)
-            .iter()
-            .map(|&at| (at, 0))
-            .collect()
+        let callers = self.callers.entry((function, in_tests));
+        Rc::clone(callers.or_insert_with(read))
     }
 
     /// The number for the calls around a function that this call enters.
@@ -887,9 +906,51 @@ impl<'a> RouterWalk<'a> {
         if functions.is_empty() {
             functions.push(added_method(self.project, call)?);
         }
+        Some(self.enter_functions(spot, call, input, &functions))
+    }
+
+    /// For `x.into()` with a router of a library, the `from` of the project that gets it.
+    fn enter_from(&mut self, spot: RouterSpot, call: Place) -> Option<Vec<Arrow>> {
+        let project = self.project;
+        let functions = self.from_routers.get_or_insert_with(|| {
+            let all = project.calls().with_last_name("from").iter();
+            all.copied()
+                .filter(|&at| gets_a_router(project, at))
+                .collect()
+        });
+        let only = functions.clone();
+        (only.len() == 1).then(|| self.enter_functions(spot, call, 0, &only))
+    }
+
+    /// The method of the project that a call goes to, if the router is in a field of what it is
+    /// called on. Then that has a type of the project, although we do not always know which one.
+    fn method_of_field(&self, spot: RouterSpot, call: Place) -> Option<Place> {
+        /// How many methods with the same name to look at.
+        const MAX: usize = 100;
+
+        let field = spot.field?;
+        let name = self.project.file(call.file).tree.kind(call.node).name()?;
+        let name = self.project.file(call.file).tree.text(name);
+        let has_it = |&&at: &&Place| {
+            let parts = parts_of_self(self.project, at).into_iter();
+            let mut parts = parts.filter_map(|name| self.fields.get(name));
+            parts.any(|&one| one == field)
+        };
+        let all = self.project.calls().with_last_name(name);
+        let mut all = all.iter().take(MAX).filter(has_it);
+        all.next().copied().filter(|_| all.next().is_none())
+    }
+
+    fn enter_functions(
+        &mut self,
+        spot: RouterSpot,
+        call: Place,
+        input: usize,
+        functions: &[Place],
+    ) -> Vec<Arrow> {
         let calls = self.enter(spot, call);
         let mut arrows = Vec::new();
-        for at in functions {
+        for &at in functions {
             let tree = &self.project.file(at.file).tree;
             let Kind::Function { params, body, .. } = tree.kind(at.node) else {
                 continue;
@@ -908,7 +969,7 @@ impl<'a> RouterWalk<'a> {
                 None => arrows.push(Arrow::to(Goal::Lost(call))),
             }
         }
-        Some(arrows)
+        arrows
     }
 
     /// The router is an input of a function, or the function itself.
@@ -992,6 +1053,15 @@ impl<'a> RouterWalk<'a> {
         let up = spot.at_node(call);
         let name = tree.kind(call).name().map_or("", |name| tree.text(name));
         if let Some(arrows) = self.enter_own(spot, up.at, 0) {
+            return arrows;
+        }
+        if let Some(function) = self.method_of_field(spot, up.at) {
+            return self.enter_functions(spot, up.at, 0, &[function]);
+        }
+        if name == "into"
+            && spot.field.is_none()
+            && let Some(arrows) = self.enter_from(spot, up.at)
+        {
             return arrows;
         }
         if library::starts_a_server(name) {
@@ -1170,6 +1240,50 @@ pub fn argument(tree: &Tree, call: NodeId, number: usize) -> Option<NodeId> {
         },
         _ => None,
     }
+}
+
+/// The names of the fields that `self` has in a method.
+fn parts_of_self(project: &Project, method: Place) -> Vec<&str> {
+    let File { tree, names, .. } = project.file(method.file);
+    let around = tree.node(method.node).parent.map(|node| tree.kind(node));
+    let Some(Kind::Impl { target, .. }) = around else {
+        return Vec::new();
+    };
+    let types = names.globals(tree.name_node(*target)).iter();
+    let types = types.flat_map(|name| project.defined(name));
+    let parts = types.flat_map(|ty| {
+        let tree = &project.file(ty.file).tree;
+        let parts = match tree.kind(ty.node) {
+            Kind::TypeDef { parts, .. } => &parts[..],
+            _ => &[],
+        };
+        parts.iter().filter_map(|&part| match *tree.kind(part) {
+            Kind::FieldDef { name, .. } => Some(tree.text(name?)),
+            _ => None,
+        })
+    });
+    parts.collect()
+}
+
+/// Whether the first input of a function is a router of a library.
+fn gets_a_router(project: &Project, function: Place) -> bool {
+    let Kind::Function { params, .. } = project.file(function.file).tree.kind(function.node) else {
+        return false;
+    };
+    let ty = params.first().and_then(|&node| {
+        let param = Place { node, ..function };
+        project.type_of(param)
+    });
+    ty.is_some_and(|ty| !project.is_own(&ty.name) && ty.name.ends_with("Router"))
+}
+
+/// Whether a name is only in something like `#[path(get)]`, and not in code that runs.
+fn is_word_in_attribute(tree: &Tree, node: NodeId) -> bool {
+    matches!(tree.kind(node), Kind::Path { .. })
+        && tree
+            .around(node)
+            .take_while(|&id| !matches!(tree.kind(id), Kind::Function { .. } | Kind::Block { .. }))
+            .any(|id| matches!(tree.kind(id), Kind::Attribute { .. }))
 }
 
 /// Whether a line such as `config.service(load);` only adds to a variable.

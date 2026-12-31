@@ -133,6 +133,10 @@ A rule does not have to go by names alone:
 | Whether a function always does something, itself or through others | `function.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
 | Where a variable can change after its `let` | `variable.variable_changes()` |
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
+| What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()` |
+| Whether two pieces of code name the same variable or field | `a.is_same_variable(b)` |
+| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(..)` |
+| Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
 | What can leave a loop or a block: `break`, `return`, `?` and macros such as `bail!` | `one_loop.ways_out()` |
@@ -146,7 +150,8 @@ A rule does not have to go by names alone:
 | Whether two pieces of code are the same value, as `from_secs(60)` and `from_secs(MINUTE)` | `a.is_same_value(b)` |
 | What a field gets, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
-| Where a number has a maximum | `cx.maximums()` |
+| Where a number has a maximum or a minimum, or is not zero | `cx.maximums()`, `cx.minimums()` |
+| Where a text or a list is not too long | `cx.limited_texts()` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
 | The package that some code is in, with its features and dependencies | `code.package()`, or `cx.packages()` for all |
 | Which types have a trait | `cx.impls_of("crate::jobs::Job")`, with `self_type()` for each |
@@ -193,8 +198,31 @@ If it cannot know something, it says so, and a rule should not count that as goo
 - `method()` can be `Any`, or `Unknown`. `only_reads()` is `false` for both.
 - `possible_layers()` has what is only sometimes there, such as a layer in an `if`, but at most 100. If a method of yours adds the route and zeroday cannot tell what else it does, the call of that method is in there too. `is_behind` does not count those.
 - `is_served()` is `false` if it does not see where the server starts. Then there can be more in front of the address, and more layers.
+- The list is sorted by the place in the files, and not by the order in which a server looks at its routes. In actix the first one that fits wins, so there a `/{name}` can hide an `/about` that comes after it. zeroday does not tell you that.
 
-It does not find a server that a macro of a library makes. A router of your own is found if a method such as `app.get("/a", load)`, with the address first, stores the function or gives it to a router of a library.
+It does not find a server that a macro of a library makes. A router of your own is found if a method such as `app.get("/a", load)`, with the address first, stores the function or gives it to a router of a library. Your own functions around a `get(load)` are followed too, as in `route("/a", read(load))` with a `fn read<H>(run: H) -> MethodRouter { get(run).layer(limit) }`, also if a `macro_rules!` makes them.
+
+### What a visitor can read
+
+The answer is what the functions of an endpoint return, and `value_of` stands for that. This finds every way of a password to a visitor:
+
+```rust
+use zeroday::sdk::{Findings, ProjectCx, Taint, field, value_of};
+
+fn check_project(cx: &ProjectCx, out: &mut Findings) {
+    let endpoints = cx.endpoints().into_iter();
+    let handlers = endpoints.flat_map(|endpoint| endpoint.handlers());
+    let shown = Taint::new()
+        .source(field("crate::User::password"))
+        .sink(value_of(handlers))
+        .through_errors();
+    for route in cx.taint(shown) {
+        out.report_route(&route, "a visitor can read this password");
+    }
+}
+```
+
+`through_errors` is for a function that returns `Err((StatusCode::BAD_GATEWAY, text))`, because a visitor reads that too. Without it, only what is in the `Ok` counts. If the error is a type of your own, look at its `into_response`: zeroday does not know if that shows the text or only writes it to a log.
 
 ## Follow data
 
@@ -216,8 +244,8 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 
 The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
-- **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The answer can also be in a variable first, as in `let ok = is_known(&x)`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model.
-- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code.
+- **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The answer can also be in a variable first, as in `let ok = is_known(&x)`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model. That takes a call, a macro, `a == b` or `a != b`. For something like `count > 0`, give `cleaned_by` the `value_of` each `count` that is fine, which `count.comparisons()` can tell.
+- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code. For how long a text is, as after `if name.len() > MAX { return; }`, there is `cx.limited_texts()`.
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
@@ -226,9 +254,11 @@ The issue then lists each step on the way. zeroday reports too much on purpose, 
 
 It still misses
 
-- data that goes through the text of an error, another server, or a function that is stored in a table
+- data that goes through another server, or a function that is stored in a table
+- data that goes through an error, as in `Err(format!("no {name}"))`. A rule can ask for it with `.through_errors()`, and then the `Ok` and the `Err` count by themselves
 - a method that could be one of more than 16, because nobody wrote down the type. `problems` in the manifest says so, and [an index](results.md#fewer-guesses-with-rust-analyzer) avoids that
 - data that a handler sends to a worker through a channel in the state of the server, as in `state.jobs.send(Job::Run { query })`
+- data that one function puts into a field and another one reads, if no code of the project calls both. That is common in a library, where `Header::read` fills `end` and `Header::size` uses it. A rule of yours can follow it with `through_fields()`, which finds more, but also more that is wrong
 - a variable that your own `macro_rules` makes, as in `keep!(name, input)`
 - sources and cleaners in your own `macro_rules`, and calls in there to your own functions that lead to a sink. Name such a macro in the rule, as in `.sink(call("crate::save!"))`. `problems` lists macros where the called function is an input
 
@@ -242,10 +272,11 @@ Name a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read, as in `log(&app)` |
-| What a function returns, or a call gives back | `value_of(code)`, with code that you find yourself. Errors do not count |
+| What a function returns, or a call gives back | `value_of(code)`, with code that you find yourself. Errors only count with `.through_errors()` |
 | Anything else, or what goes into a call | `any_of(code)`, with code that you find yourself. For the value of a call, such as `load(id)` in `load(id).len()`, use `value_of` |
 | **Only as a source** | |
 | What a visitor of a website sends | `web_request_params()` |
+| A whole number out of a file, a connection or bytes, as in `r.read_u32::<LE>()`, `data.get_u8()` and `u32::from_be_bytes(..)` | `numbers_read()`, or `numbers_read().larger_than(65_535)` if small ones do no harm |
 | An input with some type, also inside of another one such as `Option<&SignedJson>` | `input_of_type("crate::web::SignedJson")` |
 | The inputs of functions that you find yourself | `inputs_of(functions)` |
 | Everything that others can give to your library | `public_inputs()` |
@@ -271,7 +302,7 @@ fn leaks(cx: &ProjectCx) -> Taint {
 
 - **A typo finds nothing, and that looks like good news.** `problems` lists the names and code that zeroday did not find in your project, but not a typo in the name of a library or in `method`.
 - **If you call something safe that is not, it hides bugs.** The manifest lists `cleaned_by`, `trusted_check`, `safe_letters`, what `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
-- **In `cleaned_by` and `trusted_check`, use the full name of your own functions**, such as `crate::files::safe_join` or `crate::Text::clean`. A short name or `method("clean")` does not work for them. For a method, the code also has to say which type it is called on.
+- **In `cleaned_by` and `trusted_check`, use the full name of your own functions**, such as `crate::files::safe_join` or `crate::Text::clean`. A short name or `method("clean")` does not work for them. For a method, the code also has to say which type it is called on. If `method("build")` means the one of a library, but you have a `build` too, it only counts where the value surely comes from a library. `problems` names the first call where it does not.
 - **Your own method can be missed as a source or sink**, if the code does not say which type it is called on. zeroday then goes by the name, but not if the standard library has it too, such as `next`, or if more than 16 of your methods fit. `problems` lists the latter.
 - **Report every route that you get.** If there are thousands, a rule only gets the shortest ones, so one that picks some of them can miss a bug. Change the source or the sink instead.
 

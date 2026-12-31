@@ -542,6 +542,7 @@ impl<'a> Code<'a> {
 
     /// The `a` and the `b` in `a..b`, also in a pattern. One that nobody wrote is `None`, so
     /// `..200` has only an end. Gives `None` for code that is not a range.
+    /// [`Code::range_includes_end`] says whether it is `a..=b`.
     pub fn range_ends(self) -> Option<(Option<Code<'a>>, Option<Code<'a>>)> {
         let Kind::Other { name, children } = self.kind() else {
             return None;
@@ -556,6 +557,35 @@ impl<'a> Code<'a> {
             [start] => (Some(start), None),
             _ => (None, None),
         })
+    }
+
+    /// Whether the end of a range is a part of it, as in `a..=b` and `..=b`. No for `a..b`, and
+    /// for code that is not a range.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx, Kind};
+    ///
+    /// /// Every `for i in 0..=list.len()`, where the last `list[i]` is one too many.
+    /// fn one_too_many<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let ends_at_length = |range: Code| {
+    ///         let end = range.range_ends().and_then(|(_, end)| end);
+    ///         range.range_includes_end() && end.is_some_and(|end| end.name() == "len")
+    ///     };
+    ///     let mut loops = cx.find(|code| matches!(code.kind(), Kind::For { .. }));
+    ///     loops.retain(|code| matches!(*code.kind(), Kind::For { over, .. } if ends_at_length(code.at(over))));
+    ///     loops
+    /// }
+    /// ```
+    pub fn range_includes_end(self) -> bool {
+        let Some((start, Some(end))) = self.range_ends() else {
+            return false;
+        };
+        let start = start.map_or(self.span().start, |start| start.span().end);
+        let sign = self.text_of(Span {
+            start,
+            end: end.span().start,
+        });
+        sign.contains("..=") || sign.contains("...")
     }
 
     /// The type of a value, variable or field, such as `Option<my_app::User>`. `None` if we

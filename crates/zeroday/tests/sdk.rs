@@ -808,7 +808,8 @@ fn a_range_knows_its_ends() {
             for code in cx.find(|code| code.range_ends().is_some()) {
                 let (start, end) = code.range_ends().unwrap();
                 let text = |end: Option<Code>| end.map_or("-", Code::text).to_owned();
-                out.report(code, format!("{} {}", text(start), text(end)));
+                let includes = if code.range_includes_end() { "=" } else { "" };
+                out.report(code, format!("{} {includes}{}", text(start), text(end)));
             }
         };
         let findings = run(&[("src/lib.rs", code)], rule);
@@ -816,10 +817,15 @@ fn a_range_knows_its_ends() {
         messages.collect::<Vec<_>>()
     };
     let code = "fn f() { t[..200]; t[200..]; t[..=n]; t[1..*n]; t[..]; t[1]; }";
-    assert_eq!(ends(code), ["- 200", "200 -", "- n", "1 *n", "- -"]);
+    assert_eq!(ends(code), ["- 200", "200 -", "- =n", "1 *n", "- -"]);
     let patterns = "fn f() { match n { ..=3 => 1, 5..=6 => 2, 7.. => 3, 4 => 5 } }";
-    assert_eq!(ends(patterns), ["- 3", "5 6", "7 -"]);
-    assert_eq!(ends("fn f() { m!(a, t[..=3]) }"), ["- 3"]);
+    assert_eq!(ends(patterns), ["- =3", "5 =6", "7 -"]);
+    assert_eq!(ends("fn f() { m!(a, t[..=3]) }"), ["- =3"]);
+    let others = "fn f() { t[(1 ..= n)]; t[1 .. (n)]; t[(0..=1).end..5]; for i in 0..=n {} }";
+    assert_eq!(
+        ends(others),
+        ["1 =n", "1 n", "(0..=1).end 5", "0 =1", "0 =n"]
+    );
 }
 
 #[test]

@@ -154,3 +154,58 @@ fn a_rule_can_choose_a_side() {
     assert_eq!(count(right, &code("a")), 1);
     assert_eq!(count(right, &code("b")), 0);
 }
+
+/// What comes out of [`Outcome::no_checks`], as text.
+fn no_checks(rule: impl Fn(Vec<Place>) -> Taint, wanted: &str, body: &str) -> Vec<String> {
+    let tree = zeroday_rust::read(format!(
+        "struct User {{ ok: bool }} const OK: bool = true; fn is_ok(n: u32) -> bool {{ n > 1 }}
+        fn f(n: u32, user: User) {{ {body} }}"
+    ));
+    let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+    let (file, code) = project.files().next().unwrap();
+    let nodes = code.tree.nodes();
+    let places = nodes.filter(|&node| code.tree.text(code.tree.node(node).span) == wanted);
+    let places: Vec<Place> = places.map(|node| Place { file, node }).collect();
+    assert!(!places.is_empty(), "{wanted}");
+    let outcome = find_routes(&project, &rule(places), Options::default());
+    let found = outcome.no_checks.into_iter().map(|(setting, _, places)| {
+        let first = code.tree.node(places[0].node).span;
+        format!("{setting}: {}", code.tree.text(first))
+    });
+    found.collect()
+}
+
+/// Nobody knows if a yes or a no is good, and which side of it. So the rule has a mistake, and we
+/// say so.
+#[test]
+fn a_value_that_is_no_check_is_not_forgotten() {
+    for (wanted, body) in [
+        ("n > 0", "if n > 0 { go(n); }"),
+        ("n <= 0", "if n <= 0 { return; }"),
+        ("n > 0 && ok", "if n > 0 && ok { go(n); }"),
+        ("!is_ok(n)", "if !is_ok(n) { go(n); }"),
+        ("user.ok", "if user.ok { go(n); }"),
+        ("n % 2", "if n % 2 == 0 { go(n); }"),
+        ("|x| x > 1", "if list.any(|x| x > 1) { go(n); }"),
+    ] {
+        let expected = |setting: &str| [format!("{setting}: {wanted}")];
+        assert_eq!(no_checks(whole, wanted, body), expected("trusted_check"));
+        let of_part = expected("trusted_check_of_part");
+        assert_eq!(no_checks(part, wanted, body), of_part);
+    }
+    for (wanted, body) in [
+        ("n == 0", "if n == 0 { go(n); }"),
+        ("n != 0", "if n != 0 { go(n); }"),
+        ("is_ok(n)", "if is_ok(n) { go(n); }"),
+        ("n.is_ok()", "if n.is_ok() { go(n); }"),
+        ("matches!(n, 1)", "if matches!(n, 1) { go(n); }"),
+        ("is_ok", "let all = list.filter(is_ok);"),
+        (
+            "fn is_ok(n: u32) -> bool { n > 1 }",
+            "if is_ok(n) { go(n); }",
+        ),
+    ] {
+        assert!(no_checks(whole, wanted, body).is_empty(), "{wanted}");
+        assert!(no_checks(part, wanted, body).is_empty(), "{wanted}");
+    }
+}

@@ -1090,8 +1090,15 @@ fn a_call_is_written_in_a_library() {
             "fn f(p: P) { std::fs::File::open(p); }",
             "std::fs::File::open(p)",
         ),
-        // This could be from somewhere else.
-        ("use std::fs::*; fn f(p: P) { read(p); }", ""),
+        ("use std::fs::*; fn f(p: P) { read(p); }", "read(p)"),
+        // If both had a `read`, this would not compile.
+        (
+            "use std::fs::*; use other::*; fn f(p: P) { read(p); }",
+            "read(p)",
+        ),
+        // `std` has no such function, so this is from somewhere else.
+        ("use std::fs::*; use other::*; fn f(p: P) { load(p); }", ""),
+        ("use std::fs::*; fn read() {} fn f(p: P) { read(p); }", ""),
         ("fn f(p: P) { std::fs::log!(p); }", "std::fs::log!(p)"),
         ("mod fs { pub fn read() {} } fn f() { fs::read(); }", ""),
         (

@@ -312,8 +312,60 @@ pub fn function(name: &str) -> Option<Effect> {
         | "parse" => Effect::Passes,
         // `Some(x)`, `Json(x)` or your own `Query(x)`.
         _ if name.starts_with(char::is_uppercase) => Effect::Passes,
+        _ if is_arithmetic(name) || gives_a_number(name) => Effect::Passes,
         _ => return None,
     })
+}
+
+/// Whether a method makes a number out of one or two others, as `a.checked_add(b)` does. Like
+/// `a + b`, that has something of both.
+fn is_arithmetic(method: &str) -> bool {
+    let ways = [
+        "checked_",
+        "overflowing_",
+        "saturating_",
+        "strict_",
+        "unchecked_",
+        "wrapping_",
+    ];
+    if let Some(sign) = ways.iter().find_map(|way| method.strip_prefix(way)) {
+        let first = sign.split('_').next().unwrap_or_default();
+        return matches!(
+            first,
+            "abs" | "add" | "div" | "mul" | "neg" | "pow" | "rem" | "shl" | "shr" | "sub"
+        ) || is_arithmetic(sign);
+    }
+    matches!(
+        method,
+        "abs"
+            | "abs_diff"
+            | "ceil"
+            | "div_ceil"
+            | "div_euclid"
+            | "floor"
+            | "from_be_bytes"
+            | "from_le_bytes"
+            | "from_ne_bytes"
+            | "isqrt"
+            | "midpoint"
+            | "mul_add"
+            | "next_multiple_of"
+            | "next_power_of_two"
+            | "pow"
+            | "powf"
+            | "powi"
+            | "rem_euclid"
+            | "round"
+            | "sqrt"
+            | "swap_bytes"
+            | "to_be"
+            | "to_be_bytes"
+            | "to_le"
+            | "to_le_bytes"
+            | "to_ne_bytes"
+            | "trunc"
+            | "unsigned_abs"
+    )
 }
 
 /// Whether a function only sets up what is done with each request, by its full name.
@@ -355,9 +407,12 @@ pub fn leads_to_state(ty: Option<&str>, method: &str) -> bool {
     method == "rocket" || matches!(method, "obtain" | "obtain_mut") && is_depot()
 }
 
-/// Whether a method gives a number, by its name, as `value.as_u64()` does for JSON.
+/// Whether a method gives a number, by its name, as `value.as_u64()` does for JSON, and
+/// `count.to_usize()` with `num_traits`.
 pub fn gives_a_number(method: &str) -> bool {
-    let ty = method.strip_prefix("as_");
+    let ty = ["as_", "to_"]
+        .iter()
+        .find_map(|way| method.strip_prefix(way));
     ty.is_some_and(|ty| cannot_hold_text(ty) && ty.starts_with(|c: char| c.is_ascii_lowercase()))
 }
 
@@ -1042,6 +1097,50 @@ pub fn gives_the_error(method: &str) -> bool {
         method,
         "inspect_err" | "map_err" | "map_or_else" | "or_else" | "unwrap_or_else"
     )
+}
+
+/// What a method does with the data and the error of a `Result`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OfResult {
+    /// It only gives the data, as `unwrap` does.
+    Data,
+    /// It only gives the error, as `unwrap_err` does.
+    Error,
+    /// A function gets the data, and the error stays, as in `and_then`.
+    WithData,
+    /// A function makes something else out of the error, as in `unwrap_or_else`.
+    InsteadOfError,
+    /// A function makes another error out of it, as in `map_err`.
+    OtherError,
+    /// A function only looks at the error, as in `inspect_err`.
+    SeesError,
+    /// One function gets the error, and the other one the data, as in `map_or_else`.
+    Both,
+    /// The argument is the error, or a part of it, as in `ok_or` and `context`.
+    AddsError,
+}
+
+/// See [`OfResult`]. `None` for all methods that do not tell the two apart.
+pub fn of_result(method: &str) -> Option<OfResult> {
+    Some(match method {
+        "expect" | "flatten_ok" | "is_ok_and" | "map_or" | "ok" | "unwrap" | "unwrap_or"
+        | "unwrap_or_default" | "unwrap_unchecked" => OfResult::Data,
+        "err" | "expect_err" | "unwrap_err" => OfResult::Error,
+        "and_then" | "map" | "map_ok" => OfResult::WithData,
+        "or_else" | "unwrap_or_else" => OfResult::InsteadOfError,
+        "map_err" => OfResult::OtherError,
+        "inspect_err" => OfResult::SeesError,
+        "map_or_else" => OfResult::Both,
+        "context" | "ok_or" | "ok_or_else" | "with_context" | "wrap_err" | "wrap_err_with" => {
+            OfResult::AddsError
+        }
+        _ => return None,
+    })
+}
+
+/// Whether a macro makes an error out of a text, or returns with one.
+pub fn makes_an_error(name: &str) -> bool {
+    matches!(name, "anyhow" | "bail" | "ensure" | "eyre" | "format_err")
 }
 
 /// The arguments of a method that end up in the value or list, if one of them only says how
@@ -3291,7 +3390,9 @@ pub fn takes_a_handler(function: &str) -> bool {
             | "put"
             | "trace"
     );
-    is_method && matches!(module, "actix_web::web" | "axum::routing")
+    // In a `macro_rules`, as in `axum::routing::$verb(load)`.
+    let is_verb = is_method || name.starts_with('$');
+    is_verb && matches!(module, "actix_web::web" | "axum::routing")
 }
 
 /// `None` if the type is only for servers. `body` is the `T` of a `Request<T>`.
@@ -3542,7 +3643,10 @@ pub fn router_part(function: &str) -> RouterPart {
         )
         | ("rocket", "build" | "custom" | "ignite")
         | ("web" | "utoipa_actix_web", "resource" | "scope") => RouterPart::Router,
-        (_, name) if is_routing && router_method(name).is_some() => RouterPart::Methods,
+        // A `macro_rules` can get the name, as in `axum::routing::$verb(load)`.
+        (_, name) if is_routing && (router_method(name).is_some() || name.starts_with('$')) => {
+            RouterPart::Methods
+        }
         _ => RouterPart::Other,
     }
 }
@@ -3842,14 +3946,16 @@ pub fn is_an_address(ty: &str) -> bool {
 }
 
 /// Whether a type cannot hold any text, such as a number. With `is_about_urls`, the
-/// address of a computer is not harmless.
-pub fn is_harmless(project: &Project, ty: &Type, is_about_urls: bool) -> bool {
+/// address of a computer is not harmless. With `with_errors`, the error in a `Result` counts
+/// like all other data.
+pub fn is_harmless(project: &Project, ty: &Type, is_about_urls: bool, with_errors: bool) -> bool {
     /// How many types to look at. Some contain themselves.
     const MAX_TYPES: usize = 100;
 
     let look = Look {
         project,
         is_about_urls,
+        with_errors,
         left: Cell::new(MAX_TYPES),
     };
     look.holds_no_text(ty, false)
@@ -3859,6 +3965,7 @@ pub fn is_harmless(project: &Project, ty: &Type, is_about_urls: bool) -> bool {
 struct Look<'a> {
     project: &'a Project,
     is_about_urls: bool,
+    with_errors: bool,
     /// How many more types to look at.
     left: Cell<usize>,
 }
@@ -3884,13 +3991,19 @@ impl Look<'_> {
             let has_text = |ty: &Type| {
                 matches!(ty.name.as_str(), "str" | UNKNOWN_ERROR) || ty.name.ends_with("String")
             };
+            // The one of `anyhow::Result<u8>` can be any text.
+            let has_harmless_error = || match ty.args.get(1) {
+                Some(error) => is_harmless(error),
+                None => ty.name.starts_with("std::"),
+            };
             return cannot_hold_text(&ty.name) && !(is_in_list && is_letter(last))
                 || is_a_connection(&ty.name)
                     // A pool can also lend out a type of yours, which its manager makes.
                     && !ty.args.iter().any(|arg| self.project.is_own(&arg.name))
                 || HOLDERS.contains(&last)
                     && ty.args.first().is_some_and(is_harmless)
-                    && !ty.args.get(1).is_some_and(has_text);
+                    && !ty.args.get(1).is_some_and(has_text)
+                    && (!self.with_errors || last != "Result" || has_harmless_error());
         }
         // Such as `struct UserId(Uuid)`, or an enum that only has numbers.
         let [place] = self.project.defined(&ty.name)[..] else {

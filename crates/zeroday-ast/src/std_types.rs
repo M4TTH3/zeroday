@@ -546,14 +546,46 @@ pub fn operator(tree: &Tree, node: NodeId) -> Option<(&'static str, NodeId, Opti
     }
 }
 
-/// Whether this is a number that does not say its type, as `1` and `0.5` do not.
+/// Whether this is a number that does not say its type, such as `1`, `-0.5` or `60 * 60`.
 pub fn is_plain_number(tree: &Tree, node: NodeId) -> bool {
-    let node = match *tree.kind(node) {
-        Kind::Unary { op, value } if tree.text(op) == "-" => value,
-        _ => node,
-    };
-    matches!(tree.kind(node), Kind::Literal(Literal::Number))
-        && type_of_number(tree.text(tree.node(node).span)).is_none()
+    plain_number(tree, node).is_some()
+}
+
+/// The same for a number that has to be an `f32` or `f64`, such as `0.5` or `2 * 1e3`.
+pub fn is_plain_fraction(tree: &Tree, node: NodeId) -> bool {
+    plain_number(tree, node) == Some(true)
+}
+
+/// Whether a plain number has to be an `f32` or `f64`. `None` if it is something else.
+fn plain_number(tree: &Tree, node: NodeId) -> Option<bool> {
+    /// Nobody writes a number with more parts.
+    const MAX_PARTS: usize = 50;
+
+    let mut has_fraction = false;
+    let mut todo = vec![node];
+    for _ in 0..MAX_PARTS {
+        let Some(node) = todo.pop() else {
+            return Some(has_fraction);
+        };
+        match *tree.kind(node) {
+            Kind::Unary { op, value } if tree.text(op) == "-" => todo.push(value),
+            Kind::Binary { op, left, right }
+                if binary_operator(tree.text(op)).is_some()
+                    && !matches!(tree.text(op), "<<" | ">>") =>
+            {
+                todo.extend([left, right]);
+            }
+            Kind::Literal(Literal::Number) => {
+                let text = tree.text(tree.node(node).span);
+                if type_of_number(text).is_some() {
+                    return None;
+                }
+                has_fraction |= is_fraction(text);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The type that a number says itself, such as the `u8` in `1_u8`.
