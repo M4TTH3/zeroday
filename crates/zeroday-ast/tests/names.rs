@@ -272,8 +272,9 @@ fn a_star_import_of_something_in_a_macro_is_exact() {
             let of_others = |name: &&str| !name.starts_with("sqlx::");
             let own: Vec<&str> = names.split(" or ").filter(of_others).collect();
             assert_eq!(own.join(" or "), expected, "{user}");
-            // Somebody else can have everything too.
-            assert_eq!(names.contains("sqlx::"), !more.is_empty(), "{names}");
+            // Somebody else can have everything too, but not a module that is surely there.
+            let can_be_other = !more.is_empty() && code != "db::run()";
+            assert_eq!(names.contains("sqlx::"), can_be_other, "{names}");
         }
     }
 }
@@ -350,6 +351,51 @@ fn all_versions_of_an_import_count() {
         ];
         assert_eq!(called(&files), ["crate::a::b::run"], "{lib}");
     }
+}
+
+/// The compiler takes no name that two `*` of a module have.
+#[test]
+fn a_star_of_the_project_goes_before_one_of_a_library() {
+    let modules = "mod a { pub fn run() {} } mod b { pub fn run() {} }";
+    for (code, expected) in [
+        ("use a::*; use x::*; fn f() { run(1); }", "crate::a::run"),
+        ("use x::*; use a::*; fn f() { run(1); }", "crate::a::run"),
+        (
+            "use x::*; use y::*; use a::*; fn f() { run(1); }",
+            "crate::a::run",
+        ),
+        ("use x::*; use a::*; fn f() { page(1); }", "page or x::page"),
+        (
+            "use x::*; #[cfg(unix)] use a::*; fn f() { run(1); }",
+            "x::run or crate::a::run",
+        ),
+        // This one is closer.
+        (
+            "use a::*; fn f() { use x::*; run(1); }",
+            "crate::a::run or x::run",
+        ),
+        (
+            "fn f() { use x::*; use a::*; run(1); }",
+            "crate::a::run or x::run",
+        ),
+    ] {
+        let code = format!("{modules} {code}");
+        assert_eq!(called_in(&code)[0], expected, "{code}");
+    }
+}
+
+/// Nobody has a function with such a name. `nom` has a type `Err`.
+#[test]
+fn a_star_gives_no_other_ok_or_err() {
+    let code = "use nom::*; fn f() { Err(1); Ok(1); Some(1); Err::Error(1); Other(1); }";
+    let expected = [
+        "Err",
+        "Ok",
+        "Some",
+        "Err::Error or nom::Err::Error",
+        "Other or nom::Other",
+    ];
+    assert_eq!(called_in(code), expected);
 }
 
 /// Code that is never compiled must not hide the real function.

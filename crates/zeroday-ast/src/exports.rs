@@ -14,6 +14,7 @@ use crate::names::{
     UNSURE, join,
 };
 use crate::std_names::{self, AfterStar};
+use crate::std_types;
 use crate::{Kind, NodeId, Tree};
 
 /// A file as one of the modules it can be.
@@ -125,7 +126,7 @@ fn outside_stars(names: &[String], from: &str, modules: &Modules) -> Vec<String>
                 true => star.access.inside != Has::No,
                 false => star.access.outside != Has::No,
             };
-            let name = star.name.trim_start_matches(UNSURE);
+            let name = plain(&star.name);
             if !is_visible || seen.len() == MAX_MODULES || !seen.insert(name) {
                 continue;
             }
@@ -277,6 +278,7 @@ impl Search<'_> {
         self.steps = 0;
         let mut found = Found::default();
         let mut origin = Origin::default();
+        let mut is_from_own_star = false;
         for name in names {
             let is_known = found.maybe.iter().any(|maybe| !maybe.is_guess);
             if is_known && space != Space::Macro && has_to_come_from_a_star(name, names) {
@@ -286,6 +288,8 @@ impl Search<'_> {
             if !one.sure.is_empty() || one.maybe.iter().any(|maybe| !maybe.is_guess) {
                 origin.written.push(as_written(name));
             }
+            is_from_own_star |=
+                name.contains(STAR) && one.sure.iter().any(|name| self.is_own(name));
             let is_settled = !one.sure.is_empty() || is_named(name) && !one.is_empty();
             found.add(one);
             if is_settled {
@@ -298,6 +302,13 @@ impl Search<'_> {
             found
                 .maybe
                 .retain(|maybe| !maybe.is_guess || !is_std(&maybe.name));
+        }
+        if is_from_own_star {
+            // The compiler takes no name that two `*` of a module have.
+            let others = self.guesses_of(names, space, from);
+            found
+                .maybe
+                .retain(|maybe| !maybe.is_guess || !others.contains(&maybe.name));
         }
         let mut all = found.all();
         if all.is_empty() {
@@ -329,6 +340,30 @@ impl Search<'_> {
         }
     }
 
+    /// Whether something is in a module of the project.
+    fn is_own(&self, name: &str) -> bool {
+        split_at_module(name, self.modules).is_some()
+    }
+
+    /// What a name could be because of a `use a::*` of another package. This is only about those of
+    /// the module `from` itself, since one in a function goes before them.
+    fn guesses_of(&mut self, names: &[String], space: Space, from: &str) -> HashSet<String> {
+        let modules = self.modules;
+        let stars = modules.get(from).into_iter().flat_map(|own| &own.stars);
+        let stars: HashSet<&str> = stars.map(|star| plain(&star.name)).collect();
+        let mut found = HashSet::new();
+        for name in names {
+            if let Some((star, rest)) = plain(name).split_once(STAR)
+                && stars.contains(star)
+            {
+                let maybe = self.through_star(star, rest, space, from).maybe;
+                let guesses = maybe.into_iter().filter(|maybe| maybe.is_guess);
+                found.extend(guesses.map(|maybe| maybe.name));
+            }
+        }
+        found
+    }
+
     /// Follows one name after the other, until one is sure.
     fn names(&mut self, names: &[String], space: Space, from: &str) -> Found {
         let mut found = Found::default();
@@ -337,7 +372,7 @@ impl Search<'_> {
                 true => Has::Maybe,
                 false => Has::Yes,
             };
-            let name = name.trim_start_matches(UNSURE);
+            let name = plain(name);
             let one = match name.split_once(STAR) {
                 Some((star, rest)) => self.through_star(star, rest, space, from),
                 None => self.name(name, space, from, false),
@@ -465,7 +500,7 @@ impl Search<'_> {
             true => Has::Maybe,
             false => Has::Yes,
         };
-        let name = name.trim_start_matches(UNSURE);
+        let name = plain(name);
         let found = match name.split_once(STAR) {
             Some((star, rest)) => self.through_star(star, rest, space, from),
             None => Found::default(),
@@ -518,6 +553,8 @@ impl Search<'_> {
             let after = match space {
                 // After `use std::fmt::*`, a `write!` is still the usual macro.
                 Space::Macro => AfterStar::Unclear,
+                // No library has a function `Some` that does something else.
+                Space::Value if std_types::is_case(rest) => AfterStar::Other,
                 _ => std_names::after_star(&module, rest),
             };
             match after {
@@ -533,9 +570,14 @@ impl Search<'_> {
     }
 }
 
-/// A name without its marks, and how long the part before the `*` is.
+/// A name without its marks. It can still have a `*`.
+fn plain(name: &str) -> &str {
+    name.trim_start_matches(UNSURE)
+}
+
+/// A name without its marks and stars, and how long the part before the `*` is.
 fn as_written(name: &str) -> (String, Option<usize>) {
-    let name = name.trim_start_matches(UNSURE);
+    let name = plain(name);
     (name.replace(STAR, "::"), name.find(STAR))
 }
 

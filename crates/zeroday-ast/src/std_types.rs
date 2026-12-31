@@ -285,9 +285,14 @@ pub fn around_a_given_type(method: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether this is one of an `Option` or a `Result`.
+pub fn is_case(name: &str) -> bool {
+    CASES.contains(&name)
+}
+
 /// Whether this makes an `Option` or a `Result` out of a value.
 pub fn is_a_case(name: &str) -> bool {
-    CASES.contains(&name) && name != "None"
+    is_case(name) && name != "None"
 }
 
 /// What `Some(value)` and such give, by the type of the value.

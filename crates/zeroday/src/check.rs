@@ -37,6 +37,9 @@ impl Check {
     ///
     /// The package is called `my_app`, so a function `f` in `src/db.rs` has the
     /// full name `my_app::db::f`. Add a `Cargo.toml` to change that.
+    ///
+    /// Code with a `use lib::*` needs a `Cargo.toml` with its dependencies. Else nobody knows if the
+    /// `bytes` in `use bytes::Bytes` is a package, or a module of `lib`.
     pub fn file(mut self, path: &str, text: &str) -> Self {
         self.files.add(path, text);
         self
