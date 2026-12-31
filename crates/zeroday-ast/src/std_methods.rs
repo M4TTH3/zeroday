@@ -363,7 +363,7 @@ pub fn can_change_by_name(method: &str) -> bool {
 
 /// Whether this is something like the `get_u8` and `get_i32_le` of `bytes`, which go on to the next
 /// number.
-fn takes_a_number(method: &str) -> bool {
+pub fn takes_a_number(method: &str) -> bool {
     let ty = method
         .strip_prefix("get_")
         .and_then(|rest| rest.split('_').next());

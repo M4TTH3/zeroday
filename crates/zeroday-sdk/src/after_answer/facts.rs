@@ -2,12 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{After, Answer, ExitKind, Gives, Known, NodeId, gives, only_looks};
+use zeroday_ast::{
+    After, Answer, ExitKind, Gives, Known, NodeId, Waits, ends, gives, only_looks, waits,
+};
 
 use super::case::{Case, Inside};
-use super::helper::Made;
+use super::helper::{Made, without_a_look};
 use super::patterns::{asked_by, case_of, case_without, fits, options};
 use super::unknown::{Questions, Unknown, closure_around};
+use crate::error_end::{How, Run, Spot};
 use crate::{Code, Kind, Literal};
 
 /// So that strange code does not take forever. After that, more ways are possible.
@@ -19,6 +22,9 @@ const MAX_BEFORE: usize = 100;
 
 /// How many functions of the project we look into for one answer.
 const MAX_HELPERS: usize = 20;
+
+/// How much of a value we look at to find out whether it depends on something.
+const MAX_PARTS: usize = 50;
 
 /// What a call gives if one of its inputs is this. `None` if nobody knows.
 pub(super) type Helper = for<'a> fn(Code<'a>, Code<'a>, Case<'a>) -> Option<Made<'a>>;
@@ -208,8 +214,9 @@ impl<'a> Facts<'a> {
         if fact.is_from_check && case.is_known() {
             let is_used = matches!(code.kind(), Kind::Path { .. });
             let closure = closure_around(code, self.check).filter(|_| is_used);
-            let kept = kept_in(code).into_iter().chain(closure);
-            self.unknown.extend(kept.map(Unknown::from));
+            let closure = closure.map(Unknown::from);
+            self.unknown
+                .extend(kept_in(code).into_iter().chain(closure));
         }
         // If somebody asks for a pattern, this is about whether it fits.
         if is_pattern(code) && code != self.check {
@@ -251,14 +258,15 @@ impl<'a> Facts<'a> {
             Kind::While { condition, .. } if is_it(condition) => self.asked.for_bool(inside),
             Kind::If { condition, .. } if is_it(condition) => {
                 self.asked.for_bool(inside);
-                todo.extend(self.of_branches(parent));
+                todo.extend(self.by_branches(&fact, parent));
             }
-            Kind::If { .. } => todo.extend(self.of_branches(parent)),
+            Kind::If { .. } => todo.extend(self.by_branches(&fact, parent)),
             Kind::Arm { guard, .. } => {
                 if guard.is_some_and(is_it) {
                     self.asked.for_bool(inside);
                 }
-                todo.extend(parent.parent().and_then(|code| self.of_branches(code)));
+                let around = parent.parent();
+                todo.extend(around.and_then(|code| self.by_branches(&fact, code)));
             }
             Kind::Block {
                 label: None, value, ..
@@ -277,6 +285,7 @@ impl<'a> Facts<'a> {
             | Kind::LetCondition { .. }
             | Kind::Match { .. } => todo.extend(self.by_patterns(&fact)),
             _ if parent.unwrapped_once() == Some(code) => todo.push(same),
+            _ if is_same_future(code, parent) => todo.push(same),
             Kind::Call { .. } | Kind::MethodCall { .. } => {
                 todo.extend(self.by_function(&fact, parent));
             }
@@ -292,19 +301,13 @@ impl<'a> Facts<'a> {
         }
         let is_left = self.helpers_left > 0;
         self.helpers_left = self.helpers_left.saturating_sub(1);
-        match is_left.then(|| (self.helper)(call, code, case)).flatten() {
+        let helper = match is_left {
+            true => self.helper,
+            false => without_a_look,
+        };
+        match helper(call, code, case) {
             Some(Made::Is(case)) => return Some(Fact::about(call, case)),
-            Some(Made::Panics) => match Runs::of(call) {
-                Runs::At(code) => {
-                    self.panics.insert(code.place.node);
-                }
-                // The error of a task can say that it did panic.
-                Runs::Elsewhere => self.note_unknown(fact, call, true),
-                Runs::Maybe => {
-                    self.is_unsure |= fact.is_from_check;
-                    self.note_unknown(fact, call, true);
-                }
-            },
+            Some(Made::Panics) => self.panics_in(fact, call),
             Some(Made::Unsure) => {
                 self.can_stop |= fact.is_from_check;
                 self.note_unknown(fact, call, true);
@@ -314,28 +317,52 @@ impl<'a> Facts<'a> {
             None => {
                 let is_input = matches!(call.kind(), Kind::MethodCall { .. });
                 let is_input = is_input && call.receiver() != Some(code);
-                self.note_unknown(fact, call, !is_input || case.is_good().is_some());
-                self.can_stop |= fact.is_from_check && call.can_panic();
-                let stored = call.stores_in();
-                let stored = stored
-                    .filter(|_| is_input && fact.is_from_check)
-                    .into_iter();
-                let uses = stored.flat_map(Code::uses_of_place);
-                self.unknown.extend(uses.map(Unknown::from));
+                let has_error = !is_input || case.is_good().is_some();
+                self.note_unknown(fact, call, has_error);
+                let kept = call.can_keep(code).into_iter();
+                // The `?` in `save(&mut db, is_valid); db.close()?` is about the database too.
+                let has_error = case.is_good().is_some();
+                let kept = kept.map(|code| Unknown::in_place(code, has_error));
+                self.unknown.extend(kept.filter(|_| fact.is_from_check));
             }
         }
         None
     }
 
+    /// A call panics because of the answer. If it gives a future, that is where somebody waits for it.
+    fn panics_in(&mut self, fact: &Fact<'a>, call: Code<'a>) {
+        let end = call.error_end(false);
+        let is_here = |run: &Run| run.how == How::Here;
+        let spots = end.runs.iter().filter(|run| is_here(run));
+        let spots: Vec<Option<Spot>> = spots.map(|run| run.at).collect();
+        let is_sure = |spot: &Option<Spot<'a>>| spot.is_some_and(|spot| spot.is_behind(&[call]));
+        if !end.is_lost
+            && !spots.is_empty()
+            && end.runs.len() == spots.len()
+            && spots.iter().all(is_sure)
+        {
+            let nodes = spots.into_iter().flatten().map(|spot| spot.code.place.node);
+            self.panics.extend(nodes);
+            return;
+        }
+        // The error of a task can say that it did panic.
+        self.note_unknown(fact, call, true);
+        let is_elsewhere = end.runs.iter().all(|run| run.how == How::Elsewhere);
+        self.is_unsure |= fact.is_from_check && (end.is_lost || !is_elsewhere);
+    }
+
     fn note_unknown(&mut self, fact: &Fact<'a>, code: Code<'a>, has_error: bool) {
         if fact.is_from_check {
-            self.unknown.push(Unknown { code, has_error });
+            self.unknown.push(Unknown {
+                has_error,
+                ..Unknown::from(code)
+            });
         }
     }
 
     /// What a macro gives that gets the answer.
     fn by_macro(&mut self, fact: &Fact<'a>, call: Code<'a>) -> Vec<Fact<'a>> {
-        let &Fact { code, case, .. } = fact;
+        let case = fact.case;
         let name = call.library_macro();
         match name {
             Some("dbg") => {
@@ -344,7 +371,7 @@ impl<'a> Facts<'a> {
                     ..*fact
                 }];
             }
-            Some("join") if patterns_for(code).is_some() => return self.by_patterns(fact),
+            Some("join") => return self.by_patterns(fact),
             Some("try_join") if case.is_good() == Some(false) => {
                 return vec![Fact::about(call, Case::ERR)];
             }
@@ -355,15 +382,16 @@ impl<'a> Facts<'a> {
         }
         match name {
             // These ask for it themselves.
-            Some(name) if name.contains("assert") || name == "ensure" => {}
-            Some("join" | "ready" | "vec") => self.note_unknown(fact, call, true),
+            _ if ends(call.project(), call.place).is_some() => {}
+            Some("ready" | "smallvec" | "vec") => self.note_unknown(fact, call, true),
             Some("try_join" | "write" | "writeln") => self.note_unknown(fact, call, false),
             Some(name) if only_looks(name) || name.ends_with("_span") => {
                 self.note_unknown(fact, call, false);
             }
             // It can have a `return` in it. For one of the project, we know that.
             _ => {
-                let can_leave = name.is_some() || !call.ways_out().is_empty();
+                let is_own = !call.project().macros(call.name()).is_empty();
+                let can_leave = !is_own || !call.ways_out().is_empty();
                 self.is_unsure |= fact.is_from_check && can_leave;
                 self.note_unknown(fact, call, true);
             }
@@ -403,6 +431,20 @@ impl<'a> Facts<'a> {
         if is_lost && has_more(fact.case) && call.name() != "and" {
             self.note_unknown(fact, call, made.is_none());
         }
+        // `found.map_or(Role::Guest, |user| user.role)`
+        let is_other = matches!(
+            call.name(),
+            "map_or" | "map_or_else" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else"
+        );
+        let is_unknown = made.as_ref().is_none_or(|made| !made.case.is_known());
+        if is_other && is_unknown && fact.case.is_good() == Some(false) {
+            let is_other = |other: Code<'a>| {
+                is_fixed(other.body().unwrap_or(other)) && !can_leave_early(other)
+            };
+            if call.arg(0).is_none_or(is_other) {
+                self.note_unknown(fact, call, false);
+            }
+        }
         made
     }
 
@@ -412,9 +454,15 @@ impl<'a> Facts<'a> {
             code, case, inside, ..
         } = fact;
         let name = call.name();
-        // Its `map` and `then` get what it gives later.
-        let is_future = || code.type_of().is_some_and(|ty| ty.awaited().is_some());
-        if gives(name) != Some(Gives::Around) && is_future() {
+        if is_same_future(code, call) {
+            return Some(Fact {
+                code: call,
+                ..*fact
+            });
+        }
+        // The closures in its `map` and `then` get what it gives later.
+        if is_future(code) {
+            self.note_unknown(fact, call, true);
             return None;
         }
         let is_good = case.is_good();
@@ -524,9 +572,39 @@ impl<'a> Facts<'a> {
 
     /// What an `if` or a `match` gives, if we know which branch runs. For the `match` in
     /// `matches!(x, Some(_))`, that is whether it fits.
-    fn of_branches(&self, code: Code<'a>) -> Option<Fact<'a>> {
+    fn by_branches(&mut self, fact: &Fact<'a>, code: Code<'a>) -> Option<Fact<'a>> {
+        if let Kind::Match { on, ref arms } = *code.kind() {
+            let is_test = |around: &Code| {
+                matches!(around.kind(), Kind::Macro { .. }) && around.name().ends_with("matches")
+            };
+            if let Some(test) = code.parent().filter(is_test) {
+                let is = self.runs(code.at(on), code.at(*arms.first()?))?;
+                return Some(Fact::about(test, Case::is(is)));
+            }
+        }
+        let branch = self.branch_of(code);
+        let case = branch.map_or(Case::UNKNOWN, |branch| self.value_of(branch));
+        if case.good > 0 || !matches!(case.inside, Inside::Unknown) {
+            return Some(Fact::about(code, case));
+        }
+        // In `let role = if ok { Role::Admin } else { Role::Guest }`, the answer is in the role.
+        let branches = branches_of(code);
+        let has_answer = branches.contains(&fact.code);
+        let is_open = match branch {
+            Some(branch) => is_fixed(branch),
+            None => has_answer || branches.into_iter().any(is_fixed),
+        };
+        if is_open && fact.case.is_known() {
+            let has_error = has_answer && fact.case.is_good().is_some();
+            self.note_unknown(fact, code, has_error);
+        }
+        None
+    }
+
+    /// Which branch of an `if` or `match` runs, if we know that.
+    fn branch_of(&self, code: Code<'a>) -> Option<Code<'a>> {
         let ran = |branch: &Code<'a>| self.ran.contains(branch);
-        let branch = match *code.kind() {
+        match *code.kind() {
             Kind::If {
                 condition,
                 then,
@@ -535,33 +613,24 @@ impl<'a> Facts<'a> {
                 let [condition, then] = [condition, then].map(|part| code.at(part));
                 let otherwise = code.at(otherwise?);
                 match self.value_of(condition).as_bool() {
-                    Some(true) => then,
-                    Some(false) => otherwise,
-                    None => [then, otherwise].into_iter().find(ran)?,
+                    Some(true) => Some(then),
+                    Some(false) => Some(otherwise),
+                    None => [then, otherwise].into_iter().find(ran),
                 }
             }
             Kind::Match { on, ref arms } => {
-                let on = code.at(on);
-                let is_test = |around: &Code| around.library_macro() == Some("matches");
-                if let Some(test) = code.parent().filter(is_test) {
-                    let is = self.runs(on, code.at(*arms.first()?))?;
-                    return Some(Fact::about(test, Case::is(is)));
+                if let Some(body) = branches_of(code).into_iter().find(ran) {
+                    return Some(body);
                 }
-                let bodies = arms.iter().filter_map(|&arm| code.at(arm).body());
+                let on = code.at(on);
                 let mut arms = arms.iter().map(|&arm| (arm, self.runs(on, code.at(arm))));
-                match bodies.clone().find(ran) {
-                    Some(body) => body,
-                    None => match arms.find(|(_, runs)| *runs != Some(false))? {
-                        (arm, Some(true)) => code.at(arm).body()?,
-                        _ => return None,
-                    },
+                match arms.find(|(_, runs)| *runs != Some(false))? {
+                    (arm, Some(true)) => code.at(arm).body(),
+                    _ => None,
                 }
             }
-            _ => return None,
-        };
-        let case = self.value_of(branch);
-        let is_known = case.good > 0 || !matches!(case.inside, Inside::Unknown);
-        is_known.then(|| Fact::about(code, case))
+            _ => None,
+        }
     }
 
     /// Whether an arm runs if none before it does.
@@ -589,15 +658,24 @@ impl<'a> Facts<'a> {
 
     /// Whether a value fits to a pattern, also for `(true, _)` and a `(check(), x)`.
     fn fits(&self, pattern: Code<'a>, value: Code<'a>) -> Option<bool> {
-        let Kind::List { items } = value.kind() else {
+        let Some(items) = items_of(value) else {
             return fits(pattern, self.value_of(value));
         };
         let mut answer = Some(false);
         for option in options(pattern) {
             let mut all = Some(true);
             for (number, &item) in items.iter().enumerate() {
-                let part = part_for(option, number, items.len());
-                match part.and_then(|part| fits(part, self.value_of(value.at(item)))) {
+                let part = option.part_for((number, items.len()));
+                // A `..` takes everything, and so does a variable.
+                let is_rest = matches!(
+                    option.kind(),
+                    Kind::Pattern { path: None, .. } | Kind::Binding { inner: None, .. }
+                );
+                let fits = match part {
+                    Some(part) => fits(part, self.value_of(value.at(item))),
+                    None => is_rest.then_some(true),
+                };
+                match fits {
                     Some(true) => {}
                     Some(false) => {
                         all = Some(false);
@@ -617,15 +695,24 @@ impl<'a> Facts<'a> {
 
     /// What follows from a value that a `let` or a `match` looks at.
     fn by_patterns(&mut self, fact: &Fact<'a>) -> Vec<Fact<'a>> {
+        let list = fact.code.parent().filter(|&list| items_of(list).is_some());
+        let list = list.filter(|_| fact.case.is_known());
         let Some(places) = patterns_for(fact.code) else {
+            // `let all = [check(), other()];`
+            list.into_iter()
+                .for_each(|list| self.note_unknown(fact, list, true));
             return Vec::new();
         };
         let mut found = Vec::new();
         for pattern in places.patterns {
             let all = options(pattern);
             let is_only = all.len() == 1;
+            let is_variable = |option: &Code| matches!(option.kind(), Kind::Binding { .. });
+            if let Some(list) = list.filter(|_| all.iter().any(is_variable)) {
+                self.note_unknown(fact, list, true);
+            }
             let parts = all.into_iter().filter_map(|option| match places.item {
-                Some((number, count)) => part_for(option, number, count),
+                Some(item) => option.part_for(item),
                 None => Some(option),
             });
             for part in parts {
@@ -648,7 +735,7 @@ impl<'a> Facts<'a> {
             _ => None,
         };
         found.extend(is.map(|is| Fact::about(by, Case::is(is))));
-        found.extend(self.of_branches(by));
+        found.extend(self.by_branches(fact, by));
         found
     }
 
@@ -722,23 +809,70 @@ fn known_from<'a>(check: Code<'a>, answer: Answer) -> Vec<Fact<'a>> {
         true => case_of,
         false => case_without,
     };
-    let Kind::List { items } = value.kind() else {
+    let Some(all) = items_of(value) else {
         return vec![Fact::about(value, case(pattern))];
     };
     // If `(a, b)` does not fit, nobody knows which one it was.
-    let items = items.iter().enumerate().filter(|_| answer.is);
+    let items = all.iter().enumerate().filter(|_| answer.is);
     let parts = items.filter_map(|(number, &item)| {
-        let part = part_for(pattern, number, items_in(value))?;
+        let part = pattern.part_for((number, all.len()))?;
         Some(Fact::about(value.at(item), case_of(part)))
     });
     parts.collect()
 }
 
-fn items_in(list: Code) -> usize {
-    match list.kind() {
-        Kind::List { items } => items.len(),
-        _ => 0,
+/// The values in `(a, b)`, and in a `join!(a, b)` which gives the same.
+fn items_of(code: Code<'_>) -> Option<&[NodeId]> {
+    match code.kind() {
+        Kind::List { items } => Some(items),
+        Kind::Macro { args, .. } if code.library_macro() == Some("join") => Some(args),
+        _ => None,
     }
+}
+
+/// The branches of an `if` with an `else`, or of a `match`.
+fn branches_of(code: Code<'_>) -> Vec<Code<'_>> {
+    match *code.kind() {
+        Kind::If {
+            then,
+            otherwise: Some(otherwise),
+            ..
+        } => vec![code.at(then), code.at(otherwise)],
+        Kind::Match { ref arms, .. } => {
+            let bodies = arms.iter().filter_map(|&arm| code.at(arm).body());
+            bodies.collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a branch gives something that depends on nothing else, such as `Role::Guest` or `0`. So
+/// whoever has it can find out which branch did run.
+fn is_fixed(branch: Code) -> bool {
+    let mut value = branch;
+    while let Kind::Block { value: last, .. } = *value.kind() {
+        let Some(last) = last else {
+            return false;
+        };
+        value = value.at(last);
+    }
+    let is_variable = |code: Code| code.created_by().is_some() || code.text() == "self";
+    let mut inside = value.inside().take(MAX_PARTS);
+    !inside.any(is_variable) && !value.always_leaves()
+}
+
+fn is_future(code: Code) -> bool {
+    let ty = code.type_of();
+    ty.is_some_and(|ty| ty.awaited().is_some())
+}
+
+/// Whether a call makes a future of another one that gives the same, as in `Box::pin(future)`.
+fn is_same_future(future: Code, call: Code) -> bool {
+    let is_first = || call.receiver().or_else(|| call.arg(0)) == Some(future);
+    waits(call.name()) == Some(Waits::Same)
+        && is_first()
+        && is_future(future)
+        && call.sure_targets().is_empty()
 }
 
 /// The patterns that a value has to fit to.
@@ -752,16 +886,12 @@ struct Places<'a> {
 
 fn patterns_for(value: Code<'_>) -> Option<Places<'_>> {
     let parent = value.parent()?;
-    let (all, item) = match parent.kind() {
-        Kind::List { items } | Kind::Macro { args: items, .. } => {
-            let is_join = || parent.library_macro() == Some("join");
-            if matches!(parent.kind(), Kind::Macro { .. }) && !is_join() {
-                return None;
-            }
+    let (all, item) = match items_of(parent) {
+        Some(items) => {
             let number = items.iter().position(|&item| parent.at(item) == value)?;
             (parent, Some((number, items.len())))
         }
-        _ => (value, None),
+        None => (value, None),
     };
     let by = all.parent()?;
     let is_all = |node: NodeId| by.at(node) == all;
@@ -787,20 +917,6 @@ fn patterns_for(value: Code<'_>) -> Option<Places<'_>> {
         patterns: patterns.collect(),
         item,
     })
-}
-
-/// The part for one item in `(a, b)`. `None` if a `..` can stand for it.
-fn part_for(pattern: Code<'_>, number: usize, count: usize) -> Option<Code<'_>> {
-    match pattern.kind() {
-        Kind::Pattern { path: None, parts } if parts.len() == count => {
-            let mut before = parts[..=number].iter().map(|&part| pattern.at(part));
-            let has_rest = before.any(|part| part.text() == "..");
-            (!has_rest).then(|| pattern.at(parts[number]))
-        }
-        // `_` fits to each of them.
-        Kind::Pattern { path: None, parts } if parts.is_empty() => Some(pattern),
-        _ => None,
-    }
 }
 
 /// The `ok` in the input `ok: bool`.
@@ -851,82 +967,13 @@ fn is_changing(variable: Code) -> bool {
     })
 }
 
-/// Where a call runs to its end. For one that gives a future, somebody has to wait for it.
-enum Runs<'a> {
-    /// If the call panics, nothing after this code runs.
-    At(Code<'a>),
-    /// Something gets the future that can stop it, as in `timeout(limit, call()).await`.
-    Maybe,
-    /// In a task of its own, or never.
-    Elsewhere,
-}
-
-impl<'a> Runs<'a> {
-    fn of(call: Code<'a>) -> Self {
-        let ty = call.type_of();
-        let gives_future = ty.is_some_and(|ty| ty.awaited().is_some());
-        let is_awaited = |code: Code| matches!(code.kind(), Kind::Await { .. });
-        if !gives_future && !call.parent().is_some_and(is_awaited) {
-            return Runs::At(call);
-        }
-        let mut is_sure = true;
-        let mut at = call;
-        while let Some(parent) = at.parent() {
-            let is_wait = match parent.kind() {
-                Kind::Await { .. } => true,
-                Kind::Macro { .. } => parent.is_await(),
-                _ => parent.is_call() && parent.name() == "block_on",
-            };
-            if is_wait {
-                // Another branch of a `select!` can be faster.
-                return match is_sure && !parent.is_select() {
-                    true => Runs::At(parent),
-                    false => Runs::Maybe,
-                };
-            }
-            at = match *parent.kind() {
-                Kind::Let { pattern, .. } => match parent.variable_uses()[..] {
-                    [] => return Runs::Elsewhere,
-                    [used] if !is_changing(parent.at(pattern)) => used,
-                    _ => return Runs::Maybe,
-                },
-                Kind::Call { .. } | Kind::MethodCall { .. } if parent.name().contains("spawn") => {
-                    return Runs::Elsewhere;
-                }
-                Kind::MethodCall { .. } if parent.stores_in().is_some() => {
-                    let uses = parent.stores_in().into_iter().flat_map(Code::uses_of_place);
-                    let is_part = |code: &Code| !matches!(code.kind(), Kind::Block { .. });
-                    let mut around = uses.flat_map(|code| code.around().take_while(is_part));
-                    return match around.any(Code::is_await) {
-                        true => Runs::Maybe,
-                        false => Runs::Elsewhere,
-                    };
-                }
-                Kind::Block { value, .. } if value != Some(at.place.node) => {
-                    return Runs::Elsewhere;
-                }
-                Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. } => {
-                    return Runs::Elsewhere;
-                }
-                _ => {
-                    is_sure &=
-                        gives(parent.name()) == Some(Gives::Around) || parent.name() == "pin";
-                    parent
-                }
-            };
-        }
-        Runs::Elsewhere
-    }
-}
-
 /// Where somebody can ask for an answer that something keeps, if we do not follow it there. That is
 /// so for a variable that can change, a field and a struct.
-fn kept_in(code: Code<'_>) -> Vec<Code<'_>> {
+fn kept_in(code: Code<'_>) -> Vec<Unknown<'_>> {
     if let Kind::Binding { .. } | Kind::Param { .. } = code.kind() {
-        return match is_changing(code) {
-            true => code.variable_uses(),
-            false => Vec::new(),
-        };
+        let uses = code.variable_uses().into_iter();
+        let uses = uses.filter(|_| is_changing(code));
+        return uses.map(Unknown::from).collect();
     }
     let Some(parent) = code.parent() else {
         return Vec::new();
@@ -939,11 +986,11 @@ fn kept_in(code: Code<'_>) -> Vec<Code<'_>> {
             let is_followed = op.is_none() && each_use_of(target).is_some();
             match is_followed && !is_changing(target) {
                 true => Vec::new(),
-                false => target.uses_of_place(),
+                false => vec![Unknown::in_place(target, true)],
             }
         }
         Kind::Named { .. } | Kind::New { .. } | Kind::Cast { .. } | Kind::Repeat { .. } => {
-            vec![parent]
+            vec![Unknown::from(parent)]
         }
         _ => Vec::new(),
     }
@@ -968,12 +1015,4 @@ fn can_leave_early(closure: Code) -> bool {
         let mut exits = after.exits.iter();
         exits.any(|(_, kind)| !matches!(kind, ExitKind::End | ExitKind::Panic))
     })
-}
-
-/// The `x` in `return x`, or the last value itself.
-pub(super) fn given_by(exit: Code<'_>) -> Code<'_> {
-    match *exit.kind() {
-        Kind::Return { value: Some(value) } => exit.at(value),
-        _ => exit,
-    }
 }

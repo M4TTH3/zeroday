@@ -464,7 +464,7 @@ impl Needed {
             | Kind::Await { value }
             | Kind::Cast { value, .. } => here(&[value]),
             Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
-                let mut values = tree.last_values(at.node);
+                let mut values = tree.branch_values(at.node);
                 let is_empty = |node| {
                     node == at.node
                         || is_none(tree, node)

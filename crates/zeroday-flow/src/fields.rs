@@ -640,6 +640,38 @@ impl Fields {
         part.map_or(Path::VAGUE, |&part| Path::of(part))
     }
 
+    /// The names of fields in some code.
+    pub fn names_in(&self, file: &File, code: NodeId) -> HashSet<u32> {
+        let tree = &file.tree;
+        let words = tree.tokens(tree.node(code).span).iter();
+        let names = words.filter_map(|&word| self.names.get(tree.text(word)));
+        names.copied().collect()
+    }
+
+    /// The start of a path with the fields that have one of these names, and `more` after them. If
+    /// there is none, it only has the first field.
+    pub fn up_to_others(&self, path: Path, names: &HashSet<u32>, more: usize) -> Path {
+        /// See [`Fields::of`], where these are the first ones.
+        const LAST_NUMBER: u32 = 1 + MAX_TUPLE as u32;
+
+        // A `pair.0` can also be a pattern or an item of a map.
+        let name = |part: &Part| self.parts[part.0 as usize].name;
+        let is_number = |part: &Part| name(part) <= LAST_NUMBER;
+        let is_it = |part: &&Part| is_number(part) || names.contains(&name(part));
+        let parts = path.parts();
+        let start = parts.iter().take_while(|part| is_number(part)).count();
+        let count = parts.iter().take_while(is_it).count();
+        let count = if count == start {
+            start + 1
+        } else {
+            count + more
+        };
+        match count < parts.len() {
+            true => path.first(count).all_of_it(),
+            false => path,
+        }
+    }
+
     pub fn has_changing_types(&self) -> bool {
         !self.changing.is_empty()
     }

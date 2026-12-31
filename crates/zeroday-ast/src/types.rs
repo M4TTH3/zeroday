@@ -24,7 +24,7 @@ use crate::names::VariableId;
 use crate::project::{File, Place, Project};
 use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
-use crate::{Kind, Literal, NodeId, Span, Tree, library, std_io, std_types};
+use crate::{Kind, Literal, NodeId, Span, Tree, arc_swap, library, std_io, std_types};
 pub(crate) use implicit::{Implicit, Turned};
 
 impl Project {
@@ -1009,8 +1009,8 @@ impl<'a> Search<'a> {
                 Some(Type::new(owner, vec![value(arg)]))
             }
             _ => {
-                let arg = arg.filter(|_| std_types::is_swap(owner));
-                let swap = || std_types::made_swap(owner, function, self.value(arg?)?);
+                let arg = arg.filter(|_| arc_swap::is_swap(last));
+                let swap = || arc_swap::made(owner, function, self.value(arg?)?);
                 let made = swap().or_else(|| self.made(owner, function, callee, args));
                 made.or_else(|| std_types::of_path(owner, function))
                     .or_else(|| self.guess_made(owner, function))
@@ -1290,7 +1290,10 @@ impl<'a> Search<'a> {
             }
         }
         if method == "clone" {
+            // Nobody can clone what a lock gives. So it is the one of the value in there.
             let owner = owner?;
+            let owner = owner.with_target().find(|ty| !std_types::is_guard(ty));
+            let owner = owner?.clone();
             // Of a `&Row` without a `Clone`, it only clones the reference.
             return match owner.is_borrowed() == Some(true) && self.has_no_clone(&owner) {
                 true => Some(owner),
@@ -1813,10 +1816,21 @@ impl<'a> Search<'a> {
             return None;
         }
         let types = types.iter().map(|&node| {
-            let ty = self.written(Place { node, ..place });
-            ty.unwrap_or_else(Type::unknown)
+            let place = Place { node, ..place };
+            let ty = self.written(place);
+            ty.unwrap_or_else(|| self.unclear(place))
         });
         Some(types.collect())
+    }
+
+    /// A type that can be several after a `use a::*`. We still know the `User` in a `Lock<User>`.
+    fn unclear(&self, place: Place) -> Type {
+        let mut ty = Type::unknown();
+        let kind = self.project.file(place.file).tree.kind(place.node);
+        if let Kind::NamedType { types, .. } = kind {
+            ty.args = self.all_written(place, types).unwrap_or_default();
+        }
+        ty
     }
 
     /// Replaces the `T` of `struct Page<T>` in a type that was written there.

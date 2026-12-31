@@ -132,6 +132,20 @@ impl SharedTypes {
             && names.all(|names| !names.is_empty() && names.iter().all(is_new))
     }
 
+    /// Whether a method gives a copy, so that nobody can change the value through it. That is
+    /// so for `user.clone()`, but not if the user has an `Arc` or a reference in it.
+    pub fn gives_a_copy(&self, project: &Project, call: Place, method: &str) -> bool {
+        let is_new = |ty: &Type| {
+            let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
+            library::holds_and_shares(last)
+                || is_plain(project, &ty.name) && !self.open.contains(&ty.name)
+        };
+        library::copies(method)
+            && project
+                .type_of(call)
+                .is_some_and(|ty| ty.with_parts().all(is_new))
+    }
+
     /// Whether a method gives something that is still a part of its value.
     pub fn lends(&self, method: &str) -> bool {
         self.lenders.contains(method)

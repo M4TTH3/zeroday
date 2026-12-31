@@ -911,18 +911,21 @@ fn a_method_that_a_trait_adds_is_not_trusted() {
         "lib::Agent::builder().quiet().name(p.name)",
         "{ w.put(p.name); w }",
     ];
+    let of_type = |ty: &str| format!("{{ let made: {ty} = lib::make(p.name); made }}");
     for (added, value) in [
         ("", writer),
         (&*for_type("Vec<u8>"), writer),
-        (&for_type("lib::Package"), writer),
-        (&for_type("lib::Package"), builder),
-        (&for_type("lib::PackageBuilder"), builder),
-        (&for_type("lib::Package"), put),
+        (&for_type("other::Package"), writer),
+        (&for_type("other::Package"), builder),
+        (&for_type("other::PackageBuilder"), builder),
+        (&for_type("other::Package"), put),
+        (&for_type("str"), writer),
+        (&for_type("other::Client"), put),
         (
             &for_type("reqwest::Client"),
             "reqwest::Client::builder().user_agent(p.name)",
         ),
-        (&by_macro("lib::Package"), builder),
+        (&by_macro("other::Package"), builder),
         (&format!("struct Package; {}", by_macro("Package")), builder),
         (
             "macro_rules! kind { ($t:ident) => { struct $t; impl $t { fn tidied(&self) {} } } } kind!(Package);",
@@ -939,6 +942,26 @@ fn a_method_that_a_trait_adds_is_not_trusted() {
         (
             &for_type("http::request::Builder"),
             "hyper::Request::builder().uri(p.name)",
+        ),
+        // The last step can give another type of the package, a `Result` or a text.
+        (&for_type("lib::Package"), builder),
+        (&for_type("lib_extra::Package"), builder),
+        (&for_type("Result<lib::Agent, lib::Error>"), builder),
+        (&for_type("String"), builder),
+        (&for_type("[u8]"), builder),
+        // One type can turn into another one by itself.
+        (&for_type("lib::Package"), put),
+        (&for_type("str"), put),
+        (&for_type("str"), &of_type("String")),
+        (&for_type("std::ffi::CStr"), &of_type("std::ffi::CString")),
+        (&for_type("[u8]"), &of_type("lib::Bytes")),
+        (
+            &for_type("camino::Utf8Path"),
+            &of_type("camino::Utf8PathBuf"),
+        ),
+        (
+            &for_type("other::Client"),
+            &of_type("lib::PooledConnection"),
         ),
         (&for_type("lib::Package"), "change(p.name)"),
         (&for_type("lib::Package"), "w.with(p.name)"),

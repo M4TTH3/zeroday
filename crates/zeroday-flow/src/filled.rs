@@ -7,23 +7,20 @@
 //!
 //! [`Taint::through_fields`]: crate::Taint::through_fields
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use zeroday_ast::{Kind, NodeId, Place, Project, TUPLE, Type};
+use zeroday_ast::{Kind, NodeId, Place, Project, Span, TUPLE, Tree, Type};
 
 use crate::fields::{Fields, Path};
 use crate::follow::Summary;
 use crate::library;
-use crate::marks::{Label, Mark};
+use crate::marks::{Label, MAX_MARKS, Mark};
 use crate::route::Trail;
 
-/// The fields with data, and the shortest way to each.
-type Ways = Vec<(Path, Trail)>;
-
-/// What is in the fields of the project's own types, by their full names.
+/// What is in the fields of the project's own types, by their full names. Each field with data has
+/// the shortest way to it.
 #[derive(Default)]
-pub struct Filled(HashMap<String, Ways>);
+pub struct Filled(HashMap<String, BTreeMap<Path, Trail>>);
 
 impl Filled {
     pub fn is_empty(&self) -> bool {
@@ -31,26 +28,68 @@ impl Filled {
     }
 
     /// Adds what a function puts into the fields of its result and of its inputs, and what is in
-    /// the values that it gives away.
-    pub fn add(&mut self, project: &Project, fields: &Fields, function: Place, summary: &Summary) {
+    /// the values that it gives away. `known` is what was in its inputs.
+    pub fn add(
+        &mut self,
+        project: &Project,
+        fields: &Fields,
+        function: Place,
+        summary: &Summary,
+        known: &Filled,
+    ) {
+        let mut found = Filled::default();
+        let mut is_cut = false;
         let tree = &project.file(function.file).tree;
         let types_of = |node: NodeId| types_at(project, fields, Place { node, ..function });
         if let Kind::Function { params, result, .. } = tree.kind(function.node) {
-            let types = result.map(types_of).unwrap_or_default();
+            let given = result.map(|node| written(project, Place { node, ..function }));
+            let given = given.iter().flatten();
+            // Your own function makes it, so that is also for the `App` in a `Json<App>`.
+            let types = given.flat_map(|ty| types_in(project, fields, ty, |_| false));
+            let types: Vec<_> = types.collect();
             for (_, mark, trail) in summary.result.iter() {
-                self.put_all(&types, mark, trail, fields);
+                found.put_all(&types, mark, trail, fields);
             }
             let types: Vec<_> = params.iter().map(|&param| types_of(param)).collect();
+            is_cut = types.iter().any(|types| known.count(types) > MAX_MARKS);
             for (input, mark, trail) in summary.changes.iter() {
                 let types = types.get(input).map_or(&[][..], Vec::as_slice);
-                self.put_all(types, mark, trail, fields);
+                found.put_all(types, mark, trail, fields);
             }
         }
         for (ty, given) in &summary.given_away {
             for (_, mark, trail) in given.iter() {
-                self.put(ty, mark, trail);
+                found.put(ty, mark, trail);
             }
         }
+        for (ty, ways) in found.0 {
+            for (path, trail) in ways {
+                // See `told_apart`. We know better where in this field the data is.
+                let is_old = is_cut && known.has_it_in(&ty, path, &trail);
+                if !is_old {
+                    self.put(&ty, field_with_data(path), &trail);
+                }
+            }
+        }
+    }
+
+    /// How many fields with data somebody gets with these types.
+    fn count(&self, types: &[(Path, String)]) -> usize {
+        let counts = types.iter().filter_map(|(_, ty)| self.0.get(ty));
+        counts.map(BTreeMap::len).sum()
+    }
+
+    /// Whether data that comes out of a field is in one of the fields of this one.
+    fn has_it_in(&self, ty: &str, field: Path, trail: &Trail) -> bool {
+        let Some(way) = trail.before_field() else {
+            return false;
+        };
+        let ways = self.0.get(ty).into_iter();
+        let mut inside = ways
+            .flat_map(|ways| ways.range(field..))
+            .take_while(|(path, _)| path.parts().starts_with(field.parts()));
+        let is_deeper = |path: &Path| path.parts().len() > field.parts().len();
+        inside.any(|(path, known)| is_deeper(path) && known.id() == way.id())
     }
 
     /// Adds what a mark of a value says about the own types in there.
@@ -62,7 +101,8 @@ impl Filled {
         }
     }
 
-    fn put(&mut self, ty: &str, mark: Mark, trail: &Trail) {
+    /// Says whether that is a new field, or a shorter way to a known one.
+    fn put(&mut self, ty: &str, mark: Mark, trail: &Trail) -> bool {
         // If we do not know which field it is, that would be too much. An error is a part of a
         // `Result`, and not of what is in the `Ok`.
         let at = mark.at;
@@ -71,33 +111,55 @@ impl Filled {
         // everything that has a token.
         let is_field = is_field && !trail.is_vague();
         if !is_field || !matches!(mark.label, Label::Source(_)) {
-            return;
+            return false;
         }
-        let ways = self.0.entry(ty.to_owned()).or_default();
-        match ways.iter_mut().find(|(path, _)| *path == at) {
-            Some((_, known)) if trail.len() < known.len() => *known = trail.clone(),
-            Some(_) => {}
-            None => ways.push((at, trail.clone())),
+        if !self.0.contains_key(ty) {
+            self.0.insert(ty.to_owned(), BTreeMap::new());
         }
+        let known = self.0.get(ty).and_then(|ways| ways.get(&at));
+        let is_new = known.is_none_or(|known| trail.len() < known.len());
+        if is_new && let Some(ways) = self.0.get_mut(ty) {
+            ways.insert(at, trail.clone());
+        }
+        is_new
     }
 
     /// Adds what is in the fields of a type that is in another one. If `Header` has data in its
     /// `end`, a `File` has it in `header.end`, and the other way round.
     pub fn spread(&mut self, all: &[Holder], fields: &Fields) {
-        // A path has no more parts.
-        for _ in 0..Path::MAX_PARTS {
-            for Holder { outer, at, inner } in all {
-                for (path, trail) in self.0.get(outer).cloned().unwrap_or_default() {
-                    let mark = Mark::default().inside(path);
-                    if let Some(mark) = mark.read(*at, fields) {
-                        self.put(inner, mark, &trail);
-                    }
+        let mut around: HashMap<&str, Vec<&Holder>> = HashMap::new();
+        for holder in all {
+            around.entry(&holder.outer).or_default().push(holder);
+            if holder.inner != holder.outer {
+                around.entry(&holder.inner).or_default().push(holder);
+            }
+        }
+        // Types can hold each other, and then there are very many ways. So each one goes on by
+        // itself, and only once.
+        let ways = self
+            .0
+            .iter()
+            .flat_map(|(ty, ways)| ways.keys().map(move |path| (ty, *path)));
+        let mut todo: Vec<(String, Path)> = ways.map(|(ty, path)| (ty.clone(), path)).collect();
+        todo.sort();
+        let mut todo = VecDeque::from(todo);
+        while let Some((ty, path)) = todo.pop_front() {
+            let Some(trail) = self.0.get(&ty).and_then(|ways| ways.get(&path)).cloned() else {
+                continue;
+            };
+            for Holder { outer, at, inner } in around.get(&*ty).into_iter().flatten() {
+                if *outer == ty
+                    && let Some(mark) = field_with_data(path).read(*at, fields)
+                    && self.put(inner, mark, &trail)
+                {
+                    todo.push_back((inner.clone(), mark.at));
                 }
-                for (path, trail) in self.0.get(inner).cloned().unwrap_or_default() {
-                    let path = at.then(path);
-                    if !path.is_vague() {
-                        self.put(outer, Mark::default().inside(path), &trail);
-                    }
+                let path = at.then(path);
+                if *inner == ty
+                    && !path.is_vague()
+                    && self.put(outer, field_with_data(path), &trail)
+                {
+                    todo.push_back((outer.clone(), path));
                 }
             }
         }
@@ -106,20 +168,13 @@ impl Filled {
     /// Adds the fields that are not known yet. Says whether there are any.
     pub fn add_new(&mut self, other: Filled) -> bool {
         let mut is_new = false;
-        for (name, fields) in other.0 {
-            match self.0.entry(name) {
-                Entry::Vacant(place) => {
-                    place.insert(fields);
+        for (name, ways) in other.0 {
+            let known = self.0.entry(name).or_default();
+            for (path, trail) in ways {
+                known.entry(path).or_insert_with(|| {
                     is_new = true;
-                }
-                Entry::Occupied(mut known) => {
-                    let known = known.get_mut();
-                    let count = known.len();
-                    let new = |(path, _): &(Path, Trail)| known.iter().all(|(at, _)| at != path);
-                    let fields: Vec<_> = fields.into_iter().filter(new).collect();
-                    known.extend(fields);
-                    is_new |= known.len() > count;
-                }
+                    trail
+                });
             }
         }
         is_new
@@ -127,22 +182,78 @@ impl Filled {
 
     /// What is in the fields of an input, or of what has a type in the code. `None` if there is
     /// nothing.
-    pub fn of_input(&self, project: &Project, fields: &Fields, param: Place) -> Option<Ways> {
+    pub fn of_input(
+        &self,
+        project: &Project,
+        fields: &Fields,
+        param: Place,
+    ) -> Option<Vec<(Path, Trail)>> {
         if self.is_empty() {
             return None;
         }
-        let mut found = Ways::new();
+        let mut found = Vec::new();
         for (at, ty) in types_at(project, fields, param) {
             let ways = self.0.get(&ty).into_iter().flatten();
             let ways = ways.map(|(path, trail)| (at.then(*path), trail.clone()));
             found.extend(ways.filter(|(path, _)| !path.is_vague()));
         }
+        // With more, nobody tells them apart anyway.
+        if found.len() > MAX_MARKS {
+            found = told_apart(project, fields, param, found);
+        }
         (!found.is_empty()).then_some(found)
+    }
+
+    /// Whether [`Filled::of_input`] has something.
+    pub fn is_in(&self, project: &Project, fields: &Fields, param: Place) -> bool {
+        let is_filled = |(_, ty): &(Path, String)| self.0.contains_key(ty);
+        !self.is_empty() && types_at(project, fields, param).iter().any(is_filled)
     }
 }
 
+fn field_with_data(at: Path) -> Mark {
+    Mark {
+        at,
+        ..Mark::default()
+    }
+}
+
+/// Takes ways together if the function of an input does not tell them apart. If types hold each
+/// other, as in a syntax tree, there are hundreds of ways to a field, but most functions only name
+/// a few of them.
+fn told_apart(
+    project: &Project,
+    fields: &Fields,
+    param: Place,
+    ways: Vec<(Path, Trail)>,
+) -> Vec<(Path, Trail)> {
+    let file = project.file(param.file);
+    let mut around = file.tree.around(param.node);
+    let function = around.find(|&id| matches!(file.tree.kind(id), Kind::Function { .. }));
+    let Some(function) = function else {
+        return ways;
+    };
+    let names = fields.names_in(file, function);
+    let mut found: BTreeMap<Path, Trail> = BTreeMap::new();
+    // It can still give a value to a function that asks for more fields.
+    for more in (0..Path::MAX_PARTS).rev() {
+        found.clear();
+        for (path, trail) in &ways {
+            let path = fields.up_to_others(*path, &names, more);
+            let known = found.get(&path);
+            if known.is_none_or(|known| trail.len() < known.len()) {
+                found.insert(path, trail.clone());
+            }
+        }
+        if found.len() <= MAX_MARKS {
+            break;
+        }
+    }
+    found.into_iter().collect()
+}
+
 /// A field of an own type that has another one in it, such as the `header` in
-/// `struct File { header: Header }`.
+/// `struct File { header: Header }`, or the one of a `Part::First(header)`.
 pub struct Holder {
     outer: String,
     at: Path,
@@ -152,27 +263,15 @@ pub struct Holder {
 /// All fields of the project with an own type in them.
 pub fn holders(project: &Project, fields: &Fields) -> Vec<Holder> {
     let mut found = Vec::new();
-    for (id, file) in project.files() {
-        let tree = &file.tree;
+    for (file, code) in project.files() {
+        let tree = &code.tree;
         for node in tree.nodes() {
-            let Kind::TypeDef { parts, .. } = tree.kind(node) else {
+            if !matches!(tree.kind(node), Kind::TypeDef { .. }) {
                 continue;
-            };
-            for outer in file.names.globals(tree.name_node(node)) {
-                for (number, &part) in parts.iter().enumerate() {
-                    let at = |name: &str| fields.part_of(std::iter::once(outer), name);
-                    let at = match tree.kind(part) {
-                        Kind::FieldDef { name, .. } => match name {
-                            Some(name) => at(tree.text(*name)),
-                            None => fields.in_tuple(number, parts.len()),
-                        },
-                        _ => continue,
-                    };
-                    let place = Place {
-                        file: id,
-                        node: part,
-                    };
-                    let types = types_at(project, fields, place).into_iter();
+            }
+            for outer in code.names.globals(tree.name_node(node)) {
+                for (at, node) in fields_of(tree, fields, outer, node) {
+                    let types = types_at(project, fields, Place { file, node }).into_iter();
                     found.extend(types.map(|(way, inner)| Holder {
                         outer: outer.clone(),
                         at: at.then(way),
@@ -185,51 +284,158 @@ pub fn holders(project: &Project, fields: &Fields) -> Vec<Holder> {
     found
 }
 
-/// The same as [`own_types`], for an input or for a type in the code.
+/// The fields in the definition of a type with this full name, and in the cases of an enum.
+fn fields_of(tree: &Tree, fields: &Fields, ty: &str, definition: NodeId) -> Vec<(Path, NodeId)> {
+    let Kind::TypeDef { parts, .. } = tree.kind(definition) else {
+        return Vec::new();
+    };
+    let cases = parts.iter().filter_map(|&case| match tree.kind(case) {
+        Kind::Variant { name, parts } => Some((format!("{ty}::{}", tree.text(*name)), parts)),
+        _ => None,
+    });
+    let mut found = Vec::new();
+    for (owner, all) in std::iter::once((ty.to_owned(), parts)).chain(cases) {
+        let at = |name: &str| fields.part_of(std::iter::once(&owner), name);
+        for (number, &part) in all.iter().enumerate() {
+            let at = match tree.kind(part) {
+                Kind::FieldDef { name, .. } => match name {
+                    Some(name) => at(tree.text(*name)),
+                    None if owner == ty => fields.in_tuple(number, all.len()),
+                    None => at(&number.to_string()),
+                },
+                _ => continue,
+            };
+            found.push((at, part));
+        }
+    }
+    found
+}
+
+/// The same as [`own_types`], for an input or for a field.
 fn types_at(project: &Project, fields: &Fields, place: Place) -> Vec<(Path, String)> {
-    let ty = project.outer_type_of(place);
-    ty.map_or_else(Vec::new, |ty| own_types(project, fields, &ty))
+    if let Some(ty) = project.outer_type_of(place) {
+        return own_types(project, fields, &ty);
+    }
+    let types = match *project.file(place.file).tree.kind(place.node) {
+        Kind::FieldDef { ty, .. } | Kind::Param { ty: Some(ty), .. } => {
+            written(project, Place { node: ty, ..place })
+        }
+        _ => Vec::new(),
+    };
+    let types = types.iter().flat_map(|ty| own_types(project, fields, ty));
+    types.collect()
+}
+
+/// The type that somebody wrote. After `use lib::*`, nobody can tell what a `Lock<User>` is, but
+/// it still has a `User`.
+fn written(project: &Project, ty: Place) -> Vec<Type> {
+    let tree = &project.file(ty.file).tree;
+    let mut found = Vec::new();
+    let mut todo = vec![ty.node];
+    while let Some(node) = todo.pop() {
+        if let Some(ty) = project.written_type(Place { node, ..ty }) {
+            found.push(ty);
+        } else if let Kind::NamedType { segments, types } = tree.kind(node)
+            && let Some(last) = segments.last()
+            && !library::only_takes_values(tree.text(*last))
+        {
+            todo.extend(types);
+        }
+    }
+    found
 }
 
 /// The full names of the project's own types that somebody gets with another type, and where they
 /// are in it. That is an `App` for a `State<Arc<App>>`, with the same way to its fields, and so it
 /// is for the pages of a `Vec<Page>`.
 pub fn own_types(project: &Project, fields: &Fields, ty: &Type) -> Vec<(Path, String)> {
-    /// Real types have one or two.
-    const MAX_TYPES: usize = 20;
+    types_in(project, fields, ty, library::hides_what_it_holds)
+}
 
+/// The same without the types in something that `hides` them. All others can hold a value, also
+/// those that we do not know.
+fn types_in(
+    project: &Project,
+    fields: &Fields,
+    ty: &Type,
+    hides: impl Fn(&Type) -> bool,
+) -> Vec<(Path, String)> {
     let mut found = Vec::new();
     let mut todo = vec![(Path::WHOLE, ty)];
     while let Some((at, ty)) = todo.pop()
         && found.len() < MAX_TYPES
     {
-        let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-        let in_tuple = |(number, arg)| {
-            let place = fields.in_tuple(number, ty.args.len());
-            (at.then(place), arg)
-        };
         if at.is_vague() {
-            // The tuple is too long to tell its parts apart.
+            // The tuple is too long to tell its parts apart, or this is too deep. Nobody uses
+            // such a place, so we can stop here.
             continue;
         }
         if project.is_own(&ty.name) {
             found.push((at, ty.name.clone()));
-        } else if ty.name == TUPLE {
-            todo.extend(ty.args.iter().enumerate().map(in_tuple));
-        } else if library::is_a_map(&ty.name) {
-            // The same as for a list of pairs.
-            todo.extend(ty.args.iter().take(2).enumerate().map(in_tuple));
-        } else if last == "IResult" {
-            // `nom` gives the rest of the input too, as in `Ok((rest, header))`.
-            let place = at.then(fields.in_tuple(1, 2));
-            todo.extend(ty.args.get(1).map(|arg| (place, arg)));
-        } else if matches!(last, "BTreeMap" | "HashMap" | "IndexMap") {
-            // Without its import, nobody knows that it is a map, and `all["a"]` is like `all`.
-            todo.extend(ty.args.get(1).map(|arg| (at, arg)));
-        } else if library::gives_what_it_holds(last) || library::is_a_list(last) {
-            todo.extend(ty.args.first().map(|arg| (at, arg)));
-            let error = ty.args.get(1).filter(|_| last == "Result");
-            todo.extend(error.map(|arg| (at.then(Path::ERROR), arg)));
+            let inside = own_parts(project, fields, ty).into_iter();
+            todo.extend(inside.map(|(place, arg)| (at.then(place), arg)));
+        } else if !hides(ty) {
+            let inside = parts(fields, ty).into_iter();
+            todo.extend(inside.map(|(place, arg)| (at.then(place), arg)));
+        }
+    }
+    found
+}
+
+/// Real types have one or two others in them.
+const MAX_TYPES: usize = 20;
+
+/// The types in one of a library, and where a value has them.
+fn parts<'t>(fields: &Fields, ty: &'t Type) -> Vec<(Path, &'t Type)> {
+    let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
+    let places = if ty.name == TUPLE || library::is_a_map(&ty.name) {
+        // A map is the same as a list of pairs. It can also have a type for its hashes.
+        let count = if ty.name == TUPLE { ty.args.len() } else { 2 };
+        let places = (0..count).map(|number| fields.in_tuple(number, count));
+        places.collect()
+    } else if last == "IResult" {
+        // `nom` gives the rest of the input too, as in `Ok((rest, header))`.
+        vec![fields.in_tuple(0, 2), fields.in_tuple(1, 2)]
+    } else if last.ends_with("Result") {
+        vec![Path::WHOLE, Path::ERROR]
+    } else {
+        vec![Path::WHOLE; ty.args.len()]
+    };
+    places.into_iter().zip(&ty.args).collect()
+}
+
+/// The same for one of your own. A `Page<User>` has the `User` where its definition has a `T`.
+fn own_parts<'t>(project: &Project, fields: &Fields, ty: &'t Type) -> Vec<(Path, &'t Type)> {
+    let mut found = Vec::new();
+    if ty.args.is_empty() {
+        return found;
+    }
+    for &Place { file, node } in project.defined(&ty.name) {
+        let tree = &project.file(file).tree;
+        for (at, field) in fields_of(tree, fields, &ty.name, node) {
+            let &Kind::FieldDef { ty: written, .. } = tree.kind(field) else {
+                continue;
+            };
+            let written = Place {
+                file,
+                node: written,
+            };
+            let written = project.written_type(written);
+            let mut todo: Vec<_> = written.iter().map(|ty| (at, ty)).collect();
+            while let Some((at, inner)) = todo.pop()
+                && found.len() < MAX_TYPES
+            {
+                let is_it = |name: &Span| Some(tree.text(*name)) == inner.parameter();
+                let index = tree.generics(node).iter().position(is_it);
+                match index.and_then(|index| ty.args.get(index)) {
+                    Some(arg) => found.push((at, arg)),
+                    None if library::hides_what_it_holds(inner) => {}
+                    None => {
+                        let inside = parts(fields, inner).into_iter();
+                        todo.extend(inside.map(|(place, arg)| (at.then(place), arg)));
+                    }
+                }
+            }
         }
     }
     found

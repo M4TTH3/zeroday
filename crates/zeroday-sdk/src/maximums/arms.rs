@@ -28,7 +28,6 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
     let mut found = Vec::new();
     // What all arms say that go on after the `match`.
     let mut after: Option<Vec<Limited>> = None;
-    let mut ways = Vec::new();
     for arm in arms.iter().map(|&arm| code.at(arm)) {
         let Kind::Arm {
             pattern,
@@ -58,17 +57,10 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
                     number,
                     ..limited.clone()
                 };
-                let ways = Vec::from_iter(guard);
-                found.push(Check {
-                    limited,
-                    region,
-                    ways,
-                });
+                found.push(Check { limited, region });
             }
         }
         if !body.always_leaves() {
-            ways.extend(guard);
-            ways.push(body);
             after = Some(match after {
                 None => here,
                 Some(mut after) => {
@@ -80,11 +72,7 @@ pub(super) fn checks_of_match<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) ->
     }
     let after = after.unwrap_or_default().into_iter();
     let region = rest(code);
-    found.extend(after.map(|limited| Check {
-        limited,
-        region,
-        ways: ways.clone(),
-    }));
+    found.extend(after.map(|limited| Check { limited, region }));
     found
 }
 

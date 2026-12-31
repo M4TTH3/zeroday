@@ -739,14 +739,18 @@ impl Taint {
     /// at the field in between. If several sources fill one field, only the one with the
     /// shortest route counts. The search takes several times as long.
     ///
-    /// It goes by the type of the inputs. The `Header` can also be in a list, a tuple, an
-    /// `Option`, a lock, the state of a server or another struct, but not in a type parameter
-    /// `T: HasHeader`, an `impl Iterator<Item = Header>`, a type that a macro makes or a `static`.
+    /// It goes by the type of the inputs. The `Header` can also be in another type of yours, or in
+    /// any type of a library. That is not so for a `Json<Header>`, which a visitor sends, and for
+    /// a `Sender<Header>`, which only takes one. It misses a type parameter `T: HasHeader`, a type
+    /// that a macro makes, a `static`, and data that is more than three fields away from the input.
+    /// If types hold each other, as in a syntax tree, an input can have more than 20 fields with
+    /// data. Then it only tells those apart that the function names, and may find too much.
     ///
     /// A client in a field leads to its answer, to the token in there, and then to everything
-    /// that has a token. So a field does not count if a library only borrows the client for it, as
-    /// in `Token { text: code.exchange(&client).await }`. In `Retry::from(client)`, the client is
-    /// still there. From one field on to the next, a function that we cannot read never counts.
+    /// that has a token. So a field does not count if a library only borrows a client, a pool or a
+    /// connection for it, as in `Token { text: code.exchange(&client).await }`. In
+    /// `Retry::from(&client)`, the client is still there. All other types are data, also those that
+    /// we do not know. From one field on to the next, a function that we cannot read never counts.
     /// [`Route::guesses`](crate::Route::guesses) has the guesses that are left, and
     /// [`unknown_is_clean`](Taint::unknown_is_clean) follows none.
     pub fn through_fields(mut self) -> Self {

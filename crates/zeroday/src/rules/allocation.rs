@@ -38,7 +38,27 @@ const SMALL: &[&str] = &["bool", "i16", "i8", "u16", "u8"];
 const LISTS: &[&str] = &["BytesMut", "SmallVec", "String", "Vec", "VecDeque"];
 
 /// Methods that only make a number smaller, whatever the other one is.
-const MAKES_SMALLER: &[&str] = &["checked_sub", "div_ceil", "saturating_sub", "strict_sub"];
+const MAKES_SMALLER: &[&str] = &[
+    "checked_div",
+    "checked_div_euclid",
+    "checked_rem",
+    "checked_rem_euclid",
+    "checked_sub",
+    "div_ceil",
+    "div_euclid",
+    "rem_euclid",
+    "saturating_div",
+    "saturating_sub",
+    "strict_div",
+    "strict_div_euclid",
+    "strict_rem",
+    "strict_rem_euclid",
+    "strict_sub",
+    "wrapping_div",
+    "wrapping_div_euclid",
+    "wrapping_rem",
+    "wrapping_rem_euclid",
+];
 
 /// Types that have a number from the data in them at most as text or as a time.
 const NO_NUMBERS: &[&str] = &["Duration", "Instant", "String", "SystemTime", "str"];
@@ -234,10 +254,7 @@ fn read_items(mut data: Bytes) -> Result<Vec<u8>, Error> {
             r#"
 async fn read_message(stream: &mut TcpStream) -> Result<BytesMut, Error> {
     let length = stream.read_u32().await? as usize;
-    match length.cmp(&MAX_MESSAGE) {
-        Ordering::Greater => return Err(Error::TooLarge),
-        Ordering::Equal | Ordering::Less => {}
-    }
+    let length = (length <= MAX_MESSAGE).then_some(length).ok_or(Error::TooLarge)?;
     let mut message = BytesMut::with_capacity(length);
     stream.read_buf(&mut message).await?;
     Ok(message)
@@ -247,10 +264,7 @@ async fn read_message(stream: &mut TcpStream) -> Result<BytesMut, Error> {
             r#"
 fn read_index(input: &mut impl Read, size: usize) -> Result<Vec<u64>, Error> {
     let entries = input.read_u64::<LittleEndian>()? as usize;
-    match entries.cmp(&(size / 8)) {
-        Ordering::Greater => return Err(Error::TooLarge),
-        Ordering::Less | Ordering::Equal => {}
-    }
+    (size / 8).checked_sub(entries).ok_or(Error::TooLarge)?;
     let mut index = Vec::with_capacity(entries);
     for _ in 0..entries {
         index.push(input.read_u64::<LittleEndian>()?);
@@ -275,7 +289,8 @@ fn numbers(cx: &ProjectCx, reserves: &[Code]) -> Taint {
     numbers.names_so_far_are_from_libraries()
 }
 
-/// Leaves out the `count` in `rest.saturating_sub(count)`. A large one makes that small.
+/// Leaves out the `count` in `rest.saturating_sub(count)` and `rest.checked_div(count)`. A large one
+/// makes that small.
 pub(super) fn without_subtracted(mut numbers: Taint) -> Taint {
     for &name in MAKES_SMALLER {
         numbers = numbers.only_passes(method(name).receiver());
@@ -291,7 +306,7 @@ fn trusted(mut limits: Vec<Maximum>) -> Vec<Maximum> {
     limits.retain(|limit| {
         let check = limit.check();
         // `-1 as usize` is huge.
-        let is_enough = limit.uses() == [check] || !limit.can_be_negative();
+        let is_enough = limit.uses().contains(&check) || !limit.can_be_negative();
         // Without uses, it is about how long a text is.
         if !is_enough || limit.uses().is_empty() || limit.is_huge() {
             return false;
@@ -566,6 +581,18 @@ mod tests {
                 fn f(r: R) { let mut h = head(r)?; if h.n > MAX { return Err(E); } h = head(r)?; let v = vec![0; h.n as usize]; }",
             // `-1 as usize` is huge.
             "fn f(r: R) { let n = r.read_i32()?; if n > MAX { return Err(E); } let v = vec![0; n as usize]; }",
+            "fn f(r: R) { let n = r.read_i64()?; let size = n as usize; if n > MAX { return Err(E); } let v = vec![0; size]; }",
+            "fn f(r: R) { let mut n = r.read_i64()?; let m = r.read_i64()?; if n < 0 || n > MAX { return Err(E); }
+                n -= m; let v = vec![0; usize::try_from(n)?]; }",
+            // A huge one gives a zero.
+            "fn f(r: R) { let n = r.read_u64()?; if n.checked_mul(4).unwrap_or(0) > MAX { return Err(E); } let v = vec![0; n as usize]; }",
+            "fn f(r: R) { let n = r.read_u64()?; if u8::try_from(n).unwrap_or_default() > 9 { return Err(E); } let v = vec![0; n as usize]; }",
+            // The closure runs again.
+            "fn f(r: R, rows: &[u8]) { let mut n = r.read_u64()?; if n > MAX { return Err(E); }
+                rows.iter().for_each(|row| { let v = vec![0; n as usize]; n += r.read_u64()?; }); }",
+            // Another thread can put more in between.
+            "fn f(r: R, q: Mutex<Row>) { *q.lock().unwrap() = Row { size: r.read_u64()? }; if q.lock().unwrap().size > MAX { return Err(E); }
+                let v = vec![0; q.lock().unwrap().size as usize]; }",
             "struct D { r: R } impl D { fn n(&mut self) -> usize { self.r.read_u32() as usize }
                 fn f(&mut self) { if self.n() > MAX { return Err(E); } let v = vec![0; self.n()]; } }",
         ] {
@@ -606,6 +633,40 @@ mod tests {
     }
 
     #[test]
+    fn a_method_that_divides() {
+        let size = |size: &str| {
+            format!(
+                "fn f(r: R, all: &[u8]) {{ let n = r.read_u64()? as usize; let m = r.read_u64()? as usize;
+                     Vec::with_capacity({size}); }}"
+            )
+        };
+        for method in MAKES_SMALLER {
+            let end = if method.starts_with("checked") {
+                "?"
+            } else {
+                ""
+            };
+            // It is not more than there was, but that can be a lot.
+            finds(&size(&format!("all.len().{method}(n){end}")), 0);
+            finds(&size(&format!("n.{method}(m){end}")), 1);
+            // What is left after a division by 64 is less than that.
+            let is_limited = method.contains("rem");
+            let count = if is_limited { 0 } else { 1 };
+            finds(&size(&format!("n.{method}(64){end}")), count);
+        }
+        finds(&size("n % 64"), 0);
+        finds(&size("n.checked_rem(64).unwrap()"), 0);
+        finds(
+            "fn f(r: R) { let n: u64 = r.read_u64()?; vec![0; n.rem_euclid(64) as usize]; }",
+            0,
+        );
+        finds(
+            "fn f(r: R) { let n = r.read_u32()? as usize; vec![0; n.rem_euclid(64)]; }",
+            0,
+        );
+    }
+
+    #[test]
     fn a_limit_is_fine() {
         for check in [
             "if n > MAX { return Err(E); }",
@@ -628,6 +689,7 @@ mod tests {
             "let n = n.min(MAX);",
             "let n = std::cmp::min(n, MAX);",
             "let n = n.clamp(1, MAX);",
+            "let n = (MAX / r.len()).clamp(1, n);",
             "let n = n % 100;",
             "let n = n & 0xff;",
             "let n = n as u16;",

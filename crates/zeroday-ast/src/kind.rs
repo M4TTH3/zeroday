@@ -271,8 +271,8 @@ pub enum Kind {
     /// Anything else. What is in it is still translated.
     ///
     /// These names will stay the same: `unsafe`, `range`, `extern`, `impl` and
-    /// `dyn` for types such as `dyn Show`, and `macro_rules`. The others come
-    /// from the parser and may change.
+    /// `dyn` for types such as `dyn Show`, `bounded_type` for `Clone + Show`, and
+    /// `macro_rules`. The others come from the parser and may change.
     ///
     /// `..200` and `200..` both have one child. `Code::range_ends` tells which end it is.
     Other {

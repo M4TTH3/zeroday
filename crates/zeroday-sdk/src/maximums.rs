@@ -2,6 +2,7 @@
 //! as after `if count == 0 { return Err(..) }`.
 
 mod arms;
+mod asked;
 mod bounds;
 mod changes;
 mod checked;
@@ -11,12 +12,16 @@ mod far;
 mod given;
 mod helpers;
 mod larger;
+mod lengths;
 mod names;
 mod others;
 mod promises;
 mod ranges;
+mod same;
 mod signs;
 mod smaller;
+mod spans;
+mod texts;
 mod unsure;
 mod uses;
 mod values;
@@ -30,10 +35,13 @@ use crate::{Code, ProjectCx};
 use bounds::Bound;
 pub(crate) use changes::{Changes, Effect, changes_of};
 use far::End;
-pub(crate) use names::{Name, Owner, start};
+pub(crate) use lengths::Length;
+pub(crate) use names::{Name, Owner, list_of_length, start};
 use signs::Reads;
+use texts::has_small_items;
 pub(crate) use unsure::By;
 use values::is_fixed;
+pub(crate) use values::is_unsigned;
 
 /// A number that cannot be larger than something else. [`ProjectCx::maximums`] finds them.
 #[derive(Clone, Debug)]
@@ -166,7 +174,8 @@ impl<'a> Known<'a> {
 impl<'a> Maximum<'a> {
     /// The code that makes sure of it. That is the comparison in `if count > MAX { return; }`,
     /// all of `count.min(MAX)`, the range in `for i in 0..count`, or the call if a function of the
-    /// project does it, as in `check(count)?`.
+    /// project does it, as in `check(count)?`. For an input of a private function that gets a small
+    /// number from every call, it is that input.
     pub fn check(&self) -> Code<'a> {
         self.0.check
     }
@@ -177,6 +186,15 @@ impl<'a> Maximum<'a> {
     /// `if count / 1024 > MAX { return; }`, the count can be larger than `MAX`, and after
     /// `if size > left { return; } left = 0;`, the size can be larger than `left`.
     /// [`Maximum::compared_with`] has these.
+    ///
+    /// If a function of the project checks the number, this can be code of that function, such as
+    /// its `MAX`. It is empty if that is something like its `self.limit`, since nobody follows
+    /// what happens to that afterwards. For a number that comes out of a function or an `if`, or
+    /// from every caller, there is only a [`Maximum::number`].
+    ///
+    /// It is also empty for the `i` in `for (i, row) in rows.iter().enumerate()`, because there is
+    /// no `rows.len()` in the code. Then [`Maximum::check`] is the `rows.iter().enumerate()`, and
+    /// [`Maximum::is_less`] says that there is a `rows[i]`.
     pub fn by(&self) -> &[Code<'a>] {
         self.0.by()
     }
@@ -205,6 +223,10 @@ impl<'a> Maximum<'a> {
     /// `let size = count * 4; if size > MAX { return; }`, these are the uses of `size` and of
     /// `count`. For `count.min(MAX)`, it is all of that.
     ///
+    /// What is made of the number is here too if it cannot be larger, as `count as usize` and
+    /// `u64::from(count) / 2`. That is only so for `count - 1` if the count is at least 1, because
+    /// a release build gives a huge number for a zero.
+    ///
     /// A variable that gets the number has a [`Maximum`] of its own with the same check. So for
     /// `let size = count.min(MAX);`, another one has the uses of `size`.
     pub fn uses(&self) -> &[Code<'a>] {
@@ -214,6 +236,9 @@ impl<'a> Maximum<'a> {
     /// If the number says how long a text or a list is, every place where that is not longer.
     /// After `if name.len() > 100 { return; }`, these are the uses of `name`. For `&name[..100]`,
     /// it is that. Empty for all other numbers.
+    ///
+    /// For a text, [`Maximum::number`] is about its bytes here. After
+    /// `if name.chars().count() > 9 { return; }` it is 36, since a character can have up to 4.
     pub fn lists(&self) -> &[Code<'a>] {
         &self.0.lists
     }
@@ -263,8 +288,8 @@ impl<'a> Minimum<'a> {
     /// The smallest number that it can be, if we know it. It is 1 after
     /// `if count == 0 { return; }`, and 3 after `if names.len() <= 2 { return; }`.
     ///
-    /// For an `i32` that is not zero, this is `None`, because it can be less than that. If nobody
-    /// wrote the type down, we take it for one without a sign.
+    /// For an `i32` that is not zero, this is `None`, because it can be less than that. It is
+    /// the same if we do not know the type.
     pub fn number(&self) -> Option<u128> {
         self.0.says.number
     }
@@ -301,6 +326,11 @@ impl<'a> ProjectCx<'a> {
     ///   project that does this
     /// - `wanted.filter(|&count| count <= MAX)`, for all that this gives
     /// - `&data[..count]`, which stops the program if there is less data
+    /// - `for (i, row) in rows.iter().enumerate()` and `rows.iter().position(..)`
+    /// - `if count > MAX { 10 } else { count }` and a `match`, if each branch has a maximum
+    /// - `let size = check(count)?`, for a function of the project that gives such a number back
+    /// - an input of a private function, if every call gives a number with a maximum. There can be
+    ///   up to 20 calls, and a number can go through three functions
     ///
     /// A variable that gets such a number has the maximum too, as in
     /// `let size = count.min(left);`.
@@ -309,12 +339,20 @@ impl<'a> ProjectCx<'a> {
     /// `if count > MAX { return; }` at the end of a function. To find checks, look for the code
     /// with [`ProjectCx::find`].
     ///
+    /// The maximum ends where something can change the number. For a `page` that is `mut` or a
+    /// `&mut`, that is also so after `page.refill()`, if we do not know what that does.
+    ///
     /// This does not know a maximum that the type has, as for a `u8`, or what is limited after a
     /// `match` where several arms go on and each has another range. A check with a `#[cfg(..)]` of
     /// its own only counts for the code in it.
     ///
-    /// A number that gets smaller keeps its maximum, as after `count -= 1` or in `count - 1`. For
-    /// a `u64` that was zero, a release build gives a huge number there.
+    /// A number that gets smaller keeps its maximum, as after `count -= 1`. For a `u64` that was
+    /// zero, a release build gives a huge number there. But all of `count - 1` only has the maximum if
+    /// the count is surely not zero.
+    ///
+    /// Take this and [`ProjectCx::minimums`] to find out whether a number is fine, because they
+    /// know functions, variables and arithmetic. For how a value was compared in one place, also
+    /// with `!=` or in a rule for one file, there is [`Code::comparisons`].
     ///
     /// ```
     /// use zeroday_sdk::{Code, Kind, Maximum, ProjectCx};
@@ -354,6 +392,7 @@ impl<'a> ProjectCx<'a> {
     /// - `if names.is_empty() { return Err(..) }`, for `names.len()`
     /// - `if count == 0 { count = 1 }`, `count.max(1)` and `names.len() + 1`
     /// - `for i in 0..count`, where the `count` is at least 1 in the loop
+    /// - `assert!(N > 0)`, for a `const N: usize` of the function
     ///
     /// Every comparison is in both lists. After `if size > left { return; }`, there is a
     /// [`Maximum`] for the `size` and a [`Minimum`] for `left`.
@@ -380,6 +419,8 @@ impl<'a> ProjectCx<'a> {
     ///     })
     /// }
     /// ```
+    ///
+    /// [`Code::comparisons`] is for a single place, as [`ProjectCx::maximums`] says.
     ///
     /// # Panics
     ///
@@ -426,9 +467,9 @@ impl<'a> ProjectCx<'a> {
     /// list is, as in `if ids.len() > 100 { return; }`, there is [`ProjectCx::limited_texts`].
     ///
     /// A number such as an `i32` that can be less than zero is left out where it can get to
-    /// something like `count as usize`, because `-1` is huge after that. For a `u64`, `count - 1`
-    /// still counts as limited, as [`ProjectCx::maximums`] says. If zero does harm there, look for
-    /// the subtraction itself.
+    /// something like `count as usize`, because `-1` is huge after that. After `count -= 1`, a
+    /// `u64` still counts as limited, as [`ProjectCx::maximums`] says. If zero does harm there, look
+    /// for the subtraction itself.
     pub fn limited_numbers(self) -> Vec<Code<'a>> {
         let reads = Reads::new(self);
         let is_safe = |says: Said, code: Code<'a>| {
@@ -466,10 +507,17 @@ impl<'a> ProjectCx<'a> {
     /// from your settings, such as `self.max_count()`, does not count either. For that, take
     /// [`Maximum::lists`] of the maximums that you want.
     ///
+    /// A list only counts if its items are small, such as the bytes in a `Vec<u8>`. Five texts can
+    /// still be very long, so a short `Vec<String>` is not here, and neither is
+    /// `text.lines().take(5)`. If we do not know the type, it is not here either.
+    ///
     /// It only says how much there is, and not what is in it. For a SQL command, a short text is
     /// as bad as a long one.
     pub fn limited_texts(self) -> Vec<Code<'a>> {
-        without_doubles(self.limits().flat_map(|maximum| maximum.0.lists).collect())
+        let all = self.limits().flat_map(|maximum| maximum.0.lists);
+        let mut all = without_doubles(all.collect());
+        all.retain(|&code| has_small_items(code));
+        all
     }
 
     /// Every maximum that is no danger for the memory.
@@ -487,9 +535,5 @@ fn without_doubles(mut codes: Vec<Code<'_>>) -> Vec<Code<'_>> {
 
 fn find_all<'a>(cx: &ProjectCx<'a>) -> Vec<Bound<'a>> {
     let changes = Changes::default();
-    let checked = promises::checked(cx, &changes);
-    let all = checked
-        .iter()
-        .flat_map(|function| function.bounds(&changes));
-    all.collect()
+    spans::all_bounds(promises::checked(cx, &changes), &changes)
 }

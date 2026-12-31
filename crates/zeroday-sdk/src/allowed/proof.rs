@@ -131,15 +131,11 @@ fn gives_nothing(value: Code) -> bool {
 fn each_way_out<'a>(function: Code<'a>, says: Says) -> Needs<'a> {
     let mut goals = Vec::new();
     for exit in function.exits_without(|_| false) {
-        let value = match (exit.kind, exit.code.kind()) {
-            (ExitKind::Panic, _) => continue,
+        let is_end = matches!(exit.kind, ExitKind::End | ExitKind::Return);
+        match exit.value().filter(|_| is_end) {
+            _ if exit.kind == ExitKind::Panic => {}
             // This gives an `Err` or a `None`.
-            (ExitKind::Error, _) if says.is_good() => continue,
-            (ExitKind::Return, Kind::Return { value }) => value.map(|value| exit.code.at(value)),
-            (ExitKind::End | ExitKind::Return, _) => Some(exit.code),
-            _ => None,
-        };
-        match value {
+            _ if exit.kind == ExitKind::Error && says.is_good() => {}
             Some(value) => goals.push(Goal::Exit(value, says)),
             None => return Needs::NEVER,
         }

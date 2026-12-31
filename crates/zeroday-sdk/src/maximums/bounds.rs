@@ -2,18 +2,23 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
-use super::changes::{ChangesIn, Effect};
-use super::checked::{Checked, end_of, own_code};
-use super::checks::Check;
-use super::copies::{Copied, What, copied};
-use super::far::End;
+use zeroday_ast::Kind;
+
+use super::checked::{Checked, own_code};
+use super::checks::{Check, Region};
+use super::copies::{Copied, Followed, What, followed};
+use super::far::{End, Far};
 use super::helpers::Limited;
 use super::names::Name;
 use super::others::Known;
+use super::same::Same;
+use super::spans::Spans;
 use super::values::{is_signed, is_unsigned, is_value};
 use crate::Code;
+use crate::comparison::{ChangedIn, Harmful, Harmless};
 
 /// So that strange code does not take forever. What is over this has no limit.
 const MAX_USES: usize = 100_000;
@@ -88,51 +93,86 @@ impl<'a> Bound<'a> {
 /// Looks for the places where the checks of a function say something.
 struct Search<'c, 'a> {
     checked: &'c Checked<'a>,
-    changes: ChangesIn<'a>,
+    same: Same<'a>,
     /// Where each number is used.
-    uses: HashMap<Name<'a>, Vec<Code<'a>>>,
-    /// The variables that are the same number as another one, by the name of that.
-    copies: HashMap<Name<'a>, Vec<Copied<'a>>>,
+    uses: HashMap<Name<'a>, Rc<Vec<Code<'a>>>>,
+    /// The uses where a new variable gets the number, or something that is made from it.
+    copies: HashMap<Name<'a>, Vec<Code<'a>>>,
     /// What we found out before, since many checks can be about one number. The first is whether
     /// a number surely has a sign, and whether it surely has none.
     signs: RefCell<HashMap<Code<'a>, [bool; 2]>>,
-    next: RefCell<HashMap<(Code<'a>, What), Option<Copied<'a>>>>,
+    next: RefCell<HashMap<(Code<'a>, What), Rc<Followed<'a>>>>,
+    /// The smallest number that some code can be, if we know it already.
+    least: HashMap<Code<'a>, u128>,
     /// How many places can still follow.
     left: usize,
     found: Vec<Bound<'a>>,
 }
 
-pub(super) fn bounds<'a>(checked: &Checked<'a>, changes: ChangesIn<'a>) -> Vec<Bound<'a>> {
+pub(super) fn bounds<'a>(
+    checked: &Checked<'a>,
+    changed: Rc<ChangedIn>,
+    spans: &mut Spans<'a>,
+) -> Vec<Bound<'a>> {
+    let mut uses: HashMap<Name, Vec<Code>> = HashMap::new();
+    let mut copies: HashMap<Name, Vec<Code>> = HashMap::new();
+    for code in own_code(checked.function).filter(|&code| is_value(code)) {
+        let name = Name::of(code);
+        if is_copied(code) {
+            copies.entry(name.clone()).or_default().push(code);
+        }
+        uses.entry(name).or_default().push(code);
+    }
+    let uses = uses.into_iter();
     let mut search = Search {
         checked,
-        changes,
-        uses: HashMap::new(),
-        copies: HashMap::new(),
+        same: Same::new(checked.function, changed),
+        uses: uses.map(|(name, uses)| (name, Rc::new(uses))).collect(),
+        copies,
         signs: RefCell::default(),
         next: RefCell::default(),
+        least: HashMap::new(),
         left: MAX_USES,
         found: Vec::new(),
     };
-    for code in own_code(checked.function).filter(|&code| is_value(code)) {
-        let name = Name::of(code);
-        let copy = copied(code, What::Least).filter(|copy| copy.is_same && copy.target.is_none());
-        if let Some(copy) = copy {
-            search.copies.entry(name.clone()).or_default().push(copy);
-        }
-        search.uses.entry(name).or_default().push(code);
-    }
-    for is_most in [true, false] {
+    // To know that `count - 1` has the maximum too, we need the minimum first.
+    for is_most in [false, true] {
         search.left = MAX_USES;
         let given = checked.given.iter();
         for limited in given.filter(|one| one.end.is_most() == is_most) {
             search.follow_given(limited);
         }
-        let checks = checked.checks.iter();
+        let checks = checked.checks.iter().chain(&checked.from_callers);
         for check in checks.filter(|check| check.limited.end.is_most() == is_most) {
             search.follow(check);
         }
     }
+    search.left = MAX_USES;
+    let mut seen = 0;
+    for code in spans.sources(checked) {
+        let new = search.found[seen..].iter();
+        new.for_each(|bound| spans.add(bound));
+        seen = search.found.len();
+        let given = spans.of_source(checked.function, code);
+        for limited in given.into_iter().flat_map(|given| given.limits(code)) {
+            search.follow_given(&limited);
+        }
+    }
+    let new = search.found[seen..].iter();
+    new.for_each(|bound| spans.add(bound));
     search.found
+}
+
+/// Whether a new variable gets a number, or something that has the same maximum or minimum.
+fn is_copied(code: Code) -> bool {
+    let most = What::Most {
+        is_not_negative: true,
+        number: Some(0),
+    };
+    let is_let = |copy: Copied| matches!(copy.since.kind(), Kind::Let { .. });
+    [most, What::Least]
+        .into_iter()
+        .any(|what| followed(code, what, None).copied.is_some_and(is_let))
 }
 
 impl<'a> Search<'_, 'a> {
@@ -152,9 +192,12 @@ impl<'a> Search<'_, 'a> {
         } else {
             &mut bound.uses
         };
+        let followed = self.followed(limited, code, says, Region::end_of(code));
         places.push(code);
+        places.extend(&followed.made);
+        self.note_least(says, code);
         self.add(bound);
-        if let Some(check) = self.next(limited, code, says) {
+        if let Some(check) = next(limited, says, &followed) {
             self.follow(&check);
         }
     }
@@ -180,27 +223,38 @@ impl<'a> Search<'_, 'a> {
     /// Adds what a check says, and gives the same for every variable that gets such a number.
     fn places_of(&mut self, check: &Check<'a>) -> Vec<Check<'a>> {
         let mut found: BTreeMap<Says, Bound> = BTreeMap::new();
-        let mut next = Vec::new();
-        let by_end = self.end_of_by(check);
+        let mut todo = Vec::new();
+        let by = self.changes_of_by(&check.limited);
         for known in check.limited.names() {
-            let Some(part) = self.part(check, &known) else {
+            let harmless = harmless(known.end);
+            let changes = self.same.changes(&known.name, harmless);
+            if !check.limited.is_untouched(&changes) {
                 continue;
-            };
+            }
+            let since = known.since.unwrap_or(check.limited.since);
             let list = known.name.without_length(known.parts_of_length);
             let names = [(Some(&known.name), false), (list.as_ref(), true)];
             for (name, is_list) in names {
-                let all = name.and_then(|name| self.uses.get(name));
-                let all = all.into_iter().flatten().copied();
-                let all = all.filter(|one| part.range.contains(&one.range().start));
-                for one in all.collect::<Vec<_>>() {
+                let Some(all) = name.and_then(|name| self.uses.get(name)) else {
+                    continue;
+                };
+                let uses = (all, is_list);
+                let uses = self.same.uses_since(&known.name, harmless, since, uses);
+                let range = check.region.start..check.region.end();
+                let uses = uses.iter().copied();
+                for one in uses.filter(|one| range.contains(&one.range().start)) {
                     self.left = self.left.saturating_sub(1);
-                    let at = one.range().start;
-                    let is_by_changed = check.limited.is_by_changed || at >= by_end;
+                    let can_be_negative = self.checked.can_be_negative(&known, one);
+                    let by_since = check.limited.by_since;
+                    let is_by_same = by.iter().all(|by| self.same.is_same(by, by_since, one));
                     let says = Says {
-                        end: known.end,
+                        end: match is_list && known.name.counts_characters() {
+                            true => in_bytes(known.end),
+                            false => known.end,
+                        },
                         is_sure: known.is_sure,
-                        can_be_negative: self.can_be_negative(check, &part, at),
-                        is_by_changed,
+                        can_be_negative,
+                        is_by_changed: check.limited.is_by_changed || !is_by_same,
                     };
                     let bound = found.entry(says);
                     let bound = bound.or_insert_with(|| Bound::new(&check.limited, says));
@@ -209,23 +263,29 @@ impl<'a> Search<'_, 'a> {
                     } else {
                         &mut bound.uses
                     };
-                    places.push(one);
                     let limited = Limited {
                         parts_of_length: if is_list { 1 } else { 0 },
                         ..check.limited.clone()
                     };
-                    next.extend(self.next(&limited, one, says));
+                    if !is_list {
+                        self.note_least(says, one);
+                    }
+                    let followed = self.followed(&limited, one, says, Region::end_of(one));
+                    places.push(one);
+                    places.extend(&followed.made);
+                    todo.extend(next(&limited, says, &followed));
                 }
             }
-            next.extend(self.earlier_copies(check, &known));
+            todo.extend(self.earlier_copies(check, &known));
         }
         for mut bound in found.into_values() {
             for places in [&mut bound.uses, &mut bound.lists] {
-                places.sort_unstable_by_key(|code| code.range().start);
+                places.sort_unstable_by_key(|code| (code.range().start, code.range().end));
+                places.dedup();
             }
             self.add(bound);
         }
-        next
+        todo
     }
 
     fn add(&mut self, bound: Bound<'a>) {
@@ -237,27 +297,35 @@ impl<'a> Search<'_, 'a> {
         }
     }
 
-    /// Where a check says something about one of the numbers.
-    fn part(&self, check: &Check<'a>, known: &Known<'a>) -> Option<Part> {
-        let mut check = check.clone();
-        let between = &mut check.limited.between;
-        between.start = known
-            .since
-            .map_or(between.start, |since| since.min(between.start));
-        let harmless = harmless(known.end, || self.signs(check.limited.number)[0]);
-        let end = end_of(&check, &known.name, &self.changes, harmless)?;
-        // After `let all = n * 4; if all < 0 { return; }`, `n -= 1` does not change `all`.
-        let is_own = known.name == check.limited.name() && !check.limited.is_positive;
-        let same_sign = match is_own {
-            true => Some(end),
-            false => end_of(&check, &known.name, &self.changes, Some(Effect::Written)),
+    /// Everything after that the number is another one that the check compared with. From there on,
+    /// `count <= left` says nothing about `left`.
+    fn changes_of_by(&self, limited: &Limited<'a>) -> Vec<Arc<Harmful>> {
+        let Some(by) = limited.by.filter(|_| !limited.is_by_changed) else {
+            return Vec::new();
         };
-        Some(Part {
-            range: check.region.start..end,
-            same_sign: same_sign.unwrap_or(0),
-        })
+        let harmless = match limited.end {
+            End::Most(_) => Harmless::Larger { surely: false },
+            End::Least(_) | End::NotZero => Harmless::Smaller { surely: false },
+        };
+        // The `names` of a `names.len()` is not a part of its own.
+        let mut end = 0;
+        let parts = by.inside().filter(|&part| {
+            let is_new = is_value(part) && part.range().start >= end;
+            if is_new {
+                end = part.range().end;
+            }
+            is_new
+        });
+        let changes = parts.map(|part| {
+            // In `left - size`, a larger `size` makes all of it smaller.
+            let is_all = part == by.without_casts();
+            let harmless = if is_all { harmless } else { Harmless::Nothing };
+            self.same.changes(&Name::of(part), harmless)
+        });
+        changes.filter(|changes| !changes.never()).collect()
     }
 
+    /// Whether we know that a number has a sign, and whether we know that it has none.
     fn signs(&self, number: Code<'a>) -> [bool; 2] {
         let known = self.signs.borrow().get(&number).copied();
         known.unwrap_or_else(|| {
@@ -267,68 +335,60 @@ impl<'a> Search<'_, 'a> {
         })
     }
 
-    fn can_be_negative(&self, check: &Check<'a>, part: &Part, at: usize) -> bool {
-        self.checked.can_be_negative(&check.limited, at)
-            || check.limited.is_signed && at >= part.same_sign
+    fn note_least(&mut self, says: Says, code: Code<'a>) {
+        if let End::Least(Far {
+            number: Some(number),
+            ..
+        }) = says.end
+        {
+            let least = self.least.entry(code).or_default();
+            *least = number.max(*least);
+        }
     }
 
-    /// Where the number is another one that the check compared with. From there on,
-    /// `count <= left` says nothing about `left`.
-    fn end_of_by(&self, check: &Check<'a>) -> usize {
-        let Some(by) = check.limited.by else {
-            return usize::MAX;
-        };
-        let harmless = match check.limited.end {
-            End::Most(_) => self.signs(by)[1].then_some(Effect::Larger),
-            End::Least(_) | End::NotZero => Some(Effect::Smaller),
-        };
-        let parts = by.inside().filter(|&part| is_value(part));
-        let ends = parts.map(|part| {
-            // In `left - size`, a larger `size` makes all of it smaller.
-            let harmless = harmless.filter(|_| part == by.without_casts());
-            let name = Name::of(part);
-            let end = end_of(check, &name, &self.changes, harmless);
-            let is_over = |&end: &usize| end < check.region.end();
-            end.map_or(0, |end| Some(end).filter(is_over).unwrap_or(usize::MAX))
-        });
-        ends.min().unwrap_or(usize::MAX)
-    }
-
-    /// The same check for the variable that gets this number.
-    fn next(&self, limited: &Limited<'a>, code: Code<'a>, says: Says) -> Option<Check<'a>> {
-        let what = match limited.parts_of_length {
-            0 => What::of(says.end, says.can_be_negative),
-            _ => What::List,
+    /// What some code with this maximum or minimum goes on to. It is for a region.
+    fn followed(
+        &self,
+        limited: &Limited<'a>,
+        code: Code<'a>,
+        says: Says,
+        region: Region<'a>,
+    ) -> Rc<Followed<'a>> {
+        let what = match says.end {
+            _ if limited.parts_of_length > 0 => What::List,
+            End::Most(far) => What::Most {
+                is_not_negative: self.is_not_negative(limited, code, says, region),
+                number: far.number.filter(|_| says.is_sure),
+            },
+            End::Least(_) => What::Least,
+            End::NotZero => What::NotZero,
         };
         let mut known = self.next.borrow_mut();
-        let copy = (*known
+        let least = self.least.get(&code).copied();
+        let found = known
             .entry((code, what))
-            .or_insert_with(|| copied(code, what)))?;
-        // In `left = count.min(left - 1)`, it is compared with what was there before.
-        let is_by_changed = || {
-            let (target, by) = (Name::of(copy.target?), limited.by?);
-            let mut parts = by.inside().filter(|&part| is_value(part));
-            Some(parts.any(|part| Name::of(part).is_same_variable(&target)))
-        };
-        let limited = Limited {
-            number: copy.variable,
-            field: match what {
-                What::List => vec![".len()"],
-                _ => Vec::new(),
-            },
-            end: says.end,
-            is_sure: says.is_sure,
-            is_positive: !says.can_be_negative,
-            is_by_changed: says.is_by_changed || is_by_changed() == Some(true),
-            is_copy: true,
-            between: 0..0,
-            ..limited.clone()
-        };
-        Some(Check {
-            limited,
-            region: copy.region,
-            ways: Vec::new(),
-        })
+            .or_insert_with(|| Rc::new(followed(code, what, least)));
+        Rc::clone(found)
+    }
+
+    /// Whether a number is surely not less than zero, also if nobody wrote its type down.
+    fn is_not_negative(
+        &self,
+        limited: &Limited<'a>,
+        code: Code<'a>,
+        says: Says,
+        region: Region<'a>,
+    ) -> bool {
+        match self.signs(code) {
+            [true, _] => !says.can_be_negative,
+            [_, true] => true,
+            _ => {
+                limited.is_positive && !says.can_be_negative
+                    || self
+                        .checked
+                        .is_not_negative_in(&Name::of(code), code, region)
+            }
+        }
     }
 
     /// The same check for the `size` in
@@ -336,44 +396,88 @@ impl<'a> Search<'_, 'a> {
     fn earlier_copies(&self, check: &Check<'a>, known: &Known<'a>) -> Vec<Check<'a>> {
         let copies = self.copies.get(&known.name).into_iter().flatten();
         let start = check.region.start;
-        let copies = copies.filter(|copy| {
-            copy.region.start <= check.limited.between.start.min(start) && start < copy.region.end()
-        });
-        let checks = copies.rev().take(MAX_COPIES).filter_map(|copy| {
-            let since = known.since.unwrap_or(copy.region.start);
-            let mut check = check.clone();
-            check.limited.between.start = since.min(copy.region.start);
+        let copies = copies.filter(|copy| copy.range().start < start);
+        let checks = copies.rev().take(MAX_COPIES).filter_map(|&copy| {
             // The number has to be the same from there on.
-            end_of(&check, &known.name, &self.changes, None)?;
-            check.limited = Limited {
-                number: copy.variable,
-                field: Vec::new(),
-                parts_of_length: 0,
-                is_copy: true,
+            let changes = self.same.changes(&known.name, Harmless::Nothing);
+            let since = known.since.unwrap_or(check.limited.since);
+            if !self.same.is_same(&changes, copy, since) {
+                return None;
+            }
+            let says = Says {
                 end: known.end,
                 is_sure: known.is_sure,
-                ..check.limited
+                can_be_negative: known.is_signed
+                    && !self
+                        .checked
+                        .is_not_negative_in(&known.name, copy, check.region),
+                is_by_changed: check.limited.is_by_changed,
             };
-            Some(check)
+            let limited = Limited {
+                parts_of_length: 0,
+                ..check.limited.clone()
+            };
+            let followed = self.followed(&limited, copy, says, check.region);
+            let next = next(&limited, says, &followed)?;
+            let is_there = next.region.start <= start && start < next.region.end();
+            is_there.then_some(Check {
+                region: check.region,
+                ..next
+            })
         });
         checks.collect()
     }
 }
 
-/// From where to where a check says something about a number.
-struct Part {
-    range: Range<usize>,
-    /// From here on, it can be less than zero.
-    same_sign: usize,
+/// The same check for the variable that gets a number.
+fn next<'a>(limited: &Limited<'a>, says: Says, followed: &Followed<'a>) -> Option<Check<'a>> {
+    let copy = followed.copied?;
+    let is_not_negative = match copy.what {
+        What::Most {
+            is_not_negative, ..
+        } => is_not_negative,
+        _ => !says.can_be_negative,
+    };
+    let limited = Limited {
+        number: copy.variable,
+        field: match copy.what {
+            What::List => vec![".len()"],
+            _ => Vec::new(),
+        },
+        end: match copy.what {
+            What::NotZero => End::NotZero,
+            _ => says.end,
+        },
+        is_sure: says.is_sure,
+        is_signed: copy.is_signed.unwrap_or(limited.is_signed) && says.end.is_most(),
+        is_positive: is_not_negative,
+        is_by_changed: says.is_by_changed,
+        is_copy: true,
+        since: copy.since,
+        untouched: None,
+        ..limited.clone()
+    };
+    Some(Check {
+        limited,
+        region: copy.region,
+    })
 }
 
-/// A change that keeps this maximum or minimum. If there is a sign, `count += size` can make it
-/// smaller. Only then we ask whether it is zero, and not how large it is.
-pub(super) fn harmless(end: End, is_signed: impl FnOnce() -> bool) -> Option<Effect> {
+/// A change that keeps this maximum or minimum. Only then we ask whether it is zero, and not how
+/// large it is.
+pub(super) fn harmless(end: End) -> Harmless {
     match end {
-        End::Most(_) => Some(Effect::Smaller),
-        End::Least(_) => (!is_signed()).then_some(Effect::Larger),
-        End::NotZero => None,
+        End::Most(_) => Harmless::Smaller { surely: false },
+        End::Least(_) => Harmless::Larger { surely: false },
+        End::NotZero => Harmless::Nothing,
+    }
+}
+
+/// The maximum of a text in bytes, if this is for its characters.
+fn in_bytes(end: End) -> End {
+    match end {
+        End::Most(far) => End::Most(far.times(4)),
+        _ => end,
     }
 }
 

@@ -1,17 +1,18 @@
 //! Finds out which functions always do something, on every way through them.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use zeroday_ast::{Certainty, ExitKind, Guess, Place, Walk};
 
-use crate::fate::Fate;
+use crate::error_end::Spot;
 use crate::{Code, Exit, Kind, ProjectCx, RuleRun};
 
 impl<'a> Code<'a> {
-    /// Whether this is a call of something with this name, or of a function of yours that always
-    /// calls it before it ends well, also through others. With this, the questions about the
-    /// order also work if somebody moved the call into a helper.
+    /// Whether something with this name surely went well once this code is done. It finds the calls
+    /// of it, and of each function of yours that always calls it before it ends well, also through
+    /// others. With this, the questions about the order also work if somebody moved the call into a
+    /// helper.
     ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx};
@@ -26,19 +27,28 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     ///
-    /// For a function, it says whether that always calls it. `false` for other code, also for a
-    /// closure, because nobody knows whether it runs.
+    /// For a function, it says whether that always calls it. `false` for a closure, because nobody
+    /// knows whether it runs.
     ///
     /// A helper that leaves with an error before the call still counts, because most code then
     /// stops too. One that gives a `StatusCode::FORBIDDEN` without an `Err` does not count, because
     /// the code after it can go on. If a call can go to several functions, all of them have to do
     /// it.
     ///
-    /// **This is for something that has to go well, such as a check or a line in the audit log. So a
-    /// call does not count if nobody looks at its error**, as in `check();`, `let _ = check();`,
+    /// **This is for something that has to go well, such as a check or a line in the audit log. So it
+    /// counts from where somebody looks at its error.** In `check()?`, that is right away. But in
+    /// `let r = check(); delete(); r?;`, it is the `r` at the end, so nobody checked before the
+    /// `delete()`. The same is so for `try_join!(check(), delete())?`, which runs both at the same
+    /// time. So ask this about all code, as in the example, and not only about calls.
+    ///
+    /// A call does not count if nobody looks at its error, as in `check();`, `let _ = check();`,
     /// `check().ok();` or `spawn(check());`. The code goes on there, whatever the check said. An
-    /// `async` one also needs an `.await` or a `join!`, because it never runs without that. If you
-    /// cannot do more when it fails, as with `let _ = remove_file(path);`, use
+    /// `async` one also needs an `.await` or a `join!`, because it never runs without that. It can be
+    /// in a list or a `JoinSet` before that. In `timeout(limit, check()).await?`, the `?` only says
+    /// that there was enough time, so it takes one more. If zeroday cannot follow the error, the call
+    /// does not count either.
+    ///
+    /// If you cannot do more when it fails, as with `let _ = remove_file(path);`, use
     /// [`Code::always_tries`].
     ///
     /// A `false` or a `None` is no error. So with a check that gives a `bool`, a `check();` counts,
@@ -77,8 +87,8 @@ impl<'a> Code<'a> {
     /// `sync(path)?; remove_file(path)`, the file is still there if the `sync` fails. Only a panic
     /// before it does not matter.
     ///
-    /// An `async` call has to run, so `let _ = tokio::fs::remove_file(path);` without an `.await` does
-    /// not count. In a `spawn(..)`, it does.
+    /// An `async` call has to run, so `let _ = tokio::fs::remove_file(path);` does not count, and with
+    /// `let later = remove_file(path); later.await;`, it is the `.await`. In a `spawn(..)`, it does count.
     ///
     /// Do not use this for a check. After `let _ = check(user);`, the code goes on for everybody. It
     /// is also wrong for something that has to be there, such as a line in the audit log. For more
@@ -92,32 +102,14 @@ impl<'a> Code<'a> {
     }
 
     fn always_does(self, question: &'static str, name: &str, also_if_it_fails: bool) -> bool {
-        let is_function = matches!(self.kind(), Kind::Function { .. });
-        if !is_function && !self.is_call() {
-            return false;
-        }
         self.run.check_name(question, name);
         let is_it = |code: Code| {
-            code.is_call()
-                && (code.has_single_name(name) || code.is_surely_named(name))
-                && code.does_it(also_if_it_fails)
+            code.is_call() && (code.has_single_name(name) || code.is_surely_named(name))
         };
-        if is_it(self) {
-            return true;
-        }
         let find = || Doers::find(self.run, is_it, also_if_it_fails);
         let sources = self.sources();
         let doers = sources.always_calling(name, also_if_it_fails, find);
-        doers.get().is_some_and(|doers| match is_function {
-            true => doers.functions.contains(&self.place),
-            false => doers.do_it_in(self),
-        })
-    }
-
-    /// Whether this call does what somebody wants from it. For a check, somebody also has to look at
-    /// its error.
-    fn does_it(self, also_if_it_fails: bool) -> bool {
-        self.fate(false) >= least_fate(also_if_it_fails)
+        doers.get().is_some_and(|doers| doers.did_it_at(self))
     }
 
     /// Whether this only goes to these functions.
@@ -126,14 +118,6 @@ impl<'a> Code<'a> {
         let mut targets = targets.iter();
         let is_one = |target: &Code| functions.contains(&target.place);
         targets.next().is_some_and(is_one) && targets.all(is_one)
-    }
-}
-
-/// What has to happen to a call so that it counts.
-fn least_fate(also_if_it_fails: bool) -> Fate {
-    match also_if_it_fails {
-        true => Fate::Ignored,
-        false => Fate::Seen,
     }
 }
 
@@ -148,9 +132,9 @@ pub struct Always<'a, 's> {
 
 impl<'a> ProjectCx<'a> {
     /// Finds out which functions of the project always do something that `wanted` accepts before
-    /// they end well. This is [`Code::always_calls`] for more than a name, so a call does not count
-    /// if nobody looks at its error. If you cannot do more when it fails, as when you clean up, add
-    /// [`Always::also_if_it_fails`].
+    /// they end well. This is [`Code::always_calls`] for more than a name, so a call only counts from
+    /// where somebody looks at its error. If you cannot do more when it fails, as when you clean up,
+    /// add [`Always::also_if_it_fails`].
     ///
     /// ```
     /// use zeroday_sdk::{Findings, ProjectCx, words};
@@ -225,27 +209,26 @@ impl<'a> Always<'a, '_> {
         self
     }
 
-    /// Whether this is something wanted, a call of a function that always does it, or such a
-    /// function itself. So it also fits into [`Code::is_always_after`] and
-    /// [`Code::exits_without`].
+    /// Whether something wanted surely went well once this code is done, or whether this is a function
+    /// that always does it. So it also fits into [`Code::is_always_after`] and
+    /// [`Code::exits_without`]. For a call where somebody only looks at the error later, that place
+    /// counts, see [`Code::always_calls`].
     pub fn done_by(&self, code: Code<'a>) -> bool {
-        let is_it = |code: Code<'a>| {
-            (self.wanted)(code) && (!code.is_call() || code.does_it(self.also_if_it_fails))
-        };
-        let find = || Doers::find(self.run, is_it, self.also_if_it_fails);
-        let doers = || self.doers.get_or_init(find);
-        match code.kind() {
-            Kind::Function { .. } => doers().functions.contains(&code.place),
-            _ => is_it(code) || code.is_call() && doers().do_it_in(code),
-        }
+        let find = || Doers::find(self.run, &self.wanted, self.also_if_it_fails);
+        let is_other = !code.is_call() && !matches!(code.kind(), Kind::Function { .. });
+        is_other && (self.wanted)(code) || self.doers.get_or_init(find).did_it_at(code)
     }
 }
 
-/// The functions of the project that always do something. For a check, that is before they end
-/// well. To clean up, it is on every way, also before an error.
+/// Where the project surely did something. For a check, that is where somebody looks at its error. To
+/// clean up, it is where the call ran.
 #[derive(Default)]
 pub(crate) struct Doers {
+    /// The functions that always do it before they end well. To clean up, they also do it before an
+    /// error.
     functions: HashSet<Place>,
+    /// The code that only runs after it.
+    after: HashSet<Place>,
     also_if_it_fails: bool,
 }
 
@@ -260,24 +243,61 @@ impl Doers {
             ..Doers::default()
         };
         // We already know about the functions that this one calls.
-        for function in functions_leading_to(run, &wanted) {
-            let is_it = |code: Code<'a>| wanted(code) || code.is_call() && doers.do_it_in(code);
-            let exits = function.exits_without(is_it);
+        for code in leading_to(run, &wanted) {
+            doers.look_into(code, &wanted);
+            if !matches!(code.kind(), Kind::Function { .. }) {
+                continue;
+            }
+            let is_other = |code: Code<'a>| !code.is_call() && wanted(code);
+            let exits = code.exits_without(|code| doers.did_it_at(code) || is_other(code));
             let is_fine = |exit: &Exit| match also_if_it_fails {
                 true => exit.kind == ExitKind::Panic,
                 false => exit.is_error(),
             };
             if exits.iter().all(is_fine) {
-                doers.functions.insert(function.place);
+                doers.functions.insert(code.place);
             }
         }
         doers
     }
 
-    /// Whether this call always gets to it. If nobody looks at the error, or at the `None` of an
-    /// `Option`, the code goes on after one that came before it.
-    fn do_it_in(&self, call: Code<'_>) -> bool {
-        call.only_goes_to(&self.functions) && call.fate(true) >= least_fate(self.also_if_it_fails)
+    /// Whether this is such a function, or code after which it was surely done.
+    fn did_it_at(&self, code: Code) -> bool {
+        self.after.contains(&code.place) || self.functions.contains(&code.place)
+    }
+
+    /// Finds where the calls in some code did it.
+    fn look_into<'a>(&mut self, code: Code<'a>, wanted: impl Fn(Code<'a>) -> bool) {
+        // One place can be about several calls, as after `if x { check(a) } else { check(b) }`.
+        let mut calls_at: HashMap<Code<'a>, (bool, Vec<Code<'a>>)> = HashMap::new();
+        for call in code.inside().filter(|code| code.is_call()) {
+            let is_wanted = wanted(call);
+            if !is_wanted && !call.only_goes_to(&self.functions) {
+                continue;
+            }
+            // After a helper that gives a `None`, nobody knows if it got to the call.
+            let end = call.error_end(!is_wanted);
+            let spots: Vec<Spot> = match self.also_if_it_fails {
+                true => end.runs.iter().filter_map(|run| run.at).collect(),
+                false => end.seen,
+            };
+            for spot in spots {
+                if spot.is_right_after(call) {
+                    self.after.insert(call.place);
+                }
+                let (is_direct, calls) = calls_at.entry(spot.code).or_default();
+                *is_direct |= spot.is_direct;
+                calls.push(call);
+            }
+        }
+        let sure = calls_at.into_iter().filter(|(code, (is_direct, calls))| {
+            let spot = Spot {
+                code: *code,
+                is_direct: *is_direct,
+            };
+            spot.is_behind(calls)
+        });
+        self.after.extend(sure.map(|(code, _)| code.place));
     }
 }
 
@@ -287,6 +307,13 @@ pub(crate) fn functions_leading_to<'a>(
     run: &'a RuleRun<'a>,
     wanted: impl Fn(Code<'a>) -> bool,
 ) -> Vec<Code<'a>> {
+    let mut all = leading_to(run, wanted);
+    all.retain(|code| matches!(code.kind(), Kind::Function { .. }));
+    all
+}
+
+/// The same with other code that calls something, such as the value of a `static`.
+fn leading_to<'a>(run: &'a RuleRun<'a>, wanted: impl Fn(Code<'a>) -> bool) -> Vec<Code<'a>> {
     let at = |place: Place| Code::new(run, place);
     let project = run.sources.project();
     let calls = project.calls();
@@ -299,7 +326,6 @@ pub(crate) fn functions_leading_to<'a>(
         .in_order(|_| Guess::Any)
         .into_iter()
         .flatten()
-        .filter(|&place| matches!(at(place).kind(), Kind::Function { .. }))
         .collect();
     let all = functions.iter().flat_map(|&function| at(function).inside());
     let found = all.filter(|&code| wanted(code)).map(|code| code.place);

@@ -1,16 +1,18 @@
 //! Finds out what a function makes sure of, such as `fn check(count: u64) -> Result<(), Error>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use zeroday_ast::{ExitKind, Kind, Literal};
 
 use super::bounds::harmless;
-use super::changes::{Changes, ChangesIn, Effect};
-use super::checked::Checked;
+use super::changes::Changes;
+use super::checked::{Checked, is_not_negative};
 use super::checks::{Check, limited_if};
 use super::helpers::{By, CheckHelpers, Limited, Outcome, Promise};
 use super::names::{Field, Name};
-use super::values::is_signed;
+use super::others::Known;
+use super::same::Same;
+use crate::comparison::Harmless;
 use crate::{Code, Exit, ProjectCx};
 
 /// How many functions can be between a number and its check.
@@ -66,14 +68,15 @@ fn promises<'a>(
     if params.is_empty() || !can_check {
         return Vec::new();
     }
-    let changes = changes.in_function(function);
-    let inputs = Inputs { params, changes };
+    let same = Same::new(function, changes.changed_in(function));
+    let inputs = Inputs {
+        function,
+        params,
+        same,
+    };
     let known = checked.checks.iter();
-    let known = known.map(|check| {
-        let is_negative = checked.can_be_negative(&check.limited, check.region.end());
-        (check, inputs.promises(&check.limited, is_negative))
-    });
-    let known: Vec<(&Check, Vec<Promise>)> = known
+    let known = known.map(|check| (check, inputs.promises(&check.limited)));
+    let known: Vec<(&Check, Vec<(Known, Promise)>)> = known
         .filter(|(_, all)| !all.is_empty())
         .take(MAX_CHECKS)
         .collect();
@@ -91,24 +94,36 @@ fn promises<'a>(
                 let (exit, all) = (exit.code.range(), check.region.code.range());
                 all.start <= exit.start && check.region.start <= exit.end && exit.end <= all.end
             });
-            let mut here: Vec<Promise> = before.flat_map(|(_, all)| all).cloned().collect();
+            let before = before.flat_map(|(_, all)| {
+                all.iter().map(|(known, promise)| Promise {
+                    is_signed: checked.can_be_negative(known, exit.code),
+                    ..promise.clone()
+                })
+            });
+            let mut here: Vec<Promise> = before.collect();
             let by_value = match outcome {
                 Outcome::Any => Vec::new(),
                 Outcome::Good => helpers.limited_after(value, outcome),
                 Outcome::True => limited_if(value, true, helpers),
                 Outcome::False => limited_if(value, false, helpers),
             };
-            let not_negative = by_value.iter().filter_map(Limited::not_negative);
-            let not_negative: Vec<Name> = not_negative.collect();
-            for limited in &by_value {
-                let is_negative = checked.can_be_negative(limited, value.range().start)
-                    && !not_negative.contains(&limited.name());
-                here.extend(inputs.promises(limited, is_negative));
-            }
+            let new = by_value.iter().flat_map(|limited| inputs.promises(limited));
+            let new: Vec<(Known, Promise)> = new.collect();
+            let not_negative = new.iter().filter(|(known, _)| is_not_negative(known.end));
+            let not_negative: HashSet<&Name> = not_negative.map(|(known, _)| &known.name).collect();
+            here.extend(new.iter().map(|(known, promise)| Promise {
+                is_signed: checked.can_be_negative(known, value)
+                    && !not_negative.contains(&known.name),
+                ..promise.clone()
+            }));
             left = Some(match left {
                 None => here,
                 Some(mut left) => {
-                    left.retain(|promise| here.iter().any(|one| one.is_same(promise)));
+                    left.retain_mut(|promise| {
+                        let other = here.iter().find(|one| one.is_same(promise));
+                        promise.is_signed |= other.is_some_and(|one| one.is_signed);
+                        other.is_some()
+                    });
                     left
                 }
             });
@@ -120,7 +135,7 @@ fn promises<'a>(
 }
 
 /// What an exit gives back. For `true` and `false`, that is the `x` in `Ok(x)`.
-fn value(exit: Exit<'_>, outcome: Outcome) -> Code<'_> {
+pub(super) fn value(exit: Exit<'_>, outcome: Outcome) -> Code<'_> {
     let value = exit.value().unwrap_or(exit.code);
     let is_question = matches!(outcome, Outcome::False | Outcome::True);
     match (value.name(), &value.args()[..]) {
@@ -130,7 +145,7 @@ fn value(exit: Exit<'_>, outcome: Outcome) -> Code<'_> {
 }
 
 /// Whether a function can have this outcome where it ends.
-fn can_be(exit: Exit, outcome: Outcome) -> bool {
+pub(super) fn can_be(exit: Exit, outcome: Outcome) -> bool {
     let value = value(exit, outcome);
     let is_bool =
         |text| matches!(value.kind(), Kind::Literal(Literal::Bool)) && value.text() == text;
@@ -146,26 +161,32 @@ fn can_be(exit: Exit, outcome: Outcome) -> bool {
 
 /// The inputs of a function, and what it changes.
 struct Inputs<'a> {
+    function: Code<'a>,
     params: Vec<Code<'a>>,
-    changes: ChangesIn<'a>,
+    same: Same<'a>,
 }
 
 impl<'a> Inputs<'a> {
     /// The inputs that a check limits, or a part of one such as `self.count`.
-    fn promises(&self, limited: &Limited<'a>, can_be_negative: bool) -> Vec<Promise<'a>> {
+    fn promises(&self, limited: &Limited<'a>) -> Vec<(Known<'a>, Promise<'a>)> {
         let by = match limited.by {
             None => By::Nothing,
             Some(by) => {
-                let input = self.input(&Name::of(by.without_casts()), limited, || None);
+                let name = Name::of(by.without_casts());
+                let input = self.input(&name, limited.by_since, Harmless::Nothing);
                 let input = input.filter(|(_, field)| field.is_empty());
                 input.map_or(By::Code(by), |(input, _)| By::Input(input))
             }
         };
         let names = limited.names().into_iter();
         let all = names.filter_map(|known| {
-            let harmless = || harmless(known.end, || is_signed(limited.number));
-            let (input, field) = self.input(&known.name, limited, harmless)?;
-            Some(Promise {
+            let since = known.since.unwrap_or(limited.since);
+            let harmless = harmless(known.end);
+            let changes = self.same.changes(&known.name, harmless);
+            let (input, field) = self
+                .input(&known.name, since, harmless)
+                .filter(|_| limited.is_untouched(&changes))?;
+            let promise = Promise {
                 outcome: Outcome::Any,
                 input,
                 field,
@@ -174,8 +195,9 @@ impl<'a> Inputs<'a> {
                 end: known.end,
                 check: limited.check,
                 is_sure: known.is_sure,
-                is_signed: can_be_negative,
-            })
+                is_signed: known.is_signed,
+            };
+            Some((known, promise))
         });
         all.collect()
     }
@@ -185,8 +207,8 @@ impl<'a> Inputs<'a> {
     fn input(
         &self,
         name: &Name<'a>,
-        limited: &Limited<'a>,
-        harmless: impl FnOnce() -> Option<Effect>,
+        since: Code<'a>,
+        harmless: Harmless,
     ) -> Option<(Code<'a>, Field<'a>)> {
         let (created_by, field) = name.parts()?;
         if !self.params.contains(&created_by) {
@@ -202,11 +224,10 @@ impl<'a> Inputs<'a> {
             created_by.at(pattern).kind(),
             Kind::Binding { inner: None, .. }
         );
-        let place = limited.check.range().start;
-        let is_before = |change: Code| change.range().start < place;
         let is_changed = || {
-            self.changes.of(name, None).any(is_before)
-                || self.changes.of(name, harmless()).next().is_some()
+            let before = self.same.changes(name, Harmless::Nothing);
+            !self.same.is_same(&before, self.function, since)
+                || !self.same.changes(name, harmless).never()
         };
         let is_same = is_plain && (field.is_empty() || !mutable) && !is_changed();
         is_same.then(|| (created_by, field.clone()))

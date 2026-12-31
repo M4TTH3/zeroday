@@ -126,17 +126,18 @@ A rule does not have to go by names alone:
 
 | You want to know | Use |
 |---|---|
+| Which function a call means | `call.is_surely_named("sqlx::query")` and `call.sure_targets()` if that makes the code fine. `call.is_named(..)` and `call.possible_targets()` if it is the problem, because they also have the ones that it only may mean |
 | Whether some code only runs if a check said yes | `code.is_allowed_by("crate::auth::check")` |
 | Whether some code only runs if a call gave no error | `code.is_after_success_of("crate::db::save")`, or `cx.successes(..)` for more than a name |
 | Which calls gave an error each time some code runs | `code.failed_before()`. A `None` is no error, as when a list is empty |
 | What always runs before some code | `code.is_always_after(..)` |
-| Whether a function always does something that has to go well, itself or through others | `function.always_calls("crate::auth::check")`, or `cx.always(..)` for more than a name. This is for a check, or for an audit log that has to be there. `let _ = check(user);` does not count, and neither does an `async` one without an `.await`. A `bool` that nobody looks at does count, so use `is_allowed_by` for that |
+| Whether a function always does something that has to go well, itself or through others | `function.always_calls("crate::auth::check")`, or `cx.always(..)` for more than a name. This is for a check, or for an audit log that has to be there. It counts from where somebody looks at the error, so with `let r = check(user); delete(); r?;`, it is too late for the `delete()`. `let _ = check(user);` does not count, and neither does an `async` one without an `.await`. A `bool` that nobody looks at does count, so use `is_allowed_by` for that |
 | Whether a function always tries something, such as to clean up with `let _ = remove_file(path);` | `function.always_tries("std::fs::remove_file")`, or `cx.always(..).also_if_it_fails()`. This is for something where you cannot do more if it fails. It also has to be there before each error, as the file stays otherwise |
 | Where a variable can change after its `let` | `variable.variable_changes()` |
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)`. For `return x`, `exit.code` is all of it and `exit.value()` is the `x` |
-| What is known about a value from the comparisons around it, such as "not zero" | `count.comparisons()`, without those where something could have changed the value |
+| How a value was compared before some place, such as `!= 0` or `< list.len()` | `count.comparisons()`, without those where something could have changed the value |
 | Whether two pieces of code name the same variable or field, also after `let a = &b;` | `a.is_same_variable(b)` |
-| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(\|code\| code == check)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes. That is so if it goes into a list, a `Cell`, a branch of `select!`, a macro of yours, or a function that your own function calls. In a loop, the check can run again and say yes, so stop there |
+| Whether a no of a check ends the function, and what still runs after it | `check.if_it_says(false).exits_without(\|code\| code == check)`. If `is_known()` is `false`, zeroday could not follow the answer, and some of the ways may be those after a yes. That is so if it goes into a list, a `Cell`, a branch of `select!`, a macro of yours, or a function that your own function calls, and if it picks another value, such as a role. In a loop, the check can run again and say yes, so stop there |
 | Whether a web handler refuses there, as with `StatusCode::NOT_FOUND` | `exit.ends_well()`, or `exit.possible_statuses()` for the number. Both also know the status in a field of your own error, as after `return AppError::not_found("..").into_response();`. For a rule about something that has to end, such as a transaction, `exit.is_error()` is the right one, because a handler can refuse and still leave it open |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
 | What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
@@ -151,8 +152,8 @@ A rule does not have to go by names alone:
 | Whether two pieces of code are the same value, as `from_secs(60)` and `from_secs(MINUTE)` | `a.is_same_value(b)` |
 | What a field gets, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
-| Where a number has a maximum or a minimum, or is not zero | `cx.maximums()`, `cx.minimums()` |
-| Where a text or a list is not too long | `cx.limited_texts()`, which is for a `Vec` too. It leaves out a maximum from your settings, such as `self.max_count()`. For that, take `lists()` of each one in `cx.maximums()` |
+| Whether a number is fine, because it has a maximum or a minimum or is not zero, also after `check(count)?` | `cx.maximums()`, `cx.minimums()` |
+| Where a text or a list is not too long | `cx.limited_texts()`, which is for a `Vec` too. It leaves out a short list with long items, such as a `Vec<String>`, and a maximum from your settings, such as `self.max_count()`. For those, take `lists()` of each one in `cx.maximums()` |
 | Which type some code has | `code.type_of()`, or `code.has_type("crate::Db")` for one that you know. Some types have a made up name, such as `(list)` for a slice or an array and `(tuple)` for `(A, B)` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
 | The package that some code is in, with its features and dependencies | `code.package()`, or `cx.packages()` for all |
@@ -250,7 +251,7 @@ fn check_project(cx: &ProjectCx, out: &mut Findings) {
 The issue then lists each step on the way. zeroday reports too much on purpose, and goes by these rules:
 
 - **A check counts if it is in the `if` itself, or in a function of yours**, as in `if is_known(&x)` or `check(&x)?`. The answer can also be in a variable first, as in `let ok = is_known(&x)`. The values have to be written in the code, as in `ALLOWED.contains(&x)`, `x == "name"`, `matches!` or a `match`. Name other checks with `trusted_check`, or ask the AI model. That takes a call, a macro, `a == b` or `a != b`. For something like `count > 0`, give `cleaned_by` the `value_of` each `count` that is fine, which `count.comparisons()` can tell.
-- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code. For how long a text is, as after `if name.len() > MAX { return; }`, there is `cx.limited_texts()`. That is for how long a list is too.
+- **If only a large number does harm, say so with `cleaned_by(value_of(cx.limited_numbers()))`.** Then a number is safe after `if count > MAX { return; }` or `check(count)?`, and in `count.min(MAX)`. The maximum has to be written in the code. For how long a text is, as after `if name.len() > MAX { return; }`, there is `cx.limited_texts()`. That is for how long a list is too, unless its items are texts or lists.
 - **If letters and digits cannot do any harm, say so with `safe_letters`.** After `.safe_letters("_")`, a text is safe if the code looks at each letter first, such as with `x.chars().all(|c| c.is_alphanumeric() || c == '_')` or a `filter`.
 - **What comes out of a hash such as `Sha256` is safe**, because nobody can choose it. So is text from `hex::encode` or base64, which has no quotes, spaces or dots.
 - **What a database finds is not what you searched for.** After `db.query_row(sql, [id], |row| row.get(0))`, the result does not count as the `id`, unless the SQL has a `RETURNING`. This works for rusqlite, postgres, mongodb and redis.
@@ -272,6 +273,8 @@ It still misses
 With `through_fields()`, data that some function puts into a field is in that field for every function that gets the type. So this finds `ping` if clients without a timeout are the source, although no code of yours calls both:
 
 ```rust,ignore
+use axum::{Router, extract::State, routing::get};
+
 struct App { http: reqwest::Client }
 
 fn main() {
@@ -282,12 +285,12 @@ fn main() {
 async fn ping(State(app): State<App>) { app.http.get(URL).send().await; }
 ```
 
-- **Who gets an `App`** is every function with one in its inputs. It can be in the state of a web server, such as `State<App>`, `Extension<Arc<App>>` or `web::Data<App>`, in an `Option`, a lock, a list, a tuple or a map, or in a field of another type. `Json<App>` is none of them, because that comes from a visitor.
+- **Who gets an `App`** is every function with one in its inputs. It can be in the state of a web server, such as `State<App>`, `Extension<Arc<App>>` or `web::Data<App>`, in any other type of a library, such as an `Option`, a lock, a list or a cache, or in a field or a case of another type of yours. A `Json<App>` is none of them, because that comes from a visitor, and neither is a `Sender<App>`, which only takes one.
 - **What fills a field** is the result of a function, an input that it changes, and what it gives to a library, as with the `app` in `main`.
-- **An answer is not what you asked.** A client leads to an answer, to the token in it, and from there to everything that has a token. So a field is left out if a function that zeroday cannot read only borrows a client or something like it, as in `Token { text: code.exchange(&client).await }`. In `Retry::from(client)`, it is still the client. From one field on to the next, no guess counts at all.
+- **An answer is not what you asked.** A client leads to an answer, to the token in it, and from there to everything that has a token. So a field is left out if a function that zeroday cannot read only borrows a client, a pool or a connection, as in `Token { text: code.exchange(&client).await }`. In `Retry::from(&client)` and `client.with_timeout(3)`, it is still the client. Every other type is data, also one that zeroday does not know, so `response.text().await` fills a field. From one field on to the next, no guess counts at all.
 - **For no guesses at all**, also on the way to the first field, look at `route.guesses()` or add `unknown_is_clean()`.
 
-It does not know which `App` it is, or if somebody looks at the field in between. It misses a type parameter, as in `fn load<A: HasClient>(app: &A)`, and a value in a `static`.
+It does not know which `App` it is, or if somebody looks at the field in between. It misses a type parameter, as in `fn load<A: HasClient>(app: &A)`, a value in a `static`, and one that is more than three fields away from the input, as in `app.settings.db.login.url`. If you have a `Page<T>`, data in a field of a `Page<User>` is also in that field of a `Page<Shop>`. If types hold each other, as in a syntax tree, an input can have more than 20 fields with data. Then zeroday only tells those apart that the function names, and it finds too much rather than too little.
 
 ### Say what is dangerous in your project
 

@@ -9,12 +9,14 @@ use std::collections::HashSet;
 use zeroday_ast::{Answer, Kind, NodeId, Order};
 
 use super::arms::checks_of_match;
+use super::asked::limits_of;
 use super::far::{End, Far};
-use super::helpers::{CheckHelpers, Limited, Outcome, compared, in_data, length, not_zero};
+use super::helpers::{CheckHelpers, Limited, Outcome, in_data, length};
 use super::names::{Name, start};
-use super::ranges::{Loop, in_pattern, in_range, is_at_most, largest, smallest};
+use super::ranges::{Loop, is_at_most, largest, smallest};
 use super::values::is_value;
-use crate::Code;
+use crate::comparison::asked_by;
+use crate::{Code, Condition};
 
 /// So that strange code does not take forever. What comes after that limits nothing. With
 /// `let b = a && a; let c = b && b;` and so on, the parts double with each line.
@@ -28,9 +30,6 @@ const MAX_OPERANDS: usize = 50;
 pub(super) struct Check<'a> {
     pub limited: Limited<'a>,
     pub region: Region<'a>,
-    /// What can run between the check and the region, as the `{ .. }` in
-    /// `if count <= MAX { .. } else { return; }`. After a change in there, nothing is limited.
-    pub ways: Vec<Code<'a>>,
 }
 
 /// Some code from one byte of the file on.
@@ -48,23 +47,23 @@ impl<'a> Region<'a> {
         }
     }
 
+    /// The last byte of some code, so this is in each region with that code.
+    pub fn end_of(code: Code<'a>) -> Self {
+        Region {
+            code,
+            start: code.range().end,
+        }
+    }
+
     pub fn end(self) -> usize {
         self.code.range().end
     }
 }
 
 /// The same check for several numbers.
-fn in_region<'a>(
-    numbers: Vec<Limited<'a>>,
-    region: Region<'a>,
-    way: Option<Code<'a>>,
-) -> impl Iterator<Item = Check<'a>> {
-    let way = way.filter(|way| !way.always_leaves());
-    numbers.into_iter().map(move |limited| Check {
-        limited,
-        region,
-        ways: Vec::from_iter(way),
-    })
+fn in_region<'a>(numbers: Vec<Limited<'a>>, region: Region<'a>) -> impl Iterator<Item = Check<'a>> {
+    let numbers = numbers.into_iter();
+    numbers.map(move |limited| Check { limited, region })
 }
 
 /// What some code limits.
@@ -83,19 +82,19 @@ pub(super) fn checks<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Chec
         } => {
             let [condition, body] = [condition, body].map(|part| code.at(part));
             let inside = limited_if(condition, true, helpers);
-            let mut all: Vec<Check> = in_region(inside, Region::all_of(body), None).collect();
+            let mut all: Vec<Check> = in_region(inside, Region::all_of(body)).collect();
             // After a `break`, nobody knows what the condition said.
             let is_break = |part: Code| matches!(part.kind(), Kind::Break { .. });
             if !body.inside().any(is_break) {
                 let after = limited_if(condition, false, helpers);
-                all.extend(in_region(after, rest(code), None));
+                all.extend(in_region(after, rest(code)));
             }
             all
         }
         Kind::Match { .. } => checks_of_match(code, helpers),
         _ => {
             let after = limited_after(code, helpers);
-            let after = in_region(after, rest(code), None);
+            let after = in_region(after, rest(code));
             let inside = checks_of_loop(code).chain(checks_of_then(code, helpers));
             after.chain(inside).collect()
         }
@@ -109,23 +108,29 @@ fn checks_of_if<'a>(
     helpers: &CheckHelpers<'a>,
 ) -> Vec<Check<'a>> {
     let mut all = Vec::new();
-    let mut add = |numbers, region, way| all.extend(in_region(numbers, region, way));
+    let mut add = |numbers, region| all.extend(in_region(numbers, region));
     let if_true = limited_if(condition, true, helpers);
     let if_false = limited_if(condition, false, helpers);
-    add(if_true.clone(), Region::all_of(then), None);
+    add(if_true.clone(), Region::all_of(then));
     if let Some(otherwise) = otherwise {
-        add(if_false.clone(), Region::all_of(otherwise), None);
+        add(if_false.clone(), Region::all_of(otherwise));
     }
     let after = if_false.into_iter().filter_map(|limited| {
-        let end = match then.always_leaves() {
-            true => limited.end,
-            false => end_after(then, &limited)?,
-        };
-        Some(Limited { end, ..limited })
+        if then.always_leaves() {
+            return Some(limited);
+        }
+        Some(Limited {
+            end: end_after(then, &limited)?,
+            since: code,
+            by_since: code,
+            // The other way still has the number from before.
+            untouched: otherwise.or(limited.untouched),
+            ..limited
+        })
     });
-    add(after.collect(), rest(code), otherwise);
+    add(after.collect(), rest(code));
     if otherwise.is_some_and(Code::always_leaves) {
-        add(if_true, rest(code), Some(then));
+        add(if_true, rest(code));
     }
     all
 }
@@ -138,8 +143,10 @@ fn limited_after<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<
             let args: Vec<Code> = args.iter().map(|&arg| code.at(arg)).collect();
             match (code.library_macro(), &args[..]) {
                 (Some("assert" | "ensure"), &[first, ..]) => limited_if(first, true, helpers),
-                (Some("assert_eq"), &[a, b, ..]) => limited_by_sign(code, "==", [a, b], true),
-                (Some("assert_ne"), &[a, b, ..]) => limited_by_sign(code, "!=", [a, b], true),
+                (Some("assert_eq" | "assert_ne"), _) => {
+                    let said = Condition::new(code, Answer::new(code.place.node, true));
+                    asked_by(said).into_iter().flat_map(limits_of).collect()
+                }
                 _ => Vec::new(),
             }
         }
@@ -155,9 +162,13 @@ fn limited_after<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<
             value: Some(value),
             otherwise: Some(_),
             ..
-        } if code.at(pattern).is_for_good() == Some(true) => {
-            helpers.limited_after(code.at(value), Outcome::Good)
-        }
+        } => match code.at(pattern).is_for_good() {
+            Some(true) => helpers.limited_after(code.at(value), Outcome::Good),
+            _ => {
+                let fits = Condition::new(code, Answer::new(code.place.node, true));
+                asked_by(fits).into_iter().flat_map(limits_of).collect()
+            }
+        },
         Kind::Call { .. } | Kind::MethodCall { .. } => {
             let mut all = helpers.limited_after(code, Outcome::Any);
             match (code.name(), code.receiver(), &code.args()[..]) {
@@ -166,7 +177,10 @@ fn limited_after<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<
                 }
                 ("truncate", Some(list), &[max]) if code.sure_targets().is_empty() => {
                     let end = End::Most(Far::SAME.of(largest(max)));
-                    all.push(length(code, list, Some(max), end));
+                    all.push(Limited {
+                        untouched: None,
+                        ..length(code, list, Some(max), end)
+                    });
                 }
                 _ => {}
             }
@@ -197,7 +211,7 @@ pub(super) fn checks_in_condition<'a>(
         _ => left,
     };
     let numbers = limited_if(last, op == "&&", helpers);
-    in_region(numbers, after_operand(code, left, op), None).collect()
+    in_region(numbers, after_operand(code, left, op)).collect()
 }
 
 /// Where the `b` and the `c` of `a && b && c` run, if `code` is `a && b`.
@@ -219,7 +233,7 @@ fn checks_of_then<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Check<'
     match (code.name(), code.receiver(), closure) {
         ("then", Some(condition), Some(body)) => {
             let numbers = limited_if(condition, true, helpers);
-            in_region(numbers, Region::all_of(body), None).collect()
+            in_region(numbers, Region::all_of(body)).collect()
         }
         _ => Vec::new(),
     }
@@ -228,7 +242,7 @@ fn checks_of_then<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Check<'
 /// What a loop such as `for i in 0..count` says about its numbers.
 fn checks_of_loop<'a>(code: Code<'a>) -> impl Iterator<Item = Check<'a>> {
     let found = Loop::of(code).into_iter();
-    found.flat_map(|Loop { said, body }| in_region(said, Region::all_of(body), None))
+    found.flat_map(|Loop { said, body }| in_region(said, Region::all_of(body)))
 }
 
 /// The numbers that are not larger than something else if a condition is `true`, or if it
@@ -266,11 +280,10 @@ pub(super) fn answers_if(
     answers
 }
 
-/// What some answers say about numbers, once `decided` has run. They can also be about code
-/// before that, but not in another file.
+/// What some answers say about numbers. They are about questions in the same file as `code`.
 pub(super) fn limited_by_all<'a>(
     answers: Vec<Answer>,
-    decided: Code<'a>,
+    code: Code<'a>,
     helpers: &CheckHelpers<'a>,
 ) -> Vec<Limited<'a>> {
     let mut found = Vec::new();
@@ -282,49 +295,24 @@ pub(super) fn limited_by_all<'a>(
         if !seen.insert(answer) {
             continue;
         }
-        let question = decided.at(answer.question);
-        let limited = limited_by(question, answer.is, helpers).into_iter();
-        found.extend(limited.map(|limited| {
-            let since = match limited.between.is_empty() {
-                true => question.range().end,
-                false => limited.between.start,
-            };
-            Limited {
-                number: value_of_arm(question, limited.number).unwrap_or(limited.number),
-                between: since..decided.range().end,
-                ..limited
-            }
-        }));
-        let new = match question.kind() {
-            // `let is_small = count <= MAX; if is_small { .. }`
-            Kind::Path { .. } => question.always_made_from().map(|from| (from, answer.is)),
-            // `match count > MAX { true => return, .. }`
-            _ => asked_by(question).and_then(|(pattern, on)| match pattern.text() {
-                "true" => Some((on, answer.is)),
-                "false" => Some((on, !answer.is)),
-                _ => None,
-            }),
-        };
-        if let Some((from, is)) = new {
+        let condition = Condition::new(code, answer);
+        let limited = limited_by(condition, helpers).into_iter();
+        found.extend(limited.map(
+            |limited| match value_of_arm(condition.code, limited.number) {
+                Some(on) => Limited {
+                    number: on,
+                    since: on,
+                    ..limited
+                },
+                None => limited,
+            },
+        ));
+        // `let is_small = count <= MAX; if is_small { .. }`
+        if let Some((from, is)) = condition.value() {
             todo.extend(answers_if(from, is, from, helpers));
         }
     }
     found
-}
-
-/// The pattern in a question, and what has to fit to it.
-fn asked_by(question: Code<'_>) -> Option<(Code<'_>, Code<'_>)> {
-    if let Kind::LetCondition { pattern, value } = *question.kind() {
-        return Some((question.at(pattern), question.at(value)));
-    }
-    let arm = question.parent()?;
-    let Kind::Arm { pattern, .. } = *arm.kind() else {
-        return None;
-    };
-    let Kind::Match { on, .. } = *arm.parent()?.kind() else {
-        return None;
-    };
-    (arm.at(pattern) == question).then(|| (question, arm.at(on)))
 }
 
 /// The `count` of `match count { x if x > MAX => .. }`, for the `x` in a question after the `if`.
@@ -348,41 +336,27 @@ fn value_of_arm<'a>(question: Code<'a>, code: Code<'a>) -> Option<Code<'a>> {
 }
 
 /// What the answer to one question says about numbers.
-fn limited_by<'a>(question: Code<'a>, is: bool, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> {
-    if let Some((pattern, on)) = asked_by(question) {
-        let mut found = in_pattern(pattern, on, is);
-        if is_good(pattern, is) {
-            found.extend(helpers.limited_after(on, Outcome::Good));
-        }
-        return found;
-    }
-    match *question.kind() {
-        Kind::Binary { op, left, right } => {
-            let sides = [left, right].map(|side| question.at(side));
-            limited_by_sign(question, question.text_of(op), sides, is)
-        }
-        // `(1..=MAX).contains(&count)`
-        Kind::MethodCall {
-            receiver, ref args, ..
-        } if question.name() == "contains" => match args[..] {
-            [number] => in_range(question, question.at(receiver), question.at(number), is),
-            _ => Vec::new(),
-        },
-        Kind::MethodCall { receiver, .. }
-            if question.name() == "is_empty" && question.sure_targets().is_empty() =>
-        {
-            let end = match is {
-                true => End::Most(Far::only(0)),
-                false => End::Least(Far::only(1)),
-            };
-            vec![length(question, question.at(receiver), None, end)]
-        }
+fn limited_by<'a>(condition: Condition<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> {
+    let Condition {
+        code: question,
+        about,
+        is,
+        ..
+    } = condition;
+    let mut found: Vec<Limited> = asked_by(condition)
+        .into_iter()
+        .flat_map(limits_of)
+        .collect();
+    match question.kind() {
+        // That it went well is known below all of it, see `limited_after`.
+        Kind::Let { .. } => {}
+        Kind::OrReturn { .. } if condition.only_no_error => {}
         Kind::Await { .. }
         | Kind::Call { .. }
         | Kind::MethodCall { .. }
         | Kind::OrReturn { .. } => {
             let outcome = if is { Outcome::True } else { Outcome::False };
-            let mut found = helpers.limited_after(question, outcome);
+            found.extend(helpers.limited_after(question, outcome));
             let is_good = match question.name() {
                 "is_ok" | "is_some" => is,
                 "is_err" | "is_none" => !is,
@@ -394,38 +368,13 @@ fn limited_by<'a>(question: Code<'a>, is: bool, helpers: &CheckHelpers<'a>) -> V
             {
                 found.extend(helpers.limited_after(value, Outcome::Good));
             }
-            found
         }
-        _ => Vec::new(),
+        _ if question != about && is_good(question.pattern(), is) => {
+            found.extend(helpers.limited_after(about, Outcome::Good));
+        }
+        _ => {}
     }
-}
-
-/// What `a < b` says about both of them, or that it is not so.
-fn limited_by_sign<'a>(
-    question: Code<'a>,
-    sign: &str,
-    [left, right]: [Code<'a>; 2],
-    is: bool,
-) -> Vec<Limited<'a>> {
-    let compared = |low, high, is_less| compared(question, low, high, is_less);
-    match (sign, is) {
-        ("<", true) | (">=", false) => compared(left, right, true).into(),
-        ("<=", true) | (">", false) => compared(left, right, false).into(),
-        (">", true) | ("<=", false) => compared(right, left, true).into(),
-        (">=", true) | ("<", false) => compared(right, left, false).into(),
-        ("==", true) | ("!=", false) => {
-            [compared(left, right, false), compared(right, left, false)].concat()
-        }
-        ("==", false) | ("!=", true) => {
-            let is_zero = |code: Code| code.number() == Some(0);
-            let sides = [(left, right), (right, left)].into_iter();
-            let sides = sides.filter(|&(_, zero)| is_zero(zero));
-            sides
-                .map(|(number, zero)| not_zero(question, number, Some(zero)))
-                .collect()
-        }
-        _ => Vec::new(),
-    }
+    found
 }
 
 /// Whether a check went well if a pattern fits, or if it does not. If `Err(Error::Size)` does not

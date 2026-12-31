@@ -3,7 +3,7 @@
 use zeroday_ast::Kind;
 
 use super::ranges::{largest, smallest};
-use super::values::{is_signed, is_unsigned};
+use super::values::is_unsigned;
 use crate::Code;
 
 /// If nobody knows how large `MAX` is, `count / 1024 <= MAX` still says something about `count`.
@@ -39,7 +39,7 @@ impl End {
     /// The same for this value. Without a sign, everything that is not zero is at least 1.
     pub fn of(self, value: Code) -> Self {
         match self {
-            End::NotZero if !is_signed(value) => End::Least(Far::only(1)),
+            End::NotZero if is_unsigned(value) => End::Least(Far::only(1)),
             _ => self,
         }
     }
@@ -138,6 +138,14 @@ impl Far {
             more: self.more.saturating_sub(signed),
             number: self.number.and_then(|number| number.checked_sub(less)),
             ..self
+        }
+    }
+
+    /// The same if it can also be this number, as in `count.max(10)`.
+    pub fn or(self, other: u128) -> Self {
+        Far {
+            number: self.number.map(|number| number.max(other)),
+            ..self.plus(other)
         }
     }
 

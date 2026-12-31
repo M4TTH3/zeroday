@@ -72,6 +72,7 @@ pub use behind::{has_input, is_behind};
 pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
 pub use handlers::HttpMethod;
+pub use library::is_only_a_note;
 pub use numbers::{NumbersRead, numbers_read};
 pub use pattern::pattern_of;
 pub use route::{Route, Stop};

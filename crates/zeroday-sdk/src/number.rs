@@ -1,8 +1,11 @@
 //! What number some code stands for.
 
+mod types;
+
 use zeroday_ast::{Kind, Literal};
 
 use crate::Code;
+pub(crate) use types::{Cast, Kept, NumberType};
 
 /// So that strange code does not take forever.
 const MAX_PARTS: usize = 100;
@@ -10,24 +13,12 @@ const MAX_PARTS: usize = 100;
 /// If there are more, one of them is `None`.
 const MAX_NUMBERS: usize = 20;
 
+/// How many functions a number can go through. In a long chain of functions, each one would look
+/// through all of them.
+pub(crate) const MAX_FUNCTIONS: usize = 3;
+
 /// More than this is no limit. It is 1 GB for bytes.
 pub(crate) const HUGE: u128 = 1 << 30;
-
-/// The largest number of each type.
-const TYPES: &[(&str, u128)] = &[
-    ("i8", i8::MAX as u128),
-    ("i16", i16::MAX as u128),
-    ("i32", i32::MAX as u128),
-    ("i64", i64::MAX as u128),
-    ("i128", i128::MAX as u128),
-    ("isize", i64::MAX as u128),
-    ("u8", u8::MAX as u128),
-    ("u16", u16::MAX as u128),
-    ("u32", u32::MAX as u128),
-    ("u64", u64::MAX as u128),
-    ("u128", u128::MAX),
-    ("usize", u64::MAX as u128),
-];
 
 /// What is left to do to know a number.
 enum Step<'a> {
@@ -45,8 +36,9 @@ enum Step<'a> {
 impl<'a> Code<'a> {
     /// The number that this code stands for, if somebody wrote it down. That is 4096 for
     /// `4 * 1024`, 255 for `0xff_usize` and 65535 for `u16::MAX`. It also looks up a constant of
-    /// the project, and a variable without `mut`. Another type does not matter, as in
-    /// `u64::from(MAX)`.
+    /// the project, a variable without `mut`, and a function such as `fn block() -> u64 { 512 }`.
+    /// An input of a private function has the number that every call gives. Another type does not
+    /// matter, as in `u64::from(MAX)`.
     ///
     /// `None` for everything else, such as `count + 1`, a constant of a library, `-1`, `0.5`,
     /// or `1 << 31` in an `i32`, which is below zero.
@@ -76,7 +68,8 @@ impl<'a> Code<'a> {
     /// Every number that this code can stand for, from small to large. A constant can have
     /// several, one for each `#[cfg(..)]`, and so can an `if` and a `match`, one for each branch.
     /// A branch that ends with `return` or `panic!` has none. For the rest this works like
-    /// [`Code::number`].
+    /// [`Code::number`]. If a private function gets a 5 from one call and a 7 from another one, its
+    /// input can be both. A number can go through three functions, and there can be up to 20 calls.
     ///
     /// `None` stands for a value that we cannot know, and comes first. There is always at least
     /// one, so this is `[None]` for `count + 1`, and `[None, Some(60)]` for
@@ -100,17 +93,24 @@ impl<'a> Code<'a> {
         let mut parts = 0;
         // What each step gave, with all numbers that it can be.
         let mut done: Vec<Vec<Option<u128>>> = Vec::new();
-        let mut todo = vec![Step::Read(self)];
-        while let Some(step) = todo.pop() {
+        let mut todo = vec![(Step::Read(self), 0)];
+        while let Some((step, functions)) = todo.pop() {
             let mut numbers = match step {
                 Step::Read(code) => {
                     parts += 1;
                     let number = simple_number(code);
-                    let steps = || steps(code).filter(|_| parts <= MAX_PARTS);
-                    if number.is_none()
-                        && let Some(steps) = steps()
-                    {
-                        todo.extend(steps);
+                    let may_go_on = number.is_none() && parts <= MAX_PARTS;
+                    let others = || {
+                        code.in_other_functions()
+                            .filter(|_| functions < MAX_FUNCTIONS)
+                    };
+                    if may_go_on && let Some(others) = others() {
+                        let steps = any_of(others).into_iter();
+                        todo.extend(steps.map(|step| (step, functions + 1)));
+                        continue;
+                    }
+                    if may_go_on && let Some(steps) = steps(code) {
+                        todo.extend(steps.into_iter().map(|step| (step, functions)));
                         continue;
                     }
                     vec![number]
@@ -221,12 +221,71 @@ impl<'a> Code<'a> {
 
     /// Whether it is the `N` of `fn read<const N: usize>()`. There can be a constant with the same
     /// name, but this is not it.
-    fn is_generic(self) -> bool {
+    pub(crate) fn is_generic(self) -> bool {
         let tree = &self.source().tree;
         let mut names = self
             .around()
             .flat_map(|code| tree.generics(code.place.node));
         names.any(|&name| tree.text(name) == self.text())
+    }
+
+    /// What each branch of an `if`, a `match` or a `select!` gives. `None` if one of them can give
+    /// anything. That can also be something like `return 5` or `panic!()`, which gives nothing.
+    pub(crate) fn branches(self) -> Option<Vec<Code<'a>>> {
+        let values = self.last_values();
+        let is_known = !values.contains(&self) && values.len() <= MAX_PARTS;
+        is_known.then_some(values)
+    }
+
+    /// What an input of a private function gets, or what a call gives. `None` for other code, and if
+    /// it can be anything.
+    fn in_other_functions(self) -> Option<Vec<Code<'a>>> {
+        match self.kind() {
+            Kind::Path { .. } => Some(self.given_by_callers()).filter(|given| !given.is_empty()),
+            _ => self.given_by_function().map(|value| vec![value]),
+        }
+    }
+
+    /// What each call gives to an input of a private function that never changes. Empty if we do
+    /// not know all calls.
+    fn given_by_callers(self) -> Vec<Code<'a>> {
+        let created_by = self
+            .created_by()
+            .filter(|_| matches!(self.kind(), Kind::Path { .. }));
+        let input = created_by.filter(|by| {
+            let is_fixed = matches!(
+                by.pattern().kind(),
+                Kind::Binding {
+                    mutable: false,
+                    inner: None,
+                    ..
+                }
+            );
+            is_fixed && matches!(by.kind(), Kind::Param { .. })
+        });
+        input.and_then(Code::each_given).unwrap_or_default()
+    }
+
+    /// What a function always gives, if it has no input and only one way out, such as
+    /// `fn block() -> u64 { 512 }`. This is for a call of it.
+    fn given_by_function(self) -> Option<Code<'a>> {
+        let is_call = matches!(self.kind(), Kind::Call { .. } | Kind::MethodCall { .. });
+        if !is_call || !self.args().is_empty() {
+            return None;
+        }
+        let [function] = self.sure_targets()[..] else {
+            return None;
+        };
+        let body = function.body().filter(|_| !function.is_async())?;
+        let mut parts = body.inside();
+        let is_small = parts.by_ref().take(MAX_PARTS).all(|part| {
+            let kind = part.kind();
+            !matches!(
+                kind,
+                Kind::Return { .. } | Kind::OrReturn { .. } | Kind::Macro { .. }
+            )
+        });
+        (is_small && parts.next().is_none()).then_some(body)
     }
 
     /// What a name that never changes stands for: the value of a variable without `mut`, or each
@@ -273,8 +332,10 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
             }
             any_of(values)
         }
-        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => any_of(branches(code)?),
-        Kind::Macro { .. } if code.is_select() => any_of(branches(code)?),
+        Kind::Block { .. } | Kind::If { .. } | Kind::Match { .. } => {
+            any_of(coming_back(code.branches()?)?)
+        }
+        Kind::Macro { .. } if code.is_select() => any_of(coming_back(code.branches()?)?),
         // `&MAX` and `MAX.into()`
         _ => match code.unwrapped() {
             inside if inside == code => steps_of_call(code)?,
@@ -289,12 +350,8 @@ fn any_of(codes: Vec<Code<'_>>) -> Vec<Step<'_>> {
     std::iter::once(any).chain(codes).collect()
 }
 
-/// What each branch of an `if`, a `match` or a `select!` gives. `None` if one of them can give anything.
-fn branches(code: Code<'_>) -> Option<Vec<Code<'_>>> {
-    let mut values = code.last_values();
-    if values.contains(&code) || values.len() > MAX_PARTS {
-        return None;
-    }
+/// Without the branches that never give a value. `None` if there is no other.
+fn coming_back(mut values: Vec<Code<'_>>) -> Option<Vec<Code<'_>>> {
     values.retain(|value| !value.always_leaves());
     (!values.is_empty()).then_some(values)
 }
@@ -341,8 +398,7 @@ fn largest_of_type(code: Code) -> Option<u128> {
 }
 
 fn largest(ty: &str) -> Option<u128> {
-    let ty = TYPES.iter().find(|(name, _)| *name == ty);
-    ty.map(|&(_, number)| number)
+    NumberType::named(ty).map(NumberType::largest)
 }
 
 /// The number in `4_096`, `0xffusize` or `0b11`.

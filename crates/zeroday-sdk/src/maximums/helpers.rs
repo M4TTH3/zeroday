@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::ops::Range;
 
 use zeroday_ast::{Gives, Kind, gives};
 
@@ -10,8 +9,9 @@ use super::far::{End, Far};
 use super::names::{Field, Name};
 use super::others::{Known, known_names};
 use super::ranges::largest;
-use super::values::{is_signed, is_value};
+use super::values::{is_fixed, is_signed, is_value};
 use crate::Code;
+use crate::comparison::Harmful;
 
 /// So that a function with thousands of conditions does not take forever, because each question
 /// about one goes through what is above it. Real functions have a few hundred. What comes after
@@ -44,13 +44,23 @@ pub(super) struct Limited<'a> {
     /// Whether it is about the `size` in `let size = count.min(left);`. What that comes from is
     /// known already.
     pub is_copy: bool,
-    /// What runs between the comparison and what it decides, as the `count = 9` does in
-    /// `if count <= MAX && { count = 9; true }`. After a change in there, nothing is limited.
-    pub between: Range<usize>,
+    /// The last code that ran before this was so. After a change below that, nobody knows.
+    pub since: Code<'a>,
+    /// The same for `by`. For the `size` in `let size = count.min(left);`, that is all of
+    /// `count.min(left)`.
+    pub by_since: Code<'a>,
+    /// Nothing in here may change the number. That is the comparison itself, since nobody knows
+    /// which number it saw otherwise.
+    pub untouched: Option<Code<'a>>,
 }
 
 /// What a check says about a number, without what else it knows.
-fn limited<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>, end: End) -> Limited<'a> {
+pub(super) fn limited<'a>(
+    check: Code<'a>,
+    number: Code<'a>,
+    by: Option<Code<'a>>,
+    end: End,
+) -> Limited<'a> {
     Limited {
         number,
         field: Field::new(),
@@ -63,7 +73,9 @@ fn limited<'a>(check: Code<'a>, number: Code<'a>, by: Option<Code<'a>>, end: End
         is_positive: false,
         is_by_changed: false,
         is_copy: false,
-        between: 0..0,
+        since: check,
+        by_since: check,
+        untouched: Some(check),
     }
 }
 
@@ -99,6 +111,11 @@ pub(super) fn in_data<'a>(check: Code<'a>, count: Code<'a>) -> Limited<'a> {
     limited(check, count, None, End::Most(Far::SAME))
 }
 
+/// The `i` in `for (i, row) in rows.iter().enumerate()`, which is less than how many there are.
+pub(super) fn index_in_data<'a>(check: Code<'a>, index: Code<'a>) -> Limited<'a> {
+    limited(check, index, None, End::Most(Far::LESS))
+}
+
 /// What a check says about the length of a text or list.
 pub(super) fn length<'a>(
     check: Code<'a>,
@@ -126,6 +143,7 @@ pub(super) fn given_length<'a>(code: Code<'a>, by: Code<'a>, end: End) -> Limite
 impl<'a> Limited<'a> {
     /// All numbers that we know something about because of this.
     pub fn names(&self) -> Vec<Known<'a>> {
+        let can_be_negative = self.is_signed && !self.is_positive;
         let mut names = match &self.field[..] {
             [] if !self.is_copy => known_names(self.number, self.end),
             field => vec![Known {
@@ -136,24 +154,24 @@ impl<'a> Limited<'a> {
                     false => self.end,
                 },
                 is_sure: true,
+                is_signed: can_be_negative,
                 since: None,
                 parts_of_length: self.parts_of_length,
             }],
         };
-        names
-            .iter_mut()
-            .for_each(|known| known.is_sure &= self.is_sure);
+        let own = self.name();
+        for known in &mut names {
+            known.is_sure &= self.is_sure;
+            if known.name == own {
+                known.is_signed = can_be_negative;
+            }
+        }
         names
     }
 
-    /// The `count` in `0 < count`.
-    pub fn not_negative(&self) -> Option<Name<'a>> {
-        let is_it = match self.end {
-            End::Least(far) => far.number.is_some(),
-            End::Most(_) | End::NotZero => false,
-        };
-        let is_named = !self.field.is_empty() || is_value(self.number);
-        (is_it && is_named).then(|| self.name())
+    /// Whether the check does not change the number itself, if these are all of its changes.
+    pub fn is_untouched(&self, changes: &Harmful) -> bool {
+        !self.untouched.is_some_and(|code| changes.is_inside(code))
     }
 
     /// The name of the number itself.
@@ -245,11 +263,10 @@ impl<'a> CheckHelpers<'a> {
 
     /// The numbers that are limited after some code had this outcome.
     pub fn limited_after(&self, code: Code<'a>, outcome: Outcome) -> Vec<Limited<'a>> {
-        let place = code.range().end;
-        let (call, since) = match outcome {
-            Outcome::Any => (code, None),
+        let call = match outcome {
+            Outcome::Any => code,
             Outcome::Good => with_same_answer(code),
-            Outcome::False | Outcome::True => (with_answer_inside(code), None),
+            Outcome::False | Outcome::True => with_answer_inside(code),
         };
         // An `async fn` does nothing until somebody waits for it, as in `spawn(check(count));`.
         let is_awaited = || {
@@ -270,7 +287,7 @@ impl<'a> CheckHelpers<'a> {
         };
         let promises = promises.into_iter().flatten();
         let promises = promises.filter(|promise| promise.outcome == outcome);
-        let limited = promises.filter_map(|promise| {
+        let all = promises.filter_map(|promise| {
             let (by, end) = match promise.by {
                 By::Nothing => (None, promise.end),
                 By::Input(input) => {
@@ -279,22 +296,20 @@ impl<'a> CheckHelpers<'a> {
                 }
                 By::Code(code) => (Some(code), promise.end),
             };
+            // Nobody knows what the `self.limit` of the other function is here.
+            let is_far_away = |by: &By<'a>| matches!(*by, By::Code(code) if !is_fixed(code));
             Some(Limited {
-                number: given(promise.input)?,
                 field: promise.field.clone(),
                 parts_of_length: promise.parts_of_length,
-                by,
-                end,
-                check: call,
                 is_sure: promise.is_sure,
                 is_signed: promise.is_signed,
-                is_positive: false,
-                is_by_changed: false,
-                is_copy: false,
-                between: since.unwrap_or(place)..place,
+                is_by_changed: is_far_away(&promise.by),
+                // A function that changes the number after its own check promises nothing.
+                untouched: None,
+                ..limited(call, given(promise.input)?, by, end)
             })
         });
-        limited.collect()
+        all.collect()
     }
 }
 
@@ -312,9 +327,8 @@ fn with_answer_inside(mut code: Code) -> Code {
 }
 
 /// The `check(x)` in `check(x).await.map_err(Error::Size)`, which is only `Ok` if that one is. It
-/// can also be in a variable, and then this says where that was made.
-fn with_same_answer(mut code: Code) -> (Code, Option<usize>) {
-    let mut since = None;
+/// can also be in a variable.
+fn with_same_answer(mut code: Code) -> Code {
     let is_same = |method: &str| {
         // After an `unwrap` it is about what was in there.
         let is_same = matches!(gives(method), Some(Gives::OtherError | Gives::Itself));
@@ -328,14 +342,11 @@ fn with_same_answer(mut code: Code) -> (Code, Option<usize>) {
             {
                 code.at(receiver)
             }
-            Kind::Path { .. } => {
-                let Some(value) = code.only_value() else {
-                    return (code, since);
-                };
-                since = Some(value.range().end);
-                value
-            }
-            _ => return (code, since),
+            Kind::Path { .. } => match code.only_value() {
+                Some(value) => value,
+                None => return code,
+            },
+            _ => return code,
         }
     }
 }

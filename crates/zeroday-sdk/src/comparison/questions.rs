@@ -4,10 +4,11 @@ use zeroday_ast::Kind;
 
 use super::ranges::{end_sign, within};
 use super::{Asked, Side, Sign};
+use crate::maximums::is_unsigned;
 use crate::{Code, Condition, Literal};
 
 /// Everything that a condition compares.
-pub(super) fn asked_by(condition: Condition<'_>) -> Vec<Asked<'_>> {
+pub(crate) fn asked_by(condition: Condition<'_>) -> Vec<Asked<'_>> {
     let Condition {
         code, about, is, ..
     } = condition;
@@ -73,6 +74,8 @@ fn by_method<'a>(call: Code<'a>, on: Code<'a>, is: bool, both: Both<'_, 'a>) -> 
     let zero = Side::Number(0);
     let to = call.arg(0);
     let compared = match (call.name(), to) {
+        // One of the project can mean anything.
+        ("is_empty", None) if !call.sure_targets().is_empty() => None,
         ("is_empty", None) if is => Some((Side::LengthOf(on), Sign::Equal, zero)),
         // The opposite of `<=`.
         ("is_empty", None) => Some((Side::LengthOf(on), Sign::AtMost, zero)),
@@ -115,14 +118,10 @@ fn outside<'a>(
     code: Code<'a>,
     since: Code<'a>,
 ) -> Vec<Asked<'a>> {
-    let is_unsigned = || {
-        let ty = value.type_of();
-        ty.is_some_and(|ty| ty.name.starts_with('u') && ty.args.is_empty())
-    };
     let (sign, end) = match range.range_ends() {
         Some((Some(start), None)) => (Sign::Less, start),
         Some((None, Some(end))) => (end_sign(range).opposite(), end),
-        Some((Some(start), Some(end))) if start.number() == Some(0) && is_unsigned() => {
+        Some((Some(start), Some(end))) if start.number() == Some(0) && is_unsigned(value) => {
             (end_sign(range).opposite(), end)
         }
         _ => return Vec::new(),
@@ -167,9 +166,8 @@ fn by_pattern<'a>(question: Code<'a>, on: Code<'a>, is: bool) -> Vec<Asked<'a>> 
             (Kind::AnyOf { options }, _) if !is => {
                 todo.extend(options.iter().rev().map(|&option| (pattern.at(option), on)));
             }
-            (Kind::AnyOf { options }, _) => {
-                let options: Vec<Code> = options.iter().map(|&one| pattern.at(one)).collect();
-                let ends = ends_of(&options).into_iter();
+            (Kind::AnyOf { .. }, _) => {
+                let ends = ends_of(&options_of(pattern)).into_iter();
                 found.extend(ends.map(|(sign, end)| Asked {
                     right: Side::Code(end),
                     ..equal(sign)
@@ -212,6 +210,21 @@ fn fits_always(pattern: Code) -> bool {
     }
 }
 
+/// The parts of `1 | 5..=9`. In the tree, `1 | 2 | 3` is a `1 | 2` with one more.
+fn options_of(pattern: Code<'_>) -> Vec<Code<'_>> {
+    let mut found = Vec::new();
+    let mut todo = vec![pattern];
+    while let Some(pattern) = todo.pop() {
+        match pattern.kind() {
+            Kind::AnyOf { options } => {
+                todo.extend(options.iter().rev().map(|&option| pattern.at(option)));
+            }
+            _ => found.push(pattern),
+        }
+    }
+    found
+}
+
 /// The smallest and the largest number of `1 | 5..=9`, if we know all of them.
 fn ends_of<'a>(options: &[Code<'a>]) -> Vec<(Sign, Code<'a>)> {
     let find = |from_end: bool| {
@@ -249,11 +262,7 @@ fn ordered(call: Code<'_>) -> Option<(Code<'_>, Code<'_>)> {
 /// the same, and more.
 fn can_be(pattern: Code) -> Option<[bool; 3]> {
     let mut found = [false; 3];
-    let options = match pattern.kind() {
-        Kind::AnyOf { options } => options.iter().map(|&one| pattern.at(one)).collect(),
-        _ => vec![pattern],
-    };
-    for option in options {
+    for option in options_of(pattern) {
         let which = match (option.kind(), option.name()) {
             (Kind::Path { .. }, "Less") => 0,
             (Kind::Path { .. }, "Equal") => 1,

@@ -112,11 +112,18 @@ impl Project {
 }
 
 /// What a value turns into.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Turned {
     to: Type,
     /// Whether that is a `TryFrom` and not a `From`.
     can_fail: bool,
+}
+
+impl Turned {
+    /// Whether a value has the right type before. Then no function of the project runs.
+    pub fn is_already(&self, ty: &Type) -> bool {
+        self.to.name == ty.name
+    }
 }
 
 /// Whether a macro of a library puts its inputs into a text, as `format!` does.

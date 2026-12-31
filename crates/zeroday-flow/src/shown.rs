@@ -30,8 +30,16 @@ pub fn fields_in_text(project: &Project, ty: &Type, interface: &str) -> Option<V
 }
 
 /// The fields that your own `impl Debug` or `impl Display` shows. `None` if there is none, or more
-/// than one.
+/// than one. Another build can also have a `#[derive(Debug)]`.
 fn shown_by_hand(project: &Project, ty: &str, interface: &str) -> Option<Vec<Shown>> {
+    let derives = |ty: &Place| {
+        let tree = &project.file(ty.file).tree;
+        let mut names = tree.derived(ty.node).into_iter();
+        names.any(|id| tree.kind(id).name().map(|name| tree.text(name)) == Some(interface))
+    };
+    if project.defined(ty).iter().any(derives) {
+        return None;
+    }
     let [function] = own_impls(project, ty, interface)[..] else {
         return None;
     };

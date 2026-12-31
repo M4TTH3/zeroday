@@ -35,7 +35,7 @@ pub fn read_in(project: &Project, at: Place, call: Option<Place>) -> Vec<String>
             Kind::Macro { args, .. } if macro_is(project, Place { node, ..at }, "vec") => {
                 all.extend(args);
             }
-            _ => all.extend(file.tree.last_values(node)),
+            _ => all.extend(file.tree.branch_values(node)),
         }
     }
     let is_cut = all.len() > MAX;

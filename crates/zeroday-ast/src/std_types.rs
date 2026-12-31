@@ -5,7 +5,7 @@
 
 use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
-use crate::{Kind, Literal, NodeId, Tree, std_io};
+use crate::{Kind, Literal, NodeId, Tree, arc_swap, std_io};
 
 /// Anything that a `for` can go through, as `list.iter()` gives. It holds the type of one item.
 pub const ITERATOR: &str = "Iterator";
@@ -119,26 +119,13 @@ pub fn is_pointer(ty: &Type) -> bool {
     ty.is_one_of(POINTERS) || is_guard(ty)
 }
 
-fn is_guard(ty: &Type) -> bool {
+/// Whether a type is what a lock gives, such as a `MutexGuard<Store>`.
+pub fn is_guard(ty: &Type) -> bool {
     // The `Ref<K, V>` of a `DashMap` is another one.
-    ty.is_one_of(GUARDS) && ty.args.len() < 2 || ty.name == SWAP_GUARD
+    ty.is_one_of(GUARDS) && ty.args.len() < 2 || arc_swap::is_guard(ty)
 }
 
 /// What an `ArcSwap` lends out. It stands for the `Arc` in there.
-const SWAP_GUARD: &str = "arc_swap::Guard";
-
-/// What a type of the library `arc_swap` holds, such as an `Arc<Store>` for an `ArcSwap<Store>`.
-fn in_a_swap(ty: &Type) -> Option<Type> {
-    let first = || ty.args.first().cloned();
-    let arc = || first().map(|ty| Type::new("std::sync::Arc", vec![ty]));
-    match () {
-        () if ty.is_one_of(&["ArcSwap"]) => arc(),
-        () if ty.is_one_of(&["ArcSwapOption"]) => arc().map(option),
-        () if ty.is_one_of(&["ArcSwapAny"]) => first(),
-        () => None,
-    }
-}
-
 /// Whether this is what `x.lock()` gives if nobody says where the type of `x` comes from. The
 /// standard library gives a `Result` with the guard, and others give the guard itself. So here
 /// `x.lock()` and `x.lock().unwrap()` are the same.
@@ -205,21 +192,6 @@ pub fn is_usual(last: &str, is_alone: bool) -> bool {
 /// Whether the `new` of a type gets the value that is in it later, as `Arc::new(store)` does.
 pub fn holds_its_input(ty: &Type) -> bool {
     ty.is_one_of(&["Arc", "Box", "Pin", "Rc"]) || ty.is_one_of(LOCKS) || is_wrapper(ty)
-}
-
-/// Whether a type is the `ArcSwap` of `arc_swap`.
-pub fn is_swap(owner: &str) -> bool {
-    Type::plain(owner).is_one_of(&["ArcSwap"])
-}
-
-/// What `ArcSwap::from_pointee(store)` or `ArcSwap::new(arc)` gives, if this is what it gets.
-pub fn made_swap(owner: &str, function: &str, given: Type) -> Option<Type> {
-    let held = match function {
-        "from_pointee" => given,
-        "from" | "new" if given.is_one_of(&["Arc"]) => given.args.into_iter().next()?,
-        _ => return None,
-    };
-    Some(Type::new(owner, vec![held]))
 }
 
 /// Whether this is a trait that everybody can use to make a value, as with `Default::default()`.
@@ -786,8 +758,8 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     if owner.is_one_of(&["OnceCell", "OnceLock"]) {
         return of_once(first_lent()?, method);
     }
-    if let Some(held) = in_a_swap(owner) {
-        return of_swap(held, method);
+    if let Some(given) = arc_swap::of_method(owner, method) {
+        return Some(given);
     }
     if owner.name == FUTURE {
         return (gives(method) == Some(Gives::Around)).then(|| owner.clone());
@@ -894,15 +866,6 @@ fn of_once(lent: Type, method: &str) -> Option<Type> {
         "get_or_init" => Some(lent),
         "get" => Some(option(lent)),
         "get_or_try_init" => Some(can_fail(lent)),
-        _ => None,
-    }
-}
-
-/// What a method of an `ArcSwap` gives, see [`in_a_swap`].
-fn of_swap(held: Type, method: &str) -> Option<Type> {
-    match method {
-        "load" => Some(Type::new(SWAP_GUARD, vec![held])),
-        "into_inner" | "load_full" | "swap" => Some(held),
         _ => None,
     }
 }

@@ -1,8 +1,9 @@
 //! Where a function uses the same variable or field again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use zeroday_ast::{Kind, NodeId};
+use zeroday_ast::{Kind, NodeId, Order, Waits, waits};
 
 use super::changed::ChangeOf;
 use crate::Code;
@@ -14,7 +15,21 @@ pub(crate) struct Places {
     named: HashMap<String, Vec<NodeId>>,
     /// The calls that put something into what they are called on.
     stores: Vec<NodeId>,
+    changes: OnceLock<Vec<Changed>>,
+    asked: Mutex<HashMap<(usize, NodeId), AskedCodes>>,
 }
+
+/// A place that changes a variable or a field, see [`ChangeOf`].
+#[derive(Debug)]
+pub(crate) struct Changed {
+    pub at: NodeId,
+    pub target: NodeId,
+    /// The number of the variable or field in this function.
+    pub number: usize,
+}
+
+/// The code that asks for a value. `None` if there is too much to follow.
+type AskedCodes = Arc<Option<Vec<NodeId>>>;
 
 impl Places {
     pub fn of(function: Code) -> Self {
@@ -29,6 +44,47 @@ impl Places {
             }
         }
         places
+    }
+
+    /// Everything that surely changes, from top to bottom. A function can have a hundred checks, and
+    /// each of them wants to know this.
+    pub fn changes(&self, function: Code) -> &[Changed] {
+        self.changes.get_or_init(|| {
+            let mut numbers = HashMap::new();
+            let mut changes = function.changes_inside(|_| true);
+            changes.sort_by_key(|change| change.at.end_in_text());
+            let changes = changes.into_iter();
+            let changes = changes.map(|ChangeOf { at, target }| {
+                // Another variable can have the same name.
+                let created_by = target.created_by().map(|code| code.place.node);
+                let new = numbers.len();
+                let number = numbers.entry((target.text(), created_by)).or_insert(new);
+                Changed {
+                    at: at.place.node,
+                    target: target.place.node,
+                    number: *number,
+                }
+            });
+            changes.collect()
+        })
+    }
+
+    /// What asks for the value of a variable or field in `root`, which is a function or a closure.
+    /// Only the first check in there has to `find` it.
+    pub fn asked(
+        &self,
+        changed: &Changed,
+        root: Code,
+        find: impl FnOnce() -> Option<Vec<NodeId>>,
+    ) -> AskedCodes {
+        let place = (changed.number, root.place.node);
+        let known = || self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(asked) = known().get(&place) {
+            return Arc::clone(asked);
+        }
+        let asked = Arc::new(find());
+        known().insert(place, Arc::clone(&asked));
+        asked
     }
 
     /// Every store at a `wanted` place.
@@ -53,13 +109,23 @@ impl<'a> Code<'a> {
             self.name(),
             "append"
                 | "extend"
+                | "compare_exchange"
+                | "compare_exchange_weak"
+                | "fetch_add"
                 | "fetch_and"
+                | "fetch_max"
+                | "fetch_min"
                 | "fetch_or"
+                | "fetch_sub"
+                | "fetch_xor"
+                | "get_or_insert"
                 | "insert"
+                | "or_insert"
                 | "push"
                 | "push_back"
                 | "push_front"
                 | "replace"
+                | "send_replace"
                 | "set"
                 | "store"
                 | "swap"
@@ -68,9 +134,91 @@ impl<'a> Code<'a> {
         self.receiver().filter(|_| is_method && stores)
     }
 
+    /// Everything that a call can put one of its inputs into, if nobody knows what it does: what a
+    /// `push` is called on, the tasks in `tasks.spawn(x)`, and the `ok` in `replace(&mut ok, x)`.
+    pub(crate) fn can_keep(self, input: Code<'a>) -> Vec<Code<'a>> {
+        if self.receiver() == Some(input) {
+            return Vec::new();
+        }
+        let tasks = self
+            .receiver()
+            .filter(|_| waits(self.name()) == Some(Waits::InTask));
+        let others = self.args().into_iter().filter(|&other| other != input);
+        let changed = others.filter_map(|other| match *other.kind() {
+            Kind::Borrow {
+                mutable: true,
+                value,
+            } => Some(other.at(value)),
+            _ => None,
+        });
+        self.stores_in()
+            .or(tasks)
+            .into_iter()
+            .chain(changed)
+            .collect()
+    }
+
     /// Every use of the `ok` in `ok = x`, or of the `self.ok` in `self.ok = x`. For the
     /// `*self.ok.lock().unwrap()` in `*self.ok.lock().unwrap() = x`, that is `self.ok` too.
     pub(crate) fn uses_of_place(self) -> Vec<Code<'a>> {
+        self.few_uses_of_place(usize::MAX).unwrap_or_default()
+    }
+
+    /// The same, or `None` if there can be more than `most`. If thousands of calls put something into
+    /// one list, nobody wants to look at all of them for each call.
+    pub(crate) fn few_uses_of_place(self, most: usize) -> Option<Vec<Code<'a>>> {
+        let at = self.place_inside();
+        let uses = match at.kind() {
+            Kind::Field { .. } => Vec::new(),
+            _ => at.few_variable_uses(most)?,
+        };
+        if !uses.is_empty() {
+            return Some(uses);
+        }
+        // A field, or a `static`.
+        let Some(function) = at.function() else {
+            return Some(Vec::new());
+        };
+        let compared = function.compared();
+        let places = compared.get().map(|all| all.places(function));
+        let named = places.and_then(|places| places.named.get(at.name()));
+        let named = named.map_or(&[][..], Vec::as_slice);
+        if named.len() > most {
+            return None;
+        }
+        let named = named.iter().map(|&node| at.at(node));
+        let same = named.filter(|&code| code != at && is_same(code, at));
+        Some(same.collect())
+    }
+
+    /// The uses of the `x` and the `x.state` in `x.state.ok` that are about all of it, and not only
+    /// about another field. After `x.ok = value`, an `x.is_bad()` can look at that.
+    pub(crate) fn uses_of_owner(self) -> Vec<Code<'a>> {
+        let is_field = |code: Code| matches!(code.kind(), Kind::Field { .. });
+        let mut found = Vec::new();
+        let mut at = self.place_inside();
+        while let Kind::Field { of, .. } = *at.kind() {
+            at = at.at(of).place_inside();
+            let uses = at.uses_of_place().into_iter();
+            found.extend(uses.filter(|code| !code.parent().is_some_and(is_field)));
+        }
+        found
+    }
+
+    /// The ones that can run after some code.
+    pub(crate) fn uses_of_owner_after(self, by: Code<'a>) -> Vec<Code<'a>> {
+        let mut uses = self.uses_of_owner();
+        if !uses.is_empty() {
+            let after: HashSet<Code> = by.code_after(|_| false).into_iter().collect();
+            let root = |code: Code<'a>| code.around().find(|code| Order::is_root(code.kind()));
+            let around = root(by);
+            uses.retain(|code| after.contains(code) || root(*code) != around);
+        }
+        uses
+    }
+
+    /// The `self.ok` in `*self.ok.lock().unwrap()`.
+    fn place_inside(self) -> Code<'a> {
         let mut at = self;
         while let Some(inside) = match *at.kind() {
             Kind::Unary { value, .. }
@@ -83,23 +231,15 @@ impl<'a> Code<'a> {
         } {
             at = at.at(inside);
         }
-        let uses = match at.kind() {
-            Kind::Field { .. } => Vec::new(),
-            _ => at.variable_uses(),
-        };
-        if !uses.is_empty() {
-            return uses;
-        }
-        // A field, or a `static`.
-        let Some(function) = at.function() else {
-            return Vec::new();
-        };
-        let compared = function.compared();
-        let places = compared.get().map(|all| all.places(function));
-        let named = places.and_then(|places| places.named.get(at.name()));
-        let named = named.into_iter().flatten().map(|&node| at.at(node));
-        let same = named.filter(|&code| code != at && is_same(code, at));
-        same.collect()
+        at
+    }
+
+    /// Where the variables of this code are used, or `None` if there can be more than `most` places.
+    pub(crate) fn few_variable_uses(self, most: usize) -> Option<Vec<Code<'a>>> {
+        let names = &self.source().names;
+        let variables = self.variables().into_iter();
+        let count: usize = variables.map(|one| names.uses_of(one).len()).sum();
+        (count <= most).then(|| self.variable_uses())
     }
 }
 

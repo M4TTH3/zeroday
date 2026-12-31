@@ -79,7 +79,9 @@ impl Source {
     fn of(derived: &str) -> Option<Self> {
         let (library, _) = derived.split_once("::")?;
         match (library, derived.rsplit("::").next()?) {
-            ("thiserror" | "thiserror_no_std", "Error") => Some(Source::Attribute("error")),
+            ("thiserror" | "thiserror_core" | "thiserror_no_std", "Error") => {
+                Some(Source::Attribute("error"))
+            }
             // Some versions have it in `derive_more::with_trait` too.
             ("derive_more", "Display") => Some(Source::Attribute("display")),
             ("displaydoc", "Display") => Some(Source::Docs),
@@ -203,7 +205,7 @@ fn is_text(word: &str) -> bool {
 }
 
 /// Whether a type has the `Debug` that std writes, and no other one. Those of `derivative` and
-/// others can show a field with any function.
+/// others can show a field with any function. We do not see the one of a `use derive_more::*`.
 fn has_usual_debug(file: &File, ty: NodeId) -> bool {
     let tree = &file.tree;
     let name = |id: NodeId| tree.kind(id).name().map(|name| tree.text(name));
@@ -264,9 +266,9 @@ impl Part {
 
     /// The field with a name. The first one of a tuple is `0`, and `_0` in `derive_more`.
     fn field(&self, name: &str) -> Option<&(String, NodeId)> {
+        let named = |name: &str| self.fields.iter().find(|(field, _)| field == name);
         let is_number = |name: &&str| name.starts_with(|c: char| c.is_ascii_digit());
-        let name = name.strip_prefix('_').filter(is_number).unwrap_or(name);
-        self.fields.iter().find(|(field, _)| field == name)
+        named(name).or_else(|| named(name.strip_prefix('_').filter(is_number)?))
     }
 
     /// The fields that `{self:?}` shows, if a macro wrote the `Debug`. It can leave some out, as

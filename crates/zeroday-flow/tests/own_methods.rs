@@ -293,7 +293,11 @@ fn a_method_that_a_trait_adds_to_another_type() {
         // Nobody knows the type.
         &format!("{shape} f {{ let mut a = x(); a.name = p.name; sqlx::query(a.clone().id); }}"),
     ]);
-    none_are_found(&[&app("Arc<App>", "id"), &app("Rc<App>", "id")]);
+    none_are_found(&[
+        &app("Arc<App>", "id"),
+        &app("Rc<App>", "id"),
+        &app("Box<App>", "id"),
+    ]);
     // Your own `chars` for a `Name` says nothing about the one of a text.
     let letters = |of: &str| {
         format!(

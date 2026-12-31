@@ -58,7 +58,6 @@ const ALL: &[Known] = &[
         rewrites: &[
             "macro",
             "macro that calls a function",
-            "macro that makes a function",
             "macro with ?",
             "macro with a block",
             "macro with a list",

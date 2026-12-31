@@ -9,15 +9,19 @@ mod unknown;
 use std::cell::LazyCell;
 use std::collections::HashSet;
 
-use zeroday_ast::{Answer, ExitKind, Known, NodeId};
+use zeroday_ast::{Answer, ExitKind, Known, NodeId, Order};
 
 use crate::{Code, Exit, Kind};
 use case::{Case, cases_of};
-use facts::{Facts, given_by};
+use facts::Facts;
 use unknown::{Questions, Unknown, closure_around};
 
-/// How many changes of variables we look at for one answer. Real code has a few.
-const MAX_CHANGES: usize = 50;
+/// How many variables that change we look at for one answer. Real code has a few.
+const MAX_PLACES: usize = 50;
+
+/// How far to follow what is in such a variable. This is once for a function, and not for each
+/// answer.
+const MAX_STEPS: usize = 5_000;
 
 /// What can run once some code said yes, or once it said no. See [`Code::if_it_says`].
 pub struct AfterAnswer<'a> {
@@ -123,9 +127,11 @@ impl<'a> AfterAnswer<'a> {
             let [now, later] = facts.ways(&wanted);
             let now = now.exits.into_iter().map(|(node, kind)| {
                 let code = self.code.at(node);
-                let is_error = kind != ExitKind::Panic && facts.is_error(given_by(code));
-                let kind = if is_error { ExitKind::Error } else { kind };
-                Exit { code, kind }
+                let mut exit = Exit { code, kind };
+                if exit.value().is_some_and(|value| facts.is_error(value)) {
+                    exit.kind = ExitKind::Error;
+                }
+                exit
             });
             let later = later.exits.into_iter().map(|(node, kind)| Exit {
                 code: self.code.at(node),
@@ -171,12 +177,16 @@ impl<'a> AfterAnswer<'a> {
     ///   comes out. So it is known for `log(ok);`, but not for `lib::ensure(ok)?`. For a function of
     ///   the project, we look into that one, but not into the ones that it calls. If one of those
     ///   gets the answer and can panic, it is not known
-    /// - an answer in a field, a list, a map, a `Cell`, an atomic or a variable that changes, if
-    ///   something asks for it later, as in `if verify(key) { ok = true; }` and then
-    ///   `if !ok { return Err(..); }`
+    /// - an answer in a field, a list, a tuple, a map, a `Cell`, an atomic or a variable that changes,
+    ///   if something asks for it later, as in `if verify(key) { ok = true; }` and then
+    ///   `if !ok { return Err(..); }`. After `x.ok = verify(key);`, an `x.is_bad()` asks for it too
+    /// - an answer that picks another value, if something asks for that later, as in
+    ///   `let role = if verify(key) { Role::Admin } else { Role::Guest };`
+    /// - a future with a `map`, a `then` or the like, as in `verify(key).map(..).await`
     /// - an answer in a branch of `select!`, as another branch can be faster
-    /// - an answer in a macro that can have a `return` in it, such as `deny!(ok)`. It is known for
-    ///   `info!("{ok}")`, `assert!(ok)`, and for `join!` and `try_join!`
+    /// - an answer in a macro that can have a `return` in it, such as `deny!(ok)`, or in one of a
+    ///   library that we do not know. It is known for `info!("{ok}")`, `assert!(ok)`, `try_join!`, and
+    ///   for a `join!` with a pattern, as in `let (ok, user) = join!(..)`
     /// - an `async` function of yours that panics after a no, if something else gets its future, as
     ///   in `timeout(limit, must(ok)).await`
     pub fn is_known(&self) -> bool {
@@ -192,7 +202,7 @@ impl<'a> AfterAnswer<'a> {
         // For `fn f() -> bool`, the last value is no error, whatever it is.
         let can_fail = |code: Code| match *code.kind() {
             Kind::Function { result, .. } => {
-                Some(result.is_some_and(|ty| !matches!(code.at(ty).name(), "bool" | "Option")))
+                Some(result.is_some_and(|ty| is_error_type(code.at(ty))))
             }
             Kind::Closure { .. } => Some(true),
             _ => None,
@@ -205,39 +215,65 @@ impl<'a> AfterAnswer<'a> {
     /// Whether a variable has the answer because only one of them changes it, as in
     /// `if verify(key) { ok = true; }`, and something asks for it later.
     fn is_in_a_variable(&self) -> bool {
-        let Some(function) = self.code.function() else {
+        let Some((function, (order, _))) = self.code.function().zip(self.code.order()) else {
             return false;
         };
+        let compared = function.compared();
+        let Some(places) = compared.get().map(|all| all.places(function)) else {
+            return false;
+        };
+        let tree = &function.source().tree;
         // Many functions change nothing, and then nobody has to follow the ways.
         let other = LazyCell::new(|| self.code.if_it_says(!self.yes));
         let mine = LazyCell::new(|| self.nodes_after());
-        let others = LazyCell::new(|| other.nodes_after()[0].clone());
+        let others = LazyCell::new(|| other.nodes_after());
         // The answers that lead to some code. If only one of the sides can give them, the check
-        // decides whether it runs.
-        let is_decided = |code: Code<'a>| {
+        // decides whether it runs. There can be a hundred of them for each line, so we look at each
+        // answer once.
+        let one_sided = LazyCell::new(|| {
             let is_impossible = |answer: Answer| {
                 let sides = [&self.cases, &other.cases];
                 sides.map(|cases| cases.iter().any(|facts| facts.can_be(answer))) != [true; 2]
             };
-            code.answers_before().into_iter().any(is_impossible)
+            let answers = order.answers().filter(|&(_, answer)| is_impossible(answer));
+            order.passed(answers.map(|(point, _)| point))
+        });
+        let is_decided = |code: Code<'a>| {
+            let mut before = one_sided.before(&order, tree, code.place.node);
+            before.next().is_some()
         };
         let is_in_one = |code: &Code<'a>| {
-            mine[0].contains(&code.place.node) != others.contains(&code.place.node)
+            mine[0].contains(&code.place.node) != others[0].contains(&code.place.node)
         };
         let is_change = |code: &Code<'a>| is_in_one(code) && is_decided(*code);
-        let changes = function.changes_inside(|at| runs_with(at, self.code).iter().any(is_change));
-        let mut changes = changes.into_iter().take(MAX_CHANGES);
+        let mut seen = HashSet::new();
+        let changes = places.changes(function).iter().filter(|change| {
+            let runs = runs_with(function.at(change.at), self.code);
+            !seen.contains(&change.number)
+                && runs.iter().any(is_change)
+                && seen.insert(change.number)
+        });
         // Every check asks for its own inputs.
         let is_later = |code: &Code<'a>| {
             let [now, next_round] = &*mine;
             let node = code.place.node;
             !code.contains(self.code) && (now.contains(&node) || next_round.contains(&node))
         };
-        changes.any(|change| {
-            let uses = change.target.uses_of_place().into_iter().map(Unknown::from);
-            let questions = Questions::about(uses, self.code);
-            let mut asked = questions.asked.iter();
-            questions.is_cut || asked.any(|code| is_later(code) && !is_decided(*code))
+        let is_root = |code: &Code| Order::is_root(code.kind());
+        let root = self.code.around().find(is_root).unwrap_or(function);
+        changes.take(MAX_PLACES).any(|change| {
+            let asked = places.asked(change, root, || {
+                let target = function.at(change.target);
+                let place = Unknown::in_place(target, true);
+                let questions = Questions::default().up_to(MAX_STEPS, [place], self.code);
+                let asked = questions.asked.iter().map(|code| code.place.node);
+                (!questions.is_cut).then(|| asked.collect())
+            });
+            let Some(asked) = &*asked else {
+                return true;
+            };
+            let mut asked = asked.iter().map(|&node| function.at(node));
+            asked.any(|code| is_later(&code) && !is_decided(code))
         })
     }
 
@@ -251,6 +287,18 @@ impl<'a> AfterAnswer<'a> {
         }
         found
     }
+}
+
+/// Whether a value of this type can be an error. We only know some that never are.
+fn is_error_type(ty: Code) -> bool {
+    let is_list = matches!(
+        ty.kind(),
+        Kind::Other {
+            name: "array_type" | "tuple_type",
+            ..
+        }
+    );
+    !is_list && !matches!(ty.name(), "bool" | "Option")
 }
 
 /// Where some code runs in the function or closure of the check. For code in another closure, as in

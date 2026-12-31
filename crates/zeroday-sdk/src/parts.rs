@@ -305,7 +305,7 @@ impl<'a> Code<'a> {
     }
 
     /// The variables that this code creates, or the one that it uses.
-    fn variables(self) -> Vec<VariableId> {
+    pub(crate) fn variables(self) -> Vec<VariableId> {
         let is_new = |code: &Code| matches!(code.kind(), Kind::Binding { .. });
         let created: Vec<Code> = match self.kind() {
             Kind::Path { .. } => vec![self],

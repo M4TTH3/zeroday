@@ -4,12 +4,14 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{Gives, Kind, can_change_by_name, gives};
+use zeroday_ast::{Gives, Kind, Literal, can_change_by_name, gives};
 
-use super::names::{Field, Name, Owner};
+use super::names::{Field, Owner};
 use super::unsure::{By, Can, Variables, has_mut, targets_of};
 use super::uses::is_used;
 use crate::Code;
+use crate::comparison::{ChangedIn, Smaller};
+use crate::number::NumberType;
 
 /// So that strange code does not take forever. Over this, all of a value can change.
 const MAX_FUNCTIONS: usize = 50;
@@ -26,14 +28,14 @@ pub(crate) enum Effect {
     Other,
     /// A number that is written in the code, as after `count = 3`. That is never below zero.
     Written,
-    /// Smaller, as after `count -= 1`.
+    /// Smaller, as after `count -= 1`. For a number without a sign, that can also start again at the
+    /// largest one.
     Smaller,
-    /// Larger, as after `count += 1`.
+    /// Larger, as after `count += 1`, or a longer text. This can also start again at zero.
     Larger,
-    /// Something in it is another one. A method of a library does not change a plain number.
+    /// A method of a library changed something in it.
     Inside,
-    /// It can be another one, but nobody knows. Only [`Code::comparisons`] and
-    /// [`Code::if_it_says`] want to be that sure.
+    /// It can be another one, but nobody knows.
     Unsure(By),
 }
 
@@ -42,6 +44,7 @@ pub(crate) enum Effect {
 pub(crate) struct Changes<'a> {
     functions: RefCell<HashMap<Code<'a>, Rc<Vec<Change<'a>>>>>,
     inputs: RefCell<HashMap<Code<'a>, FieldEffects<'a>>>,
+    changed: RefCell<HashMap<Code<'a>, Rc<ChangedIn>>>,
 }
 
 struct Change<'a> {
@@ -60,72 +63,28 @@ enum How<'a> {
 const INSIDE: How = How::Itself(Effect::Inside);
 const OTHER: How = How::Itself(Effect::Other);
 
-/// The changes in one function.
-#[derive(Default)]
-pub(crate) struct ChangesIn<'a>(pub HashMap<Owner<'a>, Vec<(Code<'a>, Effect)>>);
-
-impl<'a> ChangesIn<'a> {
-    /// Every place where a value can be another one, but not those with an effect that does no
-    /// harm. For `rows[i].count`, that is also a change of `rows` or `i`.
-    pub fn of(&self, name: &Name<'a>, harmless: Option<Effect>) -> impl Iterator<Item = Code<'a>> {
-        let find = |(owner, is_all): (Owner<'a>, bool)| {
-            let changes = self.0.get(&owner).into_iter().flatten();
-            let changes = changes.filter(|(_, effect)| !matches!(effect, Effect::Unsure(_)));
-            changes.filter(move |(_, effect)| !is_all || *effect != Effect::Inside)
-        };
-        let list = name.list_of_length();
-        let own = name.owners().enumerate().flat_map(move |(parts, owner)| {
-            let is_list = Some(parts) == list;
-            find(owner).filter(move |&&(code, effect)| match effect {
-                Effect::Inside if is_list => {
-                    let effect = effect_on_length(code.name());
-                    effect.is_none_or(|effect| effect != Effect::Inside && Some(effect) != harmless)
-                }
-                _ => Some(effect) != harmless,
-            })
-        });
-        own.chain(name.owners_of_others().flat_map(find))
-            .map(|&(code, _)| code)
-    }
-}
-
-/// What a method of a library does to the length of a list or text. With [`Effect::Inside`], it
-/// stays the same. `None` if nobody knows.
-fn effect_on_length(method: &str) -> Option<Effect> {
-    Some(match method {
-        "copy_from_slice"
-        | "copy_within"
-        | "fill"
-        | "make_ascii_lowercase"
-        | "make_ascii_uppercase"
-        | "reserve"
-        | "reverse"
-        | "rotate_left"
-        | "rotate_right"
-        | "shrink_to_fit"
-        | "sort"
-        | "sort_by"
-        | "sort_by_key"
-        | "sort_unstable"
-        | "sort_unstable_by"
-        | "sort_unstable_by_key"
-        | "swap" => Effect::Inside,
-        "advance" | "clear" | "dedup" | "drain" | "pop" | "pop_back" | "pop_front" | "remove"
-        | "retain" | "split_off" | "split_to" | "swap_remove" | "truncate" => Effect::Smaller,
-        "append" | "extend" | "extend_from_slice" | "insert" | "push" | "push_back"
-        | "push_front" | "push_str" => Effect::Larger,
-        _ => return None,
-    })
-}
+/// Where each variable or a part of it changes, and how.
+type Places<'a> = HashMap<Owner<'a>, Vec<(Code<'a>, Effect)>>;
 
 impl<'a> Changes<'a> {
-    pub fn in_function(&self, function: Code<'a>) -> ChangesIn<'a> {
-        let mut found = ChangesIn::default();
+    /// The same for a rule that asks what is known about a value of this function.
+    pub fn changed_in(&self, function: Code<'a>) -> Rc<ChangedIn> {
+        if let Some(known) = self.changed.borrow().get(&function) {
+            return known.clone();
+        }
+        let found = Rc::new(ChangedIn::of(function, self));
+        let mut all = self.changed.borrow_mut();
+        all.insert(function, found.clone());
+        found
+    }
+
+    pub fn in_function(&self, function: Code<'a>) -> Places<'a> {
+        let mut found = Places::default();
         for change in self.direct(function).iter() {
             let mut add = |field: &[&'a str], effect| {
                 let mut owner = change.owner.clone();
                 owner.field.extend(field);
-                found.0.entry(owner).or_default().push((change.at, effect));
+                found.entry(owner).or_default().push((change.at, effect));
             };
             match change.how {
                 How::Itself(effect) => add(&[], effect),
@@ -199,7 +158,7 @@ pub(crate) fn changes_of<'a>(variables: &[Code<'a>]) -> Vec<Code<'a>> {
         let Some(function) = variable.function() else {
             continue;
         };
-        let all = changes.in_function(function).0.into_iter();
+        let all = changes.in_function(function).into_iter();
         let own = all.filter(|(owner, _)| owner.is_a_part_of(*variable));
         let sure = own.flat_map(|(_, places)| places);
         let sure = sure.filter(|(_, effect)| !matches!(effect, Effect::Unsure(_)));
@@ -222,8 +181,16 @@ fn changes<'a>(code: Code<'a>, variables: &Variables<'a>) -> Vec<Change<'a>> {
     match *code.kind() {
         Kind::Assign { target, op, value } => {
             let effect = match op.map(|op| code.text_of(op)) {
-                Some("-=" | "/=" | "%=" | ">>=" | "&=") => Effect::Smaller,
-                Some("+=" | "|=") => Effect::Larger,
+                Some("-=" | "/=" | "%=" | ">>=" | "&=")
+                    if !matches!(Smaller::of(code), Smaller::Never) =>
+                {
+                    Effect::Smaller
+                }
+                Some(op @ ("+=" | "|="))
+                    if gets_larger(code.at(target), op == "+=", code.at(value)) =>
+                {
+                    Effect::Larger
+                }
                 None if code.at(value).is_known_number() => Effect::Written,
                 _ => Effect::Other,
             };
@@ -251,6 +218,12 @@ fn changes<'a>(code: Code<'a>, variables: &Variables<'a>) -> Vec<Change<'a>> {
             }
             found
         }
+        Kind::Macro { .. } if matches!(code.library_macro(), Some("write" | "writeln")) => {
+            // This adds to a text.
+            let text = code.arg(0);
+            let change = text.and_then(|text| change(text, How::Itself(Effect::Larger)));
+            change.into_iter().collect()
+        }
         Kind::Macro { .. } => {
             let mut args = code.args();
             args.retain(|&arg| variables.can_change(arg) == Can::Yes);
@@ -272,6 +245,21 @@ fn changes<'a>(code: Code<'a>, variables: &Variables<'a>) -> Vec<Change<'a>> {
             change.into_iter().collect()
         }
         _ => Vec::new(),
+    }
+}
+
+/// Whether `target += value` or `target |= value` makes a number larger, or a text longer.
+fn gets_larger(target: Code, is_sum: bool, value: Code) -> bool {
+    let is_text = || {
+        let is_literal = matches!(value.kind(), Kind::Literal(Literal::Text));
+        let ty = target.type_of();
+        is_literal || ty.is_some_and(|ty| ty.name.rsplit("::").next() == Some("String"))
+    };
+    match NumberType::of(target) {
+        // The other number can be less than zero.
+        Some(ty) if ty.is_signed() => is_sum && value.number().is_some(),
+        Some(_) => true,
+        None => is_sum && (value.number().is_some() || is_text()),
     }
 }
 

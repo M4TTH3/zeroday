@@ -252,13 +252,15 @@ fn add<'a>(next: Found<'a>, found: &mut BTreeSet<Answer>, todo: &mut Vec<Job<'a>
 /// What a function gives where it ends.
 fn start<'a>(code: Code<'a>, kind: ExitKind, part: Part) -> Found<'a> {
     let job = |code, part| Found::AnyOf(vec![Job::new(code, part)]);
-    let value = match *code.kind() {
-        Kind::Return { value: Some(value) } => code.at(value),
-        Kind::Return { value: None } => return Found::Unknown,
-        _ => code,
+    if kind == ExitKind::Panic {
+        return Found::AnyOf(vec![]);
+    }
+    // The code of an error can be all of `find()?` or `bail!(..)`, and that is not what it gives.
+    let error = (kind == ExitKind::Error).then_some(code);
+    let Some(value) = Exit { code, kind }.value().or(error) else {
+        return Found::Unknown;
     };
     match (kind, value.kind()) {
-        (ExitKind::Panic, _) => Found::AnyOf(vec![]),
         (ExitKind::Error, _) if part == Part::Good => Found::AnyOf(vec![]),
         (ExitKind::Error, _) if !matches!(part, Part::All | Part::Bad) => Found::Unknown,
         (ExitKind::Error, &Kind::OrReturn { value }) => job(code.at(value), Part::Bad),

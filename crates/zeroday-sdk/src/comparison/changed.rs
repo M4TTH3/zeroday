@@ -1,17 +1,14 @@
-//! Whether a value can be another one between a comparison and its use.
+//! Whether a value can be another one between two places of a function.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use zeroday_ast::{Kind, NodeId, Order, Values};
 
 use super::Sign;
 use super::value::{Name, Part, Value, has_sign};
 use crate::Code;
-use crate::maximums::{By, Changes, Effect};
-
-/// What changes in a function, by the variable.
-pub(crate) type ChangesIn = HashMap<Variable, Vec<Change>>;
+use crate::maximums::{By, Changes, Effect, Length, list_of_length};
 
 /// The name of a variable, and the code that creates it.
 pub(crate) type Variable = (String, Option<NodeId>);
@@ -23,8 +20,8 @@ pub(crate) struct Change {
     field: Vec<String>,
     pub at: NodeId,
     effect: Effect,
-    /// Whether a list still has as many items as before.
-    keeps_length: bool,
+    /// How many items a list has after that.
+    length: Length,
 }
 
 /// Whether a function changes a variable, or something in it or behind it.
@@ -61,24 +58,186 @@ impl Change {
     }
 }
 
+/// A change that does no harm to what is known about a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Harmless {
+    Nothing,
+    /// A number that is written in the code, as after `count = 3`. That is not below zero.
+    Written,
+    /// It gets smaller. If not `surely`, it can also start again at the largest number, as after
+    /// `count -= 1`.
+    Smaller {
+        surely: bool,
+    },
+    /// It gets larger. If not `surely`, it can also start again at zero.
+    Larger {
+        surely: bool,
+    },
+}
+
+/// What a value is after a change of it, or of something around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Same,
+    Other,
+    /// Something that is harmless for some. With `surely`, it is never the other way around.
+    Known(Harmless),
+}
+
+/// Everything that a function changes.
+#[derive(Debug, Default)]
+pub(crate) struct ChangedIn {
+    changes: HashMap<Variable, Vec<Change>>,
+    /// The variables that somebody compares without a `*`. So they are no `&mut`.
+    plain: HashSet<Variable>,
+    /// The changes that surely make a number smaller. Somebody has to find them before
+    /// [`Harmless::Smaller`] can be sure.
+    pub smaller: OnceLock<HashSet<NodeId>>,
+    /// What harms each value.
+    harmful: Mutex<HashMap<(Name, Harmless), Arc<Harmful>>>,
+}
+
 /// The name of a variable, and what creates it.
 pub(super) fn variable(code: Code) -> Variable {
     let created_by = code.created_by().map(|code| code.place.node);
     (code.text().to_owned(), created_by)
 }
 
-/// Everything that a function changes.
-pub(super) fn find(function: Code<'_>) -> ChangesIn {
-    let mut found = ChangesIn::new();
-    for (owner, places) in Changes::default().in_function(function).0 {
-        let part = Part::of(&owner);
-        let changes = places.into_iter().map(|(code, effect)| Change {
-            field: part.field.clone(),
-            at: code.place.node,
-            effect,
-            keeps_length: effect == Effect::Inside && keeps_length(code),
+impl ChangedIn {
+    pub fn of<'a>(function: Code<'a>, changes: &Changes<'a>) -> Self {
+        let mut found = ChangedIn::default();
+        for (owner, places) in changes.in_function(function) {
+            let part = Part::of(&owner);
+            let changes = places.into_iter().map(|(code, effect)| Change {
+                field: part.field.clone(),
+                at: code.place.node,
+                effect,
+                length: Length::after(code, effect),
+            });
+            let all = found.changes.entry(part.variable).or_default();
+            all.extend(changes);
+        }
+        if !found.changes.is_empty() {
+            found.plain = compared_as_they_are(function);
+        }
+        found
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Change> {
+        self.changes.values().flatten()
+    }
+
+    /// Every change at a `wanted` place that is not only a guess, from top to bottom.
+    pub fn sure<'a>(
+        &self,
+        function: Code<'a>,
+        wanted: impl Fn(Code<'a>) -> bool,
+    ) -> Vec<ChangeOf<'a>> {
+        let mut found = Vec::new();
+        for ((name, created_by), all) in &self.changes {
+            // For a `static`, nobody knows what else changes it.
+            if created_by.is_none() {
+                continue;
+            }
+            let sure = all
+                .iter()
+                .filter(|change| !matches!(change.effect, Effect::Unsure(_)));
+            let places = sure.map(|change| (function.at(change.at), &change.field));
+            let places = places.filter(|&(at, _)| wanted(at));
+            found.extend(places.filter_map(|(at, field)| ChangeOf::new(at, name, field)));
+        }
+        found.sort_by_key(|change| (change.at.end_in_text(), change.target.end_in_text()));
+        found
+    }
+
+    pub fn of_variable(&self, variable: &Variable) -> &[Change] {
+        self.changes.get(variable).map_or(&[], Vec::as_slice)
+    }
+
+    /// The changes of a value that can do harm. `function` is where these are the changes of.
+    pub fn harmful(&self, function: Code, name: &Name, harmless: Harmless) -> Arc<Harmful> {
+        let lock = || self.harmful.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (name.clone(), harmless);
+        if let Some(known) = lock().get(&key) {
+            return Arc::clone(known);
+        }
+        let own = name.own.iter().map(|part| (part, true));
+        let owners = own.chain(name.others.iter().map(|part| (part, false)));
+        let harmful = owners.flat_map(|(part, is_own)| {
+            let all = self.of_variable(&part.variable).iter();
+            all.filter(move |change| match self.after(change, part) {
+                After::Same => false,
+                After::Known(known) if is_own => !does_no_harm(known, harmless),
+                After::Other | After::Known(_) => true,
+            })
         });
-        found.entry(part.variable).or_default().extend(changes);
+        let at = harmful.map(|change| change.at).collect();
+        let found = Arc::new(Harmful::new(function, at));
+        lock().insert(key, Arc::clone(&found));
+        found
+    }
+
+    /// What a value is after a change of a part of the same variable.
+    fn after(&self, change: &Change, value: &Part) -> After {
+        // `0` and `i` can be the same.
+        let is_index = |part: &str| part.starts_with('[');
+        let is_same = |(changed, value): &(&String, &String)| {
+            changed == value || is_index(changed) && is_index(value)
+        };
+        let both = change.field.iter().zip(&value.field);
+        let same = both.take_while(is_same).count();
+        let is_list = list_of_length(&value.field) == Some(same);
+        match (change.field.get(same), value.field.get(same)) {
+            // `list[0] = 1` does not change `list.len()`.
+            (Some(changed), Some(_)) if is_list && is_index(changed) => After::Same,
+            // A method can look at any field.
+            (Some(_), Some(value)) if !value.ends_with(')') => After::Same,
+            (None, Some(_)) if is_list => match change.length {
+                Length::Same => After::Same,
+                Length::Smaller => After::Known(Harmless::Smaller { surely: true }),
+                Length::Larger => After::Known(Harmless::Larger { surely: true }),
+                Length::Other => After::Other,
+            },
+            (None, None) => match change.effect {
+                Effect::Unsure(By::Value)
+                    if value.field.is_empty() && self.plain.contains(&value.variable) =>
+                {
+                    After::Same
+                }
+                Effect::Written => After::Known(Harmless::Written),
+                Effect::Smaller => {
+                    let smaller = self.smaller.get();
+                    let surely = smaller.is_some_and(|smaller| smaller.contains(&change.at));
+                    After::Known(Harmless::Smaller { surely })
+                }
+                Effect::Larger => After::Known(Harmless::Larger { surely: false }),
+                Effect::Inside | Effect::Other | Effect::Unsure(_) => After::Other,
+            },
+            _ => After::Other,
+        }
+    }
+}
+
+/// Whether a change does no harm if we only have to know about `harmless` ones.
+fn does_no_harm(change: Harmless, harmless: Harmless) -> bool {
+    match (change, harmless) {
+        (Harmless::Smaller { surely }, Harmless::Smaller { surely: needed })
+        | (Harmless::Larger { surely }, Harmless::Larger { surely: needed }) => surely || !needed,
+        _ => change == harmless,
+    }
+}
+
+/// The variables in something like `count < 3`. Rust does not compare a `&mut` like that.
+fn compared_as_they_are(function: Code) -> HashSet<Variable> {
+    let mut found = HashSet::new();
+    for code in function.inside() {
+        if let Kind::Binary { op, left, right } = *code.kind()
+            && Sign::of(code.text_of(op)).is_some()
+        {
+            let sides = [left, right].map(|side| code.at(side)).into_iter();
+            let sides = sides.filter(|side| matches!(side.kind(), Kind::Path { .. }));
+            found.extend(sides.map(variable));
+        }
     }
     found
 }
@@ -107,101 +266,9 @@ impl<'a> ChangeOf<'a> {
     }
 }
 
-/// Every change at a `wanted` place that is not only a guess, from top to bottom.
-pub(super) fn sure_changes<'a>(
-    changes: &ChangesIn,
-    function: Code<'a>,
-    wanted: impl Fn(Code<'a>) -> bool,
-) -> Vec<ChangeOf<'a>> {
-    let mut found = Vec::new();
-    for ((name, created_by), all) in changes {
-        // For a `static`, nobody knows what else changes it.
-        if created_by.is_none() {
-            continue;
-        }
-        let sure = all
-            .iter()
-            .filter(|change| !matches!(change.effect, Effect::Unsure(_)));
-        let places = sure.map(|change| (function.at(change.at), &change.field));
-        let places = places.filter(|&(at, _)| wanted(at));
-        found.extend(places.filter_map(|(at, field)| ChangeOf::new(at, name, field)));
-    }
-    found.sort_by_key(|change| (change.at.end_in_text(), change.target.end_in_text()));
-    found
-}
-
-/// Whether a method only changes the items of a list, and not how many there are.
-fn keeps_length(call: Code) -> bool {
-    let name = call.name();
-    let is_known = name.starts_with("sort")
-        || matches!(
-            name,
-            "as_mut_slice"
-                | "chunks_exact_mut"
-                | "chunks_mut"
-                | "clone_from_slice"
-                | "copy_from_slice"
-                | "copy_within"
-                | "fill"
-                | "first_mut"
-                | "get_mut"
-                | "iter_mut"
-                | "last_mut"
-                | "make_ascii_lowercase"
-                | "make_ascii_uppercase"
-                | "reverse"
-                | "rotate_left"
-                | "rotate_right"
-                | "split_at_mut"
-                | "swap"
-                | "values_mut"
-        );
-    // `list.swap(&mut other)` takes all of the other one. What `lock.get_mut()` gives is the list.
-    let count = call.args().len();
-    let is_about_items = match name {
-        "swap" => count == 2,
-        "get_mut" => count == 1,
-        _ => true,
-    };
-    is_known && is_about_items && call.sure_targets().is_empty()
-}
-
-/// Each change of a value, and whether it is about the value itself. For `rows[i].count`, that
-/// is not so for a change of `rows` or `i`.
-fn changes_of<'c>(
-    name: &'c Name,
-    changes: &'c ChangesIn,
-) -> impl Iterator<Item = (&'c Change, bool)> {
-    let own = name.own.iter().map(|part| (part, true));
-    let owners = own.chain(name.others.iter().map(|part| (part, false)));
-    owners.flat_map(move |(part, is_own)| {
-        let all = changes.get(&part.variable).into_iter().flatten();
-        let all = all.filter(move |change| touches(change, &part.field));
-        all.map(move |change| (change, is_own))
-    })
-}
-
-/// Whether a change of one part of a variable is also one of another part.
-fn touches(change: &Change, value: &[String]) -> bool {
-    // `0` and `i` can be the same.
-    let is_index = |part: &str| part.starts_with('[');
-    let is_same = |(changed, value): &(&String, &String)| {
-        changed == value || is_index(changed) && is_index(value)
-    };
-    let same = change.field.iter().zip(value).take_while(is_same).count();
-    match (change.field.get(same), value.get(same)) {
-        // `list[0] = 1` does not change `list.len()`.
-        (Some(changed), Some(value)) if value == ".len()" => !is_index(changed),
-        (None, Some(value)) if value == ".len()" => !change.keeps_length,
-        // A method can look at any field.
-        (Some(_), Some(value)) => value.ends_with(')'),
-        _ => true,
-    }
-}
-
 /// All places that can change one value.
 #[derive(Debug, Default)]
-struct Harmful {
+pub(crate) struct Harmful {
     at: Vec<NodeId>,
     /// Where they start and end, sorted.
     spans: Vec<(u32, u32)>,
@@ -210,6 +277,9 @@ struct Harmful {
     /// Where it can be another value than before, in each function and closure.
     values: Mutex<HashMap<NodeId, Arc<Values>>>,
 }
+
+/// Two places in the same function or closure have the same value if this is the same for both.
+pub(crate) type Version = (NodeId, usize);
 
 impl Harmful {
     fn new(function: Code, at: Vec<NodeId>) -> Self {
@@ -227,16 +297,39 @@ impl Harmful {
         }
     }
 
-    fn values_in(&self, step: &Step, code: Code) -> Arc<Values> {
-        let mut all = self.values.lock().unwrap_or_else(PoisonError::into_inner);
-        let find = || {
-            let tree = &code.source().tree;
-            Arc::new(step.order.values(tree, self.at.iter().copied()))
-        };
-        Arc::clone(all.entry(step.root).or_insert_with(find))
+    /// Whether nothing in the function changes the value.
+    pub fn never(&self) -> bool {
+        self.at.is_empty()
     }
 
-    fn is_inside(&self, code: Code) -> bool {
+    /// Which value it is in some code. `None` if nobody knows, or if the code is in a closure that
+    /// changes the value. That can run again.
+    pub fn version(&self, function: Code, step: &Step) -> Option<Version> {
+        if step.closure.is_some_and(|one| self.closures.contains(&one)) {
+            return None;
+        }
+        let tree = &function.source().tree;
+        let mut all = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let find = || Arc::new(step.order.values(tree, self.at.iter().copied()));
+        let values = Arc::clone(all.entry(step.root).or_insert_with(find));
+        drop(all);
+        let version = values.version(&step.order, tree, step.node)?;
+        Some((step.root, version))
+    }
+
+    /// Whether the value is surely the same in some code as it was in `since`. Every way to that
+    /// code has to go through `since`.
+    pub fn is_same(&self, function: Code, since: &Step, steps: &[Step]) -> bool {
+        if self.never() {
+            return true;
+        }
+        let step = steps.iter().find(|step| step.root == since.root);
+        let version = step.and_then(|step| self.version(function, step));
+        version.is_some() && version == self.version(function, since)
+    }
+
+    /// Whether one of the changes is in some code.
+    pub fn is_inside(&self, code: Code) -> bool {
         let span = code.span();
         let first = self.spans.partition_point(|&(start, _)| start < span.start);
         let next = self.spans.get(first);
@@ -245,7 +338,8 @@ impl Harmful {
 }
 
 /// The function or closure around some code, and where the code is in it.
-pub(super) struct Step {
+#[derive(Clone, Debug)]
+pub(crate) struct Step {
     pub order: Arc<Order>,
     pub root: NodeId,
     pub node: NodeId,
@@ -253,8 +347,18 @@ pub(super) struct Step {
     closure: Option<NodeId>,
 }
 
-/// Every function and closure around some code. It starts with the inner one.
-pub(super) fn steps_to(code: Code<'_>) -> Vec<Step> {
+/// Every function and closure around some code. It starts with the inner one. For a function, this
+/// is where it starts.
+pub(crate) fn steps_to(code: Code<'_>) -> Vec<Step> {
+    if matches!(code.kind(), Kind::Function { .. }) {
+        let node = code.place.node;
+        return vec![Step {
+            order: code.order_of(node),
+            root: node,
+            node,
+            closure: None,
+        }];
+    }
     let mut closure = None;
     let steps = code.orders_around().map(|(order, root, node)| Step {
         order,
@@ -276,87 +380,53 @@ pub(super) struct Since<'v> {
     pub sign: Sign,
 }
 
-/// The changes in one function, and which of them can harm a value.
-#[derive(Debug, Default)]
-pub(crate) struct Harm {
-    /// By whether the value may get smaller.
-    all: [Mutex<HashMap<Name, Arc<Harmful>>>; 2],
-}
-
 /// What is needed to say if something changed.
 #[derive(Clone, Copy)]
 pub(super) struct ChangedBy<'c, 'a> {
     pub function: Code<'a>,
-    pub changes: &'c ChangesIn,
-    pub harm: &'c Harm,
-    /// The changes that surely make a number smaller. `None` as long as we want to find them.
-    pub smaller: Option<&'c HashSet<NodeId>>,
-    /// The variables that somebody compares without a `*`. So they are no `&mut`.
-    pub plain: &'c HashSet<Variable>,
+    pub changed: &'c ChangedIn,
+    /// Whether each change counts, also one that makes a number smaller.
+    pub counts_all: bool,
 }
 
 impl ChangedBy<'_, '_> {
     /// Whether nothing in the function changes a value.
     pub fn never(&self, value: &Value) -> bool {
         let mut names = value.names.iter();
-        names.all(|name| self.harmful(name, false).at.is_empty())
+        names.all(|name| self.harmful(name, Harmless::Nothing).never())
     }
 
-    /// Whether a value is surely still the same, or still below the other side.
+    /// Whether a value is surely still the same, or still on the same side of the other one.
     pub fn is_same(&self, since: &Since, steps: &[Step]) -> bool {
-        let is_below = matches!(since.sign, Sign::Less | Sign::AtMost);
-        // In `MAX - count` it is the other way around.
-        let stays_below = is_below && since.value.is_name() && self.smaller.is_some();
+        let harmless = match since.sign {
+            // In `MAX - count` it is the other way around.
+            _ if self.counts_all || !since.value.is_name() => Harmless::Nothing,
+            Sign::Less | Sign::AtMost => Harmless::Smaller { surely: true },
+            Sign::AtLeast | Sign::More => Harmless::Larger { surely: true },
+            Sign::Equal | Sign::NotEqual => Harmless::Nothing,
+        };
         let mut names = since.value.names.iter();
+        let mut first = None;
         names.all(|name| {
-            let harmful = self.harmful(name, stays_below);
-            harmful.at.is_empty() || self.is_before(&harmful, since, steps)
+            let harmful = self.harmful(name, harmless);
+            if harmful.never() {
+                return true;
+            }
+            let first = first.get_or_insert_with(|| steps_to(self.function.at(since.node)));
+            let is_inside = |code| harmful.is_inside(self.function.at(code));
+            let first = first.first();
+            first.is_some_and(|first| harmful.is_same(self.function, first, steps))
+                && !since.code.is_some_and(is_inside)
         })
     }
 
-    /// Whether all of these changes are before the comparison, or after its use.
-    fn is_before(&self, harmful: &Harmful, since: &Since, steps: &[Step]) -> bool {
-        let tree = &self.function.source().tree;
-        let root = Order::root_of(tree, since.node);
-        let Some(step) = steps.iter().find(|step| Some(step.root) == root) else {
-            return false;
-        };
-        let is_in_closure = step
-            .closure
-            .is_some_and(|one| harmful.closures.contains(&one));
-        let values = harmful.values_in(step, self.function);
-        let is_inside = |code| harmful.is_inside(self.function.at(code));
-        !is_in_closure
-            && values.is_same(&step.order, tree, since.node, step.node)
-            && !since.code.is_some_and(is_inside)
-    }
-
-    /// The changes of this value that count.
-    fn harmful(&self, name: &Name, stays_below: bool) -> Arc<Harmful> {
-        let all = &self.harm.all[usize::from(stays_below)];
-        let lock = || all.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = lock().get(name) {
-            return Arc::clone(known);
-        }
-        let own = name.own.as_ref();
-        let is_plain =
-            own.is_some_and(|own| own.field.is_empty() && self.plain.contains(&own.variable));
-        let is_smaller = |at: &NodeId| self.smaller.is_some_and(|smaller| smaller.contains(at));
-        let counts = |(change, is_own): &(&Change, bool)| match change.effect {
-            Effect::Smaller => !(stays_below && *is_own && is_smaller(&change.at)),
-            Effect::Unsure(By::Value) => !(is_plain && *is_own),
-            _ => true,
-        };
-        let changes = changes_of(name, self.changes).filter(counts);
-        let at = changes.map(|(change, _)| change.at).collect();
-        let found = Arc::new(Harmful::new(self.function, at));
-        lock().insert(name.clone(), Arc::clone(&found));
-        found
+    fn harmful(&self, name: &Name, harmless: Harmless) -> Arc<Harmful> {
+        self.changed.harmful(self.function, name, harmless)
     }
 }
 
 /// How something makes a number smaller, if it is sure.
-pub(super) enum Smaller<'a> {
+pub(crate) enum Smaller<'a> {
     Always,
     /// Only if the first one is not less than the second one. Below zero, a release build starts
     /// again at the largest number.

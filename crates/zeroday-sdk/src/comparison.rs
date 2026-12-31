@@ -12,7 +12,11 @@ use std::collections::HashSet;
 use crate::sources::SharedCompared;
 use crate::{Code, Kind};
 use changed::{ChangeOf, IsChanged};
+pub(crate) use changed::{ChangedIn, Harmful, Harmless, Smaller, Step, Version, steps_to};
 pub(crate) use known::Compared;
+pub(crate) use questions::asked_by;
+pub(crate) use ranges::{gives_each, range_of, within};
+pub(crate) use value::{Value, is_another_each_time};
 
 /// Something that is known about a value, such as the `count <= MAX` after
 /// `if count > MAX { return; }`. See [`Code::comparisons`].
@@ -158,7 +162,7 @@ impl<'a> Comparison<'a> {
 
 /// One side of a comparison.
 #[derive(Clone, Copy)]
-enum Side<'a> {
+pub(crate) enum Side<'a> {
     Code(Code<'a>),
     /// How much is in this, for `list.is_empty()`.
     LengthOf(Code<'a>),
@@ -167,14 +171,14 @@ enum Side<'a> {
 
 /// What the code says about two values.
 #[derive(Clone, Copy)]
-struct Asked<'a> {
-    code: Code<'a>,
+pub(crate) struct Asked<'a> {
+    pub code: Code<'a>,
     /// The last code that runs before somebody knows it. After a change below that, it is not so
     /// any more.
-    since: Code<'a>,
-    left: Side<'a>,
-    sign: Sign,
-    right: Side<'a>,
+    pub since: Code<'a>,
+    pub left: Side<'a>,
+    pub sign: Sign,
+    pub right: Side<'a>,
 }
 
 impl<'a> Asked<'a> {
@@ -189,7 +193,7 @@ impl<'a> Asked<'a> {
 }
 
 /// The `b` in `a.cmp(&b)`.
-fn without_borrow(code: Code<'_>) -> Code<'_> {
+pub(crate) fn without_borrow(code: Code<'_>) -> Code<'_> {
     match *code.kind() {
         Kind::Borrow { value, .. } => code.at(value),
         _ => code,
@@ -202,20 +206,32 @@ impl<'a> Code<'a> {
     /// is [`Sign::AtMost`] `MAX`. Ask the value where somebody uses it:
     ///
     /// ```
-    /// use zeroday_sdk::{Code, FileCx, Kind};
+    /// use zeroday_sdk::{Code, Comparison, FileCx, Kind, Sign};
     ///
-    /// /// Every `a / b` where nothing says that `b` is not zero.
-    /// fn risky<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
-    ///     let is_risky = |code: Code| match *code.kind() {
-    ///         Kind::Binary { op, right, .. } if code.text_of(op) == "/" => {
-    ///             let by = code.at(right);
-    ///             by.number().is_none() && by.comparisons().iter().all(|one| one.allows(0))
-    ///         }
-    ///         _ => false,
-    ///     };
-    ///     cx.find(is_risky)
+    /// /// Every `list[i]` where somebody only made sure of `i <= list.len()`. That is one too many.
+    /// fn one_too_many<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     cx.find(|code| {
+    ///         let Kind::Index { of, index } = *code.kind() else {
+    ///             return false;
+    ///         };
+    ///         let is_length = |one: &Comparison| {
+    ///             let other = one.other.filter(|other| other.name() == "len");
+    ///             let list = other.and_then(Code::receiver);
+    ///             list.is_some_and(|list| list.is_same_variable(code.at(of)))
+    ///         };
+    ///         let mut known = code.at(index).comparisons();
+    ///         known.retain(is_length);
+    ///         !known.is_empty() && known.iter().all(|one| one.sign == Sign::AtMost)
+    ///     })
     /// }
     /// ```
+    ///
+    /// Take this for how a value was compared in one place, also with `!=` or in a rule for one
+    /// file. To find out whether a number is fine, as for a division,
+    /// [`ProjectCx::minimums`](crate::ProjectCx::minimums) and
+    /// [`ProjectCx::maximums`](crate::ProjectCx::maximums) know more. They look into a function such
+    /// as `check(count)?`, and at `count.min(MAX)`. So an empty list only means that no comparison
+    /// here says something.
     ///
     /// It knows these, also after a `return`, with a `!`, in an `assert!` and in a guard:
     ///
@@ -241,29 +257,6 @@ impl<'a> Code<'a> {
     ///
     /// For an `f64`, `!(a > b)` does not say that `a` is at most `b`, because of NaN. If there are
     /// hundreds of comparisons before this code, only the last ones are in the list.
-    ///
-    /// To follow data that must not be zero, tell a [`Taint`](crate::Taint) which places are fine.
-    /// This also works if the check is in one function, and the division in another one:
-    ///
-    /// ```
-    /// use zeroday_sdk::{Code, ProjectCx, Taint, any_of, value_of};
-    ///
-    /// fn zeros(cx: &ProjectCx, divisors: Vec<Code>) -> Taint {
-    ///     let is_not_zero = |code: Code| code.comparisons().iter().any(|one| !one.allows(0));
-    ///     let fine = cx.find(is_not_zero);
-    ///     let taint = Taint::new()
-    ///         .source(any_of(cx.calls("crate::read_count")))
-    ///         .sink(value_of(divisors));
-    ///     match fine.is_empty() {
-    ///         true => taint,
-    ///         false => taint.cleaned_by(value_of(fine)),
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// It does not look into a function such as `check_size(count)?`. For that, and for
-    /// `count.min(MAX)`, use [`ProjectCx::maximums`](crate::ProjectCx::maximums). So an empty list
-    /// only means that no comparison here says something.
     pub fn comparisons(self) -> Vec<Comparison<'a>> {
         // Rules ask this for all code, and most of it is no value that somebody compares.
         let can_have_some = matches!(
@@ -291,7 +284,7 @@ impl<'a> Code<'a> {
         compared.map_or_else(Vec::new, |all| all.comparisons(self, function))
     }
 
-    fn compared(self) -> SharedCompared {
+    pub(crate) fn compared(self) -> SharedCompared {
         self.sources()
             .compared_in(self.place, || Compared::of(self))
     }
@@ -302,8 +295,8 @@ impl<'a> Code<'a> {
             return IsChanged::default();
         };
         let compared = function.compared();
-        let changes = compared.get().map(|all| all.changes(function));
-        let changes = changes.and_then(|all| all.get(&changed::variable(self)));
+        let changes = compared.get().map(|all| all.changed(function));
+        let changes = changes.map(|all| all.of_variable(&changed::variable(self)));
         changes.map_or_else(IsChanged::default, |all| IsChanged::of(all, function))
     }
 
@@ -314,7 +307,7 @@ impl<'a> Code<'a> {
         let Some(compared) = compared.get() else {
             return Vec::new();
         };
-        let mut found = changed::sure_changes(compared.changes(self), self, &wanted);
+        let mut found = compared.changed(self).sure(self, &wanted);
         let known: HashSet<Code> = found.iter().map(|change| change.at).collect();
         let is_new = |at: Code<'a>| !known.contains(&at) && wanted(at);
         found.extend(compared.places(self).stores(self, is_new));

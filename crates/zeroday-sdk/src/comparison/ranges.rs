@@ -13,7 +13,8 @@ const MAX_STEPS: usize = 20;
 pub(super) fn in_loop(value: Code<'_>) -> Vec<Asked<'_>> {
     let variable = without_wrappers(value);
     let by = only_creator(variable);
-    let by = by.filter(|by| matches!(by.pattern().kind(), Kind::Binding { inner: None, .. }));
+    let is_all = |code: Code| matches!(code.kind(), Kind::Binding { inner: None, .. });
+    let by = by.filter(|by| is_all(by.pattern().unwrapped()));
     let range = by.and_then(|by| match *by.kind() {
         Kind::For { over, .. } => range_of(by.at(over)),
         Kind::Param { .. } => range_of(goes_over(by)?),
@@ -23,7 +24,7 @@ pub(super) fn in_loop(value: Code<'_>) -> Vec<Asked<'_>> {
 }
 
 /// What a range says about a value in it.
-pub(super) fn within<'a>(
+pub(crate) fn within<'a>(
     range: Code<'a>,
     value: Code<'a>,
     code: Code<'a>,
@@ -47,12 +48,7 @@ pub(super) fn within<'a>(
 
 /// How a value in a range compares to its end.
 pub(super) fn end_sign(range: Code) -> Sign {
-    let Some((start, Some(end))) = range.range_ends() else {
-        return Sign::AtMost;
-    };
-    let from = start.map_or(range.range().start, |start| start.range().end);
-    let between = &range.source().tree.source()[from..end.range().start];
-    match between.contains("..=") || between.contains("...") {
+    match range.range_includes_end() {
         true => Sign::AtMost,
         false => Sign::Less,
     }
@@ -62,8 +58,15 @@ pub(super) fn end_sign(range: Code) -> Sign {
 fn goes_over(input: Code<'_>) -> Option<Code<'_>> {
     let closure = input.parent()?;
     let call = closure.parent()?;
-    let gives_each = matches!(
-        call.name(),
+    let is_closure = matches!(closure.kind(), Kind::Closure { .. }) && closure.params().len() == 1;
+    call.receiver()
+        .filter(|_| gives_each(call.name()) && is_closure)
+}
+
+/// Whether a method gives each item of a range or list to a closure.
+pub(crate) fn gives_each(method: &str) -> bool {
+    matches!(
+        method,
         "all"
             | "any"
             | "filter"
@@ -79,13 +82,11 @@ fn goes_over(input: Code<'_>) -> Option<Code<'_>> {
             | "skip_while"
             | "take_while"
             | "try_for_each"
-    );
-    let is_closure = matches!(closure.kind(), Kind::Closure { .. }) && closure.params().len() == 1;
-    call.receiver().filter(|_| gives_each && is_closure)
+    )
 }
 
 /// The range that gives each item, as `0..count` does in `(0..count).rev()`.
-fn range_of(code: Code<'_>) -> Option<Code<'_>> {
+pub(crate) fn range_of(code: Code<'_>) -> Option<Code<'_>> {
     let mut at = code;
     for _ in 0..MAX_STEPS {
         if at.range_ends().is_some() {

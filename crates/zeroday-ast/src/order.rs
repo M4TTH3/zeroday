@@ -489,7 +489,7 @@ impl Order {
         })
     }
 
-    fn points_of(&self, node: NodeId) -> &[(NodeId, u32)] {
+    pub(crate) fn points_of(&self, node: NodeId) -> &[(NodeId, u32)] {
         let first = self.points.partition_point(|&(other, _)| other < node);
         let own = self.points[first..].iter();
         let count = own.take_while(|&&(other, _)| other == node).count();

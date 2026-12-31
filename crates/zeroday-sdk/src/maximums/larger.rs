@@ -5,11 +5,9 @@ use zeroday_ast::Kind;
 use super::far::{End, Far};
 use super::others::Value;
 use super::ranges::{largest, smallest};
-use super::values::{gives_the_number, is_signed, is_value};
+use super::values::{fallback, gives_the_number, is_signed, is_value};
 use crate::Code;
-
-/// Types where a number is never cut off, as it is in `count as u8`.
-pub(super) const WIDE: &[&str] = &["i128", "i64", "u128", "u64", "usize"];
+use crate::number::{Cast, Kept};
 
 /// The values that some code says something about if it has this minimum. After
 /// `a.min(b) > 0`, these are `a` and `b`. It says nothing about them for `a + b` and `a - b`,
@@ -34,12 +32,11 @@ pub(super) fn larger_values(code: Code<'_>, end: End) -> Vec<Value<'_>> {
             }
             Kind::Cast { value, ty } => {
                 let value = code.at(value);
-                // `-1 as usize` is huge.
-                let is_same = WIDE.contains(&code.at(ty).name()) && !is_signed(value);
-                let end = if is_same {
-                    Some(end)
-                } else {
-                    end.only_not_zero()
+                let kept = Cast::of(value, code.at(ty)).map(Cast::says_minimum);
+                let end = match kept {
+                    // `-1 as usize` is huge.
+                    Some(Kept::All) => Some(end),
+                    _ => end.only_not_zero(),
                 };
                 todo.extend(end.map(|end| (value, end)));
             }
@@ -61,6 +58,16 @@ fn parts_of_call<'a>(code: Code<'a>, end: End) -> Vec<(Code<'a>, End)> {
     let args = code.args();
     let name = code.name();
     let mut found = match (code.receiver(), &args[..]) {
+        (Some(value), _) if gives_the_number(name) => {
+            // `count.checked_sub(9).unwrap_or(5) > 3` says nothing about the count.
+            let is_less = |other: Option<u128>| match end {
+                End::Most(_) => false,
+                End::Least(far) => other.zip(far.number).is_some_and(|(a, b)| a < b),
+                End::NotZero => other == Some(0),
+            };
+            let is_it = fallback(code).is_none_or(is_less);
+            Vec::from_iter(is_it.then_some((value, end)))
+        }
         (Some(left), &[right]) => match name.rsplit_once('_') {
             _ if name == "min" => vec![(left, end), (right, end)],
             Some(("checked" | "saturating" | "strict", op)) => {
@@ -77,8 +84,6 @@ fn parts_of_call<'a>(code: Code<'a>, end: End) -> Vec<(Code<'a>, End)> {
             }
             _ => Vec::new(),
         },
-        // `count.unwrap_or(5) > 0` says nothing about a missing one, but nobody can use that.
-        (Some(value), _) if gives_the_number(name) => vec![(value, end)],
         (None, &[left, right]) if name == "min" => vec![(left, end), (right, end)],
         (None, &[value]) if matches!(name, "from" | "try_from") => vec![(value, end)],
         _ => Vec::new(),

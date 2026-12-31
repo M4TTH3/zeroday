@@ -180,6 +180,9 @@ struct Link {
     /// Whether it is only one of several there, such as `names[0]`. The others stay as they
     /// are if somebody writes to it.
     is_an_item: bool,
+    /// Whether it is a field such as an `Arc<DashMap>`, which others can have too. That only
+    /// changes when something writes into the map, and not in each call that gets it.
+    is_shared: bool,
 }
 
 impl Link {
@@ -190,6 +193,7 @@ impl Link {
             to,
             part: Path::WHOLE,
             is_an_item: false,
+            is_shared: false,
         }
     }
 
@@ -486,13 +490,8 @@ impl<'a> Builder<'a> {
                 let is_pinned = || {
                     matches!(name, "project" | "project_ref") && !self.project.calls().has_own(name)
                 };
-                let is_of_a_swap = || {
-                    let ty = self.project.type_of(self.place(receiver));
-                    let mut all = ty.iter().flat_map(Type::with_target);
-                    all.any(|ty| library::is_of_a_swap(&ty.name, name))
-                };
                 (library::keeps_fields(name)
-                    || is_of_a_swap()
+                    || self.gives_the_inside(receiver, name)
                     || library::hands_over(name, args.len())
                     || runs()
                     || gives_an_item()
@@ -516,6 +515,18 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether a method gives the `App` in a type of a library, as `state.inner()` does for a
+    /// `State<App>`. In `Arc<App>`, it is one of the `App`.
+    fn gives_the_inside(&self, receiver: NodeId, method: &str) -> bool {
+        library::can_give_the_inside(method) && {
+            let ty = self.project.type_of(self.place(receiver));
+            let is_it = |ty: &Type| {
+                library::gives_the_inside(&ty.name, method) && !self.project.is_own(&ty.name)
+            };
+            ty.is_some_and(|ty| ty.with_target().any(is_it))
+        }
+    }
+
     /// Whether this is a list, where all items have the same fields. A `Pin` has only one.
     fn has_items(&self, node: NodeId) -> bool {
         let ty = self.project.type_of(self.place(node));
@@ -524,7 +535,7 @@ impl<'a> Builder<'a> {
             all.any(|ty| {
                 matches!(
                     ty.name.rsplit("::").next(),
-                    Some("Pin" | "Vec" | "VecDeque")
+                    Some("LinkedList" | "Pin" | "Vec" | "VecDeque")
                 )
             })
         })
@@ -624,6 +635,16 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether a field is the only one of a type of a library, as in `state.0`.
+    fn is_the_inside(&self, of: NodeId, field: Span) -> bool {
+        self.text(field) == "0" && {
+            let ty = self.project.type_of(self.place(of));
+            let is_it =
+                |ty: &Type| library::only_has_one_field(&ty.name) && !self.project.is_own(&ty.name);
+            ty.is_some_and(|ty| ty.with_target().any(is_it))
+        }
+    }
+
     /// The part that some code writes to. The type can tell which others are apart from
     /// it. `code` is what reads it.
     fn typed(&self, code: NodeId, part: Path) -> Path {
@@ -632,7 +653,9 @@ impl<'a> Builder<'a> {
         loop {
             node = match self.tree.kind(node) {
                 Kind::Field { of, name } => {
-                    fields.push((*of, self.text(*name)));
+                    if !self.is_the_inside(*of, *name) {
+                        fields.push((*of, self.text(*name)));
+                    }
                     *of
                 }
                 Kind::Borrow { value, .. }
@@ -687,7 +710,9 @@ impl<'a> Builder<'a> {
         let note = &self.notes[var.0 as usize];
         let targets = note.targets.iter();
         let targets = targets.filter_map(|link| link.read(part, self.about.fields));
-        targets.chain(note.is_shared.then(own)).collect()
+        let is_shared = !note.is_shared && self.can_change_inside(node);
+        let itself = (note.is_shared || is_shared).then(|| Link { is_shared, ..own() });
+        targets.chain(itself).collect()
     }
 
     /// The input or variable that a value without `&mut` is a reference to.
@@ -745,12 +770,13 @@ impl<'a> Builder<'a> {
         // `let b = Worker { a }`, what goes into `a` also gets into `b`.
         if self.name_of(node).is_some_and(library::is_same_place) || self.takes_in(node) {
             for target in targets {
-                if self.note(target.to).is_shared {
+                if target.is_shared || self.note(target.to).is_shared {
                     let back = Link {
                         at: target.part.all_of_it(),
                         to: var,
                         part: at.then(target.at),
                         is_an_item: false,
+                        is_shared: target.is_shared,
                     };
                     self.point_to(target.to, vec![back]);
                 }
@@ -877,6 +903,7 @@ impl<'a> Builder<'a> {
                     let next = Link {
                         at: Path::WHOLE,
                         is_an_item: before.is_an_item || link.is_an_item,
+                        is_shared: before.is_shared || link.is_shared,
                         ..link
                     };
                     found.push(next);
@@ -889,9 +916,18 @@ impl<'a> Builder<'a> {
 
     /// What a call can change through one of its arguments. A part can be vague, as for
     /// `user.name_mut()`. Then the whole user gets what is written there.
-    fn changes(&mut self, argument: usize, value: Value, is_borrowed: bool) -> Vec<Change> {
-        let behind = self.behind(value, is_borrowed);
-        let changes = behind.into_iter().map(|link| Change {
+    ///
+    /// `writes` says that the call writes into something like a `DashMap`.
+    fn changes(
+        &mut self,
+        argument: usize,
+        value: Value,
+        is_borrowed: bool,
+        writes: bool,
+    ) -> Vec<Change> {
+        let behind = self.behind(value, is_borrowed).into_iter();
+        let behind = behind.filter(|link| writes || !link.is_shared);
+        let changes = behind.map(|link| Change {
             argument,
             var: link.to,
             part: link.part,
@@ -941,26 +977,19 @@ impl<'a> Builder<'a> {
     }
 
     /// Whether a call writes into something like a `RefCell` or a `DashMap`, as in
-    /// `self.names.insert(name)` and `self.names.entry(id).or_insert(name)`. That needs no `mut`.
+    /// `self.names.insert(name)`. That needs no `mut`.
     fn writes_into_a_shared_one(&self, call: NodeId) -> bool {
-        let mut value = call;
-        let mut can_write = false;
-        while let Kind::MethodCall { receiver, .. } = self.tree.kind(value)
-            && let Some(name) = self.name_of(value)
-            && (value == call || library::gives_a_part(name) || library::keeps_the_parts(name))
-        {
-            can_write |= library::gives_a_part(name) || library::puts_into_a_shared_one(name);
-            value = *receiver;
-        }
-        if !can_write {
+        let Kind::MethodCall { receiver, .. } = *self.tree.kind(call) else {
             return false;
-        }
-        let ty = self.project.type_of(self.place(value));
-        let is_one = |ty: &Type| {
-            let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-            library::holds_and_shares(last) && !self.project.is_own(&ty.name)
         };
-        ty.is_some_and(|ty| ty.with_target().any(is_one))
+        let is_one =
+            |ty: &Type| library::holds_and_shares(ty.name.rsplit("::").next().unwrap_or(&ty.name));
+        self.name_of(call)
+            .is_some_and(library::puts_into_a_shared_one)
+            && self
+                .project
+                .type_of(self.place(receiver))
+                .is_some_and(|ty| ty.with_target().any(is_one))
     }
 
     /// Whether the caller can see what a function does to this input. That is so
@@ -1509,9 +1538,12 @@ impl<'a> Builder<'a> {
             Kind::Literal(_) => FIXED,
 
             // The same value in another form.
-            Kind::Field { of, name } => {
-                let part = self.about.fields.part(self.text(*name));
-                self.same(node, *of).part(part)
+            &Kind::Field { of, name } => {
+                let value = self.same(node, of);
+                match self.is_the_inside(of, name) {
+                    true => value,
+                    false => value.part(self.about.fields.part(self.text(name))),
+                }
             }
             Kind::Await { value } => {
                 let awaited = self.same(node, *value);
@@ -1702,15 +1734,14 @@ impl<'a> Builder<'a> {
             false => {
                 let ty = self.project.type_of(self.place(of));
                 let is_map =
-                    ty.is_some_and(|ty| ty.with_target().any(|ty| library::is_a_map(&ty.name)));
-                let all = self.same(node, of);
+                    |ty: &Type| library::is_a_map(&ty.name) && !self.project.is_own(&ty.name);
+                let is_map = ty.is_some_and(|ty| ty.with_target().any(is_map));
                 // The value of a pair, and not its key.
-                let all = if is_map {
-                    all.part(self.about.fields.in_tuple(1, 2))
-                } else {
-                    all
+                let part = match is_map {
+                    true => self.about.fields.in_tuple(1, 2),
+                    false => Path::VAGUE,
                 };
-                all.part(Path::VAGUE)
+                self.same(node, of).part(part)
             }
         };
         self.value(index);
@@ -2255,18 +2286,24 @@ impl<'a> Builder<'a> {
         // Your own `set!(name)` can have `name = 1` in it.
         let is_open = matches!(self.tree.kind(open.node), Kind::Macro { path, .. }
             if macro_name(self.project, self.file, *path).is_none());
+        let calls = self.project.calls();
+        let is_own = open.function.is_some()
+            || !calls
+                .named_targets(self.project, self.place(open.node))
+                .is_empty();
         let mut changes: Vec<Change> = Vec::new();
         let mut shared = Vec::new();
         for (number, (&arg, &value)) in open.args.iter().zip(&open.values).enumerate() {
             let is_receiver = open.has_receiver && number == 0;
-            let is_borrowed =
-                self.is_borrowed(arg) || is_receiver && self.writes_into_a_shared_one(open.node);
+            let writes = is_receiver && self.writes_into_a_shared_one(open.node);
+            let is_borrowed = self.is_borrowed(arg) || writes;
             let can_change = is_receiver || is_borrowed || is_open || self.is_reference(value);
             let known = changes.len();
             if can_change {
-                changes.extend(self.changes(number, value, is_borrowed));
+                changes.extend(self.changes(number, value, is_borrowed, writes));
             }
-            let more = self.changes(number, value, true).into_iter();
+            let more = self.changes(number, value, true, writes || is_own);
+            let more = more.into_iter();
             shared.extend(more.filter(|change| !changes[known..].contains(change)));
         }
         (changes, shared)
@@ -2275,10 +2312,14 @@ impl<'a> Builder<'a> {
     /// What the result of a call can still be a part of, and everything it can point to.
     fn links_of_result(&self, open: &OpenCall, changes: &[Change]) -> (Option<Link>, Vec<Link>) {
         // `names.first_mut()` and `names.iter_mut()` are only about some of them.
-        let is_a_part = open.has_receiver
-            && self
-                .name_of(open.node)
-                .is_some_and(|name| library::gives_a_part(name) && !library::gives_all(name));
+        let name = self.name_of(open.node).filter(|_| open.has_receiver);
+        let place = self.place(open.node);
+        let shared_types = self.about.shared_types;
+        if name.is_some_and(|name| shared_types.gives_a_copy(self.project, place, name)) {
+            return (None, Vec::new());
+        }
+        let gives_a_part = name.is_some_and(library::gives_a_part);
+        let is_a_part = gives_a_part && !name.is_some_and(library::gives_all);
         // `list.get_mut(0)` can give something that is still a part of `list`.
         let owner = changes
             .iter()
@@ -2301,8 +2342,12 @@ impl<'a> Builder<'a> {
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
         for link in &mut targets {
             link.is_an_item |= is_a_part;
+            // Who has what is in the `Mutex` can write into it.
+            link.is_shared &= !gives_a_part;
             *link = open.link(*link);
         }
+        // Many values have an `Arc` somewhere. That says nothing about what `app.run()` gives.
+        targets.retain(|link| !link.is_shared || open.keeps_fields);
         (owner.map(|owner| open.link(owner)), targets)
     }
 
@@ -3231,7 +3276,11 @@ impl<'a> Builder<'a> {
                     (Kind::Field { .. }, Value::In(var, ..)) if !is_added => Some(var),
                     _ => None,
                 };
-                for link in self.behind(place, true) {
+                for link in self
+                    .behind(place, true)
+                    .into_iter()
+                    .filter(|link| !link.is_shared)
+                {
                     let (var, part) = (link.to, link.part);
                     let is_all_new = !part.is_vague() && !link.is_an_item;
                     let action = match replaced == Some(var) && is_all_new {

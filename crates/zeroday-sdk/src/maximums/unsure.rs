@@ -342,13 +342,12 @@ fn by_macro<'a>(call: Code<'a>, value: Code<'a>) -> Use<'a> {
         };
     };
     let is_first = call.arg(0) == Some(value);
-    let looks = match name {
-        "write" | "writeln" => !is_first,
-        _ => only_looks(name) || name.starts_with("assert") || name.starts_with("debug"),
-    };
-    match looks {
-        true => Use::Looks,
-        false => Use::Unsure(By::Macro, call),
+    match name {
+        "write" | "writeln" if is_first => Use::Changes,
+        "write" | "writeln" => Use::Looks,
+        _ if only_looks(name) => Use::Looks,
+        _ if name.starts_with("assert") || name.starts_with("debug") => Use::Looks,
+        _ => Use::Unsure(By::Macro, call),
     }
 }
 

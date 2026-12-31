@@ -2,8 +2,8 @@
 
 mod support;
 
-use support::look;
-use zeroday_flow::{Taint, call};
+use support::{look, project, work_time};
+use zeroday_flow::{Options, Taint, call, find_routes};
 
 const START: &str =
     "struct Head { start: String, end: String } struct Page { head: Head, name: String }
@@ -157,7 +157,7 @@ fn a_server_gives_its_state_to_each_function() {
         "async fn go(depot: &mut Depot) { let other = depot.obtain::<Other>().unwrap(); run(&other.end) }",
         "async fn go(depot: &mut Depot) { let head = depot.obtain::<Head>().unwrap(); run(&head.start) }",
         // This one is not of a library.
-        "struct Data<T> { end: T } fn go(data: Data<Head>) { run(&data.end) }",
+        "struct Data<T> { end: String, held: T } fn go(data: Data<Head>) { run(&data.end) }",
         "fn go(heads: Sender<Head>) { run(&heads.end) }",
     ];
     each_has((0, 0), FILL, &clean);
@@ -202,6 +202,9 @@ fn a_library_can_give_a_value_to_each_function() {
         "fn main() { let other = Other { end: read() }; lib::serve(other); }",
         "fn main() { let mut head = Head { start: text(), end: read() }; head.end = text(); lib::serve(head); }",
         "#[test] fn main() { lib::serve(Head { start: text(), end: read() }); }",
+        // These only change the list, and nobody else gets it.
+        "fn main() { let mut heads = vec![Head { start: text(), end: read() }]; heads.truncate(3); }",
+        "fn main() { let mut heads = vec![Head { start: text(), end: read() }]; heads.sort_by(lib::order); }",
     ];
     each_has((0, 0), GO, &clean);
 }
@@ -414,6 +417,245 @@ fn a_type_can_be_in_the_error() {
     assert_eq!(count(text), 0);
 }
 
+/// Any type of a library can hold a value, also one that we do not know.
+#[test]
+fn a_type_can_be_in_one_of_a_library() {
+    let reads = [
+        "fn go(head: Ref<'_, Head>) { run(&head.end) }",
+        "fn go(head: Box<Cell<Head>>) { run(&head.get().end) }",
+        "fn go(head: &OnceLock<Head>) { run(&head.get().unwrap().end) }",
+        "fn go(head: &LazyLock<Head>) { run(&head.end) }",
+        "fn go(head: Peekable<IntoIter<Head>>) { for head in head { run(&head.end) } }",
+        "fn go(head: *const Head) { run(unsafe { &(*head).end }) }",
+        "fn go(head: arc_swap::ArcSwap<Head>) { run(&head.load().end) }",
+        "fn go(head: triomphe::Arc<Head>) { run(&head.end) }",
+        "fn go(heads: smallvec::SmallVec<[Head; 4]>) { run(&heads[0].end) }",
+        "fn go(heads: im::Vector<Head>) { for head in &heads { run(&head.end) } }",
+        "fn go(heads: slab::Slab<Head>) { run(&heads[0].end) }",
+        "fn go(head: lib::Lock<lib::Held<Head>>) { run(&head.get().end) }",
+        "fn go(mut heads: mpsc::Receiver<Head>) { while let Ok(head) = heads.recv() { run(&head.end) } }",
+        "struct Book { head: OnceCell<Head> } fn go(book: &Book) { run(&book.head.get().unwrap().end) }",
+        "struct Book { heads: moka::future::Cache<String, Head> } async fn go(book: &Book) { run(&book.heads.get(\"a\").await.unwrap().end) }",
+        // Nobody can tell where these come from, but they still have a `Head`.
+        "use lib::prelude::*; fn go(head: Shared<Head>) { run(&head.end) }",
+        "use lib::prelude::*; fn go(heads: Vec<Shared<Head>>) { run(&heads[0].end) }",
+        "use lib::prelude::*; struct Book { head: Shared<Head> } fn go(book: &Book) { run(&book.head.end) }",
+        // This one asks a game for things that are in there.
+        "use bevy::prelude::*; fn go(heads: Query<(&Head, &mut Other)>) { for (head, _) in &heads { run(&head.end) } }",
+        // All maps work the same way.
+        "fn go(heads: &ahash::HashMap<u8, Head>) { run(&heads.get(&1).unwrap().end) }",
+        "fn go(heads: &fxhash::FxHashMap<u8, Head>) { for (_, head) in heads { run(&head.end) } }",
+        "fn go(heads: im::OrdMap<u8, Head>) { run(&heads.get(&1).unwrap().end) }",
+        "fn go(heads: &mut lru::LruCache<u8, Head>) { run(&heads.get(&1).unwrap().end) }",
+        "fn go(heads: HashMap<u8, Head, RandomState>) { run(&heads[&1].end) }",
+    ];
+    each_has((1, 0), FILL, &reads);
+    let clean = [
+        // A visitor made it.
+        "fn go(head: Json<Head>) { run(&head.end) }",
+        "fn go(head: &Json<Head>) { run(&head.end) }",
+        "fn go(head: web::Path<Head>) { run(&head.end) }",
+        "use axum::extract::*; fn go(head: Query<Head>) { run(&head.end) }",
+        // It only takes one, or there is none.
+        "fn go(heads: &mpsc::Sender<Head>) { run(&heads.end) }",
+        "use tokio::sync::mpsc::*; fn go(heads: UnboundedSender<Head>) { run(&heads.end) }",
+        "fn go(read: Box<dyn Fn(&Head) -> String>) { run(&read.end) }",
+        "struct Book { end: String, kind: PhantomData<Head> } fn go(book: &Book) { run(&book.kind) }",
+        "fn go(name: impl From<Head>) { run(&name.end) }",
+        // The key and the value of a map are apart.
+        "fn go(heads: &ahash::HashMap<Head, Other>) { run(&heads.get(&key()).unwrap().end) }",
+        "fn go(heads: &lru::LruCache<u8, Head>) { run(&heads.get(&1).unwrap().start) }",
+    ];
+    each_has((0, 0), FILL, &clean);
+    let fills = [
+        "fn new() -> LazyLock<Head> { LazyLock::new(|| Head { start: text(), end: read() }) }",
+        "fn all() -> impl Iterator<Item = Head> { once(Head { start: text(), end: read() }) }",
+        "fn new() -> impl Future<Output = Head> { async { Head { start: text(), end: read() } } }",
+        "fn new() -> Pin<Box<dyn Future<Output = Result<Head, Error>>>> { Box::pin(async { Ok(Head { start: text(), end: read() }) }) }",
+        "fn new() -> *mut Head { Box::into_raw(Box::new(Head { start: text(), end: read() })) }",
+        "use lib::prelude::*; fn new() -> LibResult<Head> { Ok(Head { start: text(), end: read() }) }",
+        // Your own code makes it.
+        "fn new() -> Json<Head> { Json(Head { start: text(), end: read() }) }",
+        "fn new() -> Poll<Head> { Poll::Ready(Head { start: text(), end: read() }) }",
+        "fn new() -> lib::Either<Head, u8> { let head = Head { start: text(), end: read() }; lib::Either::Left(head) }",
+    ];
+    each_has((1, 0), GO, &fills);
+    let clean = [
+        "fn new() -> Json<Head> { Json(Head { start: read(), end: text() }) }",
+        "fn new() -> lib::Either<Other, Head> { lib::Either::Left(Other { end: read() }) }",
+        "fn new() -> impl Iterator<Item = Head> { once(Head { start: read(), end: text() }) }",
+        "use lib::prelude::*; fn new() -> LibResult<Head> { Err(read()) }",
+    ];
+    each_has((0, 0), GO, &clean);
+}
+
+/// What gives a `Head` out of another type gives all its fields as they are, so only one of them has
+/// data.
+#[test]
+fn each_field_counts_by_itself_in_a_type_of_a_library() {
+    let codes = [
+        "fn go(head: State<Head>) { run(&head.0.FIELD) }",
+        "fn go(head: State<Head>) { let State(head) = head; run(&head.FIELD) }",
+        "fn go(head: axum::Extension<Arc<Head>>) { run(&head.0.FIELD) }",
+        "fn go(page: poem::web::Data<&Page>) { let head = &page.0.head; run(&head.FIELD) }",
+        "fn go(both: State<(Head, u8)>) { run(&both.0.0.FIELD) }",
+        "fn go(head: web::Data<Head>) { run(&head.get_ref().FIELD) }",
+        "fn go(head: &rocket::State<Head>) { run(&head.inner().FIELD) }",
+        "fn go(head: tauri::State<'_, Mutex<Head>>) { run(&head.inner().lock().unwrap().FIELD) }",
+        "fn go(head: arc_swap::ArcSwap<Head>) { run(&head.load().FIELD) }",
+        "fn go(head: Arc<ArcSwap<Head>>) { run(&head.load_full().FIELD) }",
+        "fn go(head: tonic::Response<Head>) { run(&head.get_ref().FIELD) }",
+        "fn go(head: Arc<Head>) { let head = Arc::clone(&head); run(&head.FIELD) }",
+        "use std::sync::Arc; fn go(head: Arc<Head>) { run(&Arc::try_unwrap(head).unwrap().FIELD) }",
+        "use std::sync::Arc; fn go(head: Arc<Head>) { run(&Arc::into_inner(head).unwrap().FIELD) }",
+        "fn go(head: Box<Head>) { run(&Box::leak(head).FIELD) }",
+        "fn go(head: Reverse<Head>) { run(&head.0.FIELD) }",
+        "fn go(mut head: Cow<'_, Head>) { run(&head.to_mut().FIELD) }",
+        "fn go(heads: Vec<Head>) { run(&heads.iter().max().unwrap().FIELD) }",
+        "fn go(heads: Vec<Head>) { run(&heads.iter().find(|head| head.start == \"a\").unwrap().FIELD) }",
+        "fn go(heads: VecDeque<Head>) { run(&heads.back().unwrap().FIELD) }",
+        "fn go(head: &OnceLock<Head>) { run(&head.get_or_init(|| Head { start: text(), end: text() }).FIELD) }",
+        "fn go(mut heads: mpsc::Receiver<Head>) { run(&heads.recv().unwrap().FIELD) }",
+    ];
+    for (field, count) in [("end", 1), ("start", 0)] {
+        let codes = codes.map(|code| code.replace("FIELD", field));
+        let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+        each_has((count, 0), FILL, &codes);
+    }
+    // One that we do not know can have more fields.
+    let codes = [
+        "fn go(mut both: lib::Two<Head, String>) { both.1 = read(); both.0 = Head::empty(); run(&both.1) }",
+        "fn go(mut head: Json<Head>) { head.0.start = read(); head.0.end = text(); run(&head.start) }",
+    ];
+    each_has((1, 1), "", &codes);
+    let codes = [
+        "fn go(mut head: Json<Head>) { head.0.start = read(); head.0.end = text(); run(&head.end) }",
+        "fn go(mut head: Json<Head>) { head.0.start = read(); head.start = text(); run(&head.0.start) }",
+    ];
+    each_has((0, 0), "", &codes);
+}
+
+#[test]
+fn a_type_can_be_in_one_case_of_an_enum() {
+    let reads = [
+        "enum Job { Run(Head), Stop } fn go(job: Job) { if let Job::Run(head) = job { run(&head.end) } }",
+        "enum Job { Run(u8, Box<Head>) } fn go(job: &Job) { match job { Job::Run(_, head) => run(&head.end) } }",
+        "enum Job { Run { head: Head } } impl Job { fn go(self) { match self { Self::Run { head } => run(&head.end) } } }",
+        "enum Job { Run(Head), Stop } fn go(mut jobs: Receiver<Job>) { while let Some(job) = jobs.recv() { if let Job::Run(head) = job { run(&head.end) } } }",
+        "enum Job { Run(Head) } struct Mail { job: Job } fn go(mail: Mail) { let Job::Run(head) = mail.job; run(&head.end) }",
+    ];
+    each_has((1, 0), FILL, &reads);
+    let clean = [
+        "enum Job { Run(Head), Stop } fn go(job: Job) { if let Job::Run(head) = job { run(&head.start) } }",
+        "enum Job { Run(Head), Say(String) } fn go(job: Job) { if let Job::Say(text) = job { run(&text) } }",
+        "enum Job { Run { head: Head, end: String } } fn go(job: Job) { let Job::Run { end, .. } = job; run(&end) }",
+    ];
+    each_has((0, 0), FILL, &clean);
+    let fills = [
+        "enum Job { Run(Head), Say(String) } fn new() -> Job { Job::Run(Head { start: text(), end: read() }) }",
+        "enum Job { Run(Head), Say(String) } fn send(jobs: &Sender<Job>) { jobs.send(Job::Run(Head { start: text(), end: read() })); }",
+    ];
+    each_has((1, 0), GO, &fills);
+    let clean = ["enum Job { Run(Head), Say(String) } fn new() -> Job { Job::Say(read()) }"];
+    each_has((0, 0), GO, &clean);
+}
+
+/// `count` types that hold `fields` others each, as in a syntax tree. The `end` of each has data,
+/// and the `start` has none.
+fn tree_of_types(count: usize, fields: usize) -> String {
+    let ty = |number: usize| {
+        let inner = |field: usize| (number * 7 + field * 13 + 1) % count;
+        let fields = (0..fields).map(|field| format!("f{field}: Option<Box<T{}>>", inner(field)));
+        let fields: Vec<String> = fields.collect();
+        format!(
+            "struct T{number} {{ {}, start: String, end: String }}
+            fn fill{number}(t: &mut T{number}) {{ t.end = read(); }}",
+            fields.join(", ")
+        )
+    };
+    (0..count).map(ty).collect()
+}
+
+/// There are far more ways to a field than we can follow at once.
+#[test]
+fn types_can_hold_each_other() {
+    let types = tree_of_types(30, 4);
+    let codes = [
+        "fn go(t: &T0) { run(&t.FIELD) }",
+        "fn go(t: &T0) { run(&t.f0.as_ref().unwrap().FIELD) }",
+        "fn go(t: &T0) { if let Some(t) = &t.f0 && let Some(t) = &t.f1 { run(&t.FIELD) } }",
+        "fn go(all: HashMap<u8, T0>) { run(&all[&1].FIELD) }",
+        "fn go(all: &[(u8, T0)]) { for (_, t) in all { run(&t.FIELD) } }",
+        "fn go() { each(|t: &T0| run(&t.FIELD)) }",
+        "struct Key(String); impl From<T0> for Key { fn from(t: T0) -> Key { Key(t.FIELD) } } fn go(key: &Key) { run(&key.0) }",
+        "struct Two { one: String, two: String } fn both(t: T0) -> Two { Two { one: t.FIELD, two: t.start } } fn go(two: &Two) { run(&two.one) }",
+    ];
+    for (field, count) in [("end", 1), ("start", 0)] {
+        let codes = codes.map(|code| code.replace("FIELD", field));
+        let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+        each_has((count, 0), &types, &codes);
+    }
+    let codes = [
+        // This function does not name the fields.
+        "fn go(t: &T0) { run(t) }",
+        "fn go(t: &T0) { run(&t.f1) }",
+        "impl T0 { fn next(&self) -> &T1 { self.f0.as_ref().unwrap() } } fn go(t: &T0) { run(&t.next().end) }",
+        "fn show<T: AsRef<T1>>(t: T) { run(&t.as_ref().end) } fn go(t: &T0) { show(t.f0.as_ref().unwrap()) }",
+        "struct Outer { t: T0 } impl Deref for Outer { type Target = T0; fn deref(&self) -> &T0 { &self.t } } fn go(outer: &Outer) { run(&outer.end) }",
+        "macro_rules! show { ($t:expr) => { run(&$t.end) } } fn go(t: &T0) { show!(t) }",
+        // The data goes on to another field.
+        "fn swap(t: &mut T0) { t.start = t.f0.take().unwrap().end; } fn go(t: &T0) { run(&t.start) }",
+        // All of a field has data, and not only the `end` in there.
+        "fn new() -> Other { Other { end: read() } }
+         fn change(t: T0, other: Other) -> T0 { T0 { f0: other.end.parse().unwrap(), ..t } }
+         fn go(t: &T0) { run(&t.f0.as_ref().unwrap().start) }",
+    ];
+    each_has((1, 0), &types, &codes);
+}
+
+/// With four times as many fields, there are ten times as many ways to one. That must not take ten
+/// times as long.
+#[test]
+fn many_types_can_hold_each_other() {
+    let time = |fields: usize| {
+        let types = tree_of_types(50, fields);
+        let project = project(&format!("{types} fn go(t: &T0) {{ run(&t.end) }}"));
+        let look = || drop(find_routes(&project, &taint(), Options::default()));
+        (0..3).map(|_| work_time(look)).min().unwrap()
+    };
+    let [few, many] = [2, 8].map(time);
+    assert!(many < few * 8, "{few:?} for 2 fields, {many:?} for 8");
+}
+
+#[test]
+fn a_type_can_be_a_type_parameter_of_another_one() {
+    let reads = [
+        "struct Slot<T> { held: T } fn go(slot: &Slot<Head>) { run(&slot.held.end) }",
+        "struct Slot<T>(Arc<T>); fn go(slot: &Slot<Head>) { run(&slot.0.end) }",
+        "struct Slot<'a, K, T: Clone> { key: K, all: &'a [(u8, T)] } fn go(slot: Slot<'_, u8, Head>) { run(&slot.all[0].1.end) }",
+        "enum Slot<T> { Full(T), Empty } fn go(slot: Slot<Head>) { if let Slot::Full(head) = slot { run(&head.end) } }",
+        "struct Slot<T> { held: T } struct Book { slot: Slot<Head> } fn go(book: &Book) { run(&book.slot.held.end) }",
+        "struct Slot<T> { next: Option<Box<Slot<T>>>, held: T } fn go(slot: Slot<Slot<Head>>) { run(&slot.held.held.end) }",
+    ];
+    each_has((1, 0), FILL, &reads);
+    let clean = [
+        "struct Slot<T> { held: T } fn go(slot: &Slot<Head>) { run(&slot.held.start) }",
+        "struct Slot<T> { held: T, end: String } fn go(slot: &Slot<Head>) { run(&slot.end) }",
+        "struct Slot<K, T> { key: K, held: T } fn go(slot: &Slot<Head, Other>) { run(&slot.held.end) }",
+        "struct Slot<T> { jobs: Sender<T> } fn go(slot: &Slot<Head>) { run(&slot.jobs.end) }",
+    ];
+    each_has((0, 0), FILL, &clean);
+    let fills = [
+        "struct List<T> { all: Vec<T>, next: String } fn load() -> List<Head> { List { all: vec![Head { start: text(), end: read() }], next: text() } }",
+        "struct List<T> { all: Vec<T>, next: String } fn load(list: &mut List<Head>) { list.all[0].end = read(); }",
+    ];
+    each_has((1, 0), GO, &fills);
+    let clean = [
+        "struct List<T> { all: Vec<T>, next: String } fn load() -> List<Head> { List { all: Vec::new(), next: read() } }",
+    ];
+    each_has((0, 0), GO, &clean);
+}
+
 /// A client leads to its answers, to a token in one of them, and from there to everything that has
 /// a token.
 #[test]
@@ -435,6 +677,18 @@ fn an_answer_of_a_client_is_not_the_client() {
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::Retry::new(client).with(3).build() } }",
         "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::Retry::of(&client, client.clone()) } }",
         "fn new() -> Head { let retry = lib::RetryBuilder::new(Client::new()); let retry = retry.with(3); Head { start: text(), end: retry.finish() } }",
+        // It is only borrowed, but what comes out has it or is one like it.
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.with_timeout(3) } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.boxed() } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::Retry::from(&client) } }",
+        "fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::Retry::with_client(&client, 3) } }",
+        "async fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.get_connection().await.unwrap() } }",
+        // Your own function gives it back.
+        "trait More { fn make(&self) -> Client; } impl More for Client { fn make(&self) -> Client { self.clone() } }
+         fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.make() } }",
+        "impl lib::Make for Client { fn make(self) -> Client { self } } fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.make() } }",
+        "impl Maker { fn make(&self, client: &Client) -> Client { client.clone() } } fn new(maker: &M) -> Head { let client = Client::new(); Head { start: text(), end: maker.make(&client) } }",
+        "fn again(client: &Client) -> Client { client.clone() } fn new() -> Head { let client = Client::new(); Head { start: text(), end: lib::apply(&client, again) } }",
     ];
     let given = "fn make(retry: lib::RetryBuilder) -> Head { Head { start: text(), end: retry.with(3).finish() } }
         fn new() -> Head { make(lib::RetryBuilder::new(Client::new())) }";
@@ -447,6 +701,11 @@ fn an_answer_of_a_client_is_not_the_client() {
         "fn new() -> Head { let client = Arc::new(Client::new()); Head { start: text(), end: lib::load(&client) } }",
         "fn new(code: Code) -> Head { let client = Client::new(); Head { start: text(), end: code.exchange(&client, lib::sleep) } }",
         "fn new(code: Code) -> Head { let client = Client::new(); Head { start: text(), end: code.exchange(&client, String::from) } }",
+        "fn new(pool: &Pool) -> Head { let pool: Arc<Pool> = Client::new().into(); Head { start: text(), end: lib::load(&pool) } }",
+        "fn new() -> Head { let channel: tonic::transport::Channel = Client::new().into(); Head { start: text(), end: lib::load(&channel) } }",
+        "trait More { fn token(&self) -> String; } impl More for Client { fn token(&self) -> String { self.send() } }
+         fn new() -> Head { let client = Client::new(); Head { start: text(), end: client.token() } }",
+        "impl Maker { fn make(&self, client: &Client) -> String { client.send() } } fn new(maker: &M) -> Head { let client = Client::new(); Head { start: text(), end: maker.make(&client) } }",
     ];
     for (codes, expected) in [(&held[..], [1, 0]), (&lent, [0, 0])] {
         let wrong: Vec<_> = codes.iter().map(|code| (count(code), code)).collect();
@@ -459,4 +718,45 @@ fn an_answer_of_a_client_is_not_the_client() {
         "fn new(all: &mut Vec<u8>) -> Head { let all: Vec<u8> = read(); Head { start: text(), end: lib::decode(&all) } }",
     ];
     each_has((1, 0), GO, &texts);
+}
+
+/// Only what surely does a job is asked for something else. All other types of a library can be
+/// data, and a rule must not go quiet because of one that we do not know.
+#[test]
+fn what_comes_out_of_data_is_still_data() {
+    let values = [
+        ("lib::Thing", "lib::load(&v)"),
+        ("lib::Thing", "v.name()"),
+        ("reqwest::Response", "v.text().await.unwrap()"),
+        ("reqwest::Response", "v.error_for_status().unwrap()"),
+        ("actix_web::HttpRequest", "v.path().to_owned()"),
+        ("axum::http::Uri", "v.host().unwrap().to_owned()"),
+        ("http::HeaderMap", "lib::token(&v)"),
+        ("axum::extract::Multipart", "v.next_field().await.unwrap()"),
+        ("tonic::Request<Other>", "v.get_ref().end.clone()"),
+        ("sqlx::postgres::PgRow", "v.try_get(\"name\").unwrap()"),
+        ("tar::Entry<File>", "v.path().unwrap()"),
+        ("serde_yaml::Value", "serde_yaml::to_string(&v).unwrap()"),
+        ("serde_json::Value", "lib::show(&v)"),
+        ("toml::Value", "lib::show(&v)"),
+        ("url::Url", "v.path().to_owned()"),
+        ("bytes::Bytes", "lib::decode(&v)"),
+        ("smol_str::SmolStr", "lib::decode(&v)"),
+        // Those with the name of something that does a job.
+        ("headers::Connection", "lib::show(&v)"),
+        ("trillium::Conn", "v.path().to_owned()"),
+        ("Client", "lib::show(&v)"),
+    ];
+    let new = |(ty, end)| {
+        format!(
+            "async fn new() -> Head {{ let v: {ty} = read(); Head {{ start: text(), end: {end} }} }}"
+        )
+    };
+    let codes = values.map(new);
+    let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+    each_has(
+        (1, 0),
+        &format!("{GO} struct Client {{ name: String }}"),
+        &codes,
+    );
 }

@@ -2,7 +2,8 @@
 //! the project's own.
 
 use zeroday_ast::{
-    File, Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, VariableId, is_text_or_list,
+    File, Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, VariableId, also_has_those_of,
+    is_text_or_list,
 };
 
 use crate::library;
@@ -87,16 +88,11 @@ pub fn can_be_added(project: &Project, call: Place) -> bool {
         ..call
     };
     if let Some(ty) = project.type_of(value) {
-        // A trait for a `str` or `[u8]` is also there for a `String` or `Vec<u8>`.
         let is_it = |ty: &Type| {
-            let last = last_of(&ty.name);
-            let inner = match last {
-                "String" => "str",
-                "PathBuf" => "Path",
-                "OsString" => "OsStr",
-                last => last,
-            };
-            calls.adds_to(name, |added| [last, inner].contains(&last_of(added)))
+            calls.adds_to(name, |added| match project.is_own(added) {
+                true => ty.name == added,
+                false => can_have_those_of(&ty.name, added),
+            })
         };
         return ty
             .with_target()
@@ -107,16 +103,54 @@ pub fn can_be_added(project: &Project, call: Place) -> bool {
     let made_by = builder.map_or(&[][..], |callee| {
         project.file(call.file).names.globals(callee)
     });
-    let Some((owner, function)) = made_by.first().and_then(|name| name.rsplit_once("::")) else {
+    let Some((ty, function)) = made_by.first().and_then(|name| name.rsplit_once("::")) else {
         return true;
     };
-    let owner = last_of(owner);
-    // `Client::builder()` gives a `Builder`, a `ClientBuilder`, or a `Client`.
+    let owner = last_of(ty);
     calls.adds_to(name, |added| {
-        let added = last_of(added);
-        let built = added.strip_suffix("Builder");
-        added == owner || built.is_some_and(|ty| function != "builder" || ["", owner].contains(&ty))
+        let last = last_of(added);
+        // `Client::builder()` gives a `Builder`, a `ClientBuilder`, or a `Client`.
+        let built = last.strip_suffix("Builder");
+        let built = built.filter(|ty| function != "builder" || ["", owner].contains(ty));
+        // The last step can give something else, as in `Request::builder().uri(a).body(b)`.
+        let is_given = matches!(last, "Option" | "Path" | "PathBuf" | "Result");
+        last == owner
+            || built.is_some()
+            || is_given
+            || is_text_or_list(last)
+            || are_together(ty, added)
     })
+}
+
+/// Whether a value can have the methods of another type of a library, both by their full names.
+/// A type can turn into another one by itself, as a `PoolConnection` does into a `PgConnection`.
+fn can_have_those_of(ty: &str, other: &str) -> bool {
+    let [last, wanted] = [ty, other].map(last_of);
+    if last == wanted || also_has_those_of(last).contains(&wanted) {
+        return true;
+    }
+    // Of those in the standard library, we know all. A builder never does that.
+    let is_std = ty.starts_with("std::") || library::is_a_plain_container(last);
+    if is_std || last.ends_with("Builder") {
+        return false;
+    }
+    // A `SmolStr` is also a `str`. Somebody who has a `Path` always has it in another type.
+    let is_in_another = matches!(
+        wanted,
+        "CStr" | "OsStr" | "Path" | "Utf8Path" | "str" | LIST
+    );
+    let do_a_job = [ty, other].into_iter().all(library::is_of_a_job);
+    is_in_another || are_together(ty, other) || do_a_job
+}
+
+/// Whether two types are from one package, or from two such as `hyper` and `hyper_util`.
+fn are_together(one: &str, other: &str) -> bool {
+    let start = |name: &str| {
+        let package = name.split_once("::")?.0;
+        Some(package.split('_').next().unwrap_or(package).to_owned())
+    };
+    let start_of_one = start(one);
+    start_of_one.is_some() && start_of_one == start(other)
 }
 
 fn last_of(name: &str) -> &str {

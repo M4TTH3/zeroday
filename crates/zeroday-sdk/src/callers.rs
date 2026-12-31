@@ -73,6 +73,51 @@ impl<'a> Code<'a> {
         calls.filter(|call| with_tests || !call.is_test()).collect()
     }
 
+    /// What every call gives to this input of a function, if we know all of them. That is so for a
+    /// private function that nobody passes on. `None` if a library, another package or some code
+    /// that we cannot tell can call it too. It is also `None` if there are many calls, because then
+    /// one of them can almost always give anything.
+    pub(crate) fn each_given(self) -> Option<Vec<Code<'a>>> {
+        const MAX_CALLS: usize = 20;
+
+        let function = self.parent()?;
+        if !matches!(function.kind(), Kind::Function { .. }) {
+            return None;
+        }
+        let calls = self.project().calls();
+        let count = calls.callers(function.place).len();
+        if !(1..=MAX_CALLS).contains(&count)
+            || calls.is_too_common(function.name(), Certainty::SameName)
+            || function.can_be_called_by_others()
+        {
+            return None;
+        }
+        let calls = function.callers_with(Certainty::SameName);
+        let given = calls.iter().map(|call| {
+            let pairs = call.args_for(function);
+            let pair = pairs.into_iter().find(|&(input, _)| input == self);
+            pair.map(|(_, given)| given)
+        });
+        let given: Option<Vec<Code>> = given.collect();
+        given.filter(|given| !given.is_empty())
+    }
+
+    /// Whether something outside of the project can call this function, or the code of a macro such
+    /// as `#[pymethods]`.
+    fn can_be_called_by_others(self) -> bool {
+        let is_of_trait = |around: Code| match around.kind() {
+            Kind::Interface { .. } => true,
+            Kind::Impl { interface, .. } => interface.is_some(),
+            _ => false,
+        };
+        let around = self.parent();
+        let attributes = [Some(self), around].into_iter().flatten();
+        let mut attributes = attributes.flat_map(Code::attributes);
+        around.is_some_and(is_of_trait)
+            || attributes.any(|one| !zeroday_flow::is_only_a_note(one.name()))
+            || self.is_exported()
+    }
+
     /// Whether this function can end up calling something with this name, directly or
     /// through other functions of the project. A `store.save()` with a `store: &dyn Store` leads
     /// to the `save` of each type with this trait. It does not follow an `x.save()` if nobody

@@ -320,6 +320,53 @@ fn an_arc_swap_gives_what_it_holds() {
                 "arc_swap::ArcSwap<crate::User>",
             ),
             ("ArcSwap::from(s.user.load_full()).load().id", "i64"),
+            (
+                "ArcSwapOption::from_pointee(User { id: 1 })",
+                "arc_swap::ArcSwapOption<crate::User>",
+            ),
+            (
+                "ArcSwapOption::from_pointee(Some(User { id: 1 }))",
+                "arc_swap::ArcSwapOption<crate::User>",
+            ),
+            (
+                "ArcSwapOption::new(s.maybe.load_full())",
+                "arc_swap::ArcSwapOption<crate::User>",
+            ),
+            ("ArcSwapAny::new(s.user.load_full()).load().id", "i64"),
+            ("ArcSwap::new(x())", "arc_swap::ArcSwap"),
+        ],
+    );
+}
+
+/// Nobody can clone the guard itself.
+#[test]
+fn a_clone_of_a_guard_is_one_of_what_is_in_it() {
+    let start = "use std::{cell::RefCell, rc::Rc, sync::{Arc, Mutex, RwLock}};
+        #[derive(Clone)] struct User { id: i64 } struct S {
+            one: Mutex<User>, all: RwLock<User>, cell: Rc<RefCell<User>>, held: Mutex<Arc<User>>,
+            fast: parking_lot::Mutex<User>, slow: tokio::sync::Mutex<User>,
+        }
+        async fn f(s: S) {";
+    check(
+        start,
+        &[
+            ("s.one.lock().unwrap().clone()", "crate::User"),
+            ("s.all.read().unwrap().clone()", "crate::User"),
+            ("s.cell.borrow().clone()", "crate::User"),
+            (
+                "s.cell.clone()",
+                "std::rc::Rc<std::cell::RefCell<crate::User>>",
+            ),
+            ("s.fast.lock().clone()", "crate::User"),
+            ("s.slow.lock().await.clone()", "crate::User"),
+            (
+                "s.held.lock().unwrap().clone()",
+                "std::sync::Arc<crate::User>",
+            ),
+            (
+                "let one = s.one.lock().unwrap(); see(one.clone())",
+                "crate::User",
+            ),
         ],
     );
 }

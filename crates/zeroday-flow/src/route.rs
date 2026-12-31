@@ -187,6 +187,19 @@ impl Trail {
         self.0.by_field.is_vague
     }
 
+    /// The way to the field that the data comes out of. `None` if it is not out of one.
+    pub fn before_field(&self) -> Option<&Trail> {
+        let mut trail = self;
+        loop {
+            // The data starts inside of the first step, if there is something.
+            let (stop, inside) = trail.0.all.first()?;
+            trail = inside.as_ref()?;
+            if stop.is_through_field {
+                return Some(trail);
+            }
+        }
+    }
+
     /// Tells it apart from others. Only the same while we look at one function.
     pub fn id(&self) -> usize {
         Arc::as_ptr(&self.0).addr()

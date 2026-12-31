@@ -14,6 +14,9 @@ pub(super) struct Unknown<'a> {
     /// Whether an `Err` or `None` of it can come from the answer. In `db.save(is_valid)?`, that is
     /// an error of the database.
     pub has_error: bool,
+    /// Whether this is a variable or a field that somebody put it into, such as the `x.ok` in
+    /// `x.ok = verify(key)`. Then it is in all other uses of that too.
+    pub is_place: bool,
 }
 
 /// How far to follow the values. If a list gets thousands of answers, each of them would follow all
@@ -29,6 +32,10 @@ pub(super) struct Questions<'a> {
     pub exits: Vec<Unknown<'a>>,
     /// Whether there was more to follow than we want to.
     pub is_cut: bool,
+    /// The only code that puts something into a place. What runs before it does not matter.
+    from: Option<Code<'a>>,
+    /// The places that we know. A list can get thousands of answers.
+    places: HashSet<(&'a str, bool)>,
 }
 
 impl<'a> From<Code<'a>> for Unknown<'a> {
@@ -36,6 +43,17 @@ impl<'a> From<Code<'a>> for Unknown<'a> {
         Unknown {
             code,
             has_error: true,
+            is_place: false,
+        }
+    }
+}
+
+impl<'a> Unknown<'a> {
+    pub fn in_place(code: Code<'a>, has_error: bool) -> Self {
+        Unknown {
+            code,
+            has_error,
+            is_place: true,
         }
     }
 }
@@ -44,29 +62,67 @@ impl<'a> Questions<'a> {
     /// Follows the values through variables and everything that is made of them, in the function or
     /// closure around the check.
     pub fn about(values: impl IntoIterator<Item = Unknown<'a>>, check: Code<'a>) -> Self {
-        let mut questions = Questions::default();
+        let questions = Questions {
+            from: Some(check),
+            ..Questions::default()
+        };
+        questions.up_to(MAX_STEPS, values, check)
+    }
+
+    /// The same with another number of steps, and for more than one check.
+    pub fn up_to(
+        mut self,
+        steps: usize,
+        values: impl IntoIterator<Item = Unknown<'a>>,
+        check: Code<'a>,
+    ) -> Self {
         let mut todo: Vec<Unknown> = values.into_iter().collect();
         let mut seen = HashSet::new();
         while let Some(value) = todo.pop() {
             if !seen.insert((value.code, value.has_error)) {
                 continue;
             }
-            questions.is_cut |= seen.len() > MAX_STEPS;
-            if questions.is_cut {
+            self.is_cut |= seen.len() > steps;
+            if self.is_cut {
                 break;
+            }
+            if value.is_place {
+                todo.extend(self.uses_of(value));
+                continue;
             }
             // What a closure does with it is up to whoever gets the closure.
             match closure_around(value.code, check) {
                 Some(code) => todo.push(Unknown { code, ..value }),
-                None => questions.follow(value, &mut todo),
+                None => self.follow(value, &mut todo),
             }
         }
-        questions
+        self
     }
 
     /// Whether somebody asks for one of the values here, as far as we know.
     pub fn is_asked(&self) -> bool {
         self.is_cut || !self.asked.is_empty()
+    }
+
+    /// Everything that gets the value out of a place.
+    fn uses_of(&mut self, place: Unknown<'a>) -> Vec<Unknown<'a>> {
+        let Unknown {
+            code, has_error, ..
+        } = place;
+        if !self.places.insert((code.text(), has_error)) {
+            return Vec::new();
+        }
+        let mut uses = code.uses_of_place();
+        uses.extend(match self.from {
+            Some(check) => code.uses_of_owner_after(check),
+            None => code.uses_of_owner(),
+        });
+        let uses = uses.into_iter().map(|code| Unknown {
+            is_place: false,
+            code,
+            ..place
+        });
+        uses.collect()
     }
 
     fn follow(&mut self, value: Unknown<'a>, todo: &mut Vec<Unknown<'a>>) {
@@ -87,6 +143,8 @@ impl<'a> Questions<'a> {
             has_error: false,
             ..same
         };
+        // A function of the project can have an `assert!` about it.
+        self.asked.extend(parent.can_panic().then_some(parent));
         match *parent.kind() {
             Kind::OrReturn { .. } => {
                 self.asked.extend(value.has_error.then_some(parent));
@@ -102,12 +160,11 @@ impl<'a> Questions<'a> {
             },
             // An `Ok(x)` is no error, whatever the `x` is.
             Kind::Call { .. } if parent.is_for_good().is_some() => todo.push(without_error),
-            Kind::MethodCall { .. } => {
-                todo.push(without_error);
-                // A `JoinSet` gives what its tasks gave.
-                let set = parent.receiver().filter(|_| parent.name() == "spawn");
-                let stored = parent.stores_in().or(set).into_iter();
-                todo.extend(stored.flat_map(Code::uses_of_place).map(Unknown::from));
+            Kind::Call { .. } | Kind::MethodCall { .. } => {
+                let is_method = matches!(parent.kind(), Kind::MethodCall { .. });
+                todo.push(if is_method { without_error } else { same });
+                let kept = parent.can_keep(code).into_iter();
+                todo.extend(kept.map(|code| Unknown::in_place(code, value.has_error)));
             }
             Kind::Match { on, .. } if is_it(on) => {
                 let asks = value.has_error || !asks_for_error(parent);
@@ -127,8 +184,7 @@ impl<'a> Questions<'a> {
             Kind::Assign {
                 target, value: new, ..
             } if is_it(new) => {
-                let uses = parent.at(target).uses_of_place().into_iter();
-                todo.extend(uses.map(|code| Unknown { code, ..value }));
+                todo.push(Unknown::in_place(parent.at(target), value.has_error));
             }
             Kind::Block { value: last, .. } if !last.is_some_and(is_it) => {}
             Kind::If { condition, .. } | Kind::While { condition, .. } if is_it(condition) => {}

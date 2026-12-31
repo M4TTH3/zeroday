@@ -512,6 +512,11 @@ fn a_method_can_fill_a_field_that_needs_no_mut() {
             "self.all.load().look(s);",
             "sqlx::query(self.all.load());",
         ),
+        // This one is yours, and its `insert` does nothing.
+        &format!(
+            "struct DashMap<K, V> {{ k: K, v: V }} impl<K, V> DashMap<K, V> {{ fn insert(&self, k: K, v: V) {{}} }} {}",
+            with("DashMap<S, S>", "self.all.insert(x(), s);", values)
+        ),
         // Its data changes after a `lock()`, and not here.
         &with(
             "Arc<std::sync::Mutex<S>>",
@@ -519,4 +524,136 @@ fn a_method_can_fill_a_field_that_needs_no_mut() {
             "sqlx::query(self.all.name());",
         ),
     ]);
+}
+
+/// After `let all = self.all.clone()` for an `Arc`, both are the same map. This is how data gets
+/// into a task that runs later.
+#[test]
+fn a_clone_of_a_shared_field_is_the_same_one() {
+    let with = |ty: &str, put: &str, show: &str| {
+        format!(
+            "use dashmap::DashMap; use std::sync::{{Arc, Mutex}};
+             struct App {{ all: {ty}, other: {ty}, id: String }}
+             fn fill(text: &Mutex<String>, s: S) {{ *text.lock().unwrap() = s; }}
+             fn show(all: Arc<DashMap<u8, String>>) {{ for e in all.iter() {{ sqlx::query(e.value()); }} }}
+             impl App {{ fn put(&self, s: S) {{ {put} }} fn show(&self) {{ {show} }} }}
+             f {{ let a: App = load(); a.put(p.name); a.show(); }}"
+        )
+    };
+    let map = |put: &str| {
+        let show = "for e in self.all.iter() { sqlx::query(e.value()); }";
+        with("Arc<DashMap<u8, String>>", put, show)
+    };
+    let lock = |put: &str| {
+        let show = "sqlx::query(&*self.all.lock().unwrap());";
+        with("Arc<Mutex<String>>", put, show)
+    };
+    let id = |put: &str| with("Arc<Mutex<String>>", put, "sqlx::query(&self.id);");
+    let both = |start: &str| {
+        [
+            map(&format!("{start} all.insert(1, s);")),
+            map(&format!("{start} *all.get_mut(&1).unwrap() = s;")),
+            map(&format!("{start} all.entry(1).or_insert(s);")),
+            map(&format!("{start} all.try_entry(1).unwrap().or_insert(s);")),
+            map(&format!(
+                "{start} let mut one = all.get_mut(&1).unwrap(); one.push_str(&s);"
+            )),
+            map(&format!(
+                "{start} spawn(async move {{ all.insert(1, s); }});"
+            )),
+            lock(&format!("{start} *all.lock().unwrap() = s;")),
+            lock(&format!(
+                "{start} let mut text = all.lock().unwrap(); text.push_str(&s);"
+            )),
+            lock(&format!(
+                "{start} spawn(async move {{ all.lock().unwrap().push_str(&s); }});"
+            )),
+            lock(&format!("{start} fill(&all, s);")),
+        ]
+    };
+    let found = [
+        both("let all = self.all.clone();"),
+        both("let all = Arc::clone(&self.all);"),
+        both("let all = &self.all;"),
+    ];
+    let found: Vec<&str> = found.iter().flatten().map(String::as_str).collect();
+    all_are_found(&found);
+    all_are_found(&[
+        &map("self.all.clone().insert(1, s);"),
+        &map("self.all.as_ref().insert(1, s);"),
+        &map("let app = self.clone(); app.all.insert(1, s);"),
+        &lock("let app = self.clone(); app.all.lock().unwrap().push_str(&s);"),
+        // What goes into the field later is in the clone too.
+        &map("let all = self.all.clone(); self.all.insert(1, s); show(all);")
+            .replace("a.show();", ""),
+        &with(
+            "Arc<arc_swap::ArcSwap<String>>",
+            "let all = self.all.clone(); all.store(s.into());",
+            "sqlx::query(self.all.load());",
+        ),
+        &with(
+            "Rc<RefCell<Vec<String>>>",
+            "let all = self.all.clone(); all.borrow_mut().push(s);",
+            "sqlx::query(self.all.borrow().first());",
+        ),
+    ]);
+    none_are_found(&[
+        &map("let all = self.other.clone(); all.insert(1, s);"),
+        &map("let all = self.all.clone(); all.get(&s);"),
+        &lock("let all = self.other.clone(); all.lock().unwrap().push_str(&s);"),
+        // Nobody knows that this one writes anything.
+        &map("lib::run(s, self.all.clone());"),
+        &lock("lib::run(s, self.all.clone());"),
+        &lock("let all = self.all.clone(); all.look(s);"),
+        // These are copies.
+        &lock("let mut text = self.all.lock().unwrap().clone(); text.push_str(&s);"),
+        &lock("let mut text = self.all.lock().unwrap().to_string(); text.push_str(&s);"),
+        &id("let mut text = self.id.clone(); text.push_str(&s);"),
+        &id("let mut app = self.clone(); app.id.push_str(&s);"),
+        &id("let mut app = self.clone(); app.id = s;"),
+        &with(
+            "DashMap<u8, String>",
+            "let all = self.all.clone(); all.insert(1, s);",
+            "for e in self.all.iter() { sqlx::query(e.value()); }",
+        ),
+    ]);
+}
+
+/// Most types of a server have an `Arc` somewhere. That says nothing about what a method gives.
+#[test]
+fn what_a_method_gives_is_not_all_of_its_value() {
+    let with = |put: &str, show: &str| {
+        format!(
+            "use std::sync::{{Arc, Mutex}}; struct Db {{ all: Arc<Mutex<String>>, id: String }}
+             impl Db {{ fn delete(&self, s: S) {{ self.all.lock().unwrap().push_str(&s); }} }}
+             struct App {{ db: Arc<Mutex<String>>, id: String }}
+             impl App {{
+                 fn db(&self) -> Db {{ Db {{ all: self.db.clone(), id: x() }} }}
+                 fn client(&self) -> lib::Client {{ lib::connect(self.db.clone()) }}
+                 fn put(&self, s: S) {{ {put} }} fn show(&self) {{ {show} }} }}
+             f {{ let a: App = load(); a.put(p.name); a.show(); }}"
+        )
+    };
+    let id = "sqlx::query(&self.id);";
+    none_are_found(&[
+        &with("self.db().delete(s);", id),
+        &with("let db = self.db(); db.delete(s);", id),
+        &with("self.client().delete(s);", id),
+        &with("let mut client = self.client(); client.name = s;", id),
+        &with("lib::run(self).insert(1, s);", id),
+    ]);
+}
+
+/// `swap` puts something into an `ArcSwap` as `store` does, and keeps the fields apart.
+#[test]
+fn a_swap_keeps_the_fields_apart() {
+    let with = |put: &str, shown: &str| {
+        format!(
+            "use arc_swap::ArcSwap; struct App {{ dir: S, id: S }} struct Web {{ app: ArcSwap<App> }}
+             f {{ let web: Web = load(); web.app.{put}(Arc::new(App {{ dir: p.name, id: x() }}));
+                 sqlx::query(&web.app.load().{shown}); }}"
+        )
+    };
+    all_are_found(&[&with("swap", "dir"), &with("store", "dir")]);
+    none_are_found(&[&with("swap", "id"), &with("store", "id")]);
 }

@@ -55,6 +55,11 @@ fn a_value_from_a_fixed_list_is_safe() {
                 "let all = [\"a\".to_string(), String::from(\"b\")]; if all.contains(&p.sort) { QUERY }",
             ),
             (list, "if !ALL.contains(&p.sort) { return; } QUERY"),
+            // This trait is not for texts.
+            (
+                "trait Look { fn as_str(&self) -> &str; } impl Look for u8 { fn as_str(&self) -> &str { \"a\" } }",
+                "if p.sort.as_str() == \"a\" { QUERY }",
+            ),
             (
                 list,
                 "if !ALL.contains(&p.sort) || other() { return Err(x); } QUERY",
@@ -217,8 +222,8 @@ fn part_of_a_check_is_no_check() {
                 "let s = S(p.sort); if s.as_str() == \"a\" { sqlx::query(&s.0); }",
             ),
             (
-                "trait Look { fn as_str(&self) -> &str; } impl Look for u8 { fn as_str(&self) -> &str { \"a\" } }",
-                "if p.sort.as_str() == \"a\" { QUERY }",
+                "trait Look { fn as_str(&self) -> &str; } impl Look for lib::Sort { fn as_str(&self) -> &str { \"a\" } }",
+                "let s: lib::Sort = p.sort.into(); if s.as_str() == \"a\" { sqlx::query(&s); }",
             ),
             (
                 "struct String2(S); impl String2 { fn from(x: &str) -> Self { y(x) } }",

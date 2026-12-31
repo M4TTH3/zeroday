@@ -210,6 +210,9 @@ fn other_places_for_the_attribute() {
         &["\"{type}\"", "\"{}\", .r#type", "\"{}\", self.r#type"].map(raw),
     );
     each_has(0, &[raw("\"{code}\"")]);
+    // A field can really have the name `_0`.
+    let ty = "#[derive(Debug, Error)] #[error(\"a {_0}\")] pub struct Bad { _0: String, name: u8 }";
+    each_has(1, &[shown(ty, "Err(Bad { _0: name, name: 1 })")]);
 }
 
 /// `derive_more` has names such as `_0`, and a text above the enum.
@@ -730,6 +733,20 @@ fn a_text_that_is_written_by_hand() {
         1,
         &[two("\"no\"", "&self.name"), two("&self.name", "\"no\"")],
     );
+
+    // Another build has the `Debug` of a macro, which shows all fields.
+    let or_derived = |around: &str| {
+        shown(
+            &format!(
+                "{around} #[derive(Error)] #[error(\"no {{self:?}}\")] pub struct Bad {{ name: String }}
+                 #[cfg(not(a))] impl fmt::Debug for Bad {{
+                     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{ f.write_str(\"no\") }} }}"
+            ),
+            "Err(Bad { name })",
+        )
+    };
+    each_has(1, &[or_derived("#[cfg_attr(a, derive(Debug))]")]);
+    each_has(0, &[or_derived("")]);
 
     // Which field a pattern has is not always clear.
     let of_struct = |fields: &str, make: &str, pattern: &str| {

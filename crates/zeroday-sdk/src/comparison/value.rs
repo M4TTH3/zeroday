@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Gives, Kind, NodeId, gives};
+use zeroday_ast::{Gives, Kind, NodeId, Type, gives};
 
 use super::changed::Variable;
 use crate::Code;
 use crate::maximums::{self, Owner, start};
+use crate::number::{Cast, NumberType};
+use crate::sources::Question;
 
 /// How many references to follow. Real code has one or two.
 const MAX_REFERENCES: usize = 10;
@@ -15,23 +17,6 @@ const MAX_REFERENCES: usize = 10;
 const MAX_PARTS: usize = 50;
 const MAX_COPIES: usize = 10;
 const MAX_FUNCTIONS: usize = 20;
-
-/// The types of numbers, with how many bits they have for sure and at most.
-const TYPES: &[(&str, u32, u32)] = &[
-    ("u8", 8, 8),
-    ("u16", 16, 16),
-    ("u32", 32, 32),
-    ("u64", 64, 64),
-    ("u128", 128, 128),
-    // Nobody runs this on something smaller.
-    ("usize", 32, 64),
-    ("i8", 8, 8),
-    ("i16", 16, 16),
-    ("i32", 32, 32),
-    ("i64", 64, 64),
-    ("i128", 128, 128),
-    ("isize", 32, 64),
-];
 
 /// What some code stands for, so that two pieces of code with the same one have the same value if
 /// nothing changes in between. All rules share it, so it has no link to one.
@@ -62,7 +47,12 @@ pub(crate) struct Part {
 
 impl Name {
     fn of(code: Code) -> Self {
-        let name = maximums::Name::of(code);
+        Name::from(&maximums::Name::of(code))
+    }
+}
+
+impl From<&maximums::Name<'_>> for Name {
+    fn from(name: &maximums::Name) -> Self {
         Name {
             own: name.own.as_ref().map(Part::of),
             others: name.others.iter().map(Part::of).collect(),
@@ -210,7 +200,7 @@ pub(super) fn only_creator(variable: Code<'_>) -> Option<Code<'_>> {
 
 /// The `n` in `&n`, `n.clone()`, `u64::from(n)`, and in `n as u64` if that is the same number.
 pub(super) fn without_wrappers(code: Code<'_>) -> Code<'_> {
-    let is_number = |ty: &str| TYPES.iter().any(|(name, ..)| *name == ty);
+    let is_number = |ty: &str| NumberType::named(ty).is_some();
     let mut at = code;
     loop {
         let args = at.args();
@@ -233,41 +223,37 @@ pub(super) fn without_wrappers(code: Code<'_>) -> Code<'_> {
 
 /// Whether a number can be less than zero. `None` if nobody knows its type.
 pub(super) fn has_sign(number: Code) -> Option<bool> {
-    let ty = number.type_of()?;
-    match &*ty.name {
-        "f32" | "f64" => Some(true),
-        name => {
-            let known = TYPES.iter().find(|(ty, ..)| *ty == name);
-            known.map(|(name, ..)| name.starts_with('i'))
-        }
+    let is_float = |ty: Type| matches!(&*ty.name, "f32" | "f64");
+    match NumberType::of(number) {
+        Some(ty) => Some(ty.is_signed()),
+        None => number.type_of().is_some_and(is_float).then_some(true),
     }
 }
 
 /// Whether `value as ty` is the same number for each value.
 fn keeps_number(value: Code, ty: Code) -> bool {
-    let find = |name: &str| TYPES.iter().find(|(ty, ..)| *ty == name);
-    let Some(from) = value.type_of() else {
-        return false;
-    };
-    let (Some((from, _, most)), Some((to, least, _))) = (find(&from.name), find(ty.text())) else {
-        return false;
-    };
-    let is_signed = |ty: &str| ty.starts_with('i');
-    match (is_signed(from), is_signed(to)) {
-        (false, true) => most < least,
-        (true, false) => false,
-        _ => most <= least || from == to,
-    }
+    Cast::of(value, ty).is_some_and(Cast::keeps_number)
 }
 
 /// Whether this can be something else each time without a change that we see, as `flag.load(..)`
 /// and `reader.u32()`. Another thread can change it, or something behind a `&`, or it goes on to the
 /// next number.
-pub(super) fn is_another_each_time(code: Code) -> bool {
+pub(crate) fn is_another_each_time(code: Code) -> bool {
     let parts = std::iter::successors(Some(code), |code| code.towards_start());
     let calls = parts.take(MAX_PARTS);
     let calls = calls.filter(|part| matches!(part.kind(), Kind::MethodCall { .. }));
-    let mut calls: Vec<Code> = calls.collect();
+    let calls: Vec<Code> = calls.collect();
+    if calls.is_empty() {
+        return false;
+    }
+    // It takes time to find out where a call goes.
+    let find = || is_another_after(calls);
+    let question = Question::IsAnotherEachTime;
+    code.sources().answer(code.place, question, find)
+}
+
+/// The same if we know the calls in it. The one that runs first is the last one in the list.
+fn is_another_after(mut calls: Vec<Code>) -> bool {
     // `list.iter()` cannot change the list, and then nothing after that can.
     let mut can_change = true;
     while let Some(call) = calls.pop() {
@@ -285,7 +271,8 @@ pub(super) fn is_another_each_time(code: Code) -> bool {
                 .first()
                 .is_some_and(|one| one.is_mutable_input());
             let find = || looks_at_shared(function);
-            is_changed || function.sources().looks_at_shared(function.place, find)
+            let sources = function.sources();
+            is_changed || sources.answer(function.place, Question::LooksAtShared, find)
         };
         if own.into_iter().any(is_another) {
             return true;

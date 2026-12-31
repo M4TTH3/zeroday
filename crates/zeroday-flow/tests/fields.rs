@@ -430,6 +430,27 @@ fn adding_to_a_list_changes_only_the_list() {
     ]);
 }
 
+/// With too many parts to tell apart, those that have the most in common become one first. So many
+/// settings say nothing about the user.
+#[test]
+fn many_fields_of_one_part_say_nothing_about_the_others() {
+    let names = || (0..25).map(|number| format!("f{number}"));
+    let types: String = names().map(|name| format!("{name}: String, ")).collect();
+    let fill: String = names()
+        .map(|name| format!("a.set.{name} = p.{name}; "))
+        .collect();
+    let code = |shown: &str| {
+        format!(
+            "struct Set {{ {types} }} struct User {{ name: String, id: String }}
+             struct App {{ set: Set, user: User, other: User }}
+             f {{ let mut a: App = load(); a.user.name = p.name; a.other.name = p.name; {fill}
+                 sqlx::query(&a.{shown}); }}"
+        )
+    };
+    none_are_found(&[&code("user.id"), &code("other.id")]);
+    all_are_found(&[&code("user.name"), &code("set.f3"), &code("set.f24")]);
+}
+
 #[test]
 fn a_new_value_replaces_a_field() {
     none_are_found(&[

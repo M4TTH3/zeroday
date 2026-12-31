@@ -3,6 +3,8 @@
 use zeroday_ast::{Gives, Kind, Type, can_change_by_name, gives};
 
 use crate::Code;
+use crate::number::NumberType;
+use crate::sources::Question;
 
 /// Whether a method gives the number that it is called on, as `count.unwrap()` does.
 pub(super) fn gives_the_number(method: &str) -> bool {
@@ -13,10 +15,26 @@ pub(super) fn gives_the_number(method: &str) -> bool {
     }
 }
 
+/// What a method such as `unwrap_or` gives if the number is missing. The inner one is `None` if
+/// nobody knows how large that is. For a plain value like `page.size`, a missing number does no
+/// harm, since nobody can use it. So then this is `None`, as for all other methods.
+pub(super) fn fallback(call: Code) -> Option<Option<u128>> {
+    let is_plain = |value: Code| is_value(value.unwrapped());
+    if gives(call.name()) != Some(Gives::InsideOr) || call.receiver().is_none_or(is_plain) {
+        return None;
+    }
+    let number = match call.name() {
+        "unwrap_or" => call.arg(0).and_then(Code::number),
+        "unwrap_or_default" => Some(0),
+        _ => None,
+    };
+    Some(number)
+}
+
 /// Whether some code is a variable, a field or something like `header.count()`.
 pub(super) fn is_value(code: Code) -> bool {
     match code.kind() {
-        Kind::Path { .. } => code.created_by().is_some(),
+        Kind::Path { .. } => code.created_by().is_some() || code.is_generic(),
         Kind::Field { .. } => true,
         Kind::MethodCall { args, .. } => {
             args.is_empty() && !gives_the_number(code.name()) && !gives_another(code)
@@ -29,9 +47,13 @@ pub(super) fn is_value(code: Code) -> bool {
 pub(super) fn gives_another(call: Code) -> bool {
     let reads = ["get_", "next", "read", "try_"];
     let changes_it = |function: Code| function.params().into_iter().any(Code::is_mutable_input);
+    // It takes time to find out where a call goes.
+    let find = || call.sure_targets().into_iter().any(changes_it);
     can_change_by_name(call.name())
         || reads.iter().any(|start| call.name().starts_with(start))
-        || call.sure_targets().into_iter().any(changes_it)
+        || call
+            .sources()
+            .answer(call.place, Question::GivesAnother, find)
 }
 
 /// Whether some code never comes from data, such as `MAX * 2`.
@@ -54,21 +76,49 @@ pub(super) fn is_fixed(code: Code) -> bool {
 
 /// Whether we know that a number can be less than zero, as long as nobody checks that.
 pub(super) fn is_signed(value: Code) -> bool {
-    has_one_of(value, &["i32", "i64", "i128", "isize"])
+    NumberType::of(value).is_some_and(NumberType::is_signed)
 }
 
 /// Whether we know that a number is never less than zero, because of its type.
-pub(super) fn is_unsigned(value: Code) -> bool {
-    is_length(value) || has_one_of(value, &["u8", "u16", "u32", "u64", "u128", "usize"])
+pub(crate) fn is_unsigned(value: Code) -> bool {
+    is_length(value) || NumberType::of(value).is_some_and(|ty| !ty.is_signed())
+}
+
+/// Whether a number is surely not less than zero, whatever it is. That is also so for
+/// `i64::from(count)` with a `u32`.
+pub(super) fn is_never_negative(value: Code) -> bool {
+    /// So that strange code does not take forever.
+    const MAX_CASTS: usize = 9;
+
+    let mut code = value;
+    for _ in 0..MAX_CASTS {
+        if is_positive(code) || is_unsigned(code) || code.is_known_number() {
+            return true;
+        }
+        let inside = match *code.kind() {
+            Kind::Cast { value, .. } => code.at(value),
+            Kind::Call { ref args, .. } if code.name() == "from" && args.len() == 1 => {
+                code.at(args[0])
+            }
+            _ => return false,
+        };
+        // `u64::MAX as i64` is `-1`.
+        let types = [inside, code].map(NumberType::of);
+        if !matches!(types, [Some(from), Some(to)] if from.always_fits(to)) {
+            return false;
+        }
+        code = inside;
+    }
+    false
 }
 
 /// Whether we know that something like `count * 4` can be too large for its type, so that it
 /// starts again at zero. `is_wider` says that `count` gets a type with 64 bits first.
 pub(super) fn can_overflow(value: Code, is_wider: bool) -> bool {
+    let is_too_small = |ty: NumberType| !is_wider || ty.is_wide();
     !is_length(value.without_casts())
         && !was_smaller(value)
-        && (has_one_of(value, &["i64", "i128", "isize", "u64", "u128", "usize"])
-            || !is_wider && has_one_of(value, &["i32", "u32"]))
+        && NumberType::of(value).is_some_and(is_too_small)
 }
 
 /// Whether it is the `i` of `let i = n as usize`, where `n` has a type with at most 32 bits. Then
@@ -84,7 +134,7 @@ fn was_smaller(value: Code) -> bool {
         let Some(inner) = from.and_then(in_another_type) else {
             return false;
         };
-        if has_one_of(inner, &["u8", "u16", "u32"]) {
+        if NumberType::of(inner).is_some_and(|ty| !ty.is_signed() && !ty.is_wide()) {
             return true;
         }
         value = inner;
@@ -127,7 +177,7 @@ fn made_from(value: Code<'_>) -> Option<Code<'_>> {
 
 /// Whether it is something like `names.len()`. Nobody has so much data that this gets too large.
 /// A `len` of the project can be a number that somebody sent.
-fn is_length(value: Code) -> bool {
+pub(super) fn is_length(value: Code) -> bool {
     value.name() == "capacity" && value.receiver().is_some() && value.sure_targets().is_empty()
         || parts_of_length(value) > 0
 }
@@ -145,21 +195,18 @@ pub(super) fn parts_of_length(value: Code) -> usize {
     if parts > 0 && is_own() { 0 } else { parts }
 }
 
-/// Whether we know that a value has one of these types.
-fn has_one_of(value: Code, types: &[&str]) -> bool {
-    // `r.read_i32()?`
-    let reads_one = |from: Code| from.name().split('_').any(|word| types.contains(&word));
-    made_from(value).is_some_and(reads_one)
-        || value.type_of().is_some_and(|ty| types.contains(&&*ty.name))
-}
-
-/// Whether it is something like `count.max(0)`, `count.clamp(1, MAX)` or `count & 0xff`.
+/// Whether it is something like `count.max(0)`, `count.clamp(1, MAX)`, `count.rem_euclid(8)` or
+/// `count & 0xff`.
 pub(super) fn is_positive(code: Code) -> bool {
     match *code.kind() {
         Kind::MethodCall { ref args, .. } if matches!(code.name(), "clamp" | "max") => args
             .first()
             .is_some_and(|&min| code.at(min).is_known_number()),
-        Kind::Binary { op, .. } => code.text_of(op) == "&",
+        Kind::MethodCall { .. } => code.name().ends_with("rem_euclid"),
+        Kind::Binary { op, left, right } => {
+            let is_known = |side| code.at(side).is_known_number();
+            code.text_of(op) == "&" && [left, right].into_iter().any(is_known)
+        }
         _ => false,
     }
 }

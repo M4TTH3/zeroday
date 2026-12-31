@@ -1,9 +1,12 @@
 //! Numbers that have a name, such as `count` or `header.count`.
 
+use std::collections::HashSet;
+
 use zeroday_ast::{Gives, Kind, gives};
 
 use super::values::gives_another;
 use crate::Code;
+use crate::comparison::is_another_each_time;
 
 /// So that strange code does not take forever. A value with more parts has no name.
 const MAX_PARTS: usize = 50;
@@ -40,12 +43,6 @@ impl<'a> Owner<'a> {
         self.variable == name && self.created_by == variable.creator()
     }
 
-    /// For `a.b` also `a`, and which of them is all of it.
-    fn with_owners(&self) -> impl Iterator<Item = (Self, bool)> {
-        let last = self.field.len();
-        (0..=last).map(move |count| (self.first(count), count == last))
-    }
-
     /// The same with any index, and only with this many parts of the field.
     fn first(&self, count: usize) -> Self {
         let any_index = |part: &&'a str| if part.starts_with('[') { "[]" } else { *part };
@@ -63,13 +60,14 @@ pub(crate) struct Name<'a> {
     /// What decides which one it is, such as `i` for `rows[i].count`.
     pub others: Vec<Owner<'a>>,
     /// The code itself, if it can be another number each time. Then nothing else has this name.
-    /// That is so for `r.read()?.count`.
+    /// That is so for `r.read()?.count` and `queue.lock().count`.
     pub only_here: Option<Code<'a>>,
 }
 
 impl<'a> Name<'a> {
     pub fn of(code: Code<'a>) -> Self {
         let parts = Parts::of(code).filter(|parts| !parts.is_cut);
+        let parts = parts.filter(|_| !is_another_each_time(code));
         let known = parts.and_then(|parts| Some((parts.owner, owners_in(&parts.inputs)?)));
         let only_here = known.is_none().then_some(code);
         let (own, others) = known.unzip();
@@ -98,31 +96,10 @@ impl<'a> Name<'a> {
         Some(list)
     }
 
-    /// For the length of a text or list, how many parts the name of that has after its variable.
-    pub fn list_of_length(&self) -> Option<usize> {
-        let field = &self.own.as_ref()?.field;
-        match field[..] {
-            [.., ".len()"] => Some(field.len() - 1),
-            [.., ".bytes()" | ".chars()" | ".iter()", ".count()"] => Some(field.len() - 2),
-            _ => None,
-        }
-    }
-
-    /// Whether both are the same variable, or a part of it.
-    pub fn is_same_variable(&self, other: &Self) -> bool {
-        let own = |name: &Self| name.own.as_ref().map(|own| (own.variable, own.created_by));
-        own(self).is_some() && own(self) == own(other)
-    }
-
-    /// Everything that changes this number if it changes, and whether that is all of it. For
-    /// `a.b`, these are `a` and `a.b`.
-    pub fn owners(&self) -> impl Iterator<Item = (Owner<'a>, bool)> {
-        self.own.iter().flat_map(Owner::with_owners)
-    }
-
-    /// The same for what decides which number it is. For `rows[i].count`, that is `i`.
-    pub fn owners_of_others(&self) -> impl Iterator<Item = (Owner<'a>, bool)> {
-        self.others.iter().flat_map(Owner::with_owners)
+    /// Whether it is how many characters a text has. Each of them can have up to 4 bytes.
+    pub fn counts_characters(&self) -> bool {
+        let field = self.own.as_ref().map(|own| &own.field[..]);
+        matches!(field, Some([.., ".chars()", ".count()"]))
     }
 
     /// Where its variable comes from, and what is after that, such as `count`. `None` if
@@ -130,6 +107,16 @@ impl<'a> Name<'a> {
     pub fn parts(&self) -> Option<(Code<'a>, &Field<'a>)> {
         let own = self.own.as_ref().filter(|_| self.others.is_empty())?;
         Some((own.created_by?, &own.field))
+    }
+}
+
+/// The same for what comes after the variable.
+pub(crate) fn list_of_length<T: AsRef<str>>(field: &[T]) -> Option<usize> {
+    let mut last = field.iter().rev().map(AsRef::as_ref);
+    match (last.next()?, last.next()) {
+        (".len()", _) => Some(field.len() - 1),
+        (".count()", Some(".bytes()" | ".chars()" | ".iter()")) => Some(field.len() - 2),
+        _ => None,
     }
 }
 
@@ -206,16 +193,22 @@ fn gives_the_same(call: Code) -> bool {
 /// The variables in some code and their parts. `None` if it can be something else each time.
 fn owners_in<'a>(inputs: &[Code<'a>]) -> Option<Vec<Owner<'a>>> {
     let mut found = Vec::new();
+    // The `page` in `page.at`. That can change without its `at`.
+    let mut starts = HashSet::new();
     let parts = inputs.iter().flat_map(|input| input.inside());
     for (count, part) in parts.enumerate() {
         match part.kind() {
             _ if count == MAX_PARTS => return None,
+            _ if starts.contains(&part) => {}
             Kind::Path { .. }
             | Kind::Field { .. }
             | Kind::Index { .. }
             | Kind::MethodCall { .. } => {
                 let parts = Parts::of(part).filter(|parts| !parts.is_cut)?;
                 found.push(parts.owner);
+                starts.extend(std::iter::successors(part.towards_start(), |code| {
+                    code.towards_start()
+                }));
             }
             Kind::Literal(_)
             | Kind::Binary { .. }

@@ -188,11 +188,18 @@ impl Calls {
                     Some((_, ways)) => ways.clone(),
                     None => {
                         let ways: Ways = project.converted(&sources.types, &turned).into();
-                        all.push((turned, ways.clone()));
+                        all.push((turned.clone(), ways.clone()));
                         ways
                     }
                 };
-                let ways = ways.iter().map(|ways| self.of_ways(project, place, ways));
+                // A type that needs a `from` and has none is one that we got wrong.
+                let ways = sources.types.iter().zip(ways.iter()).map(|(ty, ways)| {
+                    let found = self.of_ways(project, place, ways);
+                    match found.functions.is_empty() && !turned.is_already(ty) {
+                        true => call.found.clone(),
+                        false => found,
+                    }
+                });
                 let (targets, types) = sources.lead_to(ways.collect(), &call.found);
                 for (to, types) in types {
                     let list = shared

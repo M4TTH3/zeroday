@@ -1014,7 +1014,9 @@ impl<'a> Follower<'a> {
                 }
                 Output::Only(from) => came.add(given, from, Some(given.stop)),
                 Output::Own(functions) | Output::Maybe(functions) => {
-                    let has_result = matches!(output, Output::Own(_));
+                    // A guess is not enough to say that a client is in its own answer.
+                    let is_own = matches!(output, Output::Own(_));
+                    let has_result = is_own || !site.asked.is_empty();
                     for &function in functions {
                         match (self.lookup)(function, &given.inputs) {
                             Some(summary) => {
@@ -1187,9 +1189,12 @@ impl<'a> Follower<'a> {
     /// `lib::serve(app)`, each function that gets an `App` can have this one.
     fn give_away(&mut self, id: StepId, node: NodeId, call: &Call, given: &CallInput, site: &Site) {
         let tree = &self.sites.file().tree;
-        // Nobody makes an `Extension(app)` for something else.
-        let is_unknown =
-            site.outputs.contains(&Output::Guess) || library::is_from_the_server(self.name_of(id));
+        // Nobody makes an `Extension(app)` or a `Json(page)` for something else.
+        let holds_it = || {
+            let is_a_type = self.name_of(id).starts_with(char::is_uppercase);
+            is_a_type && !site.keeps_fields && !self.sites.is_own(node)
+        };
+        let is_unknown = site.outputs.contains(&Output::Guess) || holds_it();
         // The router in `router.with_state(app)` keeps the `app`, and we only follow the router.
         let is_kept = site.outputs.contains(&Output::Library(Effect::First));
         let mut found: Vec<(String, Mark, Reached)> = Vec::new();

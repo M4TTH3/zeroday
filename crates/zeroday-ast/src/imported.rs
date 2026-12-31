@@ -137,6 +137,7 @@ impl Project {
             let is_own = |from: &String| self.is_own(from) || self.is_root(from);
             let last_of = |name: &str| name.rsplit("::").next().map(str::to_owned);
             // `use a::g` never leads to an `f`. If `a` has a `use b::f as g`, this has the name `f`.
+            // A macro that writes `pub use super::b::$i as g` is not found here.
             let can_be = |from: &String| {
                 let last = last_of(from);
                 names.iter().any(|name| last_of(name) == last)

@@ -381,6 +381,10 @@ fn a_method_of_another_type_can_be_called_map() {
          impl Regs { fn map(&mut self, at: usize, to: String) { self.all.insert(at, to); } } \
          f { let r = lib::shared(Regs { all: x() }); r.lock().await.map(1, p.name); \
          sqlx::query(&r.lock().await.all[0]); }",
+        "async fn page(Json(p): Json<P>, mut all: lib::Option) { all.map(p.name); sqlx::query(&all.first()); }",
+        // A macro writes the `map` of this one.
+        "#[derive(lib::Fill)] struct Result { all: String } \
+         f { let mut r = Result { all: x() }; r.map(p.name); sqlx::query(&r.all); }",
         "f { let mut o = Some(x()); o.as_mut().map(|x| x.push_str(&p.name)); sqlx::query(&o.unwrap()); }",
     ]);
     none_are_found(&[

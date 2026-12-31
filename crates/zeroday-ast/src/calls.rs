@@ -244,6 +244,27 @@ fn added_by<'a>(
     })
 }
 
+/// The full names of the `Shape` in `Box<dyn Shape>`, if it is one of the project. A method that
+/// this type gets is none of a `Box<App>`.
+fn own_type_inside<'a>(project: &Project, file: &'a File, ty: NodeId) -> Option<&'a [String]> {
+    let Kind::NamedType { types, .. } = file.tree.kind(ty) else {
+        return None;
+    };
+    let name = file.tree.kind(ty).name().map(|name| file.tree.text(name));
+    let ([inside], Some("Arc" | "Box" | "Rc")) = (&types[..], name) else {
+        return None;
+    };
+    let inside = match file.tree.kind(*inside) {
+        Kind::Other {
+            name: "dyn",
+            children,
+        } => children.first()?,
+        _ => inside,
+    };
+    let names = file.names.globals(*inside);
+    (!names.is_empty() && names.iter().all(|name| project.is_own(name))).then_some(names)
+}
+
 /// Whether the project makes this type itself. A `type Db = Pool<Postgres>` is a type of others.
 fn is_own_type(project: &Project, name: &str) -> bool {
     let places = project.defined(name);
@@ -296,6 +317,26 @@ fn real_name(last: &str) -> &str {
     match last {
         "AnyPool" | "MySqlPool" | "PgPool" | "SqlitePool" => "Pool",
         _ => last,
+    }
+}
+
+/// The types whose methods another one has too, all by their last names. A `String` has those of a
+/// `str`.
+pub fn also_has_those_of(ty: &str) -> &'static [&'static str] {
+    match ty {
+        "CString" => &["CStr"],
+        "OsString" => &["OsStr"],
+        "PathBuf" => &["Path"],
+        "String" => &["str"],
+        "Utf8PathBuf" => &["Utf8Path"],
+        // Those of sqlx, which have a connection in them.
+        "PoolConnection" | "Transaction" => &[
+            "AnyConnection",
+            "MySqlConnection",
+            "PgConnection",
+            "SqliteConnection",
+        ],
+        _ => &[],
     }
 }
 
@@ -481,23 +522,11 @@ impl Calls {
     /// Whether a type of others, by its full name, is one of these last names.
     fn is_one_of(types: &HashSet<String>, ty: &str) -> bool {
         let last = real_name(ty.rsplit("::").next().unwrap_or(ty));
-        // It has the methods of what is in it too.
-        let inner: &[&str] = match last {
-            "String" => &["str"],
-            "PathBuf" => &["Path"],
-            "OsString" => &["OsStr"],
-            // Those of sqlx, which have a connection in them.
-            "PoolConnection" | "Transaction" => &[
-                "AnyConnection",
-                "MySqlConnection",
-                "PgConnection",
-                "SqliteConnection",
-            ],
-            "Arc" | "Box" | "Cow" | "Rc" => return true,
-            _ => &[],
-        };
         let is_it = |&name: &&str| types.contains(name);
-        is_it(&ANY) || is_it(&last) || inner.iter().any(is_it)
+        matches!(last, "Arc" | "Box" | "Cow" | "Rc")
+            || is_it(&ANY)
+            || is_it(&last)
+            || also_has_those_of(last).iter().any(is_it)
     }
 
     /// Whether a trait of the project has a method with this name, but no code for it.
@@ -721,6 +750,12 @@ impl Calls {
                     },
                 ),
                 _ if last.contains(ANY) => vec![ANY.to_owned()],
+                Kind::Impl { target, .. }
+                    if let Some(inside) =
+                        own_type_inside(project, project.file(at.file), *target) =>
+                {
+                    inside.to_vec()
+                }
                 _ => types.into_iter().cloned().collect(),
             };
             let by_trait = self.added_by_trait.entry(method.to_owned());

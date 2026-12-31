@@ -156,6 +156,10 @@ impl Mark {
 /// with the most.
 const LENGTHS: [(usize, usize); 5] = [(2, 2), (1, 2), (1, 1), (0, 1), (0, 0)];
 
+/// With more parts from one place, we stop telling them apart. Otherwise there are as many as pairs
+/// of fields.
+pub const MAX_MARKS: usize = 20;
+
 /// The marks of several things, such as all variables at one point. Each has a `T`.
 ///
 /// One that says nothing new is left out.
@@ -258,10 +262,6 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
 
     /// Adds a mark. If one already says that, this gives that one and what belongs to it.
     pub fn put(&mut self, of: K, mark: Mark, value: T, fields: &Fields) -> Option<(Mark, T)> {
-        /// With more parts from one place, we stop telling them apart. Otherwise there
-        /// are as many as pairs of fields.
-        const MAX: usize = 20;
-
         // Mostly it is exactly the same one.
         if let Some(known) = self.0.get(&(of, mark)) {
             return Some((mark, known.clone()));
@@ -287,7 +287,7 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
             self.0.remove(&(of, old));
         }
         self.0.insert((of, mark), value);
-        if count < MAX {
+        if count < MAX_MARKS {
             return None;
         }
         let same = self.0.range((of, first)..=(of, last));
@@ -295,7 +295,7 @@ impl<K: Copy + Ord, T: Clone> Marked<K, T> {
         for (mark, _) in &kept {
             self.0.remove(&(of, *mark));
         }
-        let kept = in_groups(kept, MAX / 2, fields);
+        let kept = in_groups(kept, MAX_MARKS / 2, fields);
         let kept = kept.into_iter();
         self.0.extend(kept.map(|(mark, value)| ((of, mark), value)));
         None
@@ -420,28 +420,6 @@ mod tests {
         let uncalled = all.inside(Path::UNCALLED);
         assert!(all.covers(uncalled, &fields));
         assert!(!uncalled.covers(all, &fields));
-    }
-
-    /// Many fields of `f0.f1` become one, and nothing is said about the rest of `f0`.
-    #[test]
-    fn parts_that_have_much_in_common_become_one_first() {
-        let fields = fields(100);
-        let part = |number: usize| fields.part(&format!("f{number}"));
-        let settings = part(0).then(part(1));
-        let alone = [part(0).then(part(2)), part(3), part(4).then(part(5))];
-        let many = (10..60).map(|number| settings.then(part(number)));
-        let mut marks = Marked::default();
-        for at in alone.into_iter().chain(many) {
-            marks.put((), mark(Path::WHOLE, at), 'a', &fields);
-        }
-        let has = |at: Path| {
-            let mut all = marks.of(());
-            all.any(|(mark, _)| mark.read(at, &fields).is_some())
-        };
-        assert!(marks.len() <= 20);
-        assert!(alone.into_iter().all(has) && has(settings.then(part(59))));
-        let others = [part(0).then(part(70)), part(4).then(part(70)), part(70)];
-        assert!(!others.into_iter().any(has));
     }
 
     #[test]

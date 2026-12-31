@@ -597,6 +597,14 @@ fn into_of_an_input_goes_to_what_the_callers_give() {
             "impl S { fn make(&self, id: impl Into<Id>) { let id: Id = id.into(); } }",
             &["sure from 1"],
         ),
+        // Nobody can clone what a lock gives, so this is a `Key`.
+        (
+            "fn a(key: &std::sync::Mutex<Key>) { make(key.lock().unwrap().clone()) }",
+            make,
+            &["sure from 1"],
+        ),
+        // A `Box` never leads to an `Id`, so there is something that we do not see.
+        ("fn a(key: Box<S>) { make(key) }", make, both),
         // Nobody can say what comes in.
         ("", make, both),
         // It has the trait, but it is no `&dyn Named`.

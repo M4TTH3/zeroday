@@ -425,7 +425,11 @@ fn a_number_that_can_be_too_large_for_its_type() {
             "let n: u32 = r.read(); if u64::from(n) * 4 > MAX { return; }",
             0,
         ),
-        ("let n: u16 = r.read(); if n * 4 > 100 { return; }", 0),
+        ("let n: u16 = r.read(); if n * 4 > 100 { return; }", 1),
+        (
+            "let n: u16 = r.read(); if u32::from(n) * 4 > 100 { return; }",
+            0,
+        ),
         ("let n: u64 = r.read(); if n / 4 > MAX { return; }", 0),
         ("let n: u64 = r.read(); if n - 4 > MAX { return; }", 0),
         (
@@ -843,6 +847,7 @@ fn a_change_of_the_whole_value() {
         "p.frobnicate();",
         "p.read_from(file)?;",
         "std::mem::swap(p, &mut other);",
+        "log(p.frobnicate());",
         "let q = &mut *p; q.grow();",
     ];
     let others = [
@@ -855,7 +860,6 @@ fn a_change_of_the_whole_value() {
         "p.look();",
         "show(p);",
         "log(p.look());",
-        "log(p.frobnicate());",
         "log(p.to_string());",
         "p.size -= 1;",
         "p.from = 5;",
@@ -969,26 +973,29 @@ fn a_method_that_can_change_it() {
             "if data.is_empty() { p.skip()? } else { p.decode(data)? }",
         ),
         (1, "match data { [] => {} _ => p.decode(data)? }"),
-        // It looks as if they only look at it.
-        (0, "let name = p.title();"),
-        (0, "let name = p.title()?;"),
-        (0, "log(p.title().unwrap());"),
-        (0, "if p.is_old() { return Err(E); }"),
-        (0, "if let Some(name) = p.title() { log(name); }"),
-        (0, "match p.title() { Some(name) => log(name), None => {} }"),
-        (0, "match p.kind() { Kind::Old => return Err(E), _ => {} }"),
-        (0, "if p.title().is_some() { return Err(E); }"),
-        (0, "if let Some(_) = p.title() { return Err(E); }"),
+        // It looks as if they only look at it, but nobody knows.
+        (1, "let name = p.title();"),
+        (1, "let name = p.title()?;"),
+        (1, "log(p.title().unwrap());"),
+        (1, "if let Some(name) = p.title() { log(name); }"),
+        (1, "match p.title() { Some(name) => log(name), None => {} }"),
+        (1, "match p.kind() { Kind::Old => return Err(E), _ => {} }"),
+        (1, "if p.title().is_some() { return Err(E); }"),
+        (1, "if let Some(_) = p.title() { return Err(E); }"),
         (
-            0,
+            1,
             "let name = p.title()?; if name.is_empty() { return Err(E); }",
         ),
-        (0, "let name = p.title()?; debug!(\"{name}\");"),
+        (1, "let name = p.title()?; debug!(\"{name}\");"),
         (
-            0,
+            1,
             "let name = if data.is_empty() { p.title() } else { p.name() }; log(name);",
         ),
-        (0, "log(p.title().map(|name| name.len()));"),
+        (1, "log(p.title().map(|name| name.len()));"),
+        // The name says it.
+        (0, "if p.is_old() { return Err(E); }"),
+        (0, "let name = p.to_string();"),
+        (0, "log(p.names.len());"),
     ];
     let rows = [
         ("let mut p: lib::Page = r.read()?;", ""),
@@ -1023,8 +1030,12 @@ fn a_method_that_can_change_it() {
             );
         }
     }
-    // The call is the last thing in a function, and what that gives says if it is a value.
-    for (count, result) in [(1, "Result<(), E>"), (0, "Result<String, E>")] {
+    // Without a `mut`, it cannot change.
+    let same = "fn f(r: R) -> Result<(), E> { let p: lib::Page = r.read()?; if p.size > MAX { return Err(E); }
+         let name = p.title()?; load(p.size); Ok(()) }";
+    finds(0, same);
+    // The call is the last thing in a function.
+    for (count, result) in [(1, "Result<(), E>"), (1, "Result<String, E>")] {
         let code = format!(
             "fn next(p: &mut lib::Page) -> {result} {{ p.part() }}
              fn f(p: &mut lib::Page, r: R) -> Result<(), E> {{ p.size = r.read()?;
@@ -1399,6 +1410,11 @@ fn a_maximum_says_where_it_comes_from() {
             "g(n.min(u32::MAX));",
             "n.min(u32::MAX): n.min(u32::MAX) by n u32::MAX, constant, huge",
         ),
+        // One of them that is not huge is enough.
+        (
+            "g(u32::MAX.min(MAX));",
+            "u32::MAX.min(MAX): u32::MAX.min(MAX) by u32::MAX MAX, constant",
+        ),
         // This one is about how long the data is, and `n` is not larger than all of it.
         (
             "g(&data[..n]); g(n);",
@@ -1706,6 +1722,62 @@ fn a_constant_with_several_values() {
         .collect();
     let all = numbers("it(SIZE + SIZE)", &many);
     assert_eq!((all[0], all.len()), (None, 20));
+}
+
+/// A function without inputs is like a constant, and an input of a private function is what its
+/// calls give.
+#[test]
+fn a_number_from_a_function() {
+    let part = "fn part(n: usize) { it(n) }";
+    for (code, others, expected) in [
+        ("it(size())", "fn size() -> usize { 512 }", vec![Some(512)]),
+        (
+            "it(size() * 2)",
+            "fn size() -> usize { if is_old() { 1 } else { 2 } }",
+            vec![Some(2), Some(4)],
+        ),
+        (
+            "it(size())",
+            "fn size() -> usize { if odd() { return 7; } 512 }",
+            vec![None],
+        ),
+        // The macro can have a `return` in it.
+        (
+            "it(size())",
+            "fn size() -> usize { check!(); 512 }",
+            vec![None],
+        ),
+        // In a long chain, we only look at a few.
+        (
+            "it(a())",
+            "fn a() -> u8 { b() } fn b() -> u8 { c() } fn c() -> u8 { 5 }",
+            vec![Some(5)],
+        ),
+        (
+            "it(a())",
+            "fn a() -> u8 { b() } fn b() -> u8 { c() } fn c() -> u8 { d() } fn d() -> u8 { 5 }",
+            vec![None],
+        ),
+        ("it(size())", "async fn size() -> usize { 512 }", vec![None]),
+        ("it(size())", "fn size() -> usize { read(512) }", vec![None]),
+        ("it(size())", "fn size() -> usize { size() }", vec![None]),
+        (
+            "it(size(3))",
+            "fn size(n: usize) -> usize { 512 }",
+            vec![None],
+        ),
+        ("part(8); part(16)", part, vec![Some(8), Some(16)]),
+        ("part(8); part(x)", part, vec![None, Some(8)]),
+        (
+            "part(8)",
+            "fn part(mut n: usize) { n += x; it(n) }",
+            vec![None],
+        ),
+        ("part(8)", "pub fn part(n: usize) { it(n) }", vec![None]),
+        ("part(8); run(part)", part, vec![None]),
+    ] {
+        assert_eq!(numbers(code, others), expected, "{code} {others}");
+    }
 }
 
 /// Nobody can send that, so it is a maximum. Its size has nothing to do with a constant that has

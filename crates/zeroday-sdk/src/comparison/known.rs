@@ -9,12 +9,13 @@ use std::sync::OnceLock;
 
 use zeroday_ast::{Answer, Kind, NodeId, Order, Passed};
 
-use super::changed::{self, ChangedBy, ChangesIn, Harm, Since, Smaller, Step, Variable, steps_to};
+use super::changed::{ChangedBy, ChangedIn, Since, Smaller, Step, steps_to};
 use super::places::Places;
 use super::questions::asked_by;
 use super::ranges::in_loop;
 use super::value::{Value, copies, starts_of};
 use super::{Asked, Comparison, Side, Sign, without_borrow};
+use crate::maximums::Changes;
 use crate::{Code, Condition};
 
 /// Of thousands of comparisons before some code, only the last ones count. Otherwise the time would
@@ -30,13 +31,8 @@ pub(crate) struct Compared {
     /// What these values start with.
     variables: HashSet<String>,
     others: HashSet<NodeId>,
-    /// See [`ChangedBy::plain`].
-    plain: HashSet<Variable>,
-    changes: OnceLock<ChangesIn>,
+    changed: OnceLock<ChangedIn>,
     places: OnceLock<Places>,
-    harm: Harm,
-    /// The changes that surely make a number smaller.
-    smaller: OnceLock<HashSet<NodeId>>,
 }
 
 /// A comparison with one value on the left.
@@ -141,10 +137,6 @@ impl Compared {
                     Side::LengthOf(list) => (list, true),
                     Side::Number(_) => continue,
                 };
-                let is_operator = matches!(asked.code.kind(), Kind::Binary { .. });
-                if is_operator && matches!(left.kind(), Kind::Path { .. }) {
-                    self.plain.insert(changed::variable(left));
-                }
                 let number = self.all.len();
                 self.all.push(entry);
                 for (count, copy) in copies(left).enumerate() {
@@ -165,8 +157,9 @@ impl Compared {
     }
 
     /// Everything that the function changes.
-    pub fn changes(&self, function: Code) -> &ChangesIn {
-        self.changes.get_or_init(|| changed::find(function))
+    pub fn changed(&self, function: Code) -> &ChangedIn {
+        self.changed
+            .get_or_init(|| ChangedIn::of(function, &Changes::default()))
     }
 
     /// The fields and stores of the function.
@@ -184,14 +177,15 @@ impl Compared {
         if !is_compared && copies(code).all(|copy| in_loop(copy).is_empty()) {
             return Vec::new();
         }
-        let smaller = self.smaller.get_or_init(|| self.smaller_in(function));
-        self.known(code, function, Some(smaller))
+        let smaller = &self.changed(function).smaller;
+        smaller.get_or_init(|| self.smaller_in(function));
+        self.known(code, function, false)
     }
 
     /// The changes that surely make a number smaller. For a `count -= 1`, something has to say that
     /// it is not zero.
     fn smaller_in(&self, function: Code) -> HashSet<NodeId> {
-        let all = self.changes(function).values().flatten();
+        let all = self.changed(function).all();
         let all = all.filter(|change| change.is_smaller());
         let is_sure = |at: &NodeId| match Smaller::of(function.at(*at)) {
             Smaller::Always => true,
@@ -199,7 +193,7 @@ impl Compared {
             Smaller::IfNotLess(number, by) => {
                 let least = by.number();
                 let by = Value::of(by);
-                let mut known = self.known(number, function, None).into_iter();
+                let mut known = self.known(number, function, true).into_iter();
                 known.any(|one| {
                     let is_other = || one.other.is_some_and(|other| Value::of(other) == by);
                     let is_more = matches!(one.sign, Sign::AtLeast | Sign::More | Sign::Equal);
@@ -212,19 +206,17 @@ impl Compared {
         all.map(|change| change.at).filter(is_sure).collect()
     }
 
-    /// `smaller` is `None` if each change counts, also one that makes a number smaller.
+    /// See [`ChangedBy::counts_all`].
     fn known<'a>(
         &self,
         code: Code<'a>,
         function: Code<'a>,
-        smaller: Option<&HashSet<NodeId>>,
+        counts_all: bool,
     ) -> Vec<Comparison<'a>> {
         let changed = ChangedBy {
             function,
-            changes: self.changes(function),
-            harm: &self.harm,
-            smaller,
-            plain: &self.plain,
+            changed: self.changed(function),
+            counts_all,
         };
         let steps = steps_to(code);
         let own = Value::of(code);
@@ -247,9 +239,10 @@ impl Compared {
                 if is_exact(is_itself) && is_so(entry, &own, &changed, &steps) {
                     numbers.insert(number);
                 }
-                // If not even a `<` is still so, that goes for all comparisons before this one too.
-                let least = entry.since_for(&own, Sign::Less);
-                if entry.is_direct && !changed.is_same(&least, &steps) {
+                // If not even a `<` or a `>` is still so, that goes for all comparisons before this
+                // one too.
+                let is_same = |sign| changed.is_same(&entry.since_for(&own, sign), &steps);
+                if entry.is_direct && ![Sign::Less, Sign::More].into_iter().any(is_same) {
                     break;
                 }
             }

@@ -6,6 +6,7 @@
 //! [`Names`] says what each name in a file refers to, and a [`Project`] connects
 //! all files.
 
+mod arc_swap;
 mod calls;
 mod circles;
 mod condition;
@@ -17,6 +18,7 @@ mod ends;
 mod exports;
 mod for_others;
 mod format;
+mod futures;
 mod hidden;
 mod holds;
 mod imported;
@@ -58,14 +60,17 @@ mod uses;
 mod value_ends;
 mod ways_out;
 
+pub use arc_swap::is_swap;
 pub use calls::{
-    Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, is_text_or_list,
+    Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, also_has_those_of,
+    is_text_or_list,
 };
 pub use circles::{Circles, Use};
 pub use condition::{Ask, BuildCondition, Choice, ConditionId};
 pub use docs::is_docs;
 pub use ends::{ExitKind, ends, fits_end, macro_name};
 pub use format::{FormatPart, holes, shown_by_text};
+pub use futures::{Listed, Waits, listed, waits};
 pub use hidden::Hidden;
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};
@@ -80,7 +85,7 @@ pub use order::{After, Answer, Before, Known, Order};
 pub use passed::{Passed, Values};
 pub use project::{File, FileId, Place, Project};
 pub use same::{Gives, gives, is_of_other_enum};
-pub use std_methods::{can_change_by_name, only_looks_at};
+pub use std_methods::{can_change_by_name, only_looks_at, takes_a_number};
 pub use std_types::only_says_that_it_stopped;
 pub(crate) use together::together;
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};

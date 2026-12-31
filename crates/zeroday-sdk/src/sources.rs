@@ -31,8 +31,8 @@ pub struct Sources<'a> {
     helpers: Mutex<HashMap<(String, Wanted), SharedHelpers>>,
     /// What each function compares.
     compared: Mutex<HashMap<Place, SharedCompared>>,
-    /// Whether each function looks at something that others can change, such as a lock.
-    shared: Mutex<HashMap<Place, Arc<OnceLock<bool>>>>,
+    /// The answers to questions that take a while, since many ask for the same code.
+    answers: Mutex<HashMap<(Place, Question), SharedAnswer>>,
     /// The endpoints of web servers, found the first time somebody asks.
     endpoints: OnceLock<Vec<Endpoint>>,
     /// The numbers that have a maximum or minimum, found the first time somebody asks.
@@ -46,11 +46,25 @@ pub(crate) struct Defined {
     pub types: Vec<NodeId>,
 }
 
+/// A question about some code with a yes or no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Question {
+    /// Whether a function looks at something that others can change, such as a lock.
+    LooksAtShared,
+    /// Whether some code can be something else each time without a change that we see.
+    IsAnotherEachTime,
+    /// Whether a method can give something else each time.
+    GivesAnother,
+    /// Whether a function can stop with a `panic!`.
+    CanPanic,
+}
+
 /// Every thread that asks gets the same ones.
 type SharedLeads = Arc<OnceLock<Leads>>;
 type SharedDoers = Arc<OnceLock<Doers>>;
 type SharedHelpers = Arc<OnceLock<Helpers>>;
 pub(crate) type SharedCompared = Arc<OnceLock<Compared>>;
+type SharedAnswer = Arc<OnceLock<bool>>;
 
 /// What is known for a name or a function. Others can look up another one while `find` works.
 fn find_once<K: Eq + Hash, T>(
@@ -85,7 +99,7 @@ impl<'a> Sources<'a> {
             always: Mutex::default(),
             helpers: Mutex::default(),
             compared: Mutex::default(),
-            shared: Mutex::default(),
+            answers: Mutex::default(),
             endpoints: OnceLock::new(),
             known_numbers: OnceLock::new(),
         }
@@ -148,10 +162,14 @@ impl<'a> Sources<'a> {
         find_once(&self.compared, function, find)
     }
 
-    /// Whether a function looks at something that others can change. `find` works it out the first
-    /// time.
-    pub(crate) fn looks_at_shared(&self, function: Place, find: impl FnOnce() -> bool) -> bool {
-        find_once(&self.shared, function, find).get() == Some(&true)
+    /// The answer to a question about some code. `find` works it out the first time.
+    pub(crate) fn answer(
+        &self,
+        code: Place,
+        question: Question,
+        find: impl FnOnce() -> bool,
+    ) -> bool {
+        find_once(&self.answers, (code, question), find).get() == Some(&true)
     }
 
     /// The functions and types in a file. Rules can ask this for one function after another.

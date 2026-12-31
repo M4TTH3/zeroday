@@ -316,7 +316,7 @@ fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
 
 /// Everything that can come out of the body of a function.
 fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
-    let mut found = tree.last_values(body);
+    let mut found = tree.branch_values(body);
     found.retain(|&node| {
         !matches!(
             tree.kind(node),

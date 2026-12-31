@@ -629,6 +629,34 @@ fn a_rule_can_follow_data_through_the_state_of_a_server() {
     finds(taint, &codes.each_ref().map(|code| (1, &**code)));
 }
 
+/// The text of a page comes out of an answer, and a worker or a handler gets it later.
+#[test]
+fn a_rule_can_follow_an_answer_through_a_field() {
+    let taint = |_: &ProjectCx| {
+        let taint = Taint::new().source(call("reqwest::get"));
+        taint.sink(call("run").arg(0)).through_fields()
+    };
+    let load = "use std::sync::Arc; use axum::{Extension, extract::State}; use tokio::sync::mpsc::Receiver;
+        pub struct Page { text: String, address: String }
+        async fn load(address: String) -> reqwest::Result<Page> {
+            let answer = reqwest::get(&address).await?.error_for_status()?;
+            Ok(Page { text: answer.text().await?, address })
+        }";
+    let codes = [
+        "pub fn f(page: &Page) { run(&page.FIELD) }",
+        "async fn work(mut pages: Receiver<Page>) { while let Some(page) = pages.recv().await { run(&page.FIELD) } }",
+        "async fn show(page: State<Arc<Page>>) { run(&page.0.FIELD) }",
+        "async fn show(Extension(page): Extension<Arc<Page>>) { run(&page.FIELD) }",
+        "async fn show(page: actix_web::web::Data<Page>) { run(&page.get_ref().FIELD) }",
+        "async fn show(page: &rocket::State<Page>) { run(&page.inner().FIELD) }",
+        "enum Job { Save(Page), Stop } fn work(job: Job) { if let Job::Save(page) = job { run(&page.FIELD) } }",
+    ];
+    for (count, field) in [(1, "text"), (0, "address")] {
+        let codes = codes.map(|code| format!("{load} {}", code.replace("FIELD", field)));
+        finds(taint, &codes.each_ref().map(|code| (count, &**code)));
+    }
+}
+
 /// The number of a row is out of a file, and other functions get the page in many ways.
 #[test]
 fn a_rule_can_follow_data_through_a_field_of_an_item() {

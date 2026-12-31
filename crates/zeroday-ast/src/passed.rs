@@ -47,6 +47,22 @@ impl Order {
         Passed(marks)
     }
 
+    /// Whether every way to `later` goes through `first`, or nothing ever gets there. Both have to be
+    /// in this function. This is [`Order::is_always_after`] for only one piece of code, and takes a few
+    /// steps.
+    pub fn is_always_behind(&self, tree: &Tree, later: NodeId, first: NodeId) -> bool {
+        let dominators = self.dominators();
+        let behind = self.points_of(first).iter();
+        let behind = behind.filter_map(|&(_, point)| dominators.behind(point));
+        let behind: Vec<(u32, u32)> = behind.collect();
+        let is_behind = |&(_, point): &(NodeId, u32)| match dominators.behind(point) {
+            Some((number, _)) => behind.iter().any(|one| one.0 < number && number < one.1),
+            None => true,
+        };
+        let later = self.piece(tree, later);
+        !behind.is_empty() && later.is_some_and(|(_, points)| points.iter().all(is_behind))
+    }
+
     /// Finds out where a value can be another one than before, if these pieces of code change it.
     /// That is after each of them, and where such a way meets others.
     pub fn values(&self, tree: &Tree, changes: impl IntoIterator<Item = NodeId>) -> Values {
@@ -115,15 +131,18 @@ impl Values {
     /// Whether the value is surely still the same at `later` as it was at `first`. Every way to
     /// `later` has to go through `first`.
     pub fn is_same(&self, order: &Order, tree: &Tree, first: NodeId, later: NodeId) -> bool {
-        let from = |node| {
-            let (_, points) = order.piece(tree, node)?;
-            // A condition has a point for each answer. Some of them are never reached.
-            let points = points.iter();
-            let mut from = points.filter_map(|&(_, point)| self.0.last_at(order, point));
-            let first = from.next()?;
-            from.all(|other| other == first).then_some(first)
-        };
-        let [first, later] = [first, later].map(from);
+        let [first, later] = [first, later].map(|node| self.version(order, tree, node));
         first.is_some() && first == later
+    }
+
+    /// Which value it is in some code. Two places with the same answer have the same value.
+    /// `None` if it can be another one in a part of the code.
+    pub fn version(&self, order: &Order, tree: &Tree, node: NodeId) -> Option<usize> {
+        let (_, points) = order.piece(tree, node)?;
+        // A condition has a point for each answer. Some of them are never reached.
+        let points = points.iter();
+        let mut from = points.filter_map(|&(_, point)| self.0.last_at(order, point));
+        let first = from.next()?;
+        from.all(|other| other == first).then_some(first)
     }
 }

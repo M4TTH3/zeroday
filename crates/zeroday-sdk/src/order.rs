@@ -631,7 +631,7 @@ impl<'a> Condition<'a> {
     }
 
     /// An answer to a question that is in the same file as `code`.
-    fn new(code: Code<'a>, answer: Answer) -> Self {
+    pub(crate) fn new(code: Code<'a>, answer: Answer) -> Self {
         let code = code.at(answer.question);
         let around = |code: Code<'a>| code.parent().map(|parent| (parent, parent.kind()));
         let about = match *code.kind() {
@@ -657,8 +657,8 @@ impl<'a> Condition<'a> {
 
     /// The code that this is really about, and what it has to be. That is the value of a
     /// variable, or the `x` of `match x { true => .. }`.
-    fn value(self) -> Option<(Code<'a>, bool)> {
-        match self.code.text() {
+    pub(crate) fn value(self) -> Option<(Code<'a>, bool)> {
+        match self.code.pattern().text() {
             "true" if self.about != self.code => Some((self.about, self.is)),
             "false" if self.about != self.code => Some((self.about, !self.is)),
             _ => self.code.only_value().map(|value| (value, self.is)),

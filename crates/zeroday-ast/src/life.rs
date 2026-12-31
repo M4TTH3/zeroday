@@ -1005,7 +1005,10 @@ pub(crate) fn is_case(tree: &Tree, callee: NodeId) -> bool {
 
 /// The same as [`keeps_input`] for a macro.
 fn macro_keeps_it(name: &str) -> bool {
-    matches!(name, "dbg" | "join" | "pin" | "try_join" | "vec")
+    matches!(
+        name,
+        "dbg" | "join" | "pin" | "smallvec" | "try_join" | "vec"
+    )
 }
 
 /// Whether a closure or an `async` block is written with `move`.

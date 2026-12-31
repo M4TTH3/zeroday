@@ -97,11 +97,12 @@ pub(crate) fn is_select(project: &Project, place: Place) -> bool {
 }
 
 impl Project {
-    /// The same as [`Tree::last_values`](crate::Tree::last_values), and for a `select!` the value of each branch.
+    /// The same as [`Tree::branch_values`](crate::Tree::branch_values), and for a `select!` the value
+    /// of each branch.
     pub fn last_values(&self, code: Place) -> Vec<NodeId> {
         let tree = &self.file(code.file).tree;
         let mut found = Vec::new();
-        let mut todo = tree.last_values(code.node);
+        let mut todo = tree.branch_values(code.node);
         todo.reverse();
         while let Some(node) = todo.pop() {
             let Kind::Macro { args, .. } = tree.kind(node) else {
@@ -118,7 +119,7 @@ impl Project {
                     Kind::If { then, .. } => then,
                     _ => branch,
                 };
-                todo.extend(tree.last_values(value).into_iter().rev());
+                todo.extend(tree.branch_values(value).into_iter().rev());
             }
         }
         found

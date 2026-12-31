@@ -4,7 +4,7 @@ use super::far::End;
 use super::larger::larger_values;
 use super::names::Name;
 use super::smaller::smaller_values;
-use super::values::parts_of_length;
+use super::values::{is_signed, parts_of_length};
 use crate::Code;
 
 /// So that strange code does not take forever.
@@ -17,9 +17,11 @@ pub(super) struct Known<'a> {
     pub end: End,
     /// Whether nothing else decides how large it can be. See [`Value::is_sure`].
     pub is_sure: bool,
+    /// Whether it can be less than zero, as far as this check knows. Only a maximum says so.
+    pub is_signed: bool,
     /// Where the number was read, if that was before the check. In
     /// `let all = count * 4; if all > MAX { return; }`, that is the end of the `count`.
-    pub since: Option<usize>,
+    pub since: Option<Code<'a>>,
     /// See [`Limited::parts_of_length`](super::helpers::Limited::parts_of_length).
     pub parts_of_length: usize,
 }
@@ -52,7 +54,8 @@ pub(super) fn known_names<'a>(code: Code<'a>, end: End) -> Vec<Known<'a>> {
                 name: Name::of(value.code),
                 end: value.end,
                 is_sure: is_sure && value.is_sure,
-                since: is_before.then(|| value.code.range().end),
+                is_signed: value.end.is_most() && is_signed(value.code),
+                since: is_before.then_some(value.code),
                 parts_of_length: parts_of_length(value.code),
             };
             let is_sure = known.is_sure;

@@ -33,7 +33,7 @@ fn known(body: &str) -> String {
         fn at<T>(x: T) {{}} fn fill(n: &mut u32) {{ *n = 3; }}
         struct Own {{ list: Vec<u8> }}
         impl Own {{ fn len(&self) -> usize {{ self.list.len() }} }}
-        fn f(mut n: u32, m: u32, i: usize, s: i32, x: f64, list: &mut Vec<u32>, mut page: Page, y: bool, own: &mut Own) {{ {body} }}"
+        fn f(mut n: u32, m: u32, i: usize, mut s: i32, t: i32, x: f64, list: &mut Vec<u32>, mut buffer: BytesMut, mut text: String, mut page: Page, y: bool, own: &mut Own) {{ {body} }}"
     );
     support::messages(&[("src/lib.rs", &code)], rule).remove(0)
 }
@@ -127,6 +127,8 @@ fn there_are_many_ways_to_compare() {
         ("while n < MAX { go(); } at(n);", ">= MAX"),
         ("(n > 0).then(|| at(n));", "> 0"),
         ("let small = n < MAX; if small { at(n); }", "< MAX"),
+        ("if let true = n < MAX { at(n); }", "< MAX"),
+        ("if let false = n < MAX { at(n); }", ">= MAX"),
     ]);
 }
 
@@ -142,6 +144,8 @@ fn patterns_also_compare() {
         ("match n { 1..=5 => at(n), _ => {} }", ">= 1, <= 5"),
         ("match n { 1 | 5..=7 => at(n), _ => {} }", ">= 1, <= 7"),
         ("match n { 1 | MAX => at(n), _ => {} }", ">= 1, <= MAX"),
+        ("match n { 5 | 1 | 7..=8 => at(n), _ => {} }", ">= 1, <= 8"),
+        ("match n { 5 | 1 | 7..=8 => {} _ => at(n) }", "!= 5, != 1"),
         ("match n { few @ 1..=5 => at(few), _ => {} }", ">= 1, <= 5"),
         ("match n { 0..=5 => {} _ => at(n) }", "> 5"),
         ("match n { 1..=5 => {} _ => at(n) }", ""),
@@ -176,6 +180,7 @@ fn a_loop_says_how_far_it_goes() {
         ("let all = 0..n; for i in all { at(i); }", ">= 0, < n"),
         ("(0..n).for_each(|i| at(i));", ">= 0, < n"),
         ("(0..n).into_par_iter().filter(|&i| at(i));", ">= 0, < n"),
+        ("(0..n).filter(|&i| i > 3 && at(i));", ">= 0, < n, > 3"),
         ("(0..n).fold(0, |sum, i| at(sum));", ""),
         ("(0..n).map(|i| i + 1).for_each(|i| at(i));", ""),
         // This is a method of the project.
@@ -210,7 +215,31 @@ fn a_change_ends_it() {
         ("if m < n { n = 0; at(m); }", ""),
         ("if i < list.len() { list.pop(); at(i); }", ""),
         ("if i < list.len() { list[0] = 1; at(i); }", "< list.len()"),
-        ("if i < list.len() { list.push(1); at(i); }", ""),
+        ("if i < list.len() { list.push(1); at(i); }", "< list.len()"),
+        ("if i == list.len() { list.push(1); at(i); }", ""),
+        (
+            "if list.len() < 4 { return; } list.push(1); at(list.len());",
+            ">= 4",
+        ),
+        (
+            "if list.len() < 4 { return; } let end = list.split_off(2); at(list.len());",
+            "",
+        ),
+        (
+            "if buffer.len() < 4 { return; } let size = buffer.get_u32(); at(buffer.len());",
+            "",
+        ),
+        (
+            "if text.len() > 4 { return; } write!(text, \"{n}\"); at(text.len());",
+            "",
+        ),
+        (
+            "if text.len() > 4 { return; } write!(out, \"{text}\"); at(text.len());",
+            "<= 4",
+        ),
+        // `s` can be less than zero.
+        ("if s > 4 { return; } s -= t; at(s);", ""),
+        ("if s > 4 { return; } s -= 2; at(s);", "<= 4"),
         // In a loop, the change can come from the last round.
         ("if n > 0 { loop { at(n); n -= 1; } }", ""),
         ("while n > 0 { at(n); n -= 1; }", "> 0"),

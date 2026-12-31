@@ -566,6 +566,12 @@ fn headers_that_a_function_fills_in() {
          async fn page(r: http::Request<Body>) { let r = r.map(|_| ()); check(&r); }",
         "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
          async fn page(r: axum::extract::Request) { check(&r.map(|_| ())); }",
+        "async fn page(r: hyper::Request<Body>) { let r = r.map(|_| ()); sqlx::query(r.headers()); }",
+        "async fn page(r: warp::http::Request<Body>) { let r = r.map(|_| ()); sqlx::query(r.headers()); }",
+        "impl Greeter for App { async fn hello(&self, r: tonic::Request<Hello>) {
+             let r = r.map(|_| ()); sqlx::query(r.metadata()); } }",
+        "f { let r: http::Response<Body> = lib::answer(p.name);
+            let r = r.map(|_| ()); sqlx::query(r.headers()); }",
         "fn check(r: &http::Request<()>) { sqlx::query(r.headers()); }
          impl Service<http::Request<Body>> for S {
              fn call(&mut self, r: http::Request<Body>) -> F { check(&r.map(drop)) } }",

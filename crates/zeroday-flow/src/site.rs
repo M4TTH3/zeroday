@@ -320,7 +320,8 @@ impl<'a> Matcher<'a> {
 
     /// Whether a function or closure input holds untrusted data.
     pub fn is_source(&self, project: &Project, param: Place) -> bool {
-        self.untrusted(project, param).is_some()
+        self.untrusted_by_itself(project, param).is_some()
+            || self.filled.is_in(project, &self.fields, param)
     }
 
     /// Which part of a function or closure input is untrusted.
@@ -1178,7 +1179,8 @@ impl<'a> Sites<'a> {
         if callees.clone().next().is_some() && callees.all(is_known) && !call.is_unclear {
             outputs.clear();
         }
-        // A guess must not make anything safe, and your trait can add an `is_numeric` to `str`.
+        // A guess must not make anything safe, and your trait can add an `is_numeric` to `str`. Here
+        // it does not matter for which type that is, as so few have a method like this.
         let can_be_own = self.is_own(node)
             || !self.own_functions(node).is_empty()
             || library::is_a_kind_of_letter(name) && self.project.calls().is_added(name);
@@ -1245,6 +1247,13 @@ impl<'a> Sites<'a> {
         let tree = &self.file().tree;
         let receiver = match tree.kind(node) {
             Kind::MethodCall { receiver, .. } => Some(*receiver),
+            Kind::Call { callee, .. } => {
+                let names = self.file().names.globals(*callee);
+                if names.iter().any(|name| library::makes_one_with(name)) {
+                    return Vec::new();
+                }
+                None
+            }
             _ => None,
         };
         let is_asked = |&(_, value): &(usize, &Value)| {
@@ -1254,11 +1263,15 @@ impl<'a> Sites<'a> {
             let Some(ty) = self.type_of(code) else {
                 return false;
             };
-            let is_receiver = receiver == Some(code) && !self.is_built(node);
+            let is_receiver = receiver == Some(code)
+                && !self.is_built(node)
+                && !library::gives_one_like_it(&ty, self.name(node));
             let is_lent = matches!(tree.kind(code), Kind::Borrow { .. })
                 || ty.is_borrowed() == Some(true)
                 || is_receiver;
-            is_lent && library::only_answers(&ty)
+            // Your own `Client` can be a person.
+            let is_own = || ty.with_target().any(|ty| self.project.is_own(&ty.name));
+            is_lent && library::does_a_job(&ty) && !is_own()
         };
         let all = call.args.iter().enumerate().filter(is_asked);
         all.map(|(number, _)| number).collect()
@@ -1540,10 +1553,8 @@ impl<'a> Sites<'a> {
 
     /// Whether a value is known to be a `Result` or an `Option`.
     fn is_a_result(&self, value: NodeId) -> bool {
-        self.type_of(value).is_some_and(|ty| {
-            let last = ty.name.rsplit("::").next();
-            matches!(last, Some("Option" | "Result")) && !self.project.is_own(&ty.name)
-        })
+        self.type_of(value)
+            .is_some_and(|ty| library::is_a_result(&ty.name) && !self.project.is_own(&ty.name))
     }
 
     /// The arguments that stay as they are, unless one of your own functions says that it
@@ -1976,7 +1987,7 @@ impl<'a> Sites<'a> {
     }
 
     /// Whether a function or macro is one of the project's, by its full name.
-    fn is_own(&self, node: NodeId) -> bool {
+    pub fn is_own(&self, node: NodeId) -> bool {
         let names = self.project.full_names(self.place(node));
         names.iter().any(|name| self.project.is_own(name))
             || self
@@ -2128,7 +2139,7 @@ impl<'a> Sites<'a> {
         does("")?;
         let ty = self.type_of(*receiver)?;
         let mut types = ty.with_target();
-        let map = types.find(|ty| library::is_a_map(&ty.name))?;
+        let map = types.find(|ty| library::is_a_map(&ty.name) && !self.project.is_own(&ty.name))?;
         let does = does(&map.name)?;
         let has_the_key = matches!(does, InMap::Values | InMap::Entry)
             && library::also_gives_the_key(&map.name)

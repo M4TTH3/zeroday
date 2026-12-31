@@ -64,13 +64,13 @@ pub fn all_values(project: &Project, code: Place) -> Vec<NodeId> {
         | Kind::Async { body } => body,
         _ => return Vec::new(),
     };
-    let mut found = tree.last_values(body);
+    let mut found = tree.branch_values(body);
     let mut nodes = tree.inside(body);
     let mut has_own_macro = false;
     for id in nodes.by_ref().take(MAX_CODE) {
         match *tree.kind(id) {
             Kind::Return { value: Some(value) } if Order::root_of(tree, id) == Some(code.node) => {
-                found.extend(tree.last_values(value));
+                found.extend(tree.branch_values(value));
             }
             Kind::Macro { .. } => {
                 let name = tree.kind(tree.name_node(id)).name();

@@ -1,5 +1,7 @@
 //! Which values fit to a pattern.
 
+use zeroday_ast::NodeId;
+
 use super::case::{Case, Inside};
 use crate::{Code, Kind, Literal};
 
@@ -196,4 +198,27 @@ fn is_case(path: Code) -> bool {
     let is_variant = |code: Code| matches!(code.kind(), Kind::Variant { .. });
     name.starts_with(char::is_uppercase) && name.contains(char::is_lowercase)
         || path.definitions().into_iter().any(is_variant)
+}
+
+impl<'a> Code<'a> {
+    /// The part of the pattern `(a, b)` that gets one item. `item` has its number and how many there
+    /// are. `None` if a `..` stands for it, and for a variable that gets all of them.
+    pub(crate) fn part_for(self, (number, count): (usize, usize)) -> Option<Code<'a>> {
+        let Kind::Pattern { path: None, parts } = self.kind() else {
+            return None;
+        };
+        // `_` fits to each of them.
+        if parts.is_empty() {
+            return Some(self);
+        }
+        let is_rest = |&part: &NodeId| self.at(part).text() == "..";
+        let number = match parts.iter().position(is_rest) {
+            Some(rest) if number >= rest => {
+                let from_end = count - number;
+                parts.len().checked_sub(from_end).filter(|&at| at > rest)?
+            }
+            _ => number,
+        };
+        parts.get(number).map(|&part| self.at(part))
+    }
 }
