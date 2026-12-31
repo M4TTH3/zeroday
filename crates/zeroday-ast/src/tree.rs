@@ -299,11 +299,22 @@ impl Tree {
     /// Whether there is a `&` or `&mut` right in front of a type or a pattern. They are not in
     /// the tree.
     pub fn is_behind_reference(&self, node: NodeId) -> bool {
-        // `&'a User`
-        let before = self.before(node);
-        let is_in_name = |letter: char| letter.is_alphanumeric() || letter == '_';
-        let lifetime = before.trim_end_matches(is_in_name).strip_suffix('\'');
-        lifetime.unwrap_or(before).trim_end().ends_with('&')
+        self.references_before(node) > 0
+    }
+
+    /// How many of these there are, so 2 for the `str` in `&&'a str`.
+    pub(crate) fn references_before(&self, node: NodeId) -> usize {
+        let before_reference = |text: &str| {
+            let before = without_mut(text);
+            let is_in_name = |letter: char| letter.is_alphanumeric() || letter == '_';
+            // `&'a User`
+            let lifetime = before.trim_end_matches(is_in_name).strip_suffix('\'');
+            let before = lifetime.unwrap_or(before).trim_end();
+            before.strip_suffix('&').map(str::len)
+        };
+        let start = self.node(node).span.start as usize;
+        let ends = std::iter::successors(Some(start), |&end| before_reference(&self.text[..end]));
+        ends.skip(1).count()
     }
 
     /// Whether a variable in a pattern is only a reference, as in `Some(ref name)`.
@@ -313,8 +324,7 @@ impl Tree {
 
     /// The text up to a node, without a `mut` right in front of it.
     fn before(&self, node: NodeId) -> &str {
-        let before = self.text[..self.node(node).span.start as usize].trim_end();
-        before.strip_suffix("mut").unwrap_or(before).trim_end()
+        without_mut(&self.text[..self.node(node).span.start as usize])
     }
 
     /// Whether the name of a node is `self`.
@@ -656,4 +666,10 @@ impl TreeBuilder {
             unread: self.unread,
         }
     }
+}
+
+/// A text without a `mut` at its end.
+fn without_mut(text: &str) -> &str {
+    let text = text.trim_end();
+    text.strip_suffix("mut").unwrap_or(text).trim_end()
 }

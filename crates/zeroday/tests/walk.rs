@@ -298,6 +298,11 @@ fn a_walk_through_an_into_fits_the_call_that_it_comes_from() {
             "fn f(id: impl Into<Id>) { make(id); } fn g(x: Key) { f(x); }",
             "make(id) > id.into() > end(1)",
         ),
+        // A `Key` and a `&Key` do not go to the same one.
+        (
+            "impl From<&Key> for Id { fn from(x: &Key) -> Id { end(4) } } fn f(x: &Key) { make(x); }",
+            "make(x) > id.into() > end(4)",
+        ),
         // Nobody knows what these give.
         (
             "fn f(x: Id) { make(x); make(library::load()); }",
@@ -775,6 +780,18 @@ fn a_walk_up_through_an_into_fits_the_call_that_it_comes_from() {
         [
             "make(key) > id.into() > end(1)",
             "pass(own) > make(x) > id.into() > end(1)"
+        ]
+    );
+    // Each input has callers of its own, also if a function has two of them.
+    let code = "struct Id; struct Key; impl From<Key> for Id { fn from(x: Key) -> Id { end(1) } }
+        fn make(id: impl Into<Id>, other: impl Into<Id>) { let id: Id = id.into(); let other: Id = other.into(); }
+        pub fn a(key: Key, id: Id) { make(key, id); } pub fn b(key: Key, id: Id) { make(id, key); }
+        pub fn c(id: Id) { make(id, id); }";
+    assert_eq!(
+        up(code),
+        [
+            "make(id, key) > other.into() > end(1)",
+            "make(key, id) > id.into() > end(1)"
         ]
     );
 }

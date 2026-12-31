@@ -367,6 +367,215 @@ fn chains_and_signs_are_values_too() {
     }
 }
 
+/// Two of these can be made alike, and one of them can change before the other.
+#[test]
+fn a_static_can_have_something_that_changes() {
+    let (yes, unknown) = ("Some(true)", "None");
+    let values = [
+        ("AtomicU8", "AtomicU8::new(0)"),
+        ("Mutex<u8>", "Mutex::new(0)"),
+        ("LazyLock<Set>", "LazyLock::new(lib::set)"),
+        ("[AtomicU8; 1]", "[AtomicU8::new(0)]"),
+        ("Hits", "Hits { all: AtomicU8::new(0) }"),
+        ("Option<AtomicU8>", "Some(AtomicU8::new(0))"),
+        ("lib::Set", "lib::NONE.add(1)"),
+        ("lib::Set", "lib::ONE | lib::TWO"),
+    ];
+    let starts = [
+        "static",
+        "pub static",
+        "pub(crate) static",
+        "pub(super) static",
+        "pub(self) static",
+        "pub(in crate::inner) static",
+        "pub /* static */ (crate) /* const */ static",
+        "#[used] pub(crate) static",
+        "/// A const.\n pub(crate) static",
+    ];
+    let items = "struct Hits { all: AtomicU8 }";
+    for (ty, value) in values {
+        for start in starts {
+            let of = |start: &str| {
+                format!("{items} {start} A: {ty} = {value}; {start} B: {ty} = {value};")
+            };
+            let code = of(start);
+            assert_eq!(is_same(&code, "A", "B"), unknown, "{code}");
+            // A constant is made again each time, so nothing can change it.
+            let code = of(&start.replace("static", "const"));
+            assert_eq!(is_same(&code, "A", "B"), yes, "{code}");
+        }
+        let code = format!(
+            "{items} macro_rules! make {{ ($name:ident) => {{
+                pub(crate) static $name: {ty} = {value};
+            }} }}
+            make!(A); make!(B);"
+        );
+        assert_eq!(is_same(&code, "A", "B"), unknown, "{code}");
+    }
+    // Nothing can change in these.
+    let items = "pub(crate) static A: [u8; 2] = [1, 2]; pub(crate) static B: [u8; 2] = [1, 2];";
+    assert_eq!(is_same(items, "A", "B"), yes);
+}
+
+/// The signs are the same, but not what comes out.
+#[test]
+fn a_sum_depends_on_the_types() {
+    let (yes, no, unknown) = ("Some(true)", "Some(false)", "None");
+    for (ty, value, other_ty, other, expected) in [
+        ("u8", "7 / 2", "f32", "7.0 / 2.0", unknown),
+        ("u8", "7 / 2", "u32", "7 / 2", yes),
+        ("u8", "7 / 2", "u32", "3", yes),
+        ("u8", "7 / 2", "u32", "4", no),
+        ("bool", "7 / 2 > X", "bool", "7.0 / 2.0 > X", unknown),
+        ("bool", "7. / 2. > X", "bool", "7.0 / 2.0 > X", yes),
+        ("f32", "1.0 / 3.0", "f64", "1.0 / 3.0", unknown),
+        ("f64", "1.0 / 3.0", "f64", "1.0 / 3.0", yes),
+        ("f32", "F / 3.0", "f64", "D / 3.0", unknown),
+        ("bool", "F / 3.0 > 0.3", "bool", "D / 3.0 > 0.3", unknown),
+        ("bool", "F / 3.0 > 0.3", "bool", "F / 3.0 > 0.3", yes),
+        (
+            "[f32; 1]",
+            "[1.0 / 3.0]",
+            "[f64; 1]",
+            "[1.0 / 3.0]",
+            unknown,
+        ),
+        // In an `i32`, this is below zero.
+        ("i32", "1 << 31", "u32", "1 << 31", unknown),
+        ("i32", "1 << 31", "u32", "2147483648", unknown),
+        ("i32", "1 << 31", "i32", "1 << 31", yes),
+        ("i32", "1 << 31", "i32", "-2147483648", unknown),
+        ("u32", "1 << 31", "u64", "1 << 31", yes),
+        ("u32", "1 << 31", "u64", "2147483648", yes),
+        ("i32", "1 << 30", "u32", "1 << 30", yes),
+        ("i32", "1 << 30", "u32", "1 << 29", no),
+        ("i32", "-(1 << 30)", "i64", "-(1 << 30)", yes),
+        ("i8", "1 << 7", "u8", "1 << 7", unknown),
+        ("Flags", "1 << 31", "u32", "1 << 31", unknown),
+        ("u8", "255 << 1", "u8", "254", unknown),
+        ("u8", "255 << 1", "u16", "255 << 1", unknown),
+        ("i64", "SIGN as i64", "i64", "TOP as i64", unknown),
+        ("i64", "SIGN as i64", "i64", "2147483648", unknown),
+        (
+            "i64",
+            "(1_i32 << 31) as i64",
+            "i64",
+            "(1_u32 << 31) as i64",
+            unknown,
+        ),
+        ("[i32; 1]", "[1 << 31]", "[u32; 1]", "[1 << 31]", unknown),
+        ("[i32; 1]", "[1 << 3]", "[u32; 1]", "[1 << 3]", yes),
+        (
+            "Option<i32>",
+            "Some(1 << 31)",
+            "Option<u32>",
+            "Some(1 << 31)",
+            unknown,
+        ),
+        (
+            "Option<i32>",
+            "Some(1 << 31)",
+            "Option<i32>",
+            "Some(1 << 31)",
+            yes,
+        ),
+        (
+            "Option<i32>",
+            "Some(1 << 31)",
+            "Option<i32>",
+            "Some(1 << 30)",
+            no,
+        ),
+        (
+            "Option<i32>",
+            "Some(-(1 << 30))",
+            "Option<i64>",
+            "Some(-(1 << 30))",
+            unknown,
+        ),
+        ("[u16; 1]", "[300]", "[u32; 1]", "[300]", yes),
+        // One of the two has lost a bit more on the way.
+        ("f64", "0.1_f32 as f64", "f64", "0.1_f64 as f64", unknown),
+        ("f64", "0.1_f32 as f64", "f64", "0.1 as f64", unknown),
+        ("f64", "0.1_f32 as f64", "f64", "0.1_f32 as f64", yes),
+        ("f64", "-0.1_f32 as f64", "f64", "-0.1_f64 as f64", unknown),
+        ("f64", "F as f64", "f64", "D as f64", unknown),
+        ("f64", "F as f64", "f64", "F as f64", yes),
+        ("f64", "lib::of(F)", "f64", "lib::of(D)", unknown),
+        ("f64", "lib::of(7)", "f64", "lib::of(7.0)", unknown),
+        (
+            "f64",
+            "lib::of((7, 1))",
+            "f64",
+            "lib::of((7.0, 1))",
+            unknown,
+        ),
+        ("f64", "lib::of([1_u8])", "f64", "lib::of([1_u16])", unknown),
+        ("f64", "lib::of([1_u8])", "f64", "lib::of([1_u8])", yes),
+        (
+            "u64",
+            "300_u16 as u8 as u64",
+            "u64",
+            "300_u32 as u8 as u64",
+            unknown,
+        ),
+        // For a plain number they make no difference.
+        ("f32", "0.1", "f64", "0.1", yes),
+        ("u8", "1", "u16", "1", yes),
+        ("u32", "lib::X + 1", "u32", "lib::X + 1", yes),
+        ("u32", "lib::X + 1", "u32", "lib::X + 2", unknown),
+    ] {
+        let items = format!(
+            "type Flags = i32; const F: f32 = 0.1; const D: f64 = 0.1;
+             const SIGN: i32 = 1 << 31; const TOP: u32 = 1 << 31;
+             const A: {ty} = {value}; pub(crate) const B: {other_ty} = {other};"
+        );
+        let text = format!("{value} for {ty}, and {other} for {other_ty}");
+        assert_eq!(is_same(&items, "A", "B"), expected, "{text}");
+    }
+    // Nobody knows the type of the second one.
+    let items = "const SIGN: i32 = 1 << 31;";
+    assert_eq!(is_same(items, "SIGN", "1 << 31"), unknown);
+    // The same without a constant.
+    for (a, b, expected) in [
+        ("1 << 20", "1_048_576", yes),
+        ("1_i32 << 31", "1_u32 << 31", unknown),
+        ("1_i32 << 30", "1_u32 << 30", yes),
+        ("0.1_f32 as f64", "0.1_f64 as f64", unknown),
+    ] {
+        assert_eq!(is_same("", a, b), expected, "{a} and {b}");
+    }
+}
+
+/// `T` and `Self` are not the same type everywhere.
+#[test]
+fn a_type_belongs_to_the_code_around_it() {
+    let code = "trait Shape { const SIDES: usize; } struct Table<T>(T); struct Other<T>(T);
+        impl<T> Table<T> { const SIZE: usize = size_of::<T>(); }
+        fn first<T>() { it(Table::<T>::SIZE); it(Table::<T>::SIZE); }
+        fn second<T>() { it(Table::<T>::SIZE); }
+        impl<T> Other<T> { fn third() { it(Table::<T>::SIZE); } }
+        impl Table<u8> { fn bytes() { it(Self::SIZE); it(Self::SIZE); } }
+        impl Table<u64> { fn longs() { it(Self::SIZE); } }
+        fn sides<T: Shape>() { it(T::SIDES); it(T::SIDES); }
+        fn more_sides<T: Shape>() { it(T::SIDES); }";
+    let rule = |cx: FileCx, out: &mut Findings| {
+        let all = cx.calls("it");
+        for (at, one) in all.iter().enumerate() {
+            for (other_at, other) in all.iter().enumerate().skip(at + 1) {
+                let is_same = one.args()[0].is_same_value(other.args()[0]);
+                assert_eq!(is_same, other.args()[0].is_same_value(one.args()[0]));
+                if is_same.is_some() {
+                    out.report(*one, format!("{at} and {other_at}: {is_same:?}"));
+                }
+            }
+        }
+    };
+    let found = messages(&[("src/lib.rs", code)], rule);
+    let expected = ["0 and 1", "4 and 5", "7 and 8"].map(|pair| format!("{pair}: Some(true)"));
+    assert_eq!(found, expected);
+}
+
 /// Written by somebody who wants us to be slow.
 #[test]
 fn large_types_are_no_problem() {

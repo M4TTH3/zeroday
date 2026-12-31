@@ -407,6 +407,43 @@ fn a_shared_field_can_be_deep_inside() {
     none_are_found(&[&with(all, "id"), &with(all, "a.id"), &with(all, "a.b.id")]);
 }
 
+/// What comes out of an `ArcSwap` has a type, so nobody has to guess which `unpack` this is.
+#[test]
+fn an_arc_swap_gives_away_what_is_in_it() {
+    let with = |before: &str, given: &str| {
+        format!(
+            "use arc_swap::ArcSwap; struct App {{ dir: S, id: S }} struct Web {{ apps: ArcSwap<Vec<App>> }}
+             impl App {{ fn unpack(&self, from: &str, n: u8) {{ sqlx::query(&self.dir); }} }}
+             f {{ let web: Web = load(); {before}
+                 for app in web.apps.load().as_ref() {{ app.unpack({given}, 1); }} }}"
+        )
+    };
+    let fill = |dir: &str, id: &str| {
+        format!("web.apps.store(Arc::new(vec![App {{ dir: {dir}, id: {id} }}]));")
+    };
+    all_are_found(&[&with(&fill("p.name", "x()"), "x()")]);
+    none_are_found(&[&with("", "&p.name"), &with(&fill("x()", "p.name"), "x()")]);
+    // The same for one that can be empty.
+    let maybe = |shown: &str| {
+        format!(
+            "use arc_swap::ArcSwapOption; struct App {{ dir: S, id: S }} struct Web {{ app: ArcSwapOption<App> }}
+             f {{ let web: Web = load(); web.app.store(Some(Arc::new(App {{ dir: p.name, id: x() }})));
+                 if let Some(app) = web.app.load_full() {{ sqlx::query(&app.{shown}); }} }}"
+        )
+    };
+    all_are_found(&[&maybe("dir")]);
+    none_are_found(&[&maybe("id")]);
+    let new = |shown: &str| {
+        format!(
+            "use arc_swap::ArcSwap; struct App {{ dir: S, id: S }}
+             f {{ let app = ArcSwap::from_pointee(App {{ dir: p.name, id: x() }});
+                 sqlx::query(&app.load().{shown}); }}"
+        )
+    };
+    all_are_found(&[&new("dir")]);
+    none_are_found(&[&new("id")]);
+}
+
 /// Such a field changes in a method with a `&self` too.
 #[test]
 fn a_method_can_fill_a_field_that_needs_no_mut() {

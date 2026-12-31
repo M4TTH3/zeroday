@@ -1,6 +1,6 @@
 //! Which imports are only in some builds, such as `#[cfg(windows)] use win::open;`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::calls::MAX_COMPARED;
 use crate::condition::NOTHING_KNOWN;
@@ -22,8 +22,6 @@ type ByName = HashMap<Option<String>, Vec<Import>>;
 pub(crate) struct Imported {
     /// All imports of each module that has one with a `#[cfg]`, by the full name of the module.
     modules: HashMap<String, ByName>,
-    /// Every name that an import gives to something, such as the `b` in `use a as b;`.
-    given: HashSet<String>,
 }
 
 impl Imported {
@@ -43,14 +41,12 @@ impl Imported {
         if all.is_empty() {
             return Imported::default();
         }
-        let mut given = HashSet::new();
         // A module can be one file for Windows and another one for Linux, so look at all.
         for (index, file) in files.iter().enumerate() {
             for node in imports(file) {
                 let Kind::Import { path, alias, star } = file.tree.kind(node) else {
                     continue;
                 };
-                given.extend(alias.map(|name| file.tree.text(name).to_owned()));
                 let name = alias.or(path.last().copied()).filter(|_| !star);
                 for module in modules_at(file, node) {
                     let Some(by_name) = all.get_mut(module) else {
@@ -68,10 +64,7 @@ impl Imported {
                 }
             }
         }
-        Imported {
-            modules: all,
-            given,
-        }
+        Imported { modules: all }
     }
 }
 
@@ -143,11 +136,10 @@ impl Project {
             };
             let is_own = |from: &String| self.is_own(from) || self.is_root(from);
             let last_of = |name: &str| name.rsplit("::").next().map(str::to_owned);
-            // `use a::g` never leads to an `f`, or something would have to call it `g`.
+            // `use a::g` never leads to an `f`. If `a` has a `use b::f as g`, this has the name `f`.
             let can_be = |from: &String| {
                 let last = last_of(from);
                 names.iter().any(|name| last_of(name) == last)
-                    || last.is_some_and(|last| self.imported.given.contains(&last))
             };
             let mut leads = false;
             let is_elsewhere = fitting.all(|(import, by_name)| {

@@ -9,7 +9,9 @@ fn goes_to(code: &str) -> Vec<String> {
     let project = Project::new(files, Vec::new());
     let (id, file) = project.files().next().unwrap();
     let tree = &file.tree;
-    assert!(tree.unread().is_empty(), "{code}");
+    // This one has its own language.
+    let is_other = code.contains("rsx!");
+    assert_eq!(tree.unread().is_empty(), !is_other, "{code}");
     let is_function = |&node: &_| matches!(tree.kind(node), Kind::Function { .. });
     let last = tree.nodes().filter(is_function);
     let last = last.max_by_key(|&node| tree.node(node).span.start).unwrap();
@@ -487,9 +489,13 @@ fn a_derived_default_goes_to_the_one_of_each_field() {
 fn into_of_an_input_goes_to_what_the_callers_give() {
     let own = "struct Id; struct Key; struct S; impl From<Key> for Id { fn from(key: Key) -> Self { Id } }
         impl From<&str> for Id { fn from(text: &str) -> Self { Id } } impl TryFrom<Key> for S { type Error = Id; fn try_from(key: Key) -> Result<S, Id> { todo!() } }
-        impl TryFrom<u8> for S { type Error = Id; fn try_from(key: u8) -> Result<S, Id> { todo!() } } trait Make { fn make(id: impl Into<Id>); }";
+        impl TryFrom<u8> for S { type Error = Id; fn try_from(key: u8) -> Result<S, Id> { todo!() } } trait Make { fn make(id: impl Into<Id>); } trait Named {}";
     let make = "fn make(id: impl Into<Id>) { let id: Id = id.into(); }";
     let both = &["one of from 1", "one of from 2"][..];
+    let method = "impl S { fn make(&self, id: impl Into<Id>) { let id: Id = id.into(); } }";
+    let others: String = (0..100)
+        .map(|n| format!("struct T{n}; impl T{n} {{ fn make(&self, id: u8) {{}} }} "))
+        .collect();
     for (callers, make, expected) in [
         ("fn a(id: Id) { make(id) }", make, &[][..]),
         ("fn a(key: Key) { make(key) }", make, &["sure from 1"]),
@@ -508,6 +514,38 @@ fn into_of_an_input_goes_to_what_the_callers_give() {
             "fn a(key: Key) { make(1, key) }",
             "fn make(n: u8, id: impl TryInto<S>) { let id: S = id.try_into().unwrap(); }",
             &["sure try_from 2"],
+        ),
+        // The order of the traits does not matter.
+        (
+            "fn a(key: Key) { make(key) }",
+            "fn make(id: impl Clone + Into<Id>) { let id: Id = id.into(); }",
+            &["sure from 1"],
+        ),
+        (
+            "fn a(id: impl Clone + Into<Id>) { let other = id; make(other) }",
+            make,
+            both,
+        ),
+        (
+            "fn a(id: impl Named + Into<Id>) { let other = id; make(other) }",
+            make,
+            both,
+        ),
+        // One `*` of a `&&str` is a `&str`.
+        (
+            "const NAMES: &[&str] = &[\"a\"]; fn a() { for name in NAMES { make(*name) } }",
+            make,
+            &["sure from 2"],
+        ),
+        (
+            "fn a(names: HashMap<u8, &str>) { make(names.get(&1).copied().unwrap()) }",
+            make,
+            &["sure from 2"],
+        ),
+        (
+            "fn a(name: &String) { make(&**name) }",
+            make,
+            &["sure from 2"],
         ),
         // Nobody writes down what `id` is after it.
         (
@@ -537,6 +575,12 @@ fn into_of_an_input_goes_to_what_the_callers_give() {
             &["one of from 1"],
         ),
         ("fn a(key: Key) { make(key); make(\"a\") }", make, both),
+        // The name of the type is the same, but not the `from`.
+        (
+            "impl From<&Key> for Id { fn from(key: &Key) -> Self { Id } } fn a(key: Key) { make(&key); make(key) }",
+            make,
+            &["one of from 1", "one of from 4"],
+        ),
         // Somebody passes it on, also in a circle.
         (
             "fn a(key: Key) { b(key) } fn b(id: impl Into<Id>) { make(id) }",
@@ -555,6 +599,12 @@ fn into_of_an_input_goes_to_what_the_callers_give() {
         ),
         // Nobody can say what comes in.
         ("", make, both),
+        // It has the trait, but it is no `&dyn Named`.
+        (
+            "impl From<&dyn Named> for Id { fn from(name: &dyn Named) -> Self { Id } }",
+            "fn make(id: impl Named + Into<Id>) { let id: Id = id.into(); }",
+            &["one of from 1", "one of from 2", "one of from 4"],
+        ),
         ("fn a() { make(lib::load()) }", make, both),
         (
             "fn a(keys: Vec<Key>) { keys.into_iter().map(make) }",
@@ -578,10 +628,84 @@ fn into_of_an_input_goes_to_what_the_callers_give() {
             "impl Make for S { fn make(id: impl Into<Id>) { let id: Id = id.into(); } }",
             both,
         ),
+        (
+            "fn a<L: Load>(id: Id) { L::make(id) }",
+            "trait Load { fn make(id: impl Into<Id>) { let id: Id = id.into(); } }",
+            both,
+        ),
+        // These call it too, in code that is only text for us.
+        (
+            "fn a(id: Id) { make(id); rsx! { div { onclick: move |_| make(id), \"a\" } } }",
+            make,
+            both,
+        ),
+        (
+            "fn a(id: Id) { make(id) } struct Args { #[arg(value_parser = make)] id: Id }",
+            make,
+            both,
+        ),
+        // Too many for one look, or for a list of all with this name.
+        (&"fn a(id: Id) { make(id) } ".repeat(201), make, both),
+        (
+            &format!("{others} fn a(s: S, id: Id) {{ s.make(id); load().make(id) }}"),
+            method,
+            both,
+        ),
+        ("fn a(s: S, id: Id) { s.make(id) }", method, &[]),
     ] {
         let code = format!("{own}\n{callers}\n{make}");
         assert_eq!(goes_to(&code), expected, "{callers} {make}");
     }
+}
+
+/// Only the first few that a call can go to are kept. The one that a caller means has to be there.
+#[test]
+fn an_into_with_many_types_goes_to_the_one_of_the_caller() {
+    let own: String = (1..=40)
+        .map(|n| {
+            format!("struct K{n}; impl From<K{n}> for Id {{ fn from(k: K{n}) -> Id {{ Id }} }}\n")
+        })
+        .collect();
+    let own = own + "struct Id; impl From<String> for Id { fn from(k: String) -> Id { Id } }\n";
+    let make = "fn make(id: impl Into<Id>) { let id: Id = id.into(); }";
+    for (callers, expected) in [
+        ("fn a(k: K1) { make(k) }", &["sure from 1"][..]),
+        ("fn a(k: K40) { make(k) }", &["sure from 40"]),
+        ("fn a(k: String) { make(k) }", &["sure from 41"]),
+        ("fn a(k: Id) { make(k) }", &[]),
+        (
+            "fn a(k: K30, s: String) { make(k); make(s) }",
+            &["one of from 30", "one of from 41"],
+        ),
+    ] {
+        assert_eq!(goes_to(&format!("{own}{callers} {make}")), expected);
+    }
+    // Others can call it with any type.
+    let code = format!("{own}fn a(k: K30, s: String) {{ make(k); make(s) }} pub {make}");
+    let found = goes_to(&code);
+    assert_eq!(found.len(), 16);
+    for wanted in ["one of from 30", "one of from 41"] {
+        assert!(found.contains(&wanted.to_owned()), "{found:?}");
+    }
+}
+
+#[test]
+fn an_into_of_a_tuple_goes_to_the_one_with_as_many_parts() {
+    let own = "struct Id; impl From<()> for Id { fn from(x: ()) -> Id { Id } }
+        impl From<(u8, u8)> for Id { fn from(x: (u8, u8)) -> Id { Id } }
+        impl From<(u8, u8, u8)> for Id { fn from(x: (u8, u8, u8)) -> Id { Id } }";
+    check(
+        own,
+        &[
+            ("fn f() { let y: Id = ().into(); }", &["sure from 1"]),
+            // Nobody wrote down which numbers these are.
+            ("fn f() { let y: Id = (1, 2).into(); }", &["one of from 2"]),
+            (
+                "fn f(a: u8) { let y: Id = (a, a, a).into(); }",
+                &["sure from 3"],
+            ),
+        ],
+    );
 }
 
 /// Nobody writes `.await` for these.
@@ -598,6 +722,14 @@ fn a_runtime_polls_what_it_gets() {
             ),
             (
                 "async fn f() { Task(1).in_current_span().boxed().await }",
+                &["sure poll 1"],
+            ),
+            (
+                "async fn f() { let task = Task(1).instrument(span()); task.await }",
+                &["sure poll 1"],
+            ),
+            (
+                "async fn f(task: Task) { let mut task = task.fuse(); futures::select! { x = task => {} } }",
                 &["sure poll 1"],
             ),
             // It is a method like others here.

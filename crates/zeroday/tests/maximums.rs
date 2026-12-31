@@ -458,13 +458,95 @@ fn a_number_that_can_be_too_large_for_its_type() {
             "let n: i32 = r.read(); let n = n as u64; if n + 4 > MAX { return; }",
             1,
         ),
+        (
+            "let n: u32 = r.read(); let n = n as i32 as u64; if n + 4 > MAX { return; }",
+            1,
+        ),
+        // It has as many bits as before.
+        (
+            "let n: u32 = r.read(); let n = n as u32; if n * 4 > 100 { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); let all = n as usize; let n = all as u64; if n * 4 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let n = usize::try_from(n)?; if n * 4 > 100 { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let n = usize::try_from(n).unwrap(); if n * 4 > 100 { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let n: u64 = n.into(); if n * 4 > MAX { return; }",
+            0,
+        ),
+        // Not all `from` give the same number.
+        (
+            "let n: u32 = r.read(); let n = scale::from(n); if n + 4 > MAX { return; }",
+            1,
+        ),
+        // 64 bits are not enough for these.
+        (
+            "let n: u32 = r.read(); let n = n as u64; if n << 32 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let n = n as u64; if n << 40 > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); let other: u32 = r.read(); if (n as u64) << other > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); if n as u64 * 4294967296 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); if n as u64 * 4294967297 > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); if n as u64 * 65536 * 65537 > MAX { return; }",
+            1,
+        ),
+        // `other` can be so large that the sum starts again at zero.
+        (
+            "let n: u32 = r.read(); let other: u64 = r.read(); if n as u64 + other > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); let n = n as u64; let other: u64 = r.read(); if n + other > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); let other: u64 = r.read(); if n as u64 + 4 + other > MAX { return; }",
+            1,
+        ),
+        (
+            "let n: u32 = r.read(); let other: u32 = r.read(); if n as u64 + other as u64 * 4 > MAX { return; }",
+            0,
+        ),
+        (
+            "let n: u32 = r.read(); let other: u64 = r.read(); if (n as u64).max(other + 4) > MAX { return; }",
+            0,
+        ),
         // Nobody wrote the type down.
         ("let n = r.read(); if n * 4 > MAX { return; }", 0),
     ] {
-        finds(count, &format!("fn f(r: R) {{ {check} load(n as u64); }}"));
+        let own = "mod scale { pub fn from(n: u32) -> u64 { n as u64 * 4294967296 } }";
+        finds(
+            count,
+            &format!("fn f(r: R) {{ {check} load(n as u64); }} {own}"),
+        );
     }
     let names = "fn f(r: R) { let names: Vec<u8> = r.read(); if names.len() + 4 > 100 { return; } load(names.len()); }";
     finds(0, names);
+    let both = "fn f(r: R) { let n: u32 = r.read(); let names: Vec<u8> = r.read(); if n as usize + names.len() > 100 { return; } load(n as u64); }";
+    finds(0, both);
 }
 
 /// `n >> 32 == 0` is true for everything below 4 GB. More than 1 GB is no maximum.
@@ -1461,6 +1543,34 @@ fn the_number_in_some_code() {
     ] {
         let own = "mod own { pub fn min(a: u64, b: u64) -> u64 { read() } }";
         assert_eq!(number(code, own), None, "{code}");
+    }
+}
+
+/// The bits that have no room are lost, or make it a number below zero.
+#[test]
+fn a_shift_needs_room() {
+    let others = "const SIGN: i32 = 1 << 31; pub(crate) const TOP: u32 = 1 << 31;
+        type Flags = i32; const MIXED: Flags = 1 << 31 | 1; const LOW: i32 = (1 << 31) >> 31;";
+    for (code, expected) in [
+        ("it(TOP)", Some(1 << 31)),
+        ("it(TOP as u64 + 1)", Some((1 << 31) + 1)),
+        ("it(1_u8 << 7)", Some(128)),
+        ("it(1_i32 << 30)", Some(1 << 30)),
+        ("let y: u64 = 1 << 40; it(y)", Some(1 << 40)),
+        ("let y: i8 = 5 >> ((1 << 8) >> 8); it(y)", Some(2)),
+        // The type of the comparison says nothing about the number.
+        ("let y: bool = it(1 << 31) > 5; y", Some(1 << 31)),
+        ("it(SIGN)", None),
+        ("it(SIGN as i64)", None),
+        ("it(MIXED)", None),
+        ("it(LOW)", None),
+        ("it(1_i8 << 7)", None),
+        ("it(255_u8 << 1)", None),
+        ("it((1_i32 << 31) as u64)", None),
+        ("let y: i32 = 1 << 31; it(y)", None),
+        ("let y: i32 = 3 & (1 << 31); it(y)", None),
+    ] {
+        assert_eq!(number(code, others), expected, "{code}");
     }
 }
 

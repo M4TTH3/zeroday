@@ -74,18 +74,55 @@ pub(super) fn can_overflow(value: Code, is_wider: bool) -> bool {
 /// Whether it is the `i` of `let i = n as usize`, where `n` has a type with at most 32 bits. Then
 /// `i * 4` still fits. A number with a sign can be less than zero, and gets very large.
 fn was_smaller(value: Code) -> bool {
+    /// Nobody gives one number more names than this.
+    const MAX_STEPS: usize = 4;
+
     let is_wide = |ty: Type| matches!(&*ty.name, "u64" | "u128" | "usize");
-    let from = value.always_made_from().filter(|_| is_value(value));
-    let from = from.filter(|from| from.type_of().is_some_and(is_wide));
-    from.is_some_and(|from| {
-        let inner = match *from.kind() {
-            Kind::Call { ref args, .. } if args.len() == 1 && from.name() == "from" => {
-                from.at(args[0])
-            }
-            _ => from.without_casts(),
+    let mut value = value;
+    for _ in 0..MAX_STEPS {
+        let from = made_from(value).filter(|_| value.type_of().is_some_and(is_wide));
+        let Some(inner) = from.and_then(in_another_type) else {
+            return false;
         };
-        inner != from && has_one_of(inner, &["u8", "u16", "u32"])
-    })
+        if has_one_of(inner, &["u8", "u16", "u32"]) {
+            return true;
+        }
+        value = inner;
+    }
+    false
+}
+
+/// The `n` in `n as u64`, `u64::from(n)` and `u64::try_from(n)`.
+fn in_another_type(code: Code<'_>) -> Option<Code<'_>> {
+    match *code.kind() {
+        Kind::Cast { value, .. } => Some(code.at(value)),
+        Kind::Call { ref args, .. } => {
+            let is_it = matches!(code.name(), "from" | "try_from");
+            let [arg] = args[..] else { return None };
+            (is_it && code.sure_targets().is_empty()).then(|| code.at(arg))
+        }
+        Kind::MethodCall { receiver, .. } => {
+            matches!(code.name(), "into" | "try_into").then(|| code.at(receiver))
+        }
+        _ => None,
+    }
+}
+
+/// Where a value is from, without the `?` or `unwrap` after it.
+fn made_from(value: Code<'_>) -> Option<Code<'_>> {
+    let mut from = match is_value(value) {
+        true => value.always_made_from()?,
+        false => value,
+    };
+    loop {
+        from = match *from.kind() {
+            Kind::OrReturn { value } | Kind::Await { value } => from.at(value),
+            Kind::MethodCall { receiver, .. } if gives(from.name()) == Some(Gives::Inside) => {
+                from.at(receiver)
+            }
+            _ => return Some(from),
+        };
+    }
 }
 
 /// Whether it is something like `names.len()`. Nobody has so much data that this gets too large.
@@ -110,16 +147,10 @@ pub(super) fn parts_of_length(value: Code) -> usize {
 
 /// Whether we know that a value has one of these types.
 fn has_one_of(value: Code, types: &[&str]) -> bool {
-    let mut from = match is_value(value) {
-        true => value.always_made_from(),
-        // `r.read_i32()?`
-        false => Some(value),
-    };
-    while let Some(Kind::OrReturn { value } | Kind::Await { value }) = from.map(Code::kind) {
-        from = from.map(|from| from.at(*value));
-    }
+    // `r.read_i32()?`
     let reads_one = |from: Code| from.name().split('_').any(|word| types.contains(&word));
-    from.is_some_and(reads_one) || value.type_of().is_some_and(|ty| types.contains(&&*ty.name))
+    made_from(value).is_some_and(reads_one)
+        || value.type_of().is_some_and(|ty| types.contains(&&*ty.name))
 }
 
 /// Whether it is something like `count.max(0)`, `count.clamp(1, MAX)` or `count & 0xff`.

@@ -121,7 +121,22 @@ pub fn is_pointer(ty: &Type) -> bool {
 
 fn is_guard(ty: &Type) -> bool {
     // The `Ref<K, V>` of a `DashMap` is another one.
-    ty.is_one_of(GUARDS) && ty.args.len() < 2
+    ty.is_one_of(GUARDS) && ty.args.len() < 2 || ty.name == SWAP_GUARD
+}
+
+/// What an `ArcSwap` lends out. It stands for the `Arc` in there.
+const SWAP_GUARD: &str = "arc_swap::Guard";
+
+/// What a type of the library `arc_swap` holds, such as an `Arc<Store>` for an `ArcSwap<Store>`.
+fn in_a_swap(ty: &Type) -> Option<Type> {
+    let first = || ty.args.first().cloned();
+    let arc = || first().map(|ty| Type::new("std::sync::Arc", vec![ty]));
+    match () {
+        () if ty.is_one_of(&["ArcSwap"]) => arc(),
+        () if ty.is_one_of(&["ArcSwapOption"]) => arc().map(option),
+        () if ty.is_one_of(&["ArcSwapAny"]) => first(),
+        () => None,
+    }
 }
 
 /// Whether this is what `x.lock()` gives if nobody says where the type of `x` comes from. The
@@ -190,6 +205,21 @@ pub fn is_usual(last: &str, is_alone: bool) -> bool {
 /// Whether the `new` of a type gets the value that is in it later, as `Arc::new(store)` does.
 pub fn holds_its_input(ty: &Type) -> bool {
     ty.is_one_of(&["Arc", "Box", "Pin", "Rc"]) || ty.is_one_of(LOCKS) || is_wrapper(ty)
+}
+
+/// Whether a type is the `ArcSwap` of `arc_swap`.
+pub fn is_swap(owner: &str) -> bool {
+    Type::plain(owner).is_one_of(&["ArcSwap"])
+}
+
+/// What `ArcSwap::from_pointee(store)` or `ArcSwap::new(arc)` gives, if this is what it gets.
+pub fn made_swap(owner: &str, function: &str, given: Type) -> Option<Type> {
+    let held = match function {
+        "from_pointee" => given,
+        "from" | "new" if given.is_one_of(&["Arc"]) => given.args.into_iter().next()?,
+        _ => return None,
+    };
+    Some(Type::new(owner, vec![held]))
 }
 
 /// Whether this is a trait that everybody can use to make a value, as with `Default::default()`.
@@ -536,6 +566,12 @@ pub fn of_any(method: &str) -> Option<Type> {
     }
 }
 
+/// Whether all that we know of a value is what somebody can turn it into, as for an
+/// `impl Into<Id>`. That can be each type that `Id` has a `From` for.
+pub fn is_turned(ty: &Type) -> bool {
+    ty.is_one_of(&["Into", "TryInto"])
+}
+
 /// The type of what a `for` gets out of a value.
 pub fn item_of(ty: &Type) -> Option<Type> {
     let first = || ty.args.first().cloned();
@@ -696,6 +732,14 @@ pub fn at_index(ty: &Type, is_range: bool) -> Option<Type> {
     }
 }
 
+/// What `owner.clone()` gives. Nobody can clone a `str`, so of a `&str` it is one more `&str`.
+fn cloned(owner: Type) -> Type {
+    match owner.name.as_str() {
+        "str" | "std::ffi::CStr" | "std::ffi::OsStr" | "std::path::Path" => owner,
+        _ => owner.pointed(),
+    }
+}
+
 /// What a method of a standard type gives. `is_range` is set for `list.get(1..2)`.
 pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     let is_same = BUILDERS
@@ -706,7 +750,7 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         let owner = owner.clone();
         return Some(match owner.name.starts_with("clap::") {
             true => owner.owned(),
-            false => owner.lent(),
+            false => owner.owned().lent(),
         });
     }
     let first = || owner.args.first().cloned();
@@ -714,10 +758,10 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     if matches!(method, "cloned" | "copied")
         && let [item] = &owner.args[..]
     {
-        return Some(Type::new(&owner.name, vec![item.clone().owned()]));
+        return Some(Type::new(&owner.name, vec![item.clone().pointed()]));
     }
     if method == "clone" && !is_guard(owner) {
-        return Some(owner.clone().owned());
+        return Some(cloned(owner.clone()));
     }
     if owner.is_one_of(MAYBE) {
         return of_maybe(owner, method);
@@ -729,6 +773,10 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
             _ => None,
         };
     }
+    // A guard has no `as_ref`, so there it is the one of what is in it.
+    if owner.is_one_of(&["Arc", "Box", "Rc"]) && matches!(method, "as_mut" | "as_ref") {
+        return first_lent();
+    }
     if is_unclear_guard(owner) && opens(method) {
         return opened(owner);
     }
@@ -736,15 +784,13 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         return of_lock(owner, method);
     }
     if owner.is_one_of(&["OnceCell", "OnceLock"]) {
-        return match method {
-            "get_or_init" => first_lent(),
-            "get" => first_lent().map(option),
-            "get_or_try_init" => first_lent().map(can_fail),
-            _ => None,
-        };
+        return of_once(first_lent()?, method);
+    }
+    if let Some(held) = in_a_swap(owner) {
+        return of_swap(held, method);
     }
     if owner.name == FUTURE {
-        return matches!(method, "boxed" | "boxed_local" | "fuse").then(|| owner.clone());
+        return (gives(method) == Some(Gives::Around)).then(|| owner.clone());
     }
     if is_wrapper(owner) {
         return (method == "into_inner").then(first).flatten();
@@ -778,7 +824,7 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     }
     if owner.name == "std::path::Path" {
         return match method {
-            "strip_prefix" => Some(can_fail(owner.clone().lent())),
+            "strip_prefix" => Some(can_fail(owner.clone().owned().lent())),
             "to_owned" | "to_path_buf" => Some(Type::plain("std::path::PathBuf")),
             _ => None,
         };
@@ -838,6 +884,25 @@ fn of_collection(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
         "insert" | "remove" if owner.is_one_of(&["BTreeSet", "HashSet"]) => {
             Some(Type::plain("bool"))
         }
+        _ => None,
+    }
+}
+
+/// What a method of a `OnceLock` gives, if this is what it lends out.
+fn of_once(lent: Type, method: &str) -> Option<Type> {
+    match method {
+        "get_or_init" => Some(lent),
+        "get" => Some(option(lent)),
+        "get_or_try_init" => Some(can_fail(lent)),
+        _ => None,
+    }
+}
+
+/// What a method of an `ArcSwap` gives, see [`in_a_swap`].
+fn of_swap(held: Type, method: &str) -> Option<Type> {
+    match method {
+        "load" => Some(Type::new(SWAP_GUARD, vec![held])),
+        "into_inner" | "load_full" | "swap" => Some(held),
         _ => None,
     }
 }
@@ -1037,7 +1102,7 @@ fn of_any_value(owner: &Type, method: &str) -> Option<Type> {
         "as_f64" | "as_float" => Type::plain("f64"),
         "as_i64" | "as_integer" => Type::plain("i64"),
         "as_u64" => Type::plain("u64"),
-        "get" | "get_mut" | "pointer" => owner.clone().lent(),
+        "get" | "get_mut" | "pointer" => owner.clone().owned().lent(),
         _ => return None,
     };
     Some(option(given))
@@ -1045,10 +1110,10 @@ fn of_any_value(owner: &Type, method: &str) -> Option<Type> {
 
 /// What the `Deref` of a type gives. If we do not know that, it is still the same type, because
 /// that finds the methods it has through its `Deref`.
-fn deref_of(ty: Type) -> Type {
+pub fn deref_of(ty: Type) -> Type {
     match ty {
         // For an `Option<&mut Vec<u8>>`, that is the `Vec` behind the `&mut`.
-        _ if ty.is_borrowed() == Some(true) => ty,
+        _ if ty.is_borrowed() != Some(false) => ty.pointed(),
         _ if ty.is_one_of(&["Vec"]) => Type::new(LIST, ty.args),
         _ if ty.is_one_of(&["String"]) => Type::plain("str"),
         _ if ty.is_one_of(&["PathBuf"]) => Type::plain("std::path::Path"),

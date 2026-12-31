@@ -564,8 +564,9 @@ impl Search<'_> {
             Given::Number => return Fits::Maybe,
             Given::Unknown => return Fits::Maybe,
         };
-        // An `impl Into<Id>` can be each type that `Id` has a `From` for.
-        let is_any = given.is_one_of(&["Into", "TryInto"]) && self.is_of_others(given);
+        // An `impl Named` can be each type that has the trait, and a `&dyn Named` is only itself.
+        let is_open = given.is_borrowed().is_none() && self.project.is_trait(&given.name);
+        let is_any = is_open || std_types::is_turned(given);
         if !given.is_known() || given.is_open() || given.parameter().is_some() || is_any {
             return Fits::Maybe;
         }

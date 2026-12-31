@@ -49,6 +49,29 @@ struct Pair<'a> {
     has_two_types: bool,
 }
 
+impl<'a> Pair<'a> {
+    /// Whether these are not two numbers of different types. `7 / 2` and `7.0 / 2.0` are not the
+    /// same, and `0.1_f32 as f64` has lost more than `0.1_f64 as f64`.
+    fn fits_numbers(&self, a: Code<'a>, b: Code<'a>) -> bool {
+        let is_whole = |code: Code| code.whole_number().is_some();
+        let is_number = |code: Code| is_whole(code) || code.fraction().is_some();
+        if !is_number(a) || !is_number(b) {
+            return true;
+        }
+        let ty = |code: Code<'a>, fixed: Code<'a>| {
+            let ty = code.type_of().or_else(|| fixed.type_of());
+            ty.map(|ty| ty.name)
+        };
+        let (own, others) = (ty(self.a, a), ty(self.b, b));
+        match (is_whole(a), is_whole(b)) {
+            // `add(b' ')` and `add(32)` are the same.
+            (true, true) => own.is_none() || others.is_none() || own == others,
+            (false, false) => own == others,
+            _ => false,
+        }
+    }
+}
+
 impl<'a> Code<'a> {
     /// Whether this code always gives the same value as some other code. It looks up constants and
     /// variables without `mut`, so `Duration::from_secs(60)`, `Duration::from_secs(MINUTE)` and a
@@ -77,7 +100,8 @@ impl<'a> Code<'a> {
     ///
     /// The types count too. Nobody knows if `size_of::<Head>()` and `size_of::<Foot>()` are the same,
     /// so that is `None`. For a plain number they make no difference, so `1_u8` and `1_u32` are the
-    /// same.
+    /// same. That is not so if something is computed with it: `0.1_f32 as f64` and
+    /// `0.1_f64 as f64` are `None`, and so is `1 << 31` in an `i32` and in a `u32`.
     pub fn is_same_value(self, other: Code<'a>) -> Option<bool> {
         let mut todo = vec![Pair {
             a: self,
@@ -100,7 +124,11 @@ impl<'a> Code<'a> {
             }
             let types = pair.a.declared_type().zip(pair.b.declared_type());
             let has_two_types = types.map_or(pair.has_two_types, |(a, b)| !a.has_same_types(b));
-            match compare(a, b, has_two_types) {
+            let compared = match pair.is_exact || pair.fits_numbers(a, b) {
+                true => compare(a, b, has_two_types),
+                false => Compared::Unknown,
+            };
+            match compared {
                 Compared::Same => {}
                 Compared::Different if pair.is_exact => return Some(false),
                 Compared::Different | Compared::Unknown => is_known = false,
@@ -255,12 +283,17 @@ impl<'a> Code<'a> {
                 Kind::Global { .. } | Kind::Function { .. } | Kind::Closure { .. }
             )
         });
+        // A `static` can have something like an `AtomicU8`, or a `LazyLock`.
         last.is_some_and(|code| {
-            let is_constant = matches!(code.kind(), Kind::Global { mutable: false, .. });
-            // A `static` can have something like an `AtomicU8`, or a `LazyLock`.
-            let start = code.text().trim_start_matches("pub").trim_start();
-            is_constant && !start.starts_with("static")
+            matches!(code.kind(), Kind::Global { mutable: false, .. }) && !code.is_static()
         })
+    }
+
+    /// Whether this is a `static`, also a `pub(crate) static`.
+    fn is_static(self) -> bool {
+        let words = self.source().tree.tokens(self.span()).iter();
+        let mut words = words.map(|word| self.text_of(*word));
+        words.find(|word| matches!(*word, "const" | "static")) == Some("static")
     }
 
     /// The only text that this can be.
@@ -327,8 +360,12 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>, has_two_types: bool) -> Compared<'a> {
         true => Compared::Same,
         false => Compared::Different,
     };
-    if let (Some(a), Some(b)) = (a.whole_number(), b.whole_number()) {
-        return known(a == b);
+    let numbers = (a.whole_number(), b.whole_number());
+    if let (Some(own), Some(other)) = numbers {
+        return match has_two_types && (a.needs_type() || b.needs_type()) {
+            true => Compared::Unknown,
+            false => known(own == other),
+        };
     }
     if let (Some(a), Some(b)) = (a.fraction(), b.fraction()) {
         // There is a `-0.0` too, and somebody can see the difference.
@@ -371,7 +408,9 @@ fn compare<'a>(a: Code<'a>, b: Code<'a>, has_two_types: bool) -> Compared<'a> {
             },
         ) if a.text_of(*op) == b.text_of(*o) => {
             let is_fixed = a.is_in_constant() || b.is_in_constant();
-            match is_fixed {
+            // A `1 << 31` is no number for an `i32`, and it is one for a `u32`.
+            let has_one_type = !has_two_types && numbers == (None, None);
+            match is_fixed && has_one_type {
                 true => parts(
                     vec![a.at(*left), a.at(*right)],
                     vec![b.at(*l), b.at(*r)],

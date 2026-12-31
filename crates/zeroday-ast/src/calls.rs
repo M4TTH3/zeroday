@@ -1377,26 +1377,29 @@ impl Calls {
     /// Every call that can go to a function, with all that [`Calls::targets_of`] can guess.
     /// Those of one caller are in the order of the code.
     pub fn callers(&self, function: Place) -> &[Caller] {
-        let callers = self.callers.get_or_init(|| {
-            let mut callers = vec![Vec::new(); self.functions.len()];
-            for from in &self.functions {
-                for call in from.all_calls() {
-                    let caller = Caller {
-                        call: Place {
-                            node: call.node,
-                            ..from.place
-                        },
-                        certainty: call.found.certainty(),
-                    };
-                    for &to in &*self.functions_of(call, || Guess::Any) {
-                        callers[to].push(caller);
-                    }
-                }
-            }
-            callers
-        });
+        let callers = self.callers.get_or_init(|| self.find_callers());
         let number = self.numbers.get(&function);
         number.map_or(&[], |&number| &callers[number])
+    }
+
+    /// The same for each function, by its number.
+    fn find_callers(&self) -> Vec<Vec<Caller>> {
+        let mut callers = vec![Vec::new(); self.functions.len()];
+        for from in &self.functions {
+            for call in from.all_calls() {
+                let caller = Caller {
+                    call: Place {
+                        node: call.node,
+                        ..from.place
+                    },
+                    certainty: call.found.certainty(),
+                };
+                for &to in &*self.functions_of(call, || Guess::Any) {
+                    callers[to].push(caller);
+                }
+            }
+        }
+        callers
     }
 
     fn macros(&self, project: &Project) -> &Macros {

@@ -63,6 +63,38 @@ impl Project {
         traits.map(|node| Place { file, node }).collect()
     }
 
+    /// The traits in the `impl Named + Into<Id>` of an input, for a variable that is one.
+    pub(crate) fn traits_of_input(&self, variable: Place) -> Vec<Place> {
+        let file = self.file(variable.file);
+        let tree = &file.tree;
+        let binding = file.names.variable(variable.node);
+        let binding = binding.map(|variable| file.names.created_at(variable));
+        let param = binding.and_then(|binding| tree.node(binding).parent);
+        let mut todo = Vec::new();
+        if let Some(Kind::Param { ty, .. }) = param.map(|param| tree.kind(param)) {
+            todo.extend(*ty);
+        }
+        let mut found = Vec::new();
+        while let Some(node) = todo.pop() {
+            match tree.kind(node) {
+                Kind::Other {
+                    name: "impl" | "bounded_type",
+                    ..
+                } => add_traits(tree, node, &mut todo),
+                Kind::NamedType { .. } => found.push(Place { node, ..variable }),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// What these traits need themselves, where that is written.
+    pub(crate) fn all_supertraits(&self, traits: &[Place]) -> Vec<Place> {
+        let names = self.all_named(traits);
+        let traits = names.iter().flat_map(|name| self.defined(name));
+        traits.flat_map(|&place| self.supertraits(place)).collect()
+    }
+
     /// Whether this is a type parameter such as `<T>`, or what one has, such as `<T>::Row`. Then
     /// the code only says which traits it has. So it does for the `my_app::Table::Row` of a
     /// `trait Table`.

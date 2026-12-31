@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{all_are_found, look, none_are_found, sql, work_time};
+use support::{all_are_found, full, look, none_are_found, sql, work_time};
 use zeroday_flow::method;
 
 /// The only `go` of a type is not for a `Page<Draft>` if it is in an `impl Page<Ready>`.
@@ -274,6 +274,41 @@ fn methods_that_a_trait_adds_to_an_arc() {
         &server("Box", make, "server.inner.id"),
         &tidy("x()"),
     ]);
+}
+
+/// Your own `clone` for a `Box<dyn Shape>` says nothing about the one of an `Arc` or a `String`.
+#[test]
+fn a_method_that_a_trait_adds_to_another_type() {
+    let shape = "trait Shape { fn copy(&self) -> Box<dyn Shape>; }
+        impl Clone for Box<dyn Shape> { fn clone(&self) -> Self { self.copy() } }";
+    let app = |ty: &str, end: &str| {
+        format!(
+            "{shape} struct App {{ name: S, id: S }}
+             async fn page(State(app): State<{ty}>, Json(p): Json<P>) {{
+                 let mut app = app; app.name = p.name; let all = app.clone(); sqlx::query(&all.{end}); }}"
+        )
+    };
+    all_are_found(&[
+        &app("Arc<App>", "name"),
+        // Nobody knows the type.
+        &format!("{shape} f {{ let mut a = x(); a.name = p.name; sqlx::query(a.clone().id); }}"),
+    ]);
+    none_are_found(&[&app("Arc<App>", "id"), &app("Rc<App>", "id")]);
+    // Your own `chars` for a `Name` says nothing about the one of a text.
+    let letters = |of: &str| {
+        format!(
+            "trait Letters {{ fn chars(&self) -> Vec<char>; }} struct Name(S);
+             impl Letters for {of} {{ fn chars(&self) -> Vec<char> {{ x() }} }}
+             f {{ let name: String = p.name;
+                 if !name.chars().all(|c| c.is_ascii_alphanumeric()) {{ return; }} sqlx::query(&name); }}"
+        )
+    };
+    let count = |of| {
+        look(&sql().safe_letters("_"), &full(&letters(of)))
+            .routes
+            .len()
+    };
+    assert_eq!(["Vec<Name>", "str", "String"].map(count), [0, 1, 1]);
 }
 
 /// Every `String` also has the methods of `str`, and a list those of `[u8]`.

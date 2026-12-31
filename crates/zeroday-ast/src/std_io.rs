@@ -205,7 +205,7 @@ fn of_part(last: &str, owner: &Type, method: &str, is_async: bool) -> Option<Typ
             format!("{library}::io::Take"),
             vec![owner.clone()],
         )),
-        (_, "by_ref") => Some(owner.clone().lent()),
+        (_, "by_ref") => Some(owner.clone().owned().lent()),
         (_, "bytes") if !is_async => each(number("u8")),
         (_, "lines") if !is_async => each(Type::plain("String")),
         (_, "split") if !is_async => each(Type::new("Vec", vec![number("u8")])),

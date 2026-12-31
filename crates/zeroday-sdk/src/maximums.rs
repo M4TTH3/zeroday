@@ -422,8 +422,8 @@ impl<'a> ProjectCx<'a> {
     /// that too. Neither does one of more than 1 GB, as [`Maximum::is_huge`] says, or
     /// `if count * 4 > MAX`, if that can be too large for the type of `count`, as
     /// [`Maximum::is_constant`] says.
-    /// [`ProjectCx::maximums`] has these, and says what counts at all. For how long a text is,
-    /// there is [`ProjectCx::limited_texts`].
+    /// [`ProjectCx::maximums`] has these, and says what counts at all. For how long a text or a
+    /// list is, as in `if ids.len() > 100 { return; }`, there is [`ProjectCx::limited_texts`].
     ///
     /// A number such as an `i32` that can be less than zero is left out where it can get to
     /// something like `count as usize`, because `-1` is huge after that. For a `u64`, `count - 1`

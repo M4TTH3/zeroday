@@ -1540,7 +1540,7 @@ fn what_the_standard_library_gives_has_a_type() {
         ("fn f(u: Box<User>) { *u; }", "crate::User"),
         ("fn f(u: Pin<&mut User>) { u.as_mut().id; }", "i64"),
         ("fn f(s: &Store) { *s.users.lock().unwrap(); }", "HashMap"),
-        ("fn f(u: User) { &mut *u.name; }", "String"),
+        ("fn f(u: User) { &mut *u.name; }", "str"),
         ("fn f(u: User) { !u.name.is_empty(); }", "bool"),
         ("fn f(u: User) { -u.id; }", "i64"),
         ("fn f(u: User) { u.id == 1 && x; }", "bool"),

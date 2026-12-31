@@ -84,20 +84,39 @@ impl Project {
 }
 
 impl Project {
-    /// Where an `x.into()` or `x.try_into()` goes if `x` has this type.
-    pub(crate) fn converted_from(&self, at: Place, from: Type) -> Implicit {
-        let search = Search::new(self);
+    /// What an `x.into()` or `x.try_into()` turns the `x` into, whatever type that has.
+    pub(crate) fn turned_into(&self, at: Place) -> Option<Turned> {
         let tree = &self.file(at.file).tree;
-        let (wanted, interface, function) = match tree.kind(at.node) {
-            Kind::MethodCall { method, .. } if tree.text(*method) == "try_into" => {
-                ("TryInto", "TryFrom", "try_from")
-            }
-            _ => ("Into", "From", "from"),
-        };
-        let to = search.turned_into(at, wanted);
-        let found = to.and_then(|to| search.converted(Some(from), &to, interface, function));
-        found.unwrap_or_else(|| Implicit::sure(Vec::new()))
+        let can_fail = matches!(
+            tree.kind(at.node),
+            Kind::MethodCall { method, .. } if tree.text(*method) == "try_into"
+        );
+        let wanted = if can_fail { "TryInto" } else { "Into" };
+        let to = Search::new(self).turned_into(at, wanted)?;
+        Some(Turned { to, can_fail })
     }
+
+    /// Where that goes for an `x` of each of these types.
+    pub(crate) fn converted(&self, types: &[Type], turned: &Turned) -> Vec<Implicit> {
+        let (interface, function) = match turned.can_fail {
+            true => ("TryFrom", "try_from"),
+            false => ("From", "from"),
+        };
+        let converted = |from: &Type| {
+            let found =
+                Search::new(self).converted(Some(from.clone()), &turned.to, interface, function);
+            found.unwrap_or_else(|| Implicit::sure(Vec::new()))
+        };
+        types.iter().map(converted).collect()
+    }
+}
+
+/// What a value turns into.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Turned {
+    to: Type,
+    /// Whether that is a `TryFrom` and not a `From`.
+    can_fail: bool,
 }
 
 /// Whether a macro of a library puts its inputs into a text, as `format!` does.
@@ -285,7 +304,6 @@ impl Search<'_> {
     /// The `poll` of an own future that somebody waits for. For something with an own
     /// `IntoFuture`, that is its `into_future`, and the `poll` of what that gives.
     fn of_future(&self, value: Place) -> Option<Implicit> {
-        let value = self.without_adapters(value);
         let ty = self.value(value)?;
         let poll = |ty: &Type| {
             let mut ways = ty
@@ -302,35 +320,15 @@ impl Search<'_> {
         Some(Implicit::sure(std::iter::once(ways).chain(made).collect()))
     }
 
-    /// The `driver` in `driver.instrument(span)`. What comes out only polls the driver.
-    fn without_adapters(&self, mut value: Place) -> Place {
-        const ADAPTERS: &[&str] = &[
-            "boxed",
-            "boxed_local",
-            "fuse",
-            "in_current_span",
-            "instrument",
-            "with_current_subscriber",
-            "with_subscriber",
-        ];
-
-        let tree = &self.project.file(value.file).tree;
-        while let Kind::MethodCall {
-            receiver, method, ..
-        } = *tree.kind(value.node)
-            && ADAPTERS.contains(&tree.text(method))
-            && self.called_with_all(value).is_none()
-        {
-            value.node = receiver;
-        }
-        value
-    }
-
     /// What `.await` gives for an own future, by the `type Output` that it has.
     pub(super) fn output_of(&self, future: &Type) -> Option<Type> {
-        let mut types = future.with_target();
-        let own = types.find(|ty| !self.of_trait(ty, "Future", "poll").is_empty())?;
-        self.own_part(own, "Output")
+        self.own_part(self.own_future(future)?, "Output")
+    }
+
+    /// The type itself or what it points to, whatever of that is an own future.
+    pub(super) fn own_future<'t>(&self, ty: &'t Type) -> Option<&'t Type> {
+        let mut types = ty.with_target();
+        types.find(|ty| !self.of_trait(ty, "Future", "poll").is_empty())
     }
 
     /// The `into_iter` and `next` of a `for`.

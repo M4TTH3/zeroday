@@ -631,6 +631,11 @@ pub fn moves_a_value(function: &str) -> bool {
             }
         };
     }
+    if let Some((ty, name)) = function.rsplit_once("::")
+        && ty.strip_prefix("arc_swap::").is_some_and(is_a_swap)
+    {
+        return matches!(name, "from" | "from_pointee" | "new");
+    }
     let name = function.strip_prefix("std::");
     let name = name.or_else(|| function.strip_prefix("core::"));
     let name = name.or_else(|| function.strip_prefix("alloc::"));
@@ -918,6 +923,8 @@ pub fn holds_and_shares(name: &str) -> bool {
     matches!(
         name,
         "ArcSwap"
+            | "ArcSwapAny"
+            | "ArcSwapOption"
             | "ArrayQueue"
             | "Cell"
             | "DashMap"
@@ -3619,6 +3626,18 @@ pub fn new_request(name: &str) -> Option<NewRequest> {
         "from" | "from_parts" | "try_from" => Some(NewRequest::OutOfTheFirst),
         _ => None,
     }
+}
+
+/// Whether a method puts something into an `ArcSwap` or gives what is in there. The type matters,
+/// because others have a `load` and a `store` that do something else.
+pub fn is_of_a_swap(ty: &str, method: &str) -> bool {
+    let name = ty.rsplit("::").next().unwrap_or(ty);
+    is_a_swap(name) && matches!(method, "load" | "load_full" | "store")
+}
+
+/// Whether a type is one of the library `arc_swap`, by its last name.
+fn is_a_swap(name: &str) -> bool {
+    matches!(name, "ArcSwap" | "ArcSwapAny" | "ArcSwapOption")
 }
 
 /// Whether a method only gives a request or an answer another body. The headers and the path are

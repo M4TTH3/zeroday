@@ -10,6 +10,7 @@ use zeroday_ast::{
 
 use crate::fields::{Fields, Meeting, Path};
 use crate::fixed;
+use crate::foreign;
 use crate::graph::{
     About, Action, Arrow, Block, Call, Change, Graph, Handed, Step, StepId, Test, Value, Var,
     Variable,
@@ -485,12 +486,18 @@ impl<'a> Builder<'a> {
                 let is_pinned = || {
                     matches!(name, "project" | "project_ref") && !self.project.calls().has_own(name)
                 };
+                let is_of_a_swap = || {
+                    let ty = self.project.type_of(self.place(receiver));
+                    let mut all = ty.iter().flat_map(Type::with_target);
+                    all.any(|ty| library::is_of_a_swap(&ty.name, name))
+                };
                 (library::keeps_fields(name)
+                    || is_of_a_swap()
                     || library::hands_over(name, args.len())
                     || runs()
                     || gives_an_item()
                     || is_pinned())
-                    && !self.project.calls().is_added(name)
+                    && !foreign::can_be_added(self.project, self.place(call))
                     && !(name == "collect" && self.can_be_collected(call))
                     && !self.is_changing(receiver)
             }

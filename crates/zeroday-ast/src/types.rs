@@ -22,9 +22,10 @@ use crate::macro_words::is_input;
 use crate::made::{Functions, Use, Value};
 use crate::names::VariableId;
 use crate::project::{File, Place, Project};
+use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type};
 use crate::{Kind, Literal, NodeId, Span, Tree, library, std_io, std_types};
-pub(crate) use implicit::Implicit;
+pub(crate) use implicit::{Implicit, Turned};
 
 impl Project {
     /// The type of a value, or `None` if we cannot tell.
@@ -694,7 +695,7 @@ impl<'a> Search<'a> {
         let mut types = owner.with_target();
         let own = types.find_map(|ty| self.own_operator(ty, "index", Some(index)));
         if let Some(given) = own {
-            return Some(given?.owned());
+            return Some(given?.pointed());
         }
         let is_range = self.is_range(index);
         let mut types = self.std_targets(&owner);
@@ -741,17 +742,22 @@ impl<'a> Search<'a> {
 
     fn unary(&self, op: &str, value: Place) -> Option<Type> {
         let ty = self.value(value)?;
+        if op == "*" && ty.is_borrowed() == Some(true) {
+            return Some(ty.pointed());
+        }
         if (std_types::is_pointer(&ty) || ty.name == POINTER) && op == "*" {
             return ty.args.into_iter().next().filter(Type::is_known);
         }
         let method = std_types::unary_operator(op)?;
-        let ty = match self.own_operator(&ty, method, None) {
-            Some(given) => given?,
-            None if op == "*" => ty,
+        match self.own_operator(&ty, method, None) {
+            Some(given) if op == "*" => given.map(Type::pointed),
+            Some(given) => given.map(Type::owned),
+            None if op == "*" => Some(std_types::deref_of(ty)),
             // For another type, this can give anything.
-            None => Some(ty).filter(|ty| ty.name == "bool" || std_types::is_number(ty))?,
-        };
-        Some(ty.owned())
+            None => Some(ty)
+                .filter(|ty| ty.name == "bool" || std_types::is_number(ty))
+                .map(Type::owned),
+        }
     }
 
     fn binary(&self, op: &str, left: Place, right: Place) -> Option<Type> {
@@ -991,10 +997,10 @@ impl<'a> Search<'a> {
         match (function, arg) {
             ("take" | "replace", _) if owner == "std::mem" => {
                 let node = *args.first()?;
-                Some(self.value(Place { node, ..call })?.owned())
+                Some(self.value(Place { node, ..call })?.pointed())
             }
             ("clone", Some(arg)) if matches!(last, "Arc" | "Clone" | "Rc") => {
-                Some(self.value(arg)?.owned())
+                Some(self.value(arg)?.pointed())
             }
             ("pin", Some(arg)) if matches!(last, "Arc" | "Box" | "Rc") => {
                 Some(Type::new("Pin", vec![value(arg)]))
@@ -1003,7 +1009,9 @@ impl<'a> Search<'a> {
                 Some(Type::new(owner, vec![value(arg)]))
             }
             _ => {
-                let made = self.made(owner, function, callee, args);
+                let arg = arg.filter(|_| std_types::is_swap(owner));
+                let swap = || std_types::made_swap(owner, function, self.value(arg?)?);
+                let made = swap().or_else(|| self.made(owner, function, callee, args));
                 made.or_else(|| std_types::of_path(owner, function))
                     .or_else(|| self.guess_made(owner, function))
                     .or_else(|| {
@@ -1286,14 +1294,21 @@ impl<'a> Search<'a> {
             // Of a `&Row` without a `Clone`, it only clones the reference.
             return match owner.is_borrowed() == Some(true) && self.has_no_clone(&owner) {
                 true => Some(owner),
-                false => Some(owner.owned()),
+                false => Some(owner.pointed()),
             };
         }
         let of_own_iterator = || {
             let iterator = self.as_iterator(owner.as_ref()?)?;
             self.std_method(call, &iterator, method, args)
         };
+        // What comes out of `driver.instrument(span)` only polls the driver.
+        let of_own_future = || {
+            let is_it =
+                gives(method) == Some(Gives::Around) && self.own_future(owner.as_ref()?).is_some();
+            owner.clone().filter(|_| is_it)
+        };
         let known = std_types::of_any(method).or_else(of_own_iterator);
+        let known = known.or_else(of_own_future);
         let known = known.or_else(|| self.made_for(call, method));
         known.or_else(|| self.guess_method(owner, method, !args.is_empty()))
     }
@@ -1311,6 +1326,10 @@ impl<'a> Search<'a> {
 
     /// Whether what is in the brackets of two types can be the same.
     fn fit_of_parts(&self, wanted: &Type, given: &Type) -> Fit {
+        // `()` is not `(u8, u8)`.
+        if wanted.name == TUPLE && given.name == TUPLE && wanted.args.len() != given.args.len() {
+            return Fit::No;
+        }
         // A type can leave out the last ones, as the `S` of `HashMap<K, V, S>`.
         let parts = wanted.args.iter().zip(&given.args);
         let fits = parts.map(|(wanted, given)| self.fit(wanted, given)).min();
@@ -1501,10 +1520,8 @@ impl<'a> Search<'a> {
     fn written(&self, place: Place) -> Option<Type> {
         let ty = self.without_reference(place)?;
         let tree = &self.project.file(place.file).tree;
-        Some(match tree.is_behind_reference(place.node) {
-            true => ty.lent(),
-            false => ty,
-        })
+        let references = 0..tree.references_before(place.node);
+        Some(references.fold(ty, |ty, _| ty.lent()))
     }
 
     /// The full name of a type that can be from a macro. In the macro, that is a `$name`.
@@ -1673,8 +1690,8 @@ impl<'a> Search<'a> {
     }
 
     /// The type of `impl Store + Send`, which is `Store`. One of a library, such as `Send`, only
-    /// counts if there is none of the project. For `impl Store + Load`, the other is one more
-    /// name of the type.
+    /// counts if there is none of the project, and one such as `Into<Id>` before the others. For
+    /// `impl Store + Load`, the other is one more name of the type.
     fn with_several_traits(&self, place: Place, traits: &[NodeId]) -> Option<Type> {
         let (&first, others) = traits.split_first()?;
         let first = self.written(Place {
@@ -1685,11 +1702,15 @@ impl<'a> Search<'a> {
         let others = others
             .iter()
             .filter_map(|&node| self.written(Place { node, ..place }));
-        let mut own = others.filter(is_own);
+        let (own, others): (Vec<Type>, Vec<Type>) = others.partition(is_own);
+        let mut own = own.into_iter();
         let is_unclear = first.is_borrowed().is_none();
         let main = match is_own(&first) || !is_unclear && first.name == FUTURE {
             true => first,
-            false => own.next().unwrap_or(first),
+            false => {
+                let turns = others.into_iter().find(std_types::is_turned);
+                own.next().or(turns).unwrap_or(first)
+            }
         };
         let ty = own.fold(main, |ty, other| ty.also_called(other.name));
         Some(if is_unclear { ty.maybe_borrowed() } else { ty })
@@ -2334,9 +2355,9 @@ impl<'a> Search<'a> {
     fn take_apart(&self, place: Place, whole: Type, steps_out: &[NodeId]) -> Option<Type> {
         let file = self.project.file(place.file);
         // `|&id|` takes the `&` away again.
-        let below = |node: NodeId, ty: Type| match file.tree.is_behind_reference(node) {
-            true => ty.owned(),
-            false => ty,
+        let below = |node: NodeId, ty: Type| {
+            let references = 0..file.tree.references_before(node);
+            references.fold(ty, |ty, _| ty.pointed())
         };
         let mut current = below(*steps_out.last()?, whole);
         for pair in steps_out.windows(2).rev() {
@@ -2349,7 +2370,7 @@ impl<'a> Search<'a> {
                 }
                 // The parts of `User { id }` are handled one step further in.
                 Kind::Pattern { .. } if matches!(file.tree.kind(inner), Kind::Named { .. }) => {
-                    current
+                    continue;
                 }
                 Kind::Pattern { path, parts } => {
                     let index = parts.iter().position(|&part| part == inner)?;

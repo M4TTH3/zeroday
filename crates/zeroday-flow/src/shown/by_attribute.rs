@@ -1,15 +1,29 @@
 //! What the text of a type shows if an attribute says it, as in `#[error("no {name}")]` of
 //! `thiserror` and `#[display("no {name}")]` of `derive_more`, or the docs with `displaydoc`.
 
-use zeroday_ast::{Kind, NodeId, Place, Project, Span, Tree, shown_by_text};
+use zeroday_ast::{File, Kind, NodeId, Place, Project, Span, Tree, shown_by_text};
 
-use super::Shown;
+use super::{Shown, shown_by_hand};
 
 /// The fields that the texts of a struct show, or those of all cases of an enum. `None` if there
 /// are no such texts.
 pub(super) fn fields(project: &Project, ty: &str) -> Option<Vec<Shown>> {
     let mut found = Vec::new();
     let mut has_text = false;
+    // What an own `impl Debug` shows of all cases, once a text has a `{self:?}`.
+    let mut by_hand = None;
+    let mut shown_by = |part: &Part, text: &Text| {
+        let mut shown = part.shown_by(text);
+        if text.shows_itself() {
+            let by_hand = by_hand.get_or_insert_with(|| shown_by_hand(project, ty, "Debug"));
+            match by_hand {
+                // They are only needed once, so this takes them out.
+                Some(all) => shown.append(all),
+                None => shown.extend(part.shown_by_macro(project)),
+            }
+        }
+        shown
+    };
     for &place in project.defined(ty) {
         let tree = &project.file(place.file).tree;
         let Kind::TypeDef { parts, .. } = tree.kind(place.node) else {
@@ -27,7 +41,7 @@ pub(super) fn fields(project: &Project, ty: &str) -> Option<Vec<Shown>> {
         has_text |= !above.is_empty();
         if cases.is_empty() {
             let part = Part::new(tree, place, ty.to_owned(), parts);
-            found.extend(above.iter().flat_map(|text| part.shown_by(text)));
+            found.extend(above.iter().flat_map(|text| shown_by(&part, text)));
         }
         let is_around = above.iter().any(|text| text.is_around_a_case());
         for case in cases {
@@ -45,7 +59,7 @@ pub(super) fn fields(project: &Project, ty: &str) -> Option<Vec<Shown>> {
                 found.extend(part.all(Some("Display")));
             }
             let texts = own.iter().chain(&above);
-            found.extend(texts.flat_map(|text| part.shown_by(text)));
+            found.extend(texts.flat_map(|text| shown_by(&part, text)));
         }
     }
     has_text.then_some(found)
@@ -65,7 +79,7 @@ impl Source {
     fn of(derived: &str) -> Option<Self> {
         let (library, _) = derived.split_once("::")?;
         match (library, derived.rsplit("::").next()?) {
-            ("thiserror", "Error") => Some(Source::Attribute("error")),
+            ("thiserror" | "thiserror_no_std", "Error") => Some(Source::Attribute("error")),
             // Some versions have it in `derive_more::with_trait` too.
             ("derive_more", "Display") => Some(Source::Attribute("display")),
             ("displaydoc", "Display") => Some(Source::Docs),
@@ -151,6 +165,14 @@ impl<'a> Text<'a> {
             Text::OfTheField | Text::Unclear => true,
         }
     }
+
+    /// Whether it has a `{self:?}`.
+    fn shows_itself(&self) -> bool {
+        match self {
+            Text::Written(text, _) => shown_by_text(text).contains(&("self", Some("Debug"))),
+            Text::OfTheField | Text::Unclear => false,
+        }
+    }
 }
 
 /// What one source says about the text of a type or case.
@@ -178,6 +200,24 @@ fn texts(tree: &Tree, item: NodeId, source: Source) -> Vec<Text<'_>> {
 
 fn is_text(word: &str) -> bool {
     word.ends_with(['"', '#']) && word.contains('"')
+}
+
+/// Whether a type has the `Debug` that std writes, and no other one. Those of `derivative` and
+/// others can show a field with any function.
+fn has_usual_debug(file: &File, ty: NodeId) -> bool {
+    let tree = &file.tree;
+    let name = |id: NodeId| tree.kind(id).name().map(|name| tree.text(name));
+    let all = tree.derived(ty).into_iter();
+    let mut all = all.filter(|&id| name(id) == Some("Debug"));
+    let (Some(debug), None) = (all.next(), all.next()) else {
+        return false;
+    };
+    let around = tree.node(debug).parent;
+    let names = file.names.globals(debug);
+    let is_usual =
+        |name: &String| ["Debug", "std::fmt::Debug", "core::fmt::Debug"].contains(&&**name);
+    around.is_some_and(|around| name(tree.name_node(around)) == Some("derive"))
+        && names.iter().all(is_usual)
 }
 
 /// A struct, or a case of an enum.
@@ -224,21 +264,37 @@ impl Part {
 
     /// The field with a name. The first one of a tuple is `0`, and `_0` in `derive_more`.
     fn field(&self, name: &str) -> Option<&(String, NodeId)> {
-        let number = name.strip_prefix('_').unwrap_or(name);
-        let mut all = self.fields.iter();
-        all.find(|(field, _)| field == name || field == number)
+        let is_number = |name: &&str| name.starts_with(|c: char| c.is_ascii_digit());
+        let name = name.strip_prefix('_').filter(is_number).unwrap_or(name);
+        self.fields.iter().find(|(field, _)| field == name)
     }
 
-    /// The fields that a text shows. If it is one that we cannot read, that is all of them.
+    /// The fields that `{self:?}` shows, if a macro wrote the `Debug`. It can leave some out, as
+    /// after `#[debug(skip)]`, but we do not know that here.
+    fn shown_by_macro(&self, project: &Project) -> Vec<Shown> {
+        let is_usual = has_usual_debug(project.file(self.ty.file), self.ty.node);
+        self.all(is_usual.then_some("Debug"))
+    }
+
+    /// The fields that a text shows. If it is one that we cannot read, that is all of them. Those
+    /// of a `{self:?}` are not in it.
     fn shown_by(&self, text: &Text) -> Vec<Shown> {
         let (text, rest) = match *text {
             Text::OfTheField => return self.all(Some("Display")),
             Text::Unclear => return self.all(None),
             Text::Written(text, rest) => (text, rest),
         };
-        let names = shown_by_text(text).into_iter();
+        let names = shown_by_text(text);
+        // Such as `{self}` or `{self:x}`.
+        let is_itself = |(name, how): &(&str, Option<&str>)| {
+            name.split('.').next() == Some("self") && (*name, *how) != ("self", Some("Debug"))
+        };
+        if names.iter().any(is_itself) {
+            return self.all(None);
+        }
         // None of the three can read `{part.text}` now. If one ever does, that is in `part`.
         let first = |name: &str| self.field(name.split('.').next()?);
+        let names = names.into_iter();
         let names = names.filter_map(|(name, interface)| Some((first(name)?, interface)));
         let mut found: Vec<Shown> = names.map(|(field, how)| self.shown(field, how)).collect();
         // In an older `derive_more`, the code is in a text too.

@@ -62,6 +62,11 @@ fn a_text_only_has_the_fields_that_it_names() {
         "\"{0:>8}\"",
         "\"{{{0}}}\"",
         "r\"{0}\"",
+        "\"{self:?}\"",
+        "\"no {self:#?}\"",
+        "\"{MAX} {self:>8?}\"",
+        "\"{self}\"",
+        "\"{self:x}\"",
     ];
     let shows_later = [
         "\"no {}\", .0",
@@ -86,6 +91,8 @@ fn a_text_only_has_the_fields_that_it_names() {
         "\"no {}\", limit()",
         "\"no {MAX}\"",
         "r\"{{0}}\"",
+        "\"no {{self:?}}\"",
+        "\"no {self_time:?}\"",
     ];
     let hides: Vec<_> = hides
         .iter()
@@ -160,6 +167,7 @@ fn other_places_for_the_attribute() {
         "#[derive(Debug, Error)] #[error(\"no {}\", .name)] pub struct Bad { name: String }",
         "#[derive(Debug, Error)] #[error(transparent)] pub struct Bad { name: String }",
         "#[derive(Debug, thiserror::Error)] #[error(\"a {name}\")] pub struct Bad { name: String }",
+        "#[derive(Debug, thiserror_no_std::Error)] #[error(\"a {name}\")] pub struct Bad { name: String }",
         "#[derive(derive_more::Display)] #[display(\"no {name}\")] pub struct Bad { name: String }",
         "#[derive(derive_more::Display)] #[display(fmt = \"no {}\", name)] pub struct Bad { name: String }",
         "#[derive(derive_more::Display)] #[display(fmt = \"no {}\", \"self.name\")] pub struct Bad { name: String }",
@@ -184,6 +192,7 @@ fn other_places_for_the_attribute() {
         "#[derive(derive_more::Display)] #[display(\"no\")] pub struct Bad { name: String }",
         "#[derive(derive_more::Display)] #[display(fmt = \"no {}\", code)] pub struct Bad { name: String, code: u8 }",
         "#[cfg_attr(feature = \"std\", derive(Error))] #[cfg_attr(feature = \"std\", error(\"no\"))] pub struct Bad { name: String }",
+        "#[derive(Debug, thiserror_no_std::Error)] #[error(\"no\")] pub struct Bad { name: String }",
         "use thiserror::Error as Fails; #[derive(Fails)] #[error(\"no\")] pub struct Bad { name: String }",
         "mod all { pub use thiserror::Error as Fails; } use all::*; #[derive(Fails)] #[error(\"no\")] pub struct Bad { name: String }",
         "#[derive(Error, lib::Error)] #[error(\"no\")] pub struct Bad { name: String }",
@@ -239,6 +248,121 @@ fn the_names_of_derive_more() {
         ty("#[display(\"bad: {_variant}\")]", "#[display(\"no\")]"),
     ];
     each_has(0, &hides.map(|ty| shown(&ty, MAKE)));
+}
+
+/// Only the number of a tuple can have a `_` in front that is not in its name.
+#[test]
+fn a_field_with_a_line_in_front() {
+    let ty = |text: &str| {
+        let ty = format!(
+            "#[derive(derive_more::Display)] #[display({text})] pub struct Bad {{ name: u8, _name: String }}"
+        );
+        shown(&ty, "Err(Bad { name: 1, _name: name })")
+    };
+    each_has(
+        1,
+        &["\"no {_name}\"", "\"no {}\", _name", "\"{_name} {name}\""].map(ty),
+    );
+    each_has(0, &["\"no {name}\"", "\"no {}\", name"].map(ty));
+}
+
+/// A `{self:?}` shows what `{e:?}` does.
+#[test]
+fn a_text_with_all_of_it() {
+    let ty = |text: &str| {
+        format!(
+            "#[derive(Debug, Error)] #[error({text})] pub struct Bad {{ name: String, code: u8 }}"
+        )
+    };
+    let make = "Err(Bad { name, code: 1 })";
+    let all = "\"no {self:?}\"";
+    // An own `Debug` can leave out a field.
+    let by_hand = |body: &str| {
+        let own = format!(
+            "impl fmt::Debug for Bad {{ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{ {body} }} }}"
+        );
+        format!("{} {own}", ty(all).replace("Debug, ", ""))
+    };
+    let shows = [
+        ty(all),
+        ty(all)
+            .replace("Debug, Error", "Debug, derive_more::Display")
+            .replace("#[error", "#[display"),
+        // Nobody knows what these show.
+        ty(all).replace("Debug, ", ""),
+        ty(all).replace("Debug, ", "lib::Debug, "),
+        by_hand("write!(f, \"no {}\", self.name)"),
+        by_hand("write!(f, \"{} {}\", self.code, self.name)"),
+        by_hand("lib::write(self, f)"),
+    ];
+    each_has(1, &shows.map(|ty| shown(&ty, make)));
+    let hides = [
+        by_hand("write!(f, \"no {}\", self.code)"),
+        by_hand("f.debug_struct(\"Bad\").field(\"code\", &self.code).finish()"),
+    ];
+    each_has(0, &hides.map(|ty| shown(&ty, make)));
+
+    // It is the text of one case, and the `Debug` is the one of all of them.
+    let cases = bad(all, "\"b\"");
+    each_has(
+        1,
+        &[shown(&cases, MAKE), shown(&bad("\"b\"", all), MAKE_OTHER)],
+    );
+    each_has(0, &[shown(&cases, MAKE_OTHER)]);
+    let above = cases
+        .replace("#[error(\"no {self:?}\")] Text", "Text")
+        .replace(
+            "#[derive(Debug, Error)]",
+            "#[derive(Debug, derive_more::Display)] #[display(\"no {self:?}\")]",
+        )
+        .replace("#[error", "#[display");
+    each_has(1, &[shown(&above, MAKE), shown(&above, MAKE_OTHER)]);
+    let by_hand = |pattern: &str, text: &str| {
+        let own = format!(
+            "impl fmt::Debug for Bad {{ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{
+                match self {{ Bad::Text({pattern}) => f.write_str({text}), Bad::Other {{ name, .. }} => f.write_str(name), _ => Ok(()) }} }} }}"
+        );
+        format!("{} {own}", bad(all, all).replace("Debug, ", ""))
+    };
+    let both = [MAKE, MAKE_OTHER];
+    each_has(1, &both.map(|make| shown(&by_hand("x", "x"), make)));
+    let only_other = by_hand("_", "\"no\"");
+    each_has(1, &[shown(&only_other, MAKE_OTHER)]);
+    each_has(0, &[shown(&only_other, MAKE)]);
+
+    // Each field has a `Debug` of its own.
+    let inside = |derive: &str, field: &str| {
+        let ty = format!(
+            "pub struct Part {{ name: String, code: u8 }}
+             impl fmt::Debug for Part {{ fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{ write!(f, \"{{}}\", self.{field}) }} }}
+             {derive} #[error(\"no {{self:?}}\")] pub struct Bad {{ part: Part }}"
+        );
+        shown(&ty, "Err(Bad { part: Part { name, code: 1 } })")
+    };
+    let usual = "#[derive(Debug, Error)]";
+    each_has(
+        0,
+        &[
+            inside(usual, "code"),
+            inside("#[derive(std::fmt::Debug, Error)]", "code"),
+        ],
+    );
+    each_has(
+        1,
+        &[
+            inside(usual, "name"),
+            // These can take a function for each field.
+            inside(
+                "#[derive(derivative::Derivative, Error)] #[derivative(Debug)]",
+                "code",
+            ),
+            inside("#[derive(derive_more::Debug, Error)]", "code"),
+            inside(
+                "#[cfg_attr(a, derive(Debug))] #[cfg_attr(b, derive(lib::Debug))] #[derive(Error)]",
+                "code",
+            ),
+        ],
+    );
 }
 
 /// Others have a `Display` too, and we do not know what `{part.text}` is for them.
@@ -305,6 +429,7 @@ fn a_value_with_a_text_of_another_library() {
     };
     assert_eq!(code("parse_display", "select {part.text}"), 1);
     assert_eq!(code("derive_more", "select {part}"), 1);
+    assert_eq!(code("derive_more", "select {self:?}"), 1);
     assert_eq!(code("derive_more", "select {code}"), 0);
 }
 
@@ -330,6 +455,7 @@ fn a_text_in_the_docs() {
         ty("#[doc = \"no {0}\"]"),
         ty("#[doc = \"no {0}\"]").replace("#[derive", "/// All that can go wrong.\n#[derive"),
         ty("#[doc = include_str!(\"no.md\")]"),
+        ty("/// no\n#[doc = include_str!(\"no.md\")]"),
         ty("#[doc(hidden)]").replace("#[derive", "/// All that can go wrong.\n#[derive"),
         // This does not compile, so it is something that we do not know.
         ty(""),

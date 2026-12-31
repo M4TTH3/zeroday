@@ -107,22 +107,35 @@ impl Search<'_> {
         let Kind::MethodCall { receiver, .. } = *tree.kind(call.node) else {
             return None;
         };
-        let node = receiver;
-        let input = self.value(Place { node, ..call })?;
-        if input.is_borrowed() == Some(true) {
+        let input = Place {
+            node: receiver,
+            ..call
+        };
+        let ty = self.value(input)?;
+        if ty.is_borrowed() == Some(true) {
             return None;
         }
-        let asked = match input.parameter() {
-            Some(_) => {
-                let asked = self.project.asked_traits(call, &input.name).into_iter();
-                asked.filter_map(|place| self.written(place)).collect()
-            }
-            None => vec![input],
+        let asked = match ty.parameter() {
+            Some(_) => self.project.asked_traits(call, &ty.name),
+            None => self.project.traits_of_input(input),
         };
-        let is_it = |ty: &Type| ty.is_one_of(&[interface]) && self.is_of_others(ty);
-        let mut asked = asked.into_iter().filter(is_it);
-        let only = asked.next().filter(|_| asked.next().is_none())?;
-        only.args.into_iter().next().filter(Type::is_known)
+        // The `Into<Id>` of a `trait Named: Into<Id>`. The `T` of a `trait Named<T>` is not known
+        // here.
+        let above = self.project.all_supertraits(&asked).into_iter();
+        let is_clear =
+            |ty: &Type| ty.is_complete() && ty.with_parts().all(|ty| ty.parameter().is_none());
+        let above = above
+            .filter_map(|place| self.written(place))
+            .filter(is_clear);
+        let written = asked.iter().filter_map(|&place| self.written(place));
+        // After `let other = id`, only the type says it.
+        let given = asked.is_empty().then_some(ty);
+        let is_it = |ty: &Type| ty.is_one_of(&[interface]);
+        let mut all = written.chain(above).chain(given).filter(is_it);
+        let mut only = all
+            .next()
+            .filter(|first| all.all(|other| other == *first))?;
+        Some(only.args.pop()?).filter(Type::is_known)
     }
 
     /// The type of the field in `Page { owner: x }`.

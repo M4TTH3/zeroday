@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::around::Surroundings;
+use super::given::Comes;
 use super::{Caller, Calls, Certainty};
 use crate::{Kind, NodeId, Place, Project, Tree};
 
@@ -276,7 +277,10 @@ impl Calls {
         let all = all.filter(move |caller| caller.certainty >= walk.least);
         all.filter_map(move |&Caller { call, .. }| {
             let next = match list {
-                Some(list) => self.through.next(list, call)?,
+                Some(list) => match self.through.comes(list, call)? {
+                    Comes::Here => None,
+                    Comes::FromCaller => Some(list),
+                },
                 None => number.and_then(|number| self.through.list(call, number)),
             };
             Some((call, next))

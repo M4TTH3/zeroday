@@ -32,8 +32,10 @@ pub struct Type {
     is_open: bool,
     /// Whether it is a type of the project. An own `State<T>` does not stand for the `T` in it.
     is_own: bool,
-    /// Whether it is behind a `&`, if we know that.
-    is_borrowed: Option<bool>,
+    /// How many `&` it is behind, so 2 for a `&&str`.
+    references: usize,
+    /// Whether it can be behind more of them.
+    can_have_more: bool,
     /// The full names of `type Amount = i64;` and such that somebody used for it.
     aliases: Vec<String>,
 }
@@ -71,7 +73,8 @@ impl Type {
             args,
             is_open: false,
             is_own: false,
-            is_borrowed: Some(false),
+            references: 0,
+            can_have_more: false,
             aliases: Vec::new(),
         }
     }
@@ -100,30 +103,38 @@ impl Type {
         self
     }
 
-    /// The same type behind a `&`.
+    /// The same type behind one more `&`.
     pub(crate) fn lent(mut self) -> Self {
-        self.is_borrowed = Some(true);
+        self.references += 1;
         self
     }
 
-    /// The same type without a `&`.
+    /// The same type without the first `&`, as `*name` gives it.
+    pub(crate) fn pointed(mut self) -> Self {
+        self.references = self.references.saturating_sub(1);
+        self
+    }
+
+    /// The same type without any `&`.
     pub(crate) fn owned(mut self) -> Self {
-        self.is_borrowed = Some(false);
+        self.references = 0;
+        self.can_have_more = false;
         self
     }
 
     /// The same type, for something that can be a reference or not.
-    pub(crate) fn maybe_borrowed(mut self) -> Self {
-        self.is_borrowed = None;
-        self
+    pub(crate) fn maybe_borrowed(self) -> Self {
+        Type {
+            can_have_more: true,
+            ..self.owned()
+        }
     }
 
     /// The same type, as it comes out of something that is behind a `&` or not. The `u8` in a
     /// `&Vec<u8>` is a `&u8`, and the one in a `Vec<&u8>` too.
     pub(crate) fn out_of(mut self, outer: Option<bool>) -> Self {
-        if self.is_borrowed != Some(true) && outer != Some(false) {
-            self.is_borrowed = outer;
-        }
+        self.references += usize::from(outer == Some(true));
+        self.can_have_more |= outer.is_none();
         self
     }
 
@@ -131,7 +142,8 @@ impl Type {
     /// not end it, so a `Transaction` that somebody gives to `fn save(tx: &mut Transaction)` is
     /// still there after it. `None` if we cannot tell.
     pub fn is_borrowed(&self) -> Option<bool> {
-        self.is_borrowed
+        let is_borrowed = self.references > 0;
+        (is_borrowed || !self.can_have_more).then_some(is_borrowed)
     }
 
     /// The same type under one more name.

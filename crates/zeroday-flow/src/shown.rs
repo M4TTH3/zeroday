@@ -23,11 +23,19 @@ pub fn fields_in_text(project: &Project, ty: &Type, interface: &str) -> Option<V
     if !project.is_own(&ty.name) {
         return None;
     }
-    match own_impls(project, &ty.name, interface)[..] {
-        [function] => read_from_self(project, function, &ty.name),
-        [] if interface == "Display" => by_attribute::fields(project, &ty.name),
-        _ => None,
+    if interface == "Display" && own_impls(project, &ty.name, interface).is_empty() {
+        return by_attribute::fields(project, &ty.name);
     }
+    shown_by_hand(project, &ty.name, interface)
+}
+
+/// The fields that your own `impl Debug` or `impl Display` shows. `None` if there is none, or more
+/// than one.
+fn shown_by_hand(project: &Project, ty: &str, interface: &str) -> Option<Vec<Shown>> {
+    let [function] = own_impls(project, ty, interface)[..] else {
+        return None;
+    };
+    read_from_self(project, function, ty)
 }
 
 /// The ways from a value to all that a text shows of it. After `#[error("no {0}")] Load(Fault)`,

@@ -5,9 +5,10 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::{Calls, Certainty, Found, Guess};
+use super::{Caller, Calls, Certainty, Found, MAX_TARGETS};
 use crate::project::{Place, Project};
 use crate::ty::Type;
+use crate::types::{Implicit, Turned};
 use crate::{Kind, NodeId, Tree};
 
 /// How many calls we look at for one input. With more, any `from` stays possible.
@@ -18,9 +19,17 @@ const MAX_CALLS: usize = 200;
 pub(super) struct Through {
     /// The number of the list for a function that some code calls without its name.
     numbers: HashMap<(Place, usize), usize>,
-    /// Each call that a way can come from. `true` means that it only passes on an input of the
-    /// function around it, so there the same list says who comes next.
-    lists: Vec<HashMap<Place, bool>>,
+    /// Each call that a way can come from.
+    lists: Vec<HashMap<Place, Comes>>,
+}
+
+/// Where the value comes from that a call gives.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Comes {
+    /// The function around the call makes it, so it does not matter who calls that one.
+    Here,
+    /// It is an input of the function around the call. The same list says who can give it.
+    FromCaller,
 }
 
 impl Through {
@@ -28,10 +37,9 @@ impl Through {
         self.numbers.get(&(call, to)).copied()
     }
 
-    /// Whether a way with this list can come from a call. If so, the list for the way before that.
-    pub fn next(&self, list: usize, call: Place) -> Option<Option<usize>> {
-        let is_passed = self.lists[list].get(&call)?;
-        Some(is_passed.then_some(list))
+    /// `None` if no way with this list comes from the call.
+    pub fn comes(&self, list: usize, call: Place) -> Option<Comes> {
+        self.lists[list].get(&call).copied()
     }
 }
 
@@ -80,31 +88,68 @@ impl Sources {
     }
 
     /// Every call that can lead to a `from` for these types, see [`Through`].
-    fn calls_with(&self, types: &[usize]) -> HashMap<Place, bool> {
+    fn calls_with(&self, types: &[usize]) -> HashMap<Place, Comes> {
         let is_it = |ty: usize| types.contains(&ty);
         let inputs = self.with(is_it);
         let passed = self.passed.iter().filter(|(_, from, _)| inputs[*from]);
-        let mut calls: HashMap<Place, bool> = passed.map(|(call, ..)| (*call, true)).collect();
+        let passed = passed.map(|(call, ..)| (*call, Comes::FromCaller));
         let known = self.known.iter().filter(|(_, ty, _)| is_it(*ty));
-        let known = known.map(|(call, ..)| *call);
-        calls.extend(
-            known
-                .chain(self.unclear.iter().copied())
-                .map(|call| (call, false)),
-        );
-        calls
+        let here = known.map(|(call, ..)| call).chain(&self.unclear);
+        passed
+            .chain(here.map(|call| (*call, Comes::Here)))
+            .collect()
+    }
+
+    /// Where an `id.into()` goes, by where it goes for each of the types. `all` has what fits
+    /// without them. If it is not always the same, this also says for each function which types
+    /// lead there, by their numbers.
+    fn lead_to(&self, ways: Vec<Found>, all: &Found) -> (Found, Vec<(usize, Vec<usize>)>) {
+        let mut found = Found::default();
+        for way in &ways {
+            found.add(way.clone());
+        }
+        found.is_unsure |= ways.iter().any(|way| way.functions != ways[0].functions);
+        if !self.open.is_empty() || !self.unclear.is_empty() {
+            // If there are too many, those that nobody is known to mean have to go.
+            let is_new = |to: &usize| !found.functions.contains(to);
+            let others = all.functions.iter().copied().filter(is_new);
+            let others: Vec<usize> = others.collect();
+            let room = MAX_TARGETS - found.functions.len();
+            found.add(Found {
+                is_cut: all.is_cut || others.len() > room,
+                functions: others.into_iter().take(room).collect(),
+                ..*all
+            });
+            found.is_unsure = true;
+        }
+        if !found.is_unsure {
+            return (found, Vec::new());
+        }
+        let types_to = |&to: &usize| {
+            let all = ways.iter().enumerate();
+            let types = all.filter(|(_, way)| way.functions.contains(&to));
+            (to, types.map(|(number, _)| number).collect())
+        };
+        let types = found.functions.iter().map(types_to).collect();
+        (found, types)
     }
 }
+
+/// Where an `id.into()` goes for each type of the [`Sources`].
+type Ways = Rc<[Implicit]>;
 
 /// What we have to know about the whole project. Most projects never need it.
 #[derive(Default)]
 struct Known<'p> {
     /// All that can call each function, by its number.
-    callers: OnceCell<HashMap<usize, Vec<Place>>>,
+    callers: OnceCell<Vec<Vec<Caller>>>,
     /// Every word where we do not see each call: in the macros of the project, and in code that
     /// nobody could read.
     hidden: OnceCell<HashSet<&'p str>>,
     sources: HashMap<Input, Option<Rc<Sources>>>,
+    /// For all that somebody turns an input into. The same `id.into()` can be there hundreds of
+    /// times.
+    turned: HashMap<Input, Vec<(Turned, Ways)>>,
 }
 
 impl Calls {
@@ -121,7 +166,7 @@ impl Calls {
                     node: call.node,
                     ..function.place
                 };
-                if !call.found.is_unsure || call.found.is_cut {
+                if !call.found.is_unsure {
                     continue;
                 }
                 let Some(input) = what_turns(project, place) else {
@@ -135,8 +180,20 @@ impl Calls {
                         sources
                     }
                 };
-                let Some(sources) = sources else { continue };
-                let (targets, types) = self.given_by(project, place, &call.found, &sources);
+                let (Some(sources), Some(turned)) = (sources, project.turned_into(place)) else {
+                    continue;
+                };
+                let all = known.turned.entry(input).or_default();
+                let ways = match all.iter().find(|(other, _)| *other == turned) {
+                    Some((_, ways)) => ways.clone(),
+                    None => {
+                        let ways: Ways = project.converted(&sources.types, &turned).into();
+                        all.push((turned, ways.clone()));
+                        ways
+                    }
+                };
+                let ways = ways.iter().map(|ways| self.of_ways(project, place, ways));
+                let (targets, types) = sources.lead_to(ways.collect(), &call.found);
                 for (to, types) in types {
                     let list = shared
                         .entry((input, types))
@@ -160,41 +217,6 @@ impl Calls {
         }
     }
 
-    /// Where an `id.into()` goes for all sources of the `id`. If that is not always the same, this
-    /// also says for each function which types lead there, by their numbers.
-    fn given_by(
-        &self,
-        project: &Project,
-        at: Place,
-        old: &Found,
-        sources: &Sources,
-    ) -> (Found, Vec<(usize, Vec<usize>)>) {
-        let ways = |ty: &Type| {
-            let ways = project.converted_from(at, ty.clone());
-            self.of_ways(project, at, ways)
-        };
-        let ways: Vec<Found> = sources.types.iter().map(ways).collect();
-        let is_all = sources.open.is_empty() && sources.unclear.is_empty();
-        let mut found = Found::default();
-        for way in &ways {
-            found.add(way.clone());
-        }
-        found.is_unsure |= ways.iter().any(|way| way.functions != ways[0].functions);
-        if !is_all {
-            found = old.clone();
-        }
-        if !found.is_unsure {
-            return (found, Vec::new());
-        }
-        let types_to = |&to: &usize| {
-            let all = ways.iter().enumerate();
-            let types = all.filter(|(_, way)| way.functions.contains(&to));
-            (to, types.map(|(number, _)| number).collect())
-        };
-        let types = found.functions.iter().map(types_to).collect();
-        (found, types)
-    }
-
     /// `None` if there is nothing to find out, or if it is too much.
     fn sources_of<'p>(
         &self,
@@ -212,12 +234,11 @@ impl Calls {
             if !self.has_all_callers(project, function, known) {
                 found.open.push(to);
             }
-            let callers = known.callers.get_or_init(|| self.all_callers());
-            let callers = callers.get(self.numbers.get(&function)?).into_iter();
+            let callers = known.callers.get_or_init(|| self.find_callers());
+            let callers = &callers[*self.numbers.get(&function)?];
             // Those in macros and attributes are in no function.
-            let outside = self.callers_outside(project, function).iter();
-            let outside = outside.map(|caller| caller.call);
-            for call in callers.flatten().copied().chain(outside) {
+            let outside = self.callers_outside(project, function);
+            for &Caller { call, .. } in callers.iter().chain(outside) {
                 left = left.checked_sub(1)?;
                 let given = project.inputs_of_call(call, function).into_iter();
                 let mut given = given.filter(|(own, _)| *own == param);
@@ -239,7 +260,9 @@ impl Calls {
                     found.unclear.push(call);
                     continue;
                 };
-                let number = found.types.iter().position(|other| *other == ty);
+                // A `Key` and a `&Key` have the same name, but not the same `from`.
+                let is_it = |other: &Type| *other == ty && other.is_borrowed() == ty.is_borrowed();
+                let number = found.types.iter().position(is_it);
                 let number = number.unwrap_or_else(|| {
                     found.types.push(ty);
                     found.types.len() - 1
@@ -266,8 +289,6 @@ impl Calls {
             // Others can call it through the trait.
             Kind::Impl { interface, .. } => interface.is_some(),
             Kind::Interface { .. } => true,
-            // What a macro makes can have other names.
-            Kind::Other { name, .. } => *name == "macro_rules",
             _ => false,
         };
         !tree.around(function.node).any(is_hidden)
@@ -277,22 +298,6 @@ impl Calls {
                 .hidden
                 .get_or_init(|| hidden_words(project))
                 .contains(name)
-    }
-
-    fn all_callers(&self) -> HashMap<usize, Vec<Place>> {
-        let mut callers: HashMap<usize, Vec<Place>> = HashMap::new();
-        for function in &self.functions {
-            for call in function.all_calls() {
-                let place = Place {
-                    node: call.node,
-                    ..function.place
-                };
-                for &to in &*self.functions_of(call, || Guess::Any) {
-                    callers.entry(to).or_default().push(place);
-                }
-            }
-        }
-        callers
     }
 }
 

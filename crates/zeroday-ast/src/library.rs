@@ -233,7 +233,7 @@ fn of_reqwest(
         ("Response", "bytes") => Type::plain("bytes::Bytes"),
         ("Response", "chunk") => option(Type::plain("bytes::Bytes")),
         ("Response", "error_for_status") => owner.clone().owned(),
-        ("Response", "error_for_status_ref") => owner.clone().lent(),
+        ("Response", "error_for_status_ref") => owner.clone().owned().lent(),
         ("Response", "json") => given().unwrap_or_else(Type::unknown),
         ("Response", "text" | "text_with_charset") => Type::plain("String"),
         _ => return None,

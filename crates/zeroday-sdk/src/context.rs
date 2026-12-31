@@ -198,6 +198,9 @@ impl<'a> ProjectCx<'a> {
     /// }
     /// ```
     ///
+    /// The order says nothing about which one a server asks first. In actix the first one that fits
+    /// wins, so a `/{name}` can hide an `/about` that comes after it.
+    ///
     /// If something is not clear, it says so: see [`Endpoint::path`], [`Endpoint::handlers`],
     /// [`Endpoint::possible_layers`] and [`Endpoint::is_served`]. A server that a macro of
     /// another library makes is not found.

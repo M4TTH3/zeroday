@@ -44,7 +44,13 @@ pub fn gives(method: &str) -> Option<Gives> {
         | "wrap_err_with" => Gives::OtherError,
         "transpose" => Gives::Swapped,
         "inspect" | "inspect_err" => Gives::Itself,
-        "boxed" | "fuse" | "in_current_span" | "instrument" => Gives::Around,
+        "boxed"
+        | "boxed_local"
+        | "fuse"
+        | "in_current_span"
+        | "instrument"
+        | "with_current_subscriber"
+        | "with_subscriber" => Gives::Around,
         "into_inner" => Gives::Held,
         _ => return None,
     })
@@ -87,6 +93,7 @@ mod tests {
             ("transpose", Some(Gives::Swapped)),
             ("inspect_err", Some(Gives::Itself)),
             ("boxed", Some(Gives::Around)),
+            ("with_subscriber", Some(Gives::Around)),
             ("into_inner", Some(Gives::Held)),
             // These give something else, or nobody knows them.
             ("len", None),

@@ -34,8 +34,8 @@ enum Step<'a> {
     Read(Code<'a>),
     /// Takes the last two numbers, and does something such as `+`.
     Join(&'a str),
-    /// The number has to fit in this type.
-    Fit(&'a str),
+    /// The number has to fit in the type with this largest number.
+    Fit(Option<u128>),
     /// Each of the last ones is possible.
     Any(usize),
     /// Nobody knows the last number if this goes to a function of the project.
@@ -48,7 +48,8 @@ impl<'a> Code<'a> {
     /// the project, and a variable without `mut`. Another type does not matter, as in
     /// `u64::from(MAX)`.
     ///
-    /// `None` for everything else, such as `count + 1`, a constant of a library, `-1` or `0.5`.
+    /// `None` for everything else, such as `count + 1`, a constant of a library, `-1`, `0.5`,
+    /// or `1 << 31` in an `i32`, which is below zero.
     /// It is also `None` if there are several, as for a constant with another value for each
     /// system, or for `if fast { 10 } else { 60 }`. [`Code::possible_numbers`] gives all of those.
     ///
@@ -121,8 +122,8 @@ impl<'a> Code<'a> {
                     left.flat_map(|left| right.iter().map(move |&right| join(left, right)))
                         .collect()
                 }
-                Step::Fit(ty) => {
-                    let fits = |number: &u128| largest(ty).is_none_or(|max| *number <= max);
+                Step::Fit(max) => {
+                    let fits = |number: &u128| max.is_none_or(|max| *number <= max);
                     let numbers = done.pop().unwrap_or_default().into_iter();
                     numbers.map(|number| number.filter(fits)).collect()
                 }
@@ -178,6 +179,46 @@ impl<'a> Code<'a> {
         false
     }
 
+    /// Whether nobody knows the type that says what this number is. The `1 << 31` in a list can be
+    /// for an `i32` or for a `u32`.
+    pub(crate) fn needs_type(self) -> bool {
+        /// Every type has room for this.
+        const SMALL: u128 = i8::MAX as u128;
+
+        let mut shifts = self.inside().filter(|code| code.is_shift());
+        shifts.any(|code| code.room().is_none() && code.number().is_none_or(|it| it > SMALL))
+    }
+
+    fn is_shift(self) -> bool {
+        matches!(*self.kind(), Kind::Binary { op, .. } if self.text_of(op) == "<<")
+    }
+
+    /// The largest number of the type that a `1 << 31` has, if we know it. The type can also be
+    /// written at the constant, as in `const TOP: i32 = 1 << 31 | 1;`.
+    fn room(self) -> Option<u128> {
+        let room = |code: Code| largest(&code.type_of()?.name);
+        let own = room(self);
+        if own.is_some() {
+            return own;
+        }
+        let mut at = self;
+        for around in self.around().take(MAX_PARTS) {
+            match *around.kind() {
+                Kind::Binary { op, left, .. } => match around.text_of(op) {
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {}
+                    "<<" | ">>" if left == at.place.node => {}
+                    _ => break,
+                },
+                Kind::Unary { .. } => {}
+                Kind::Global { .. } => return room(around),
+                Kind::Let { pattern, .. } => return room(around.at(pattern)),
+                _ => break,
+            }
+            at = around;
+        }
+        room(at)
+    }
+
     /// Whether it is the `N` of `fn read<const N: usize>()`. There can be a constant with the same
     /// name, but this is not it.
     fn is_generic(self) -> bool {
@@ -212,10 +253,18 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
     Some(match *code.kind() {
         Kind::Binary { op, left, right } => {
             let [left, right] = [left, right].map(|side| Step::Read(code.at(side)));
-            vec![Step::Join(code.text_of(op)), right, left]
+            let mut steps = vec![Step::Join(code.text_of(op)), right, left];
+            // For the other signs, a number that is too large does not compile.
+            if code.is_shift() {
+                steps.insert(0, Step::Fit(code.room()));
+            }
+            steps
         }
         Kind::Cast { value, ty } => {
-            vec![Step::Fit(code.at(ty).name()), Step::Read(code.at(value))]
+            vec![
+                Step::Fit(largest(code.at(ty).name())),
+                Step::Read(code.at(value)),
+            ]
         }
         Kind::Path { .. } => {
             let values = code.fixed_values();
@@ -257,8 +306,8 @@ fn steps_of_call(code: Code<'_>) -> Option<Vec<Step<'_>>> {
     steps.extend(match (code.kind(), code.name(), &args[..]) {
         (&Kind::Call { callee, .. }, "from" | "try_from", &[value]) => {
             let mut path = code.at(callee).text().rsplit("::");
-            let ty = path.nth(1).filter(|&ty| largest(ty).is_some())?;
-            vec![Step::Fit(ty), Step::Read(value)]
+            let max = largest(path.nth(1)?)?;
+            vec![Step::Fit(Some(max)), Step::Read(value)]
         }
         (Kind::Call { .. }, sign @ ("max" | "min"), &[left, right]) => {
             vec![Step::Join(sign), Step::Read(right), Step::Read(left)]

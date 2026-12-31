@@ -14,13 +14,13 @@ impl Calls {
     /// Where some code goes without naming it.
     pub(super) fn of_implicit(&self, project: &Project, at: Place) -> Found {
         let has = |interface: &str| self.interfaces.contains(interface);
-        self.of_ways(project, at, project.implicit_calls(at, &has))
+        self.of_ways(project, at, &project.implicit_calls(at, &has))
     }
 
-    pub(super) fn of_ways(&self, project: &Project, at: Place, implicit: Implicit) -> Found {
+    pub(super) fn of_ways(&self, project: &Project, at: Place, implicit: &Implicit) -> Found {
         let mut found = Found::default();
-        for ways in implicit.calls {
-            found.add(self.of_places(project, &ways));
+        for ways in &implicit.calls {
+            found.add(self.of_places(project, ways));
         }
         found.limit(implicit.certainty);
         self.keep_together(project, at, &mut found);

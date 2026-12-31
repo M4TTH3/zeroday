@@ -6,6 +6,7 @@ use std::ops::Not;
 
 use zeroday_ast::{File, Kind, Literal, NodeId, Place, Project, Tree, VariableId, macro_name};
 
+use crate::foreign;
 use crate::library;
 
 /// How many parts a test can have, with those in your own functions. Real ones have about ten.
@@ -357,7 +358,7 @@ pub fn gives_all_letters(project: &Project, call: Place) -> bool {
     let method = tree.text(*method);
     let calls = project.calls();
     library::gives_all_letters(method)
-        && !calls.is_added(method)
+        && !foreign::can_be_added(project, call)
         && calls.named_targets(project, call).is_empty()
 }
 

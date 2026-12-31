@@ -923,7 +923,7 @@ impl<'a> Sites<'a> {
         library::is_a_view(name)
             && !is_other
             && self.own_functions(call).is_empty()
-            && !self.project.calls().is_added(name)
+            && !foreign::can_be_added(self.project, self.place(call))
     }
 
     /// The inputs of this function that can be functions, by number. That is
@@ -1845,7 +1845,7 @@ impl<'a> Sites<'a> {
         let is_of_a_text = library::writes_to_it(name)
             || matches!(library::function(name), Some(effect) if effect != Effect::Clean);
         // With a trait, `hash.with(name)` can be your own, and give the name.
-        let is_added = self.project.calls().is_added(name);
+        let is_added = foreign::can_be_added(self.project, self.place(node));
         let is_it = is_method && !is_of_a_text && !is_added && !self.is_own(node);
         let Some(&first) = args.first().filter(|_| is_it) else {
             return false;

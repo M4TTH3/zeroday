@@ -152,6 +152,7 @@ fn a_future_has_a_type_of_its_own() {
             ("b", of_user),
             ("c", "<C>"),
             ("later().boxed()", of_user),
+            ("later().instrument(span)", of_user),
             ("load().map(|it| it.is_ok())", "std::future::Future<bool>"),
             (
                 "tokio::fs::File::open(text)",
@@ -278,6 +279,69 @@ fn a_guard_says_which_lock_it_is_from() {
             "{names:?}"
         );
     }
+}
+
+/// An `ArcSwap` lends out the `Arc` that it holds.
+#[test]
+fn an_arc_swap_gives_what_it_holds() {
+    let start = "use arc_swap::{ArcSwap, ArcSwapAny, ArcSwapOption}; use std::sync::Arc;
+        struct User { id: i64 } struct S {
+            user: ArcSwap<User>, all: Arc<ArcSwap<Vec<User>>>, maybe: ArcSwapOption<User>,
+            any: ArcSwapAny<Arc<User>>,
+        }
+        fn f(s: S) {";
+    check(
+        start,
+        &[
+            (
+                "s.user.load()",
+                "arc_swap::Guard<std::sync::Arc<crate::User>>",
+            ),
+            ("s.user.load().id", "i64"),
+            ("s.user.load().clone()", "std::sync::Arc<crate::User>"),
+            ("s.user.load_full()", "std::sync::Arc<crate::User>"),
+            ("s.user.swap(x())", "std::sync::Arc<crate::User>"),
+            ("s.any.load().id", "i64"),
+            ("s.maybe.load_full()", "Option<std::sync::Arc<crate::User>>"),
+            ("s.maybe.load().as_ref().unwrap().id", "i64"),
+            (
+                "if let Some(user) = &*s.maybe.load() { see(user.id) }",
+                "i64",
+            ),
+            ("for user in s.all.load().iter() { see(user.id) }", "i64"),
+            ("for user in s.all.load().as_ref() { see(user.id) }", "i64"),
+            ("s.user.store(x())", "-"),
+            (
+                "ArcSwap::from_pointee(s.user.load_full())",
+                "arc_swap::ArcSwap<std::sync::Arc<crate::User>>",
+            ),
+            (
+                "ArcSwap::new(s.user.load_full())",
+                "arc_swap::ArcSwap<crate::User>",
+            ),
+            ("ArcSwap::from(s.user.load_full()).load().id", "i64"),
+        ],
+    );
+}
+
+/// The one of a pointer comes before the one of what is in it.
+#[test]
+fn as_ref_of_a_pointer_gives_what_is_in_it() {
+    let start = "use std::sync::{Arc, Mutex}; struct User { id: i64 }
+        impl AsRef<str> for User { fn as_ref(&self) -> &str { todo!() } }
+        fn f(one: Arc<User>, maybe: Arc<Option<User>>, mut own: Box<User>, all: Arc<Vec<User>>,
+             lock: Mutex<Option<User>>, plain: User) {";
+    check(
+        start,
+        &[
+            ("one.as_ref()", "crate::User"),
+            ("own.as_mut().id", "i64"),
+            ("maybe.as_ref()", "Option<crate::User>"),
+            ("for user in all.as_ref() { see(user.id) }", "i64"),
+            ("lock.lock().unwrap().as_ref()", "Option<crate::User>"),
+            ("plain.as_ref()", "str"),
+        ],
+    );
 }
 
 /// What goes through containers, closures and patterns.
@@ -625,7 +689,7 @@ fn a_type_says_whether_it_is_borrowed() {
             own: User, user: &User, long: &'static mut User, s: S, r: &S<'_>, shown: Shown, alias: Own, of: &Own,
             all: Vec<User>, seen: &Vec<User>, refs: Vec<&User>, some: Option<User>, map: HashMap<u8, User>,
             arc: Arc<User>, t: T, t2: &T, any: impl Load, one: &dyn Load, open: Box<dyn Load>, slice: &[User],
-            plain: &Plain, bits: &Bits,
+            plain: &Plain, bits: &Bits, twice: &'static &User, thrice: &mut &&User,
         ) {";
     let yes = [
         "user",
@@ -663,6 +727,20 @@ fn a_type_says_whether_it_is_borrowed() {
         "own.name.as_str()",
         // It has no `Clone`, so this is one of the reference.
         "plain.clone()",
+        // One `&` less, and there is still one.
+        "*&&own",
+        "*&user",
+        "refs.first().copied().unwrap()",
+        "refs.iter().map(|&user| see(user))",
+        "for user in &refs { see(*user) }",
+        "for &user in refs.iter() { see(user) }",
+        "if let Some(user) = &Some(user) { see(*user) }",
+        "twice.clone()",
+        "*twice",
+        "*thrice",
+        "**thrice",
+        "own.name.as_str().clone()",
+        "&*own.name",
     ];
     let no = [
         "own",
@@ -690,6 +768,11 @@ fn a_type_says_whether_it_is_borrowed() {
         "if let Some(user) = some { see(user) }",
         "let S { user, .. } = s; user",
         "own.name.len()",
+        "**&&own",
+        "**twice",
+        "***thrice",
+        "refs.iter().map(|&&user| see(user))",
+        "*own.name",
         "own.id + 1",
         "format!(\"{}\", 1)",
     ];
@@ -1707,12 +1790,35 @@ fn into_of_an_input_gives_what_the_function_asks_for() {
             "fn f(x: impl Into<Id>) { let y: u8 = x.into(); see(y); }",
             "u8",
         ),
+        // It does not matter which trait comes first.
+        ("fn f(x: impl Copy + Into<Id>) { see(x.into()); }", id),
+        (
+            "fn f(x: impl Send + Copy + Into<Id>) { see(x.into()); }",
+            id,
+        ),
+        ("fn f(x: impl Named + Into<Id>) { see(x.into()); }", id),
+        ("fn f(x: impl Into<Id> + Named) { see(x.into()); }", id),
+        (
+            "fn f(x: impl Copy + Into<Id>) { let y = x; see(y.into()); }",
+            id,
+        ),
+        // An own trait can ask for it too.
+        ("fn f(x: impl Turns) { see(x.into()); }", id),
+        ("fn f<T: Turns>(x: T) { see(x.into()); }", id),
+        ("fn f<T: Turns + Into<Id>>(x: T) { see(x.into()); }", id),
+        ("fn f<T: Turns + Into<u8>>(x: T) { see(x.into()); }", "-"),
+        ("fn f<T: TurnsInto<Id>>(x: T) { see(x.into()); }", "-"),
         ("fn f<T: Into<Id> + Into<u8>>(x: T) { see(x.into()); }", "-"),
         ("fn f<T: Copy>(x: T) { see(x.into()); }", "-"),
         ("fn f<T: TryInto<Id>>(x: T) { see(x.into()); }", "-"),
         ("fn f(x: Id) { see(x.into()); }", "-"),
+        // It asks nothing of the reference.
+        ("fn f<T: Into<Id>>(x: T) { see((&x).into()); }", "-"),
     ] {
-        let code = format!("pub struct Id; fn see<T>(x: T) {{}} {function}");
+        let code = format!(
+            "pub struct Id; trait Named {{}} trait Turns: Into<Id> {{}} trait TurnsInto<T>: Into<T> {{}}
+            fn see<T>(x: T) {{}} {function}"
+        );
         assert_eq!(type_in(&code), expected, "{function}");
     }
 }
