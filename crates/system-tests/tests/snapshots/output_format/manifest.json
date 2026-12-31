@@ -20,13 +20,16 @@
   },
   "rules": [
     {
-      "id": "unwrap"
+      "id": "unwrap",
+      "seconds": 0.0
     },
     {
-      "id": "raw-query"
+      "id": "raw-query",
+      "seconds": 0.0
     },
     {
-      "id": "no-recursion"
+      "id": "no-recursion",
+      "seconds": 0.0
     }
   ],
   "groups": [],

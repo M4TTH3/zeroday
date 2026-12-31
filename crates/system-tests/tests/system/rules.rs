@@ -286,3 +286,49 @@ fn one_rule_cannot_fill_the_disk() {
         scan.problems()
     );
 }
+
+#[test]
+fn a_scan_can_run_only_one_rule() {
+    let code = "\
+fn f(x: Option<u8>) {
+    x.unwrap(); // zeroday: allow(unwrap) fine
+    x.unwrap(); // zeroday: allow(unwrap-in-tests) fine
+    x.unwrap(); // zeroday: allow(unwarp) fine
+}
+";
+    let test = SystemTest::new()
+        .rules("unwrap,unwrap-in-tests,no-recursion")
+        .file("src/lib.rs", code);
+    let ran = |args: &[&str]| {
+        let scan = test.scan_with(args);
+        assert_eq!(scan.exit_code, 0, "{}", scan.stderr);
+        let manifest = scan.manifest();
+        let rules = manifest["rules"].as_array().unwrap().iter();
+        let name = |rule: &serde_json::Value| {
+            assert!(rule["seconds"].as_f64().unwrap() < 60.0);
+            rule["id"].as_str().unwrap().to_owned()
+        };
+        (
+            rules.map(name).collect::<Vec<_>>(),
+            scan.issues().len(),
+            scan.problems(),
+        )
+    };
+    let typo = "src/lib.rs ignores a rule that does not exist on line 4";
+    let (rules, issues, problems) = ran(&[]);
+    assert_eq!(rules, ["unwrap", "unwrap-in-tests", "no-recursion"]);
+    assert_eq!(issues, 6);
+    assert_eq!(problems, [typo]);
+    // A comment for a rule that did not run is no problem.
+    let (rules, issues, problems) = ran(&["--rule", "no-recursion"]);
+    assert_eq!((rules, issues), (vec!["no-recursion".to_owned()], 0));
+    assert_eq!(problems, [typo]);
+    let (rules, issues, _) = ran(&["--rule", "no-recursion", "--rule", "unwrap"]);
+    assert_eq!((rules.len(), issues), (2, 3));
+
+    let scan = test.scan_with(&["--rule", "unwarp"]);
+    assert_eq!(scan.exit_code, 2);
+    let expected =
+        "there is no rule called unwarp. There are unwrap, unwrap-in-tests, no-recursion";
+    assert!(scan.stderr.contains(expected), "{}", scan.stderr);
+}

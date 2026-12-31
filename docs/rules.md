@@ -114,6 +114,12 @@ $ cargo zeroday outline 'text[..200]'
 Index(Path text, range(200))
 ```
 
+While you work on a rule, a scan with `--rule` only runs that one. `rules` in the manifest says how many seconds each rule took, so without `--rule` you see which one is slow:
+
+```bash
+cargo zeroday scan . --out zeroday-out --rule delete-needs-permission
+```
+
 ### Ask what the code does
 
 A rule does not have to go by names alone:
@@ -121,19 +127,32 @@ A rule does not have to go by names alone:
 | You want to know | Use |
 |---|---|
 | Whether some code only runs if a check said yes | `code.is_allowed_by("crate::auth::check")` |
+| Whether some code only runs if a call gave no error | `code.is_after_success_of("crate::db::save")`, or `cx.successes(..)` for more than a name |
+| Which calls gave an error each time some code runs | `code.failed_before()` |
 | What always runs before some code | `code.is_always_after(..)` |
 | Whether a function always does something, itself or through others | `function.always_calls("crate::audit")`, or `cx.always(..)` for more than a name |
+| Where a variable can change after its `let` | `variable.variable_changes()` |
 | Where a function can end without something, such as a `commit` | `begin.exits_without(..)` |
 | What runs while a lock or a file is still open | `lock.code_while_alive()` |
+| What happens to a value in the end, such as a program that nobody waits for: dropped, given to a call, returned or put into a field | `spawn.value_ends()`, or `value_ends_without(..)` for what somebody forgot |
+| What can leave a loop or a block: `break`, `return`, `?` and macros such as `bail!` | `one_loop.ways_out()` |
+| All code that has a value, as each `job` after `let job = start()?` | `start.value_uses()` |
+| Which arms of a `match` can take a variant, and which ones hide a new variant, as `_` does | `one_match.arms_for("crate::Error::Io")`, `one_match.arms_for_others()` |
 | Which `if` or `match` decides whether some code runs | `code.conditions()` |
 | Who calls a function, and what it can end up calling | `function.possible_callers()`, `function.reaches("sqlx::query")` |
 | What a function ends up doing, or everybody who gets to some code | `cx.walk()` |
 | What a value is without `&`, `?`, `.unwrap()` or `.clone()`, and what a variable was made from | `code.unwrapped()`, `code.without_casts()`, `code.made_from()` |
+| Whether a variable is the `e` in `Err(e)` or `map_err(\|e\| ..)`, and what that error comes from | `code.made_from_error()` |
+| Whether two pieces of code are the same value, as `from_secs(60)` and `from_secs(MINUTE)` | `a.is_same_value(b)` |
+| What a field gets, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Which texts a query can be, with constants, variables and `format!` | `query.possible_texts()` |
 | Where a number has a maximum | `cx.maximums()` |
 | Whether some code is there on Windows, or with a feature | `code.is_built(..)` |
+| The package that some code is in, with its features and dependencies | `code.package()`, or `cx.packages()` for all |
 | Which types have a trait | `cx.impls_of("crate::jobs::Job")`, with `self_type()` for each |
-| What a type derives, and what its attributes and comments say | `ty.derives("Serialize")`, `ty.attribute_args("serde")`, `ty.docs()` |
+| What a type derives, and what its attributes and comments say | `ty.derives("Serialize")`, `ty.has_attribute("deprecated")`, `ty.attribute_args("serde")`, `ty.docs()` |
+| Whether somebody wrote a reason above some code, beside it, or in the middle of a chain | `code.comments()` |
+| What is in a tuple or an array, such as `(1, x)` | `tuple.parts()` |
 
 If zeroday cannot know something, it does not guess in silence. The docs of each say what you get then, such as `None`, or a `no` from `is_always_after`. The [rules of a small shop](../crates/system-tests/src/shop.rs) use most of these.
 

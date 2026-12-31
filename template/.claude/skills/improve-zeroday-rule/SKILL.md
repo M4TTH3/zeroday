@@ -47,7 +47,7 @@ Run the tests, and see the new ones fail. A wrong answer to an example only show
 Before you change the rule, save what it finds now:
 
 ```bash
-Z scan . --out zeroday-out/before
+Z scan . --out zeroday-out/before --rule my-rule
 ```
 
 | Why it was wrong | What to change |
@@ -77,7 +77,7 @@ These can hide real bugs, so ask the user before you do one of them: remove an e
 Scan with the new rule, and compare:
 
 ```bash
-Z scan . --out zeroday-out/after
+Z scan . --out zeroday-out/after --rule my-rule
 diff -r zeroday-out/before/issues zeroday-out/after/issues
 ```
 

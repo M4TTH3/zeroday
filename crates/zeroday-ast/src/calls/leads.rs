@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::around::Surroundings;
 use super::{Calls, Certainty};
-use crate::{Kind, NodeId, Place, Project};
+use crate::{Kind, NodeId, Place, Project, Tree};
 
 /// Which calls to follow.
 #[derive(Clone, Copy)]
@@ -86,7 +86,9 @@ impl Leads {
     fn steps_from(&self, project: &Project, code: Place) -> Vec<(Vec<Place>, Step)> {
         let mut found = Vec::new();
         let mut seen = HashSet::from([code.node]);
-        let mut todo = VecDeque::from([(Vec::new(), code)]);
+        let functions = functions_of(&project.file(code.file).tree, code.node);
+        let starts = functions.into_iter().map(|node| Place { node, ..code });
+        let mut todo: VecDeque<_> = starts.map(|start| (Vec::new(), start)).collect();
         while let Some((start, code)) = todo.pop_front() {
             let tree = &project.file(code.file).tree;
             let is_owner = is_owner(tree.kind(code.node));
@@ -125,6 +127,19 @@ impl Leads {
         }
         found
     }
+}
+
+/// The functions in an `impl`, a trait, a module or a file. For other code, that is the code itself.
+fn functions_of(tree: &Tree, code: NodeId) -> Vec<NodeId> {
+    let has_functions = matches!(
+        tree.kind(code),
+        Kind::File { .. } | Kind::Impl { .. } | Kind::Interface { .. } | Kind::Module { .. }
+    );
+    if !has_functions {
+        return vec![code];
+    }
+    let is_function = |id: &NodeId| is_owner(tree.kind(*id));
+    tree.inside(code).filter(is_function).collect()
 }
 
 /// The variables in some code that hold a closure or an `async` block, and that one.

@@ -42,9 +42,14 @@
 A rule can now ask what code does, and not only what it is called. [All questions](docs/rules.md#ask-what-the-code-does)
 
 - What runs: `is_allowed_by` finds code that also runs if a check said no. `is_always_after`, `exits_without` and `code_while_alive` know branches, loops, `return` and `?`, and `walk` gives the ways from one function to another, also through `x.into()` and `x?`. `impls_of` finds every `impl` of a trait.
-- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `limited_numbers` find numbers with a maximum. `type_of` knows many more types, such as those of files, programs, pointers and what tokio gives.
+- How code ends: `ways_out` lists every `break`, `return` and `?` that leaves a loop or block. `is_after_success_of` and `failed_before` know if a call went well before some code runs, and `arms_for_others` finds the arm of a `match` for all variants that nobody names.
+- What happens to a value: `value_ends` says if it is dropped, returned, given to a call or put in a field. `made_from` also works for the variable of a closure or an arm, and `made_from_error` says if that is the error.
+- What a value is: `possible_texts` reads the query out of `format!`, constants and variables. `maximums` and `limited_numbers` find numbers with a maximum. `type_of` knows many more types, such as those of files, programs, pointers and what tokio gives. `is_same_value` compares two values, and `field_values` finds what a constructor of yours puts in a field.
+- What is around code: `package` gives the package with its features and dependencies, `comments` those beside the code, and `has_attribute` any attribute.
 - What a web server does: `endpoints` lists every address, with the function that answers and the layers around it.
 - Less guessing: `is_surely_named` and `sure_targets` are for what makes code fine, `is_named` and `possible_targets` for what may be a problem. `problems` in the manifest lists every `crate::` name that does not exist.
+- `scan --rule my-rule` only runs one rule, and the manifest says how many seconds each rule took.
+- `is_allowed_by` also says yes after `check(user).unwrap()` and `.expect(..)`, because nothing runs after a panic.
 
 **For your AI agent**
 

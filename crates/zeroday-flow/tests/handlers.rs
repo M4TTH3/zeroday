@@ -499,6 +499,64 @@ fn requests_that_the_program_sends() {
     ]);
 }
 
+/// What a program sends can have any body, and so can what it gets.
+#[test]
+fn requests_with_any_body() {
+    let with = |code: &str| {
+        format!(
+            "impl Http {{ pub fn send<B: Into<Body>>(&self, r: http::Request<B>) {{ sqlx::query(r.uri().path()); }} {code} }}"
+        )
+    };
+    let made =
+        "fn get(&self, to: S) { self.send(http::Request::builder().uri(to).body(Body::empty())?) }";
+    none_are_found(&[
+        &with(made),
+        &with(
+            "fn post(&self, to: S) { let r = http::Request::post(to).body(\"a\")?; self.send(r) }",
+        ),
+    ]);
+    all_are_found(&[
+        &with(""),
+        &with("fn pass(&self, r: R) { self.send(r) }"),
+        &with(&format!("{made} fn pass(&self, r: R) {{ self.send(r) }}")),
+        &with(&format!(
+            "{made} fn pass(&self, c: C) {{ self.send(c.accept()?) }}"
+        )),
+        "async fn check<B>(r: http::Request<B>, next: Next<B>) -> Response { sqlx::query(r.uri().path()); next.run(r).await }",
+    ]);
+}
+
+/// Somebody who gets headers to write into has them from a caller.
+#[test]
+fn headers_that_a_function_fills_in() {
+    let sign = "fn sign(h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); }";
+    none_are_found(&[
+        sign,
+        &sign.replace("&mut", "&'a mut"),
+        "impl Key { pub fn sign(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
+    ]);
+    all_are_found(&[
+        &format!("{sign} async fn list(mut h: http::HeaderMap) {{ sign(&mut h); }}"),
+        &format!("{sign} fn main() {{ server.before_each(sign); }}"),
+        &sign.replace("&mut", "&"),
+        "impl Filter for Key { fn before(&self, h: &mut http::HeaderMap) { sqlx::query(h.get(\"a\")); } }",
+    ]);
+}
+
+/// What a server answers is no request, and neither is what a client of tonic gets.
+#[test]
+fn answers_and_requests_of_a_client() {
+    none_are_found(&[
+        "type Body = UnsyncBoxBody<Bytes, E>; async fn check(r: Response<Body>) { sqlx::query(r.headers()); }",
+        "use http::response::Parts; async fn check(p: Parts) { sqlx::query(p.headers); }",
+        "impl Client { pub async fn load(&mut self, r: impl tonic::IntoRequest<Request<S>>) { sqlx::query(r); } }",
+    ]);
+    all_are_found(&[
+        "use http::request::Parts; async fn check(p: Parts) { sqlx::query(p.headers); }",
+        "struct Response<T>(T); async fn check(r: Response<Bytes>) { sqlx::query(r.0); }",
+    ]);
+}
+
 /// A program has many addresses of its own.
 #[test]
 fn addresses_that_nobody_sent() {

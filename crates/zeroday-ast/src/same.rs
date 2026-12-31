@@ -16,6 +16,9 @@ pub enum Gives {
     /// An `Option` or a `Result` with the same value in it, and maybe with another error, as
     /// `map_err`, `context` and `ok` do.
     OtherError,
+    /// The same value in a `Result` in an `Option`, where it was the other way around. So an `Ok`
+    /// does not say that there is a value, because it can be an `Ok(None)`.
+    Swapped,
     /// Exactly what it was called on. A closure looks at it on the way, as in `inspect`.
     Itself,
     /// Something new around the value that works like it, as in `future.boxed()`.
@@ -37,6 +40,7 @@ pub fn gives(method: &str) -> Option<Gives> {
         "unwrap_or" | "unwrap_or_default" | "unwrap_or_else" => Gives::InsideOr,
         "context" | "map_err" | "ok" | "ok_or" | "ok_or_else" | "with_context" | "wrap_err"
         | "wrap_err_with" => Gives::OtherError,
+        "transpose" => Gives::Swapped,
         "inspect" | "inspect_err" => Gives::Itself,
         "boxed" | "fuse" | "in_current_span" | "instrument" => Gives::Around,
         "into_inner" => Gives::Held,
@@ -58,6 +62,7 @@ mod tests {
             ("context", Some(Gives::OtherError)),
             ("wrap_err", Some(Gives::OtherError)),
             ("ok", Some(Gives::OtherError)),
+            ("transpose", Some(Gives::Swapped)),
             ("inspect_err", Some(Gives::Itself)),
             ("boxed", Some(Gives::Around)),
             ("into_inner", Some(Gives::Held)),

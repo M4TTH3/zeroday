@@ -249,6 +249,12 @@ impl Project {
         search.fill_in(written, definition, &args)
     }
 
+    /// The field that the `Deref` of a type gives, such as `store` in `&self.store`. `None` if
+    /// it does something else, or if nobody can tell. The type is given by its full name.
+    pub fn field_of_deref(&self, ty: &str) -> Option<&str> {
+        self.derefs.of(ty)?.field.as_deref()
+    }
+
     /// The full names that a method of a type parameter has in the traits of the project that
     /// the code asks for. A macro can write code that we cannot see, so then there are none.
     pub(crate) fn needed_methods(&self, call: Place, parameter: &str, method: &str) -> Vec<String> {
@@ -1079,6 +1085,7 @@ impl<'a> Search<'a> {
             self.std_method(call, &iterator, method, args)
         };
         let known = std_types::of_any(method).or_else(of_own_iterator);
+        let known = known.or_else(|| self.made_for(call, method));
         known.or_else(|| self.guess_method(owner, method, !args.is_empty()))
     }
 

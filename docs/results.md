@@ -193,9 +193,11 @@ In a git repo, every `.rs` file that git tracks, and new ones it does not ignore
 | `problems` | Code that was not read or not followed, and settings that match nothing. Look here if a result surprises you |
 | `dropped` | How many findings were cut off, because a rule reports far too much. `--fail-on` treats them as open |
 | `skipped_in_tests` | How many findings in test code were left out |
-| `rules` | For each rule, whether the model may dismiss its findings, its [limits](rules.md#change-the-limits), its `settings` that can hide a bug, and how many files it leaves out |
+| `rules` | For each rule, how many `seconds` it took, whether the model may dismiss its findings, its [limits](rules.md#change-the-limits), its `settings` that can hide a bug, and how many files it leaves out |
 | `questions` | How many requests the model got, the cost, and why some have no answer |
 | `format` | Goes up if a change here could break your programs |
+
+Rules run side by side, so their `seconds` can be more than the whole scan took. Some work is only done once for all rules, such as finding out who calls whom. It counts for the first rule that needs it. To compare two versions of a rule, scan with `--rule`.
 
 ## What leaves your machine
 

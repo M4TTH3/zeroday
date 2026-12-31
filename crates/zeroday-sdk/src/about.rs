@@ -1,6 +1,6 @@
 //! What is written about some code: its docs, comments, attributes and conditions.
 
-use zeroday_ast::{Kind, Span};
+use zeroday_ast::{Kind, Span, Tree};
 
 use crate::{Code, TextHit, text};
 
@@ -62,7 +62,8 @@ impl<'a> Code<'a> {
     }
 
     /// The comments right above this code, or above the statement, field or `match` arm it is
-    /// in. Attributes can be in between, but no empty line. This also gives docs.
+    /// in. Attributes can be in between, but no empty line. This also gives docs. To also get the
+    /// comments beside some code, use [`Code::comments`].
     ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx, Kind};
@@ -78,6 +79,10 @@ impl<'a> Code<'a> {
     /// }
     /// ```
     pub fn comments_above(self) -> Vec<TextHit<'a>> {
+        text::hits(self.run, self.place.file, &self.spans_above())
+    }
+
+    fn spans_above(self) -> Vec<Span> {
         let is_list = |code: Code| {
             matches!(
                 code.kind(),
@@ -97,7 +102,90 @@ impl<'a> Code<'a> {
             let found = code.comments_before(code.start(), false);
             (!found.is_empty()).then_some(found)
         });
-        text::hits(self.run, self.place.file, &found.unwrap_or_default())
+        found.unwrap_or_default()
+    }
+
+    /// The comments about this code. These are the ones from [`Code::comments_above`], those before
+    /// the last `.name` of a chain, and those at the end of the lines where this code starts and ends.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Every `x.unwrap()` without a reason, such as `x.unwrap() // never empty`.
+    /// fn unexplained<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut all = cx.method_calls("unwrap");
+    ///     all.retain(|unwrap| unwrap.comments().is_empty());
+    ///     all
+    /// }
+    /// ```
+    ///
+    /// At the end of a line, a comment is about all code in it, so two calls can have the same one.
+    /// Where the code starts, it only counts right after a bracket, as in `unsafe { // SAFETY: ..`.
+    pub fn comments(self) -> Vec<TextHit<'a>> {
+        let mut found = self.spans_above();
+        found.extend(self.comments_in_chain());
+        found.extend(self.comments_beside());
+        found.sort_by_key(|comment| comment.start);
+        found.dedup();
+        text::hits(self.run, self.place.file, &found)
+    }
+
+    /// Those before the `.name` in a chain, which are after what it is called on.
+    fn comments_in_chain(self) -> &'a [Span] {
+        let tree = &self.source().tree;
+        let (of, end) = match *self.kind() {
+            Kind::MethodCall {
+                receiver, method, ..
+            } => (receiver, method.start),
+            Kind::Field { of, name } => (of, name.start),
+            Kind::Await { value } | Kind::OrReturn { value } => (value, self.span().end),
+            _ => return &[],
+        };
+        comments_in(tree, tree.node(of).span.end, end)
+    }
+
+    /// Those in the lines where this starts and ends. A line can have thousands of comments, so this
+    /// only looks at the first and the last one.
+    fn comments_beside(self) -> Vec<Span> {
+        let tree = &self.source().tree;
+        let source = tree.source();
+        let span = self.span();
+        let end_of_line = |byte: u32| {
+            let next = tree.line_starts().get(tree.line(byte)).copied();
+            next.unwrap_or(source.len() as u32)
+        };
+        let last_byte = span.end.saturating_sub(1).max(span.start);
+        let after = comments_in(tree, span.end, end_of_line(last_byte));
+        // The one in `f(x.a() /* why */, y)` is only about what is next to it.
+        let is_next = |comment: &&Span| {
+            let between = Span {
+                start: span.end,
+                end: comment.start,
+            };
+            tree.tokens(between).is_empty()
+        };
+        let is_line = |comment: &&Span| tree.text(**comment).starts_with("//");
+        let mut found: Vec<Span> = after.first().filter(is_next).into_iter().copied().collect();
+        found.extend(after.last().filter(is_line));
+
+        let inside = comments_in(tree, span.start, end_of_line(span.start).min(span.end));
+        let is_after_bracket = |comment: &&Span| {
+            let before = source[span.start as usize..comment.start as usize].trim_end();
+            before.ends_with(['{', '(', '['])
+        };
+        found.extend(inside.first().filter(is_after_bracket));
+        found.extend(inside.last().filter(is_after_bracket));
+
+        // `/* why */ x.a()`
+        let count = tree
+            .comments()
+            .partition_point(|comment| comment.end <= span.start);
+        let is_before = |comment: &&Span| {
+            let between = &source[comment.end as usize..span.start as usize];
+            between.trim().is_empty() && !between.contains('\n') && !is_line(comment)
+        };
+        found.extend(tree.comments()[..count].last().filter(is_before));
+        found
     }
 
     /// Whether this is compiled, if `ask` says which options are on. `None` if that depends on
@@ -153,14 +241,42 @@ impl<'a> Code<'a> {
         for one in self.attributes() {
             if one.is_named(attribute) {
                 found.extend(one.args());
-            } else if one.name() == "cfg_attr" {
-                // The first one is the condition.
-                let inner = one.args().into_iter().skip(1);
-                let inner = inner.filter(|inner| inner.written_name() == attribute);
-                found.extend(inner.flat_map(Code::args));
+            } else {
+                found.extend(one.settings_of_cfg_attr(attribute).flat_map(Code::args));
             }
         }
         found
+    }
+
+    /// The `serde(..)` in `#[cfg_attr(test, serde(..))]`.
+    fn settings_of_cfg_attr(self, attribute: &str) -> impl Iterator<Item = Code<'a>> {
+        let args = match self.name() == "cfg_attr" {
+            true => self.args(),
+            false => Vec::new(),
+        };
+        // The first one is the condition.
+        let inner = args.into_iter().skip(1);
+        inner.filter(move |inner| inner.written_name() == attribute)
+    }
+
+    /// Whether this has an attribute such as `#[deprecated]` or `#[deprecated(note = "..")]`. It also
+    /// looks into `#[cfg_attr(..)]`, so some builds may not have it.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Everything old that others can still use.
+    /// fn old<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut all = cx.functions();
+    ///     all.retain(|function| function.is_exported() && function.has_attribute("deprecated"));
+    ///     all
+    /// }
+    /// ```
+    pub fn has_attribute(self, attribute: &str) -> bool {
+        let is_it = |one: &Code| {
+            one.is_named(attribute) || one.settings_of_cfg_attr(attribute).next().is_some()
+        };
+        self.attributes().iter().any(is_it)
     }
 
     /// The value of one setting, such as the text in `#[serde(rename = "id")]` for `serde` and
@@ -215,7 +331,10 @@ impl<'a> Code<'a> {
             let has_line = tree.text(comment).ends_with('\n');
             let lines = between.matches('\n').count() + usize::from(has_line);
             let is_close = between.trim().is_empty() && (only_docs || lines < 2);
-            if !is_close || !self.is_first_in_line(comment) {
+            // At the end of a line, docs are still about what comes next.
+            let is_about_this =
+                || is_docs(tree.text(comment), ["///", "/**"]) || self.is_first_in_line(comment);
+            if !is_close || !is_about_this() {
                 break;
             }
             found.push(comment);
@@ -261,6 +380,14 @@ impl<'a> Code<'a> {
         };
         docs.filter(is_own).collect()
     }
+}
+
+/// The comments between two places.
+fn comments_in(tree: &Tree, start: u32, end: u32) -> &[Span] {
+    let all = tree.comments();
+    let first = all.partition_point(|comment| comment.start < start);
+    let count = all[first..].partition_point(|comment| comment.start < end);
+    &all[first..first + count]
 }
 
 /// Whether a comment is a part of the docs. `////` is not.

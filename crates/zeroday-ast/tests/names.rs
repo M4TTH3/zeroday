@@ -151,7 +151,7 @@ fn a_type_that_a_macro_makes_has_a_full_name() {
 #[test]
 fn a_star_import_of_something_in_a_macro_is_exact() {
     let made = "own! { pub struct Item { x: u8 } } own! { pub fn go() {} }
-        own! { pub fn drop() {} pub struct Vec; pub mod db { pub fn run() {} } }
+        own! { pub fn drop() {} pub struct Send; pub mod db { pub fn run() {} } }
         #[cfg(unix)] pub fn load() {}";
     for (code, expected) in [
         ("Item::new()", "crate::a::Item::new"),
@@ -159,9 +159,10 @@ fn a_star_import_of_something_in_a_macro_is_exact() {
         ("go()", "crate::a::go"),
         ("load()", "crate::a::load"),
         ("db::run()", "crate::a::db::run"),
-        // These could be the ones of the standard library.
+        ("Send::new()", "crate::a::Send::new"),
+        // This could be the one of the standard library.
         ("drop(1)", "drop or crate::a::drop"),
-        ("Vec::new()", "Vec::new or crate::a::Vec::new"),
+        ("Sync::new()", "Sync::new"),
         ("other()", "other"),
     ] {
         for (star, more) in [

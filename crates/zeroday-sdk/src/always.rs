@@ -132,7 +132,8 @@ pub struct Always<'a, 's> {
 
 impl<'a> ProjectCx<'a> {
     /// Finds out which functions of the project always do something that `wanted` accepts before
-    /// they end well. This is [`Code::always_calls`] for more than a name:
+    /// they end well. This is [`Code::always_calls`] for more than a name, so a call whose error
+    /// nobody looks at does not count here either:
     ///
     /// ```
     /// use zeroday_sdk::{Findings, ProjectCx, words};
@@ -170,7 +171,9 @@ impl<'a> ProjectCx<'a> {
     pub fn always<'s>(self, wanted: impl Fn(Code<'a>) -> bool + 's) -> Always<'a, 's> {
         self.assert_whole("always");
         Always {
-            functions: functions_that_always(self.run, &wanted),
+            functions: functions_that_always(self.run, |code| {
+                wanted(code) && !code.is_error_ignored()
+            }),
             wanted: Box::new(wanted),
         }
     }
@@ -183,6 +186,7 @@ impl<'a> Always<'a, '_> {
     pub fn done_by(&self, code: Code<'a>) -> bool {
         match code.kind() {
             Kind::Function { .. } => self.functions.contains(&code.place),
+            _ if code.is_error_ignored() => false,
             _ => (self.wanted)(code) || code.is_call() && code.only_goes_to(&self.functions),
         }
     }

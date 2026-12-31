@@ -83,14 +83,75 @@ fn what_a_variable_was_made_from() {
         ("let X { a, .. } = x; it(a)", "x"),
         // The last one with this name.
         ("let a = x; let a = a.b; it(a)", "a.b"),
-        // Not a variable, or not from a `let`.
+        // The arms of a `match`.
+        ("match x { a => it(a) }", "x"),
+        (
+            "match x.next() { Some(a) if a > 1 => it(a), _ => {} }",
+            "x.next()",
+        ),
+        (
+            "match read(x) { Err(E::Io(a) | E::Net(a)) => it(a), _ => {} }",
+            "read(x)",
+        ),
+        ("match (x, 1) { (a, _) => it(a) }", "(x, 1)"),
+        // The input of a closure, if the method gives it a part of the value.
+        ("x.map(|a| it(a))", "x"),
+        ("read(x).await.map_err(|a| it(a))", "read(x).await"),
+        ("x.map_or(1, |a| it(a))", "x"),
+        ("x.map_or_else(|a| it(a), |_| 1)", "x"),
+        ("x.fold(1, |_, a| it(a))", ""),
+        ("x.frobnicate(|a| it(a))", ""),
+        ("each(|a| it(a))", ""),
+        // Not a variable, or something else makes it.
         ("it(x)", ""),
         ("let a = x; it(a.b)", ""),
         ("let a = x; it(&a)", ""),
         ("let a; a = x; it(a)", ""),
         ("for a in x { it(a) }", ""),
-        ("match x { a => it(a) }", ""),
         ("it(MAX)", ""),
     ];
     each(&cases, |code| code.made_from());
+}
+
+#[test]
+fn what_an_error_was_made_from() {
+    let cases = [
+        ("if let Err(a) = read(x) { it(a) }", "read(x)"),
+        ("while let Err(a) = read(x) { it(a) }", "read(x)"),
+        (
+            "let Err(a) = read(x) else { return Ok(()) }; it(a)",
+            "read(x)",
+        ),
+        ("match read(x) { Ok(_) => {} Err(a) => it(a) }", "read(x)"),
+        (
+            "match read(x) { Ok(_) => {} Err(E::Io(a)) => it(a), _ => {} }",
+            "read(x)",
+        ),
+        (
+            "match read(x) { Ok(_) => {} Err(E { a, .. }) => it(a) }",
+            "read(x)",
+        ),
+        (
+            "match read(x) { Ok(_) => {} Err(a @ E::Io) => it(a), _ => {} }",
+            "read(x)",
+        ),
+        ("match read(x) { Ok(Err(a)) => it(a), _ => {} }", "read(x)"),
+        ("read(x).map_err(|a| it(a))?", "read(x)"),
+        ("read(x).unwrap_or_else(|a| it(a))", "read(x)"),
+        ("read(x).or_else(|a| it(a))", "read(x)"),
+        ("read(x).inspect_err(|a| it(a))", "read(x)"),
+        ("read(x).map_or_else(|a| it(a), |_| 1)", "read(x)"),
+        ("let a = read(x).unwrap_err(); it(a)", "read(x)"),
+        ("if let Some(a) = read(x).err() { it(a) }", "read(x)"),
+        // The good value, or nobody knows.
+        ("if let Ok(a) = read(x) { it(a) }", ""),
+        ("match read(x) { Ok(a) => it(a), Err(_) => {} }", ""),
+        ("match read(x) { a => it(a) }", ""),
+        ("let a = read(x); it(a)", ""),
+        ("read(x).map(|a| it(a))", ""),
+        ("read(x).map_or_else(|_| 1, |a| it(a))", ""),
+        ("for a in x { it(a) }", ""),
+        ("it(x)", ""),
+    ];
+    each(&cases, |code| code.made_from_error());
 }

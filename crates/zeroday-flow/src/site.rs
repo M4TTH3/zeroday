@@ -12,7 +12,7 @@ use crate::fixed;
 use crate::foreign;
 use crate::graph::{self, About, Action, Call, Graph, Needed, StepId, Value, Var};
 use crate::letters::{Filter, Letters};
-use crate::library::{self, Effect, SINKS};
+use crate::library::{self, Effect, InMap, SINKS};
 use crate::origins::{MadeBy, MadeFrom, Origins, Through};
 use crate::outgoing::{self, Outgoing};
 use crate::route::Trail;
@@ -382,7 +382,7 @@ impl<'a> Matcher<'a> {
             let is_own = names.iter().any(|name| project.is_own(name));
             let last = file.tree.kind(place.node).name();
             let last = last.map_or("", |name| file.tree.text(name));
-            if !is_own && library::gets_requests(last) {
+            if !is_own && library::is_no_request(last) {
                 continue;
             }
             let is_from_the_server =
@@ -595,6 +595,8 @@ pub enum Output {
     Maybe(Vec<usize>),
     /// We know the library.
     Library(Effect),
+    /// The same for a method of a map.
+    InMap(InMap),
     /// Data from every argument, but that is a guess.
     Guess,
 }
@@ -1420,8 +1422,8 @@ impl<'a> Sites<'a> {
         emptied
     }
 
-    /// The arguments that a method leaves as they are, if it is one that fills a list, or
-    /// one of a database connection.
+    /// The arguments that a method leaves as they are, if it is one that fills a list, one that
+    /// picks a part of its value, or one of a database connection.
     fn kept_by_a_method(
         &self,
         call: NodeId,
@@ -1434,6 +1436,19 @@ impl<'a> Sites<'a> {
             // What was in the list does not get into a new item.
             let items = 1..args.len();
             return items.filter(|number| !borrowed.contains(number)).collect();
+        }
+        if is_method && library::function(name) == Some(Effect::First) {
+            // `id.strip_prefix(&run.token)` only reads the token. But the `buf` in
+            // `reader.get(buf)` can be a `&mut Vec<u8>` that the caller gave.
+            let tree = &self.file().tree;
+            let is_a_place = |number: usize| {
+                matches!(args[number], Value::In(var, node, Path::WHOLE)
+                    if self.graph.var(var).is_seen_by_caller
+                        && matches!(tree.kind(node), Kind::Path { .. }))
+            };
+            let others = 1..args.len();
+            let is_kept = |&number: &usize| !borrowed.contains(&number) && !is_a_place(number);
+            return others.filter(is_kept).collect();
         }
         if !self.matcher.has_database || !is_method {
             return Vec::new();
@@ -1810,6 +1825,9 @@ impl<'a> Sites<'a> {
                 if self.matcher.numbers_are_clean && library::gives_a_number(name) {
                     return Output::Library(Effect::Clean);
                 }
+                if let Some(does) = self.in_map(node) {
+                    return Output::InMap(does);
+                }
                 if self.gets_params(args) && !self.gives_back(node) {
                     return Output::Library(Effect::First);
                 }
@@ -1854,6 +1872,30 @@ impl<'a> Sites<'a> {
             Some(effect) => Output::Library(effect),
             None if self.matcher.taint.unknown_is_clean => Output::Library(Effect::Clean),
             None => Output::Guess,
+        }
+    }
+
+    /// What a method does with the keys and values of a map, if this surely is one.
+    fn in_map(&self, node: NodeId) -> Option<InMap> {
+        let tree = &self.file().tree;
+        let Kind::MethodCall { receiver, args, .. } = tree.kind(node) else {
+            return None;
+        };
+        let does = library::in_map(self.name(node), args.len())?;
+        let ty = self.type_of(*receiver)?;
+        let is_map = ty.with_target().any(|ty| library::is_a_map(&ty.name));
+        if !is_map || self.is_own(node) {
+            return None;
+        }
+        // Nobody can ask for the key in `map.entry(key).or_default()`.
+        let is_value = |parent: NodeId| {
+            let is_next = matches!(*tree.kind(parent),
+                Kind::MethodCall { receiver, .. } if receiver == node);
+            is_next && library::only_gives_the_value(self.name(parent))
+        };
+        match does {
+            InMap::Entry if tree.node(node).parent.is_some_and(is_value) => Some(InMap::Puts),
+            _ => Some(does),
         }
     }
 

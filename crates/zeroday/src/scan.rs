@@ -1,6 +1,7 @@
 //! Runs the rules on a project and decides about what they find.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -77,6 +78,8 @@ pub struct Questions {
 #[derive(Debug, Serialize)]
 pub struct RuleInfo {
     id: &'static str,
+    /// How long it worked, with the files that it looked at side by side one after another.
+    seconds: f64,
     /// With more steps, an issue is `unlikely`. Only for rules that follow data.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_steps: Option<usize>,
@@ -108,7 +111,12 @@ struct RuleTriage {
 
 impl RuleInfo {
     /// `found` has the findings of this rule.
-    fn of<'f>(rule: &Rule, notes: &Notes, found: impl Iterator<Item = &'f Finding>) -> Self {
+    fn of<'f>(
+        rule: &Rule,
+        notes: &Notes,
+        time: Duration,
+        found: impl Iterator<Item = &'f Finding>,
+    ) -> Self {
         let asked: Vec<_> = found.filter(|f| !f.questions().is_empty()).collect();
         let triage = || RuleTriage {
             trust: match rule.trust {
@@ -125,6 +133,7 @@ impl RuleInfo {
         };
         RuleInfo {
             id: rule.id,
+            seconds: time.as_millis() as f64 / 1_000.0,
             max_steps: notes.follows_data.then_some(rule.limits.max_steps),
             triage: (!asked.is_empty() || !rule.examples.is_empty()).then(triage),
             settings: notes.settings.clone(),
@@ -172,6 +181,8 @@ pub struct Options<'a> {
     pub strict: bool,
     /// Lets comments in the code ignore an issue.
     pub with_comments: bool,
+    /// Rules that do not run this time. A comment for one of them is no problem.
+    pub left_out: &'a [&'static str],
 }
 
 fn is_zero(number: &usize) -> bool {
@@ -330,13 +341,14 @@ impl Found<'_, '_> {
             RuleInfo::of(
                 rule,
                 &outcome.notes[number],
+                outcome.times[number],
                 own.map(|(_, finding)| finding),
             )
         });
         let infos: Vec<RuleInfo> = infos.collect();
         let comments = match options.with_comments {
             true => {
-                let found = ignore::find(rules, findings, &sources);
+                let found = ignore::find(rules, options.left_out, findings, &sources);
                 problems.extend(found.problems);
                 found.reasons
             }
@@ -405,15 +417,25 @@ pub fn hints(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     all.collect()
 }
 
+/// How the settings start that get code instead of a name.
+const FOUND_BY_THE_RULE: &[&str] = &["any_of in ", "inputs_of in ", "value_of in "];
+
 /// What the rules could not do.
 pub fn rule_problems(rules: &[Rule], notes: &[Notes]) -> Vec<Problem> {
     let mut problems = Vec::new();
     for (rule, notes) in rules.iter().zip(notes) {
         for (setting, value) in &notes.unused {
             let id = rule.id;
-            problems.push(Problem::anywhere(format!(
-                "{setting}({value:?}) in rule {id} matches nothing it could check. Is it a typo?"
-            )));
+            // The rule looked for this code by itself, as in `any_of(cx.calls("parse"))`.
+            let is_found = FOUND_BY_THE_RULE
+                .iter()
+                .any(|start| value.starts_with(start));
+            problems.push(Problem::anywhere(match is_found {
+                true => format!("{setting}({value:?}) in rule {id} got no code it could check"),
+                false => format!(
+                    "{setting}({value:?}) in rule {id} matches nothing it could check. Is it a typo?"
+                ),
+            }));
         }
         // A setting in `unused` says why.
         if notes.covers_nothing && notes.unused.is_empty() {

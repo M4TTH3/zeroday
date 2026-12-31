@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use zeroday_ast::{
-    ExitKind, File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, TUPLE, Tree,
-    VariableId, ends, macro_name, only_says_that_it_stopped,
+    Certainty, ExitKind, File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, TUPLE,
+    Tree, VariableId, ends, macro_name, only_says_that_it_stopped,
 };
 
 use crate::fields::{Fields, Meeting, Path};
@@ -15,7 +15,7 @@ use crate::graph::{
     Variable,
 };
 use crate::letters;
-use crate::library;
+use crate::library::{self, Effect};
 use crate::shared::SharedTypes;
 use crate::shown;
 use crate::values;
@@ -1569,7 +1569,7 @@ impl<'a> Builder<'a> {
                 ty: Some(_),
                 value: Some(code),
                 otherwise: None,
-            } if self.is_changing(*code) => {
+            } if self.is_a_reference(*pattern, *code) && self.is_changing(*code) => {
                 let value = self.value(*code).part(Path::VAGUE);
                 self.bind(node, *pattern, value);
                 FIXED
@@ -1646,7 +1646,19 @@ impl<'a> Builder<'a> {
                 let list = self.same(node, of);
                 self.unless_changing(of, list)
             }
-            false => self.same(node, of).part(Path::VAGUE),
+            false => {
+                let ty = self.project.type_of(self.place(of));
+                let is_map =
+                    ty.is_some_and(|ty| ty.with_target().any(|ty| library::is_a_map(&ty.name)));
+                let all = self.same(node, of);
+                // The value of a pair, and not its key.
+                let all = if is_map {
+                    all.part(self.about.fields.in_tuple(1, 2))
+                } else {
+                    all
+                };
+                all.part(Path::VAGUE)
+            }
         };
         self.value(index);
         value
@@ -1697,6 +1709,17 @@ impl<'a> Builder<'a> {
     /// A value that comes from another without a step, such as `a.b` from `a`.
     fn same(&mut self, node: NodeId, from: NodeId) -> Value {
         self.value(from).read_at(node)
+    }
+
+    /// Whether there is a `&` in the type between a pattern and its value. Only a reference
+    /// can turn into one of another type.
+    fn is_a_reference(&self, pattern: NodeId, value: NodeId) -> bool {
+        let [pattern, value] = [pattern, value].map(|id| self.tree.node(id).span);
+        let ty = Span {
+            start: pattern.end,
+            end: value.start,
+        };
+        self.text(ty).contains('&')
     }
 
     /// Forgets what the parts of a value are, if its type turns into something else by
@@ -1774,7 +1797,10 @@ impl<'a> Builder<'a> {
         // A method that the type does not have is one of the type inside.
         let value = match name.is_some_and(|name| self.has_method(receiver, name)) {
             true => value,
-            false => self.unless_changing(receiver, value),
+            false => match self.field_with_method(node, receiver) {
+                Some(field) => value.part(field).part(Path::VAGUE),
+                None => self.unless_changing(receiver, value),
+            },
         };
         // For `(StatusCode::OK, page)`, that is the one of `page`.
         let value = match name.is_some_and(library::makes_an_answer) {
@@ -1843,6 +1869,37 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// The `store` of a `struct Guard { store: Store, name: String }` for `guard.save()`, if
+    /// that is the `save` of the `Store`, and the `impl Deref for Guard` gives it.
+    fn field_with_method(&self, call: NodeId, receiver: NodeId) -> Option<Path> {
+        if !self.is_changing(receiver) {
+            return None;
+        }
+        let ty = self.project.type_of(self.place(receiver))?;
+        let ty = ty.with_target().find(|ty| self.project.is_own(&ty.name))?;
+        let field = self.project.field_of_deref(&ty.name)?;
+        let calls = self.project.calls();
+        let targets = calls.targets_of_call(self.project, self.place(call));
+        // A method for any type can also be the one of the guard.
+        let is_of_another = |&function: &Place| {
+            let file = self.project.file(function.file);
+            let Some(owner) = file.tree.node(function.node).parent else {
+                return false;
+            };
+            let Kind::Impl { target, .. } = file.tree.kind(owner) else {
+                return false;
+            };
+            let names = file.names.globals(file.tree.name_node(*target));
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|name| *name != ty.name && !self.project.defined(name).is_empty())
+        };
+        let is_known = targets.certainty != Certainty::SameName;
+        let is_it = is_known && targets.functions.iter().all(is_of_another);
+        is_it.then(|| self.about.fields.part_of(std::iter::once(&ty.name), field))
+    }
+
     /// Whether a type of the project has a method itself, and not only through a `Deref`.
     fn has_method(&self, receiver: NodeId, method: &str) -> bool {
         self.about.fields.has_changing_types() && self.defines(receiver, method)
@@ -1868,7 +1925,7 @@ impl<'a> Builder<'a> {
         has_receiver: bool,
     ) -> Value {
         let passed = self.passed_to(&args);
-        let values = self.values_of(&args, &passed);
+        let values = self.values_of(node, &args, &passed);
         let itself = self.picked_closures(&passed);
         let args: Vec<NodeId> = args.into_iter().map(|(arg, _)| arg).collect();
         self.note_late_calls(node, &args);
@@ -1926,7 +1983,17 @@ impl<'a> Builder<'a> {
     }
 
     /// What each argument is. That of a closure comes later, because it did not run yet.
-    fn values_of(&mut self, args: &[(NodeId, Option<Value>)], passed: &[Passed]) -> Vec<Value> {
+    fn values_of(
+        &mut self,
+        call: NodeId,
+        args: &[(NodeId, Option<Value>)],
+        passed: &[Passed],
+    ) -> Vec<Value> {
+        // In `Arc::new(guard)`, it is still the guard.
+        let is_wrapper = match *self.tree.kind(call) {
+            Kind::Call { callee, .. } => self.is_wrapper(callee),
+            _ => false,
+        };
         let values = args
             .iter()
             .zip(passed)
@@ -1936,7 +2003,10 @@ impl<'a> Builder<'a> {
                 // `find(&guard)` can be about what is in the guard.
                 None => {
                     let value = self.value(arg);
-                    self.unless_changing(arg, value)
+                    match is_wrapper {
+                        true => value,
+                        false => self.unless_changing(arg, value),
+                    }
                 }
             });
         values.collect()
@@ -2147,15 +2217,31 @@ impl<'a> Builder<'a> {
         });
         // `Some(&mut name)` still points to `name`. After `let x = writer.by_ref()`,
         // `x` points to whatever `writer` does.
-        let mut targets: Vec<Link> = open.values.iter().flat_map(|&v| self.targets(v)).collect();
+        // What `id.strip_prefix(&run.token)` looks for is not in the result.
+        let values = match open.has_receiver && self.only_gives_the_first(open.node) {
+            true => &open.values[..1],
+            false => &open.values[..],
+        };
+        let mut targets: Vec<Link> = values.iter().flat_map(|&v| self.targets(v)).collect();
         // `BufWriter::new(out)` writes to an `out` that is `&mut Vec<u8>`.
-        let given = open.values.iter().skip(usize::from(open.has_receiver));
+        let given = values.iter().skip(usize::from(open.has_receiver));
         targets.extend(given.flat_map(|&value| self.owner_of(value)));
         for link in &mut targets {
             link.is_an_item |= is_a_part;
             *link = open.link(*link);
         }
         (owner.map(|owner| open.link(owner)), targets)
+    }
+
+    /// Whether this is a method of a library that gives a part of its value, or only says
+    /// something about it.
+    fn only_gives_the_first(&self, call: NodeId) -> bool {
+        let effect = self.name_of(call).and_then(library::function);
+        let calls = self.project.calls();
+        matches!(effect, Some(Effect::First | Effect::Clean))
+            && calls
+                .named_targets(self.project, self.place(call))
+                .is_empty()
     }
 
     /// The functions that a call can run, for [`Call::functions`] and [`Call::is_unclear`].

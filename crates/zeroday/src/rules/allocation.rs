@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use zeroday_sdk::{
     Code, Example, Findings, Kind, Limits, Maximum, Plugin, ProjectCx, Route, Taint, any_of, call,
-    method, value_of,
+    method, value_of, words,
 };
 
 /// Reports memory for as many items as a file or a message says it has, before they are
@@ -13,6 +13,7 @@ use zeroday_sdk::{
 /// reserve only a little, as in `Vec::with_capacity(count.min(1024))`. The list still
 /// grows if there really are more. For bytes, use `reader.take(length).read_to_end(..)`.
 ///
+/// A number with a name such as `table_id` or `hash` does not count, because that is no size.
 /// It does not follow a number that was in a list, that `serde` filled in, or that one
 /// method puts in a field and another one uses. It also does not know `try_reserve`, or
 /// `collect` after `repeat(x).take(count)`.
@@ -88,29 +89,46 @@ const SMALL: &[&str] = &["bool", "i16", "i8", "u16", "u8"];
 const LISTS: &[&str] = &["BytesMut", "SmallVec", "String", "Vec", "VecDeque"];
 
 /// Methods of a number that give another one, made of both.
-pub(super) const ARITHMETIC: &[&str] = &[
+const ARITHMETIC: &[&str] = &[
     "abs",
     "abs_diff",
     "checked_add",
     "checked_mul",
     "checked_next_multiple_of",
     "checked_shl",
-    "checked_sub",
-    "div_ceil",
     "next_multiple_of",
     "next_power_of_two",
     "pow",
     "saturating_add",
     "saturating_mul",
-    "saturating_sub",
     "strict_add",
     "strict_mul",
-    "strict_sub",
     "to_usize",
     "unsigned_abs",
     "wrapping_add",
     "wrapping_mul",
     "wrapping_sub",
+];
+
+/// Those that only make a number smaller, whatever the other one is.
+const MAKES_SMALLER: &[&str] = &["checked_sub", "div_ceil", "saturating_sub", "strict_sub"];
+
+/// Types that have a number from the data in them at most as text or as a time.
+const NO_NUMBERS: &[&str] = &["Duration", "Instant", "String", "SystemTime", "str"];
+
+/// The last word in the name of a number that says which one, and not how many.
+const NAMES: &[&str] = &[
+    "checksum",
+    "crc",
+    "crc32",
+    "hash",
+    "id",
+    "magic",
+    "nonce",
+    "seed",
+    "timestamp",
+    "uuid",
+    "version",
 ];
 
 impl Plugin for HugeAllocation {
@@ -318,11 +336,7 @@ fn numbers(cx: &ProjectCx, reserves: &[Code]) -> Taint {
     if !reads.is_empty() {
         numbers = numbers.source(value_of(reads));
     }
-    for &name in ARITHMETIC {
-        numbers = numbers
-            .only_passes(method(name))
-            .only_passes(method(name).receiver());
-    }
+    numbers = with_arithmetic(numbers);
     // A list is not a number, even if a number says how long it is.
     let mut safe = cx.find(|code| is_small(code) || is_put_in_a_list(code));
     safe.extend(reserves);
@@ -330,6 +344,17 @@ fn numbers(cx: &ProjectCx, reserves: &[Code]) -> Taint {
         numbers = numbers.cleaned_by(value_of(safe));
     }
     numbers.names_so_far_are_from_libraries()
+}
+
+/// Follows a number through the methods that make another one out of it.
+pub(super) fn with_arithmetic(mut numbers: Taint) -> Taint {
+    for &name in ARITHMETIC {
+        numbers = numbers.only_passes(method(name));
+    }
+    for &name in ARITHMETIC.iter().chain(MAKES_SMALLER) {
+        numbers = numbers.only_passes(method(name).receiver());
+    }
+    numbers
 }
 
 /// Whether the model does not have to look at a limit.
@@ -411,11 +436,17 @@ pub(super) fn puts_bytes_together(code: Code) -> bool {
         return false;
     };
     let [left, right] = [left, right].map(|side| code.at(side));
-    let is_wide = |code: Code| match code.kind() {
-        Kind::Cast { .. } => code
-            .type_of()
-            .is_some_and(|ty| LARGE.contains(&ty.name.as_str())),
-        Kind::Call { .. } => LARGE.iter().any(|ty| code.is_named(&format!("{ty}::from"))),
+    let is_large = |code: Code| {
+        code.type_of()
+            .is_some_and(|ty| LARGE.contains(&ty.name.as_str()))
+    };
+    // In `(shard as u64) << 32`, a `shard: u32` is no byte of a number.
+    let is_wide = |code: Code| match *code.kind() {
+        Kind::Cast { value, .. } => is_large(code) && !is_large(code.at(value)),
+        Kind::Call { .. } => {
+            let is_it = LARGE.iter().any(|ty| code.is_named(&format!("{ty}::from")));
+            is_it && !code.args().into_iter().any(is_large)
+        }
         _ => false,
     };
     // `let byte = r.read_u8()? as u64;`
@@ -506,9 +537,18 @@ fn fills_a_list(call: Code, item: Code) -> bool {
     })
 }
 
-/// Whether a value can never be large, whatever is in the data.
+/// Whether a value can never be large, whatever is in the data, or does not say how many there
+/// are of something.
 fn is_small(code: Code) -> bool {
+    let is_a_name = || {
+        let words = words(code.name());
+        words
+            .last()
+            .is_some_and(|word| NAMES.contains(&word.as_ref()))
+    };
     match code.kind() {
+        Kind::Path { .. } | Kind::Field { .. } if is_a_name() => true,
+        Kind::Macro { .. } => code.is_named("format"),
         // The rest of the bytes, and a small number out of them.
         Kind::Call { .. } if SMALL_READS.contains(&code.name()) => true,
         Kind::Path { .. }
@@ -516,9 +556,10 @@ fn is_small(code: Code) -> bool {
         | Kind::Call { .. }
         | Kind::MethodCall { .. }
         | Kind::OrReturn { .. }
-        | Kind::Cast { .. } => code
-            .type_of()
-            .is_some_and(|ty| SMALL.contains(&ty.name.as_str())),
+        | Kind::Cast { .. } => code.type_of().is_some_and(|ty| {
+            let name = ty.name.rsplit("::").next().unwrap_or_default();
+            SMALL.contains(&name) || NO_NUMBERS.contains(&name)
+        }),
         _ => false,
     }
 }
@@ -650,6 +691,38 @@ mod tests {
             "fn f(r: R) { let n = r.read_i32()?; if n > MAX { return Err(E); } let v = vec![0; n as usize]; }",
             "struct D { r: R } impl D { fn n(&mut self) -> usize { self.r.read_u32() as usize }
                 fn f(&mut self) { if self.n() > MAX { return Err(E); } let v = vec![0; self.n()]; } }",
+        ] {
+            finds(code, 1);
+        }
+    }
+
+    /// Numbers that are not how many there are of something.
+    #[test]
+    fn a_number_that_is_no_count() {
+        for code in [
+            // Two numbers of our own in one.
+            "fn f(shard: u32, n: u32) { let key = (shard as u64) << 32 | n as u64; Vec::with_capacity(key as usize); }",
+            "fn f(shard: u32) { Vec::with_capacity((u64::from(shard) << 32) as usize); }",
+            // It says which one.
+            "fn f(r: R) { let table_id = r.read_u32()?; let v = vec![0; table_id as usize]; }",
+            "struct H { hash: u64 } fn f(r: R) { let h = H { hash: r.read_u64()? }; Vec::with_capacity(h.hash as usize); }",
+            // Then it is a text.
+            "fn f(r: R) { let n = r.read_u64()?; let name = format!(\"{n:x}\"); Vec::with_capacity(size(name)); }
+                fn size(name: String) -> usize { name }",
+            // What is left is not more than there was.
+            "fn f(r: R, all: &[u8]) { let n = r.read_u32()? as usize; Vec::with_capacity(all.len().saturating_sub(n)); }",
+            "struct D { all: Vec<u8>, at: usize }
+                impl D { fn left(&self) -> usize { self.all.len().saturating_sub(self.at) }
+                    fn go(&mut self, r: R) { self.at = r.read_u32()? as usize; }
+                    fn f(&mut self, r: R) { self.go(r); let n = r.read_u32()? as usize; Vec::with_capacity(n.min(self.left())); } }",
+        ] {
+            finds(code, 0);
+        }
+        for code in [
+            "fn f(b: &[u8]) { let n = (b[0] as u64) << 32 | b[1] as u64; Vec::with_capacity(n as usize); }",
+            "fn f(high: u16) { Vec::with_capacity((u64::from(high) << 16) as usize); }",
+            "fn f(r: R) { let n = r.read_u32()? as usize; Vec::with_capacity(n.saturating_sub(4)); }",
+            "fn f(r: R) { let id_count = r.read_u32()?; let v = vec![0; id_count as usize]; }",
         ] {
             finds(code, 1);
         }

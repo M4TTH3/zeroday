@@ -55,6 +55,7 @@ pub fn compare(
         strict: false,
         // They say nothing about how good the rule is.
         with_comments: false,
+        left_out: &[],
     };
     let rules = [rule];
     let (before, after) = (

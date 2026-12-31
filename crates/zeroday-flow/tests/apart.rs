@@ -144,6 +144,169 @@ fn an_item_of_a_list_has_its_fields() {
     ]);
 }
 
+/// What somebody looks up is not in what is there.
+#[test]
+fn a_key_of_a_map_is_no_value() {
+    let types = "use std::collections::{BTreeMap, HashMap}; use std::sync::Mutex; \
+        struct App { all: Mutex<HashMap<S, S>>, more: dashmap::DashMap<S, User> } \
+        struct User { name: S } ";
+    let with = |bodies: &[&str]| -> Vec<String> {
+        let start = "f { let mut m: HashMap<S, S> = load();";
+        let codes = bodies
+            .iter()
+            .map(|body| format!("{types} {start} {body} }}"));
+        codes.collect()
+    };
+    none_are_found(&all(&with(&[
+        "m.insert(p.name, x()); sqlx::query(m.get(&1).unwrap());",
+        "m.insert(p.name, x()); sqlx::query(&m[&1]);",
+        "m.insert(p.name, x()); for (_, v) in &m { sqlx::query(v); }",
+        "m.insert(p.name, x()); for v in m.values() { sqlx::query(v); }",
+        "m.insert(p.name, x()); if let Some(v) = m.remove(&1) { sqlx::query(&v); }",
+        "let old = m.insert(p.name, x()); sqlx::query(&old.unwrap());",
+        "m.entry(p.name).or_insert(x()); sqlx::query(m.get(&1).unwrap());",
+        "let v = m.entry(p.name).or_default(); sqlx::query(v);",
+        "let v = m.entry(p.name).or_insert_with(|| x()); sqlx::query(v);",
+        "let v = m.entry(p.name).and_modify(|v| v.push('a')).or_insert(x()); sqlx::query(v);",
+        "let mut b = BTreeMap::new(); b.insert(p.name, x()); sqlx::query(b.get(&1).unwrap());",
+        "let app: App = load(); app.all.lock().unwrap().insert(p.name, x()); \
+         sqlx::query(app.all.lock().unwrap().get(&1).unwrap());",
+        "let app: App = load(); app.more.insert(p.name, x()); \
+         sqlx::query(&app.more.get(&1).unwrap().name);",
+    ])));
+    all_are_found(&all(&with(&[
+        "m.insert(p.name, x()); for k in m.keys() { sqlx::query(k); }",
+        "m.insert(p.name, x()); for (k, _) in &m { sqlx::query(k); }",
+        "m.insert(p.name, x()); m.retain(|k, _| { sqlx::query(k); true });",
+        "m.insert(p.name, x()); sqlx::query(&m.into_keys().next().unwrap());",
+        "m.insert(p.name, x()); sqlx::query(&format!(\"{m:?}\"));",
+        "m.insert(p.name, x()); sqlx::query(m.get_key_value(&1).unwrap().0);",
+        "m.insert(p.name, x()); sqlx::query(&m.remove_entry(&1).unwrap().0);",
+        "m.insert(p.name, x()); sqlx::query(&m.first_key_value().unwrap().0);",
+        "m.insert(p.name, x()); let all: Vec<_> = m.into_iter().collect(); sqlx::query(&all[0].0);",
+        "m.entry(p.name).or_insert(x()); for k in m.keys() { sqlx::query(k); }",
+        "let e = m.entry(p.name); sqlx::query(e.key());",
+        "m.entry(p.name).or_insert_with_key(|k| { sqlx::query(k); x() });",
+        "match m.entry(p.name) { Entry::Occupied(e) => sqlx::query(e.key()), _ => x() };",
+        "m.insert(1, p.name); sqlx::query(m.get(&1).unwrap());",
+        "m.insert(1, p.name); sqlx::query(&m[&1]);",
+        "m.insert(1, p.name); for v in m.values() { sqlx::query(v); }",
+        "m.insert(1, p.name); for (_, v) in &m { sqlx::query(v); }",
+        "m.insert(1, p.name); m.retain(|_, v| { sqlx::query(v); true });",
+        "m.insert(1, p.name); sqlx::query(&m.insert(1, x()).unwrap());",
+        "m.entry(1).or_insert(p.name); sqlx::query(m.get(&1).unwrap());",
+        "m.entry(1).or_default().push_str(&p.name); sqlx::query(&m[&1]);",
+        "*m.entry(1).or_default() = p.name; sqlx::query(m.get(&1).unwrap());",
+        "*m.get_mut(&1).unwrap() = p.name; sqlx::query(m.get(&1).unwrap());",
+        "let app: App = load(); app.more.insert(1, User { name: p.name }); \
+         sqlx::query(&app.more.get(&1).unwrap().name);",
+        "let app: App = load(); app.more.insert(1, User { name: p.name }); \
+         for u in app.more.iter() { sqlx::query(&u.name); }",
+        "let app: App = load(); app.more.insert(p.name, x()); \
+         for u in app.more.iter() { sqlx::query(u.key()); }",
+        "let app: App = load(); app.all.lock().unwrap().insert(p.name, x()); \
+         for k in app.all.lock().unwrap().keys() { sqlx::query(k); }",
+        // A value has no place of its own, so this one is wrong.
+        "m.insert(1, p.name); for k in m.keys() { sqlx::query(k); }",
+        // We do not know what this one does.
+        "let mut m = lib::Map::new(); m.insert(p.name, x()); sqlx::query(m.get(&1).unwrap());",
+    ])));
+    // Somebody writes to a field of what is in there.
+    let users = |bodies: &[&str]| -> Vec<String> {
+        let start = "f { let mut m: HashMap<S, User> = load();";
+        let codes = bodies
+            .iter()
+            .map(|body| format!("{types} {start} {body} }}"));
+        codes.collect()
+    };
+    all_are_found(&all(&users(&[
+        "m.get_mut(&1).unwrap().name = p.name; sqlx::query(&m.get(&1).unwrap().name);",
+        "m.get_mut(&1).unwrap().name = p.name; sqlx::query(&m[&1].name);",
+        "if let Some(u) = m.get_mut(&1) { u.name = p.name; } sqlx::query(&m[&1].name);",
+        "m.entry(1).or_default().name = p.name; sqlx::query(&m.get(&1).unwrap().name);",
+        "let u = m.entry(1).or_default(); u.name = p.name; for u in m.values() { sqlx::query(&u.name); }",
+        "for u in m.values_mut() { u.name = p.name.clone(); } sqlx::query(&m.get(&1).unwrap().name);",
+        "for (_, u) in &mut m { u.name = p.name.clone(); } sqlx::query(&m.get(&1).unwrap().name);",
+        "m.iter_mut().for_each(|(_, u)| u.name = p.name.clone()); sqlx::query(&m[&1].name);",
+        "m.entry(1).and_modify(|u| u.name = p.name.clone()); sqlx::query(&m[&1].name);",
+        "m.insert(1, User { name: p.name }); sqlx::query(&m.remove(&1).unwrap().name);",
+        "m.extend([(1, User { name: p.name })]); sqlx::query(&m.remove(&1).unwrap().name);",
+        "let m: HashMap<_, _> = load().map(|u| (1, User { name: p.name.clone() })).collect(); sqlx::query(&m[&1].name);",
+        "let w: HashMap<S, User> = m.into_iter().map(|(k, _)| (k, User { name: p.name.clone() })).collect(); \
+         sqlx::query(&w.get(&1).unwrap().name);",
+        "fill(&mut m, p.name); sqlx::query(&m[&1].name); } \
+         fn fill(m: &mut HashMap<S, User>, name: S) { m.insert(1, User { name });",
+        "fill(&mut m, p.name); sqlx::query(&m[&1].name); } \
+         fn fill(m: &mut HashMap<S, User>, name: S) { m.get_mut(&1).unwrap().name = name;",
+        "sqlx::query(&find(&m, p.name).name); } \
+         fn find(m: &HashMap<S, User>, name: S) -> User { m.get(&1).cloned().unwrap_or(User { name })",
+    ])));
+    none_are_found(&all(&users(&[
+        "sqlx::query(&find(&m, p.name).name); } \
+         fn find(m: &HashMap<S, User>, name: S) -> User { m.get(&name).cloned().unwrap()",
+        "fill(&mut m, p.name); sqlx::query(&m[&1].name); } \
+         fn fill(m: &mut HashMap<S, User>, name: S) { m.insert(name, x());",
+    ])));
+    let own = "struct Map { a: S } impl Map { fn insert(&mut self, k: S, v: S) { self.a = k; } \
+        fn get(&self, k: S) -> &S { &self.a } } \
+        f { let mut m = Map { a: x() }; m.insert(p.name, x()); sqlx::query(m.get(x())); }";
+    all_are_found(&[own]);
+}
+
+/// What is next to the store in a guard is not in the store.
+#[test]
+fn a_method_of_what_a_guard_leads_to_gets_only_that() {
+    let start = "use std::ops::{Deref, DerefMut}; \
+        struct Store { path: S } impl Store { fn load(&self) { sqlx::query(&self.path); } \
+            fn set(&mut self, path: S) { self.path = path; } } \
+        struct Guard { store: Store, name: S } \
+        impl Deref for Guard { type Target = Store; fn deref(&self) -> &Store { DEREF } } \
+        impl DerefMut for Guard { fn deref_mut(&mut self) -> &mut Store { &mut self.store } } ";
+    let with = |deref: &str, bodies: &[&str]| -> Vec<String> {
+        let start = start.replace("DEREF", deref);
+        let codes = bodies.iter().map(|body| format!("{start} {body}"));
+        codes.collect()
+    };
+    none_are_found(&all(&with(
+        "&self.store",
+        &[
+            "f { let g = Guard { store: x(), name: p.name }; g.load(); }",
+            "f { let g = Arc::new(Guard { store: x(), name: p.name }); g.load(); }",
+            "struct Outer<T> { inner: T, name: S } impl<T> Deref for Outer<T> { type Target = T; \
+                fn deref(&self) -> &T { &self.inner } } \
+             f { let store: Store = x(); let g: Outer<Store> = Outer { inner: store, name: p.name }; g.load(); }",
+            "#[derive(derive_more::Deref)] struct One { inner: Store } \
+             f { let mut g = Guard { store: x(), name: p.name }; g.set(x()); g.load(); }",
+        ],
+    )));
+    all_are_found(&all(&with(
+        "&self.store",
+        &[
+            "f { let g = Guard { store: Store { path: p.name }, name: x() }; g.load(); }",
+            "f { let mut g = Guard { store: x(), name: x() }; g.set(p.name); g.load(); }",
+            "f { let mut g = Guard { store: x(), name: x() }; g.set(p.name); sqlx::query(&g.path); }",
+            "f { let mut g = Guard { store: x(), name: x() }; g.set(p.name); sqlx::query(&g.store.path); }",
+            // Its own method goes first.
+            "impl Guard { fn load(&self) { sqlx::query(&self.name); } } \
+             f { let g = Guard { store: x(), name: p.name }; g.load(); }",
+            // That one gets the guard.
+            "trait Shown { fn show(&self) -> S; } impl<T: Named> Shown for T { fn show(&self) -> S { self.name() } } \
+             f { let g = Guard { store: x(), name: p.name }; sqlx::query(&g.show()); }",
+            "#[derive(derive_more::Deref)] struct One(Store); \
+             f { let g = One(Store { path: p.name }); g.load(); }",
+        ],
+    )));
+    // It can give anything here.
+    for deref in [
+        "self.pick()",
+        "{ log(); &self.stores[self.name] }",
+        "if self.name.is_empty() { &self.store } else { &self.other }",
+    ] {
+        let code = "f { let g = Guard { store: x(), name: p.name }; g.load(); }";
+        all_are_found(&all(&with(deref, &[code])));
+    }
+}
+
 /// `join!` gives a tuple with what each of them gave.
 #[test]
 fn what_runs_together_stays_apart() {
@@ -230,4 +393,33 @@ fn the_fields_of_something_pinned_are_apart() {
     };
     all_are_found(&[&uses("data", "project"), &uses("data", "project_ref")]);
     none_are_found(&[&uses("other", "project"), &uses("other", "project_ref")]);
+}
+
+/// A method that picks a part of a text only reads what it looks for.
+#[test]
+fn what_a_text_is_compared_with_does_not_change() {
+    let with = |code: &str| {
+        format!(
+            "struct Run {{ token: String }} {code} f {{ let mut r = x(); g(&mut r, &p.name); sqlx::query(&r.token); }}"
+        )
+    };
+    none_are_found(&[
+        &with("fn g(run: &mut Run, id: &str) { id.strip_prefix(run.token.as_str()); }"),
+        &with("fn g(run: &mut Run, id: &str) { id.split(&run.token); }"),
+        &with(
+            "fn g(run: &Mutex<Run>, id: &str) { let run = run.lock(); id.strip_prefix(&run.token); }",
+        ),
+    ]);
+    all_are_found(&[
+        &with("fn g(run: &mut Run, id: &str) { id.read_into(&mut run.token); }"),
+        &with("fn g(run: &mut Run, id: &str) { id.get(&mut run.token); }"),
+        &with("fn g(run: &mut Run, id: &str) { Some(&mut run.token).unwrap().push_str(id); }"),
+        &with("fn g(run: &mut Run, id: &str) { part(1, &mut run.token).push_str(id); }"),
+        // Your own method with such a name can give anything.
+        &with(
+            "impl Page { fn get<'a>(&self, to: &'a mut String) -> &'a mut String { to } } fn g(run: &mut Run, id: &str) { let page: Page = x(); page.get(&mut run.token).push_str(id); }",
+        ),
+        // Of some reader, this can fill the text.
+        "fn g(to: &mut String, from: &Reader) { from.get(to); } f { let mut to = x(); g(&mut to, &p.name); sqlx::query(&to); }",
+    ]);
 }

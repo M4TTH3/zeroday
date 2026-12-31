@@ -43,19 +43,22 @@ To ask about a piece of code:
 | You want to know | Use |
 |---|---|
 | Whether it has a name, or is in a module | `code.is_named("crate::db::save")`, `code.is_in("crate::db")`. `code.is_from("std::fs")` is for everything that comes from there. `is_surely_named` is for names that make code fine |
-| Its parts, and what is around it | `code.args()`, `code.arg(0)`, `code.receiver()`, `code.parts()`, `code.inside()`, `code.function()`, `code.self_type()`, `code.parent()`, `code.around()` |
+| Its parts, and what is around it | `code.args()`, `code.arg(0)`, `code.receiver()`, `code.parts()` for the fields of a type and what is in a tuple, `code.inside()`, `code.function()`, `code.self_type()`, `code.parent()`, `code.around()` |
 | The parts of a function or type | `function.params()`, `result()`, `body()`, `signature()`, `is_async()`, `is_unsafe()`, `line_count()`, `constant.value()` |
 | Whether others can use it | `code.is_exported()`, or `is_public()` for only the word `pub` |
-| What it derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.attribute_args("serde")`, `code.attribute_value("serde", "rename")`, `code.docs()`, `code.comments_above()` |
+| What it derives, and what attributes and comments say | `ty.derives("Serialize")`, `code.has_attribute("deprecated")`, `code.attribute_args("serde")`, `code.attribute_value("serde", "rename")`, `code.docs()`, `code.comments()`, or `code.comments_above()` without those beside it |
 | Whether it is there on Windows, or with a feature, or is test code | `code.is_built(on_windows)`, or a closure of your own for a feature. `code.is_test()` |
+| Its package, with what the `Cargo.toml` says | `code.package()` with `name()`, `folder()`, `features()` and `dependencies()`, or `cx.packages()` for all of them |
 | A word in a name, such as `password` in `AdminPassword` | `words(code.name())` |
 | What is in quotes, or the values in the text of a `format!` | `code.quoted()`, `code.format_parts()` |
 | Every text that it can be, such as a query out of `format!`, constants and variables | `code.possible_texts()`, with `{?}` for what nobody can know. A rule can compare with `UNKNOWN` |
 | The number that `4 * 1024` or a constant stands for, or the ends of `..200` | `code.number()`, or `code.possible_numbers()` if a constant has one for each system or feature. `code.range_ends()` |
+| Whether it is the same value as other code, such as `from_secs(60)` and `from_secs(MINUTE)` | `a.is_same_value(b)`, with `None` if nobody can know |
+| What a field has in a struct, also through a constructor such as `Limits::new(x)` | `limits.field_values("delay")` |
 | Whether it has a type | `code.has_type("crate::Db")`, or `has_type_inside` to also find `Option<&Db>` |
 | Its type, or `None` if nobody can tell what its methods do | `code.type_of()`, or `code.outer_type_of()` to get the `Arc` of `Arc::new(unknown())`. `cx.definitions_of_type(&ty)` is where that type is written |
 | Whether it is only a reference, as in `tx: &mut Tx` | `code.is_borrowed() == Some(true)` |
-| Where a variable comes from, and where else it is used | `code.created_by()`, `code.variable_uses()`. `code.made_from()` is the `b` in `let a = b` and `if let Some(a) = b` |
+| Where a variable comes from, where else it is used, and what can change it | `code.created_by()`, `code.variable_uses()`, `code.variable_changes()`. `code.made_from()` is the `b` in `let a = b`, `if let Some(a) = b`, `match b { a => .. }` and `b.map(\|a\| ..)`. `code.made_from_error()` only is for the `e` in `Err(e)` and `map_err(\|e\| ..)` |
 | A value without `&`, `*`, `?`, `.unwrap()`, `.clone()`, `.as_str()` and the like | `code.unwrapped()`, or `code.without_casts()` to leave out `as u64` too |
 | The function or type behind a name in the code | `code.definitions()` |
 
@@ -64,6 +67,8 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 | You want to know | Use |
 |---|---|
 | Whether some code only runs if a check said yes, such as a permission | `code.is_allowed_by("crate::auth::may_delete")`, also with the check in a helper. For more than a name, `cx.checks(..).allow(code)`. It does not see what the check was asked about |
+| Whether some code only runs if a call gave no error, such as a change of a cache after one of the database | `code.is_after_success_of("crate::db::save")`, or `cx.successes(..).allow(code)` for more than a name |
+| Which calls gave an error each time some code runs | `code.failed_before()` |
 | What always runs before some code | `code.is_always_after(is_check)`. `is_check` can be `\|other\| other.is_call_to("crate::check")`, or `always_calls` to also find the call in a helper. It does not matter what the other call says |
 | Whether a function or call always does something | `code.always_calls("crate::audit")`, or `cx.always(..).done_by(code)` for more than a name |
 | What a function can end up calling | `function.reaches("sqlx::query")`, or `route_to` for the way there |
@@ -71,9 +76,12 @@ To ask what runs. Each has two kinds of answers, and the wrong kind hides bugs. 
 | Who calls a function, and what they give it | `function.possible_callers()` or `sure_callers`, then `call.args_for(function)` |
 | Who gets to a function that code can call without its name, such as the `from` in `x.into()` and `x?` | `function.possible_callers()`, or `cx.walk().down_to(\|code\| code.goes_to(function).is_some())`. Questions by name do not find these, such as `reaches`, `always_calls` and `cx.calls("crate::Id::from")` |
 | The calls that lead from functions to some code, or from some code up to who gets there | `cx.walk().down_to(..).shortest_from(function)` or `cx.walk().up_from(..)`. `stop_at` says where not to look |
+| Which arms of a `match` can take a variant | `one_match.arms_for("crate::Error::Io")`. `arms_for_others()` has the ones that also take a new variant, such as `_` |
 | What decides whether some code runs, such as an `if` around it or a `return` above it | `code.conditions()` |
 | What somebody forgot on one of the ways out of a function | `code.exits_without(..)`, or `block.always_leaves()` if there is no way out below it |
 | What can run before or after some code, or while a lock is held | `code.code_before(..)`, `code.code_after(..)`, `lock.code_while_alive()`. `code.is_await()` is for `.await`, `join!` and `select!` |
+| What can leave a loop or a block | `one_loop.ways_out()` has each `break`, `return`, `?` and macro such as `bail!`, with its kind |
+| What happens to a value in the end, such as a task or a transaction | `spawn.value_ends()` says for each way if it is dropped, given to a call, returned or in a field. `value_ends_without(..)` leaves out the ways where somebody ended it, and `value_uses()` has all code with this value |
 | What is written first | `a.is_written_before(b)`. It is only about the text, so mostly you want one of the others |
 
 To look at the whole project, in `check_project`. They are too slow to ask again for each file:
@@ -101,7 +109,7 @@ Many of these take a name. A single name such as `lock` fits more than a full on
 | `cx.calls(name)`, `code.is_named(name)` | Everything whose full name ends with it. For a method, only if the type of `x` in `x.lock()` is known | What may be a problem |
 | `cx.method_calls(name)`, `code.is_call_to(name)` | Every method called that, whatever the type is. `code.is_call()` is for any call | What may be a problem, if nobody knows the type |
 | `code.is_surely_named(name)` | The same as `is_named`, but never a guess | What makes code fine |
-| `code.always_calls(name)`, `code.is_allowed_by(name)` | Every call and method called that, also in a helper | What makes code fine |
+| `code.always_calls(name)`, `code.is_allowed_by(name)`, `code.is_after_success_of(name)` | Every call and method called that, also in a helper | What makes code fine |
 
 Each of these has more in its docs, such as what it does not know. To read them, look for the name with `grep -rn "pub fn is_allowed_by" SRC/crates/zeroday-sdk/src`. Every `Kind` is in `SRC/crates/zeroday-ast/src/kind.rs`, and `SRC/crates/system-tests/src/shop.rs` has complete rules.
 
@@ -178,7 +186,7 @@ If no commit ever fixed such a bug, look for the one that added it. The code bef
 
 It should find the bug and be quiet about the fix. Issues that are `unlikely` do not count. If the bug itself is `unlikely`, name a closer `source`, or raise `max_steps` with `with_limits`. If the fix added a check and left the reported line alone, the rule needs a question first.
 
-Then scan the whole repo and read what the rule reports. If it is always right, you are done. Do not add a question.
+Then scan the whole repo with `Z scan . --out zeroday-out --rule my-rule`, and read what the rule reports. If the scan is slow, look at the `seconds` of the rule in `manifest.json`. If it is always right, you are done. Do not add a question.
 
 If a rule that follows data has hundreds of issues, and most of them go through many guesses, first describe the functions that the guesses are about. Then lower `max_steps`, as in `MyRule.with_limits(|limits| limits.max_steps(20))`. Longer ways are then `unlikely`. They are not gone, but a real bug can be one of them.
 

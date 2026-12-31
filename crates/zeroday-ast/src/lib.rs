@@ -48,6 +48,8 @@ mod ty;
 mod types;
 mod unseen;
 mod uses;
+mod value_ends;
+mod ways_out;
 
 pub use calls::{
     Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, is_text_or_list,
@@ -63,7 +65,7 @@ pub use last_changes::LastChanges;
 pub use life::{keeps_it, while_alive};
 pub use looking_macros::only_looks;
 pub use macro_inputs::MacroInputs;
-pub use modules::{Package, clean_path};
+pub use modules::{Package, Written, clean_path};
 pub use names::{Meaning, Names, VariableId};
 pub use order::{After, Answer, Before, Order};
 pub use project::{File, FileId, Place, Project};
@@ -73,3 +75,4 @@ pub use std_types::only_says_that_it_stopped;
 pub(crate) use together::together;
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 pub use ty::{FUTURE, LIST, TUPLE, Type, UNKNOWN_ERROR};
+pub use value_ends::{ValueEndKind, ValueEnds, value_ends};

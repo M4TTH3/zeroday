@@ -79,19 +79,21 @@ impl<'a> Code<'a> {
         match gives(self.name()) {
             Some(Gives::Same) => true,
             // The `context` of a type in the project can be anything.
-            Some(Gives::Inside | Gives::OtherError | Gives::Itself | Gives::Held) => {
-                self.sure_targets().is_empty()
-            }
+            Some(
+                Gives::Inside | Gives::OtherError | Gives::Swapped | Gives::Itself | Gives::Held,
+            ) => self.sure_targets().is_empty(),
             Some(Gives::InsideOr | Gives::Around) | None => false,
         }
     }
 
-    /// What a variable was made from: the `b` in `let a = b`, `if let Some(a) = b` and
-    /// `let (a, c) = b`. Ask one of the places that use the variable. `None` if it is no variable,
-    /// and for inputs, loops and the arms of a `match`. [`Code::created_by`] knows those too.
+    /// What a variable was made from: the `b` in `let a = b`, `if let Some(a) = b`,
+    /// `let (a, c) = b` and `match b { Ok(a) => .. }`. For the input of a closure, that is the `b`
+    /// in `b.map(|a| ..)`, `b.map_err(|a| ..)` and other methods of an `Option` or a `Result`. Ask
+    /// one of the places that use the variable. `None` if it is no variable, and for the inputs of
+    /// functions and loops. [`Code::created_by`] knows those too.
     ///
     /// With `let mut a = b`, this is only what it starts with. If there is one `let` for each
-    /// system, it is the last one.
+    /// system, it is the last one. For the `e` in `Err(e)`, see [`Code::made_from_error`].
     ///
     /// ```
     /// use zeroday_sdk::{Code, FileCx};
@@ -109,8 +111,98 @@ impl<'a> Code<'a> {
     /// ```
     pub fn made_from(self) -> Option<Code<'a>> {
         let by = self.created_by()?;
-        let is_let = matches!(by.kind(), Kind::Let { .. } | Kind::LetCondition { .. });
-        by.value().filter(|_| is_let)
+        match *by.kind() {
+            Kind::Let { .. } | Kind::LetCondition { .. } => by.value(),
+            Kind::Arm { .. } => match *by.parent()?.kind() {
+                Kind::Match { on, .. } => Some(by.at(on)),
+                _ => None,
+            },
+            Kind::Param { .. } => by.given_by_method().map(|(from, _)| from),
+            _ => None,
+        }
+    }
+
+    /// Like [`Code::made_from`], but only for a variable with the error of a `Result`: the `b` in
+    /// `if let Err(a) = b`, `match b { Err(a) => .. }`, `b.map_err(|a| ..)`,
+    /// `b.unwrap_or_else(|a| ..)` and `let a = b.unwrap_err()`.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Every `show(error)` for an error of the database.
+    /// fn shown<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let is_from_database = |shown: Code| {
+    ///         let from = shown.unwrapped().made_from_error();
+    ///         from.is_some_and(|from| from.inside().any(|code| code.is_from("sqlx")))
+    ///     };
+    ///     let mut all = cx.calls("crate::show");
+    ///     all.retain(|show| show.arg(0).is_some_and(is_from_database));
+    ///     all
+    /// }
+    /// ```
+    pub fn made_from_error(self) -> Option<Code<'a>> {
+        let from = self.made_from()?;
+        let names = &self.source().names;
+        let variable = names.versions_of(self.place.node).next()?;
+        let created = self.at(names.created_at(variable));
+        let mut is_error = false;
+        for part in created
+            .around()
+            .take_while(|part| part.is_part_of_pattern())
+        {
+            match part.kind() {
+                // In `Ok(a) | Err(a)` it can be both.
+                Kind::AnyOf { options } if is_error => {
+                    let mut options = options.iter().map(|&option| part.at(option));
+                    is_error = options.all(Code::is_error_pattern);
+                }
+                _ => is_error |= part.is_error_pattern(),
+            }
+        }
+        if is_error {
+            return Some(from);
+        }
+        if let Some(by) = created.creator()
+            && matches!(by.kind(), Kind::Param { .. })
+        {
+            let (from, is_error) = by.given_by_method()?;
+            return is_error.then_some(from);
+        }
+        // An `Option` with the error in it, or the error itself.
+        let gives_error = matches!(from.name(), "err" | "expect_err" | "unwrap_err");
+        from.receiver().filter(|_| gives_error)
+    }
+
+    /// Whether this is a pattern such as `Err(e)`.
+    fn is_error_pattern(self) -> bool {
+        match *self.kind() {
+            Kind::Pattern {
+                path: Some(path), ..
+            } => self.at(path).name() == "Err",
+            _ => false,
+        }
+    }
+
+    /// For the input of a closure, the `b` in `b.map(|a| ..)`, and whether it gets the error of it.
+    fn given_by_method(self) -> Option<(Code<'a>, bool)> {
+        let closure = self.parent()?;
+        let call = closure.parent()?;
+        let is_first = closure.params().first() == Some(&self);
+        let is_closure = matches!(closure.kind(), Kind::Closure { .. });
+        let number = call.args().iter().position(|arg| *arg == closure)?;
+        let is_error = match (call.name(), number) {
+            ("inspect_err" | "is_err_and" | "map_err" | "or_else" | "unwrap_or_else", 0)
+            | ("map_or_else", 0) => true,
+            (
+                "and_then" | "filter" | "inspect" | "is_none_or" | "is_ok_and" | "is_some_and"
+                | "map",
+                0,
+            )
+            | ("map_or" | "map_or_else", 1) => false,
+            _ => return None,
+        };
+        let from = call.receiver().filter(|_| is_first && is_closure)?;
+        Some((from, is_error))
     }
 
     /// The same, but only if the variable is all of `b` or what is in its `Some(..)`, and cannot
@@ -228,6 +320,13 @@ fn only_opens(method: &str) -> bool {
     let gives = gives(method).filter(|_| !is_copy);
     matches!(
         gives,
-        Some(Gives::Same | Gives::Inside | Gives::InsideOr | Gives::OtherError | Gives::Itself)
+        Some(
+            Gives::Same
+                | Gives::Inside
+                | Gives::InsideOr
+                | Gives::OtherError
+                | Gives::Swapped
+                | Gives::Itself
+        )
     )
 }

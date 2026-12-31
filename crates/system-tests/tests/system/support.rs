@@ -331,7 +331,7 @@ impl Scan<'_> {
         assert_eq!(found, expected, "the route is wrong");
     }
 
-    /// Compares the whole output folder with a saved copy.
+    /// Compares the whole output folder with a saved copy, but not how long it took.
     /// Run the tests with `UPDATE_SNAPSHOTS=1` to save a new one.
     pub fn assert_snapshot(&self, name: &str) {
         let saved = tests().join("snapshots").join(name);
@@ -340,14 +340,31 @@ impl Scan<'_> {
                 fs::remove_dir_all(&saved).unwrap();
             }
             copy_folder(&self.test.out(), &saved);
+            let manifest = saved.join("manifest.json");
+            let text = fs::read_to_string(&manifest).unwrap();
+            fs::write(&manifest, without_times(&text)).unwrap();
         }
         let (new, old) = (read_folder(&self.test.out()), read_folder(&saved));
         for (path, text) in &new {
+            let text = &without_times(text);
             let old = old.get(path).map_or("", String::as_str);
             assert_eq!(text, old, "{} changed", path.display());
         }
         assert_eq!(new.len(), old.len(), "a file is gone");
     }
+}
+
+/// Every `"seconds"` is 0 after this.
+fn without_times(text: &str) -> String {
+    const KEY: &str = "\"seconds\": ";
+    let lines = text.split_inclusive('\n').map(|line| {
+        let Some((before, time)) = line.split_once(KEY) else {
+            return line.to_owned();
+        };
+        let after = time.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        format!("{before}{KEY}0.0{after}")
+    });
+    lines.collect()
 }
 
 fn spot(issue: &Value) -> Spot {

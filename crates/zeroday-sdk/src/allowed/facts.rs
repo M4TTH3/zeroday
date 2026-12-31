@@ -1,5 +1,7 @@
 //! What is known about values where some code runs.
 
+use zeroday_ast::{Gives, gives};
+
 use super::goal::{Goal, Needs, Says};
 use crate::order::Condition;
 use crate::{Code, Kind};
@@ -27,7 +29,17 @@ pub(super) fn before(code: Code) -> Vec<Goal> {
         let says = says.opposite().filter(|says| says.good == 1 && is_good)?;
         Some(Goal::Value(one.about, says))
     }));
+    facts.extend(unwrapped_before(code));
     facts
+}
+
+/// After `check(x).unwrap()`, it was an `Ok`.
+fn unwrapped_before(code: Code) -> impl Iterator<Item = Goal> {
+    let all = code.always_before().into_iter();
+    let stops =
+        |code: &Code| code.receiver().is_some() && gives(code.name()) == Some(Gives::Inside);
+    let on = all.filter(stops).filter_map(Code::receiver);
+    on.map(|on| Goal::Value(on, Says::GOOD))
 }
 
 /// What is known if a macro such as `matches!(x, Ok(_))` gives `true` or `false`.

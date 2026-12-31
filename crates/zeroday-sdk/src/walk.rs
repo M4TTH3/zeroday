@@ -110,6 +110,8 @@ impl<'a, 's> Walk<'a, 's> {
     ///
     /// This is for one piece of code. If you have thousands, [`Walk::down_to`] is faster.
     ///
+    /// [`Walk::stop_at`] is about the way up, so nobody asks it about `code` itself.
+    ///
     /// ```
     /// use zeroday_sdk::{Code, ProjectCx, Route};
     ///
@@ -164,8 +166,8 @@ pub struct Ways<'a> {
 
 impl<'a> Ways<'a> {
     /// For each place in some code that leads on to something wanted, the shortest way there. It
-    /// can be a function, or a part of one such as a loop or a closure. Each way starts with a
-    /// call in this code and ends with what is wanted.
+    /// can be a function, a part of one such as a loop or a closure, or an `impl` with all of its
+    /// functions. Each way starts with a call in this code and ends with what is wanted.
     pub fn from(&self, code: Code<'a>) -> Vec<Route<'a>> {
         let ways = self.leads.from(self.cx.project(), code.place).into_iter();
         ways.map(|way| self.cx.route(way)).collect()
@@ -173,6 +175,8 @@ impl<'a> Ways<'a> {
 
     /// The shortest of these ways, or `None` if nothing wanted is in this code or below it. It
     /// always looks into the code that you ask about, also if [`Walk::stop_at`] says yes to it.
+    ///
+    /// For an `impl`, a trait, a module or a file, it starts in each function in there.
     pub fn shortest_from(&self, code: Code<'a>) -> Option<Route<'a>> {
         let way = self.leads.shortest_from(self.cx.project(), code.place)?;
         Some(self.cx.route(way))

@@ -30,6 +30,57 @@ pub enum Effect {
     ClosureOrOther,
 }
 
+/// What a method of a map does. The keys have a place of their own in it, because a name that
+/// somebody looks up does not end up in what is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InMap {
+    /// `map.insert(key, value)` puts both in there, and gives the old value.
+    Puts,
+    /// `map.get(key)` and `map.values()` only give values.
+    Values,
+    /// `map.keys()`
+    Keys,
+    /// `map.entry(key)`, which also has the key.
+    Entry,
+}
+
+/// See [`InMap`]. `args` is how many arguments the method gets.
+pub fn in_map(method: &str, args: usize) -> Option<InMap> {
+    match (method, args) {
+        ("insert", 2) => Some(InMap::Puts),
+        ("get" | "get_mut" | "remove" | "shift_remove" | "swap_remove", 1)
+        | ("into_values" | "values" | "values_mut", 0) => Some(InMap::Values),
+        ("into_keys" | "keys", 0) => Some(InMap::Keys),
+        ("entry", 1) => Some(InMap::Entry),
+        _ => None,
+    }
+}
+
+/// Whether a type is a map that we know, by its full name.
+pub fn is_a_map(ty: &str) -> bool {
+    matches!(
+        ty,
+        "ahash::AHashMap"
+            | "alloc::collections::BTreeMap"
+            | "dashmap::DashMap"
+            | "fnv::FnvHashMap"
+            | "hashbrown::HashMap"
+            | "indexmap::IndexMap"
+            | "rustc_hash::FxHashMap"
+            | "serde_json::Map"
+            | "std::collections::BTreeMap"
+            | "std::collections::HashMap"
+    )
+}
+
+/// Whether a method of an entry only gives the value, as in `map.entry(key).or_default()`.
+pub fn only_gives_the_value(method: &str) -> bool {
+    matches!(
+        method,
+        "and_modify" | "or_default" | "or_insert" | "or_insert_with"
+    )
+}
+
 /// The effect of a function or method of the standard library, by its last name.
 /// These names mean the same almost everywhere.
 pub fn function(name: &str) -> Option<Effect> {
@@ -3079,6 +3130,10 @@ pub fn is_from_a_visitor(ty: &str) -> bool {
         return REQUESTS.contains(&ty);
     };
     let framework = path.split("::").next().unwrap_or(path);
+    // `http::response::Parts` is what a server answers.
+    if path.split("::").any(|module| module == "response") {
+        return false;
+    }
     let is_it = |only: &&str| only.split_once("::") == Some((framework, name));
     FRAMEWORKS.contains(&framework) && (REQUESTS.contains(&name) || OFTEN_OWN.contains(&name))
         || ONLY_THERE.iter().any(is_it)
@@ -3092,6 +3147,8 @@ pub enum HeldBy {
     Client,
     /// A server or a client.
     Both,
+    /// A server or a client, and nothing in the type says which one.
+    Anybody,
     /// Anybody, and in a server only a function that answers requests.
     Function,
 }
@@ -3260,6 +3317,8 @@ pub fn held_by(ty: &str, body: Option<&str>) -> Option<HeldBy> {
         "Body" if from == "reqwest" => Some(HeldBy::Client),
         // The whole body is there. Most servers read it bit by bit.
         "Bytes" | "String" | "Vec" | "str" => Some(HeldBy::Both),
+        // As in `fn send<B>(&self, request: Request<B>)`.
+        body if body.starts_with('<') => Some(HeldBy::Anybody),
         _ => None,
     }
 }
@@ -3270,12 +3329,21 @@ pub fn is_from_the_server(name: &str) -> bool {
     matches!(name, "State" | "Extension" | "Data")
 }
 
-/// Whether the last name of an input's type says that it answers requests, such as
-/// `impl Service<Request<Body>>`. It does not have one itself.
-pub fn gets_requests(name: &str) -> bool {
+/// Whether the last name of an input's type says that it is no request, whatever is in it.
+/// `impl Service<Request<Body>>` answers them, `Response<Bytes>` is an answer, and only
+/// clients have an `impl tonic::IntoRequest<User>`.
+pub fn is_no_request(name: &str) -> bool {
     matches!(
         name,
-        "Endpoint" | "Handler" | "HttpService" | "Layer" | "MakeService" | "Service"
+        "Endpoint"
+            | "Handler"
+            | "HttpService"
+            | "IntoRequest"
+            | "IntoStreamingRequest"
+            | "Layer"
+            | "MakeService"
+            | "Response"
+            | "Service"
     )
 }
 

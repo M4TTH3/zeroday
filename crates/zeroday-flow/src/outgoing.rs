@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Tree, Type};
+use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, Span, Tree, Type};
 
 use crate::library::{self, Effect, HeldBy};
 
@@ -37,11 +37,17 @@ impl Outgoing {
         };
         match held_by {
             HeldBy::Client => true,
-            HeldBy::Both => self.is_made_by_callers(project, param),
+            HeldBy::Both if is_filled_in(project, param) => true,
+            HeldBy::Both => {
+                self.is_made_by_callers(project, param, |arg| !is_received(project, arg))
+            }
+            HeldBy::Anybody => {
+                self.is_made_by_callers(project, param, |arg| is_built(project, arg))
+            }
             // Such as `call(&mut self, to: Uri)` of a client that opens a connection.
             HeldBy::Function => {
                 let is_ours = cannot_answer(project, param) && !is_passed_on(project, param);
-                is_ours || self.is_made_by_callers(project, param)
+                is_ours || self.is_made_by_callers(project, param, |arg| !is_received(project, arg))
             }
         }
     }
@@ -68,9 +74,14 @@ impl Outgoing {
     }
 
     /// Whether only the project itself calls the function with this input, and with
-    /// something that it made. A server can call the `call` of a `Service`, and
-    /// whatever has a route.
-    fn is_made_by_callers(&self, project: &Project, param: Place) -> bool {
+    /// something that it made, which `is_made` answers. A server can call the `call` of a
+    /// `Service`, and whatever has a route.
+    fn is_made_by_callers(
+        &self,
+        project: &Project,
+        param: Place,
+        is_made: impl Fn(Place) -> bool,
+    ) -> bool {
         let tree = &project.file(param.file).tree;
         let Some(node) = tree.around(param.node).next() else {
             return false;
@@ -78,15 +89,7 @@ impl Outgoing {
         let Kind::Function { params, .. } = tree.kind(node) else {
             return false;
         };
-        let is_service = tree.around(node).next().is_some_and(|around| {
-            let interface = match tree.kind(around) {
-                Kind::Impl { interface, .. } => *interface,
-                _ => None,
-            };
-            let name = interface.and_then(|interface| tree.kind(interface).name());
-            name.is_some_and(|name| tree.text(name) == "Service")
-        });
-        if is_service || has_route(tree, node) {
+        if interface_of(tree, node) == Some("Service") || has_route(tree, node) {
             return false;
         }
         let Some(calls) = self.calls_of(project, Place { node, ..param }) else {
@@ -95,15 +98,81 @@ impl Outgoing {
         // Counted from the end, the `self` of a method makes no difference.
         let from_end = params.iter().rev().position(|&id| id == param.node);
         let from_end = from_end.unwrap_or_default();
-        !calls.iter().any(|&call| {
+        calls.iter().all(|&call| {
             let args = match project.file(call.file).tree.kind(call.node) {
                 Kind::Call { args, .. } | Kind::MethodCall { args, .. } => &args[..],
                 _ => &[],
             };
             let arg = args.iter().rev().nth(from_end);
-            arg.is_some_and(|&node| is_received(project, Place { node, ..call }))
+            arg.is_none_or(|&node| is_made(Place { node, ..call }))
         })
     }
+}
+
+/// The name of the trait that a method is for, as in `impl Service<R> for App`.
+fn interface_of(tree: &Tree, method: NodeId) -> Option<&str> {
+    let Kind::Impl { interface, .. } = tree.kind(tree.around(method).next()?) else {
+        return None;
+    };
+    let name = tree.kind((*interface)?).name()?;
+    Some(tree.text(name))
+}
+
+/// Whether an input is what a function changes for its caller, as in
+/// `fn sign(&self, headers: &mut HeaderMap)`. If those are the ones of a visitor, the caller
+/// has them from there. Somebody else can call the method of a trait.
+fn is_filled_in(project: &Project, param: Place) -> bool {
+    let tree = &project.file(param.file).tree;
+    let Kind::Param { pattern, .. } = *tree.kind(param.node) else {
+        return false;
+    };
+    // After the name comes `: &'a mut`.
+    let after_name = Span {
+        start: tree.node(pattern).span.end,
+        end: tree.node(param.node).span.end,
+    };
+    let mut words = tree.tokens(after_name).iter().map(|&word| tree.text(word));
+    let is_changed = words.nth(1) == Some("&") && words.take(2).any(|word| word == "mut");
+    let function = tree.around(param.node).next();
+    is_changed
+        && function.is_some_and(|node| interface_of(tree, node).is_none())
+        && cannot_answer(project, param)
+        && !is_passed_on(project, param)
+}
+
+/// Whether a value surely starts with a request that the program makes, as in
+/// `Request::builder().uri(to).body(text)?`.
+fn is_built(project: &Project, value: Place) -> bool {
+    let file = project.file(value.file);
+    let tree = &file.tree;
+    let mut node = value.node;
+    // A value that is made of itself has no start.
+    let mut seen = BTreeSet::new();
+    while seen.insert(node) {
+        node = match tree.kind(node) {
+            Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
+            Kind::MethodCall { receiver, .. } => *receiver,
+            Kind::Call { callee, .. } => {
+                let mut names = file.names.globals(*callee).iter();
+                return names.any(|name| {
+                    let ty = name.rsplit("::").nth(1);
+                    ty == Some("Request")
+                });
+            }
+            Kind::Path { .. } => {
+                let mut versions = file.names.versions_of(node).into_iter();
+                let made = versions
+                    .next()
+                    .and_then(|one| made_from(tree, file.names.created_at(one)));
+                match (made, versions.next()) {
+                    (Some(made), None) => made,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+    }
+    false
 }
 
 /// Whether an attribute such as `#[get("/")]` says that a function answers requests.

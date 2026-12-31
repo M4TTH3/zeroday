@@ -35,6 +35,23 @@ pub struct Package {
     pub is_test: bool,
     /// The edition of Rust that it is written in, such as 2021. `None` if we do not know.
     pub edition: Option<u16>,
+    /// What rules can ask about it.
+    pub written: Written,
+}
+
+/// What the `Cargo.toml` of a package says. The lists are in the order of the alphabet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Written {
+    /// The name of the package, such as `my-app`.
+    pub name: String,
+    /// The names of its features, with those of optional dependencies.
+    pub features: Vec<String>,
+    /// What its code calls the packages it uses, as `tokio_util` for `tokio-util`.
+    pub dependencies: Vec<String>,
+    /// The same for its tests.
+    pub dev_dependencies: Vec<String>,
+    /// The same for its `build.rs`.
+    pub build_dependencies: Vec<String>,
 }
 
 /// The name of code that is in no package, such as a single file.

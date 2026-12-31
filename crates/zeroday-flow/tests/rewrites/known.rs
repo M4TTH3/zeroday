@@ -45,7 +45,6 @@ const ALL: &[Known] = &[
             "map index",
             "map keys",
             "map values",
-            "map with collect",
         ],
     },
     Known {

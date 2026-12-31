@@ -44,6 +44,10 @@ fn docs() {
             "Loads.\nAll of it.",
         ),
         ("#[doc = \"Loads.\"]\nfn it() {}", "Loads."),
+        // At the end of a line, they are still about the next one.
+        ("trait A { /// Loads.\n fn it(); }", "Loads."),
+        ("enum A { b, /// Loads.\n it }", "Loads."),
+        ("fn f() {} // Not this.\nfn it() {}", ""),
         (
             "mod it {\n    #![doc = \"Inside.\"]\n    mod b {}\n}",
             "Inside.",
@@ -115,19 +119,84 @@ fn comments_above() {
     }
 }
 
+#[test]
+fn comments_beside() {
+    for (code, expected) in [
+        ("fn f() {\n    it(); // One.\n}", "// One."),
+        (
+            "fn f() {\n    let a = b(it()?); // One.\n    c();\n}",
+            "// One.",
+        ),
+        (
+            "fn f() {\n    // One.\n    it(); // Two.\n}",
+            "// One. // Two.",
+        ),
+        (
+            "fn f() {\n    it(\n        1,\n    ); // One.\n}",
+            "// One.",
+        ),
+        ("fn f() {\n    it(1) // One.\n}", "// One."),
+        ("fn f() { it() /* One. */ }", "/* One. */"),
+        ("fn f() { /* One. */ it() }", "/* One. */"),
+        // In a chain.
+        (
+            "fn f() {\n    a\n        .b()\n        // One.\n        .it();\n}",
+            "// One.",
+        ),
+        (
+            "fn f() {\n    a\n        .b()\n        // One.\n        // Two.\n        .it()\n        .c();\n}",
+            "// One. // Two.",
+        ),
+        (
+            "fn f() {\n    a\n        .it() // One.\n        .c();\n}",
+            "// One.",
+        ),
+        (
+            "fn f() {\n    a\n        // One.\n        .it;\n}",
+            "// One.",
+        ),
+        // Right after a bracket, it is about what the bracket belongs to.
+        (
+            "fn f() {\n    it( // One.\n        1,\n    );\n}",
+            "// One.",
+        ),
+        ("fn it() { // One.\n    a(); // Two.\n}", "// One."),
+        ("fn f() {\n    it(a, // One.\n        1);\n}", ""),
+        // These are about something else.
+        ("fn f() {\n    a(); // One.\n    it();\n}", ""),
+        ("fn f() {\n    it();\n    a(); // One.\n}", ""),
+        (
+            "fn f() {\n    a\n        .b() // One.\n        .c()\n        .it();\n}",
+            "",
+        ),
+        ("fn f() { it(); b() /* One. */ }", ""),
+        ("fn f() { a() /* One. */; it() }", ""),
+        ("fn f() {\n    it(\"// One.\");\n}", ""),
+    ] {
+        let tell = |code: Code| {
+            let comments = code.comments();
+            let comments = comments.iter().map(|comment| comment.text().trim());
+            comments.collect::<Vec<&str>>().join(" ")
+        };
+        assert_eq!(about(code, tell), expected, "{code}");
+    }
+}
+
 /// Written by somebody who wants us to be slow. A rule asks for each function.
 #[test]
 fn a_lot_of_comments_are_no_problem() {
-    let code = "// One.\nfn it() {}\n".repeat(20_000);
     let rule = |cx: FileCx, out: &mut Findings| {
         let lines = cx.functions().into_iter();
-        let lines = lines
-            .flat_map(|one| one.comments_above())
-            .map(|comment| comment.line());
+        let lines = lines.flat_map(|one| [one.comments_above(), one.comments()]);
+        let lines = lines.flatten().map(|comment| comment.line());
         out.report(cx.code(), format!("{:?}", lines.max()));
     };
-    let found = support::messages(&[("src/lib.rs", &code)], rule);
+    let lines = "// One.\nfn it() {}\n".repeat(20_000);
+    let found = support::messages(&[("src/lib.rs", &lines)], rule);
     assert_eq!(found, ["Some(39999)"]);
+    let one_line = "/* One. */ fn it() {} ".repeat(20_000);
+    let found = support::messages(&[("src/lib.rs", &one_line)], rule);
+    assert_eq!(found, ["Some(1)"]);
 }
 
 /// Whether `it` is compiled for Windows, without knowing about features.
@@ -293,6 +362,9 @@ fn parts() {
         ("enum A { B, C(u8) }", "B | C(u8) | u8"),
         ("struct A;", ""),
         ("fn f(a: u8) {}", ""),
+        ("fn f() { (1, a) }", "1 | a"),
+        ("fn f() { [a, b()] }", "a | b()"),
+        ("fn f() { [0; 8] }", ""),
     ] {
         assert_eq!(inside_of(code, |code| code.parts()), expected, "{code}");
     }
@@ -526,6 +598,28 @@ fn attributes() {
 }
 
 #[test]
+fn whether_an_attribute_is_there() {
+    let has = |code: Code| code.has_attribute("deprecated").to_string();
+    for (code, expected) in [
+        ("#[deprecated] fn it() {}", "true"),
+        ("#[inline] #[deprecated(note = \"a\")] fn it() {}", "true"),
+        ("#[deprecated = \"a\"] fn it() {}", "true"),
+        ("#[cfg_attr(a, deprecated)] fn it() {}", "true"),
+        (
+            "#[cfg_attr(a, inline, deprecated(note = \"a\"))] fn it() {}",
+            "true",
+        ),
+        ("#[cfg_attr(deprecated, inline)] fn it() {}", "false"),
+        ("#[doc = \"deprecated\"] fn it() {}", "false"),
+        ("#[inline] fn it() {}", "false"),
+        ("fn it() { #![deprecated] }", "true"),
+        ("#[deprecated] fn a() {} fn it() {}", "false"),
+    ] {
+        assert_eq!(about(code, has), expected, "{code}");
+    }
+}
+
+#[test]
 fn the_value_of_an_attribute() {
     let value = |code: Code| {
         let value = code.attribute_value("serde", "skip");
@@ -580,6 +674,59 @@ fn uses_of_a_variable() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn changes_of_a_variable() {
+    let changes = |code: Code| {
+        let created = code.function().and_then(|f| {
+            let mut all = f.inside();
+            all.find(|part| matches!(part.kind(), Kind::Let { .. } | Kind::Param { .. }))
+        });
+        let changes = created.map_or(Vec::new(), Code::variable_changes);
+        let texts: Vec<&str> = changes.iter().map(|code| code.text()).collect();
+        texts.join(" and ")
+    };
+    let own = "struct Page { size: u8 } impl Page { fn grow(&mut self) { self.size += 1; } fn show(&self) {} }";
+    for (body, expected) in [
+        ("let x = 1; it(x);", ""),
+        (
+            "let mut x = false; for key in keys { if it(key) { x = true; } }",
+            "x = true",
+        ),
+        ("let mut x = 1; x += 1; it(); x = 3;", "x += 1 and x = 3"),
+        (
+            "let mut x = a; x.b.c = 1; x[0] = it();",
+            "x.b.c = 1 and x[0] = it()",
+        ),
+        ("let mut x = [0; 12]; it(&mut x);", "&mut x"),
+        (
+            "let mut x = [0; 12]; it(); x[4..].copy_from_slice(&y);",
+            "x[4..].copy_from_slice(&y)",
+        ),
+        (
+            "let mut x = vec![1]; x.push(it()); y(x.len());",
+            "x.push(it())",
+        ),
+        ("let (a, mut x) = it(); x = 1; a.b(x);", "x = 1"),
+        ("let mut x = 1; let f = || x = it();", "x = it()"),
+        // Of our own methods, only those that change it.
+        (
+            "let mut x = Page { size: 1 }; x.grow(); x.show(); it();",
+            "x.grow()",
+        ),
+        // Another variable with the same name.
+        ("let x = 1; let mut x = it(x); x = 2;", ""),
+        (
+            "let mut x = 1; { let mut x = 2; x = 3; } it(); x = 4;",
+            "x = 4",
+        ),
+    ] {
+        let code = format!("{own} fn f() {{ {body} }}");
+        assert_eq!(about(&code, changes), expected, "{body}");
+    }
+    let code = "fn f(list: &mut Vec<u8>) { it(); list.clear(); more(list); }";
+    assert_eq!(about(code, changes), "list.clear() and more(list)");
 }
 
 /// Whether the functions in the other files are compiled for Windows.

@@ -3,7 +3,7 @@
 mod support;
 
 use support::{messages, run_once};
-use zeroday::sdk::{FileCx, Findings};
+use zeroday::sdk::{Code, FileCx, Findings, ProjectCx};
 
 /// What the project has.
 const PROJECT: &str = "
@@ -182,7 +182,10 @@ fn a_result_has_to_be_ok() {
             ("may(user).context(\"no\")?; delete();", true),
             ("may(user).map_err(|_| Error)?; delete();", true),
             ("may(user).inspect_err(|e| log(e))?; delete();", true),
-            ("may(user).unwrap(); delete();", false),
+            ("may(user).unwrap(); delete();", true),
+            ("may(user).expect(\"no\"); delete();", true),
+            ("if a { may(user).unwrap(); } delete();", false),
+            ("let _ = || may(user).unwrap(); delete();", false),
             ("let _ = may(user); delete();", false),
             ("may(user).ok(); delete();", false),
             (
@@ -727,5 +730,247 @@ fn a_macro_can_say_no() {
     ] {
         let body = format!("{own} if !ok(user) {{ {no} }} delete();");
         assert_eq!(is_allowed(&body, "crate::ok"), expected, "{no}");
+    }
+}
+
+#[test]
+fn some_code_only_runs_after_a_call_went_well() {
+    // Nobody knows the types of these. A `done` can be a `false`.
+    for (body, expected) in [
+        ("lib::save()?; delete();", true),
+        ("let done = lib::save()?; delete();", true),
+        ("let done = lib::save().await?; log(done); delete();", true),
+        (
+            "let Ok(_) = lib::save() else { return Err(Error) }; delete();",
+            true,
+        ),
+        (
+            "if let Err(e) = lib::save() { return Err(e); } delete();",
+            true,
+        ),
+        ("if let Err(e) = lib::save() { log(e); } delete();", false),
+        ("if let Ok(done) = lib::save() { delete(); }", true),
+        ("if let Some(done) = lib::save().ok() { delete(); }", true),
+        (
+            "match lib::save() { Ok(done) => delete(), Err(_) => {} }",
+            true,
+        ),
+        (
+            "match lib::save() { Ok(done) => {} Err(_) => delete() }",
+            false,
+        ),
+        (
+            "match lib::save() { Err(E::Io) => {} _ => delete() }",
+            false,
+        ),
+        ("match lib::save() { Err(_) => {} _ => delete() }", true),
+        (
+            "let r = lib::save(); if r.is_err() { return r; } delete();",
+            true,
+        ),
+        ("let r = lib::save(); if r.is_ok() { delete(); }", true),
+        ("let r = lib::save(); delete(); r?;", false),
+        ("let done = lib::save().unwrap(); delete();", true),
+        (
+            "let done = lib::save().map_err(|_| Error).expect(\"no\"); delete();",
+            true,
+        ),
+        ("lib::save().map(|done| delete());", true),
+        ("lib::save().and_then(|done| delete());", true),
+        ("lib::save().map_err(|e| delete());", false),
+        ("lib::save().unwrap_or_else(|e| delete());", false),
+        ("delete(lib::save()?);", true),
+        ("lib::save(); delete();", false),
+        ("let _ = lib::save(); delete();", false),
+        ("lib::save().ok(); delete();", false),
+        ("lib::save().unwrap_or(1); delete();", false),
+        ("if a { lib::save()?; } delete();", false),
+        ("delete(); lib::save()?;", false),
+        ("while let Ok(x) = lib::save() { delete(); }", true),
+        ("while let Ok(x) = lib::save() { b(); } delete();", false),
+        (
+            "spawn(async move { lib::save().await?; delete(); Ok(()) });",
+            true,
+        ),
+    ] {
+        assert_eq!(is_after_success("", body, "lib::save"), expected, "{body}");
+    }
+    // The project has these, with all kinds of answers.
+    for (by, body, expected) in [
+        ("crate::may", "may(user)?; delete();", true),
+        ("crate::can", "can(user)?; delete();", true),
+        ("crate::can", "if !can(user)? { delete(); }", true),
+        ("crate::who", "who(user)?; delete();", true),
+        (
+            "crate::who",
+            "if let Ok(role) = who(user) { delete(); }",
+            true,
+        ),
+        (
+            "crate::maybe",
+            "let Some(x) = maybe(user) else { return }; delete();",
+            true,
+        ),
+        ("crate::maybe", "maybe(user); delete();", false),
+        ("crate::ok", "if ok(user) { delete(); }", true),
+        ("crate::ok", "ok(user); delete();", false),
+        // The error is in the `Ok`.
+        ("crate::twice", "twice(user)?; delete();", false),
+        ("crate::twice", "twice(user)??; delete();", true),
+        ("crate::wait", "wait(user).await?; delete();", true),
+        ("crate::wait", "if let x = wait(user) { delete(); }", false),
+    ] {
+        assert_eq!(is_after_success("", body, by), expected, "{by}: {body}");
+    }
+}
+
+#[test]
+fn a_helper_can_say_that_a_call_went_well() {
+    for (helper, body, expected) in [
+        (
+            "fn store() -> Result<(), Error> { lib::save()?; Ok(()) }",
+            "store()?; delete();",
+            true,
+        ),
+        (
+            "fn store() -> Result<bool, Error> { lib::save()?; Ok(false) }",
+            "store()?; delete();",
+            true,
+        ),
+        (
+            "fn store() -> Result<(), Error> { lib::save() }",
+            "store()?; delete();",
+            true,
+        ),
+        (
+            "fn store() -> Result<(), Error> { lib::save().map(|_| ()) }",
+            "store()?; delete();",
+            true,
+        ),
+        (
+            "async fn store() -> Result<(), Error> { lib::save().await?; Ok(()) }",
+            "store().await?; delete();",
+            true,
+        ),
+        (
+            "fn store() -> bool { lib::save().is_ok() }",
+            "if store() { delete(); }",
+            true,
+        ),
+        (
+            "fn failed() -> bool { lib::save().is_err() }",
+            "if failed() { return Ok(()); } delete();",
+            true,
+        ),
+        (
+            "fn store() -> Option<u8> { lib::save().ok() }",
+            "if store().is_some() { delete(); }",
+            true,
+        ),
+        // An error is lost here.
+        (
+            "fn store() -> Result<(), Error> { lib::save().ok(); Ok(()) }",
+            "store()?; delete();",
+            false,
+        ),
+        (
+            "fn store() -> Result<(), Error> { if a { return Ok(()); } lib::save() }",
+            "store()?; delete();",
+            false,
+        ),
+        ("fn store() { lib::save()?; }", "store(); delete();", false),
+        (
+            "fn store() -> Result<(), Error> { lib::save()?; Ok(()) }",
+            "let _ = store(); delete();",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            is_after_success(helper, body, "lib::save"),
+            expected,
+            "{helper} {body}"
+        );
+    }
+}
+
+fn is_after_success(items: &str, body: &str, by: &'static str) -> bool {
+    let code =
+        format!("{PROJECT} {items} async fn f(user: &User) -> Result<(), Error> {{ {body} }}");
+    let rule = move |cx: FileCx, out: &mut Findings| {
+        let delete = cx.calls("delete")[0];
+        out.report(delete, delete.is_after_success_of(by).to_string());
+    };
+    let found = messages(&[("src/lib.rs", &code)], rule);
+    // The same without a name.
+    let rule = move |cx: ProjectCx, out: &mut Findings| {
+        let saved = cx.successes(|code| code.is_surely_named(by));
+        let delete = cx.calls("delete")[0];
+        out.report(delete, saved.allow(delete).to_string());
+    };
+    let more = run_once(&[("src/lib.rs", &code)], rule);
+    assert_eq!(found, [more[0].message()], "{body}");
+    found == ["true"]
+}
+
+#[test]
+fn some_code_only_runs_after_an_error() {
+    for (body, expected) in [
+        ("if let Err(e) = save() { log(e); }", "save()"),
+        ("if let Err(E::Io) = save().await { log(e); }", "save()"),
+        ("match save() { Ok(_) => {} Err(e) => log(e) }", "save()"),
+        (
+            "match save() { Err(E::Io) | Err(E::Net) => log(e), _ => {} }",
+            "save()",
+        ),
+        ("match save() { Ok(x) => {} e => log(e) }", "save()"),
+        ("match save() { Ok(5) => {} e => log(e) }", ""),
+        (
+            "match save() { Ok(5) => {} Err(_) if x => {} _ => log(e) }",
+            "",
+        ),
+        ("let Ok(x) = save() else { log(e); return };", "save()"),
+        ("let Some(x) = find() else { log(e); return };", "find()"),
+        ("if save().is_err() { log(e); }", "save()"),
+        ("if !save().is_ok() { log(e); }", "save()"),
+        ("if save().is_ok() { return; } log(e);", "save()"),
+        ("if find().is_none() { log(e); }", "find()"),
+        ("let r = save(); if r.is_err() { log(e); }", "save()"),
+        (
+            "let r = save().await.map_err(E::from); if let Err(e) = &r { log(e); }",
+            "save()",
+        ),
+        (
+            "let mut r = save(); r = b(); if let Err(e) = &r { log(e); }",
+            "r",
+        ),
+        ("if matches!(save(), Err(_)) { log(e); }", "save()"),
+        (
+            "if let Err(e) = save() { if let Err(e) = find() { log(e); } }",
+            "save(), find()",
+        ),
+        ("save().map_err(|e| log(e))?;", "save()"),
+        ("save().unwrap_or_else(|e| log(e));", "save()"),
+        ("find().unwrap_or_else(|| log(e));", "find()"),
+        ("find().ok_or_else(|| log(e))?;", "find()"),
+        ("save().map_or_else(|e| log(e), |x| 1);", "save()"),
+        ("save().with_context(|| log(e))?;", "save()"),
+        // It also runs if all is well.
+        ("save()?; log(e);", ""),
+        ("save().map(|e| log(e))?;", ""),
+        ("save().map_or_else(|e| 1, |x| log(x));", ""),
+        ("if let Ok(e) = save() { log(e); }", ""),
+        ("if let Err(e) = save() { b(); } log(e);", ""),
+        ("if save().is_err() || x { log(e); }", ""),
+        ("if save().is_err() && x { log(e); }", "save()"),
+        ("match save() { _ => log(e) }", ""),
+        ("log(e);", ""),
+    ] {
+        let code = format!("async fn f(x: X) {{ {body} }}");
+        let found = messages(&[("src/lib.rs", &code)], |cx, out| {
+            let log = cx.calls("log")[0];
+            let failed: Vec<&str> = log.failed_before().into_iter().map(Code::text).collect();
+            out.report(log, failed.join(", "));
+        });
+        assert_eq!(found, [expected], "{body}");
     }
 }

@@ -144,6 +144,21 @@ impl<'a> Changes<'a> {
     }
 }
 
+/// Every place that can change one of these variables, by the code that creates each of them.
+pub(crate) fn changes_of<'a>(variables: &[Code<'a>]) -> Vec<Code<'a>> {
+    let changes = Changes::default();
+    let mut found = Vec::new();
+    for variable in variables {
+        let Some(function) = variable.function() else {
+            continue;
+        };
+        let all = changes.in_function(function).0.into_iter();
+        let own = all.filter(|(owner, _)| owner.is_a_part_of(*variable));
+        found.extend(own.flat_map(|(_, places)| places).map(|(code, _)| code));
+    }
+    found
+}
+
 /// What some code changes itself.
 fn changes<'a>(code: Code<'a>) -> Vec<Change<'a>> {
     let change = |value: Code<'a>, how| {

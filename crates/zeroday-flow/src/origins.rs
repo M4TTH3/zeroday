@@ -263,9 +263,9 @@ impl<'a> Origins<'a> {
     }
 
     /// Whether a type can be the one that is wanted. Without an import that we can
-    /// see, `Command` is all there is of its name.
+    /// see, `Command` is all there is of its name. That is not enough to be sure.
     pub fn is_type(&self, name: &str, wanted: &str, fit: NameFit) -> bool {
-        fit.fits(self.project, name, wanted) || fits_end(wanted, name)
+        fit.fits(self.project, name, wanted) || fit == NameFit::Possible && fits_end(wanted, name)
     }
 
     fn all_values(&self) -> HashMap<Var, Vec<Value>> {

@@ -17,6 +17,7 @@ use zeroday_ast::Place;
 
 use crate::{Code, ProjectCx};
 use changes::Changes;
+pub(crate) use changes::changes_of;
 use signs::Reads;
 use values::is_fixed;
 

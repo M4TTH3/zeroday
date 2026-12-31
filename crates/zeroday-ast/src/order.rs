@@ -163,8 +163,28 @@ impl Order {
     /// function itself. A way ends where `stop` says so. That code is not a part of it. `None`
     /// if the code is not in this function.
     pub fn after(&self, tree: &Tree, from: NodeId, stop: &dyn Fn(NodeId) -> bool) -> Option<After> {
+        self.after_unless(tree, from, stop, &|_| false)
+    }
+
+    /// The same without the ways that need one of the answers that `never` says yes to.
+    pub(crate) fn after_unless(
+        &self,
+        tree: &Tree,
+        from: NodeId,
+        stop: &dyn Fn(NodeId) -> bool,
+        never: &dyn Fn(Answer) -> bool,
+    ) -> Option<After> {
         let (_, from) = self.piece(tree, from)?;
-        let way = self.walk(from, stop, &self.next);
+        let mut seen = vec![false; self.nodes.len()];
+        let closed = self.answers.iter().filter(|one| never(one.answer));
+        let closed: Vec<usize> = closed.map(|one| one.point as usize).collect();
+        for &point in &closed {
+            seen[point] = true;
+        }
+        let mut way = self.walk(from, stop, &self.next, seen);
+        for point in closed {
+            way.seen[point] = false;
+        }
         let exits = self.exits.iter();
         let exits = exits.filter(|(point, ..)| way.seen[*point as usize]);
         Some(After {
@@ -181,7 +201,8 @@ impl Order {
         if to[0].1 == START {
             return None;
         }
-        let way = self.walk(to, stop, &self.before);
+        let seen = vec![false; self.nodes.len()];
+        let way = self.walk(to, stop, &self.before, seen);
         Some(Before {
             from_start: way.seen[START as usize],
             nodes: way.nodes,
@@ -212,10 +233,23 @@ impl Order {
         }
     }
 
-    fn answers_before(&self, points: impl Iterator<Item = u32>) -> Vec<Answer> {
+    /// Everything that always ran before some code, from the last one to the first. It is empty for
+    /// code that never runs, or that is not in this function.
+    pub fn always_before(&self, tree: &Tree, to: NodeId) -> Vec<NodeId> {
+        let points = self.piece(tree, to).map_or(&[][..], |(_, points)| points);
+        let on_the_way = self.on_the_way(points.iter().map(|&(_, point)| point));
+        let nodes = on_the_way.filter_map(|point| self.nodes[point as usize]);
+        nodes.filter(|&node| node != to).collect()
+    }
+
+    /// The points that no way to one of these can avoid, from the last to the first.
+    fn on_the_way(&self, points: impl Iterator<Item = u32>) -> impl Iterator<Item = u32> {
         let find = || Dominators::of(&self.next, &self.before);
-        let on_the_way = self.dominators.get_or_init(find).before_all(points);
-        let answers = on_the_way.filter_map(|point| {
+        self.dominators.get_or_init(find).before_all(points)
+    }
+
+    fn answers_before(&self, points: impl Iterator<Item = u32>) -> Vec<Answer> {
+        let answers = self.on_the_way(points).filter_map(|point| {
             let index = self.answers.binary_search_by_key(&point, |one| one.point);
             let answered = &self.answers[index.ok()?];
             answered.is_new.then_some(answered.answer)
@@ -274,6 +308,17 @@ impl Order {
         true
     }
 
+    /// How the function can end, with the code that ends it.
+    pub(crate) fn exits(&self) -> impl Iterator<Item = (NodeId, ExitKind)> + '_ {
+        self.exits.iter().map(|&(_, node, kind)| (node, kind))
+    }
+
+    /// Whether some code is in this function and can run.
+    pub(crate) fn is_reached(&self, node: NodeId) -> bool {
+        let is_reached = |&(_, point): &(_, u32)| !self.before.from(point).is_empty();
+        self.points_of(node).iter().any(is_reached)
+    }
+
     /// Whether the function can get past some code. Not if the code always ends with something
     /// like `return` or `break`, or if it never runs.
     pub fn is_passed(&self, tree: &Tree, node: NodeId) -> bool {
@@ -308,10 +353,16 @@ impl Order {
         &self.points[first..first + count]
     }
 
-    /// Follows arrows until `stop` says yes.
-    fn walk(&self, from: &[(NodeId, u32)], stop: &dyn Fn(NodeId) -> bool, arrows: &Arrows) -> Way {
+    /// Follows arrows until `stop` says yes, but not to a point that is already in `seen`.
+    fn walk(
+        &self,
+        from: &[(NodeId, u32)],
+        stop: &dyn Fn(NodeId) -> bool,
+        arrows: &Arrows,
+        seen: Vec<bool>,
+    ) -> Way {
         let mut way = Way {
-            seen: vec![false; self.nodes.len()],
+            seen,
             nodes: Vec::new(),
             stops: Vec::new(),
         };

@@ -868,3 +868,39 @@ fn a_walk_can_stop_at_code_that_is_always_followed_by_something() {
         assert_eq!(found.len(), count, "{code} {found:?}");
     }
 }
+
+/// Every `impl`, trait, module and file has functions in it, and these can be the start of a way.
+#[test]
+fn a_way_can_start_in_an_impl() {
+    for (code, expected) in [
+        ("impl Drop for A { fn drop(&mut self) { end(); } }", "end()"),
+        (
+            "impl A { fn b() {} fn c() { d(); } } fn d() { end(); }",
+            "d() > end()",
+        ),
+        (
+            "impl A { fn c() { d(); } fn e() { end(); } } fn d() { end(); }",
+            "end()",
+        ),
+        ("impl A { fn b() {} } fn d() { end(); }", ""),
+        ("trait B { fn b() { end(); } }", "end()"),
+        ("mod m { impl A { fn b() { let f = || end(); } } }", "end()"),
+        ("fn f() { end(); impl A { fn b() {} } }", ""),
+        ("fn f() { impl A { fn b() { end(); } } }", "end()"),
+    ] {
+        let found = lines(code, |cx| {
+            let ways = cx.walk().down_to(is_end);
+            let is_start = |code: Code| {
+                matches!(
+                    code.kind(),
+                    Kind::Impl { .. } | Kind::Interface { .. } | Kind::Module { .. }
+                )
+            };
+            let mut files = cx.files();
+            let start = files.find_map(|file| file.find(is_start).first().copied());
+            let way = start.and_then(|start| ways.shortest_from(start));
+            vec![way.map_or(String::new(), |way| shown(&way))]
+        });
+        assert_eq!(found.join(""), expected, "{code}");
+    }
+}

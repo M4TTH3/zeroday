@@ -1397,3 +1397,42 @@ fn a_pointer_has_a_type() {
         ],
     );
 }
+
+/// The type of `text.parse()` is what the code around it asks for.
+#[test]
+fn what_is_made_for_the_code_around_it_has_a_type() {
+    let start = "use regex::Regex; struct Page { search: Regex } fn find(search: Regex) {}
+        fn unknown() -> Result<(), E> {";
+    let regex = "Result<regex::Regex>";
+    for (body, expected) in [
+        ("let search = text.parse::<Regex>()?;", regex),
+        ("let search: Regex = text.parse()?;", regex),
+        ("let search: Regex = text.parse().unwrap();", regex),
+        ("let search: Result<Regex, E> = text.parse();", regex),
+        ("find(text.parse()?);", regex),
+        ("Page { search: text.parse()? };", regex),
+        ("let search: Regex = text.try_into()?;", regex),
+        ("let search: Regex = text.into();", "regex::Regex"),
+        (
+            "let search: Regex = Some(text).map(|text| text.into())?;",
+            "-",
+        ),
+        ("let search = text.parse()?;", "-"),
+        ("let search = text.into();", "-"),
+        ("let search: _ = text.into();", "-"),
+    ] {
+        let project = project(&format!("{start} {body} }}"));
+        let file = project.files().next().unwrap().0;
+        let tree = &project.file(file).tree;
+        let is_made = |&node: &NodeId| match tree.kind(node) {
+            Kind::MethodCall { method, .. } => {
+                matches!(tree.text(*method), "into" | "parse" | "try_into")
+            }
+            _ => false,
+        };
+        let node = tree.nodes().find(is_made).unwrap();
+        let ty = project.outer_type_of(Place { file, node });
+        let ty = ty.map_or("-".to_owned(), |ty| shown(&ty));
+        assert_eq!(ty, expected, "{body}");
+    }
+}

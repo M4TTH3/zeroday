@@ -105,7 +105,8 @@ pub struct Project {
     paths: HashMap<String, FileId>,
     /// What `crate` can mean.
     roots: HashSet<String>,
-    /// The packages in the `Cargo.toml` files.
+    packages: Vec<Package>,
+    /// What the packages in the `Cargo.toml` files need.
     dependencies: HashSet<String>,
     definitions: HashMap<String, Vec<Place>>,
     /// The cases of every enum, such as `my_app::Shape::Circle`.
@@ -321,6 +322,7 @@ impl Project {
             leaving_macros: OnceLock::new(),
             macro_inputs: OnceLock::new(),
             reach: Reach::of(&packages),
+            packages,
             known: HashMap::new(),
             calls: Calls::default(),
         };
@@ -591,6 +593,17 @@ impl Project {
     pub fn all_macros(&self) -> impl Iterator<Item = (&str, &[Place])> {
         let macros = self.macros.iter();
         macros.map(|(name, places)| (name.as_str(), places.as_slice()))
+    }
+
+    /// Every package, by folder.
+    pub fn packages(&self) -> &[Package] {
+        &self.packages
+    }
+
+    /// The package that a file is in. If there are several, that is the first one.
+    pub fn package_of(&self, file: FileId) -> Option<&Package> {
+        let number = self.file(file).packages.iter().flatten().min()?;
+        self.packages.get(*number)
     }
 
     /// The functions and methods that other packages can call, see [`Project::is_exported`].

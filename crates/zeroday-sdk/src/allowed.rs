@@ -1,4 +1,4 @@
-//! Whether some code only runs if a check said yes.
+//! Whether some code only runs if a check said yes, or if a call went well.
 
 mod facts;
 mod goal;
@@ -13,8 +13,17 @@ use crate::always::functions_leading_to;
 use crate::{Code, ProjectCx, RuleRun};
 
 use goal::{Goal, Says};
-use proof::is_proven;
-use yes::yes_of;
+use proof::{Question, is_proven};
+use yes::enough_of;
+
+/// What a call has to give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Wanted {
+    /// A `true`, or an `Ok` without a `false` in it.
+    Yes,
+    /// Anything but an `Err` or a `None`.
+    NoError,
+}
 
 impl<'a> Code<'a> {
     /// Whether this only runs after a call with this name said yes. The code has to look at the
@@ -71,19 +80,62 @@ impl<'a> Code<'a> {
     /// If nothing can have this name.
     pub fn is_allowed_by(self, name: &str) -> bool {
         self.run.check_name("is_allowed_by", name);
+        self.is_after(name, Wanted::Yes)
+    }
+
+    /// Whether this only runs after a call with this name gave no error, as in `save()?`,
+    /// `if save().is_ok()`, `save().unwrap()` and `if let Err(error) = save() { return; }`. What is
+    /// in the `Ok` does not matter, so `let is_new = save()?` is enough too. For that, see
+    /// [`Code::is_allowed_by`].
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, FileCx};
+    ///
+    /// /// Every change of the cache that also happens if the database gave an error.
+    /// fn too_early<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut changes = cx.calls("crate::cache::put");
+    ///     changes.retain(|change| !change.is_after_success_of("crate::db::save"));
+    ///     changes
+    /// }
+    /// ```
+    ///
+    /// A `None` counts as an error, and so does a `false` from a call that gives a `bool`. The call
+    /// can also be in a helper that only goes well if the call did. It says no if it does not know,
+    /// and for a call that cannot fail. [`Code::is_always_after`] is for these.
+    ///
+    /// Names work like in [`Code::always_calls`]. For more than a name, use
+    /// [`ProjectCx::successes`]. For code that only runs after an error, see
+    /// [`Code::failed_before`].
+    ///
+    /// # Panics
+    ///
+    /// If nothing can have this name.
+    pub fn is_after_success_of(self, name: &str) -> bool {
+        self.run.check_name("is_after_success_of", name);
+        self.is_after(name, Wanted::NoError)
+    }
+
+    fn is_after(self, name: &str, wanted: Wanted) -> bool {
         let is_check = |code: Code<'a>| {
             code.is_call() && (code.has_single_name(name) || code.is_surely_named(name))
         };
-        let find = || Helpers::find(self.run, &is_check);
-        let helpers = self.sources().helpers_for(name, find);
-        helpers
-            .get()
-            .is_some_and(|helpers| is_proven(Goal::Runs(self), &is_check, helpers))
+        let find = || Helpers::find(self.run, &is_check, wanted);
+        let helpers = self.sources().helpers_for(name, wanted, find);
+        helpers.get().is_some_and(|helpers| {
+            let question = Question {
+                is_check: &is_check,
+                wanted,
+                helpers,
+            };
+            is_proven(Goal::Runs(self), &question)
+        })
     }
 }
 
-/// Checks that have to allow something, from [`ProjectCx::checks`].
+/// Checks that have to allow something, from [`ProjectCx::checks`], or calls that have to go well,
+/// from [`ProjectCx::successes`].
 pub struct Checks<'a, 's> {
+    wanted: Wanted,
     is_check: Box<dyn Fn(Code<'a>) -> bool + 's>,
     helpers: Helpers,
 }
@@ -118,16 +170,54 @@ impl<'a> ProjectCx<'a> {
     pub fn checks<'s>(self, is_check: impl Fn(Code<'a>) -> bool + 's) -> Checks<'a, 's> {
         self.assert_whole("checks");
         Checks {
-            helpers: Helpers::find(self.run, &is_check),
+            wanted: Wanted::Yes,
+            helpers: Helpers::find(self.run, &is_check, Wanted::Yes),
             is_check: Box::new(is_check),
+        }
+    }
+
+    /// This is [`Code::is_after_success_of`] for more than a name:
+    ///
+    /// ```
+    /// use zeroday_sdk::{Findings, ProjectCx};
+    ///
+    /// /// The cache only gets what a database has.
+    /// fn check_project(cx: &ProjectCx, out: &mut Findings) {
+    ///     let saved = cx.successes(|code| code.is_from("sqlx") && code.name() == "execute");
+    ///     for change in cx.calls("crate::cache::put") {
+    ///         if !saved.allow(change) {
+    ///             out.report(change, "this also runs if the database said no");
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// This reads the whole project once, so do not call it for each function.
+    ///
+    /// # Panics
+    ///
+    /// For [`FileCx::project`](crate::FileCx::project), since that would read the whole project
+    /// for each file.
+    pub fn successes<'s>(self, is_call: impl Fn(Code<'a>) -> bool + 's) -> Checks<'a, 's> {
+        self.assert_whole("successes");
+        Checks {
+            wanted: Wanted::NoError,
+            helpers: Helpers::find(self.run, &is_call, Wanted::NoError),
+            is_check: Box::new(is_call),
         }
     }
 }
 
 impl<'a> Checks<'a, '_> {
-    /// Whether some code only runs if one of these checks said yes.
+    /// Whether some code only runs if one of these checks said yes, or if one of these calls went
+    /// well.
     pub fn allow(&self, code: Code<'a>) -> bool {
-        is_proven(Goal::Runs(code), &self.is_check, &self.helpers)
+        let question = Question {
+            is_check: &self.is_check,
+            wanted: self.wanted,
+            helpers: &self.helpers,
+        };
+        is_proven(Goal::Runs(code), &question)
     }
 }
 
@@ -141,14 +231,19 @@ pub(crate) struct Helpers {
 }
 
 impl Helpers {
-    fn find<'a>(run: &'a RuleRun<'a>, is_check: &dyn Fn(Code<'a>) -> bool) -> Self {
+    fn find<'a>(run: &'a RuleRun<'a>, is_check: &dyn Fn(Code<'a>) -> bool, wanted: Wanted) -> Self {
         let is_only_so = |function: Code<'a>, says: Says, helpers: &Helpers| {
-            is_proven(Goal::Gives(function, says), is_check, helpers)
+            let question = Question {
+                is_check,
+                wanted,
+                helpers,
+            };
+            is_proven(Goal::Gives(function, says), &question)
         };
         let mut helpers = Helpers::default();
         // A function comes after those that it calls, so we already know about them.
         for function in functions_leading_to(run, is_check) {
-            let Some(yes) = yes_of(function) else {
+            let Some(yes) = enough_of(function, wanted) else {
                 continue;
             };
             if is_only_so(function, yes, &helpers) {

@@ -13,7 +13,7 @@ use crate::names::{
     Access, Has, MAX_LENGTH, MAX_NAMES, Meaning, Module, Modules, Names, Origin, STAR, Space,
     UNSURE, join,
 };
-use crate::{Kind, NodeId, Tree, std_names, std_types};
+use crate::{Kind, NodeId, Tree, std_names};
 
 /// A file as one of the modules it can be.
 pub struct Part<'a> {
@@ -235,9 +235,11 @@ fn is_named(name: &str) -> bool {
     !name.starts_with(UNSURE) && !name.contains(STAR)
 }
 
-/// Whether this is a name such as `Item` that is written down nowhere in the file, and that not
-/// every file has. Then it is one of a `use a::*`, also if a macro makes it there. In `a::b`, the
-/// `a` could be another package.
+/// Whether this is a name such as `Item` that is written down nowhere in the file. Then it is one
+/// of a `use a::*`, also if a macro makes it there. In `a::b`, the `a` could be another package.
+///
+/// A type of a `*` goes before one that every file has, such as `Send`. For a function such as
+/// `drop`, we rather say that it can be both.
 fn has_to_come_from_a_star(name: &str, all: &[String]) -> bool {
     let first = name.split("::").next().unwrap_or(name);
     let is_package = first.len() < name.len() && !first.starts_with(char::is_uppercase);
@@ -245,10 +247,10 @@ fn has_to_come_from_a_star(name: &str, all: &[String]) -> bool {
         let start = other.strip_suffix(name);
         start.is_some_and(|start| start.ends_with(STAR))
     };
+    let is_type = first.starts_with(char::is_uppercase);
     !is_package
         && is_named(name)
-        && !std_names::is_always_there(first)
-        && !std_types::is_usual(first, true)
+        && (is_type || !std_names::is_always_there(first))
         && all.iter().any(is_from_star)
 }
 

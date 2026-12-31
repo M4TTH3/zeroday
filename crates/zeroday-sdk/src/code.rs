@@ -743,13 +743,21 @@ impl<'a> Code<'a> {
     pub(crate) fn each_created_by(self) -> Vec<Code<'a>> {
         let names = &self.source().names;
         let all = names.versions_of(self.place.node);
-        let is_part =
-            |code: &Code| matches!(code.kind(), Kind::Pattern { .. } | Kind::Named { .. });
-        let all = all.map(|one| {
-            let mut around = self.at(names.created_at(one)).around();
-            around.find(|code| !is_part(code))
-        });
+        let all = all.map(|one| self.at(names.created_at(one)).creator());
         all.flatten().collect()
+    }
+
+    /// The `let`, input, loop or arm around the name of a new variable.
+    pub(crate) fn creator(self) -> Option<Code<'a>> {
+        self.around().find(|code| !code.is_part_of_pattern())
+    }
+
+    /// Whether this can be around the name of a new variable, and is not what creates it.
+    pub(crate) fn is_part_of_pattern(self) -> bool {
+        matches!(
+            self.kind(),
+            Kind::AnyOf { .. } | Kind::Binding { .. } | Kind::Named { .. } | Kind::Pattern { .. }
+        )
     }
 }
 

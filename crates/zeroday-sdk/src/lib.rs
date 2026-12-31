@@ -36,12 +36,15 @@ mod about;
 mod allowed;
 mod always;
 mod any_of;
+mod arms;
 mod callers;
 mod code;
 mod compared;
 mod context;
 mod endpoint;
 mod example;
+mod failed;
+mod field_values;
 mod findings;
 mod limits;
 mod maximums;
@@ -50,16 +53,19 @@ mod names;
 mod number;
 mod order;
 mod origin;
+mod package;
 mod parts;
 mod plugin;
 mod route;
 mod run;
+mod same_value;
 mod scope;
 #[doc(hidden)]
 pub mod secrets;
 mod sources;
 mod text;
 mod texts;
+mod value_ends;
 mod walk;
 mod words;
 
@@ -75,6 +81,7 @@ pub use findings::{Finding, Findings, Found, Question, Spot, Step};
 pub use limits::Limits;
 pub use maximums::Maximum;
 pub use order::{Condition, Exit};
+pub use package::Package;
 pub use plugin::{Plugin, Trust};
 pub use route::Route;
 #[doc(hidden)]
@@ -85,9 +92,12 @@ pub use scope::Scope;
 pub use sources::{Opened, Sources};
 pub use text::{TextHit, Texts};
 pub use texts::UNKNOWN;
+pub use value_ends::ValueEnd;
 pub use walk::{Walk, Ways};
 pub use words::words;
-pub use zeroday_ast::{Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type};
+pub use zeroday_ast::{
+    Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type, ValueEndKind,
+};
 pub use zeroday_flow::{
     Argument, Cleaner, Function, HttpMethod, Source, Taint, ValueOf, call, field, input_of_type,
     method, parse_to_number, public_inputs, web_request_params,

@@ -175,7 +175,7 @@ impl<'a> Code<'a> {
 
     /// What a name that never changes stands for: the value of a variable without `mut`, or each
     /// value that a constant can have. Empty for other code.
-    fn fixed_values(self) -> Vec<Code<'a>> {
+    pub(crate) fn fixed_values(self) -> Vec<Code<'a>> {
         if !matches!(self.kind(), Kind::Path { .. }) {
             return Vec::new();
         }
@@ -204,12 +204,7 @@ fn steps(code: Code<'_>) -> Option<Vec<Step<'_>>> {
         }
         Kind::Path { .. } => {
             let values = code.fixed_values();
-            // Each type can have its own value for the constant of a trait.
-            let is_of_trait = |value: &Code| {
-                let around = value.around().nth(1).map(Code::kind);
-                matches!(around, Some(Kind::Interface { .. }))
-            };
-            if values.is_empty() || values.iter().any(is_of_trait) {
+            if values.is_empty() || values.iter().any(|value| value.is_in_trait()) {
                 return None;
             }
             let any = Step::Any(values.len());

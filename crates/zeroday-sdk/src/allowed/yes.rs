@@ -2,6 +2,7 @@
 
 use zeroday_ast::gives;
 
+use super::Wanted;
 use super::goal::Says;
 use crate::{Code, Kind, Type};
 
@@ -55,18 +56,42 @@ fn can_say_no(code: Code, ty: &Type) -> bool {
     ty.with_parts().any(|ty| ty.name == "bool" || has_cases(ty))
 }
 
-/// What a function has to give for a yes. `None` if there is no yes, or nobody knows.
-pub(super) fn yes_of(function: Code) -> Option<Says> {
+/// What a function has to give for what somebody wants. `None` if it never can, or nobody knows.
+pub(super) fn enough_of(function: Code, wanted: Wanted) -> Option<Says> {
     let ty = function.result()?.type_of()?;
+    if wanted == Wanted::NoError {
+        return match ty.name == "bool" {
+            true => Some(Says::is(true)),
+            false => Some(Says {
+                good: can_fail(&ty)?,
+                ..Says::GOOD
+            }),
+        };
+    }
     match Yes::of(function, &ty) {
         Yes::Is(says) => Some(says),
         Yes::AtLeast(_) | Yes::Unclear => None,
     }
 }
 
-/// Whether a check that says this said yes.
-pub(super) fn is_a_yes(check: Code, says: Says) -> bool {
-    let is_enough = || says.is == Some(true) || says.is_good() && only_asks_if_good(check);
+/// How many `Ok(..)` a value of this type needs, so that there was no error. In an `Option`, that
+/// is one `Some(..)`. `None` for a type without errors.
+fn can_fail(ty: &Type) -> Option<usize> {
+    let is_result = |ty: &Type| ty.name.ends_with("Result");
+    if ty.name.ends_with("Option") {
+        return Some(1);
+    }
+    // The task in `spawn(save()).await` can fail, and `save` too.
+    let mut inside = std::iter::successors(Some(ty), |ty| ty.args.first());
+    let count = inside.by_ref().take_while(|ty| is_result(ty)).count();
+    (count > 0).then_some(count)
+}
+
+/// Whether what a check says is what somebody wants.
+pub(super) fn says_enough(check: Code, says: Says, wanted: Wanted) -> bool {
+    let is_no_error = wanted == Wanted::NoError;
+    let is_enough =
+        || says.is == Some(true) || says.is_good() && (is_no_error || only_asks_if_good(check));
     let Some(ty) = check.type_of() else {
         return is_enough();
     };
@@ -76,6 +101,12 @@ pub(super) fn is_a_yes(check: Code, says: Says) -> bool {
         Some(ty) => ty,
         None => &ty,
     };
+    if is_no_error {
+        return match can_fail(ty) {
+            Some(good) => says.good >= good,
+            None => is_enough(),
+        };
+    }
     match Yes::of(check, ty) {
         Yes::Is(yes) => says.good == yes.good && says.is == yes.is,
         Yes::AtLeast(yes) => says.good >= yes.good && is_enough(),

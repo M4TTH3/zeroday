@@ -32,6 +32,18 @@ fn code_that_may_not_be_compiled_hides_nothing() {
     assert_eq!(look(&precise, code).routes.len(), 1);
 }
 
+/// Nobody knows where these come from. So `App` is not the one of actix, which would keep what
+/// goes into it.
+#[test]
+fn a_name_without_an_import_hides_nothing() {
+    for name in ["App", "Router", "Shop"] {
+        all_are_found(&[&format!(
+            "make!({name} {{ start: String }});
+            fn f(State(it): State<{name}>, Query(p): Query<P>) {{ sqlx::query(it.start.join(&p.name)); }}"
+        )]);
+    }
+}
+
 #[test]
 fn a_check_that_may_not_run_does_not_count() {
     let taint = sql().trusted_check(call("is_allowed").arg(0));

@@ -20,7 +20,7 @@ use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Path};
 use crate::graph::{Action, Call, Graph, Handed, Needed, StepId, Test, Value, Var};
 use crate::letters;
-use crate::library::{self, Effect};
+use crate::library::{self, Effect, InMap};
 use crate::marks::{Label, Mark, Marked};
 use crate::route::{Stop, Trail};
 use crate::site::{Output, PassedFunction, Site, Sites, Untrusted};
@@ -973,6 +973,7 @@ impl<'a> Follower<'a> {
                     came.put(given, &site.places, shown);
                 }
                 Output::Library(Effect::Passes) => came.add(given, &all, shown),
+                Output::InMap(does) => came.add_in_map(given, *does, shown),
                 Output::Library(Effect::Clean) => {}
                 Output::Library(Effect::First) => came.add(given, &[0], shown),
                 Output::Library(Effect::FirstTwo) => {
@@ -1457,7 +1458,7 @@ impl<'a> Follower<'a> {
                 }
                 Output::Library(Effect::Clean) => {}
                 // `pairs.map(Row)` has each pair in a row, and not its parts.
-                Output::Library(_) | Output::Only(_) => {
+                Output::Library(_) | Output::InMap(_) | Output::Only(_) => {
                     came.result.push((vague(&all), None, None));
                 }
                 Output::Guess => {
@@ -1809,6 +1810,36 @@ impl<'a> CallOutput<'a> {
             let stop = shown.unwrap_or(given.stop);
             let change = (others.collect(), stop, None);
             self.changes.entry(to).or_default().push(change);
+        }
+    }
+
+    /// The same for a method of a map, where a key is no part of the values. It is the first
+    /// part of a pair, as if somebody goes through the map.
+    fn add_in_map(&mut self, given: &CallInput, does: InMap, shown: Option<Stop>) {
+        let [key, value] = [0, 1].map(|number| self.fields.in_tuple(number, 2));
+        let [map, keys, values] = [0, 1, 2].map(|number| given.args.get(number));
+        let part = |marks: Option<&Marks>, part: Path| -> Marks {
+            let marks = marks.into_iter().flatten();
+            let marks = marks.filter_map(|(mark, &at)| Some((mark.read(part, self.fields)?, at)));
+            marks.collect()
+        };
+        let mut result = match does {
+            InMap::Keys => part(map, key),
+            InMap::Puts | InMap::Values | InMap::Entry => part(map, value),
+        };
+        if does == InMap::Entry {
+            result.extend(keys.map(vague).into_iter().flatten());
+        }
+        let mut put = Marks::new();
+        if matches!(does, InMap::Puts | InMap::Entry) {
+            let keys = keys.into_iter().flatten();
+            put.extend(keys.map(|(mark, &at)| (mark.inside(key), at)));
+            put.extend(values.map(vague).into_iter().flatten());
+        }
+        self.result.push((result, shown, None));
+        if given.changes.contains(&0) {
+            let stop = shown.unwrap_or(given.stop);
+            self.changes.entry(0).or_default().push((put, stop, None));
         }
     }
 

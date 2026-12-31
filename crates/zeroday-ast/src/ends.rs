@@ -2,7 +2,7 @@
 
 use crate::{File, Kind, NodeId, Place, Project};
 
-/// How a function ends.
+/// How a function ends, or how some code is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum ExitKind {
@@ -16,6 +16,10 @@ pub enum ExitKind {
     /// With `panic!` and the like, or because the program ends. Not for code that can also
     /// panic, such as `x.unwrap()`.
     Panic,
+    /// With a `break`. This ends a loop or a block, and no function.
+    Break,
+    /// With a `continue` for a loop further outside. This ends no function either.
+    Continue,
 }
 
 /// How a call or macro ends the function that it is in, and whether it always does that.

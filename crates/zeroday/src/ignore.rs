@@ -43,7 +43,12 @@ pub struct Ignored {
 
 /// Looks for comments about these findings. Each comes with the number of its
 /// rule.
-pub fn find(rules: &[Rule], findings: &[(usize, Finding)], sources: &Sources) -> Ignored {
+pub fn find(
+    rules: &[Rule],
+    left_out: &[&str],
+    findings: &[(usize, Finding)],
+    sources: &Sources,
+) -> Ignored {
     let mut by_file: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (_, file) in sources.project().files() {
         if file.tree.source().contains(START) {
@@ -104,7 +109,11 @@ pub fn find(rules: &[Rule], findings: &[(usize, Finding)], sources: &Sources) ->
             let reason = &comments.all[index].reason;
             ignored.reasons[number] = (!reason.is_empty()).then(|| file.hide_in(reason));
         }
-        let about = About { path, rules };
+        let about = About {
+            path,
+            rules,
+            left_out,
+        };
         // Other files are full of text that only looks like a comment.
         let problems = about.problems(&comments, &is_used, tree.is_some());
         ignored.problems.extend(problems);
@@ -116,6 +125,8 @@ pub fn find(rules: &[Rule], findings: &[(usize, Finding)], sources: &Sources) ->
 struct About<'a> {
     path: &'a str,
     rules: &'a [Rule<'a>],
+    /// Rules that did not run, so nobody knows if a comment for them is still needed.
+    left_out: &'a [&'a str],
 }
 
 impl About<'_> {
@@ -127,6 +138,8 @@ impl About<'_> {
         for (comment, &is_used) in comments.all.iter().zip(is_used) {
             if comment.reason.is_empty() && (all || is_used) {
                 without_reason.push(comment.line);
+            } else if self.left_out.contains(&&*comment.rule) {
+                continue;
             } else if all && !is_known(comment) {
                 without_rule.push(comment.line);
             } else if all && !is_used {

@@ -82,6 +82,18 @@ impl Search<'_> {
         Some(ty).filter(Type::is_known)
     }
 
+    /// What a method such as `into` gives, which is whatever the code around it asks for.
+    pub(super) fn made_for(&self, call: Place, method: &str) -> Option<Type> {
+        match method {
+            "into" => self.wanted(call, Vec::new()),
+            "parse" | "try_into" => {
+                let inside = self.wanted(call, vec![0])?;
+                Some(Type::new("Result", vec![inside]))
+            }
+            _ => None,
+        }
+    }
+
     /// The type of the field in `Page { owner: x }`.
     fn field_type(&self, field: Place, name: &str) -> Option<Type> {
         let tree = &self.project.file(field.file).tree;

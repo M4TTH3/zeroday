@@ -1,10 +1,10 @@
 //! Finds the Rust packages in a project, to know what `crate` and the names of
 //! other packages mean in a file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use toml::{Table, Value};
-use zeroday_ast::{Package, clean_path};
+use zeroday_ast::{Package, Written, clean_path};
 
 use crate::problem::Problem;
 
@@ -133,6 +133,38 @@ impl Manifest {
             let all = special.chain(self.table.get(kind));
             all.filter_map(Value::as_table).flatten()
         })
+    }
+
+    /// What rules can ask about it.
+    fn written(&self) -> Option<Written> {
+        let sorted = |names: BTreeSet<String>| names.into_iter().collect();
+        let needed = |kind| {
+            let all = self.dependencies_in(kind);
+            sorted(all.map(|(key, _)| in_code(key)).collect())
+        };
+        Some(Written {
+            name: self.table.get("package")?.get("name")?.as_str()?.to_owned(),
+            features: sorted(self.features()),
+            dependencies: needed(&["dependencies"]),
+            dev_dependencies: needed(&["dev-dependencies"]),
+            build_dependencies: needed(&["build-dependencies"]),
+        })
+    }
+
+    /// An optional dependency is a feature too, if no other one has a `dep:` for it.
+    fn features(&self) -> BTreeSet<String> {
+        let features = self.table.get("features").and_then(Value::as_table);
+        let needs = features.into_iter().flat_map(Table::values);
+        let needs = needs.filter_map(Value::as_array).flatten();
+        let hidden = needs.filter_map(|need| need.as_str()?.strip_prefix("dep:"));
+        let hidden: HashSet<&str> = hidden.collect();
+        let optional = self.dependencies_in(&["build-dependencies", "dependencies"]);
+        let optional = optional.filter(|(key, value)| {
+            let is_optional = value.get("optional").and_then(Value::as_bool);
+            is_optional == Some(true) && !hidden.contains(key.as_str())
+        });
+        let names = features.into_iter().flat_map(Table::keys);
+        names.chain(optional.map(|(key, _)| key)).cloned().collect()
     }
 
     /// The packages that this one puts in place of others, as in
@@ -270,6 +302,7 @@ impl<'a> Manifests<'a> {
             starts: manifest.starts(),
             is_test: !self.real.contains(&manifest.folder),
             edition: self.edition(manifest),
+            written: manifest.written()?,
         })
     }
 

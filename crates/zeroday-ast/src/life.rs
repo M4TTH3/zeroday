@@ -11,7 +11,9 @@ use std::collections::HashSet;
 
 use crate::holds::{result_holds, takes_self};
 use crate::same::{Gives, gives};
-use crate::{File, Kind, NodeId, Order, Place, Project, Span, Tree, VariableId};
+use crate::{
+    File, Kind, NodeId, Order, Place, Project, Span, Tree, VariableId, macro_name, only_looks,
+};
 
 /// Everything that can run while the value of some code is still there, as for a lock. `order`
 /// is the one of `root`, the function that the code is in.
@@ -20,13 +22,7 @@ pub fn while_alive(project: &Project, order: &Order, root: Place, value: NodeId)
     const MAX_STAYS: usize = 200;
 
     let file = project.file(root.file);
-    let life = Life {
-        project,
-        file,
-        tree: &file.tree,
-        root: root.node,
-        place: root,
-    };
+    let life = Life::new(project, root, false);
     let mut found = Vec::new();
     let mut known = HashSet::from([value]);
     let mut todo = vec![value];
@@ -54,25 +50,39 @@ pub fn while_alive(project: &Project, order: &Order, root: Place, value: NodeId)
     found
 }
 
+/// What happens to a value at the end of a [`Stay`], if it does not go to its next place before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Fate {
+    Dropped,
+    /// This call or macro gets it.
+    GivenTo(NodeId),
+    /// The function ends and gives it back. This is the `return`, or the last value.
+    Returned(NodeId),
+}
+
 /// Where a value is for some time: in a variable, or without a name in the middle of a line.
-struct Stay {
+pub(crate) struct Stay {
     /// It is gone at the end of this code.
-    scope: NodeId,
+    pub scope: NodeId,
+    pub fate: Fate,
+    /// Code that has this value. That is what it goes through, such as `x?`, and each use of its
+    /// variable.
+    pub values: Vec<NodeId>,
     span: Span,
     /// What is around `scope` with the same text.
     around: Vec<NodeId>,
     /// Whether the last call in `scope` still has it.
     has_end: bool,
     /// Whether `scope` is a loop where each round has a new value.
-    is_each_round: bool,
+    pub is_each_round: bool,
     /// Parts of `scope` where it is already gone, from top to bottom.
     without: Vec<Span>,
     /// Where it goes to its next place.
-    next: HashSet<NodeId>,
+    pub next: HashSet<NodeId>,
     /// The same, but it can also still be here. That is so for the variables of `Some(x) if y`.
-    also: HashSet<NodeId>,
+    pub also: HashSet<NodeId>,
     /// Where another value takes its place.
-    ends: HashSet<NodeId>,
+    pub ends: HashSet<NodeId>,
 }
 
 impl Stay {
@@ -81,6 +91,8 @@ impl Stay {
         let around = tree.around(scope);
         Stay {
             scope,
+            fate: Fate::Dropped,
+            values: Vec::new(),
             span,
             around: around
                 .take_while(|&id| tree.node(id).span == span)
@@ -99,11 +111,12 @@ impl Stay {
     fn before(tree: &Tree, call: NodeId) -> Self {
         Stay {
             has_end: false,
+            fate: Fate::GivenTo(call),
             ..Self::until(tree, call)
         }
     }
 
-    fn has(&self, tree: &Tree, node: NodeId) -> bool {
+    pub fn has(&self, tree: &Tree, node: NodeId) -> bool {
         let span = tree.node(node).span;
         let above = self
             .without
@@ -121,7 +134,7 @@ impl Stay {
     }
 
     /// Whether the value is not here any more when this runs.
-    fn is_left_at(&self, tree: &Tree, node: NodeId) -> bool {
+    pub fn is_left_at(&self, tree: &Tree, node: NodeId) -> bool {
         !self.has(tree, node)
             || self.next.contains(&node)
             || self.ends.contains(&node)
@@ -166,23 +179,55 @@ fn end(stay: Stay) -> Step {
     Step::End(Box::new(stay))
 }
 
-struct Life<'a> {
+pub(crate) struct Life<'a> {
     project: &'a Project,
     file: &'a File,
     tree: &'a Tree,
     root: NodeId,
     /// The same with its file.
     place: Place,
+    /// Whether this is about where a value ends, and not about how long it can be there. Then
+    /// each variable of a pattern counts by itself, and a macro or a closure can take the value.
+    is_about_ends: bool,
 }
 
-impl Life<'_> {
+impl<'a> Life<'a> {
+    pub fn new(project: &'a Project, root: Place, is_about_ends: bool) -> Self {
+        let file = project.file(root.file);
+        Life {
+            project,
+            file,
+            tree: &file.tree,
+            root: root.node,
+            place: root,
+            is_about_ends,
+        }
+    }
+
     /// How long a value stays that is new here.
-    fn stay(&self, start: NodeId) -> Stay {
+    pub fn stay(&self, start: NodeId) -> Stay {
         match *self.tree.kind(start) {
             Kind::Binding { .. } => self.in_pattern(start),
+            Kind::Param { pattern, .. }
+                if matches!(self.tree.kind(pattern), Kind::Binding { .. }) =>
+            {
+                self.in_pattern(pattern)
+            }
             Kind::Assign { target, .. } => self.in_target(target),
-            _ => self.in_code(start),
+            _ => match self.only_named(start) {
+                Some(created) => self.in_pattern(created),
+                None => self.in_code(start),
+            },
         }
+    }
+
+    /// The variable that this code names, if the value stays in there.
+    fn only_named(&self, code: NodeId) -> Option<NodeId> {
+        let parent = self.tree.node(code).parent?;
+        let names = &self.file.names;
+        let variable = names.variable(code).filter(|_| !self.takes(parent, code))?;
+        let is_path = matches!(self.tree.kind(code), Kind::Path { .. });
+        is_path.then(|| names.created_at(variable))
     }
 
     fn until(&self, scope: NodeId) -> Stay {
@@ -193,24 +238,59 @@ impl Life<'_> {
     fn in_code(&self, start: NodeId) -> Stay {
         let (mut before, mut node, mut has) = (start, start, Has::All);
         let mut patterns = self.until(self.root);
+        let mut values = Vec::new();
         let mut stay = loop {
             let parent = self.tree.node(node).parent;
             let Some(parent) = parent.filter(|_| node != self.root) else {
                 break self.until(self.root);
             };
             if has == Has::All {
+                values.push(node);
                 self.take_apart(&mut patterns, parent, node, before);
+                if self.is_body(node) {
+                    break Stay {
+                        fate: Fate::Returned(self.last_value_in(&values)),
+                        ..self.until(self.root)
+                    };
+                }
             }
             match self.step(has, parent, node) {
                 Step::To(next, now) => (before, node, has) = (node, next, now),
                 Step::End(stay) => break *stay,
             }
         };
+        stay.values = values;
         stay.next.extend(patterns.next);
         stay.also = patterns.also;
         stay.without.extend(patterns.without);
         stay.without.sort_unstable();
         stay
+    }
+
+    /// Whether this is all of the code in the function.
+    fn is_body(&self, node: NodeId) -> bool {
+        match self.tree.kind(self.root) {
+            Kind::Function { body, .. } => *body == Some(node),
+            Kind::Closure { body, .. } | Kind::Async { body } => *body == node,
+            _ => false,
+        }
+    }
+
+    /// The `Ok(x)` in `{ if y { Ok(x) } else { z } }`, if a value goes through these from the
+    /// inside out.
+    fn last_value_in(&self, values: &[NodeId]) -> NodeId {
+        let is_around = |&&id: &&NodeId| {
+            matches!(
+                self.tree.kind(id),
+                Kind::Block { .. }
+                    | Kind::If { .. }
+                    | Kind::Match { .. }
+                    | Kind::Arm { .. }
+                    | Kind::Other { name: "unsafe", .. }
+            )
+        };
+        let around = values.iter().rev().take_while(is_around).count();
+        values[(values.len() - around).saturating_sub(1)]
     }
 
     fn step(&self, has: Has, parent: NodeId, node: NodeId) -> Step {
@@ -245,7 +325,13 @@ impl Life<'_> {
                 stay.next.insert(parent);
                 end(stay)
             }
-            Kind::Return { .. } => end(self.until(parent)),
+            Kind::Return { .. } => end(Stay {
+                fate: Fate::Returned(parent),
+                ..self.until(parent)
+            }),
+            Kind::Macro { .. } if self.is_about_ends && self.may_take(parent) => {
+                end(Stay::before(self.tree, parent))
+            }
             Kind::Break { label, .. } => match left_by(self.tree, parent, *label) {
                 Some(left) => Step::To(left, Has::All),
                 None => end(self.until(parent)),
@@ -372,7 +458,12 @@ impl Life<'_> {
         let mut top = call;
         while let Some(parent) = self.tree.node(top).parent {
             match self.tree.kind(parent) {
-                Kind::Await { .. } => return self.until(parent),
+                Kind::Await { .. } => {
+                    return Stay {
+                        fate: Fate::GivenTo(call),
+                        ..self.until(parent)
+                    };
+                }
                 Kind::MethodCall {
                     receiver, method, ..
                 } if *receiver == top && keeps_it(self.tree.text(*method)) => top = parent,
@@ -425,16 +516,18 @@ impl Life<'_> {
             }
         };
         // In `let (a, b) = (x, y);`, only `a` has the value of `x`.
-        let is_apart = match (
-            self.tree.kind(top),
-            value.map(|value| self.tree.kind(value)),
-        ) {
-            (Kind::Pattern { path: None, parts }, Some(Kind::List { items })) => {
-                parts.len() == items.len()
-            }
-            _ => false,
-        };
-        let inside = self.tree.inside(if is_apart { before } else { top });
+        let is_apart = self.is_about_ends
+            || match (
+                self.tree.kind(top),
+                value.map(|value| self.tree.kind(value)),
+            ) {
+                (Kind::Pattern { path: None, parts }, Some(Kind::List { items })) => {
+                    parts.len() == items.len()
+                }
+                _ => false,
+            };
+        let part = if self.is_about_ends { created } else { before };
+        let inside = self.tree.inside(if is_apart { part } else { top });
         let variables: HashSet<VariableId> = inside
             .filter(|&id| matches!(self.tree.kind(id), Kind::Binding { .. }))
             .filter_map(|id| self.file.names.variable(id))
@@ -463,7 +556,9 @@ impl Life<'_> {
 
     /// Finds where a value leaves its variable.
     fn follow(&self, stay: &mut Stay, variable: VariableId) {
-        for &node in self.file.names.uses_of(variable) {
+        let uses = self.file.names.uses_of(variable);
+        stay.values.extend(uses);
+        for &node in uses {
             let mut closure = None;
             let mut around = self.tree.around(node);
             let is_here = around.any(|id| {
@@ -479,12 +574,14 @@ impl Life<'_> {
             let mut moved = self.until(self.root);
             self.take_apart(&mut moved, parent, node, node);
             if self.takes(parent, node) {
-                moved.next.insert(node);
+                // Nobody knows if a macro runs its inputs, but it has the value.
+                let is_macro = self.is_about_ends && self.may_take(parent);
+                moved.next.insert(if is_macro { parent } else { node });
             }
             match closure {
                 Some(closure) => {
                     let is_moved = !moved.next.is_empty() || !moved.also.is_empty();
-                    if is_moved || has_move(self.tree, closure) {
+                    if is_moved || has_move(self.tree, closure) && !self.is_ignored(node) {
                         stay.next.insert(closure);
                     }
                 }
@@ -506,6 +603,25 @@ impl Life<'_> {
         stay.without.sort_unstable();
     }
 
+    /// Whether this is the `x` in `let _ = x;`. A closure with only that does not take the `x`,
+    /// since the edition of 2021.
+    fn is_ignored(&self, variable: NodeId) -> bool {
+        let mut node = variable;
+        while let Some(parent) = self.tree.node(node).parent {
+            let into = match *self.tree.kind(parent) {
+                Kind::Field { .. } => {
+                    node = parent;
+                    continue;
+                }
+                Kind::Let { pattern, .. } => pattern,
+                Kind::Assign { target, .. } => target,
+                _ => return false,
+            };
+            return self.file.edition >= 2021 && self.tree.text(self.tree.node(into).span) == "_";
+        }
+        false
+    }
+
     /// If `around` compares `value` with patterns, their variables have it from then on. `before`
     /// is the part of `value` that we come from.
     fn take_apart(&self, stay: &mut Stay, around: NodeId, value: NodeId, before: NodeId) {
@@ -513,7 +629,9 @@ impl Life<'_> {
             let pattern = self.part_for(pattern, value, before);
             let inside = self.tree.inside(pattern);
             inside.filter(|&id| {
-                matches!(self.tree.kind(id), Kind::Binding { .. }) && !is_ref(self.tree, id)
+                matches!(self.tree.kind(id), Kind::Binding { .. })
+                    && !is_ref(self.tree, id)
+                    && !(self.is_about_ends && self.is_error(id))
             })
         };
         match self.tree.kind(around) {
@@ -546,8 +664,35 @@ impl Life<'_> {
                     }
                 }
             }
+            // Each round gets a part of it.
+            Kind::For { pattern, over, .. } if *over == value && self.is_about_ends => {
+                stay.next.extend(created(*pattern));
+            }
             _ => {}
         }
+    }
+
+    /// Whether this variable is the `e` in `Err(e)`.
+    fn is_error(&self, variable: NodeId) -> bool {
+        let is_in_pattern = |&id: &NodeId| {
+            matches!(
+                self.tree.kind(id),
+                Kind::AnyOf { .. }
+                    | Kind::Binding { .. }
+                    | Kind::Named { .. }
+                    | Kind::Pattern { .. }
+            )
+        };
+        let mut around = self.tree.around(variable).take_while(is_in_pattern);
+        around.any(|id| match *self.tree.kind(id) {
+            Kind::Pattern {
+                path: Some(path), ..
+            } => {
+                let name = self.tree.kind(path).name();
+                name.is_some_and(|name| self.tree.text(name) == "Err")
+            }
+            _ => false,
+        })
     }
 
     /// The `a` of the pattern `(a, b)`, if the value is `(before, x)`.
@@ -583,6 +728,7 @@ impl Life<'_> {
                 let name = name.map_or("", |name| self.tree.text(name));
                 // After the line `pin!(x);`, there is a new `x` that has the old one.
                 macro_keeps_it(name) && !(name == "pin" && self.is_line(parent))
+                    || self.is_about_ends && self.may_take(parent)
             }
             Kind::Assign { target, value, .. } => {
                 let target = self.tree.node(*target).span;
@@ -618,6 +764,7 @@ impl Life<'_> {
             // Libraries have these for a value that is done.
             return match method {
                 "close" | "commit" | "finish" | "rollback" => Taken::AndGone,
+                _ if self.is_about_ends => self.taken_by_library(call.node, method),
                 _ => Taken::No,
             };
         }
@@ -630,6 +777,38 @@ impl Life<'_> {
             true => Taken::AndGivenBack,
             false => Taken::AndGone,
         }
+    }
+
+    /// The same for a method that is not in this project, by its name.
+    fn taken_by_library(&self, call: NodeId, method: &str) -> Taken {
+        let Kind::MethodCall { args, .. } = self.tree.kind(call) else {
+            return Taken::No;
+        };
+        match (method, args.len()) {
+            ("join" | "wait_with_output", 0) => Taken::AndGone,
+            // These give it to a function. For an iterator, that gets what is in it.
+            ("and_then" | "is_ok_and" | "is_some_and" | "map" | "then" | "for_each", 1)
+            | ("map_or" | "map_or_else", 2) => Taken::AndGone,
+            ("take", 0) | ("or" | "or_else" | "xor" | "filter", 1) => Taken::AndGivenBack,
+            (name, 0) if name.starts_with("into_") => Taken::AndGivenBack,
+            _ => Taken::No,
+        }
+    }
+
+    /// Whether a macro can take a value that is written in it. That is so for all that we do not
+    /// know.
+    fn may_take(&self, call: NodeId) -> bool {
+        let Kind::Macro { path, .. } = *self.tree.kind(call) else {
+            return false;
+        };
+        let name = macro_name(self.project, self.file, path);
+        name.is_none_or(|name| {
+            let only_borrows = matches!(name, "addr_of" | "addr_of_mut" | "pin_mut" | "write")
+                || name == "writeln"
+                || name.starts_with("assert_")
+                || name.starts_with("debug_");
+            !macro_keeps_it(name) && !only_borrows && !only_looks(name)
+        })
     }
 
     /// Whether this is a line of its own, so nobody uses what it gives.
@@ -711,7 +890,7 @@ fn is_ref(tree: &Tree, variable: NodeId) -> bool {
 }
 
 /// The loop or block that a `break` or `continue` is about.
-fn left_by(tree: &Tree, node: NodeId, wanted: Option<Span>) -> Option<NodeId> {
+pub(crate) fn left_by(tree: &Tree, node: NodeId, wanted: Option<Span>) -> Option<NodeId> {
     let text = |label: Option<Span>| label.map(|label| tree.text(label));
     let mut around = tree.around(node);
     around.find(|&id| match *tree.kind(id) {

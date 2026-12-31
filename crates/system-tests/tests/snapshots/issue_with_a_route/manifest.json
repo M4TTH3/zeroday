@@ -23,6 +23,7 @@
   "rules": [
     {
       "id": "sql-list",
+      "seconds": 0.0,
       "max_steps": 50,
       "trust": "trusted",
       "dismiss_at": 0.8,

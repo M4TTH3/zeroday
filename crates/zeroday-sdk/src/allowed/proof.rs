@@ -8,14 +8,21 @@ use std::collections::HashMap;
 
 use zeroday_ast::{ExitKind, Gives, NodeId, gives};
 
-use super::Helpers;
 use super::facts::{about_variable, before, for_a_test, runs_for_a_yes};
 use super::goal::{Goal, Needs, Says};
-use super::yes::is_a_yes;
+use super::yes::says_enough;
+use super::{Helpers, Wanted};
 use crate::{Code, Kind};
 
 /// How many goals to look at for one question. Real code has less than a hundred.
 const MAX_GOALS: usize = 2_000;
+
+/// What somebody asks about some code.
+pub(super) struct Question<'q, 'a> {
+    pub is_check: &'q dyn Fn(Code<'a>) -> bool,
+    pub wanted: Wanted,
+    pub helpers: &'q Helpers,
+}
 
 /// A goal that we are working on.
 struct Open<'a> {
@@ -25,13 +32,9 @@ struct Open<'a> {
     next: std::vec::IntoIter<Goal<'a>>,
 }
 
-pub(super) fn is_proven<'a>(
-    goal: Goal<'a>,
-    is_check: &dyn Fn(Code<'a>) -> bool,
-    helpers: &Helpers,
-) -> bool {
+pub(super) fn is_proven<'a>(goal: Goal<'a>, question: &Question<'_, 'a>) -> bool {
     let open = |goal: Goal<'a>| {
-        let (is_all, next) = match needs_of(goal, is_check, helpers) {
+        let (is_all, next) = match needs_of(goal, question) {
             Needs::All(next) => (true, next),
             Needs::Any(next) => (false, next),
         };
@@ -77,11 +80,7 @@ fn settle(stack: &mut [Open], holds: bool) {
     }
 }
 
-fn needs_of<'a>(
-    goal: Goal<'a>,
-    is_check: &dyn Fn(Code<'a>) -> bool,
-    helpers: &Helpers,
-) -> Needs<'a> {
+fn needs_of<'a>(goal: Goal<'a>, question: &Question<'_, 'a>) -> Needs<'a> {
     match goal {
         Goal::Runs(code) => {
             let mut facts = before(code);
@@ -92,11 +91,13 @@ fn needs_of<'a>(
         Goal::Gives(function, says) => each_way_out(function, says),
         Goal::Value(value, says) if cannot_be(value, says) => Needs::NOTHING,
         Goal::Value(_, says) if !says.is_good() && says.is.is_none() => Needs::NEVER,
-        Goal::Value(value, says) if is_check(value) => match is_a_yes(value, says) {
-            true => Needs::NOTHING,
-            false => Needs::NEVER,
-        },
-        Goal::Value(value, says) => value_needs(value, says, helpers),
+        Goal::Value(value, says) if (question.is_check)(value) => {
+            match says_enough(value, says, question.wanted) {
+                true => Needs::NOTHING,
+                false => Needs::NEVER,
+            }
+        }
+        Goal::Value(value, says) => value_needs(value, says, question),
     }
 }
 
@@ -146,7 +147,7 @@ fn each_way_out<'a>(function: Code<'a>, says: Says) -> Needs<'a> {
     Needs::All(goals)
 }
 
-fn value_needs<'a>(value: Code<'a>, says: Says, helpers: &Helpers) -> Needs<'a> {
+fn value_needs<'a>(value: Code<'a>, says: Says, question: &Question<'_, 'a>) -> Needs<'a> {
     let same = |node| Needs::All(vec![Goal::Value(value.at(node), says)]);
     match *value.kind() {
         Kind::Borrow { value: inner, .. } => same(inner),
@@ -209,7 +210,7 @@ fn value_needs<'a>(value: Code<'a>, says: Says, helpers: &Helpers) -> Needs<'a> 
                 _ => Needs::Any(for_a_test(value, says.is == Some(true))),
             }
         }
-        Kind::Call { .. } | Kind::MethodCall { .. } => call_needs(value, says, helpers),
+        Kind::Call { .. } | Kind::MethodCall { .. } => call_needs(value, says, question),
         _ => Needs::NEVER,
     }
 }
@@ -253,11 +254,14 @@ fn any_of<const N: usize>(goals: [Option<Goal>; N]) -> Needs {
 }
 
 /// What a call of a function or method of the project needs, or one that everybody knows.
-fn call_needs<'a>(call: Code<'a>, says: Says, helpers: &Helpers) -> Needs<'a> {
+fn call_needs<'a>(call: Code<'a>, says: Says, question: &Question<'_, 'a>) -> Needs<'a> {
     let bodies = call.possible_bodies().unwrap_or_default();
     if !bodies.is_empty() {
-        let is_yes = is_a_yes(call, says);
-        let is_no = says.opposite().is_some_and(|says| is_a_yes(call, says));
+        let Question {
+            wanted, helpers, ..
+        } = *question;
+        let is_yes = says_enough(call, says, wanted);
+        let is_no = (says.opposite()).is_some_and(|says| says_enough(call, says, wanted));
         let is_helper = |body: &Code| {
             is_yes && helpers.yes.contains(&body.place) || is_no && helpers.no.contains(&body.place)
         };

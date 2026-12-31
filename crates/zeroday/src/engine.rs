@@ -1,6 +1,8 @@
 //! Runs the rules.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use zeroday_sdk::{FileCx, Finding, Findings, Found, Notes, Options, ProjectCx, RuleRun, Sources};
@@ -16,6 +18,8 @@ pub struct Outcome {
     pub findings: Vec<(usize, Finding)>,
     /// What each rule noted.
     pub notes: Vec<Notes>,
+    /// How long each rule worked.
+    pub times: Vec<Duration>,
     /// One entry for each rule that crashed.
     pub crashes: Vec<Problem>,
     /// Rules that found too much.
@@ -65,6 +69,7 @@ impl Outcome {
     fn add(&mut self, other: Self) {
         self.findings.extend(other.findings);
         self.notes.extend(other.notes);
+        self.times.extend(other.times);
         self.crashes.extend(other.crashes);
         self.problems.extend(other.problems);
         self.skipped_in_tests += other.skipped_in_tests;
@@ -109,6 +114,7 @@ impl Outcome {
             notes.files_left_out = left_out.len();
         });
         outcome.notes.push(run.take());
+        outcome.times.push(runs.iter().map(|run| run.time).sum());
 
         let crashed = runs.iter().filter(|run| run.crash.is_some()).count();
         if let Some(first) = runs.iter().find(|run| run.crash.is_some()) {
@@ -177,17 +183,48 @@ struct Run<'a> {
     path: &'a str,
     found: Found,
     crash: Option<String>,
+    time: Duration,
+}
+
+/// Gives what some work gives, and how long it took. While a thread waits for others, it can do the
+/// work of another rule, and that does not count.
+fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
+    thread_local!(static INSIDE: Cell<Duration> = const { Cell::new(Duration::ZERO) });
+
+    let before = INSIDE.take();
+    let start = Instant::now();
+    let result = work();
+    let time = start.elapsed();
+    let inside = INSIDE.replace(before + time);
+    (result, time.saturating_sub(inside))
 }
 
 impl<'a> Run<'a> {
     fn of(rule: &Rule, path: &'a str, limit: usize, check: impl FnOnce(&mut Findings)) -> Self {
         let covers = |path: &str| rule.covers(path);
         let mut out = Findings::new(limit, rule.plugin.include_tests(), &covers);
-        let crash = catch(|| check(&mut out)).err();
+        let (result, time) = timed(|| catch(|| check(&mut out)));
         Run {
             path,
             found: out.finish(),
-            crash,
+            crash: result.err(),
+            time,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_work_of_another_rule_does_not_count() {
+        let long = Duration::from_millis(50);
+        let ((_, inner), outer) = timed(|| timed(|| std::thread::sleep(long)));
+        assert!(inner >= long, "{inner:?}");
+        assert!(outer < long, "{outer:?}");
+        // What came before does not count either.
+        let (_, next) = timed(|| ());
+        assert!(next < long, "{next:?}");
     }
 }

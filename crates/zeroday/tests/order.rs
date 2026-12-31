@@ -2,7 +2,7 @@
 
 mod support;
 
-use zeroday::sdk::{Code, FileCx, Findings, Kind};
+use zeroday::sdk::{Code, FileCx, Findings, Kind, Plugin, ProjectCx};
 
 /// The names of the calls that `find` gives for the first `a()` in a function.
 fn calls(
@@ -109,6 +109,7 @@ fn a_variable_keeps_a_value_until_the_end_of_its_block() {
         "unwrap_or_else",
         "into_inner",
         "inspect_err",
+        "transpose",
     ] {
         let body = format!("let g = m.a().{method}(x); c();");
         check_alive(&[(&body, &format!("{method} c"))]);
@@ -208,6 +209,20 @@ fn a_value_can_be_given_away() {
         ("let g = m.a(); spawn(|| drop(g)); c();", ""),
         ("let g = m.a(); let h = move || g.b(); c();", "c"),
         ("let g = m.a(); each(|x| g.b()); c();", "each c"),
+        // `let _ = g` does not use the variable, so the block does not take it.
+        (
+            "let g = m.a(); spawn(async move { let _ = g; }); c();",
+            "spawn c",
+        ),
+        (
+            "let g = m.a(); spawn(async move { _ = g.x; }); c();",
+            "spawn c",
+        ),
+        ("let g = m.a(); spawn(async move { let _ = &g; }); c();", ""),
+        (
+            "let g = m.a(); spawn(async move { let _ = g; g.b(); }); c();",
+            "",
+        ),
         // Whoever waits for it still has it.
         ("save(m.a().unwrap()).await; c();", "unwrap save .await"),
         ("let g = m.a(); b(); save(g).await; c();", "b save .await"),
@@ -342,12 +357,27 @@ fn the_edition_changes_how_long_a_value_is_there() {
         ("save({ m.a().len() }, b());", "len b save", "len"),
         // The same in both.
         ("if let Ok(g) = m.a() { drop(g); b(); } c();", "", ""),
+        (
+            "let g = m.a(); spawn(move || { let _ = g; }); c();",
+            "spawn c",
+            "spawn c",
+        ),
         ("let Ok(g) = m.a() else { return b(); }; c();", "c", "c"),
     ] {
         for (edition, expected) in [("2021", old), ("2024", new)] {
             let found = calls_in(edition, body, |a| a.code_while_alive());
             assert_eq!(found, expected, "{edition} {body}");
         }
+    }
+}
+
+/// Before 2021, a closure with `move` took everything that it names. We ran this with each edition.
+#[test]
+fn an_old_closure_takes_what_it_ignores() {
+    for (edition, expected) in [("2018", ""), ("2021", "spawn c")] {
+        let body = "let g = m.a(); spawn(move || { let _ = g; }); c();";
+        let found = calls_in(edition, body, |a| a.code_while_alive());
+        assert_eq!(found, expected, "{edition}");
     }
 }
 
@@ -665,15 +695,31 @@ fn a_branch_of_select_can_get_something_else() {
     assert_eq!(found, ["a", "c", "d"]);
 }
 
-/// Whether the calls of `delete` always come after a `check`, also in a helper.
-fn is_checked(more: &str, body: &str) -> bool {
-    let rule = |cx: FileCx, out: &mut Findings| {
+/// Finds every `delete` without a `check` before it.
+struct Unchecked;
+
+impl Plugin for Unchecked {
+    fn id(&self) -> &'static str {
+        "unchecked"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let checks = cx.always(|code| code.is_call_to("crate::check"));
         for delete in cx.calls("crate::delete") {
-            if !delete.is_always_after(|code| code.always_calls("crate::check")) {
+            let by_name = delete.is_always_after(|code| code.always_calls("crate::check"));
+            let by_question = delete.is_always_after(|code| checks.done_by(code));
+            if !by_name {
                 out.report(delete, "nobody checked it");
             }
+            if by_name != by_question {
+                out.report(delete, "the two ways to ask are not the same");
+            }
         }
-    };
+    }
+}
+
+/// Whether the calls of `delete` always come after a `check`, also in a helper.
+fn is_checked(more: &str, body: &str) -> bool {
     let code = format!(
         "fn check(x: X) -> Result<(), E> {{ go(x) }} fn delete() {{}}
         fn first(x: X) -> Result<(), E> {{ log(); check(x)?; Ok(()) }}
@@ -689,7 +735,13 @@ fn is_checked(more: &str, body: &str) -> bool {
         fn again(x: X, n: u8) {{ if n > 0 {{ again(x, n - 1); }} else {{ check(x); }} }}
         {more} fn f(x: X, h: impl Has) {{ {body} delete(); }}"
     );
-    support::messages(&[("src/lib.rs", &code)], rule).is_empty()
+    let found = zeroday::check(Unchecked).file("src/lib.rs", &code).run();
+    let found: Vec<&str> = found.iter().map(|one| one.message()).collect();
+    match found[..] {
+        [] => true,
+        ["nobody checked it"] => false,
+        _ => panic!("{found:?} in {body}"),
+    }
 }
 
 #[test]
@@ -798,6 +850,31 @@ fn conditions(body: &str) -> String {
     };
     let code = format!("async fn f(x: X, y: Y) {{ {body} }}");
     support::messages(&[("src/lib.rs", &code)], rule).remove(0)
+}
+
+/// `check(x)?;` can mean that somebody forgot to look at what it gave.
+#[test]
+fn a_check_can_only_say_that_there_was_no_error() {
+    for (body, expected) in [
+        ("x.check()?; a();", true),
+        ("let _ = x.check()?; a();", true),
+        ("let ok = x.check()?; log(ok); a();", true),
+        ("if x.check()? { a(); }", false),
+        ("if !x.check()? { return; } a();", false),
+        ("let ok = x.check()?; if !ok { return; } a();", false),
+        ("assert!(x.check()?); a();", false),
+        ("if x.check().is_ok() { a(); }", false),
+    ] {
+        let rule = |cx: FileCx, out: &mut Findings| {
+            let first = cx.calls("a")[0];
+            let conditions = first.conditions();
+            let is_only = conditions.iter().any(|one| one.is_only_no_error());
+            out.report(first, is_only.to_string());
+        };
+        let code = format!("async fn f(x: X) {{ {body} }}");
+        let found = support::messages(&[("src/lib.rs", &code)], rule);
+        assert_eq!(found, [expected.to_string()], "{body}");
+    }
 }
 
 #[test]
@@ -1029,4 +1106,87 @@ fn a_block_can_end_the_function_too() {
     ] {
         assert_eq!(exits_after(body, code), expected, "{body}");
     }
+}
+
+#[test]
+fn everything_that_can_leave_some_code() {
+    let own = "macro_rules! out { () => { break } } macro_rules! stop { () => { return } }
+        macro_rules! plain { () => { b() } }";
+    // What can leave the first loop or block after `a();`.
+    for (code, expected) in [
+        ("loop { b(); }", ""),
+        ("loop { b()?; }", "Error b()?"),
+        ("loop { if y { return; } }", "Return return"),
+        ("loop { if y { return Err(1); } }", "Error return Err(1)"),
+        ("loop { if y { return Ok(1); } }", "Return return Ok(1)"),
+        ("loop { if y { break; } }", "Break break"),
+        ("loop { if y { continue; } }", ""),
+        ("loop { if y { bail!(1); } plain!(); }", "Error bail!(1)"),
+        ("loop { ensure!(y); }", "Error ensure!(y)"),
+        ("loop { assert!(y); }", "Panic assert!(y)"),
+        (
+            "loop { std::process::exit(1) }",
+            "Panic std::process::exit(1)",
+        ),
+        ("while y { b(); }", ""),
+        ("while y { if z { break; } }", "Break break"),
+        ("while b()? { c(); }", "Error b()?"),
+        ("for z in y { if z { break; } }", "Break break"),
+        // Loops in loops.
+        ("loop { loop { break; } }", ""),
+        ("'o: loop { loop { break 'o; } }", "Break break 'o"),
+        ("'o: loop { loop { continue 'o; } }", ""),
+        ("loop { for z in y { if z { return; } } }", "Return return"),
+        ("loop { 'i: { break 'i; } }", ""),
+        ("loop { 'i: loop { loop { if y { break 'i; } } } }", ""),
+        // What is around it is another question.
+        ("'b: { if y { break 'b; } b(); }", "Break break 'b"),
+        ("{ if y { return; } b()?; }", "Return return, Error b()?"),
+        // A closure and a block are not left with the code around them.
+        ("loop { each(|z| { if z { return; } z.b()? }); }", ""),
+        ("loop { spawn(async move { b()?; return; }); }", ""),
+        ("loop { fn g() { return; } }", ""),
+        // Macros of your own.
+        ("loop { if y { out!(); } }", "Break out!()"),
+        ("loop { if y { stop!(); } }", "Return stop!()"),
+        ("loop { loop { if y { out!(); } } }", ""),
+        // Each of these is one way out.
+        (
+            "loop { if y { return match z { 1 => b(), 2 => format!(1), _ => Err(1) }; } }",
+            "Return return match z { 1 => b(), 2 => format!(1), _ => Err(1) }",
+        ),
+        ("loop { let Some(z) = y else { break }; }", "Break break"),
+        (
+            "loop { select! { _ = b() => break, _ = c() => {} } }",
+            "Break break",
+        ),
+        // It never gets there.
+        ("loop { continue; break; }", ""),
+        ("loop { return; b()?; }", "Return return"),
+    ] {
+        assert_eq!(
+            ways_out(&format!("{own} fn f(y: Y) {{ a(); {code} }}")),
+            expected,
+            "{code}"
+        );
+    }
+    // The body of a loop is also left with a `continue` for a loop further outside.
+    let inner = "fn f(y: Y) { 'o: loop { a(); { if y { continue 'o; } if z { break; } } } }";
+    assert_eq!(ways_out(inner), "Continue continue 'o, Break break");
+}
+
+/// What can leave the first loop or block after `a();`.
+fn ways_out(code: &str) -> String {
+    let found = messages(code, |cx, out| {
+        let line = cx.calls("a")[0];
+        let Some(Kind::Block { body, value, .. }) = line.parent().map(Code::kind) else {
+            return;
+        };
+        let mut lines = body.iter().chain(value).map(|&node| line.at(node));
+        let code = lines.find(|code| line.is_written_before(*code)).unwrap();
+        let ways = code.ways_out().into_iter();
+        let ways = ways.map(|way| format!("{:?} {}", way.kind, way.code.text()));
+        out.report(code, ways.collect::<Vec<_>>().join(", "));
+    });
+    found.concat()
 }

@@ -30,6 +30,15 @@ impl<'a> Owner<'a> {
         Some((parts.owner.first(last), parts.is_cut))
     }
 
+    /// Whether this is a variable or something in it, by the code that creates the variable.
+    pub fn is_a_part_of(&self, variable: Code<'a>) -> bool {
+        let name = match *variable.kind() {
+            Kind::Binding { name, .. } => variable.text_of(name),
+            _ => variable.text(),
+        };
+        self.variable == name && self.created_by == variable.creator()
+    }
+
     /// For `a.b` also `a`, and which of them is all of it.
     fn with_owners(&self) -> impl Iterator<Item = (Self, bool)> {
         let last = self.field.len();

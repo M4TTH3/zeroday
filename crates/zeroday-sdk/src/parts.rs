@@ -1,14 +1,19 @@
 //! What belongs to some code: its fields, inputs, value and body, and what its names stand for.
 
-use zeroday_ast::{Kind, NodeId, Place, Span};
+use zeroday_ast::{Kind, NodeId, Place, Span, VariableId};
 
 use crate::Code;
+use crate::maximums::changes_of;
 
 impl<'a> Code<'a> {
-    /// The fields of a struct or variant, or the variants of an enum. Empty for other code.
+    /// The fields of a struct or variant, the variants of an enum, and what is in a tuple or an array
+    /// such as `(1, x)`. Empty for other code. For the inputs of a call, also of a macro such as
+    /// `vec![1, x]`, use [`Code::args`].
     pub fn parts(self) -> Vec<Code<'a>> {
         match self.kind() {
-            Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. } => self.all(parts),
+            Kind::TypeDef { parts: all, .. }
+            | Kind::Variant { parts: all, .. }
+            | Kind::List { items: all } => self.all(all),
             _ => Vec::new(),
         }
     }
@@ -165,6 +170,9 @@ impl<'a> Code<'a> {
     ///     field.inside().flat_map(Code::definitions).collect()
     /// }
     /// ```
+    ///
+    /// For a `type Users = Vec<User>`, that is the `type` and not the `User`. The parts of
+    /// [`Code::type_of`] go through such a name.
     pub fn definitions(self) -> Vec<Code<'a>> {
         let project = self.project();
         let name = match self.kind() {
@@ -227,19 +235,60 @@ impl<'a> Code<'a> {
     /// ```
     pub fn variable_uses(self) -> Vec<Code<'a>> {
         let file = self.source();
-        let is_new = |code: &Code| matches!(code.kind(), Kind::Binding { .. });
-        let created: Vec<Code> = match self.kind() {
-            Kind::Path { .. } => vec![self],
-            _ => self.pattern().inside().filter(is_new).collect(),
-        };
-        let variables = created.iter();
-        let variables = variables.filter_map(|code| file.names.variable(code.place.node));
+        let variables = self.variables().into_iter();
         let uses = variables.flat_map(|variable| file.names.uses_of(variable));
         let mut uses: Vec<Code> = uses.map(|&node| self.at(node)).collect();
         uses.retain(|code| matches!(code.kind(), Kind::Path { .. }));
         uses.sort_by_key(|code| (code.span().start, code.place.node));
         uses.dedup();
         uses
+    }
+
+    /// Every place in the function that can change the variables which this code creates, from top
+    /// to bottom. Ask the same code as for [`Code::variable_uses`]. These count:
+    ///
+    /// - `x = 1`, `x += 1`, `x.name = name` and `x[0] = 1`
+    /// - every `&mut x`, as in `fill(&mut x)`
+    /// - methods that write into it, such as `x.push(1)` and `x[4..].copy_from_slice(data)`. For
+    ///   one of a library, we go by its name and by whether somebody uses what it gives.
+    ///
+    /// The `let` itself does not count. What another thread or a [`Cell`](std::cell::Cell)
+    /// changes is not in the list.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Kind};
+    ///
+    /// /// Everything that a variable is set to, as the `true` in `let mut ok = false; ok = true;`.
+    /// fn values(variable: Code) -> Vec<Code> {
+    ///     let changes = variable.variable_changes().into_iter();
+    ///     let later = changes.filter_map(|change| match *change.kind() {
+    ///         Kind::Assign { value, .. } => Some(change.at(value)),
+    ///         _ => None,
+    ///     });
+    ///     variable.made_from().into_iter().chain(later).collect()
+    /// }
+    /// ```
+    pub fn variable_changes(self) -> Vec<Code<'a>> {
+        let names = &self.source().names;
+        let variables = self.variables().into_iter();
+        let created = variables.map(|variable| self.at(names.created_at(variable)));
+        let mut found = changes_of(&created.collect::<Vec<_>>());
+        found.sort_by_key(|code| (code.span().start, code.place.node));
+        found.dedup();
+        found
+    }
+
+    /// The variables that this code creates, or the one that it uses.
+    fn variables(self) -> Vec<VariableId> {
+        let is_new = |code: &Code| matches!(code.kind(), Kind::Binding { .. });
+        let created: Vec<Code> = match self.kind() {
+            Kind::Path { .. } => vec![self],
+            _ => self.pattern().inside().filter(is_new).collect(),
+        };
+        let names = &self.source().names;
+        let created = created.into_iter();
+        let variables = created.filter_map(|code| names.variable(code.place.node));
+        variables.collect()
     }
 
     /// Whether some other code is in this one, or is the same.

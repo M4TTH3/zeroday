@@ -7,7 +7,7 @@ use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, while_alive};
 
 use crate::{Code, Kind};
 
-/// Where a function can end.
+/// Where a function can end, or what can leave some code, see [`Code::ways_out`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Exit<'a> {
@@ -39,8 +39,8 @@ pub struct Condition<'a> {
     /// What it is asked about. That is the `x` for an arm of `match x`, the `y` in
     /// `let Some(x) = y` and the `check(x)` in `check(x)?`. For others, it is the same as `code`.
     pub about: Code<'a>,
-    /// Whether it has to be true, to fit or to go well. A `check(x)?` above only says that it
-    /// went well, and not that it gave `true`.
+    /// Whether it has to be true, to fit or to go well. For a `check(x)?`, see
+    /// [`Condition::is_only_no_error`].
     pub is: bool,
     /// Whether this is a `check(x)?`, and nothing asks what it gave.
     pub(crate) only_no_error: bool,
@@ -163,6 +163,14 @@ impl<'a> Code<'a> {
         let tree = &self.source().tree;
         let mut orders = self.orders_around();
         orders.any(|(order, _, node)| order.is_always_after(tree, node, &wanted))
+    }
+
+    /// Everything that always ran before this in the same function, also for code in a closure.
+    pub(crate) fn always_before(self) -> Vec<Code<'a>> {
+        let tree = &self.source().tree;
+        let all = self.orders_around();
+        let all = all.flat_map(|(order, _, node)| order.always_before(tree, node));
+        all.map(|node| self.at(node)).collect()
     }
 
     /// Everything that decides whether this code runs, up to the function that it is in. It also
@@ -310,6 +318,39 @@ impl<'a> Code<'a> {
         exits
     }
 
+    /// Everything in this code that can leave it before its end: each `return`, `x?`, `break` and
+    /// `continue`, and macros such as `bail!`. So a `loop` without any never ends. A `while` and a
+    /// `for` also end by themselves, and that is not in the list.
+    ///
+    /// ```
+    /// use zeroday_sdk::{Code, Exit, FileCx, Kind};
+    ///
+    /// /// Every `loop` that only an error or a panic can end.
+    /// fn endless<'a>(cx: &FileCx<'a>) -> Vec<Code<'a>> {
+    ///     let mut all = cx.find(|code| matches!(code.kind(), Kind::Loop { .. }));
+    ///     all.retain(|one| !one.ways_out().iter().any(Exit::ends_well));
+    ///     all
+    /// }
+    /// ```
+    ///
+    /// A `break` for a loop in this code does not count, and neither does a `return` in a closure or
+    /// an `async` block. A `continue` only counts if it is for a loop around this code. Code that
+    /// never runs is left out. To see when one of these runs, ask its [`Code::conditions`].
+    pub fn ways_out(self) -> Vec<Exit<'a>> {
+        let Some((order, _)) = self.order() else {
+            return Vec::new();
+        };
+        let ways = order.ways_out(self.project(), self.place).into_iter();
+        let mut ways: Vec<Exit> = ways
+            .map(|(node, kind)| Exit {
+                code: self.at(node),
+                kind,
+            })
+            .collect();
+        ways.sort_by_key(|exit| exit.code.end_in_text());
+        ways
+    }
+
     /// Where the function ends because this gives its last value, such as each arm of a `match`
     /// at the end. The value is a part of this, so nothing comes after it.
     fn exits_with_its_value(self) -> Vec<Exit<'a>> {
@@ -399,7 +440,7 @@ impl<'a> Code<'a> {
     /// it: after `fn wrap(guard: Guard) -> Locked`, it is still there if `Locked` has a `Guard`.
     ///
     /// What a closure does with its input is not known, so the result of `x.map(|x| ..)` does not
-    /// count as the value.
+    /// count as the value. This does not say why a value is gone. [`Code::value_ends`] does.
     ///
     /// Since the edition of 2024, Rust drops some values earlier, such as the one of an `if let`
     /// before its `else`. The edition comes from the `Cargo.toml`. Without one, it is 2024.
@@ -484,20 +525,39 @@ impl<'a> Code<'a> {
         })
     }
 
-    fn sorted(self, nodes: Vec<NodeId>) -> Vec<Code<'a>> {
+    pub(crate) fn sorted(self, nodes: Vec<NodeId>) -> Vec<Code<'a>> {
         let mut all: Vec<Code> = nodes.into_iter().map(|node| self.at(node)).collect();
         all.sort_by_key(|code| code.end_in_text());
         all
     }
 
     /// What is inside of something comes first, as it also runs first.
-    fn end_in_text(self) -> (u32, std::cmp::Reverse<u32>) {
+    pub(crate) fn end_in_text(self) -> (u32, std::cmp::Reverse<u32>) {
         let span = self.span();
         (span.end, std::cmp::Reverse(span.start))
     }
 }
 
 impl<'a> Condition<'a> {
+    /// Whether this is something like `check(x)?;`, which only says that there was no error, and
+    /// not what `check` gave. With an `if !check(x)? { return }` this is `false`, since that asks
+    /// for a `true` too. It is about how the code looks, so for a check that gives nothing, this
+    /// is all it can say.
+    ///
+    /// ```
+    /// use zeroday_sdk::Code;
+    ///
+    /// /// Whether somebody forgot that `verify` gives a `Result<bool, _>`.
+    /// fn forgets_the_answer(delete: Code) -> bool {
+    ///     let conditions = delete.conditions();
+    ///     let mut checks = conditions.iter().filter(|one| one.about.name() == "verify");
+    ///     checks.any(|check| check.is_only_no_error())
+    /// }
+    /// ```
+    pub fn is_only_no_error(&self) -> bool {
+        self.only_no_error
+    }
+
     /// An answer to a question that is in the same file as `code`.
     fn new(code: Code<'a>, answer: Answer) -> Self {
         let code = code.at(answer.question);

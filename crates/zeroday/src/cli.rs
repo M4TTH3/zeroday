@@ -70,6 +70,11 @@ enum Command {
         /// approve itself.
         #[arg(long, value_name = "COMMIT")]
         approved_in: Option<String>,
+        /// Only run this rule. Can be used several times.
+        ///
+        /// It is faster while you write a rule. The manifest says how long each rule took.
+        #[arg(long, value_name = "NAME")]
+        rule: Vec<String>,
         /// Do not ask the AI model, so no code leaves this machine.
         #[arg(long)]
         no_triage: bool,
@@ -163,12 +168,14 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             fail_on,
             new_since,
             approved_in,
+            rule,
             no_triage,
             strict,
             cache,
             index,
         } => {
             let start = Instant::now();
+            let (rules, left_out) = only_these(rules, &rule)?;
             let root = open(&folder)?;
             let settings = match no_triage {
                 true => None,
@@ -186,6 +193,7 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
                 trust_all: false,
                 strict,
                 with_comments: !strict,
+                left_out: &left_out,
             };
             let new_since = new_since.as_deref();
             let commits = Commits::open(&root, new_since, approved_in.as_deref())?;
@@ -239,6 +247,29 @@ fn find_rule<'a>(rules: Vec<Rule<'a>>, id: &str) -> Result<Rule<'a>> {
     rules
         .find(|rule| rule.id == id)
         .with_context(|| format!("there is no rule called {id}"))
+}
+
+/// The rules with these names, and the names of all others. Without names, that is every rule.
+fn only_these<'a>(
+    rules: Vec<Rule<'a>>,
+    wanted: &[String],
+) -> Result<(Vec<Rule<'a>>, Vec<&'static str>)> {
+    if wanted.is_empty() {
+        return Ok((rules, Vec::new()));
+    }
+    if let Some(unknown) = wanted
+        .iter()
+        .find(|id| rules.iter().all(|rule| rule.id != **id))
+    {
+        let known: Vec<&str> = rules.iter().map(|rule| rule.id).collect();
+        bail!(
+            "there is no rule called {unknown}. There are {}",
+            known.join(", ")
+        );
+    }
+    let is_wanted = |rule: &Rule| wanted.iter().any(|id| rule.id == id);
+    let (rules, others): (Vec<_>, Vec<_>) = rules.into_iter().partition(is_wanted);
+    Ok((rules, others.iter().map(|rule| rule.id).collect()))
 }
 
 fn check_questions(rules: &[Rule]) -> Result<u8> {

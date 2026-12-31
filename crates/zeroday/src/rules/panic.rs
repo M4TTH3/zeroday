@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use zeroday_sdk::{
-    Code, Example, Findings, FormatPart, Kind, Plugin, ProjectCx, Taint, method, value_of, words,
+    Code, Example, Findings, FormatPart, Kind, Plugin, ProjectCx, Taint, value_of, words,
 };
 
-use super::allocation::{ARITHMETIC, puts_bytes_together, reads_a_number, reads_one_of};
+use super::allocation::{puts_bytes_together, reads_a_number, reads_one_of, with_arithmetic};
 use super::{LOGS, LONG};
 
 /// Reports code that panics if a file, a message or a text is not as expected. Somebody can
@@ -155,6 +155,23 @@ const FROM_SLICE: &[&str] = &[
 
 const SMALL_TYPES: &[&str] = &["i16", "i8", "u16", "u8"];
 
+/// Methods of a `Result` or an `Option` that a number does not have.
+const OPENS: &[&str] = &[
+    "and_then",
+    "expect",
+    "is_ok",
+    "is_some",
+    "map",
+    "map_err",
+    "ok",
+    "ok_or",
+    "ok_or_else",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+];
+
 /// What `bytes::Buf` can read with `get_`.
 const BUF_TYPES: &[&str] = &[
     "f32", "f64", "i128", "i16", "i32", "i64", "i8", "u128", "u16", "u32", "u64", "u8",
@@ -232,11 +249,7 @@ impl PanicOnInput {
             .unknown_is_clean()
             .source(value_of(sources))
             .sink(value_of(sinks));
-        for &name in ARITHMETIC {
-            numbers = numbers
-                .only_passes(method(name))
-                .only_passes(method(name).receiver());
-        }
+        numbers = with_arithmetic(numbers);
         if !safe.is_empty() {
             numbers = numbers.cleaned_by(value_of(safe));
         }
@@ -515,6 +528,11 @@ fn copies(code: Code) -> Option<Code> {
     let &[data] = &code.args()[..] else {
         return None;
     };
+    // `out[at..at + data.len()].copy_from_slice(data)` makes room for all of it.
+    let mut lengths = code.receiver().into_iter().flat_map(Code::inside);
+    if lengths.any(|part| measured(part).is_some_and(|of| is_same(of, data.without_casts()))) {
+        return None;
+    }
     let is_it = match code.kind() {
         Kind::MethodCall { .. } => COPIES.contains(&code.name()),
         Kind::Call { .. } => FROM_SLICE.iter().any(|name| code.is_named(name)),
@@ -551,7 +569,7 @@ fn needed(code: Code) -> Option<Code> {
             let ty = code.name().strip_prefix("get_").unwrap_or_default();
             let ty = ty.trim_end_matches("_le").trim_end_matches("_ne");
             let is_it = match args[..] {
-                [] => BUF_TYPES.contains(&ty) && code.sure_targets().is_empty(),
+                [] => BUF_TYPES.contains(&ty) && !is_another_read(code),
                 [end] => TAKES.contains(&code.name()) && is_fixed(code.at(end)),
                 _ => false,
             };
@@ -559,6 +577,23 @@ fn needed(code: Code) -> Option<Code> {
         }
         _ => copies(code),
     }
+}
+
+/// Whether `data.get_u8()` is not the one of `bytes`, which gives a number and nothing else. One
+/// that gives a `Result` does not panic.
+fn is_another_read(code: Code) -> bool {
+    let is_opened = code.parent().is_some_and(|parent| match *parent.kind() {
+        Kind::OrReturn { .. } | Kind::Await { .. } => true,
+        Kind::MethodCall { receiver, .. } => {
+            parent.at(receiver) == code && OPENS.contains(&parent.name())
+        }
+        _ => false,
+    });
+    let is_no_number = || {
+        code.type_of()
+            .is_some_and(|ty| !BUF_TYPES.contains(&ty.name.as_str()))
+    };
+    is_opened || is_no_number() || !code.possible_targets().is_empty()
 }
 
 /// Whether some data can have any length, as far as the function around `code` knows, and
@@ -1200,6 +1235,13 @@ mod tests {
             "fn f(text: &str) -> Result<A> { let data = hex::decode(text)?; if data.len() != 32 { return Err(E); } g(&data[..12]) }",
             // One of your own that gives an error.
             "struct R; impl R { fn get_u8(&mut self) -> Result<u8> { x } } fn f(r: &mut R) -> Result<u8> { r.get_u8() }",
+            "trait Reads { fn get_u8(&mut self) -> Result<u8>; } impl Reads for &[u8] { fn get_u8(&mut self) -> Result<u8> { x } }
+                fn f(mut data: &[u8]) -> Result<u8> { let n = data.get_u8(); n }",
+            "fn f<B: BufReader>(data: &mut B) -> Result<u8> { Ok(data.get_u8()?) }",
+            "fn f(data: &mut Buffer) -> Result<u8> { data.get_u8().map_err(E::Read) }",
+            // There is room for all of it.
+            "fn f(key: &[u8], out: &mut [u8]) -> Result<()> { out[4..4 + key.len()].copy_from_slice(key); Ok(()) }",
+            "fn f(key: &[u8], out: &mut [u8]) -> Result<()> { out.get_mut(..key.len())?.copy_from_slice(key); Ok(()) }",
         ] {
             finds(code, 0);
         }
