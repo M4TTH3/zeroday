@@ -25,6 +25,7 @@ mod taint;
 mod template;
 mod triage;
 mod unlikely;
+mod web;
 
 /// A file with one issue.
 const ONE_UNWRAP: &str = "fn first(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";

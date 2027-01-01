@@ -107,6 +107,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         UnwrapInTests("unwrap-in-tests"),
         RawQuery,
         ReachesBoom,
+        ListEndpoints,
         OncePerPlace,
         StripeInPayments,
         Decision::new("layers", "handlers must go through a service")
@@ -256,6 +257,38 @@ impl Plugin for OwnNames {
             .trusted_check("crate::text::is_word");
         for route in cx.taint(sql) {
             out.report_route(&route, "text from a request in SQL");
+        }
+    }
+}
+
+/// Writes down each endpoint with what is around it, such as `GET /a [log, ?auth] login User`.
+struct ListEndpoints;
+
+impl Plugin for ListEndpoints {
+    fn id(&self) -> &'static str {
+        "list-endpoints"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        for endpoint in cx.endpoints() {
+            let sure = endpoint.layers().into_iter();
+            let maybe = endpoint.possible_layers().into_iter();
+            let layers: Vec<String> = sure
+                .map(|layer| layer.text().to_owned())
+                .chain(maybe.map(|layer| format!("?{}", layer.text())))
+                .collect();
+            let mut text = endpoint.to_string();
+            if !layers.is_empty() {
+                text += &format!(" [{}]", layers.join(", "));
+            }
+            for (is_so, word) in [
+                (endpoint.is_behind("crate::login"), " login"),
+                (endpoint.has_input("crate::User"), " User"),
+                (!endpoint.is_served(), " unserved"),
+            ] {
+                text += if is_so { word } else { "" };
+            }
+            out.report(endpoint.code(), text);
         }
     }
 }
