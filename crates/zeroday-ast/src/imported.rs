@@ -68,13 +68,13 @@ impl Imported {
     }
 }
 
-fn imports(file: &File) -> impl Iterator<Item = NodeId> {
+pub(crate) fn imports(file: &File) -> impl Iterator<Item = NodeId> {
     let is_import = |&node: &NodeId| matches!(file.tree.kind(node), Kind::Import { .. });
     file.tree.nodes().filter(is_import)
 }
 
 /// The full names of the module that some code is in. A file can be several.
-fn modules_at(file: &File, node: NodeId) -> impl Iterator<Item = &str> {
+pub(crate) fn modules_at(file: &File, node: NodeId) -> impl Iterator<Item = &str> {
     let inner = file.names.module_at(&file.tree, node);
     let inner = inner.map(|index| file.names.module_name(index));
     let outer = file.modules.iter().map(String::as_str);

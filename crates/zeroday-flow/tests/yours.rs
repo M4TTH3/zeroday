@@ -131,6 +131,46 @@ fn a_call_is_a_sink_if_it_can_be_this_one() {
     assert_eq!(routes(&urls(), bounds, library()), (0, 1));
 }
 
+/// A library can add a method to a type of somebody else, and the file imports the trait for that.
+#[test]
+fn a_call_can_be_of_a_trait_of_a_library() {
+    let library = || {
+        billing()
+            .method("billing::Run::run_on", sends_to(0))
+            .method("billing::Run::get", sends_to(1))
+    };
+    for (before, body, expected) in [
+        ("use billing::Run;", "name.run_on(1);", 1),
+        ("use billing::{Pay, Run as _};", "name.run_on(1);", 1),
+        ("use billing::*;", "name.run_on(1);", 1),
+        ("use billing::prelude::*;", "name.run_on(1);", 1),
+        ("use billing::Run;", "format!(\"a{name}\").run_on(1);", 1),
+        ("use billing::Run;", "other::parse(&name).run_on(1);", 1),
+        ("", "{ use billing::Run; name.run_on(1); }", 1),
+        // Without the trait, Rust does not find the method.
+        ("", "name.run_on(1);", 0),
+        ("use billing::Pay;", "name.run_on(1);", 0),
+        ("use other::Run;", "name.run_on(1);", 0),
+        ("use other::*;", "name.run_on(1);", 0),
+        ("", "{ use billing::Run; } name.run_on(1);", 0),
+        ("mod own { use billing::Run; }", "name.run_on(1);", 0),
+        // A map has a `get` itself, and so does nearly everything that nobody knows the type of.
+        ("use billing::Run;", "HashMap::new().get(&name);", 0),
+        ("use billing::Run;", "find().get(&name);", 0),
+        // So does this one.
+        (
+            "use billing::Run; struct Own; impl Own { fn run_on(&self, n: u8) {} }
+             fn own(a: &str) -> Own { Own }",
+            "own(&name).run_on(1);",
+            0,
+        ),
+    ] {
+        let code = format!("{before} {}", handler(body));
+        let found = routes(&urls(), &code, library());
+        assert_eq!(found, (0, expected), "{before} {body}");
+    }
+}
+
 #[test]
 fn a_call_can_also_be_one_of_the_project() {
     let code = "

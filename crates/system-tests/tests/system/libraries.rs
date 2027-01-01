@@ -240,6 +240,19 @@ fn a_danger_counts_if_it_is_possible() {
     test.libraries("fetch").scan().assert_expected();
 }
 
+/// A `String` has a method of a library if the trait of that is imported. A star can bring it too,
+/// but nobody knows that, so this is not enough to make something safe.
+#[test]
+fn a_trait_of_a_library_adds_methods_to_other_types() {
+    let test = case("adds").rules("sql-injection");
+    let without = issues(&test, &[]);
+    assert!(
+        !without.contains(&"8 sql-injection".to_owned()),
+        "{without:?}"
+    );
+    test.libraries("adds").scan().assert_expected();
+}
+
 /// Everything else can hide a bug in every rule, so there it has to be sure.
 #[test]
 fn a_cleaner_counts_if_it_is_sure() {

@@ -210,6 +210,12 @@ pub fn has(ty: &str, method: &str) -> bool {
         .is_some_and(|methods| methods.contains(method))
 }
 
+/// Whether this is a type of the standard library, and we know its methods.
+pub(crate) fn is_known(ty: &str) -> bool {
+    let (module, last) = ty.rsplit_once("::").unwrap_or(("std", ty));
+    module.split("::").next() == Some("std") && METHODS.contains_key(last)
+}
+
 /// Functions of these types that need no value, such as `Vec::new()`.
 const FUNCTIONS: &[(&str, &str)] = &[
     (

@@ -49,7 +49,7 @@ Arguments count from 0, and the value before a dot counts too. In `billing::quot
 
 Types that cannot do harm, such as an ID, go into `.harmless_types(&["billing::Id"])`.
 
-Write the full name that the `use` in this repo has, without an `as`. If the library has the type in two places, as `billing::Client` and `billing::client::Client`, and the repo uses both, write an entry for each. A call with a dot is a `.method`, all others are a `.call`, and a macro ends with `!`. Everything about one call goes into one entry, connected with `.and(..)`.
+Write the full name that the `use` in this repo has, without an `as`. If the library has the type in two places, as `billing::Client` and `billing::client::Client`, and the repo uses both, write an entry for each. A call with a dot is a `.method`, all others are a `.call`, and a macro ends with `!`. Everything about one call goes into one entry, connected with `.and(..)`. For `sql.run_on(&db)` on a `String`, where the library adds the method, write the trait that the code imports, as in `billing::Run::run_on`.
 
 Your own wrappers work too, as `crate::text::clean`. If several packages of a workspace have that name, write the name of the package in place of `crate`.
 

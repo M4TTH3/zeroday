@@ -82,6 +82,7 @@ impl Described {
             own.is_some_and(|own| own.sure.contains(&call)) && project.full_names(call).is_empty()
         };
         (is_named || is_sure_call()) && !self.can_be_another(project, call)
+            || project.is_surely_of_trait(call, self.name)
     }
 
     /// Whether a method can be one that a trait of the project adds. Rust takes that one first if it

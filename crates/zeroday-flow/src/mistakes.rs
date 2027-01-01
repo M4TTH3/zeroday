@@ -347,7 +347,10 @@ impl Look<'_> {
                 false => Fit::No,
             };
         }
-        let can_be = || may_be(self.project, call, &entry.possible);
+        let can_be = || {
+            may_be(self.project, call, &entry.possible)
+                || self.project.can_be_of_trait(call, entry.described.name)
+        };
         // A module has no methods.
         let owner = entry.described.name.rsplit("::").nth(1);
         let has_methods = owner.is_some_and(|owner| owner.starts_with(char::is_uppercase));

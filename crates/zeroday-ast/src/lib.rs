@@ -36,6 +36,7 @@ mod known;
 mod last_changes;
 mod leaving;
 mod libraries;
+mod library_traits;
 mod life;
 mod looking_macros;
 mod macro_inputs;

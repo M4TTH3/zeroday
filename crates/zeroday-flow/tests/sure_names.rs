@@ -136,6 +136,49 @@ fn the_whole_name_has_to_be_equal() {
     assert_eq!(routes(&sql(), code, billing()), (2, 2));
 }
 
+/// A library can add a method to a type of Rust. We know the methods of those, so there it is sure.
+#[test]
+fn a_trait_of_a_library_can_be_for_types_of_rust() {
+    let check = |expected: (usize, usize), cases: &[(&str, &str)]| {
+        for (before, text) in cases {
+            let code = show(before, text);
+            let library = Library::rust("billing").method("billing::Q::safe", safe_for(RUN_SQL));
+            assert_eq!(routes(&sql(), &code, library), expected, "{code}");
+        }
+    };
+    check(
+        (1, 0),
+        &[
+            ("use billing::Q;", "name.safe()"),
+            ("use billing::Q as _;", "name.trim().safe()"),
+            ("use billing::Q;", "format!(\"a{name}\").safe()"),
+        ],
+    );
+    check(
+        (1, 1),
+        &[
+            ("", "name.safe()"),
+            ("use other::Q;", "name.safe()"),
+            // Nobody knows what is in there.
+            ("use billing::*;", "name.safe()"),
+            (
+                "#[cfg(feature = \"a\")] use billing::Q;
+                 #[cfg(not(feature = \"a\"))] use other::Q;",
+                "name.safe()",
+            ),
+            // Nobody knows the type, or what it has itself.
+            ("use billing::Q;", "load(&name).safe()"),
+            ("use billing::Q;", "other::Name::from(name).safe()"),
+            // This one can come first.
+            (
+                "use billing::Q; trait Own { fn safe(self) -> String; }
+                 impl Own for String { fn safe(self) -> String { self } }",
+                "name.safe()",
+            ),
+        ],
+    );
+}
+
 /// Code for another feature can have another import.
 #[test]
 fn every_name_has_to_be_this_one() {

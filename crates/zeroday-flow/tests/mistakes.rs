@@ -118,6 +118,28 @@ fn a_call_that_is_never_sure_is_listed() {
     }
 }
 
+/// A `String` has the method of a trait if the file imports that. Only its name makes it sure.
+#[test]
+fn a_method_of_a_trait_is_no_mistake() {
+    let run = || billing().method("billing::Run::run", sends_to(0));
+    let safe = || billing().method("billing::Run::safe", safe_for(RUN_SQL));
+    for (before, library, expected) in [
+        ("use billing::Run;", run(), vec![]),
+        ("use billing::*;", run(), vec![]),
+        ("", run(), vec![("billing::Run::run", NoCall)]),
+        ("use billing::Run;", safe(), vec![]),
+        (
+            "use billing::*;",
+            safe(),
+            vec![("billing::Run::safe", NeverSure(1))],
+        ),
+        ("", safe(), vec![("billing::Run::safe", NoCall)]),
+    ] {
+        let code = format!("{before} fn a(b: String) {{ b.run(); b.safe(); }}");
+        assert_eq!(found(&code, library), expected, "{before}");
+    }
+}
+
 #[test]
 fn a_number_that_no_call_has_is_listed() {
     let library = || {

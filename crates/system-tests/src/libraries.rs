@@ -39,6 +39,11 @@ pub fn all() -> Vec<Library> {
             .call("billing::query", does(RUN_SQL, 0)),
         // A trait of the library.
         Library::rust("fetch").method("billing::Fetch::fetch", sends_to(1)),
+        // What a library adds to the types of others.
+        Library::rust("adds")
+            .method("billing::Run::run_on", does(RUN_SQL, 0))
+            .method("billing::Run::quoted", safe_for(RUN_SQL))
+            .method("billing::Run::rows", passes_nothing_on()),
         // Each makes a text safe, and other calls only look like these.
         Library::rust("quotes")
             .call("billing::quote", safe_for(RUN_SQL))

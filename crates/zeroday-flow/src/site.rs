@@ -135,6 +135,14 @@ impl Danger {
             })
     }
 
+    /// Whether a call can be the method that a trait of a library adds to a type of others.
+    fn is_of_trait(&self, project: &Project, call: Place) -> bool {
+        match self.argument.function.called {
+            Called::Name(name) => project.can_be_of_trait(call, name),
+            _ => false,
+        }
+    }
+
     fn found(&self) -> Found {
         Found {
             which: self.argument.which,
@@ -2889,6 +2897,7 @@ impl<'a> Sites<'a> {
             }
             None if danger.is_yours => {
                 self.fits(node, first, &danger.argument.function)
+                    || danger.is_of_trait(self.project, self.place(node))
                     || danger.used_by.iter().any(|package| {
                         first.is_some_and(|first| self.may_be_from(node, first, package))
                     })

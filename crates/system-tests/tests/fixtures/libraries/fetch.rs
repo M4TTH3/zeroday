@@ -27,6 +27,15 @@ async fn by_its_trait<C: Fetch>(Query(url): Query<String>, client: C) {
     C::fetch(&client, &url).await; // expect: request-forgery
 }
 
+/// This file has the trait, and nobody knows whether the library adds it to this type.
 async fn of_another_library(Query(url): Query<String>, client: other::Client) {
-    client.fetch(&url).await;
+    client.fetch(&url).await; // expect: request-forgery
+}
+
+mod without_the_trait {
+    use axum::extract::Query;
+
+    async fn of_another_library(Query(url): Query<String>, client: other::Client) {
+        client.fetch(&url).await;
+    }
 }
