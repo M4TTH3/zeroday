@@ -65,6 +65,7 @@ mod types;
 mod unseen;
 mod uses;
 mod value_ends;
+mod values;
 mod ways_out;
 
 pub use arc_swap::is_swap;
@@ -107,3 +108,4 @@ pub(crate) use together::together;
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 pub use ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
 pub use value_ends::{ValueEndKind, ValueEnds, value_ends};
+pub use values::{all_values, first_value, is_nothing, last_value, value_of, values_of};

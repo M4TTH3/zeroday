@@ -1,6 +1,11 @@
 //! What a variable or function gives, as the only answer or as all of them.
 
-use zeroday_ast::{ExitKind, File, Kind, NodeId, Order, Place, Project, Tree, VariableId, ends};
+use crate::ends::{ExitKind, ends};
+use crate::kind::Kind;
+use crate::names::VariableId;
+use crate::order::Order;
+use crate::project::{File, Place, Project};
+use crate::tree::NodeId;
 
 /// What a variable got with `let`, if it never gets something else. `None` if that depends on the
 /// build, as [`values_of`] says.
@@ -108,19 +113,10 @@ fn returns_in_a_macro(project: &Project, code: Place) -> bool {
 /// Whether some code gives no value, because it leaves the function, or gives an error.
 pub fn is_nothing(project: &Project, at: Place) -> bool {
     let tree = &project.file(at.file).tree;
+    let name = tree.kind(tree.name_node(at.node)).name();
     match tree.kind(at.node) {
         Kind::Return { .. } | Kind::Break { .. } | Kind::Continue { .. } => true,
-        Kind::Call { .. } if is_named(tree, at.node, "Err") => true,
+        Kind::Call { .. } if name.is_some_and(|name| tree.text(name) == "Err") => true,
         _ => matches!(ends(project, at), Some((_, true))),
     }
-}
-
-/// Whether some code is a `None`.
-pub fn is_none(tree: &Tree, node: NodeId) -> bool {
-    matches!(tree.kind(node), Kind::Path { .. }) && is_named(tree, node, "None")
-}
-
-fn is_named(tree: &Tree, node: NodeId, wanted: &str) -> bool {
-    let name = tree.kind(tree.name_node(node)).name();
-    name.is_some_and(|name| tree.text(name) == wanted)
 }

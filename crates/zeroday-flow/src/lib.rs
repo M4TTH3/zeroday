@@ -19,19 +19,15 @@
 //!    report. `inner_text` writes down what was found out on the way, to compare two
 //!    versions of zeroday.
 //!
-//! `web` knows web frameworks. The rest only asks for them through the library files of the
-//! project. `values` tells what a variable stands for.
+//! What a library does is in `zeroday-libraries`, and so is everything about web frameworks. A
+//! project has those with it, and this crate only asks.
 //!
 //! What callers have to know about a function is kept in a summary, such as
 //! "input 0 reaches the result". So it is not read again for each caller.
 
-mod addresses;
-mod behind;
 mod build;
-mod chains;
 mod clients;
 mod constants;
-mod endpoints;
 mod fields;
 mod filled;
 mod fixed;
@@ -39,7 +35,6 @@ mod follow;
 mod foreign;
 mod functions;
 mod graph;
-mod handlers;
 mod inner_text;
 mod lent;
 mod letters;
@@ -49,23 +44,16 @@ mod mistakes;
 mod numbers;
 mod origins;
 mod outgoing;
-mod outside;
-mod own_routes;
 mod pattern;
 mod picked;
 mod route;
-mod routers;
 mod run;
 mod shared;
 mod shown;
 mod site;
 mod taint;
-mod values;
-mod visitors;
 mod walk;
-mod warp;
 mod ways;
-mod web;
 mod yours;
 
 pub use foreign::guess;
@@ -80,4 +68,3 @@ pub use taint::{
     field, input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of,
     web_request_params,
 };
-pub use web::Web;

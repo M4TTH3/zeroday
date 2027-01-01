@@ -6,13 +6,13 @@ use std::rc::Rc;
 
 use zeroday_ast::{Endpoint, FileId, HttpMethod, Kind, NodeId, Place, Project, Tree, UNKNOWN};
 
-use crate::addresses::{self, join};
-use crate::chains::{Branch, Layer, List};
-use crate::handlers::{self, Mark, marks, methods_in};
-use crate::library::{self, RouterMethod, RouterPart};
-use crate::outside::{self, Way};
-use crate::own_routes::{added_method, input_of, keeps, own_verbs};
-use crate::routers::{Arrow, Goal, RouterWalk, argument};
+use super::addresses::{self, join};
+use super::chains::{Branch, Layer, List};
+use super::handlers::{self, Mark, marks, methods_in};
+use super::names::{self, RouterMethod, RouterPart};
+use super::outside::{self, Way};
+use super::own_routes::{added_method, input_of, keeps, own_verbs};
+use super::routers::{Arrow, Goal, RouterWalk, argument};
 
 /// Something that is given to a router, without what is around the router.
 #[derive(Clone)]
@@ -96,7 +96,7 @@ impl Finder<'_> {
             Kind::Macro { path, args } => {
                 let name = file.tree.kind(*path).name();
                 let name = name.map_or("", |name| file.tree.text(name));
-                if library::lists_routes(name) {
+                if names::lists_routes(name) {
                     self.add_marked(id, args, true);
                 }
             }
@@ -108,7 +108,7 @@ impl Finder<'_> {
     fn add_files(&mut self, call: Place) {
         let file = self.project.file(call.file);
         let names = file.names.globals(file.tree.name_node(call.node)).iter();
-        let Some(address) = names.filter_map(|name| library::gives_files(name)).next() else {
+        let Some(address) = names.filter_map(|name| names::gives_files(name)).next() else {
             return;
         };
         let spot = Some(self.walk.start(call, false, None));
@@ -133,15 +133,15 @@ impl Finder<'_> {
         let path = tree.name_node(call.node);
         let name = tree.kind(path).name().map_or("", |name| tree.text(name));
         let names = file.names.globals(path);
-        let part = |name: &String| library::router_part(name);
+        let part = |name: &String| names::router_part(name);
         // The project makes a `get` and a `post` with a macro.
         let is_made = name.starts_with('$') && names.iter().any(|n| part(n) == RouterPart::Methods);
         let method = match is_made {
             true => Some(RouterMethod::Adds),
-            false => library::router_method(name),
+            false => names::router_method(name),
         };
-        let is_verb = library::is_router(name) || library::can_get_a_handler(name);
-        let is_warp = library::maps_a_filter(name);
+        let is_verb = names::is_router(name) || names::can_get_a_handler(name);
+        let is_warp = names::maps_a_filter(name);
         let Some(&last) = args
             .last()
             .filter(|_| method.is_some() || is_verb || is_warp)
@@ -221,7 +221,7 @@ impl Finder<'_> {
             return;
         }
         match method {
-            Some(RouterMethod::Adds) if library::is_router(name) || is_made => {
+            Some(RouterMethod::Adds) if names::is_router(name) || is_made => {
                 self.add_unknown_code(starts, call, place(last));
             }
             _ => self.add_routers(&starts, call, args, method),
@@ -441,7 +441,7 @@ impl Finder<'_> {
             let node = args[0];
             addresses::read(self.project, Place { node, ..call })
         };
-        let all = match library::router_method(name) {
+        let all = match names::router_method(name) {
             Some(RouterMethod::Route) if args.len() > 1 => read(),
             Some(RouterMethod::Nest) if args.len() > 1 => {
                 let mut all = read();
@@ -567,9 +567,7 @@ impl Finder<'_> {
             return Vec::new();
         };
         let names = file.names.globals(*callee).iter();
-        let is_open = names
-            .filter_map(|name| library::has_an_address(name))
-            .next();
+        let is_open = names.filter_map(|name| names::has_an_address(name)).next();
         let (Some(is_open), Some(&node)) = (is_open, args.first()) else {
             return Vec::new();
         };
@@ -712,7 +710,7 @@ impl Finder<'_> {
             && *receiver == node
         {
             match tree.text(*method) {
-                method if library::maps_a_filter(method) => return true,
+                method if names::maps_a_filter(method) => return true,
                 "or" => return false,
                 _ => node = parent,
             }
@@ -739,7 +737,7 @@ impl Finder<'_> {
             {
                 match tree.text(*method) {
                     "or" => return false,
-                    method if library::maps_a_filter(method) && *receiver == at.node => {
+                    method if names::maps_a_filter(method) && *receiver == at.node => {
                         is_used = true;
                         continue;
                     }

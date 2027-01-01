@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, VariableId};
 
-use crate::library::{self, RouterMethod};
+use super::names::{self, RouterMethod};
 
 /// The method that the project adds to a type of a library, as `impl Verbs for Router` does.
 /// `None` if it can also be one of the library.
@@ -17,7 +17,7 @@ pub fn added_method(project: &Project, call: Place) -> Option<Place> {
     if !calls.is_added(name) {
         return None;
     }
-    if library::router_method(name).is_none() {
+    if names::router_method(name).is_none() {
         return match calls.with_last_name(name) {
             [only] => Some(*only),
             _ => None,
@@ -44,8 +44,7 @@ pub fn own_verbs(project: &Project, call: Place) -> Vec<Place> {
         return Vec::new();
     };
     let name = tree.text(*method);
-    let is_verb =
-        library::is_router(name) && library::router_method(name) == Some(RouterMethod::Adds);
+    let is_verb = names::is_router(name) && names::router_method(name) == Some(RouterMethod::Adds);
     if args.len() < 2 || !is_verb || !project.calls().is_added(name) {
         return Vec::new();
     }
@@ -105,7 +104,7 @@ pub fn takes_a_handler(project: &Project, call: Place) -> bool {
                 let names = file.names.globals(callee);
                 let mut all = names.iter();
                 return !names.is_empty()
-                    && all.all(|name| library::takes_a_handler(name))
+                    && all.all(|name| names::takes_a_handler(name))
                     && !is_own();
             }
             _ => return false,

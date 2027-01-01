@@ -13,7 +13,7 @@ This also scans zeroday with its own rules. If a decision in `zeroday/src/main.r
 | `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
 | `crates/zeroday-rust` | Turns Rust code into that tree |
 | `crates/zeroday-flow` | Follows data through functions |
-| `crates/zeroday-libraries` | What the calls of well known libraries do, one file for each. What you can say about a call is in the trait `Facts` in `crates/zeroday-ast/src/libraries.rs` |
+| `crates/zeroday-libraries` | What the calls of well known libraries do, one file for each. What you can say about a call is in the trait `Facts` in `crates/zeroday-ast/src/libraries.rs`. `src/rust/web` finds the functions that a web server calls |
 | `crates/zeroday-scip` | Reads an index, such as one from rust-analyzer |
 | `crates/zeroday-sdk` | What rules are written with |
 | `crates/zeroday-triage` | Asks the AI model, and saves its answers |

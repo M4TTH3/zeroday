@@ -1084,8 +1084,8 @@ dependencies = [
 name = "zeroday-libraries"
 version = "0.0.1"
 dependencies = [
+ "rayon",
  "zeroday-ast",
- "zeroday-flow",
 ]
 
 [[package]]

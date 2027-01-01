@@ -1,7 +1,30 @@
-//! What many web frameworks have in common, by the last names of it.
+//! Web frameworks such as axum, actix, rocket, warp, poem and salvo, all together.
+//!
+//! `endpoints` finds each function that answers requests, with its address and what is around it.
+//! `handlers` knows which code is given to a server, and `visitors` uses that too. `routers`
+//! follows a router from there to the outside, and `outside` puts together what is on the way.
+//! `behind` tells whether a layer is a login. `chains` reads what a router already has,
+//! `own_routes` the methods of a project that add a route, `addresses` a text such as
+//! `"/users/{id}"`, and `warp` its filters. All of them go by what `names` says.
+//!
+//! `library` has what the engine asks about them, by the last names.
 
-use zeroday_ast::{CallFact, Facts, Library, PackageFact, Passes, TypeFact, is, passes};
-use zeroday_flow::Web;
+use zeroday_ast::{
+    CallFact, Endpoint, Facts, Framework, Library, PackageFact, Passes, Place, Project, TypeFact,
+    Visitors, is, passes,
+};
+
+mod addresses;
+mod behind;
+mod chains;
+mod endpoints;
+mod handlers;
+mod names;
+mod outside;
+mod own_routes;
+mod routers;
+mod visitors;
+mod warp;
 
 pub fn library() -> Library {
     Library::rust("web")
@@ -336,4 +359,38 @@ pub fn library() -> Library {
         )
         .types(&["State"], TypeFact::State)
         .types(&["..::headers::.."], TypeFact::NoClient)
+}
+
+/// All of them, since they have most names in common.
+#[derive(Debug)]
+struct Web;
+
+impl Framework for Web {
+    fn visitors(&self, project: &Project, is_about_paths: bool) -> Visitors {
+        visitors::find(project, is_about_paths)
+    }
+
+    fn answers_requests(&self, project: &Project, function: Place) -> bool {
+        handlers::answers_requests(project.file(function.file), function.node)
+    }
+
+    fn takes_a_handler(&self, project: &Project, call: Place) -> bool {
+        own_routes::takes_a_handler(project, call)
+    }
+
+    fn only_answers(&self, project: &Project, function: Place, number: usize) -> bool {
+        own_routes::only_answers(project, function, number)
+    }
+
+    fn endpoints(&self, project: &Project) -> Vec<Endpoint> {
+        endpoints::find(project)
+    }
+
+    fn is_behind(&self, project: &Project, layer: Place, wanted: &str) -> bool {
+        behind::is_behind(project, layer, wanted)
+    }
+
+    fn has_input(&self, project: &Project, function: Place, wanted: &str) -> bool {
+        behind::has_input(project, function, wanted)
+    }
 }

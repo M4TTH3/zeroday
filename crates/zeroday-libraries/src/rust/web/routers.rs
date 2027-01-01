@@ -20,11 +20,11 @@ use zeroday_ast::{
     macro_name,
 };
 
-use crate::addresses::{self, join};
-use crate::chains::{Branch, Chains, Layer, List, Lists};
-use crate::handlers::attributes;
-use crate::library::{self, Around, RouterMethod, RouterPart};
-use crate::own_routes::added_method;
+use super::addresses::{self, join};
+use super::chains::{Branch, Chains, Layer, List, Lists};
+use super::handlers::attributes;
+use super::names::{self, Around, RouterMethod, RouterPart};
+use super::own_routes::added_method;
 
 /// A place in the code that has a router, or something that is in one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -635,7 +635,7 @@ impl<'a> RouterWalk<'a> {
             Kind::Async { .. } => return self.only(here),
             _ => {}
         }
-        if attributes(file, function).any(|(_, name)| library::gives_to_a_server(name)) {
+        if attributes(file, function).any(|(_, name)| names::gives_to_a_server(name)) {
             return vec![Arrow::to(Goal::Server(here.at))];
         }
         let callers = self.callers(spot, function);
@@ -914,7 +914,7 @@ impl<'a> RouterWalk<'a> {
         let name = name.map_or("", |name| file.tree.text(name));
         match macro_name(self.project, file, path) {
             Some("vec" | "smallvec" | "join" | "try_join" | "select") => self.only(up),
-            _ if library::lists_routes(name) => self.only(up),
+            _ if names::lists_routes(name) => self.only(up),
             Some("assert" | "assert_eq" | "debug" | "format" | "info" | "println" | "trace") => {
                 Vec::new()
             }
@@ -1023,19 +1023,19 @@ impl<'a> RouterWalk<'a> {
             return Vec::new();
         }
         let names = file.names.globals(path);
-        let is_server = library::starts_a_server(name)
+        let is_server = names::starts_a_server(name)
             || names.iter().any(|name| name.ends_with("HttpServer::new"));
         if is_server {
             return vec![Arrow::to(Goal::Server(up.at))];
         }
         // After `use axum::routing::*`, a name can be from there too.
         let is_kept = matches!(name, "Ok" | "Some")
-            || library::router_method(name) == Some(RouterMethod::Keeps)
+            || names::router_method(name) == Some(RouterMethod::Keeps)
             || matches!(name, "from" | "new" | "pin" | "ready" | "take")
                 && (names.is_empty() || names.iter().any(|name| !Self::is_around(name)));
         let is_part = names
             .iter()
-            .any(|name| library::router_part(name) != RouterPart::Other);
+            .any(|name| names::router_part(name) != RouterPart::Other);
         if is_kept || is_part || matches!(spot.has, Has::Makes | Has::Adds) {
             return self.only(given);
         }
@@ -1087,7 +1087,7 @@ impl<'a> RouterWalk<'a> {
         {
             return arrows;
         }
-        if library::starts_a_server(name) {
+        if names::starts_a_server(name) {
             return vec![Arrow::to(Goal::Server(up.at))];
         }
         if name == "split_for_parts" {
@@ -1100,7 +1100,7 @@ impl<'a> RouterWalk<'a> {
             Kind::Closure { params, .. } => Some(params),
             _ => None,
         });
-        let method = library::router_method(name);
+        let method = names::router_method(name);
         if spot.field.is_some() && method != Some(RouterMethod::Keeps) && closure.is_none() {
             // It is about the struct, and not about the router in it.
             return vec![Arrow::to(Goal::Lost(up.at))];
@@ -1122,7 +1122,7 @@ impl<'a> RouterWalk<'a> {
                 }]
             }
             // `routes.fold(Router::new(), |all, one| all.merge(one))`
-            (None, Some(params)) if library::gives_to_a_closure(name) => {
+            (None, Some(params)) if names::gives_to_a_closure(name) => {
                 let input = usize::from(name == "fold");
                 let param = params.get(input).map(|&param| tree.kind(param));
                 match param {
@@ -1153,11 +1153,11 @@ impl<'a> RouterWalk<'a> {
         if let Some(arrows) = self.enter_own(spot, up.at, input + 1) {
             return arrows;
         }
-        if library::starts_a_server(name) {
+        if names::starts_a_server(name) {
             return vec![Arrow::to(Goal::Server(up.at))];
         }
         let place = |node: NodeId| Place { node, ..up.at };
-        let method = library::router_method(name);
+        let method = names::router_method(name);
         let is_rest = spot.is_rest || method == Some(RouterMethod::Rest);
         let given = RouterSpot {
             has: Has::It,
@@ -1316,7 +1316,7 @@ fn is_only_a_change(tree: &Tree, usage: NodeId) -> bool {
         match *tree.kind(parent) {
             Kind::MethodCall { receiver, .. } if receiver == node => {
                 let name = tree.kind(parent).name().map_or("", |name| tree.text(name));
-                if library::starts_a_server(name) {
+                if names::starts_a_server(name) {
                     return false;
                 }
             }

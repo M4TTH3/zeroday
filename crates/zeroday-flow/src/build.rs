@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use zeroday_ast::{
     CallFact, Certainty, ExitKind, File, FileId, Guess, InMap, Kind, Literal, NodeId, PackageFact,
     Passes, Place, Project, Span, TUPLE, Tree, Type, TypeFact, VariableId, ends, macro_name,
-    only_says_that_it_stopped,
+    only_says_that_it_stopped, value_of,
 };
 
 use crate::fields::{Fields, Meeting, Path, makes_a_value};
@@ -21,7 +21,6 @@ use crate::letters;
 use crate::library;
 use crate::shared::SharedTypes;
 use crate::shown;
-use crate::values;
 
 mod errors;
 mod given;
@@ -2041,7 +2040,7 @@ impl<'a> Builder<'a> {
 
     /// The `n` in `reader.take(n)`, for what that gives. The rest of it is what the reader has.
     fn limit_of(&self, part: NodeId) -> Option<NodeId> {
-        let made = values::value_of(self.file, part).unwrap_or(part);
+        let made = value_of(self.file, part).unwrap_or(part);
         let Kind::MethodCall { args, .. } = self.tree.kind(made) else {
             return None;
         };

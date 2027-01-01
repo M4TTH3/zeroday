@@ -4,10 +4,9 @@
 //! A wrong yes hides an open address, so what we do not know is a no. That is so for a method
 //! or function of a library that can leave the login out, as in `auth.unless("/open")`.
 
-use zeroday_ast::{Kind, NodeId, Place, Project, Tree};
+use zeroday_ast::{Kind, NodeId, Place, Project, Tree, last_value, value_of};
 
-use crate::library::{self, PassesOn, RouterMethod};
-use crate::values::{last_value, value_of};
+use super::names::{self, PassesOn, RouterMethod};
 
 /// Whether a layer surely uses something with this name, such as `require_login` in
 /// `from_fn(require_login)`. Also looks into variables and the project's own functions.
@@ -54,7 +53,7 @@ pub fn has_input(project: &Project, function: Place, wanted: &str) -> bool {
         let kind = tree.kind(node);
         let name = kind.name().map_or("", |name| tree.text(name));
         match kind {
-            Kind::NamedType { types, .. } if library::only_holds_an_input(name) => {
+            Kind::NamedType { types, .. } if names::only_holds_an_input(name) => {
                 todo.extend(types);
             }
             Kind::Other {
@@ -71,7 +70,7 @@ pub fn has_input(project: &Project, function: Place, wanted: &str) -> bool {
 fn is_only_data(tree: &Tree, layer: NodeId) -> bool {
     let parent = tree.node(layer).parent.map(|parent| tree.kind(parent));
     matches!(parent, Some(Kind::MethodCall { method, .. })
-        if library::router_gets_data(tree.text(*method)))
+        if names::router_gets_data(tree.text(*method)))
 }
 
 /// Whether this code itself is the wanted one, or makes it.
@@ -103,11 +102,11 @@ fn inside(project: &Project, at: Place, todo: &mut Vec<Place>) {
     let name = name.map_or("", |name| tree.text(name));
     match tree.kind(at.node) {
         Kind::Path { .. } => todo.extend(value_of(file, at.node).map(place)),
-        _ if library::can_leave_out(name) => {}
+        _ if names::can_leave_out(name) => {}
         Kind::Call { callee, args } => match project.calls().named_targets(project, at)[..] {
             [] => {
                 let function = tree.text(tree.node(*callee).span);
-                let args = match library::passes_on(function, args.len()) {
+                let args = match names::passes_on(function, args.len()) {
                     PassesOn::All => &args[..],
                     PassesOn::AllButTheFirst => args.get(1..).unwrap_or_default(),
                     PassesOn::Nothing => &[],
@@ -121,11 +120,11 @@ fn inside(project: &Project, at: Place, todo: &mut Vec<Place>) {
             _ => {}
         },
         Kind::MethodCall { receiver, args, .. } => {
-            let method = library::router_method(name);
-            if matches!(method, Some(RouterMethod::Layer(_))) && !library::router_gets_data(name) {
+            let method = names::router_method(name);
+            if matches!(method, Some(RouterMethod::Layer(_))) && !names::router_gets_data(name) {
                 todo.push(place(*receiver));
                 todo.extend(args.iter().map(|&node| place(node)));
-            } else if library::gives_the_same_layer(name) || starts_a_list(tree, *receiver) {
+            } else if names::gives_the_same_layer(name) || starts_a_list(tree, *receiver) {
                 todo.push(place(*receiver));
             }
         }
@@ -165,7 +164,7 @@ fn is_or_makes(project: &Project, at: Place, wanted: &str) -> bool {
     }
     let owners = project.full_names(at);
     let mut owners = owners.iter().filter_map(|name| name.rsplit_once("::"));
-    owners.any(|(owner, name)| project.is_surely(owner, wanted) && !library::can_leave_out(name))
+    owners.any(|(owner, name)| project.is_surely(owner, wanted) && !names::can_leave_out(name))
 }
 
 /// Whether `from_extractor::<RequireLogin>()` has the wanted type.

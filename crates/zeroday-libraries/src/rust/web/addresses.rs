@@ -2,11 +2,11 @@
 //! `format!` has a part of it.
 
 use zeroday_ast::{
-    FormatPart, Gives, Kind, Literal, NodeId, Place, Project, UNKNOWN, gives, macro_name,
+    FormatPart, Gives, Kind, Literal, NodeId, Place, Project, UNKNOWN, gives, last_value,
+    macro_name, value_of, values_of,
 };
 
-use crate::own_routes::added_method;
-use crate::values::{last_value, value_of, values_of};
+use super::own_routes::added_method;
 
 /// Every address that some code can give. In rocket and actix, `["/a", "/b"]` are two.
 pub fn read(project: &Project, at: Place) -> Vec<String> {

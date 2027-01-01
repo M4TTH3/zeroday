@@ -10,13 +10,12 @@ use std::rc::Rc;
 
 use zeroday_ast::{
     File, FileId, HttpMethod, Kind, Literal, NodeId, Place, Project, Span, Tree, UNKNOWN,
-    VariableId,
+    VariableId, all_values, first_value, is_nothing,
 };
 
-use crate::addresses::{self, join};
-use crate::handlers::methods_in;
-use crate::library::{self, Around, RouterMethod, RouterPart};
-use crate::values::{all_values, first_value, is_none, is_nothing};
+use super::addresses::{self, join};
+use super::handlers::methods_in;
+use super::names::{self, Around, RouterMethod, RouterPart};
 
 /// Something around a router, such as `auth` in `layer(auth)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -269,7 +268,7 @@ impl Chains {
                 let name = tree.text(*method);
                 let args: Vec<Place> = args.iter().map(|&node| Place { node, ..at }).collect();
                 match (name, more) {
-                    _ if library::leaves_the_router(name) => Rc::default(),
+                    _ if names::leaves_the_router(name) => Rc::default(),
                     ("or", [other]) => {
                         Rc::new(Chain::one_of([&**first, &**other].into_iter(), lists))
                     }
@@ -355,7 +354,7 @@ impl Chains {
         let tree = &project.file(at.file).tree;
         let name = tree.kind(tree.name_node(at.node)).name();
         // `get(load)`
-        if name.is_some_and(|name| library::is_router(tree.text(name))) {
+        if name.is_some_and(|name| names::is_router(tree.text(name))) {
             return Chain::default();
         }
         let ty = project.type_of(at).map(|ty| ty.name);
@@ -383,10 +382,10 @@ impl Chains {
     /// `Router` of axum has no address of its own, but a `Scope` of actix has one.
     fn in_front(&mut self, project: &Project, file: FileId, ty: Option<String>) -> Vec<String> {
         let has_some = match ty {
-            Some(ty) => library::can_have_an_address(&ty),
+            Some(ty) => names::can_have_an_address(&ty),
             None => !*self.plain.entry(file).or_insert_with(|| {
                 let tree = &project.file(file).tree;
-                let is_plain = |&name: &Span| library::has_plain_routers(tree.text(name));
+                let is_plain = |&name: &Span| names::has_plain_routers(tree.text(name));
                 tree.nodes().any(|node| match tree.kind(node) {
                     Kind::Import { path, .. } => path.first().is_some_and(is_plain),
                     _ => false,
@@ -425,6 +424,12 @@ impl Chains {
     }
 }
 
+/// Whether some code is a `None`.
+fn is_none(tree: &Tree, node: NodeId) -> bool {
+    let name = tree.kind(node).name().map(|name| tree.text(name));
+    matches!(tree.kind(node), Kind::Path { .. }) && name == Some("None")
+}
+
 /// The code that has to be read before some other code.
 #[derive(Default)]
 struct Needed {
@@ -455,7 +460,7 @@ impl Needed {
                 receiver, ref args, ..
             } => match (name, &args[..]) {
                 ("and" | "or", &[arg]) => here(&[receiver, arg]),
-                _ if library::router_method(name).is_some() => here(&[receiver]),
+                _ if names::router_method(name).is_some() => here(&[receiver]),
                 _ => {
                     let mut all = vec![receiver];
                     all.extend(args);
@@ -594,7 +599,7 @@ fn add_method(
     args: &[Place],
 ) -> Chain {
     let mut chain = chain.clone();
-    let around = match library::router_method(name) {
+    let around = match names::router_method(name) {
         Some(RouterMethod::Layer(around)) => Some(around),
         _ => None,
     };
@@ -663,7 +668,7 @@ fn start(project: &Project, lists: &mut Lists, at: Place) -> Chain {
     };
     let path = tree.name_node(at.node);
     let names = file.names.globals(path);
-    let parts = names.iter().map(|name| library::router_part(name));
+    let parts = names.iter().map(|name| names::router_part(name));
     let part = parts.max_by_key(|&part| part != RouterPart::Other);
     let part = part.unwrap_or_default();
     let name = tree.kind(path).name().map_or("", |name| tree.text(name));
@@ -728,7 +733,7 @@ fn part_of_input(file: &File, param: NodeId) -> RouterPart {
         return RouterPart::Other;
     };
     let names = file.names.globals(ty).iter();
-    let mut parts = names.map(|name| library::router_part(&format!("{name}::new")));
+    let mut parts = names.map(|name| names::router_part(&format!("{name}::new")));
     let part = parts.find(|&part| part != RouterPart::Other);
     part.unwrap_or_default()
 }
@@ -758,7 +763,7 @@ fn layers_of(project: &Project, lists: &mut Lists, at: Place, variable: Variable
             } = tree.kind(parent)
             && *receiver == node
         {
-            let method = library::router_method(tree.text(*method));
+            let method = names::router_method(tree.text(*method));
             if let Some(RouterMethod::Layer(Around::All | Around::Sometimes)) = method {
                 layers.extend(args.first().copied());
             }

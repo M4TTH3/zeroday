@@ -3,11 +3,12 @@
 //! It is given to a router, as in `get(load)`, or it has an attribute such as `#[get("/a")]`.
 //! `visitors` needs it for the inputs of that code, and `endpoints` for its address.
 
-use zeroday_ast::{File, FileId, HttpMethod, Kind, Literal, NodeId, Place, Project, Tree};
+use zeroday_ast::{
+    File, FileId, HttpMethod, Kind, Literal, NodeId, Place, Project, Tree, last_value, values_of,
+};
 
-use crate::library;
-use crate::values::{last_value, values_of};
-use crate::warp::{self, WarpInputs};
+use super::names;
+use super::warp::{self, WarpInputs};
 
 /// A function or closure that is given to a server.
 pub struct Handler {
@@ -59,12 +60,12 @@ pub fn in_call(project: &Project, id: FileId, call: NodeId) -> Vec<Handler> {
     };
     let name = tree.kind(tree.name_node(call)).name();
     let name = name.map_or("", |name| tree.text(name));
-    let warp = library::maps_a_filter(name)
+    let warp = names::maps_a_filter(name)
         .then(|| warp::inputs(project, id, call))
         .flatten();
     // `list.any(f)` is about a list.
-    let is_router = library::is_router(name) && !(is_method && name == "any");
-    let needs_mark = library::can_get_a_handler(name);
+    let is_router = names::is_router(name) && !(is_method && name == "any");
+    let needs_mark = names::can_get_a_handler(name);
     if warp.is_none() && !is_router && !needs_mark {
         return Vec::new();
     }
@@ -207,7 +208,7 @@ pub fn attributes(file: &File, node: NodeId) -> impl Iterator<Item = (NodeId, &s
 
 /// Whether an attribute such as `#[get("/a")]` says that a function answers requests.
 pub fn answers_requests(file: &File, function: NodeId) -> bool {
-    attributes(file, function).any(|(_, name)| library::answers_requests(name))
+    attributes(file, function).any(|(_, name)| names::answers_requests(name))
 }
 
 /// What an attribute such as `#[get("/a")]` says about the requests that a function answers.
@@ -233,7 +234,7 @@ pub fn marks(file: &File, function: NodeId) -> Vec<Mark> {
         let only_describes = match name {
             "path" => tree.text(tree.node(*path).span).contains("utoipa"),
             "oai" => false,
-            _ if library::is_route(name) => false,
+            _ if names::is_route(name) => false,
             _ => return None,
         };
         if name == "path" && !only_describes {

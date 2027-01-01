@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use zeroday_ast::{HttpMethod, UNKNOWN};
 
-use crate::addresses::join;
-use crate::chains::{List, Lists};
-use crate::routers::{Arrow, Goal};
+use super::addresses::join;
+use super::chains::{List, Lists};
+use super::routers::{Arrow, Goal};
 
 /// One way from a place to the outside.
 #[derive(Clone, Debug, PartialEq, Eq)]

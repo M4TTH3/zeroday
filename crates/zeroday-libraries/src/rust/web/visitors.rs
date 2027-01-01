@@ -9,9 +9,9 @@ use std::collections::HashSet;
 use rayon::prelude::*;
 use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, TypeFact, Visitors};
 
-use crate::handlers::{self, attributes};
-use crate::library;
-use crate::warp::WarpInputs;
+use super::handlers::{self, attributes};
+use super::names;
+use super::warp::WarpInputs;
 
 /// Finds them, and the types that are made from a request. With `is_about_paths`, only what can
 /// lead out of a folder counts.
@@ -56,7 +56,7 @@ fn add_types(visitors: &mut Visitors, id: FileId, file: &File) {
     let tree = &file.tree;
     let reads = |node| {
         let name = tree.kind(node).name();
-        name.is_some_and(|name| library::reads_a_request(tree.text(name)))
+        name.is_some_and(|name| names::reads_a_request(tree.text(name)))
     };
     for &node in file.names.impls() {
         let Kind::Impl {
@@ -80,7 +80,7 @@ fn add_types(visitors: &mut Visitors, id: FileId, file: &File) {
             let is_maker = |&&item: &&NodeId| {
                 let name = tree.kind(tree.name_node(item)).name();
                 let has_body = matches!(tree.kind(item), Kind::Function { body: Some(_), .. });
-                has_body && name.is_some_and(|name| library::makes_a_value(tree.text(name)))
+                has_body && name.is_some_and(|name| names::makes_a_value(tree.text(name)))
             };
             let maker = items.iter().find(is_maker);
             let maker = maker.map(|&node| Place { file: id, node });
@@ -90,7 +90,7 @@ fn add_types(visitors: &mut Visitors, id: FileId, file: &File) {
         }
     }
     for &node in file.names.definitions() {
-        if tree.derives(node, library::reads_a_request) {
+        if tree.derives(node, names::reads_a_request) {
             let names = file.names.globals(tree.name_node(node)).iter();
             let types = names.map(|name| (name.clone(), None));
             visitors.types.extend(types);
@@ -109,7 +109,7 @@ fn in_attributes(
 ) -> impl Iterator<Item = NodeId> {
     let tree = &file.tree;
     let routes: Vec<&str> = attributes(file, function)
-        .filter(|&(_, name)| library::answers_requests(name))
+        .filter(|&(_, name)| names::answers_requests(name))
         .map(|(node, _)| tree.text(tree.node(node).span))
         .collect();
     params.iter().copied().filter(move |&param| {
@@ -140,7 +140,7 @@ fn all_inputs(file: &File, function: NodeId, params: &[NodeId]) -> impl Iterator
             && name == "graphql"
     });
     let is_open = has(function, |name| name == "server")
-        || around.is_some_and(|around| has(around, library::is_for_graphql)) && !is_skipped;
+        || around.is_some_and(|around| has(around, names::is_for_graphql)) && !is_skipped;
     let params = params.iter().copied().filter(move |_| is_open);
     // All references but `&str` lead to something of the server, such as `&Context`.
     params.filter(|&param| file.tree.is_owned(param) || type_name(file, param) == "str")
@@ -180,7 +180,7 @@ fn is_a_body(file: &File, param: NodeId) -> bool {
         Kind::NamedType { types, .. } if matches!(name(ty), "Option" | "Result") => types.first(),
         _ => None,
     };
-    library::is_a_body(name(*inside.unwrap_or(&ty))) && file.tree.is_owned(param)
+    names::is_a_body(name(*inside.unwrap_or(&ty))) && file.tree.is_owned(param)
 }
 
 /// The last name of the type of an input.
