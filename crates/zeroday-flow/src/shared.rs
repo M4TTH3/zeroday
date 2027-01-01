@@ -4,7 +4,10 @@
 use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{CallFact, File, Kind, NodeId, Place, Project, Span, Tree, Type, TypeFact};
+use zeroday_ast::{
+    CallCode, CallFact, CreatedFrom, File, Kind, Lent, NodeId, Place, Project, Span, Takes,
+    Through, Tree, Type, TypeFact,
+};
 
 use crate::library;
 
@@ -85,12 +88,8 @@ impl SharedTypes {
     pub fn gives_a_new_one(&self, project: &Project, function: Place) -> bool {
         let file = project.file(function.file);
         let tree = &file.tree;
-        let Kind::Function {
-            name,
-            result: Some(result),
-            ..
-        } = *tree.kind(function.node)
-        else {
+        let name = tree.kind(function.node).name();
+        let (Some(name), Some(result)) = (name, tree.result(function.node)) else {
             return false;
         };
         let words = tree.tokens(Span {
@@ -170,87 +169,80 @@ impl SharedTypes {
             let Some((node, has_new_type)) = todo.pop() else {
                 return true;
             };
-            match tree.kind(node) {
-                Kind::Literal(_) => continue,
-                &Kind::Borrow { value, mutable } if !mutable => {
-                    todo.push((value, has_new_type));
-                    continue;
-                }
-                // `Actor::Guest(name)` of your own.
-                Kind::Call { callee, args } if is_own_case(project, file, *callee) => {
-                    todo.extend(args.iter().map(|&arg| (arg, true)));
-                    continue;
-                }
-                _ => {}
+            let place = Place { node, ..value };
+            if let Some((value, Through::Ref { is_mutable: false })) = tree.behind(node) {
+                todo.push((value, has_new_type));
+                continue;
             }
-            if self.is_a_copied_number(project, Place { node, ..value }) {
+            // `Actor::Guest(name)` of your own.
+            let case = tree.call(node).filter(CallCode::is_function);
+            let case = case.filter(|_| is_own_case(project, file, tree.name_node(node)));
+            if let Some(case) = case {
+                todo.extend(case.args.iter().map(|&arg| (arg, true)));
+                continue;
+            }
+            let is_literal = matches!(tree.kind(node), Kind::Literal(_));
+            if is_literal || self.is_a_copied_number(project, place) {
                 continue;
             }
             if has_new_type
                 && !project
-                    .type_of(Place { node, ..value })
+                    .type_of(place)
                     .is_some_and(|ty| self.is_closed(project, &ty))
             {
                 return false;
             }
-            let next = match tree.kind(node) {
-                &Kind::Field { of, .. } => of,
-                &Kind::OrReturn { value } | &Kind::Await { value } => value,
-                Kind::MethodCall { receiver, .. } if is_another_way(project, file, node) => {
-                    *receiver
+            let next = match tree.behind(node) {
+                Some((value, Through::Field(_) | Through::OrLeave | Through::Await)) => {
+                    Some(Some(value))
                 }
-                Kind::Call { args, .. }
-                    if is_another_way(project, file, node) && args.len() == 1 =>
-                {
-                    args[0]
-                }
-                Kind::Call { .. } | Kind::MethodCall { .. } => {
-                    let name = tree.kind(tree.name_node(node)).name();
-                    let name = name.map_or("", |name| tree.text(name));
-                    let ty = project.type_of(Place { node, ..value });
-                    // `Worker::new(&mut list)` still changes the list. In a `Worker<T>`, the
-                    // `T` can be the `&mut Vec<u8>`.
-                    let borrows = ty.is_none_or(|ty| {
-                        let mut parts = ty.with_parts();
-                        parts.any(|part| {
-                            self.borrowing.contains(&part.name) || is_generic(project, &part.name)
-                        })
-                    });
-                    if borrows
-                        || library::gives_a_part(project.libraries(), name)
-                        || self.lends(name)
-                    {
-                        return false;
-                    }
-                    let place = Place { node, ..value };
-                    let mut names = project.full_names(place).into_iter();
-                    match tree.kind(node) {
-                        _ if names.any(|name| project.is_own(&name))
-                            || project
-                                .known_method(place)
-                                .is_some_and(|own| !own.is_empty()) =>
-                        {
-                            continue;
-                        }
-                        // `api.lock().unwrap()` is still a part of the `api`.
-                        Kind::MethodCall { receiver, .. }
-                            if project.effect_of(name).is(CallFact::SameFields) =>
-                        {
-                            *receiver
-                        }
-                        _ => return false,
-                    }
-                }
-                Kind::Path { .. } => match made_of(file, node) {
-                    Some(Some(value)) => value,
-                    Some(None) => continue,
-                    None => return false,
-                },
-                _ => return false,
+                Some(_) => None,
+                None if tree.is_name(node) => made_of(file, node),
+                None => self.given_by(project, place),
             };
-            todo.push((next, false));
+            let Some(next) = next else {
+                return false;
+            };
+            todo.extend(next.map(|node| (node, false)));
         }
         false
+    }
+
+    /// The same as [`made_of`] for a call: the value that the result is still a part of, or
+    /// `Some(None)` if the project's own code gives it. `None` if that can be a part of anything.
+    fn given_by(&self, project: &Project, call: Place) -> Option<Option<NodeId>> {
+        let code = project.file(call.file).tree.call(call.node)?;
+        let (name, receiver) = (code.name, code.receiver);
+        if code.is_macro() {
+            return None;
+        }
+        // `api.clone()` and `Arc::clone(&api)`
+        if project.effect_of(name).is(CallFact::SamePlace) {
+            let only = code.args.first().filter(|_| code.args.len() == 1);
+            if let Some(value) = receiver.or(only.copied()) {
+                return Some(Some(value));
+            }
+        }
+        // `Worker::new(&mut list)` still changes the list. In a `Worker<T>`, the `T` can be the
+        // `&mut Vec<u8>`.
+        let borrows = project.type_of(call).is_none_or(|ty| {
+            let mut parts = ty.with_parts();
+            parts.any(|part| self.borrowing.contains(&part.name) || is_generic(project, &part.name))
+        });
+        if borrows || library::gives_a_part(project.libraries(), name) || self.lends(name) {
+            return None;
+        }
+        let mut names = project.full_names(call).into_iter();
+        let is_own = names.any(|name| project.is_own(&name))
+            || project
+                .known_method(call)
+                .is_some_and(|own| !own.is_empty());
+        if is_own {
+            return Some(None);
+        }
+        // `api.lock().unwrap()` is still a part of the `api`.
+        let is_a_part = project.effect_of(name).is(CallFact::SameFields);
+        receiver.filter(|_| is_a_part).map(Some)
     }
 
     /// Whether some code is a number such as `file.size`. A function that gets it only has a
@@ -341,8 +333,7 @@ fn called_by_others<'a>(project: &Project, file: &'a File) -> impl Iterator<Item
         else {
             return None;
         };
-        let name = file.tree.kind(interface).name();
-        let name = name.map_or("", |name| file.tree.text(name));
+        let name = file.tree.last_name(interface).unwrap_or_default();
         let mut names = file.names.globals(interface).iter();
         let is_own = names.any(|name| project.is_own(name));
         (!is_own && !ONLY_READ.contains(&name)).then_some(target)
@@ -368,63 +359,38 @@ fn is_own_case(project: &Project, file: &File, callee: NodeId) -> bool {
 
 /// For a variable, the code that its value comes from, or `Some(None)` if that is a caller.
 /// `None` if the variable can change, or if we do not know.
-fn made_of(file: &File, path: NodeId) -> Option<Option<NodeId>> {
-    let tree = &file.tree;
-    let Some(variable) = file.names.variable(path) else {
+fn made_of(file: &File, name: NodeId) -> Option<Option<NodeId>> {
+    if file.names.variable(name).is_none() {
         // A `static` cannot be `mut` without `unsafe`.
         return Some(None);
-    };
-    let binding = file.names.created_at(variable);
-    let depends_on_the_build = file.names.otherwise(variable).is_some();
-    if depends_on_the_build || !matches!(tree.kind(binding), Kind::Binding { mutable: false, .. }) {
+    }
+    let creation = file.only_creation(name)?;
+    if creation.can_change || creation.takes == Takes::Unclear {
         return None;
     }
-    // `State(api): State<Arc<Api>>`
-    let mut around = tree.around(binding).map(|id| tree.kind(id));
-    let created_by = around.find(|kind| !matches!(kind, Kind::Pattern { .. } | Kind::Named { .. }));
-    let has_mut = |id| has_word(tree, id, "mut");
-    match created_by {
-        Some(&Kind::Param {
-            ty: Some(ty),
-            mutable: false,
-            pattern,
-        }) => (!has_mut(ty) && !has_mut(pattern)).then_some(None),
-        Some(&Kind::Param {
-            ty: None,
-            mutable: false,
-            pattern,
-        }) if tree.text(tree.node(pattern).span) == "self" => Some(None),
-        Some(&Kind::Let {
-            value: Some(value),
-            pattern,
-            ..
-        }) if !has_mut(pattern) => Some(Some(value)),
+    let has_mut = |code| has_word(&file.tree, code, "mut");
+    match creation.from {
+        // `State(api): State<Arc<Api>>`
+        CreatedFrom::Input(input) => {
+            let is_known = file.tree.input(input)?.lent != Lent::Unknown;
+            (is_known && !has_mut(input)).then_some(None)
+        }
+        CreatedFrom::Let(Some(value)) if !has_mut(creation.pattern) => Some(Some(value)),
         _ => None,
     }
-}
-
-/// Whether this is something like `api.clone()` or `Arc::clone(&api)`.
-fn is_another_way(project: &Project, file: &File, call: NodeId) -> bool {
-    let tree = &file.tree;
-    let name = tree.kind(tree.name_node(call)).name();
-    name.is_some_and(|name| project.effect_of(tree.text(name)).is(CallFact::SamePlace))
 }
 
 /// The functions that give back a `&mut Part` or something like `Part<'_>`.
 fn lenders(file: &File) -> impl Iterator<Item = String> {
     file.names.definitions().iter().filter_map(|&node| {
-        let Kind::Function { name, result, .. } = file.tree.kind(node) else {
-            return None;
-        };
+        let name = file.tree.kind(node).name()?;
+        let result = file.tree.node(file.tree.result(node)?).span;
         // The `&mut` is not a part of the type.
-        let (start, end) = (
-            name.end as usize,
-            file.tree.node((*result)?).span.end as usize,
-        );
+        let (start, end) = (name.end as usize, result.end as usize);
         let head = file.tree.source().get(start..end)?;
         let result = head.rsplit("->").next()?;
         let is_it = result.contains("mut ") || result.contains("<'");
-        is_it.then(|| file.tree.text(*name).to_owned())
+        is_it.then(|| file.tree.text(name).to_owned())
     })
 }
 
@@ -469,7 +435,7 @@ fn is_fixed_text(tree: &Tree, ty: NodeId) -> bool {
     let mut words = words
         .map(|&word| tree.text(word))
         .skip_while(|&word| word != "<");
-    let name = tree.kind(ty).name().map(|name| tree.text(name));
+    let name = tree.last_name(ty);
     matches!(name, Some("Arc" | "Rc"))
         && words.all(|word| matches!(word, "<" | ">" | "[" | "]" | "String" | "str" | "u8"))
 }

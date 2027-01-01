@@ -1,6 +1,6 @@
 //! Numbers that a program reads out of a file, a connection or bytes.
 
-use zeroday_ast::{Kind, NodeId, Place, Project};
+use zeroday_ast::{CallCode, CreatedFrom, Kind, Place, Project, Takes, Through};
 
 use crate::taint::{Function, Origin, Picked, Source};
 
@@ -166,35 +166,24 @@ fn largest_of(ty: &str) -> Option<u128> {
 /// The largest number that some code can read. `None` if it reads none.
 fn largest(project: &Project, code: Place) -> Option<u128> {
     let tree = &project.file(code.file).tree;
+    let Some(call) = tree.call(code.node) else {
+        return byte_of_input(project, code).or_else(|| put_together(project, code));
+    };
     let on = |node| Place { node, ..code };
-    match *tree.kind(code.node) {
-        Kind::Call { .. } => read_by(project, code).or_else(|| byte_of_input(project, code)),
-        Kind::MethodCall {
-            receiver,
-            method,
-            ref args,
-            ..
-        } => match (tree.text(method), &args[..]) {
-            // `be_u32.parse_next(input)`
-            ("parse_next", _) => read_by(project, on(receiver)),
-            // `bytes.try_into().map(u32::from_be_bytes)`
-            ("map", &[function]) => read_by(project, on(function)),
-            _ => read_by(project, code),
-        },
-        Kind::Cast { .. } => byte_of_input(project, code),
-        Kind::Binary { .. } => put_together(project, code),
-        _ => None,
+    match (call.receiver, call.name, call.args) {
+        _ if call.is_macro() => None,
+        // `be_u32.parse_next(input)`
+        (Some(receiver), "parse_next", _) => read_by(project, on(receiver)),
+        // `bytes.try_into().map(u32::from_be_bytes)`
+        (Some(_), "map", &[function]) => read_by(project, on(function)),
+        _ => read_by(project, code).or_else(|| byte_of_input(project, code)),
     }
 }
 
 /// The same for the name of a function or a call of it.
 fn read_by(project: &Project, function: Place) -> Option<u128> {
     let tree = &project.file(function.file).tree;
-    let name = match *tree.kind(function.node) {
-        Kind::MethodCall { method, .. } => method,
-        _ => tree.kind(tree.name_node(function.node)).name()?,
-    };
-    let name = tree.text(name);
+    let name = tree.last_name(function.node)?;
     if FROM_BYTES.contains(&name) {
         let is_it = |ty: &str| project.is_named(function, &format!("{ty}::{name}"));
         let (ty, _) = TYPES.iter().find(|(ty, _)| is_it(ty))?;
@@ -255,17 +244,17 @@ fn widened(project: &Project, code: Place) -> Option<u128> {
 /// The largest number of the type in `x as u32` or `u32::from(x)`, and the `x`.
 fn turned(project: &Project, code: Place) -> Option<(u128, Place)> {
     let tree = &project.file(code.file).tree;
-    let (ty, value) = match *tree.kind(code.node) {
-        Kind::Cast { value, .. } => (project.type_of(code)?.name, value),
-        Kind::Call { ref args, .. } => {
-            let &[value] = &args[..] else {
+    let (ty, value) = match tree.behind(code.node) {
+        Some((value, Through::Cast)) => (project.type_of(code)?.name, value),
+        _ => {
+            let call = tree.call(code.node).filter(CallCode::is_function)?;
+            let &[value] = call.args else {
                 return None;
             };
             let is_it = |ty: &str| project.is_named(code, &format!("{ty}::from"));
             let (ty, _) = TYPES.iter().find(|(ty, _)| is_it(ty))?;
             ((*ty).to_owned(), value)
         }
-        _ => return None,
     };
     let value = Place {
         node: value,
@@ -274,39 +263,33 @@ fn turned(project: &Project, code: Place) -> Option<(u128, Place)> {
     Some((largest_of(&ty)?, value))
 }
 
-/// The `b` in `let a = b` and `let Some(a) = b`, for a use of `a`.
+/// The `b` in `let a = b` and `let Some(a) = b`, for a use of `a`. This only knows the last one if
+/// it depends on the build.
 fn made_from(project: &Project, variable: Place) -> Option<Place> {
     let file = project.file(variable.file);
-    let created = file.names.created_at(file.names.variable(variable.node)?);
-    let node = match *file.tree.kind(around_pattern(project, variable, created)?) {
-        Kind::Let { value, .. } => value?,
-        Kind::LetCondition { value, .. } => value,
+    let creation = file.creations(variable.node).next()?;
+    let node = match creation.from {
+        _ if creation.takes == Takes::Unclear => return None,
+        CreatedFrom::Let(value) => value?,
+        CreatedFrom::Test(value) => value,
         _ => return None,
     };
     Some(Place { node, ..variable })
 }
 
-/// The `let`, input, loop or arm around the name of a new variable.
-fn around_pattern(project: &Project, variable: Place, created: NodeId) -> Option<NodeId> {
-    let tree = &project.file(variable.file).tree;
-    let is_part = |id: &NodeId| matches!(tree.kind(*id), Kind::Pattern { .. } | Kind::Named { .. });
-    tree.around(created).find(|id| !is_part(id))
-}
-
 /// The same for a byte of an input as a number, such as `data[4] as usize`.
 fn byte_of_input(project: &Project, code: Place) -> Option<u128> {
+    let (_, value) = turned(project, code)?;
     let file = project.file(code.file);
     let tree = &file.tree;
-    let (_, value) = turned(project, code)?;
-    let Kind::Index { of, .. } = *tree.kind(value.node) else {
+    let Some((of, Through::Item(_))) = tree.behind(value.node) else {
         return None;
     };
-    let of = Place { node: of, ..code };
-    let created = file.names.created_at(file.names.variable(of.node)?);
-    let Kind::Param { ty: Some(ty), .. } = *tree.kind(around_pattern(project, of, created)?) else {
+    let creation = file.creations(of).next()?;
+    let CreatedFrom::Input(input) = creation.from else {
         return None;
     };
-    let ty = tree.text(tree.node(ty).span);
+    let ty = tree.text(tree.node(tree.input(input)?.ty?).span);
     let has_bytes = BYTES.iter().any(|bytes| ty.contains(bytes));
-    has_bytes.then_some(u8::MAX.into())
+    (has_bytes && creation.takes != Takes::Unclear).then_some(u8::MAX.into())
 }

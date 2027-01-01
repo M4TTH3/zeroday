@@ -2,48 +2,46 @@
 
 use std::collections::BTreeSet;
 
-use zeroday_ast::{File, Kind, NodeId, Passes, Project};
+use zeroday_ast::{CreatedFrom, File, Lent, NodeId, Passes, Project, Through};
 
 use crate::library;
-use crate::outgoing::made_from;
 
 /// Whether some code is a `&mut`, or can be one: `&mut text`, `text.as_mut_str()`, an input such as
 /// `text: &mut String`, and a variable with one of these.
 pub fn is_lent_to_write(project: &Project, file: &File, value: NodeId) -> bool {
     let tree = &file.tree;
     let mut todo = vec![value];
-    // A value can be made of itself.
+    // A variable can have itself in its value, as in code that somebody is still writing.
     let mut seen = BTreeSet::new();
     while let Some(node) = todo.pop() {
         if !seen.insert(node) {
             continue;
         }
-        match tree.kind(node) {
-            Kind::Borrow { mutable: true, .. } => return true,
-            Kind::OrReturn { value } => todo.push(*value),
-            Kind::MethodCall { receiver, .. } => {
-                let name = tree.kind(tree.name_node(node)).name();
-                let name = name.map_or("", |name| tree.text(name));
-                if library::gives_a_part(project.libraries(), name) {
-                    return true;
-                }
-                // As in `find(&mut list).unwrap()`.
-                if library::passes(project.libraries(), name) == Some(Passes::First) {
-                    todo.push(*receiver);
-                }
-            }
-            Kind::Path { .. } => {
-                for one in file.names.versions_of(node) {
-                    let binding = file.names.created_at(one);
-                    let is_lent =
-                        |id: NodeId| matches!(tree.kind(id), Kind::Param { mutable: true, .. });
-                    if tree.around(binding).any(is_lent) {
-                        return true;
-                    }
-                    todo.extend(made_from(tree, binding));
-                }
-            }
+        match tree.behind(node) {
+            Some((_, Through::Ref { is_mutable: true })) => return true,
+            Some((value, Through::OrLeave)) => todo.push(value),
             _ => {}
+        }
+        if let Some(call) = tree.call(node)
+            && let Some(receiver) = call.receiver
+        {
+            if library::gives_a_part(project.libraries(), call.name) {
+                return true;
+            }
+            // As in `find(&mut list).unwrap()`.
+            if library::passes(project.libraries(), call.name) == Some(Passes::First) {
+                todo.push(receiver);
+            }
+        }
+        for one in file.creations(node) {
+            if let CreatedFrom::Input(input) = one.from
+                && tree
+                    .input(input)
+                    .is_some_and(|input| input.lent == Lent::ToWrite)
+            {
+                return true;
+            }
+            todo.extend(one.from.code());
         }
     }
     false

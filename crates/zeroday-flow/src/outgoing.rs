@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use zeroday_ast::{
-    CallFact, FormatPart, Framework, Kind, NodeId, Passes, Place, Project, TUPLE, Tree, Type,
+    CallCode, CallFact, CreatedFrom, FormatPart, Framework, Kind, Lent, NodeId, Passes, Place,
+    Project, TUPLE, Through, Tree, Type,
 };
 
 use crate::library::{self, HeldBy};
@@ -116,10 +117,8 @@ fn given(project: &Project, param: Place, call: Place) -> Option<Place> {
     };
     // Counted from the end, the `self` of a method makes no difference.
     let from_end = params.iter().rev().position(|&id| id == param.node)?;
-    let args = match project.file(call.file).tree.kind(call.node) {
-        Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
-        _ => return None,
-    };
+    let code = project.file(call.file).tree.call(call.node);
+    let args = code.filter(|code| !code.is_macro())?.args;
     let node = *args.iter().rev().nth(from_end)?;
     Some(Place { node, ..call })
 }
@@ -141,16 +140,14 @@ fn interface_of(tree: &Tree, method: NodeId) -> Option<&str> {
 fn is_filled_in(project: &Project, param: Place) -> bool {
     let file = project.file(param.file);
     let tree = &file.tree;
-    let Kind::Param { mutable: true, .. } = tree.kind(param.node) else {
-        return false;
-    };
-    let Some(node) = tree.around(param.node).next() else {
+    let input = tree.input(param.node);
+    let is_lent = input.is_some_and(|input| input.lent == Lent::ToWrite);
+    let Some(node) = tree.around(param.node).next().filter(|_| is_lent) else {
         return false;
     };
     let around = std::iter::once(node).chain(tree.around(node));
     let attributes = around.flat_map(|id| tree.attributes(id));
-    let mut attributes =
-        attributes.filter_map(|id| Some(tree.text(tree.kind(tree.name_node(id)).name()?)));
+    let mut attributes = attributes.filter_map(|id| tree.last_name(id));
     let callers = project.calls().callers(Place { node, ..param });
     let mut args = callers
         .iter()
@@ -171,37 +168,32 @@ fn is_built(project: &Project, value: Place) -> bool {
     // A value that is made of itself has no start.
     let mut seen = BTreeSet::new();
     while seen.insert(node) {
-        node = match tree.kind(node) {
-            Kind::Borrow { value, .. } | Kind::OrReturn { value } => *value,
-            Kind::MethodCall { receiver, .. } => *receiver,
-            Kind::Call { callee, args } => {
-                let names = file.names.globals(*callee);
-                let mut made = names.iter().map(|name| {
-                    let mut effects = project.libraries().of_call(name);
-                    let made = effects.find(|effect| effect.is(CallFact::NewRequest));
-                    made.map(|effect| effect.passes)
-                });
-                let first = made.next().flatten();
-                match (first, args.first()) {
-                    // The names of different builds have to agree.
-                    _ if made.any(|other| other != first) => return false,
-                    (Some(None), _) => return true,
-                    // As in `Request::from_parts(parts, body)`.
-                    (Some(Some(Passes::First)), Some(&arg)) => arg,
-                    _ => return false,
-                }
+        let call = tree.call(node);
+        let made = || file.only_creation(node)?.from.code();
+        node = if let Some((value, Through::Ref { .. } | Through::OrLeave)) = tree.behind(node) {
+            value
+        } else if let Some(receiver) = call.and_then(|call| call.receiver) {
+            receiver
+        } else if let Some(call) = call.filter(CallCode::is_function) {
+            let names = file.names.globals(tree.name_node(node));
+            let mut made = names.iter().map(|name| {
+                let mut effects = project.libraries().of_call(name);
+                let made = effects.find(|effect| effect.is(CallFact::NewRequest));
+                made.map(|effect| effect.passes)
+            });
+            let first = made.next().flatten();
+            match (first, call.args.first()) {
+                // The names of different builds have to agree.
+                _ if made.any(|other| other != first) => return false,
+                (Some(None), _) => return true,
+                // As in `Request::from_parts(parts, body)`.
+                (Some(Some(Passes::First)), Some(&arg)) => arg,
+                _ => return false,
             }
-            Kind::Path { .. } => {
-                let mut versions = file.names.versions_of(node);
-                let made = versions
-                    .next()
-                    .and_then(|one| made_from(tree, file.names.created_at(one)));
-                match (made, versions.next()) {
-                    (Some(made), None) => made,
-                    _ => return false,
-                }
-            }
-            _ => return false,
+        } else if let Some(value) = made() {
+            value
+        } else {
+            return false;
         };
     }
     false
@@ -240,8 +232,8 @@ fn is_a_future(project: &Project, ty: Place) -> bool {
         || names.any(|name| {
             let mut aliases = project.defined(name).iter();
             aliases.any(|&at| {
-                let kind = project.file(at.file).tree.kind(at.node);
-                matches!(kind, Kind::TypeAlias { .. }) && says_so(at)
+                let other = project.file(at.file).tree.aliased_type(at.node);
+                other.is_some() && says_so(at)
             })
         })
 }
@@ -258,13 +250,13 @@ fn is_passed_on(project: &Project, param: Place) -> bool {
         let at = caller.call;
         let tree = &project.file(at.file).tree;
         let runs_it = |id: NodeId| {
-            let name = tree.kind(tree.name_node(id)).name();
-            matches!(tree.kind(id), Kind::MethodCall { args, .. } if args.contains(&at.node))
-                && name
-                    .is_some_and(|name| library::runs_it_here(project.libraries(), tree.text(name)))
+            let call = tree.call(id).filter(CallCode::is_method);
+            call.is_some_and(|call| {
+                call.args.contains(&at.node)
+                    && library::runs_it_here(project.libraries(), call.name)
+            })
         };
-        matches!(tree.kind(at.node), Kind::Path { .. })
-            && !tree.around(at.node).next().is_some_and(runs_it)
+        tree.is_name(at.node) && !tree.around(at.node).next().is_some_and(runs_it)
     })
 }
 
@@ -293,75 +285,48 @@ fn is_received(project: &Project, value: Place) -> bool {
         }
         let file = project.file(place.file);
         let (tree, node) = (&file.tree, place.node);
-        let last_name = |node| {
-            let name = tree.kind(tree.name_node(node)).name();
-            name.map_or("", |name| tree.text(name))
-        };
         let at = |node| Place { node, ..place };
-        let from = match tree.kind(node) {
-            Kind::Borrow { value, .. }
-            | Kind::Field { of: value, .. }
-            | Kind::Await { value }
-            | Kind::OrReturn { value }
-            | Kind::Unary { value, .. }
-            | Kind::Cast { value, .. } => *value,
-            Kind::MethodCall { receiver, .. } if !library::receives(last_name(node)) => *receiver,
-            Kind::MethodCall { .. } => return true,
-            Kind::Call { .. } if library::receives(last_name(node)) => return true,
-            Kind::Path { .. } => {
-                // It can be from somewhere else in each build.
-                for one in file.names.versions_of(node) {
-                    let binding = file.names.created_at(one);
-                    match (made_from(tree, binding), run_by(tree, binding)) {
-                        (Some(value), _) => todo.push(at(value)),
-                        // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
-                        (None, Some((call, receiver))) if gives_parts(project, last_name(call)) => {
-                            todo.push(at(receiver));
-                        }
-                        // In `serve(|request| log(request.headers()))`, nobody wrote down
-                        // what `request` is.
-                        (None, Some(_)) if project.type_of(place).is_none() => return true,
-                        // In `fn answer(mut conn: Conn)`, all callers have one.
-                        (None, _) => {
-                            let given = given_by_callers(project, at(binding));
-                            todo.extend(given.into_iter().filter(|&value| seen.insert(value)));
-                        }
-                    }
-                }
+        match (tree.behind(node), tree.call(node)) {
+            (Some((_, Through::Item(_) | Through::Block { .. })), _) => continue,
+            (Some((value, _)), _) => todo.push(at(value)),
+            (_, Some(call)) if call.is_macro() => continue,
+            (_, Some(call)) if library::receives(call.name) => return true,
+            (_, Some(call)) => todo.extend(call.receiver.map(at)),
+            (None, None) => {}
+        }
+        // It can be from somewhere else in each build.
+        for one in file.creations(node) {
+            let CreatedFrom::Input(input) = one.from else {
+                todo.extend(one.from.code().map(at));
                 continue;
+            };
+            match run_by(tree, input) {
+                // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
+                Some((call, value)) if gives_parts(project, call.name) => todo.push(at(value)),
+                // In `serve(|request| log(request.headers()))`, nobody wrote down what `request`
+                // is.
+                Some(_) if project.type_of(place).is_none() => return true,
+                // In `fn answer(mut conn: Conn)`, all callers have one.
+                _ => {
+                    let given = given_by_callers(project, at(input)).into_iter();
+                    todo.extend(given.filter(|&value| seen.insert(value)));
+                }
             }
-            _ => continue,
-        };
-        todo.push(at(from));
+        }
     }
     false
 }
 
-/// What each caller gives for the input of a function that has this name.
-fn given_by_callers(project: &Project, name: Place) -> Vec<Place> {
-    let tree = &project.file(name.file).tree;
-    let mut around = tree.around(name.node);
-    let param = around.find(|&id| matches!(tree.kind(id), Kind::Param { .. }));
-    let (Some(param), Some(function)) = (param, around.next()) else {
+/// What each caller gives for an input of a function.
+fn given_by_callers(project: &Project, param: Place) -> Vec<Place> {
+    let tree = &project.file(param.file).tree;
+    let Some(node) = tree.around(param.node).next() else {
         return Vec::new();
     };
-    let at = |node| Place { node, ..name };
-    let calls = project.calls().callers(at(function)).iter();
+    let calls = project.calls().callers(Place { node, ..param }).iter();
     calls
-        .filter_map(|one| given(project, at(param), one.call))
+        .filter_map(|one| given(project, param, one.call))
         .collect()
-}
-
-/// The code that a variable gets its value from. `None` for an input.
-pub fn made_from(tree: &Tree, binding: NodeId) -> Option<NodeId> {
-    let from = tree.around(binding).find_map(|id| match tree.kind(id) {
-        Kind::Let { value, .. } => Some(*value),
-        Kind::LetCondition { value, .. } | Kind::For { over: value, .. } => Some(Some(*value)),
-        Kind::Match { on, .. } => Some(Some(*on)),
-        Kind::Param { .. } => Some(None),
-        _ => None,
-    });
-    from.flatten()
 }
 
 /// Whether a method such as `map` gives a part of its value to a closure.
@@ -372,16 +337,12 @@ fn gives_parts(project: &Project, method: &str) -> bool {
 
 /// The call that gets the closure with this input, and the value that it is a method
 /// of. For a function, that is the function.
-fn run_by(tree: &Tree, input: NodeId) -> Option<(NodeId, NodeId)> {
+fn run_by(tree: &Tree, input: NodeId) -> Option<(CallCode<'_>, NodeId)> {
     let mut around = tree.around(input);
-    around.find(|&id| matches!(tree.kind(id), Kind::Param { .. }))?;
-    let closure = around.next()?;
-    let call = around.next()?;
-    match (tree.kind(closure), tree.kind(call)) {
-        (Kind::Closure { .. }, Kind::MethodCall { receiver, .. }) => Some((call, *receiver)),
-        (Kind::Closure { .. }, Kind::Call { callee, .. }) => Some((call, *callee)),
-        _ => None,
-    }
+    let (closure, node) = (around.next()?, around.next()?);
+    let call = tree.call(node).filter(|call| !call.is_macro())?;
+    let is_closure = matches!(tree.kind(closure), Kind::Closure { .. });
+    is_closure.then(|| (call, call.receiver.unwrap_or(tree.name_node(node))))
 }
 
 /// The arguments of `format!` that are only written after a `?`, by number. In
@@ -432,11 +393,8 @@ mod tests {
             ("TEXT, x", &[]),
         ] {
             let tree = zeroday_rust::read(format!("fn f() {{ format!({code}); }}"));
-            let args = tree.nodes().find_map(|id| match tree.kind(id) {
-                Kind::Macro { args, .. } => Some(args),
-                _ => None,
-            });
-            let found = parameters(&tree, args.expect("a macro"));
+            let call = tree.nodes().find_map(|id| tree.call(id));
+            let found = parameters(&tree, call.expect("a macro").args);
             assert_eq!(found, expected.iter().copied().collect(), "{code}");
         }
     }

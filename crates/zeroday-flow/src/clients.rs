@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use rayon::prelude::*;
-use zeroday_ast::{Kind, Place, Project, Type};
+use zeroday_ast::{CallCode, NodeId, Place, Project, Through, Type};
 
 use crate::library;
 use crate::taint::Taint;
@@ -54,7 +54,7 @@ impl<'a> Clients<'a> {
     /// The same for some code that also only lends it out.
     pub fn is_lent(&self, project: &Project, code: Place) -> bool {
         let tree = &project.file(code.file).tree;
-        let is_borrow = matches!(tree.kind(code.node), Kind::Borrow { .. });
+        let is_borrow = matches!(tree.behind(code.node), Some((_, Through::Ref { .. })));
         project.type_of(code).is_some_and(|ty| {
             (is_borrow || ty.is_borrowed() == Some(true)) && self.has(project, &ty)
         })
@@ -65,10 +65,11 @@ impl<'a> Clients<'a> {
 /// is none.
 fn made_by(project: &Project, call: Place) -> Vec<&str> {
     let file = project.file(call.file);
-    let Kind::Call { callee, .. } = file.tree.kind(call.node) else {
+    let code = file.tree.call(call.node);
+    if !code.is_some_and(|code| code.is_function()) {
         return Vec::new();
-    };
-    let names = file.names.globals(*callee).iter();
+    }
+    let names = file.names.globals(file.tree.name_node(call.node)).iter();
     let names = names.filter(|name| library::makes_one_with(name));
     let types = names.filter_map(|name| Some(name.rsplit_once("::")?.0));
     let is_of_a_library =
@@ -78,7 +79,8 @@ fn made_by(project: &Project, call: Place) -> Vec<&str> {
 
 /// Whether somebody only lends clients to a call. A `Mutex::new(&client)` is still the client.
 fn is_made_with_one(project: &Project, call: Place) -> bool {
-    let Kind::Call { args, .. } = project.file(call.file).tree.kind(call.node) else {
+    let code = project.file(call.file).tree.call(call.node);
+    let Some(CallCode { args, .. }) = code.filter(CallCode::is_function) else {
         return false;
     };
     let known = Clients::default();
@@ -98,12 +100,12 @@ fn is_made_with_one(project: &Project, call: Place) -> bool {
 /// `let mut mail = lib::Mail::new(&client); mail.set_body(text);`.
 fn gets_more_later(project: &Project, value: Place) -> bool {
     let tree = &project.file(value.file).tree;
-    let mut around = tree.around(value.node).map(|node| tree.kind(node));
-    let variable = around.find_map(|code| match *code {
-        Kind::Let { pattern, .. } => Some(Some(pattern)),
-        Kind::Await { .. } | Kind::MethodCall { .. } | Kind::OrReturn { .. } => None,
-        _ => Some(None),
-    });
-    let variable = variable.flatten().map(|pattern| tree.kind(pattern));
-    matches!(variable, Some(Kind::Binding { mutable: true, .. }))
+    let goes_on = |&node: &NodeId| {
+        let way = tree.behind(node).map(|(_, way)| way);
+        let is_method = || tree.call(node).is_some_and(|call| call.is_method());
+        matches!(way, Some(Through::Await | Through::OrLeave)) || is_method()
+    };
+    let last = tree.around(value.node).take_while(goes_on).last();
+    let variable = tree.created_with(last.unwrap_or(value.node));
+    variable.is_some_and(|variable| variable.can_change)
 }

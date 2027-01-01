@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use zeroday_ast::{CallFact, Concept, Effect, Entry, File, Kind, NodeId, Passes, Place, Project};
+use zeroday_ast::{
+    CallCode, CallFact, Concept, Effect, Entry, File, NodeId, Passes, Place, Project,
+};
 
 use crate::foreign;
 use crate::graph::Value;
@@ -49,12 +51,12 @@ impl Described {
     pub fn is_surely(&self, origins: &Origins, call: Place, first: Option<Value>) -> bool {
         let project = origins.project();
         self.is_named(project, call) || {
-            let tree = &project.file(call.file).tree;
-            let Kind::MethodCall { method, .. } = tree.kind(call.node) else {
+            let code = project.file(call.file).tree.call(call.node);
+            let Some(CallCode { name, .. }) = code.filter(CallCode::is_method) else {
                 return false;
             };
             let (owner, last) = self.name.rsplit_once("::").unwrap_or(("", self.name));
-            tree.text(*method) == last
+            name == last
                 && !self.can_be_another(project, call)
                 && project.full_names(call).is_empty()
                 && first.is_some_and(|first| origins.is_surely_a(first, owner, last))
@@ -66,11 +68,11 @@ impl Described {
         if let Some(picked) = self.function.picked() {
             return picked.sure.contains(&call);
         }
-        let tree = &project.file(call.file).tree;
+        let code = project.file(call.file).tree.call(call.node);
         let is_named = project.is_exactly_named(call, self.name);
-        let Kind::MethodCall { .. } = tree.kind(call.node) else {
+        if !code.is_some_and(|code| code.is_method()) {
             return is_named;
-        };
+        }
         let own = self.function.own.as_ref();
         let is_sure_call = || {
             own.is_some_and(|own| own.sure.contains(&call)) && project.full_names(call).is_empty()
@@ -224,12 +226,7 @@ pub fn names_here(file: &File, call: NodeId) -> BTreeSet<&str> {
     let name = file.tree.name_node(call);
     let names = file.names.with_written(name);
     let lasts = names.filter_map(|name| name.rsplit("::").next());
-    let here = file.tree.kind(name).name().map(|name| file.tree.text(name));
-    let method = match file.tree.kind(call) {
-        Kind::MethodCall { method, .. } => Some(file.tree.text(*method)),
-        _ => None,
-    };
-    lasts.chain(here).chain(method).collect()
+    lasts.chain(file.tree.last_name(call)).collect()
 }
 
 /// An argument that one of these calls does something dangerous with.

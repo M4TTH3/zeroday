@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Gives, Kind, NodeId, Place, Project, gives, macro_name};
+use zeroday_ast::{CallCode, Gives, Kind, NodeId, Place, Project, Through, gives, macro_name};
 
 use crate::fields::Fields;
 use crate::foreign;
@@ -15,16 +15,16 @@ const MAX_NODES: usize = 2_000;
 /// call of the method.
 pub fn is_in_a_list(project: &Project, fields: &Fields, call: Place) -> bool {
     let tree = &project.file(call.file).tree;
-    let Kind::MethodCall {
-        receiver,
-        method,
+    let Some(CallCode {
+        receiver: Some(receiver),
+        name,
         args,
         ..
-    } = tree.kind(call.node)
+    }) = tree.call(call.node)
     else {
         return false;
     };
-    let is_map = match tree.text(*method) {
+    let is_map = match name {
         "contains" => false,
         "contains_key" => true,
         _ => return false,
@@ -39,7 +39,7 @@ pub fn is_in_a_list(project: &Project, fields: &Fields, call: Place) -> bool {
     args.len() == 1
         && !is_own
         && fields.known_equality(project, place(args[0])) != Some(true)
-        && items(project, place(*receiver)).is_some_and(|items| {
+        && items(project, place(receiver)).is_some_and(|items| {
             let keys = items.into_iter().map(|item| match is_map {
                 true => first(project, item),
                 false => Some(item),
@@ -89,81 +89,73 @@ fn items(project: &Project, list: Place) -> Option<Vec<Place>> {
     let mut code = list;
     for _ in 0..MAX_STEPS {
         let file = project.file(code.file);
+        let tree = &file.tree;
         let place = |&node: &NodeId| Place { node, ..code };
-        let name = |node| {
-            let name = file.tree.kind(file.tree.name_node(node)).name();
-            name.map_or("", |name| file.tree.text(name))
-        };
-        code = match file.tree.kind(code.node) {
+        let all = |items: &[NodeId]| -> Option<Vec<Place>> {
             // Checking a longer one each time would take too long.
-            Kind::List { items } | Kind::Macro { args: items, .. } if items.len() > MAX_NODES => {
-                return None;
-            }
-            Kind::List { items } => return Some(items.iter().map(place).collect()),
-            Kind::Repeat { item, .. } => return Some(vec![place(item)]),
-            Kind::Macro { path, args } => {
-                let name = macro_name(project, file, *path);
-                let is_list = matches!(name, Some("vec" | "phf_set" | "hashset"));
-                return is_list.then(|| args.iter().map(place).collect());
-            }
-            Kind::Path { .. } => set_to(project, code)?,
-            Kind::Borrow {
-                mutable: false,
-                value,
-            } => place(value),
-            // In more code than that, there can be a `return` with something else.
-            Kind::Block {
-                label: None,
-                body,
-                value: Some(value),
-            } if body.is_empty() => place(value),
-            Kind::Closure { params, body, .. } if params.is_empty() => place(body),
-            Kind::MethodCall { receiver, args, .. } if args.is_empty() => {
-                let is_same = matches!(
-                    name(code.node),
-                    "clone"
-                        | "cloned"
-                        | "collect"
-                        | "copied"
-                        | "into_iter"
-                        | "iter"
-                        | "keys"
-                        | "to_vec"
-                );
-                is_same.then(|| place(receiver))?
-            }
-            Kind::Call { args, .. } => {
-                let names = file.names.globals(file.tree.name_node(code.node));
-                let is_wrapper = |name: &String| {
-                    let mut parts = name.rsplit("::");
-                    let (function, ty) = (parts.next(), parts.next());
-                    matches!(function, Some("from" | "from_iter" | "new"))
-                        && matches!(
-                            ty,
-                            Some(
-                                "BTreeMap"
-                                    | "BTreeSet"
-                                    | "HashMap"
-                                    | "HashSet"
-                                    | "IndexMap"
-                                    | "IndexSet"
-                                    | "Lazy"
-                                    | "LazyLock"
-                                    | "Vec"
-                            )
-                        )
-                        && !project.is_own(name)
-                };
-                let is_wrapper = !names.is_empty() && names.iter().all(is_wrapper);
-                match args[..] {
-                    [ref only] if is_wrapper => place(only),
-                    _ => return None,
-                }
-            }
-            _ => return None,
+            (items.len() <= MAX_NODES).then(|| items.iter().map(place).collect())
         };
+        let value = match (tree.kind(code.node), tree.behind(code.node)) {
+            (Kind::List { items }, _) => return all(items),
+            (Kind::Repeat { item, .. }, _) => return Some(vec![place(item)]),
+            (Kind::Path { .. }, _) => {
+                code = set_to(project, code)?;
+                continue;
+            }
+            (Kind::Closure { params, body, .. }, _) if params.is_empty() => *body,
+            (_, Some((value, Through::Ref { is_mutable: false }))) => value,
+            // In more code than that, there can be a `return` with something else.
+            (_, Some((value, Through::Block { is_alone: true }))) => value,
+            _ => {
+                let call = tree.call(code.node)?;
+                let names = tree.name_node(code.node);
+                if call.is_macro() {
+                    let name = macro_name(project, file, names);
+                    let is_list = matches!(name, Some("vec" | "phf_set" | "hashset"));
+                    return all(call.args).filter(|_| is_list);
+                }
+                list_in(project, call, file.names.globals(names))?
+            }
+        };
+        code = place(&value);
     }
     None
+}
+
+/// The list that has the same items as what a call gives, such as the one in `list.iter()` and
+/// `HashSet::from(list)`. `names` are the full names of a function.
+fn list_in(project: &Project, call: CallCode, names: &[String]) -> Option<NodeId> {
+    if let Some(receiver) = call.receiver {
+        let is_same = matches!(
+            call.name,
+            "clone" | "cloned" | "collect" | "copied" | "into_iter" | "iter" | "keys" | "to_vec"
+        );
+        return (is_same && call.args.is_empty()).then_some(receiver);
+    }
+    let is_wrapper = |name: &String| {
+        let mut parts = name.rsplit("::");
+        let (function, ty) = (parts.next(), parts.next());
+        matches!(function, Some("from" | "from_iter" | "new"))
+            && matches!(
+                ty,
+                Some(
+                    "BTreeMap"
+                        | "BTreeSet"
+                        | "HashMap"
+                        | "HashSet"
+                        | "IndexMap"
+                        | "IndexSet"
+                        | "Lazy"
+                        | "LazyLock"
+                        | "Vec"
+                )
+            )
+            && !project.is_own(name)
+    };
+    match *call.args {
+        [only] if !names.is_empty() && names.iter().all(is_wrapper) => Some(only),
+        _ => None,
+    }
 }
 
 /// Whether a word is in some code, in any case, or in the constants and variables that it uses.
@@ -184,9 +176,7 @@ pub fn mentions(project: &Project, code: Place, word: &str) -> bool {
         if steps == MAX_STEPS || seen.len() > MAX_NODES || !seen.insert(code) {
             continue;
         }
-        let paths = tree
-            .inside(code.node)
-            .filter(|&id| matches!(tree.kind(id), Kind::Path { .. }));
+        let paths = tree.inside(code.node).filter(|&id| tree.is_name(id));
         let values = paths.flat_map(|node| first_values(project, Place { node, ..code }));
         todo.extend(values.map(|value| (value, steps + 1)));
     }
@@ -196,38 +186,20 @@ pub fn mentions(project: &Project, code: Place, word: &str) -> bool {
 /// What a constant is, or a variable at the start. That can be another one for each build.
 fn first_values(project: &Project, name: Place) -> Vec<Place> {
     let file = project.file(name.file);
-    let Some(variable) = file.names.variable(name.node) else {
+    if file.names.variable(name.node).is_none() {
         return set_to(project, name).into_iter().collect();
-    };
-    let values = file.names.each_version(variable).filter_map(|one| {
-        let parent = file.tree.node(file.names.created_at(one)).parent?;
-        match *file.tree.kind(parent) {
-            Kind::Let { value, .. } => value,
-            _ => None,
-        }
-    });
+    }
+    let values = file.creations(name.node).filter_map(|one| one.value());
     values.map(|node| Place { node, ..name }).collect()
 }
 
 /// What a constant or a variable is, if that can never change.
 fn set_to(project: &Project, name: Place) -> Option<Place> {
     let file = project.file(name.file);
-    if let Some(variable) = file.names.variable(name.node) {
-        let binding = file.names.created_at(variable);
-        let Kind::Binding { mutable: false, .. } = file.tree.kind(binding) else {
-            return None;
-        };
-        let parent = file.tree.node(binding).parent?;
-        return match *file.tree.kind(parent) {
-            Kind::Let {
-                pattern,
-                value: Some(node),
-                ..
-            } if pattern == binding && file.names.otherwise(variable).is_none() => {
-                Some(Place { node, ..name })
-            }
-            _ => None,
-        };
+    if file.names.variable(name.node).is_some() {
+        let creation = file.only_creation(name.node)?;
+        let node = creation.value().filter(|_| !creation.can_change)?;
+        return Some(Place { node, ..name });
     }
     let names = file.names.globals(name.node).iter();
     let mut defined = names.flat_map(|name| project.defined(name));
@@ -252,43 +224,47 @@ fn is_fixed(project: &Project, mut todo: Vec<Place>) -> bool {
             return true;
         };
         let file = project.file(code.file);
+        let tree = &file.tree;
         let place = |&node: &NodeId| Place { node, ..code };
-        let names = file.names.globals(file.tree.name_node(code.node));
+        let names = file.names.globals(tree.name_node(code.node));
         let is_case = |name: &String| {
             let last = name.rsplit("::").next().unwrap_or(name);
             let is_own = project.is_own(name) && project.cases(name).is_empty();
             last.starts_with(char::is_uppercase) && !is_own
         };
-        match file.tree.kind(code.node) {
-            Kind::Literal(_) => {}
-            Kind::List { items } => todo.extend(items.iter().map(place)),
-            Kind::Repeat { item, .. } => todo.push(place(item)),
-            Kind::Borrow { value, .. } | Kind::Unary { value, .. } => todo.push(place(value)),
-            Kind::Path { .. } => match set_to(project, code) {
+        match (tree.kind(code.node), tree.behind(code.node)) {
+            (Kind::Literal(_), _) => {}
+            (Kind::List { items }, _) => todo.extend(items.iter().map(place)),
+            (Kind::Repeat { item, .. }, _) => todo.push(place(item)),
+            (_, Some((value, Through::Ref { .. } | Through::Sign(_)))) => todo.push(place(&value)),
+            (Kind::Path { .. }, _) => match set_to(project, code) {
                 Some(value) => todo.push(value),
                 // Something like `Method::GET`.
                 None if !names.is_empty() && names.iter().all(is_case) => {}
                 None => return false,
             },
-            // `Some("a")` and `String::from("a")`
-            Kind::Call { args, .. } => {
+            _ => {
                 let is_text =
                     |name: &String| name.ends_with("String::from") && !project.is_own(name);
-                if names.is_empty() || !names.iter().all(|name| is_case(name) || is_text(name)) {
-                    return false;
+                let is_harmless = |name: &String| is_case(name) || is_text(name);
+                match tree.call(code.node) {
+                    // `Some("a")` and `String::from("a")`
+                    Some(call)
+                        if call.is_function()
+                            && !names.is_empty()
+                            && names.iter().all(is_harmless) =>
+                    {
+                        todo.extend(call.args.iter().map(place));
+                    }
+                    Some(CallCode {
+                        receiver: Some(receiver),
+                        name,
+                        args: [],
+                        ..
+                    }) if gives(name) == Some(Gives::Same) => todo.push(place(&receiver)),
+                    _ => return false,
                 }
-                todo.extend(args.iter().map(place));
             }
-            Kind::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } if args.is_empty() => match file.tree.text(*method) {
-                name if gives(name) == Some(Gives::Same) => todo.push(place(receiver)),
-                _ => return false,
-            },
-            _ => return false,
         }
     }
     false

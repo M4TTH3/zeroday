@@ -2,8 +2,8 @@
 //! the project's own.
 
 use zeroday_ast::{
-    CallFact, File, Guess, Kind, LIST, Libraries, NodeId, Place, Project, TUPLE, Type, TypeFact,
-    VariableId, also_has_those_of, is_text_or_list,
+    CallCode, CallFact, CreatedFrom, File, Guess, Kind, LIST, Libraries, NodeId, Place, Project,
+    TUPLE, Through, Type, TypeFact, also_has_those_of, is_text_or_list,
 };
 
 use crate::library;
@@ -15,33 +15,27 @@ pub fn can_be_own(project: &Project, call: Place) -> bool {
 
 /// Whether a method is one of another package, and not one that the project added.
 pub fn is_of_others(project: &Project, call: Place) -> bool {
-    let Kind::MethodCall { receiver, .. } = project.file(call.file).tree.kind(call.node) else {
+    let code = project.file(call.file).tree.call(call.node);
+    let Some(node) = code.and_then(|code| code.receiver) else {
         return false;
     };
-    let value = Place {
-        node: *receiver,
-        ..call
-    };
+    let value = Place { node, ..call };
     made_by_others(project, value).is_some() && !can_be_own(project, call)
 }
 
 /// Which methods of the project one of an unknown type can be.
 pub fn guess(project: &Project, call: Place) -> Guess {
     let file = project.file(call.file);
-    let Kind::MethodCall {
-        receiver,
-        method,
+    let Some(CallCode {
+        receiver: Some(node),
+        name,
         args,
         ..
-    } = file.tree.kind(call.node)
+    }) = file.tree.call(call.node)
     else {
         return Guess::Nothing;
     };
-    let name = file.tree.text(*method);
-    let value = Place {
-        node: *receiver,
-        ..call
-    };
+    let value = Place { node, ..call };
     let calls = project.calls();
     let ty = project.type_of(value);
     if let Some(ty) = ty.filter(|ty| is_text_or_list(&ty.name)) {
@@ -72,21 +66,19 @@ pub fn guess(project: &Project, call: Place) -> Guess {
 /// Whether a method of a type of others can be one that a trait of the project adds to it. After
 /// `impl Record for lib::Package`, that is not so for a `reqwest::Client::builder()`.
 pub fn can_be_added(project: &Project, call: Place) -> bool {
-    let tree = &project.file(call.file).tree;
-    let Kind::MethodCall {
-        receiver, method, ..
-    } = tree.kind(call.node)
+    let calls = project.calls();
+    let Some(CallCode {
+        receiver: Some(node),
+        name,
+        ..
+    }) = project.file(call.file).tree.call(call.node)
     else {
         return false;
     };
-    let (calls, name) = (project.calls(), tree.text(*method));
     if !calls.is_added(name) {
         return false;
     }
-    let value = Place {
-        node: *receiver,
-        ..call
-    };
+    let value = Place { node, ..call };
     if let Some(ty) = project.type_of(value) {
         let is_it = |ty: &Type| {
             calls.adds_to(name, |added| match project.is_own(added) {
@@ -174,6 +166,7 @@ const MAX_STEPS: usize = 100;
 /// Looks if a value is made by another package, as in `Client::new().post(url).json(&form)`.
 fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
     let file = project.file(value.file);
+    let tree = &file.tree;
     let mut node = value.node;
     let mut is_direct = true;
     let mut is_built = false;
@@ -183,87 +176,68 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
     // The methods that get something.
     let mut setters = Vec::new();
     for _ in 0..MAX_STEPS {
-        node = match file.tree.kind(node) {
-            Kind::Borrow { value, .. } => *value,
-            Kind::OrReturn { value } => {
-                is_opened = true;
-                *value
-            }
+        let at = |node| Place { node, ..value };
+        node = match (tree.behind(node), tree.call(node)) {
             // `let client = { let mut b = Client::builder(); b.timeout(1) };`
-            Kind::Block {
-                value: Some(value), ..
-            } => *value,
-            // What comes out of a request can be anything.
-            Kind::Await { value } if matches!(file.tree.kind(*value), Kind::Call { .. }) => *value,
-            Kind::Await { value: call }
-                if is_a_transaction(
-                    project,
-                    Place {
-                        node: *call,
-                        ..value
-                    },
-                ) =>
-            {
-                return Some(Foreign::Unknown);
+            (Some((value, Through::Ref { .. } | Through::Block { .. })), _) => value,
+            (Some((value, Through::OrLeave)), _) => {
+                is_opened = true;
+                value
             }
-            Kind::MethodCall {
-                receiver,
-                method,
-                args,
-                types,
-            } => {
-                let name = file.tree.text(*method);
+            (Some((call, Through::Await)), _) => {
+                if is_a_transaction(project, at(call)) {
+                    return Some(Foreign::Unknown);
+                }
+                // What comes out of a request can be anything.
+                tree.call(call).filter(CallCode::is_function)?;
+                call
+            }
+            (_, Some(call)) if call.is_method() => {
+                let name = call.name;
                 let is_same = matches!(name, "build" | "expect" | "unwrap");
                 // `x.json(&form)` adds something, and `x.json()` gives something. Only a builder
                 // has methods such as `no_proxy()` that say what to do.
-                let gives_something = !is_same && (args.is_empty() || !types.is_empty());
+                let gives_something = !is_same && (call.args.is_empty() || !call.types.is_empty());
                 if gives_something && !is_known_builder {
-                    let made = Place { node, ..value };
-                    is_known_builder = !is_opened && is_a_builder(project, made);
+                    is_known_builder = !is_opened && is_a_builder(project, at(node));
                     if !is_known_builder {
                         return None;
                     }
                 }
-                if !is_same && !args.is_empty() {
+                if !is_same && !call.args.is_empty() {
                     setters.push(name);
                 }
                 is_direct = false;
                 is_built |= name == "build";
                 is_opened = matches!(name, "expect" | "unwrap");
-                *receiver
+                call.receiver?
             }
-            // A tuple or an array only has the methods that a trait adds to it.
-            Kind::Repeat { .. } if is_direct => return Some(Foreign::Type(LIST.to_owned())),
-            Kind::List { .. } if is_direct => {
-                let is_tuple = file.tree.text(file.tree.node(node).span).starts_with('(');
-                let name = if is_tuple { TUPLE } else { LIST };
-                return Some(Foreign::Type(name.to_owned()));
-            }
-            Kind::Call { callee, .. } => {
-                let call = Place { node, ..value };
-                let callee = Place {
-                    node: *callee,
-                    ..value
-                };
-                let made = made_by_a_call(project, call, is_direct, is_built);
+            (_, Some(call)) if call.is_function() => {
+                let made = made_by_a_call(project, at(node), is_direct, is_built);
                 let may_be_yours = || {
-                    let ty = type_with_a_made_up_builder(project, call, callee);
+                    let ty = type_with_a_made_up_builder(project, at(node));
                     ty.is_some_and(|ty| !setters.iter().all(|name| is_a_setter(project, ty, name)))
                 };
                 // `Job::builder().name(x).finish(y)` can be your `Job` already.
                 let is_builder = matches!(made, Some(Foreign::Builder(_)));
                 return made.filter(|_| !is_builder || !may_be_yours());
             }
-            Kind::Path { .. } => match let_of(file, node)? {
-                (value, false) => value,
-                (both, true) => {
-                    let both = Place {
-                        node: both,
-                        ..value
-                    };
-                    let is_one = is_channel(project, both) || is_connection(project, both);
-                    return is_one.then_some(Foreign::Unknown);
+            (None, None) => match tree.kind(node) {
+                // A tuple or an array only has the methods that a trait adds to it.
+                Kind::Repeat { .. } if is_direct => return Some(Foreign::Type(LIST.to_owned())),
+                Kind::List { .. } if is_direct => {
+                    let is_tuple = tree.text(tree.node(node).span).starts_with('(');
+                    let name = if is_tuple { TUPLE } else { LIST };
+                    return Some(Foreign::Type(name.to_owned()));
                 }
+                _ => match let_of(file, node)? {
+                    (value, false) => value,
+                    (both, true) => {
+                        let is_one =
+                            is_channel(project, at(both)) || is_connection(project, at(both));
+                        return is_one.then_some(Foreign::Unknown);
+                    }
+                },
             },
             _ => return None,
         };
@@ -273,20 +247,17 @@ fn made_by_others(project: &Project, value: Place) -> Option<Foreign> {
 
 /// The value in the `let` of a variable, and whether that is taken apart, as in
 /// `let (tx, rx) = channel()`. A `tx` has its own methods.
-fn let_of(file: &File, path: NodeId) -> Option<(NodeId, bool)> {
-    let variable = file.names.variable(path)?;
+fn let_of(file: &File, name: NodeId) -> Option<(NodeId, bool)> {
     // In another build, it can be from somewhere else.
-    if file.names.otherwise(variable).is_some() {
-        return None;
-    }
-    let mut around = file.tree.around(file.names.created_at(variable));
-    let mut next = || Some(file.tree.kind(around.next()?));
-    match *next()? {
-        Kind::Let { value, .. } => Some((value?, false)),
-        Kind::Pattern { path: None, .. } => match *next()? {
-            Kind::Let { value, .. } => Some((value?, true)),
-            _ => None,
-        },
+    let creation = file.only_creation(name)?;
+    let is_it = |&part: &NodeId| file.names.variable(part) == file.names.variable(name);
+    match (creation.from, file.tree.kind(creation.pattern)) {
+        _ if let Some(value) = creation.value() => Some((value, false)),
+        (CreatedFrom::Let(Some(value)), Kind::Pattern { path: None, parts })
+            if parts.iter().any(is_it) =>
+        {
+            Some((value, true))
+        }
         _ => None,
     }
 }
@@ -308,40 +279,28 @@ fn start_of_builder(
     is_other: impl Fn(&str, &[NodeId]) -> bool,
 ) -> Option<NodeId> {
     let file = project.file(value.file);
+    let tree = &file.tree;
     let mut node = value.node;
     for _ in 0..MAX_STEPS {
-        node = match file.tree.kind(node) {
-            Kind::Borrow { value, .. }
-            | Kind::Block {
-                value: Some(value), ..
-            } => *value,
-            Kind::MethodCall {
-                receiver,
-                method,
-                args,
-                types,
-            } => {
-                let name = file.tree.text(*method);
-                let comes_out = matches!(name, "build" | "expect" | "unwrap");
-                if is_other(name, args) || comes_out || !types.is_empty() {
+        node = match (tree.behind(node), tree.call(node)) {
+            (Some((value, Through::Ref { .. } | Through::Block { .. })), _) => value,
+            (_, Some(call)) if call.is_method() => {
+                let comes_out = matches!(call.name, "build" | "expect" | "unwrap");
+                if is_other(call.name, call.args) || comes_out || !call.types.is_empty() {
                     return None;
                 }
-                *receiver
+                call.receiver?
             }
-            Kind::Path { .. } => match let_of(file, node) {
-                Some((value, false)) => value,
+            (_, Some(call)) if call.is_function() => {
+                let callee = tree.name_node(node);
+                let is_one = makes_a_builder(file, callee)
+                    && name_with_a_made_up_builder(project, Place { node, ..value }).is_none();
+                return is_one.then_some(callee);
+            }
+            (None, None) => match let_of(file, node)? {
+                (value, false) => value,
                 _ => return None,
             },
-            Kind::Call { callee, .. } => {
-                let call = Place { node, ..value };
-                let callee = Place {
-                    node: *callee,
-                    ..value
-                };
-                let is_one = makes_a_builder(file, callee.node)
-                    && name_with_a_made_up_builder(project, call, callee).is_none();
-                return is_one.then_some(callee.node);
-            }
             _ => return None,
         };
     }
@@ -370,24 +329,22 @@ fn made_by_a_call(
     is_built: bool,
 ) -> Option<Foreign> {
     let file = project.file(call.file);
-    let Kind::Call { callee, args } = file.tree.kind(call.node) else {
-        return None;
-    };
+    let CallCode { args, .. } = file.tree.call(call.node).filter(CallCode::is_function)?;
+    let callee = file.tree.name_node(call.node);
     let at = |node: NodeId| Place { node, ..call };
     let is_ours = |&arg: &NodeId| is_ours(project, at(arg));
-    if is_direct && let Some(ty) = wrapped_in(project, at(*callee)) {
+    if is_direct && let Some(ty) = wrapped_in(project, at(callee)) {
         // The methods of what is in it can be yours.
         return (!args.iter().any(is_ours)).then_some(Foreign::Type(ty));
     }
     // What comes out of a list can be yours, but a list itself is not.
-    let is_list = is_direct && is_a_container(project, at(*callee));
+    let is_list = is_direct && is_a_container(project, at(callee));
     // `Data::new(Store::new())` has the methods of your `Store`. What it builds is yours again.
-    if !is_built && let Some(ty) = name_with_a_made_up_builder(project, call, at(*callee)) {
+    if !is_built && let Some(ty) = name_with_a_made_up_builder(project, call) {
         return Some(Foreign::Builder(ty));
     }
-    let is_foreign =
-        is_list || is_made_elsewhere(project, at(*callee)) && !args.iter().any(is_ours);
-    let name = file.names.globals(*callee).iter().next();
+    let is_foreign = is_list || is_made_elsewhere(project, at(callee)) && !args.iter().any(is_ours);
+    let name = file.names.globals(callee).iter().next();
     let name = name.and_then(|name| name.rsplit_once("::"));
     // `File::options()` gives no `File`.
     let is_plain = |function| {
@@ -405,11 +362,7 @@ fn made_by_a_call(
 }
 
 fn is_channel(project: &Project, value: Place) -> bool {
-    let file = project.file(value.file);
-    let Kind::Call { callee, .. } = file.tree.kind(value.node) else {
-        return false;
-    };
-    let mut names = file.names.globals(*callee).iter();
+    let mut names = names_of_function(project, value).iter();
     names.any(|name| {
         let last = name.rsplit("::").next().unwrap_or(name);
         !project.is_own(name) && library::is_shared(project.libraries(), last)
@@ -420,22 +373,18 @@ fn is_channel(project: &Project, value: Place) -> bool {
 /// `commit` and a `rollback`.
 fn is_a_transaction(project: &Project, value: Place) -> bool {
     let file = project.file(value.file);
-    let Kind::MethodCall {
-        receiver,
-        method,
+    let Some(CallCode {
+        receiver: Some(node),
+        name,
         args,
         ..
-    } = file.tree.kind(value.node)
+    }) = file.tree.call(value.node)
     else {
         return false;
     };
-    let name = file.tree.text(*method);
     let calls = project.calls();
     let packages = ["sea_orm", "sqlx"];
-    let pool = project.type_of(Place {
-        node: *receiver,
-        ..value
-    });
+    let pool = project.type_of(Place { node, ..value });
     let is_from_there = |ty: &Type| {
         // Your own one has no `begin`, so it turns into one of theirs.
         project.is_own(&ty.name) || library::is_from(project.libraries(), &ty.name, &packages)
@@ -452,22 +401,17 @@ fn is_a_transaction(project: &Project, value: Place) -> bool {
 /// Whether this gives the two ends of a connection, as `socket.split()` does.
 fn is_connection(project: &Project, value: Place) -> bool {
     let file = project.file(value.file);
-    let Kind::MethodCall {
-        receiver,
-        method,
-        args,
+    // The `split` of a text gets an argument.
+    let Some(CallCode {
+        receiver: Some(node),
+        name: "into_split" | "split",
+        args: [],
         ..
-    } = file.tree.kind(value.node)
+    }) = file.tree.call(value.node)
     else {
         return false;
     };
-    // The `split` of a text gets an argument.
-    let is_split = matches!(file.tree.text(*method), "into_split" | "split") && args.is_empty();
-    let socket = Place {
-        node: *receiver,
-        ..value
-    };
-    let ty = project.type_of(socket).filter(|_| is_split);
+    let ty = project.type_of(Place { node, ..value });
     ty.is_some_and(|ty| {
         let is_known = ty.with_target().all(|ty| ty.is_known());
         // The ends of a `Pair<Node, Node>` can be your own.
@@ -476,17 +420,15 @@ fn is_connection(project: &Project, value: Place) -> bool {
 }
 
 /// The last name of the type in [`type_with_a_made_up_builder`].
-fn name_with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<String> {
-    let ty = type_with_a_made_up_builder(project, call, callee)?;
-    let tree = &project.file(ty.file).tree;
-    let name = tree.kind(ty.node).name()?;
-    Some(tree.text(name).to_owned())
+fn name_with_a_made_up_builder(project: &Project, call: Place) -> Option<String> {
+    let ty = type_with_a_made_up_builder(project, call)?;
+    project.name_of(ty).map(str::to_owned)
 }
 
 /// The `User` if this calls `User::builder` or `User::admin_builder` of your own `User`, and a
 /// macro for builders made it. Then it also made the methods of the builder.
-fn type_with_a_made_up_builder(project: &Project, call: Place, callee: Place) -> Option<Place> {
-    let mut names = project.file(callee.file).names.globals(callee.node).iter();
+fn type_with_a_made_up_builder(project: &Project, call: Place) -> Option<Place> {
+    let mut names = names_of_function(project, call).iter();
     names.find_map(|name| {
         let (ty, function) = name.rsplit_once("::")?;
         let is_it = (function == "builder" || function.ends_with("_builder"))
@@ -531,19 +473,11 @@ fn built_by(project: &Project, ty: Place) -> Vec<NodeId> {
 fn is_a_setter(project: &Project, ty: Place, method: &str) -> bool {
     let tree = &project.file(ty.file).tree;
     let functions = built_by(project, ty);
-    let inputs = functions.iter().flat_map(|&id| match tree.kind(id) {
-        Kind::Function { params, .. } => &params[..],
-        _ => &[],
-    });
-    let inputs = inputs.filter_map(|&id| match *tree.kind(id) {
-        Kind::Param { pattern, .. } => Some(tree.text(tree.node(pattern).span)),
-        _ => None,
-    });
-    let parts = match tree.kind(ty.node) {
-        Kind::TypeDef { parts, .. } => &parts[..],
-        _ => &[],
-    };
-    let fields = parts.iter().filter_map(|&id| tree.kind(id).name());
+    let inputs = functions.iter().flat_map(|&id| tree.inputs(id));
+    let inputs = inputs.filter_map(|&id| Some(tree.input(id)?.pattern));
+    let inputs = inputs.map(|pattern| tree.text(tree.node(pattern).span));
+    let parts = tree.parts(ty.node).unwrap_or_default().iter();
+    let fields = parts.filter_map(|&id| tree.kind(id).name());
     let mut all = fields.map(|name| tree.text(name)).chain(inputs);
     // `maybe_name(None)` sets the `name` too.
     let set = method.strip_prefix("maybe_").unwrap_or(method);
@@ -554,46 +488,36 @@ fn is_a_setter(project: &Project, ty: Place, method: &str) -> bool {
 /// `service.call(request)`. The answer is not what the visitor sent.
 pub fn sends_a_request(project: &Project, call: Place) -> bool {
     let file = project.file(call.file);
-    let Kind::MethodCall { args, types, .. } = file.tree.kind(call.node) else {
-        return false;
-    };
-    let ([arg], []) = (&args[..], &types[..]) else {
+    let Some(CallCode {
+        receiver: Some(_),
+        args: &[arg],
+        types: [],
+        ..
+    }) = file.tree.call(call.node)
+    else {
         return false;
     };
     // A layer often has a request of any type.
     let is_tower = file.tree.source().contains("tower");
-    let mut node = *arg;
+    let mut node = arg;
     for _ in 0..MAX_STEPS {
+        let place = Place { node, ..call };
         // The answer to a `ServiceRequest` of actix still has the request in it.
-        if let Some(ty) = project.type_of(Place { node, ..call }) {
+        if let Some(ty) = project.type_of(place) {
             let is_request = ty.name.rsplit("::").next() == Some("Request");
             return is_request || is_tower && !is_text_or_list(&ty.name);
         }
-        node = match file.tree.kind(node) {
-            Kind::OrReturn { value }
-            | Kind::MethodCall {
-                receiver: value, ..
-            } => *value,
-            Kind::Path { .. } => {
-                let variable = file.names.variable(node);
-                let is_only = |one: &VariableId| file.names.otherwise(*one).is_none();
-                let Some(variable) = variable.filter(is_only) else {
-                    break;
-                };
-                let mut around = file.tree.around(file.names.created_at(variable));
-                match around.next().map(|id| file.tree.kind(id)) {
-                    Some(&Kind::Let {
-                        value: Some(value), ..
-                    }) => value,
-                    _ => break,
-                }
-            }
-            Kind::Call { callee, .. } => {
-                let mut names = file.names.globals(*callee).iter();
-                let is_request = names.any(|name| name.rsplit("::").nth(1) == Some("Request"));
-                return is_request || is_tower;
-            }
-            _ => break,
+        let code = file.tree.call(node);
+        node = if let Some((value, Through::OrLeave)) = file.tree.behind(node) {
+            value
+        } else if let Some(receiver) = code.and_then(|code| code.receiver) {
+            receiver
+        } else if let Some((value, false)) = let_of(file, node) {
+            value
+        } else {
+            let mut names = names_of_function(project, place).iter();
+            let is_request = names.any(|name| name.rsplit("::").nth(1) == Some("Request"));
+            return is_request || is_tower;
         };
     }
     is_tower
@@ -645,11 +569,7 @@ fn is_made_elsewhere(project: &Project, callee: Place) -> bool {
 /// Whether this is something like `Json(user)`, which has the methods of your `User`, but its own
 /// way to turn into an answer.
 fn is_a_wrapper(project: &Project, value: Place) -> bool {
-    let file = project.file(value.file);
-    let Kind::Call { callee, .. } = file.tree.kind(value.node) else {
-        return false;
-    };
-    let mut names = file.names.globals(*callee).iter();
+    let mut names = names_of_function(project, value).iter();
     names.any(|name| {
         let last = name.rsplit("::").next().unwrap_or(name);
         !project.is_own(name) && library::holds_others(project.libraries(), last)
@@ -681,22 +601,24 @@ fn is_ours(project: &Project, value: Place) -> bool {
         let last = name.rsplit("::").next().unwrap_or(name);
         project.is_own(name) && last.starts_with(char::is_uppercase)
     };
-    match file.tree.kind(value.node) {
-        Kind::Borrow { value: node, .. } => is_ours(
-            project,
-            Place {
-                node: *node,
-                ..value
-            },
-        ),
-        // `Store::open()`
-        Kind::Call { callee, .. } => {
-            let mut names = file.names.globals(*callee).iter();
-            names.any(|name| {
-                name.rsplit_once("::")
-                    .is_some_and(|(ty, _)| is_own_type(ty))
-            })
-        }
-        _ => false,
+    if let Some((node, Through::Ref { .. })) = file.tree.behind(value.node) {
+        return is_ours(project, Place { node, ..value });
     }
+    // `Store::open()`
+    let mut names = names_of_function(project, value).iter();
+    names.any(|name| {
+        name.rsplit_once("::")
+            .is_some_and(|(ty, _)| is_own_type(ty))
+    })
+}
+
+/// The full names of the function that some code calls. Empty for a method and for other code.
+fn names_of_function(project: &Project, call: Place) -> &[String] {
+    let file = project.file(call.file);
+    let is_one = file
+        .tree
+        .call(call.node)
+        .is_some_and(|call| call.is_function());
+    let names = file.names.globals(file.tree.name_node(call.node));
+    if is_one { names } else { &[] }
 }
