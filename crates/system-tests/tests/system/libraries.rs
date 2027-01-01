@@ -305,6 +305,27 @@ fn an_entry_that_does_nothing_is_a_problem() {
     assert_eq!(problems, expected);
 }
 
+/// The project has these calls, but what the file says about them changes nothing.
+#[test]
+fn what_an_entry_says_for_nothing_is_a_problem() {
+    let test = case("nothing").rules("sql-injection").libraries("nothing");
+    let mut problems = test.scan().problems();
+    problems.sort();
+    let expected = [
+        ". the library file nothing gives types that neither the code nor a library file knows. Is \
+         it a typo? billing::connect gives billing::Poll",
+        ". the library file nothing has a `returns` for your own code, where it does not count. \
+         zeroday reads the type there. crate::open",
+        ". the library file nothing makes something safe for what no call in a library file does, \
+         so this does nothing. Is it a typo? billing::quote has safe_for(run-sqll)",
+        ". the library file nothing says that the client itself is dangerous. Argument 0 is the \
+         value before the dot, and the first one in the brackets is 1. billing::Pool::execute",
+        ". the library file nothing takes away dangers that zeroday does not see there, so this \
+         does nothing. billing::parse has does_not(run-sql)",
+    ];
+    assert_eq!(problems, expected);
+}
+
 /// In a workspace, each package has its own `crate::text::count`.
 #[test]
 fn two_packages_can_have_one_name() {

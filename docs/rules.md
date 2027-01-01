@@ -419,7 +419,7 @@ fn main() -> std::process::ExitCode {
 - **`safe_for` only works if zeroday knows what every sink of the rule does.** It knows that for the calls in our library files and in yours. So if your rule has the sink `call("crate::db::run_raw").arg(0)`, add `.call("crate::db::run_raw", does(RUN_SQL, 0))`. It does not work for a sink that is a macro or has no `arg`, or for one with `method` or `any_of`. Of our rules, it works for `sql-injection`, `path-traversal`, `command-injection` and `request-forgery`.
 - **A list that several functions share** only keeps what `adds` puts into it inside the function with that call. In `fn fill(list: &billing::List, text: &str) { list.put(text); }`, the caller does not see the text. Describe `crate::fill` with `adds(1).to(0)` too.
 
-**A mistake here can hide bugs in all rules.** The manifest lists everything that can, and `scan --strict` ignores it. `problems` lists names that nothing in the project has, calls that are never sure, and numbers of arguments that no call has.
+**A mistake here can hide bugs in all rules.** The manifest lists everything that can, and `scan --strict` ignores it. `problems` lists what does nothing, such as names that nothing in the project has, calls that are never sure, numbers of arguments that no call has, or a typo in a concept or a type.
 
 Test a file together with a rule, with `zeroday::check(RequestForgery).library(billing()).file("src/lib.rs", code).finds(1)`.
 

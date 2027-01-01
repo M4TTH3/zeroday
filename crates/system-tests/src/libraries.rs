@@ -76,5 +76,17 @@ pub fn all() -> Vec<Library> {
             .call("billing::sql", does(RUN_SQL, 0))
             .method("billing::Client::get", sends_to(1))
             .method("billing::Client::quote", safe_for(RUN_SQL)),
+        // Each is for a call that the code has, and says something for nothing.
+        Library::rust("nothing")
+            .method("billing::Pool::execute", does(RUN_SQL, 0))
+            .method("billing::Query::execute", does(RUN_SQL, 0))
+            .call("billing::parse", does_not(RUN_SQL))
+            .call("billing::quote", safe_for(Concept::new("run-sqll")))
+            .call("billing::connect", returns("billing::Poll"))
+            .call(
+                "billing::find",
+                returns("Result<billing::Query, billing::Error>"),
+            )
+            .call("crate::open", returns("billing::Pool")),
     ]
 }

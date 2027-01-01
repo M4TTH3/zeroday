@@ -115,6 +115,29 @@ pub fn mistakes(project: &Project) -> Vec<Problem> {
                 "describes macros without the `!` at the end, so they do not count.",
                 name.to_owned(),
             ),
+            Wrong::ClientItself => (
+                "says that the client itself is dangerous. Argument 0 is the value before the dot, and \
+                 the first one in the brackets is 1.",
+                name.to_owned(),
+            ),
+            Wrong::NotDone(concept) => (
+                "takes away dangers that zeroday does not see there, so this does nothing.",
+                format!("{name} has does_not({})", concept.name()),
+            ),
+            Wrong::NobodyDoes(concept) => (
+                "makes something safe for what no call in a library file does, so this does \
+                 nothing. Is it a typo?",
+                format!("{name} has safe_for({})", concept.name()),
+            ),
+            Wrong::UnknownType(ty) => (
+                "gives types that neither the code nor a library file knows. Is it a typo?",
+                format!("{name} gives {ty}"),
+            ),
+            Wrong::OwnType => (
+                "has a `returns` for your own code, where it does not count. zeroday reads the type \
+                 there.",
+                name.to_owned(),
+            ),
             Wrong::SaidTwice(other) => (
                 "says two things about one call that has two names. Only what both say can hide \
                  something.",

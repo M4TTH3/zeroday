@@ -499,6 +499,11 @@ pub fn is_other_client(libraries: &Libraries, name: &str) -> bool {
 /// How the name of a client ends.
 const CLIENTS: [&str; 4] = ["Client", "Conn", "Connection", "Pool"];
 
+/// Whether the name of a type ends like that of a client.
+pub fn sounds_like_a_client(ty: &str) -> bool {
+    CLIENTS.iter().any(|end| ty.ends_with(end))
+}
+
 /// Functions and methods that give a statement and not a connection.
 pub fn makes_a_statement(name: &str) -> bool {
     let mut starts = ["bind", "from_s", "prep", "query", "raw_sql", "sql"].iter();
@@ -670,7 +675,7 @@ pub fn does_a_job(libraries: &Libraries, ty: &Type) -> bool {
 
 /// The same for the full name of a type.
 pub fn is_of_a_job(libraries: &Libraries, ty: &str) -> bool {
-    let has_the_name = CLIENTS.iter().any(|end| ty.ends_with(end))
+    let has_the_name = sounds_like_a_client(ty)
         || libraries.type_is(ty, TypeFact::Client)
         || is_a_connection(libraries, ty);
     // Some servers call a request a `Conn`.

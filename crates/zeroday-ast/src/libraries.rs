@@ -57,6 +57,13 @@ enum Language {
 }
 
 impl Described {
+    /// The full names of the types that come out of it, without those that Rust always knows. The
+    /// error in a `Result` is not in there, because most code never names it.
+    #[doc(hidden)]
+    pub fn types_that_matter(&self) -> Vec<String> {
+        results::types_in(&self.entry())
+    }
+
     fn entry(&self) -> Entry {
         let (owner, name) = self.name.rsplit_once("::").unwrap_or(("", self.name));
         Entry {

@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    CallCode, Effect, File, FileId, Kind, NodeId, Passes, Place, Project, is_common,
+    CallCode, Concept, Effect, File, FileId, Kind, NodeId, Passes, Place, Project, is_common,
 };
 
 use crate::build::Setting;
 use crate::fields::Fields;
+use crate::for_nothing::ForNothing;
 use crate::graph::{Action, Graph, Value};
 use crate::origins::Origins;
 use crate::picked;
@@ -48,8 +49,28 @@ pub enum Wrong {
     OnlyMethod,
     /// It is a macro, and there is no `!` at the end of its name.
     OnlyMacro,
+    /// It says that the client itself is dangerous, as with a 0 for the 1 in `client.fetch(url)`.
+    ClientItself,
+    /// It takes away a danger that zeroday does not see there.
+    NotDone(Concept),
+    /// It makes something safe for this, and no call in any library file does it.
+    NobodyDoes(Concept),
+    /// It gives this type, which neither the code nor a library file knows.
+    UnknownType(String),
+    /// It says the type of something in the project, and zeroday reads that in the code.
+    OwnType,
     /// This other entry says something else about the same call.
     SaidTwice(&'static str),
+}
+
+impl Wrong {
+    /// Whether the name already is wrong, so nobody knows if the rest is right.
+    fn is_about_the_name(&self) -> bool {
+        matches!(
+            self,
+            Wrong::NoCall | Wrong::SeveralPackages | Wrong::OnlyMacro
+        )
+    }
 }
 
 /// Looks for mistakes in all library files of the user.
@@ -68,21 +89,34 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
     if entries.is_empty() && types.is_empty() {
         return Vec::new();
     }
+    let calls = || files.iter().flat_map(|file| file.described());
+    let given = calls().flat_map(|call| call.types_that_matter());
     let look = Look {
         project,
         fields: Fields::of(project),
         by_name: by_name(project, &entries),
         entries: &entries,
-        types: types.iter().map(|&(_, ty)| ty).collect(),
+        types: types
+            .iter()
+            .map(|&(_, ty)| ty.to_owned())
+            .chain(given)
+            .collect(),
     };
     let all: Vec<_> = project.files().collect();
     let found = all.par_iter().map(|&(id, file)| look.in_file(id, file));
     let found = found.reduce(Found::default, Found::and);
-    let calls = entries.iter().enumerate().flat_map(|(number, entry)| {
+    let for_nothing = ForNothing::of(project);
+    let calls = entries.iter().zip(calls()).enumerate();
+    let calls = calls.flat_map(|(number, (entry, call))| {
         let nothing = Uses::default();
         let uses = found.uses.get(&number).unwrap_or(&nothing);
-        let what = entry.mistakes(project, uses).into_iter();
-        what.map(|what| (entry.file, entry.described.name, what))
+        let mut what = entry.mistakes(project, uses);
+        if !what.iter().any(Wrong::is_about_the_name) {
+            let has_arguments = uses.most_args > Some(1);
+            what.extend(for_nothing.in_entry(call, has_arguments, &found.types));
+        }
+        what.into_iter()
+            .map(|what| (entry.file, entry.described.name, what))
     });
     let twice = found.twice.iter().map(|&(one, other)| {
         let (one, other) = (&entries[one], &entries[other]);
@@ -91,7 +125,7 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
     });
     let unknown = types
         .iter()
-        .filter(|(_, ty)| !found.types.contains(ty) && project.exactly_named(ty).is_empty());
+        .filter(|&&(_, ty)| !found.types.contains(ty) && project.exactly_named(ty).is_empty());
     let unknown = unknown.map(|&(file, ty)| {
         let what = match project.is_in_several_packages(ty) {
             true => Wrong::SeveralPackages,
@@ -152,8 +186,8 @@ struct Found {
     uses: HashMap<usize, Uses>,
     /// Two entries that say something else about one call.
     twice: BTreeSet<(usize, usize)>,
-    /// The harmless types that the code has.
-    types: HashSet<&'static str>,
+    /// The types that the code has, of those that the user names.
+    types: HashSet<String>,
 }
 
 impl Found {
@@ -256,8 +290,8 @@ struct Look<'a> {
     entries: &'a [Entry],
     /// Which of them can have each last name.
     by_name: HashMap<String, Vec<usize>>,
-    /// The harmless types of the user.
-    types: Vec<&'static str>,
+    /// All types that the user names.
+    types: Vec<String>,
 }
 
 /// A call that an entry can be about, by its number.
@@ -307,11 +341,11 @@ impl Look<'_> {
     fn add_types(&self, file: &File, node: NodeId, found: &mut Found) {
         let names = file.names.with_written(node);
         for name in names.filter(|_| !self.types.is_empty()) {
-            let is_it = |ty: &&&str| {
-                let rest = name.strip_prefix(**ty);
+            let is_it = |ty: &&String| {
+                let rest = name.strip_prefix(ty.as_str());
                 rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
             };
-            found.types.extend(self.types.iter().filter(is_it));
+            found.types.extend(self.types.iter().filter(is_it).cloned());
         }
     }
 

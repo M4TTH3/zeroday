@@ -82,6 +82,19 @@ impl Types {
         }
     }
 
+    /// Whether we know something about this type.
+    fn has(&self, name: &str) -> bool {
+        let last = last_of(name);
+        let patterns = [last, ".."].into_iter();
+        let mut patterns = patterns
+            .filter_map(|last| self.by_pattern.get(last))
+            .flatten();
+        self.by_last.contains_key(last)
+            || self.by_full.contains_key(name)
+            || patterns.any(|(pattern, _)| pattern.fits(name))
+            || self.by_end.iter().any(|&(end, _)| last.ends_with(end))
+    }
+
     fn is(&self, name: &str, fact: TypeFact) -> bool {
         let has = |facts: Option<&Vec<TypeFact>>| facts.is_some_and(|all| all.contains(&fact));
         let last = last_of(name);
@@ -154,6 +167,14 @@ impl Index {
         all.databases.sort_unstable();
         all.databases.dedup();
         all
+    }
+
+    /// Whether something in here is about this type, by its full name.
+    pub(super) fn has_type(&self, name: &str) -> bool {
+        let mut patterns = self.calls_in.values().flatten();
+        self.calls.contains_key(name)
+            || self.types.has(name)
+            || patterns.any(|(pattern, _)| pattern.fits(name))
     }
 
     /// The place for what an entry says.

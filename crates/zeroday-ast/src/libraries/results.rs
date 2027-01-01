@@ -106,6 +106,14 @@ impl Results {
         });
     }
 
+    /// Whether some call gives this type, or something that has it inside.
+    fn gives(&self, name: &str) -> bool {
+        let all = self.by_name.values().chain(self.by_owner.values());
+        let mut results = all.flatten().map(|known| &known.signature.result);
+        self.aliases.contains_key(name)
+            || results.any(|ty| ty.with_parts().any(|ty| ty.name == name))
+    }
+
     pub fn add_names(&mut self, library: &Library) {
         for &(name, text) in &library.aliases {
             match reader::read(text, module_around(name)) {
@@ -155,7 +163,35 @@ fn first_of<'s>(
     signature.result(owner, &names)
 }
 
+/// See [`Described::types_that_matter`](super::Described).
+pub(super) fn types_in(entry: &Entry) -> Vec<String> {
+    let module = module_around(entry.owner.unwrap_or(".."));
+    let signature = entry.effect.returns.map(|text| reader::read(text, module));
+    let Some(Ok(Signature { result, .. })) = signature else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    let mut todo = vec![&result];
+    while let Some(ty) = todo.pop() {
+        let (package, _) = ty.name.split_once("::").unwrap_or(("std", ""));
+        if !matches!(package, "alloc" | "core" | "std") {
+            all.push(ty.name.clone());
+        }
+        let parts = match ty.name.as_str() {
+            "Result" => ty.args.get(..1).unwrap_or_default(),
+            _ => &ty.args[..],
+        };
+        todo.extend(parts.iter().rev());
+    }
+    all
+}
+
 impl Libraries {
+    /// Whether one of our own files says something about this type, by its full name.
+    pub fn knows_type(&self, name: &str) -> bool {
+        self.rust.has_type(name) || self.rust.results.gives(name)
+    }
+
     /// What is wrong with the types in library files. Entries with a mistake do nothing.
     pub fn problems(&self) -> &[String] {
         self.rust.results.problems()
@@ -229,6 +265,7 @@ impl Libraries {
 mod tests {
     use super::super::{Facts, makes, returns};
     use super::*;
+    use crate::facts::TypeFact;
 
     /// A type as somebody would write it, such as `&Vec<u8>`.
     fn shown(ty: &Type) -> String {
@@ -406,6 +443,44 @@ mod tests {
                 "`bank::get` cannot give `(u8) -> u8`, because an entry before it always answers",
             ]
         );
+    }
+
+    #[test]
+    fn a_library_knows_its_types() {
+        let file = Library::rust("bank")
+            .method("bank::Account::get", returns("Option<bank::Page>"))
+            .methods(&["bank::..::Vault"], &["open"], returns("u8"))
+            .types(&["Coin", "*Map", "bank::Key"], TypeFact::NoText);
+        let all = Libraries::new([file]);
+        for name in [
+            "bank::Account",
+            "bank::Page",
+            "bank::a::Vault",
+            "bank::Coin",
+            "bank::FastMap",
+            "bank::Key",
+        ] {
+            assert!(all.knows_type(name), "{name}");
+        }
+        for name in ["bank::Acount", "bank::Vault2", "other::Key", "bank::get"] {
+            assert!(!all.knows_type(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_types_that_can_be_wrong_matter() {
+        for (text, expected) in [
+            ("u8", &[][..]),
+            ("Option<std::fs::File>", &[]),
+            ("bank::Page<bank::Row>", &["bank::Page", "bank::Row"]),
+            ("self::Page", &["bank::Page"]),
+            ("Result<bank::Page, bank::Error>", &["bank::Page"]),
+            ("<T> -> bank::Page<T>", &["bank::Page"]),
+            ("Self", &[]),
+        ] {
+            let file = Library::rust("bank").method("bank::Account::get", returns(text));
+            assert_eq!(file.described()[0].types_that_matter(), expected, "{text}");
+        }
     }
 
     #[test]

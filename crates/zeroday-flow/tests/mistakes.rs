@@ -4,11 +4,12 @@ mod support;
 
 use support::described;
 use zeroday_ast::{
-    Library, Package, RUN_SQL, adds, does, empties, passes_nothing_on, passes_on, safe_for,
-    sends_to,
+    Concept, Library, Package, RUN_SQL, SEND_REQUEST, adds, does, does_not, empties,
+    passes_nothing_on, passes_on, returns, safe_for, sends_to,
 };
 use zeroday_flow::Wrong::{
-    NeverSure, NoArgument, NoCall, NoType, OnlyFunction, OnlyMethod, SaidTwice, SeveralPackages,
+    ClientItself, NeverSure, NoArgument, NoCall, NoType, NobodyDoes, NotDone, OnlyFunction,
+    OnlyMacro, OnlyMethod, OwnType, SaidTwice, SeveralPackages, UnknownType,
 };
 use zeroday_flow::{Wrong, mistakes};
 
@@ -193,6 +194,104 @@ fn a_method_is_not_a_function() {
         c.send(1); billing::Client::send(&c, 1);
     }";
     assert_eq!(found(code, library()), [("billing::quote", NoCall)]);
+}
+
+#[test]
+fn a_macro_needs_its_mark() {
+    let code = "fn a() { billing::log!(1); billing::quote!(1); billing::quote(1); }";
+    for (name, expected) in [
+        ("billing::log", vec![("billing::log", OnlyMacro)]),
+        ("billing::log!", vec![]),
+        ("billing::quote", vec![]),
+    ] {
+        let library = billing().call(name, sends_to(0));
+        assert_eq!(found(code, library), expected, "{name}");
+    }
+}
+
+/// The 0 is easy to get wrong, because it is the first argument of a function.
+#[test]
+fn a_client_is_no_danger_itself() {
+    let run = |name| billing().method(name, does(RUN_SQL, 0));
+    for (code, name, expected) in [
+        ("c.run(1);", "billing::Client::run", vec![ClientItself]),
+        // Nothing else can be meant here.
+        ("c.run();", "billing::Client::run", vec![]),
+        // As in `query.execute(&pool)`.
+        ("q.run(1);", "billing::Query::run", vec![]),
+    ] {
+        let code = format!("fn a(c: billing::Client, q: billing::Query) {{ {code} }}");
+        let expected: Vec<_> = expected.into_iter().map(|what| (name, what)).collect();
+        assert_eq!(found(&code, run(name)), expected, "{code}");
+    }
+}
+
+#[test]
+fn a_concept_that_nobody_knows_is_listed() {
+    const SPEND_MONEY: Concept = Concept::new("spend-money");
+
+    let code = "fn a() { billing::quote(1); billing::pay(1); ureq::get(1); }";
+    let quote = |effect| billing().call("billing::quote", effect);
+    for (library, expected) in [
+        (quote(safe_for(RUN_SQL)), vec![]),
+        (
+            quote(safe_for(SPEND_MONEY)),
+            vec![("billing::quote", NobodyDoes(SPEND_MONEY))],
+        ),
+        (
+            quote(safe_for(SPEND_MONEY)).call("billing::pay", does(SPEND_MONEY, 0)),
+            vec![],
+        ),
+        (
+            quote(does_not(RUN_SQL)),
+            vec![("billing::quote", NotDone(RUN_SQL))],
+        ),
+        (billing().call("ureq::get", does_not(SEND_REQUEST)), vec![]),
+        (
+            billing().call("ureq::get", does_not(RUN_SQL)),
+            vec![("ureq::get", NotDone(RUN_SQL))],
+        ),
+    ] {
+        assert_eq!(found(code, library), expected);
+    }
+}
+
+#[test]
+fn a_type_that_nobody_knows_is_listed() {
+    let code = "
+        struct Key;
+        fn own() -> Key { Key }
+        fn a(page: billing::Page) { billing::load(1); own(); }
+    ";
+    let load = |ty| billing().call("billing::load", returns(ty));
+    let unknown = |ty: &str| vec![("billing::load", UnknownType(ty.to_owned()))];
+    for (library, expected) in [
+        (load("billing::Pge"), unknown("billing::Pge")),
+        (load("Vec<(u8, billing::Pge)>"), unknown("billing::Pge")),
+        (load("Result<billing::Pge, _>"), unknown("billing::Pge")),
+        (load("rewqest::Client"), unknown("rewqest::Client")),
+        // The code has these.
+        (load("billing::Page"), vec![]),
+        (load("crate::Key"), vec![]),
+        // Our files have this one.
+        (load("reqwest::Client"), vec![]),
+        // This one is only for other entries.
+        (
+            load("billing::Client").method("billing::Client::fetch", sends_to(1)),
+            vec![("billing::Client::fetch", NoCall)],
+        ),
+        // Rust has these, and hardly any code names its errors.
+        (load("std::sync::Arc<Vec<u8>>"), vec![]),
+        (load("Result<u8, billing::Error>"), vec![]),
+        (load("<T> -> Option<T>"), vec![]),
+        // It reads this in the code.
+        (
+            billing().call("crate::own", returns("crate::Kye")),
+            vec![("crate::own", OwnType)],
+        ),
+    ] {
+        assert_eq!(found(code, library), expected);
+    }
 }
 
 #[test]
