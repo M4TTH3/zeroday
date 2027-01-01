@@ -14,10 +14,9 @@ pub(super) struct Frame<'a> {
     pub leave: BlockId,
     /// Where the next round starts. `None` for a block with a label.
     pub again: Option<BlockId>,
-    /// The variable with its value.
+    /// The variable with its value. Every way out sets it. `None` for a `while` or a `for`, which
+    /// have no value.
     pub result: Option<Var>,
-    /// Whether a `break x` can give it one, as in a `loop`.
-    pub can_give: bool,
 }
 
 impl<'a> Cutter<'a> {
@@ -29,7 +28,7 @@ impl<'a> Cutter<'a> {
         node: NodeId,
         label: Option<Span>,
         leave: BlockId,
-        can_give: bool,
+        result: Option<Var>,
     ) -> BlockId {
         let again = self.out.block();
         self.out.goto(node, again);
@@ -38,19 +37,17 @@ impl<'a> Cutter<'a> {
             label: label.map(|label| self.text(label)),
             leave,
             again: Some(again),
-            result: None,
-            can_give,
+            result,
         });
         again
     }
 
-    /// Ends a loop, and goes on after it. Gives the value of a `break x`.
-    fn close(&mut self, node: NodeId, again: BlockId, after: BlockId) -> Option<Var> {
+    /// Ends a loop, and goes on after it.
+    fn close(&mut self, node: NodeId, again: BlockId, after: BlockId) {
         self.out.goto(node, again);
-        let result = self.frames.pop().and_then(|frame| frame.result);
+        self.frames.pop();
         self.out.start(after);
         self.done(node);
-        result
     }
 
     /// `loop { .. }`, which only a `break` ends. Gives the value of a `break x`.
@@ -61,20 +58,21 @@ impl<'a> Cutter<'a> {
         body: NodeId,
     ) -> Option<Var> {
         let after = self.out.block();
-        let again = self.open(node, label, after, true);
+        let result = self.out.var();
+        let again = self.open(node, label, after, Some(result));
         self.value(body);
         if self.sees(Difference::EndlessHasEnd) {
             let (round, end) = (self.out.block(), self.out.block());
             self.out.made(node, StepKind::Mark(Mark::Endless));
             self.out.any_of(node, vec![round, end]);
             self.out.start(end);
-            if let Some(result) = self.frames.last().and_then(|frame| frame.result) {
-                self.set_nothing(node, result);
-            }
+            self.set_nothing(node, result);
             self.out.goto(node, after);
             self.out.start(round);
         }
-        self.close(node, again, after)
+        self.close(node, again, after);
+        // Without a `break`, nobody gets here, and nobody sets the value.
+        self.out.is_reached().then_some(result)
     }
 
     pub(super) fn while_loop(
@@ -85,7 +83,7 @@ impl<'a> Cutter<'a> {
         body: NodeId,
     ) {
         let after = self.out.block();
-        let again = self.open(node, label, after, false);
+        let again = self.open(node, label, after, None);
         self.test(condition, after);
         self.value(body);
         self.close(node, again, after);
@@ -96,7 +94,7 @@ impl<'a> Cutter<'a> {
         let [pattern, over, body] = parts;
         let over = self.something(over);
         let after = self.out.block();
-        let again = self.open(node, label, after, false);
+        let again = self.open(node, label, after, None);
         let item = self.made(node, |to| StepKind::Call {
             to,
             callee: Callee::BuiltIn(BuiltIn::Next),
@@ -117,9 +115,9 @@ impl<'a> Cutter<'a> {
     // Ways out
 
     /// What a `break` or `continue` leaves.
-    fn frame(&mut self, label: Option<Span>) -> Option<&mut Frame<'a>> {
+    fn frame(&self, label: Option<Span>) -> Option<&Frame<'a>> {
         let label = label.map(|label| self.text(label));
-        let mut frames = self.frames.iter_mut().rev();
+        let mut frames = self.frames.iter().rev();
         frames.find(|frame| match label {
             Some(label) => frame.label == Some(label),
             None => frame.again.is_some(),
@@ -129,11 +127,8 @@ impl<'a> Cutter<'a> {
     /// `break`, also with a value. In a rule of a macro, the loop can be around the call of it.
     pub(super) fn leave_loop(&mut self, node: NodeId, label: Option<Span>, value: Option<NodeId>) {
         let value = value.and_then(|value| self.value(value));
-        let new = value.map(|_| self.out.var());
-        let frame = self.frame(label).map(|frame| {
-            frame.result = frame.result.or(new);
-            (frame.leave, frame.result)
-        });
+        let frame = self.frame(label);
+        let frame = frame.map(|frame| (frame.leave, frame.result));
         match (frame.and_then(|(_, result)| result), value) {
             (Some(to), Some(from)) => {
                 let from = from.into();
@@ -275,36 +270,26 @@ impl<'a> Cutter<'a> {
             _ => gives.into_iter().map(|how| (how, Some(given))).collect(),
         };
         let ends: Vec<BlockId> = exits.iter().map(|_| self.out.block()).collect();
-        let broken: Vec<BlockId> = self.frames.iter().map(|_| self.out.block()).collect();
+        let frames = self.frames.iter();
+        let broken: Vec<_> = frames
+            .map(|frame| (frame.leave, frame.result, self.out.block()))
+            .collect();
         let after = self.out.block();
-        let ways = ends.iter().chain(&broken).chain([&after]);
-        self.out.any_of(node, ways.copied().collect());
+        let ways = ends.iter().chain(broken.iter().map(|(.., block)| block));
+        self.out
+            .any_of(node, ways.chain([&after]).copied().collect());
         for ((how, given), block) in exits.into_iter().zip(ends) {
             self.out.start(block);
             self.leave_in_macro(node, how, given);
         }
-        for (number, block) in broken.into_iter().enumerate() {
+        for (leave, result, block) in broken {
             self.out.start(block);
-            self.leave_without_value(node, number);
+            if let Some(result) = result {
+                self.set_nothing(node, result);
+            }
+            self.out.goto(node, leave);
         }
         self.out.start(after);
-    }
-
-    /// Leaves one of the `frames` in the middle of a macro.
-    fn leave_without_value(&mut self, node: NodeId, frame: usize) {
-        let Frame {
-            leave,
-            result,
-            can_give,
-            ..
-        } = self.frames[frame];
-        // A `break x` after this one sets the same variable.
-        let result = result.or_else(|| can_give.then(|| self.out.var()));
-        self.frames[frame].result = result;
-        if let Some(result) = result {
-            self.set_nothing(node, result);
-        }
-        self.out.goto(node, leave);
     }
 
     /// Leaves the function in the middle of a macro. `given` has the inputs of the macro, if it gives
@@ -326,13 +311,14 @@ impl<'a> Cutter<'a> {
     /// One of the project's own macros can leave the function, or the loop around it. `given` is the
     /// value of the macro.
     fn leave_macro(&mut self, node: NodeId, leaving: &Leaving, given: Var) {
-        let frame = self.frames.iter().rposition(|frame| frame.again.is_some());
+        let frame = self.frame(None);
+        let frame = frame.map(|frame| (frame.leave, frame.again, frame.result));
         let mut ways = Vec::new();
         let exits = leaving.exits.iter().map(|_| self.out.block());
         ways.extend(exits);
         let broken = (leaving.has_break && frame.is_some()).then(|| self.out.block());
         ways.extend(broken);
-        let again = frame.and_then(|frame| self.frames[frame].again);
+        let again = frame.and_then(|(_, again, _)| again);
         ways.extend(again.filter(|_| leaving.has_continue));
         let after = self.out.block();
         ways.extend(leaving.goes_on.then_some(after));
@@ -346,9 +332,12 @@ impl<'a> Cutter<'a> {
             let given = leaving.gives.contains(&how).then_some(given);
             self.leave_in_macro(node, how, given);
         }
-        if let (Some(block), Some(frame)) = (broken, frame) {
+        if let (Some(block), Some((leave, _, result))) = (broken, frame) {
             self.out.start(block);
-            self.leave_without_value(node, frame);
+            if let Some(result) = result {
+                self.set_nothing(node, result);
+            }
+            self.out.goto(node, leave);
         }
         self.out.start(after);
     }

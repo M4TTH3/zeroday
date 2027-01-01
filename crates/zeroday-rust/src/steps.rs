@@ -617,8 +617,7 @@ impl<'a> Cutter<'a> {
                 label: Some(self.text(label)),
                 leave: after,
                 again: None,
-                result: value.map(|_| self.out.var()),
-                can_give: false,
+                result: Some(self.out.var()),
             });
             after
         });

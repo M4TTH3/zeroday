@@ -437,11 +437,11 @@ b7:
 }"#,
         r#"
 b0:  goto b1
-b1:  _0 = call ask()
-     branch _0 is true: b2, else b3
+b1:  _1 = call ask()
+     branch _1 is true: b2, else b3
 b2:  mark ask() is true
-     _1 = const 1
-     _2 = copy _1
+     _2 = const 1
+     _0 = copy _2
      goto b6
 b3:  mark ask() is false
      goto b5
@@ -451,7 +451,7 @@ b5:
      goto b1
 b6:
      mark last value 'outer: loop { while ask() { b..
-     end _2
+     end _0
 "#,
     );
     check(
@@ -476,8 +476,8 @@ b2:  mark a == 1 is false
 b3:
      goto b4
 b4:
-     _7 = const 3
-     _1 = copy _7
+     _6 = const 3
+     _1 = copy _6
      goto b5
 b5:
      mark last value 'done: { if a == 1 { break 'do..
@@ -925,7 +925,7 @@ fn small_code_has_the_right_steps() {
         (
             "macro_rules! stop { () => { break } }
             fn f(a: bool) { let b = loop { if a { break 1; } stop!(); }; }",
-            "_4 = call stop!()\n     goto b7\nb7:  _3 = const ()\n",
+            "_4 = call stop!()\n     goto b7\nb7:  _1 = const ()\n",
         ),
     ] {
         let steps = steps(code, Reader::Order);
@@ -1310,35 +1310,35 @@ fn f() { loop { stop!(a()); b(); } }"#,
         r#"
 b0:  goto b1
 b1:  branch b3 or b2
-b2:  _0 = call a()
+b2:  _1 = call a()
      goto b4
-b3:  _0 = const ()
+b3:  _1 = const ()
      goto b4
-b4:  _1 = call stop!(_0)
+b4:  _2 = call stop!(_1)
      goto b5
-b5:  end return _1
-b6:  _2 = call b()
+b5:  end return _2
+b6:  _3 = call b()
      goto b1
 b7:
      end
 "#,
         r#"
 b0:  goto b1
-b1:  _0 = call a()
-     _1 = call stop!(_0)
+b1:  _1 = call a()
+     _2 = call stop!(_1)
      branch b2 or b3 or b4
-b2:  end return _1
-b3:  _2 = const ()
+b2:  end return _2
+b3:  _0 = const ()
      goto b7
 b4:  _3 = call b()
      mark endless
      branch b6 or b5
-b5:  _2 = const ()
+b5:  _0 = const ()
      goto b7
 b6:  goto b1
 b7:
      mark last value loop { stop!(a()); b(); }
-     end _2
+     end _0
 "#,
     );
 }
@@ -1616,21 +1616,21 @@ fn f(a: bool) {
 b0:  a = input 0
      goto b1
 b1:  branch b3 or b2
-b2:  _1 = ref a
+b2:  _2 = ref a
      goto b4
-b3:  _1 = const ()
+b3:  _2 = const ()
      goto b4
-b4:  _2 = call stop!(_1)
+b4:  _3 = call stop!(_2)
      branch b5 or b6
-b5:  _3 = unknown []
-     end return _3
-b6:  _4 = const ()
+b5:  _4 = unknown []
+     end return _4
+b6:  _1 = const ()
      goto b8
 b7:
      goto b1
 b8:
      mark last value loop { stop!(a); }
-     end _4
+     end _1
 "#,
     );
 }
@@ -1676,18 +1676,26 @@ fn a_macro_gives_back_what_it_got() {
     }
 }
 
-/// The `break 1` after it gives the loop a value, so the macro has to give it one too.
+/// Each way out of a loop sets its value, also the one in a macro, and one without a value.
 #[test]
-fn a_macro_leaves_a_loop_without_a_value() {
-    let code = "
-macro_rules! stop { ($x:expr) => { if $x { break; } } }
-fn f(a: bool) { let b = loop { stop!(a); if a { break 1; } }; }";
-    for (reader, nothing) in [
-        (Reader::Order, "_3 = const ()\n     goto b11\n"),
-        (Reader::Data, "_4 = const ()\n     goto b11\n"),
+fn every_way_out_gives_a_loop_its_value() {
+    for body in [
+        "stop!(a); if a { break 1; }",
+        "if a { break 1; } stop!(a);",
+        "stop!(a); if a { break; }",
+        "if a { break; } stop!(a);",
     ] {
-        let steps = steps(code, reader);
-        assert!(steps.contains(nothing), "{steps}");
+        let code = format!(
+            "macro_rules! stop {{ ($x:expr) => {{ if $x {{ break; }} }} }}
+            fn f(a: bool) {{ let b = loop {{ {body} }}; }}"
+        );
+        for (reader, ways) in [(Reader::Order, 2), (Reader::Data, 3)] {
+            // `steps` also looks for mistakes, such as a way where nobody sets `_1`.
+            let steps = steps(&code, reader);
+            assert!(steps.contains("b = copy _1\n"), "{steps}");
+            let sets = steps.matches(" _1 = ").count();
+            assert_eq!(sets, ways, "{body}\n{steps}");
+        }
     }
 }
 
