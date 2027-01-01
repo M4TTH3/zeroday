@@ -1109,6 +1109,26 @@ b6:  _2 = call d()
     );
 }
 
+/// Brackets can be around one pattern, a tuple or a list.
+#[test]
+fn brackets_do_not_always_take_a_value_apart() {
+    for (code, expected) in [
+        (
+            "match a { (E::A(b, c) | E::B(b, c)) => 1, _ => 2 };",
+            "b = copy _1.E::A.0\n     c = copy _1.E::A.1\n",
+        ),
+        ("let ((b, c)) = a;", "b = copy _1.0\n     c = copy _1.1\n"),
+        ("let (b,) = a;", "b = copy _1.0\n"),
+        // The rest is a list too, and not one of the items.
+        ("let [b, c @ ..] = a;", "b = copy _1[?]\n     c = copy _1\n"),
+        ("a[1..].b();", "_4 = ref _1\n     _5 = call .b(_4)\n"),
+        ("a[1].b();", "_3 = ref _1[_2]\n     _4 = call .b(_3)\n"),
+    ] {
+        let steps = steps(&format!("fn f(a: A) {{ {code} }}"), Reader::Order);
+        assert!(steps.contains(expected), "{code}\n{steps}");
+    }
+}
+
 /// On the left of a `=`, they look like calls and new values to the parser.
 #[test]
 fn a_pattern_can_be_on_the_left() {

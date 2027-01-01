@@ -96,12 +96,11 @@ impl Cutter<'_> {
         parts: &[NodeId],
         from: &Spot,
     ) {
-        let text = self.text_of(pattern);
+        let list = from;
         let (from, has_one) = match path {
             Some(path) => self.inside(path, from),
-            None if text.starts_with('[') => (from.part(Part::Any), true),
-            // `(a)` is the same as `a`.
-            None => (from.clone(), !text.contains(',')),
+            None if self.text_of(pattern).starts_with('[') => (from.part(Part::Any), true),
+            None => (from.clone(), self.is_in_brackets(pattern, parts)),
         };
         let from = self.short(pattern, from);
         let places = self.places(parts, path.is_some());
@@ -113,11 +112,24 @@ impl Cutter<'_> {
                     self.out.has_value(part, field);
                     (value, field.into())
                 }
+                Kind::Binding {
+                    inner: Some(inner), ..
+                } if self.text_of(inner) == ".." => (part, list.clone()),
                 _ if has_one => (part, from.clone()),
                 _ => (part, from.part(place)),
             };
             self.bind(step, part, &at);
         }
+    }
+
+    /// Whether a pattern is `(a)`, which is the same as `a`. But `(a,)` has one part.
+    fn is_in_brackets(&self, pattern: NodeId, parts: &[NodeId]) -> bool {
+        let end = self.tree.node(pattern).span.end;
+        let after = |&only: &NodeId| Span {
+            start: self.tree.node(only).span.end,
+            end,
+        };
+        matches!(parts, [only] if !self.text(after(only)).contains(','))
     }
 
     /// What is in something with this name, such as the `Circle` of `Circle(size)`. `Ok` and `Some`

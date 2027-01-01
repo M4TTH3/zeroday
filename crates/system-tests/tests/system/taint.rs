@@ -569,3 +569,8 @@ fn a_cfg_takes_a_value_apart() {
 fn a_pattern_on_the_left() {
     check("a_pattern_on_the_left");
 }
+
+#[test]
+fn brackets_in_a_pattern() {
+    check("brackets_in_a_pattern");
+}

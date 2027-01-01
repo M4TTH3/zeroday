@@ -285,8 +285,9 @@ impl<'a> Cutter<'a> {
                 self.reference_to(node, Spot::from(of).part(self.field(*name)))
             }
             Kind::Index { of, index } => {
-                let (of, index) = (self.reference(*of), self.something(*index));
-                self.reference_to(node, Spot::from(of).part(Part::At(index)))
+                let of = self.reference(*of);
+                let item = self.item(of, *index);
+                self.reference_to(node, item)
             }
             Kind::Unary { op, value } if self.text(*op) == "*" => {
                 let value = self.reference(*value);
@@ -319,6 +320,15 @@ impl<'a> Cutter<'a> {
         }
     }
 
+    /// What `list[index]` is. A part such as `list[1..]` is a list too, and not one of the items.
+    fn item(&mut self, list: Var, index: NodeId) -> Spot {
+        let at = self.something(index);
+        match self.tree.kind(index) {
+            Kind::Other { name, .. } if *name == "range" => list.into(),
+            _ => Spot::from(list).part(Part::At(at)),
+        }
+    }
+
     fn steps_of(&mut self, node: NodeId) -> Option<Var> {
         let tree = self.tree;
         Some(match tree.kind(node) {
@@ -341,8 +351,9 @@ impl<'a> Cutter<'a> {
                 self.copy(node, Spot::from(of).part(self.field(*name)))
             }
             Kind::Index { of, index } => {
-                let (of, index) = (self.reference(*of), self.something(*index));
-                self.copy(node, Spot::from(of).part(Part::At(index)))
+                let of = self.reference(*of);
+                let item = self.item(of, *index);
+                self.copy(node, item)
             }
             Kind::Borrow { mutable, value } => {
                 let (is_mutable, of) = (*mutable, self.reference(*value).into());
