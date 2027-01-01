@@ -15,6 +15,7 @@ const FLOW: &str = "crates/zeroday-flow";
 const RUST: &str = "crates/zeroday-rust";
 const SCIP: &str = "crates/zeroday-scip";
 const SDK: &str = "crates/zeroday-sdk";
+const LIBRARIES: &str = "crates/zeroday-libraries";
 
 fn main() -> std::process::ExitCode {
     zeroday::run(plugins![
@@ -33,7 +34,7 @@ fn main() -> std::process::ExitCode {
         )
         // The SDK passes on names from these, so only look for the text. Rules can share code
         // with `super::`.
-        .no_text("(use crate|zeroday_(ast|flow|rust|triage))::")
+        .no_text("(use crate|zeroday_(ast|flow|libraries|rust|triage))::")
         .in_files("crates/zeroday/src/rules"),
         Decision::new(
             "scan-in-order",
@@ -127,6 +128,16 @@ fn main() -> std::process::ExitCode {
         .in_files(FLOW)
         .in_files(RUST)
         .in_files(SCIP)
+        .in_files(SDK)
+        .in_files(LIBRARIES),
+        Decision::new(
+            "engine-knows-no-library",
+            "what a library does belongs in a file of zeroday-libraries. The engine gets those with the project",
+        )
+        .no_use("zeroday_libraries")
+        .in_files(AST)
+        .in_files(FLOW)
+        .in_files(RUST)
         .in_files(SDK),
         Decision::new(
             "one-way-out",
@@ -203,6 +214,7 @@ fn main() -> std::process::ExitCode {
             .max_function_lines(100)
             .in_files(OURS)
             // These have long lists, such as a case for each kind of code.
+            .except_in(LIBRARIES)
             .except_in("crates/zeroday/src/rules/{path,sql}.rs")
             .except_in("crates/zeroday-ast/src/names.rs")
             .except_in("crates/zeroday-flow/src/library.rs")

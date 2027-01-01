@@ -72,7 +72,11 @@ mod tests {
             struct A {{ b: {ty} }}"
         );
         let tree = zeroday_rust::read(code);
-        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let project = Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+            zeroday_libraries::known(),
+        );
         let (file, found) = project.files().next().unwrap();
         let fields = found
             .tree
@@ -105,7 +109,11 @@ mod tests {
         let types = "struct Same; ".repeat(2_000) + "type Same = Same;";
         let fields: String = (0..2_000).map(|n| format!("f{n}: Same, ")).collect();
         let tree = zeroday_rust::read(format!("{types} struct All {{ {fields} }}"));
-        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let project = Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+            zeroday_libraries::known(),
+        );
         let (file, found) = project.files().next().unwrap();
         let start = zeroday_rust::thread_time();
         for node in found.tree.nodes() {

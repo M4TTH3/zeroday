@@ -12,7 +12,11 @@ fn look(
     rule: impl Fn(Vec<Place>) -> Taint,
 ) -> Outcome {
     let tree = zeroday_rust::read(code.to_owned());
-    let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+    let project = Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    );
     let mut places = Vec::new();
     for (file, code) in project.files() {
         let nodes = code.tree.nodes();

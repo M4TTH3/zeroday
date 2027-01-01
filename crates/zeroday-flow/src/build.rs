@@ -2484,7 +2484,7 @@ impl<'a> Builder<'a> {
             let ty = self.project.type_of(self.place(open.args[0]));
             ty.is_some_and(|ty| {
                 let is_own = ty.with_target().any(|ty| self.project.is_own(&ty.name));
-                library::does_a_job(&ty) && !is_own
+                library::does_a_job(self.project.libraries(), &ty) && !is_own
             })
         }
     }
@@ -3713,7 +3713,11 @@ mod tests {
     /// The graph of the first function, with one text for each block.
     fn blocks(code: &str) -> Vec<String> {
         let tree = zeroday_rust::read(code.to_owned());
-        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let project = Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+            zeroday_libraries::known(),
+        );
         let (id, file) = project.files().next().unwrap();
         let is_function = |id: &NodeId| matches!(file.tree.kind(*id), Kind::Function { .. });
         let function = file.tree.nodes().find(is_function).unwrap();

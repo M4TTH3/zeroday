@@ -19,6 +19,7 @@ tempfile.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+zeroday-libraries.workspace = true
 zeroday-rust.workspace = true
 
 [lints]

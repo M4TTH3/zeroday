@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    File, FileId, Guess, Kind, LIST, NodeId, Place, Project, Type, fits_end, macro_name,
+    Concept, Entry, File, FileId, Guess, Kind, LIST, NodeId, Place, Project, READ_FILE, SEND_DATA,
+    Type, WRITE_FILE, fits_end, macro_name,
 };
 
 use crate::clients::Clients;
@@ -17,7 +18,7 @@ use crate::foreign;
 use crate::graph::{self, About, Action, Call, Change, Graph, Needed, StepId, Value, Var};
 use crate::lent::is_lent_to_write;
 use crate::letters::{Filter, Letters};
-use crate::library::{self, Effect, InMap, OfResult, SINKS};
+use crate::library::{self, Effect, InMap, OfResult};
 use crate::origins::{MadeBy, MadeFrom, Origins, Through};
 use crate::outgoing::{self, Outgoing};
 use crate::own_routes::{only_answers, takes_a_handler};
@@ -84,6 +85,9 @@ struct Danger {
     /// The type or module, for one that we know from a library.
     owner: Option<&'static str>,
     argument: Argument,
+    /// Whether it can also be a method of a value. In `request.headers_ref().get(name)`, the
+    /// `get` is of something else than in `http::Request::get(address)`.
+    after_a_dot: bool,
     /// The packages in the project that use the type, if its methods are also
     /// dangerous on a value of an unknown type.
     used_by: Vec<&'static str>,
@@ -117,47 +121,27 @@ impl<'a> Matcher<'a> {
                 sinks.entry(last).or_default().push(Danger {
                     owner: None,
                     argument: sink.clone(),
+                    after_a_dot: true,
                     used_by: Vec::new(),
                 });
             }
             let mut is_path = false;
             if !is_method {
-                let known = SINKS.iter().filter(|known| {
-                    let is_it = |owner: &&str| fits_end(&format!("{owner}::{last}"), name);
-                    known.names.contains(&last) && known.owners.iter().any(is_it)
+                let known = project.libraries().named(last).filter(|known| {
+                    let is_it = |owner| fits_end(&format!("{owner}::{last}"), name);
+                    known.owner.is_some_and(is_it)
                 });
-                let known: Vec<&str> = known.map(|known| known.kind).collect();
-                is_path = known.iter().any(|kind| kind.starts_with("path"));
+                let known = known.flat_map(|known| &known.effect.does);
+                let known: Vec<Concept> = known.map(|&(concept, _)| concept).collect();
+                is_path = known
+                    .iter()
+                    .any(|one| matches!(*one, READ_FILE | WRITE_FILE));
                 kinds.extend(known);
             }
             is_about_paths &= is_path;
         }
         if !taint.no_library_sinks {
-            // `Page::open` can be of any package, but not of one that nobody uses.
-            let mut packages: HashMap<&str, bool> = HashMap::from([("std", true)]);
-            let mut is_used = |owner: &'static str| {
-                let package = owner.split("::").next().unwrap_or(owner);
-                // Some libraries pass on others, as in `sea_orm::sqlx::query`.
-                let is_there =
-                    || project.can_use(package) || is_mentioned(project, &format!("{package}::"));
-                *packages.entry(package).or_insert_with(is_there)
-            };
-            for known in SINKS.iter().filter(|known| kinds.contains(known.kind)) {
-                let used_by = known.used_by.iter().copied();
-                let used_by: Vec<_> = used_by.filter(|name| is_mentioned(project, name)).collect();
-                let owners = known.owners.iter();
-                let owners = owners.filter(|owner| !used_by.is_empty() || is_used(owner));
-                let owners: Vec<_> = owners.copied().collect();
-                for &name in known.names {
-                    for (&owner, &arg) in pairs(&owners, known.args) {
-                        sinks.entry(name).or_default().push(Danger {
-                            owner: Some(owner),
-                            argument: crate::taint::call(name).arg(arg),
-                            used_by: used_by.clone(),
-                        });
-                    }
-                }
-            }
+            add_dangers(project, &kinds, &mut sinks);
         }
         let mut matcher = Matcher {
             taint,
@@ -169,12 +153,15 @@ impl<'a> Matcher<'a> {
                 let picked = taint.sinks.iter().filter_map(|sink| sink.function.picked());
                 picked.flat_map(|picked| &picked.errors).copied().collect()
             }),
-            is_about_urls: kinds.contains("url"),
+            is_about_urls: kinds.contains(&SEND_DATA),
             is_about_paths,
             has_uploads: gets_uploads(project),
             numbers_are_clean: taint.cleaners.iter().any(|c| c.0 == Clean::Numbers),
             dangerous_macros: HashSet::new(),
-            has_database: library::databases().any(|name| is_mentioned(project, name)),
+            has_database: {
+                let mut databases = project.libraries().databases().iter();
+                databases.any(|name| is_mentioned(project, name))
+            },
             lookalikes: lookalikes(project),
             shared_types: SharedTypes::of(project),
             fields: Fields::of(project),
@@ -309,10 +296,10 @@ impl<'a> Matcher<'a> {
                 if is_it {
                     found.push(danger.argument.which);
                     // `Connection::execute(db, text)` has the connection first.
-                    let has_method = danger.owner.is_some_and(|owner| {
-                        library::is_type_name(owner) && !library::is_no_method(owner, last)
-                    });
-                    if has_method && danger.argument.which == Which::Number(0) {
+                    if danger.owner.is_some()
+                        && danger.after_a_dot
+                        && danger.argument.which == Which::Number(0)
+                    {
                         found.push(Which::Number(1));
                     }
                 }
@@ -477,10 +464,7 @@ impl<'a> Matcher<'a> {
             Kind::MethodCall { method, .. } => {
                 let name = tree.text(*method);
                 let mut sinks = self.sinks.get(name).into_iter().flatten();
-                sinks.any(|sink| {
-                    sink.owner
-                        .is_none_or(|owner| !library::is_no_method(owner, name))
-                })
+                sinks.any(|sink| sink.after_a_dot)
             }
             Kind::Macro { .. } => {
                 let name = tree.kind(tree.name_node(code.node)).name();
@@ -556,16 +540,69 @@ fn is_mentioned(project: &Project, word: &str) -> bool {
     files.any(|(_, file)| file.tree.source().contains(word))
 }
 
+/// Adds every call of a library that does one of these things.
+fn add_dangers<'a>(
+    project: &'a Project,
+    kinds: &HashSet<Concept>,
+    sinks: &mut HashMap<&'a str, Vec<Danger>>,
+) {
+    // `Page::open` can be of any package, but not of one that nobody uses.
+    let mut packages: HashMap<&str, bool> = HashMap::from([("std", true)]);
+    let mut is_used = |owner: &'static str| {
+        let package = owner.split("::").next().unwrap_or(owner);
+        // Some libraries pass on others, as in `sea_orm::sqlx::query`.
+        let is_there =
+            || project.can_use(package) || is_mentioned(project, &format!("{package}::"));
+        *packages.entry(package).or_insert_with(is_there)
+    };
+    let mut mentioned: HashMap<&str, bool> = HashMap::new();
+    for known in project.libraries().entries() {
+        let Entry {
+            owner: Some(owner),
+            name,
+            is_method,
+            effect,
+        } = known
+        else {
+            continue;
+        };
+        let does = effect.does.iter();
+        let does = does.filter(|(concept, _)| kinds.contains(concept));
+        let does: Vec<usize> = does.map(|&(_, argument)| argument).collect();
+        if does.is_empty() {
+            continue;
+        }
+        let used_by = effect.without_a_type.iter().copied();
+        let used_by = used_by.filter(|name| {
+            let is_it = || is_mentioned(project, name);
+            *mentioned.entry(name).or_insert_with(is_it)
+        });
+        let used_by: Vec<&str> = used_by.collect();
+        if used_by.is_empty() && !is_used(owner) {
+            continue;
+        }
+        for argument in does {
+            let call = crate::taint::call(name);
+            sinks.entry(name).or_default().push(Danger {
+                owner: Some(owner),
+                // A rule does not count the value before the dot.
+                argument: match argument.checked_sub(usize::from(*is_method)) {
+                    Some(number) => call.arg(number),
+                    None => call.receiver(),
+                },
+                after_a_dot: *is_method || effect.after_a_dot,
+                used_by: used_by.clone(),
+            });
+        }
+    }
+}
+
 /// Whether some file that is no test gets files from visitors.
 fn gets_uploads(project: &Project) -> bool {
     let files: Vec<_> = project.files().collect();
     files.par_iter().any(|(_, file)| {
         library::gets_uploads(file.tree.source()) && !file.is_only_a_test(file.tree.root())
     })
-}
-
-fn pairs<'a, A, B>(a: &'a [A], b: &'a [B]) -> impl Iterator<Item = (&'a A, &'a B)> {
-    a.iter().flat_map(move |a| b.iter().map(move |b| (a, b)))
 }
 
 /// Whether this is `a == b` or `a != b`.
@@ -1716,10 +1753,10 @@ impl<'a> Sites<'a> {
         if !self.matcher.has_database || !is_method {
             return Vec::new();
         }
-        let databases: Vec<&str> = library::databases().collect();
+        let databases = self.project.libraries().databases();
         let is_a_connection = |number: usize| {
             let arg = args.get(number);
-            arg.is_some_and(|&arg| self.may_be_lent(call, arg, &databases))
+            arg.is_some_and(|&arg| self.may_be_lent(call, arg, databases))
         };
         if args.len() == 2 && library::runs_on(name) && is_a_connection(1) {
             return vec![0, 1];
@@ -2415,7 +2452,7 @@ impl<'a> Sites<'a> {
         let name = self.name(node);
         let dangers = self.matcher.sinks.get(name).into_iter().flatten();
         let dangers = dangers.filter(|danger| match danger.owner {
-            Some(owner) if library::is_no_method(owner, name) => false,
+            Some(_) if !danger.after_a_dot => false,
             Some(owner) => {
                 has_type(owner)
                     || first.is_some_and(|first| self.origins.is_a(first, owner, NameFit::Possible))
@@ -2441,11 +2478,12 @@ impl<'a> Sites<'a> {
         if let Some(ty) = node.and_then(|node| self.type_of(node)) {
             return self.may_be_connection(call, &ty, packages);
         }
-        let is_from_there = |name: &str| library::is_from(name, packages);
+        let libraries = self.project.libraries();
+        let is_from_there = |name: &str| library::is_from(libraries, name, packages);
         let names = |node: NodeId| self.file().names.globals(tree.name_node(node)).iter();
         let is_other_type = |ty: &Type| {
             let mut types = ty.with_target();
-            types.any(|ty| library::is_other_client(&ty.name))
+            types.any(|ty| library::is_other_client(libraries, &ty.name))
         };
         // For `client.get(url).query(a)`, what `client` is.
         let mut start = node;
@@ -2457,7 +2495,7 @@ impl<'a> Sites<'a> {
             MadeFrom::Type(ty) => is_other_type(ty),
             MadeFrom::Call(node) | MadeFrom::Method(node) => names(*node).any(|name| {
                 let owner = name.rsplit_once("::").map_or("", |(owner, _)| owner);
-                library::is_other_client(name)
+                library::is_other_client(libraries, name)
                     || !self.project.is_own(name)
                         && (library::is_statement_type(owner) || library::starts_a_query(name))
             }),
@@ -2497,7 +2535,9 @@ impl<'a> Sites<'a> {
                 let calls = self.project.calls();
                 return !calls.has_method(self.project, &ty.name, self.name(call));
             }
-            if library::is_from(&ty.name, packages) {
+            let is_from =
+                |name: &String| library::is_from(self.project.libraries(), name, packages);
+            if is_from(&ty.name) {
                 return !library::is_statement_type(&ty.name);
             }
             let Some(name) = ty.parameter() else {
@@ -2505,7 +2545,7 @@ impl<'a> Sites<'a> {
             };
             let bounds = self.bounds_of(call, name);
             let bounds = bounds.as_ref().as_ref();
-            bounds.is_none_or(|names| names.iter().any(|name| library::is_from(name, packages)))
+            bounds.is_none_or(|names| names.iter().any(is_from))
         })
     }
 

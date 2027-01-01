@@ -225,7 +225,8 @@ mod tests {
         calls: [&str; N],
     ) -> [Option<usize>; N] {
         let (found, files) = try_on(change);
-        let project = Project::with_known(files, Vec::new(), found.methods);
+        let project =
+            Project::with_known(files, Vec::new(), found.methods, zeroday_libraries::known());
         let (file, code) = project.files().next().unwrap();
         calls.map(|call| {
             let is_it = |&node: &NodeId| {

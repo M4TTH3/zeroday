@@ -1054,6 +1054,7 @@ dependencies = [
  "tempfile",
  "toml",
  "zeroday-ast",
+ "zeroday-libraries",
  "zeroday-rust",
  "zeroday-scip",
  "zeroday-sdk",
@@ -1065,6 +1066,7 @@ name = "zeroday-ast"
 version = "0.0.1"
 dependencies = [
  "rayon",
+ "zeroday-libraries",
  "zeroday-rust",
 ]
 
@@ -1074,7 +1076,15 @@ version = "0.0.1"
 dependencies = [
  "rayon",
  "zeroday-ast",
+ "zeroday-libraries",
  "zeroday-rust",
+]
+
+[[package]]
+name = "zeroday-libraries"
+version = "0.0.1"
+dependencies = [
+ "zeroday-ast",
 ]
 
 [[package]]
@@ -1114,6 +1124,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "zeroday-ast",
+ "zeroday-libraries",
  "zeroday-rust",
  "zeroday-sdk",
 ]

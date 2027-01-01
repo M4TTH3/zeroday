@@ -15,6 +15,7 @@ bench-rules = { path = "bench/rules" }
 zeroday = { path = "crates/zeroday" }
 zeroday-ast = { path = "crates/zeroday-ast" }
 zeroday-flow = { path = "crates/zeroday-flow" }
+zeroday-libraries = { path = "crates/zeroday-libraries" }
 zeroday-rust = { path = "crates/zeroday-rust" }
 zeroday-scip = { path = "crates/zeroday-scip" }
 zeroday-sdk = { path = "crates/zeroday-sdk" }

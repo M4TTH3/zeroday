@@ -38,7 +38,7 @@ fn project(code: &str, known: &[(&str, &[&str])]) -> Project {
         methods.saw(NameAt { file: 0, byte });
     }
     let files = vec![("a.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
-    Project::with_known(files, Vec::new(), methods)
+    Project::with_known(files, Vec::new(), methods, zeroday_libraries::known())
 }
 
 fn targets_in(code: &str, call: &str, known: &[(&str, &[&str])]) -> (Vec<usize>, Vec<usize>) {
@@ -138,6 +138,7 @@ fn is_sure(code: &str, last: &str) -> bool {
         vec![("a.rs".to_owned(), zeroday_rust::read(code.clone()))],
         Vec::new(),
         methods,
+        zeroday_libraries::known(),
     );
     let (file, found) = project.files().next().unwrap();
     let is_it = |&node: &_| found.tree.node(node).span.end as usize == used + 4;
@@ -227,7 +228,8 @@ fn a_type_that_only_tests_use_is_no_answer() {
         }
         methods.add(at(0), &[at(defined_in)]);
         let read = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code.to_owned())));
-        let project = Project::with_known(read.into(), Vec::new(), methods);
+        let project =
+            Project::with_known(read.into(), Vec::new(), methods, zeroday_libraries::known());
         let (file, found) = project.files().next().unwrap();
         let is_call = |node: &_| matches!(found.tree.kind(*node), Kind::MethodCall { .. });
         let node = found.tree.nodes().find(is_call).unwrap();
@@ -268,7 +270,7 @@ fn a_file_for_another_system_has_the_same_method() {
     }
     methods.add(at(0, ".go"), &[at(1, " go")]);
     let read = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code.to_owned())));
-    let project = Project::with_known(read.into(), Vec::new(), methods);
+    let project = Project::with_known(read.into(), Vec::new(), methods, zeroday_libraries::known());
     let (file, found) = project.files().next().unwrap();
     let is_function = |node: &_| matches!(found.tree.kind(*node), Kind::Function { .. });
     let node = found.tree.nodes().find(is_function).unwrap();

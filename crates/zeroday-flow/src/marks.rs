@@ -344,6 +344,7 @@ mod tests {
         Fields::of(&Project::new(
             vec![("src/lib.rs".to_owned(), tree)],
             Vec::new(),
+            zeroday_libraries::known(),
         ))
     }
 

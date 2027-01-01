@@ -144,8 +144,9 @@ impl<'a> Origins<'a> {
             }
             // This is a guess, and those must not make anything safe.
             MadeFrom::Method(node) if wanted.fit == NameFit::Possible => {
-                library::method_gives(self.name(*node))
-                    .is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
+                let libraries = self.project.libraries();
+                let made = libraries.made_by(None, self.name(*node));
+                made.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
             }
             MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
             MadeFrom::Call(node) => {
@@ -153,8 +154,11 @@ impl<'a> Origins<'a> {
                 names.any(|name| match wanted.call {
                     Some(call) => wanted.fit.fits(self.project, name, call),
                     None => {
-                        let owner = name.rsplit_once("::").map(|(owner, _)| owner);
-                        let ty = library::gives(name).or(owner);
+                        let parts = name.rsplit_once("::");
+                        let libraries = self.project.libraries();
+                        let made =
+                            parts.and_then(|(owner, name)| libraries.made_by(Some(owner), name));
+                        let ty = made.or(parts.map(|(owner, _)| owner));
                         ty.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
                     }
                 })

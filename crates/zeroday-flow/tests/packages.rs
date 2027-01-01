@@ -25,7 +25,7 @@ fn count(app: &str, db: &str, tool: &str) -> usize {
         (format!("{name}/src/lib.rs"), tree)
     };
     let files = vec![file("app", app), file("db", db), file("tool", tool)];
-    let project = Project::new(files, packages);
+    let project = Project::new(files, packages, zeroday_libraries::known());
     find_routes(&project, &sql(), Options::default())
         .routes
         .len()

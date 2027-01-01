@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 zeroday-ast.workspace = true
+zeroday-libraries.workspace = true
 zeroday-rust.workspace = true
 zeroday-scip.workspace = true
 zeroday-sdk.workspace = true

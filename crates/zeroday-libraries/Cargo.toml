@@ -1,0 +1,15 @@
+[package]
+name = "zeroday-libraries"
+description = "What the calls of well known libraries do"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeroday-ast.workspace = true
+
+[lints]
+workspace = true

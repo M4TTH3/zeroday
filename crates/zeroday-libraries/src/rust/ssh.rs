@@ -1,0 +1,55 @@
+//! `openssh`, `russh` and `ssh2`.
+
+use zeroday_ast::{Library, RUN_PROGRAM, SEND_DATA, does, makes};
+
+pub fn library() -> Library {
+    Library::rust("ssh")
+        .methods(
+            &["openssh::OwningCommand"],
+            &["arg", "args", "raw_arg", "raw_args"],
+            does(RUN_PROGRAM, 1),
+        )
+        .calls(
+            &["openssh::OwningCommand"],
+            &["from_argv"],
+            does(RUN_PROGRAM, 0).also_after_a_dot(),
+        )
+        .calls(&["openssh::OwningCommand"], &["new"], does(RUN_PROGRAM, 0))
+        // On another computer, or in a container.
+        .methods(
+            &["openssh::Session"],
+            &[
+                "arc_command",
+                "arc_raw_command",
+                "command",
+                "raw_command",
+                "shell",
+            ],
+            does(RUN_PROGRAM, 1),
+        )
+        // On another computer, or in a container.
+        .methods(
+            &["openssh::Session"],
+            &["to_command", "to_raw_command"],
+            does(RUN_PROGRAM, 2),
+        )
+        .methods(&["ssh2::Channel"], &["exec"], does(RUN_PROGRAM, 1))
+        .methods(
+            &["russh::Channel", "russh::ChannelWriteHalf"],
+            &["exec"],
+            does(RUN_PROGRAM, 2),
+        )
+        .calls(
+            &["openssh::Session"],
+            &["connect", "connect_mux"],
+            does(SEND_DATA, 0),
+        )
+        .methods(
+            &["openssh::SessionBuilder"],
+            &["connect", "connect_mux"],
+            does(SEND_DATA, 1),
+        )
+        .calls(&["russh::client"], &["connect"], does(SEND_DATA, 1))
+        .any_method("channel_open_session", makes("russh::Channel"))
+        .any_method("channel_session", makes("ssh2::Channel"))
+}

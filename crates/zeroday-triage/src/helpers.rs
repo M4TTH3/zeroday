@@ -566,7 +566,11 @@ mod tests {
             name: "app".into(),
             ..Package::default()
         };
-        Project::new(vec![("src/lib.rs".to_owned(), tree)], vec![package])
+        Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            vec![package],
+            zeroday_libraries::known(),
+        )
     }
 
     /// A route through these functions, the last one first.

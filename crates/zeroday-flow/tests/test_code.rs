@@ -21,7 +21,11 @@ fn count_with(files: &[(&str, &str)], mut packages: Vec<Package>) -> (usize, usi
         name: "app".to_owned(),
         ..Package::default()
     });
-    let project = Project::new(files.iter().map(read).collect(), packages);
+    let project = Project::new(
+        files.iter().map(read).collect(),
+        packages,
+        zeroday_libraries::known(),
+    );
     let with = |with_tests| {
         let options = Options {
             with_tests,

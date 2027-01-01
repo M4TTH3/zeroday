@@ -9,7 +9,11 @@ use zeroday_flow::{Endpoint, find_endpoints};
 fn project(files: &[(&str, &str)]) -> Project {
     let read =
         |&(path, code): &(&str, &str)| (path.to_owned(), zeroday_rust::read(code.to_owned()));
-    Project::new(files.iter().map(read).collect(), Vec::new())
+    Project::new(
+        files.iter().map(read).collect(),
+        Vec::new(),
+        zeroday_libraries::known(),
+    )
 }
 
 /// Shows one as `POST /api/users save [auth]`. There is a `?` before a layer that is not

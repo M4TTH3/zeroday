@@ -19,6 +19,7 @@ use crate::imported::Imported;
 use crate::kept::Kept;
 use crate::known::{KnownMethods, NameAt};
 use crate::leaving::LeavingMacros;
+use crate::libraries::Libraries;
 use crate::macro_inputs::{AllMacroInputs, MacroInputs};
 use crate::made::Made;
 use crate::modules::{self, Above, Home, NO_PACKAGE, Package};
@@ -118,6 +119,7 @@ pub struct Project {
     /// What `crate` can mean.
     roots: HashSet<String>,
     packages: Vec<Package>,
+    libraries: Arc<Libraries>,
     /// What the packages in the `Cargo.toml` files need.
     dependencies: HashSet<String>,
     definitions: HashMap<String, Vec<Place>>,
@@ -270,8 +272,12 @@ impl Named {
 
 impl Project {
     /// Connects the files of a project.
-    pub fn new(sources: Vec<(String, Tree)>, packages: Vec<Package>) -> Self {
-        Self::with_known(sources, packages, KnownMethods::default())
+    pub fn new(
+        sources: Vec<(String, Tree)>,
+        packages: Vec<Package>,
+        libraries: Arc<Libraries>,
+    ) -> Self {
+        Self::with_known(sources, packages, KnownMethods::default(), libraries)
     }
 
     /// The same, for a project where another program can say what some methods are.
@@ -279,6 +285,7 @@ impl Project {
         sources: Vec<(String, Tree)>,
         packages: Vec<Package>,
         known: KnownMethods,
+        libraries: Arc<Libraries>,
     ) -> Self {
         let found = modules::find(&sources, &packages);
         let homes: Vec<(usize, &Home)> = found
@@ -327,6 +334,7 @@ impl Project {
         }
         let paths = files.iter().map(|file| file.path.clone());
         let mut project = Project {
+            libraries,
             dependencies: used_by(&packages),
             paths: paths.zip((0..).map(FileId::new)).collect(),
             roots: files.iter().flat_map(|file| file.roots.clone()).collect(),
@@ -679,6 +687,11 @@ impl Project {
     pub fn all_macros(&self) -> impl Iterator<Item = (&str, &[Place])> {
         let macros = self.macros.iter();
         macros.map(|(name, places)| (name.as_str(), places.as_slice()))
+    }
+
+    /// What the calls of libraries do.
+    pub fn libraries(&self) -> &Libraries {
+        &self.libraries
     }
 
     /// Every package, by folder.

@@ -29,6 +29,7 @@ mod kind;
 mod known;
 mod last_changes;
 mod leaving;
+mod libraries;
 mod library;
 mod life;
 mod looking_macros;
@@ -79,6 +80,10 @@ pub use inner::{Inner, name_in_text, types_in_text};
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};
 pub use last_changes::LastChanges;
+pub use libraries::{
+    About, Concept, Effect, Entry, Libraries, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA,
+    WRITE_FILE, does, makes,
+};
 pub use life::{keeps_it, while_alive};
 pub use looking_macros::only_looks;
 pub use macro_inputs::MacroInputs;

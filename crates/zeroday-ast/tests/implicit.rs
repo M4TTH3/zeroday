@@ -6,7 +6,7 @@ use zeroday_ast::{Certainty, Kind, Place, Project};
 /// it, such as `sure from 3` for the one in line 3. Checks that the way back says the same.
 fn goes_to(code: &str) -> Vec<String> {
     let files = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
-    let project = Project::new(files, Vec::new());
+    let project = Project::new(files, Vec::new(), zeroday_libraries::known());
     let (id, file) = project.files().next().unwrap();
     let tree = &file.tree;
     // This one has its own language.

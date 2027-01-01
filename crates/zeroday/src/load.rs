@@ -51,7 +51,12 @@ pub fn load(texts: &PlainTexts, usual: Option<Package>, indexes: &[Index]) -> Lo
     let indexed = look_up(indexes, &trees);
     found.problems.extend(indexed.problems);
     Loaded {
-        project: Project::with_known(trees, found.packages, indexed.methods),
+        project: Project::with_known(
+            trees,
+            found.packages,
+            indexed.methods,
+            zeroday_libraries::known(),
+        ),
         problems: found.problems,
         index: (!indexes.is_empty()).then_some(indexed.used),
     }

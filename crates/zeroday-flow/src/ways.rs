@@ -147,7 +147,11 @@ mod tests {
     /// Ways with this many steps, each with the numbers of its source and sink.
     fn ways(wanted: &[(usize, usize, usize)], every_way: bool, room: usize) -> Ways {
         let tree = zeroday_rust::read("fn f() { a(b, c, d, e); }".to_owned());
-        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let project = Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+            zeroday_libraries::known(),
+        );
         let (file, read) = project.files().next().unwrap();
         let nodes = read.tree.nodes();
         let mut places: Vec<Place> = nodes.map(|node| Place { file, node }).collect();

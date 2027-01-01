@@ -1,0 +1,121 @@
+//! `reqwest`, `reqwest_eventsource`, `reqwest_middleware`, `rquest` and `wreq`.
+
+use zeroday_ast::{About, Library, READ_FILE, SEND_DATA, does};
+
+pub fn library() -> Library {
+    Library::rust("reqwest")
+        // This sends the file to another server.
+        .calls(
+            &[
+                "reqwest::blocking::multipart::Part",
+                "reqwest::multipart::Part",
+            ],
+            &["file"],
+            does(READ_FILE, 0).also_after_a_dot(),
+        )
+        .methods(
+            &[
+                "reqwest::blocking::multipart::Form",
+                "reqwest::multipart::Form",
+            ],
+            &["file"],
+            does(READ_FILE, 2),
+        )
+        // Not every client has all of these.
+        .calls(
+            &["reqwest", "reqwest::blocking", "rquest", "wreq"],
+            &[
+                "connect",
+                "delete",
+                "delete_async",
+                "get",
+                "get_async",
+                "head",
+                "head_async",
+                "options",
+                "patch",
+                "post",
+                "post_async",
+                "put",
+                "put_async",
+                "request_from",
+                "trace",
+                "websocket",
+                "ws",
+            ],
+            does(SEND_DATA, 0),
+        )
+        // Not every client has all of these.
+        .methods(
+            &[
+                "reqwest::Client",
+                "reqwest::ClientBuilder",
+                "reqwest::blocking::Client",
+                "reqwest::blocking::ClientBuilder",
+                "reqwest_middleware::ClientBuilder",
+                "reqwest_middleware::ClientWithMiddleware",
+                "rquest::Client",
+                "wreq::Client",
+            ],
+            &[
+                "connect",
+                "delete",
+                "delete_async",
+                "get",
+                "get_async",
+                "head",
+                "head_async",
+                "options",
+                "patch",
+                "post",
+                "post_async",
+                "put",
+                "put_async",
+                "request_from",
+                "trace",
+                "websocket",
+                "ws",
+            ],
+            does(SEND_DATA, 1),
+        )
+        .methods(
+            &[
+                "reqwest::Client",
+                "reqwest::ClientBuilder",
+                "reqwest::blocking::Client",
+                "reqwest::blocking::ClientBuilder",
+                "reqwest_middleware::ClientBuilder",
+                "reqwest_middleware::ClientWithMiddleware",
+                "rquest::Client",
+                "wreq::Client",
+            ],
+            &["request", "request_url"],
+            does(SEND_DATA, 2),
+        )
+        .calls(
+            &["rquest", "wreq"],
+            &["request", "request_url"],
+            does(SEND_DATA, 1),
+        )
+        .calls(
+            &["reqwest::Request", "reqwest::blocking::Request"],
+            &["new"],
+            does(SEND_DATA, 1),
+        )
+        .methods(
+            &["reqwest::Request"],
+            &["uri_mut", "url_mut"],
+            does(SEND_DATA, 1),
+        )
+        .calls(
+            &["rquest::Request", "wreq::Request"],
+            &["new"],
+            does(SEND_DATA, 1),
+        )
+        .calls(
+            &["reqwest_eventsource::EventSource"],
+            &["get", "head", "post"],
+            does(SEND_DATA, 0).also_after_a_dot(),
+        )
+        .packages("reqwest", About::OtherClient)
+}

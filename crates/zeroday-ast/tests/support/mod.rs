@@ -7,7 +7,11 @@ use zeroday_ast::{Certainty, Kind, NodeId, Place, Project};
 pub fn project(files: &[(&str, &str)]) -> Project {
     let read =
         |(path, code): &(&str, &str)| ((*path).to_owned(), zeroday_rust::read((*code).to_owned()));
-    Project::new(files.iter().map(read).collect(), Vec::new())
+    Project::new(
+        files.iter().map(read).collect(),
+        Vec::new(),
+        zeroday_libraries::known(),
+    )
 }
 
 /// The last call in the function `f` that has this name.

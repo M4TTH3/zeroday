@@ -13,7 +13,11 @@ fn project(files: &[(&str, &str)]) -> Project {
         assert_eq!(tree.unread(), [], "{path}");
         ((*path).to_owned(), tree)
     };
-    Project::new(files.iter().map(read).collect(), Vec::<Package>::new())
+    Project::new(
+        files.iter().map(read).collect(),
+        Vec::<Package>::new(),
+        zeroday_libraries::known(),
+    )
 }
 
 fn sql() -> Taint {
@@ -820,7 +824,7 @@ fn names_of_libraries_can_be_missing() {
         };
         let code = "pub struct Archive; pub struct Path; impl Path { fn tidy(x: u8) {} }";
         let files = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code.to_owned()))];
-        let project = Project::new(files, vec![package]);
+        let project = Project::new(files, vec![package], zeroday_libraries::known());
         find_routes(&project, taint, Options::default())
     };
     let rule = Taint::new()
@@ -1039,7 +1043,7 @@ fn names_of_a_package_can_start_with_crate() {
         ),
         ("src/web.rs".to_owned(), read("pub struct Signed(P);")),
     ];
-    let project = Project::new(files, vec![package]);
+    let project = Project::new(files, vec![package], zeroday_libraries::known());
     let source = input_of_type("crate::web::Signed");
     for (sink, expected) in [
         (method("run").after("crate::db::Cmd::new"), 3),

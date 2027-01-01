@@ -47,7 +47,7 @@ impl<'a> Clients<'a> {
             let inner = ty.with_target().last();
             inner.is_some_and(|ty| self.made_with_one.contains(ty.name.as_str()))
         };
-        (library::does_a_job(ty) || is_made_with_one())
+        (library::does_a_job(project.libraries(), ty) || is_made_with_one())
             && !ty.with_target().any(|ty| project.is_own(&ty.name))
     }
 
@@ -87,7 +87,7 @@ fn is_made_with_one(project: &Project, call: Place) -> bool {
         !args.is_empty() && all.all(|&node| known.is_lent(project, Place { node, ..call }));
     let holds_one = |ty: Type| {
         let mut inside = ty.args.iter().flat_map(Type::with_parts);
-        inside.any(library::does_a_job)
+        inside.any(|ty| library::does_a_job(project.libraries(), ty))
     };
     has_only_clients
         && !gets_more_later(project, call)

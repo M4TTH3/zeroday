@@ -320,7 +320,7 @@ fn thousands_of_files_with_one_method_name_are_no_problem() {
     let root = format!("{modules} trait Save {{ fn save(&self); }}");
     let mut files: Vec<_> = (0..count).map(one).collect();
     files.push(("src/lib.rs".to_owned(), zeroday_rust::read(root)));
-    let project = Project::new(files, Vec::new());
+    let project = Project::new(files, Vec::new(), zeroday_libraries::known());
     // The trait is not for `Db`.
     let call = last_call(&project, "save");
     let targets = project.calls().targets_of_call(&project, call);
@@ -578,7 +578,11 @@ fn a_value_of_a_library_has_no_methods_of_our_types() {
             dependencies: ["shop".to_owned()].into(),
             ..Package::default()
         });
-        let project = Project::new(files.map(read).into(), packages.into());
+        let project = Project::new(
+            files.map(read).into(),
+            packages.into(),
+            zeroday_libraries::known(),
+        );
         let call = last_call(&project, "save");
         let targets = project.calls().targets_of_call(&project, call);
         assert_eq!(targets.functions.len(), count, "{package}");
@@ -1039,7 +1043,7 @@ fn big_stays(expected: bool, codes: &[&str]) {
         ];
         let files = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code)));
         let packages = [("", "app"), ("mac", "mac")].map(package);
-        let project = Project::new(files.into(), packages.into());
+        let project = Project::new(files.into(), packages.into(), zeroday_libraries::known());
         let call = last_call(&project, "size");
         let targets = project.calls().targets_of_call(&project, call).functions;
         let names = |at: &Place| project.full_names(*at).join(" ");
@@ -1147,7 +1151,11 @@ fn a_type_stays_if_its_package_or_that_of_the_trait_has_unseen_code() {
         let app = format!("{app} {rest}");
         let files = [("app/src/lib.rs", &app), ("base/src/lib.rs", &base)];
         let files = files.map(|(path, code)| (path.to_owned(), zeroday_rust::read(code.clone())));
-        let project = Project::new(files.into(), ["app", "base"].map(package).into());
+        let project = Project::new(
+            files.into(),
+            ["app", "base"].map(package).into(),
+            zeroday_libraries::known(),
+        );
         let call = last_call(&project, "size");
         let targets = project.calls().targets_of_call(&project, call).functions;
         assert_eq!(targets.len(), if stays { 2 } else { 1 }, "{base} {app}");

@@ -32,7 +32,11 @@ fn function(tree: &Tree) -> NodeId {
 /// Some code in a file of its own, and its number.
 fn project(code: String) -> (Project, FileId) {
     let tree = zeroday_rust::read(code);
-    let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+    let project = Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    );
     let file = project.find("src/lib.rs").unwrap();
     (project, file)
 }
@@ -1135,7 +1139,11 @@ fn an_order_can_be_shown() {
     let show = |body: &str| {
         let code = format!("fn f(a: bool) {{ {body} }}");
         let tree = zeroday_rust::read(code);
-        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let project = Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+            zeroday_libraries::known(),
+        );
         let (file, tree) = project
             .files()
             .next()

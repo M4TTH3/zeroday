@@ -2,8 +2,8 @@
 //! the project's own.
 
 use zeroday_ast::{
-    File, Guess, Kind, LIST, NodeId, Place, Project, TUPLE, Type, VariableId, also_has_those_of,
-    is_text_or_list,
+    File, Guess, Kind, LIST, Libraries, NodeId, Place, Project, TUPLE, Type, VariableId,
+    also_has_those_of, is_text_or_list,
 };
 
 use crate::library;
@@ -91,7 +91,7 @@ pub fn can_be_added(project: &Project, call: Place) -> bool {
         let is_it = |ty: &Type| {
             calls.adds_to(name, |added| match project.is_own(added) {
                 true => ty.name == added,
-                false => can_have_those_of(&ty.name, added),
+                false => can_have_those_of(project.libraries(), &ty.name, added),
             })
         };
         return ty
@@ -124,7 +124,7 @@ pub fn can_be_added(project: &Project, call: Place) -> bool {
 
 /// Whether a value can have the methods of another type of a library, both by their full names.
 /// A type can turn into another one by itself, as a `PoolConnection` does into a `PgConnection`.
-fn can_have_those_of(ty: &str, other: &str) -> bool {
+fn can_have_those_of(libraries: &Libraries, ty: &str, other: &str) -> bool {
     let [last, wanted] = [ty, other].map(last_of);
     if last == wanted || also_has_those_of(last).contains(&wanted) {
         return true;
@@ -139,7 +139,9 @@ fn can_have_those_of(ty: &str, other: &str) -> bool {
         wanted,
         "CStr" | "OsStr" | "Path" | "Utf8Path" | "str" | LIST
     );
-    let do_a_job = [ty, other].into_iter().all(library::is_of_a_job);
+    let do_a_job = [ty, other]
+        .into_iter()
+        .all(|ty| library::is_of_a_job(libraries, ty));
     is_in_another || are_together(ty, other) || do_a_job
 }
 
@@ -436,7 +438,7 @@ fn is_a_transaction(project: &Project, value: Place) -> bool {
     });
     let is_from_there = |ty: &Type| {
         // Your own one has no `begin`, so it turns into one of theirs.
-        project.is_own(&ty.name) || library::is_from(&ty.name, &packages)
+        project.is_own(&ty.name) || library::is_from(project.libraries(), &ty.name, &packages)
     };
     // Another library can give you a type of yours.
     let has_one = match pool {

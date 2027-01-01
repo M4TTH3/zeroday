@@ -337,7 +337,7 @@ fn names_of_libraries_that_nobody_uses() {
             ..Package::default()
         };
         let file = ("src/lib.rs".to_owned(), zeroday_rust::read(full(code)));
-        let project = Project::new(vec![file], vec![package]);
+        let project = Project::new(vec![file], vec![package], zeroday_libraries::known());
         let found = find_routes(&project, &taint, Options::default());
         found.routes.len()
     };

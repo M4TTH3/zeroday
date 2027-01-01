@@ -29,7 +29,11 @@ pub fn sql() -> Taint {
 
 pub fn project(code: &str) -> Project {
     let tree = zeroday_rust::read(code.to_owned());
-    Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new())
+    Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    )
 }
 
 pub fn look(taint: &Taint, code: &str) -> Outcome {

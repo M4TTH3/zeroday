@@ -419,7 +419,7 @@ pub(crate) mod tests {
             name: "app".into(),
             ..Package::default()
         };
-        let project = Project::new(trees.collect(), vec![package]);
+        let project = Project::new(trees.collect(), vec![package], zeroday_libraries::known());
         let sources = Sources::new(&project, &texts);
 
         let run = RuleRun::new(&sources, Options::default());

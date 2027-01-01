@@ -8,13 +8,21 @@ fn project(files: &[(&str, &str)]) -> Project {
         assert_eq!(tree.unread(), [], "{path}");
         ((*path).to_owned(), tree)
     };
-    Project::new(files.iter().map(read).collect(), Vec::new())
+    Project::new(
+        files.iter().map(read).collect(),
+        Vec::new(),
+        zeroday_libraries::known(),
+    )
 }
 
 fn project_of(files: &[(&str, &str)], packages: Vec<Package>) -> Project {
     let read =
         |(path, code): &(&str, &str)| ((*path).to_owned(), zeroday_rust::read((*code).to_owned()));
-    Project::new(files.iter().map(read).collect(), packages)
+    Project::new(
+        files.iter().map(read).collect(),
+        packages,
+        zeroday_libraries::known(),
+    )
 }
 
 fn first(project: &Project) -> FileId {

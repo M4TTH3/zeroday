@@ -9,7 +9,11 @@ use zeroday_flow::{Options, Taint, any_of, find_routes};
 /// How many bugs there are if a rule trusts every comparison.
 fn count(rule: impl Fn(Vec<Place>) -> Taint, code: &str) -> usize {
     let tree = zeroday_rust::read(full(code));
-    let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+    let project = Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    );
     let mut places = Vec::new();
     for (file, code) in project.files() {
         let nodes = code.tree.nodes();
@@ -161,7 +165,11 @@ fn no_checks(rule: impl Fn(Vec<Place>) -> Taint, wanted: &str, body: &str) -> Ve
         "struct User {{ ok: bool }} const OK: bool = true; fn is_ok(n: u32) -> bool {{ n > 1 }}
         fn f(n: u32, user: User) {{ {body} }}"
     ));
-    let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+    let project = Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    );
     let (file, code) = project.files().next().unwrap();
     let nodes = code.tree.nodes();
     let places = nodes.filter(|&node| code.tree.text(code.tree.node(node).span) == wanted);

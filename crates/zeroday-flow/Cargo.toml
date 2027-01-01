@@ -13,6 +13,7 @@ zeroday-ast.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+zeroday-libraries.workspace = true
 zeroday-rust.workspace = true
 
 [lints]

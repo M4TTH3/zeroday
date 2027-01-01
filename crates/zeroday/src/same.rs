@@ -136,7 +136,7 @@ mod tests {
         let findings = check(PathTraversal).file("src/lib.rs", &code).run();
         let findings = findings.into_iter().map(|finding| (0, finding)).collect();
         let sources = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code))];
-        let project = Project::new(sources, Vec::new());
+        let project = Project::new(sources, Vec::new(), zeroday_libraries::known());
         let findings = put_together(&project, findings, "zeroday:").into_iter();
         let shown = findings.map(|(_, finding)| {
             let uses = finding.more_uses().iter();

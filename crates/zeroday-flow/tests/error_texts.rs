@@ -31,7 +31,7 @@ fn count(code: &str) -> usize {
         ..Package::default()
     };
     let files = vec![("src/lib.rs".to_owned(), zeroday_rust::read(code))];
-    let project = Project::new(files, vec![package]);
+    let project = Project::new(files, vec![package], zeroday_libraries::known());
     let taint = sql().through_errors();
     find_routes(&project, &taint, Options::default())
         .routes

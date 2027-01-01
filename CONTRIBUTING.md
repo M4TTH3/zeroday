@@ -13,6 +13,7 @@ This also scans zeroday with its own rules. If a decision in `zeroday/src/main.r
 | `crates/zeroday-ast` | The tree every language is turned into, and what each name in it means |
 | `crates/zeroday-rust` | Turns Rust code into that tree |
 | `crates/zeroday-flow` | Follows data through functions. To add a library, see `src/library.rs` in it |
+| `crates/zeroday-libraries` | What the calls of well known libraries do, one file for each library |
 | `crates/zeroday-scip` | Reads an index, such as one from rust-analyzer |
 | `crates/zeroday-sdk` | What rules are written with |
 | `crates/zeroday-triage` | Asks the AI model, and saves its answers |

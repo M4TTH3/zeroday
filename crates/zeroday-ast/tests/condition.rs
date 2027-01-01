@@ -128,7 +128,7 @@ fn is_built(files: &[(&str, &str)]) -> Option<bool> {
     let files = files
         .iter()
         .map(|(path, code)| ((*path).to_owned(), read(code)));
-    let project = Project::new(files.collect(), Vec::new());
+    let project = Project::new(files.collect(), Vec::new(), zeroday_libraries::known());
     let mut files = project.files();
     let (file, found) = files.find(|(_, file)| file.path == "src/f.rs").unwrap();
     let is_function = |id: &NodeId| matches!(found.tree.kind(*id), Kind::Function { .. });

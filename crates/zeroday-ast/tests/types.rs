@@ -34,7 +34,11 @@ fn wanted(project: &Project) -> Place {
 fn project(code: &str) -> Project {
     let tree = zeroday_rust::read(code.to_owned());
     assert_eq!(tree.unread(), [], "{code}");
-    Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new())
+    Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    )
 }
 
 /// The type of the last thing in `f`, for a rule. `-` if it is not known.
@@ -1930,7 +1934,7 @@ fn a_type_does_not_depend_on_who_asks_first() {
     );
     let new = || {
         let file = ("src/lib.rs".to_owned(), zeroday_rust::read(code.clone()));
-        Project::new(vec![file], Vec::new())
+        Project::new(vec![file], Vec::new(), zeroday_libraries::known())
     };
     let one = new();
     let (file, tree) = one

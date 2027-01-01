@@ -1094,7 +1094,11 @@ mod tests {
 
     fn fields(code: &str) -> Fields {
         let tree = zeroday_rust::read(code.to_owned());
-        let project = Project::new(vec![("src/lib.rs".to_owned(), tree)], Vec::new());
+        let project = Project::new(
+            vec![("src/lib.rs".to_owned(), tree)],
+            Vec::new(),
+            zeroday_libraries::known(),
+        );
         Fields::of(&project)
     }
 

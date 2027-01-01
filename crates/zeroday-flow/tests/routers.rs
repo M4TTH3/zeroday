@@ -88,7 +88,11 @@ fn the_state_of_a_middleware() {
         let taint = Taint::new()
             .source(call("secret"))
             .sink(call("sink").arg(0));
-        let found = find_routes(&Project::new(files, Vec::new()), &taint, Options::default());
+        let found = find_routes(
+            &Project::new(files, Vec::new(), zeroday_libraries::known()),
+            &taint,
+            Options::default(),
+        );
         assert_eq!(found.routes.len(), count, "{alias}");
     }
     each_has(

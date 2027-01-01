@@ -241,7 +241,11 @@ fn a_feature_is_only_for_one_package() {
             name: name.to_owned(),
             ..Package::default()
         };
-        let project = Project::new(files, vec![package("one"), package("two")]);
+        let project = Project::new(
+            files,
+            vec![package("one"), package("two")],
+            zeroday_libraries::known(),
+        );
         let (a, b) = (function(&project, "a"), function(&project, "b"));
         assert_eq!(project.are_together(a, b), expected, "{condition}");
     }
@@ -270,7 +274,7 @@ fn the_tests_of_another_crate_use_the_normal_library() {
         let read =
             |(path, code): (&str, &str)| (path.to_owned(), zeroday_rust::read(code.to_owned()));
         let files = files.into_iter().map(read).collect();
-        let project = Project::new(files, vec![app.clone()]);
+        let project = Project::new(files, vec![app.clone()], zeroday_libraries::known());
         let (a, b) = (function(&project, "a"), function(&project, "b"));
         assert_eq!(project.are_together(a, b), expected, "{path}");
     }

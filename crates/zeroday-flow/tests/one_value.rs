@@ -13,7 +13,7 @@ fn addresses(others: &str, body: &str) -> Vec<String> {
          async fn main() {{ {body} axum::serve(listener, app).await; }}"
     );
     let file = ("src/main.rs".to_owned(), zeroday_rust::read(code));
-    let project = Project::new(vec![file], Vec::new());
+    let project = Project::new(vec![file], Vec::new(), zeroday_libraries::known());
     let found = find_endpoints(&project).into_iter();
     found.map(|endpoint| endpoint.path).collect()
 }
