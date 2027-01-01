@@ -112,20 +112,22 @@ impl Cutter<'_> {
     /// parts, because all of it has run only now.
     pub(super) fn answers(&mut self, question: NodeId, is_done: bool, no: BlockId) -> BlockId {
         let yes = self.out.current();
-        for is in [true, false] {
-            if !is {
-                self.out.start(no);
-            }
-            let mark = StepKind::Mark(Mark::Answer {
-                is,
-                only_no_error: false,
-            });
-            match is_done {
-                true => self.out.done_by(question, mark),
-                false => self.out.made(question, mark),
-            }
-        }
+        self.says(question, is_done, true);
+        self.out.start(no);
+        self.says(question, is_done, false);
         yes
+    }
+
+    /// Here we know the answer to a question.
+    pub(super) fn says(&mut self, question: NodeId, is_done: bool, is: bool) {
+        let mark = StepKind::Mark(Mark::Answer {
+            is,
+            only_no_error: false,
+        });
+        match is_done {
+            true => self.out.done_by(question, mark),
+            false => self.out.made(question, mark),
+        }
     }
 
     /// Goes on if a condition is true, and to `no` if not. Gives its value if this is a simple

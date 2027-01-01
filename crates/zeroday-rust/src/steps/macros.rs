@@ -1,6 +1,6 @@
 //! Calls of macros. Each one can read its inputs as it likes.
 
-use zeroday_ast::steps::{Callee, Difference, EndKind, Is, Part, Shape, Sign, StepKind, Test, Var};
+use zeroday_ast::steps::{Callee, Difference, EndKind, Is, Sign, StepKind, Test, Var};
 use zeroday_ast::{ExitKind, Kind, NodeId, ends, macro_name};
 
 use super::Cutter;
@@ -58,6 +58,10 @@ impl Cutter<'_> {
         // `debug!` only reads its inputs if somebody wants to see them, and `defer!` later.
         let always_runs = !self.sees(Difference::MaybeSkipped);
         let args = match always_runs || name == "ready" || runs_its_inputs(name) {
+            true if always_runs && self.is_own_matches(args) => args
+                .iter()
+                .flat_map(|&arg| self.maybe(arg, |cutter| cutter.macro_inputs(&[arg])))
+                .collect(),
             true => self.macro_inputs(args),
             false => {
                 // The code after it can use what a `let` in it makes.
@@ -71,6 +75,13 @@ impl Cutter<'_> {
         let given = self.call(node, Callee::Macro(path), args);
         self.stop_after(node, given);
         Some(given)
+    }
+
+    /// Whether this is something like your own `matches!(a, "b")`. That looks like a `match` with
+    /// one arm to us, and nobody knows if that arm fits.
+    fn is_own_matches(&self, args: &[NodeId]) -> bool {
+        args.iter()
+            .any(|&arg| matches!(self.tree.kind(arg), Kind::Match { arms, .. } if arms.len() == 1))
     }
 
     /// A macro gets code and not values. So it can also change what the code names.
@@ -127,13 +138,10 @@ impl Cutter<'_> {
         let others = self.macro_inputs(others);
         self.done(node);
         let value = (how == ExitKind::Error).then(|| {
-            let parts = others.iter().map(|&part| (Part::Error, part)).collect();
-            self.made(node, |to| StepKind::Make {
-                to,
-                what: Shape::Result,
-                parts,
-                base: None,
-            })
+            // Something is made of the message, and nobody knows what.
+            let uses = others;
+            let error = self.made(node, |to| StepKind::Unknown { to, uses });
+            self.failed_with(node, error)
         });
         let how = Some(how);
         self.out.end(node, EndKind::Leave { how, value });

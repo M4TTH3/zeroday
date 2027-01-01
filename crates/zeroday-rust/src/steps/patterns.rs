@@ -54,7 +54,7 @@ impl Cutter<'_> {
                         },
                         None => StepKind::Copy { to, from },
                     };
-                    self.out.made(step, kind);
+                    self.out.made(pattern, kind);
                     self.out.has_value(pattern, to);
                 }
                 inner.iter().for_each(|&inner| self.bind(step, inner, from));
@@ -97,7 +97,8 @@ impl Cutter<'_> {
         let text = self.text_of(pattern);
         // `Ok` and `Some` have one value, and the others can have several.
         let (from, has_one) = match path {
-            Some(path) if self.is_of_std(path, &["Ok", "Some"]) => (from.part(Part::Ok), true),
+            Some(path) if self.is_of_std(path, &["Ok"]) => (from.part(Part::Ok), true),
+            Some(path) if self.is_of_std(path, &["Some"]) => (from.part(Part::Some), true),
             Some(path) if self.is_of_std(path, &["Err"]) => (from.part(Part::Error), true),
             Some(path) => (from.part(Part::Case(path)), false),
             None if text.starts_with('[') => (from.part(Part::Any), true),
@@ -212,13 +213,20 @@ impl Cutter<'_> {
             _ => self.reference(value),
         };
         if let Some(otherwise) = otherwise {
+            let (yes, no) = (self.out.block(), self.out.block());
             let is = Is::Like(pattern);
-            let no = self.split(node, Test { on: from, is });
-            let yes = self.answers(node, false, no);
+            let kind = EndKind::Branch {
+                test: Some(Test { on: from, is }),
+                ways: vec![yes, no],
+            };
+            self.out.end(node, kind);
+            self.out.start(no);
+            self.says(node, false, false);
             self.value(otherwise);
             // It always leaves.
             self.out.end(otherwise, EndKind::Never);
-            self.out.resume(yes);
+            self.out.start(yes);
+            self.says(node, false, true);
         }
         self.read(pattern);
         self.bind_code(node, pattern, value, from);

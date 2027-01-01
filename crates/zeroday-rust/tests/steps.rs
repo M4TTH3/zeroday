@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use zeroday_ast::steps::{Reader, StepKind};
-use zeroday_ast::{Kind, NodeId, Order, Place, Project};
+use zeroday_ast::{NodeId, Order, Place, Project};
 
 fn project(code: &str) -> Project {
     let tree = zeroday_rust::read(code.to_owned());
@@ -155,8 +155,11 @@ fn steps(code: &str, reader: Reader) -> String {
     let project = project(code);
     let (file, one) = project.files().next().unwrap();
     let language = one.tree.language().unwrap();
-    // A constant has steps too, but those are not what the tests are about.
-    let is_root = |&node: &NodeId| !matches!(one.tree.kind(node), Kind::Global { .. });
+    // Any other code has steps too, but those are not what the tests are about.
+    let is_root = |&node: &NodeId| {
+        let text = one.tree.text(one.tree.node(node).span);
+        Order::is_root(one.tree.kind(node)) || text.starts_with("stream!")
+    };
     let bodies = one.tree.nodes().filter(is_root).filter_map(|node| {
         let place = Place { file, node };
         let body = language.body(&project, place, reader)?;
@@ -396,7 +399,7 @@ b0:  all = input 0
 b1:  _2 = call next(_1)
      branch _2 is ok: b2, else b7
 b2:
-     one = copy _2.ok
+     one = copy _2.some
      _4 = copy one
      _5 = const 0
      _6 = op _4 == _5
@@ -529,12 +532,16 @@ b0:  _0 = input 0
      z = copy _0.last-0
      old = input 1
      _4 = ref old
-     branch _4 is like Old { ref mut name, age: Some(..: b1, else b2
-b1:  mark let Old { ref mut name, age: S.. is true
+     branch _4 is like Old { ref mut name, age: Some(..: b3, else b1
+b1:  mark let Old { ref mut name, age: S.. is false
+     end return
+b2:
+     end never
+b3:  mark let Old { ref mut name, age: S.. is true
      _5 = copy _4.Old.name
      name = ref mut _5
      _7 = copy _4.Old.age
-     age = copy _7.ok
+     age = copy _7.some
      _9 = ref name
      first = copy _9[?]
      _11 = copy first
@@ -544,10 +551,6 @@ b1:  mark let Old { ref mut name, age: S.. is true
      d = copy _12
      mark last value { let Old { ref mut name, age:..
      end
-b2:  mark let Old { ref mut name, age: S.. is false
-     end return
-b3:
-     end never
 "#,
     );
 }
@@ -774,39 +777,40 @@ b0:  a = input 0
      _3 = op _1 > _2
      branch _3 is true: b1, else b2
 b1:  mark a > 1 is true
-     _7 = copy a
-     _8 = const 9
-     _9 = op _7 > _8
-     branch _9 is true: b4, else b5
+     _8 = copy a
+     _9 = const 9
+     _10 = op _8 > _9
+     branch _10 is true: b4, else b5
 b2:  mark a > 1 is false
      goto b3
 b3:  _4 = const "{a} is small"
      _5 = ref a
-     _6 = make {error: _4, error: _5}
-     end error _6
+     _6 = unknown [_4, _5]
+     _7 = make {error: _6}
+     end error _7
 b4:  mark a > 9 is true
-     _10 = const "large"
-     _11 = call bail!(_10)
-     _12 = make {error: _11}
-     end error _12
+     _11 = const "large"
+     _12 = call bail!(_11)
+     _13 = make {error: _12}
+     end error _13
 b5:  mark a > 9 is false
      goto b7
 b6:
      goto b7
 b7:
-     _13 = copy a
-     _14 = const 2
-     _15 = op _13 != _14
-     branch _15 is true: b8, else b9
+     _14 = copy a
+     _15 = const 2
+     _16 = op _14 != _15
+     branch _16 is true: b8, else b9
 b8:  mark a != 2 is true
-     _16 = call panic!()
+     _17 = call panic!()
      end crash
 b9:  mark a != 2 is false
      goto b10
 b10:
      end crash
 b11:
-     end _16
+     end _17
 "#,
     );
 }
@@ -822,7 +826,7 @@ b0:  a = input 0
      _1 = ref a
      branch _1 is like Some(b): b1, else b2
 b1:
-     b = copy _1.ok
+     b = copy _1.some
      mark Some(b) is true
      _3 = copy b
      _4 = const 1
@@ -948,9 +952,9 @@ b6:  _2 = call d()
     );
 }
 
-/// `AnswerOfNot`.
+/// In `let ok = !a();`, somebody asks for the answer of `a()`.
 #[test]
-fn a_not_can_be_a_question() {
+fn a_not_is_a_question() {
     check_both(
         r#"fn f() { let ok = !a(); }"#,
         r#"
@@ -971,7 +975,16 @@ b5:  _1 = op ! _0
 "#,
         r#"
 b0:  _0 = call a()
-     _1 = op ! _0
+     branch _0 is true: b1, else b2
+b1:  mark a() is true
+     goto b4
+b2:  mark a() is false
+     goto b3
+b3:  mark !a() is true
+     goto b5
+b4:  mark !a() is false
+     goto b5
+b5:  _1 = op ! _0
      ok = copy _1
      mark last value { let ok = !a(); }
      end
@@ -1273,6 +1286,24 @@ b4:  _6 = const ()
 b5:  _7 = call stream!(_6)
      mark last value stream! { yield a()?; }
      end _7
+
+b0:  branch b4 or b1
+b1:  _0 = call a()
+     branch _0 is ok: b3, else b2
+b2:  _1 = copy _0.error
+     _2 = call into(_1)
+     _3 = make {error: _2}
+     end error _3
+b3:  mark a()? went well
+     _4 = copy _0.ok
+     _5 = call yield(_4)
+     _6 = const ()
+     goto b5
+b4:  _6 = const ()
+     goto b5
+b5:  _7 = call stream!(_6)
+     mark last value stream! { yield a()?; }
+     end _7
 "#,
         r#"
 b0:  _0 = function []
@@ -1369,13 +1400,13 @@ b0:  all = input 0
 b1:  _2 = call next(_1)
      branch _2 is ok: b2, else b10
 b2:
-     some = copy _2.ok
+     some = copy _2.some
      _4 = copy some
      goto b3
 b3:  _5 = call next(_4)
      branch _5 is ok: b4, else b9
 b4:
-     one = copy _5.ok
+     one = copy _5.some
      _7 = copy one
      _8 = const 1
      _9 = op _7 == _8

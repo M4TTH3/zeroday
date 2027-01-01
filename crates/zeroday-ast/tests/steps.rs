@@ -183,6 +183,7 @@ fn every_step_can_be_read() {
         Part::Inside,
         Part::Case(here),
         Part::Ok,
+        Part::Some,
         Part::Error,
         Part::At(b),
         Part::Any,
@@ -268,6 +269,7 @@ b0:  _0 = input 0 or 1
      _2 = copy _0.inside
      _2 = copy _0.here
      _2 = copy _0.ok
+     _2 = copy _0.some
      _2 = copy _0.error
      _2 = copy _0[_1]
      _2 = copy _0[?]

@@ -100,7 +100,7 @@ impl<'a> Cutter<'a> {
         };
         self.split_to(node, test, inside, after);
         self.read(pattern);
-        self.bind(node, pattern, &Spot::from(item).part(Part::Ok));
+        self.bind(node, pattern, &Spot::from(item).part(Part::Some));
         self.value(body);
         self.close(node, again, after);
     }

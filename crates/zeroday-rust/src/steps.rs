@@ -50,10 +50,11 @@ impl Language for Rust {
                     how: Some(ExitKind::End),
                     value: all.last().copied(),
                 };
-                cutter.out.end(root.node, kind);
+                let last = args.last().copied();
+                cutter.out.end(last.unwrap_or(root.node), kind);
                 return Some(cutter.out.finish());
             }
-            _ => return None,
+            _ => (&[][..], Some(root.node)),
         };
         cutter.inputs(params);
         let last = code.map(|code| cutter.last_values(code));
@@ -61,6 +62,25 @@ impl Language for Rust {
         let value = code.and_then(|code| cutter.value(code));
         let kind = EndKind::Leave { how: None, value };
         cutter.out.end(code.unwrap_or(root.node), kind);
+        Some(cutter.out.finish())
+    }
+
+    fn question(&self, project: &Project, code: Place, reader: Reader) -> Option<Body> {
+        let mut cutter = Cutter::new(project, project.leaving_macros(), code, reader);
+        let no = cutter.out.block();
+        cutter.test(code.node, no);
+        let yes = cutter.out.current();
+        cutter.out.start(no);
+        for (block, is) in [(no, false), (yes, true)] {
+            cutter.out.resume(block);
+            let value = Const::Bool(is);
+            let value = cutter.made(code.node, |to| StepKind::Const { to, value });
+            let kind = EndKind::Leave {
+                how: Some(ExitKind::End),
+                value: Some(value),
+            };
+            cutter.out.end(code.node, kind);
+        }
         Some(cutter.out.finish())
     }
 
@@ -324,9 +344,7 @@ impl<'a> Cutter<'a> {
                 let value = self.reference(*value);
                 self.copy(node, Spot::from(value).part(Part::Behind))
             }
-            Kind::Unary { op, value }
-                if self.text(*op) != "!" || !self.sees(Difference::AnswerOfNot) =>
-            {
+            Kind::Unary { op, value } if self.text(*op) != "!" => {
                 let args = Box::new([self.something(*value)]);
                 self.operator(node, Sign::Written(*op), args)
             }
@@ -462,7 +480,8 @@ impl<'a> Cutter<'a> {
         };
         let all = self.all(args);
         let part = match args {
-            [_] if self.is_of_std(callee, &["Ok", "Some"]) => Some(Part::Ok),
+            [_] if self.is_of_std(callee, &["Ok"]) => Some(Part::Ok),
+            [_] if self.is_of_std(callee, &["Some"]) => Some(Part::Some),
             [_] if self.is_of_std(callee, &["Err"]) => Some(Part::Error),
             _ => None,
         };

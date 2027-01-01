@@ -43,9 +43,19 @@ use crate::{ExitKind, LeavingMacros, NodeId, Place, Project, Span, VariableId};
 ///
 /// Whoever reads a file gives it to the [`Tree`](crate::Tree), so a project can have several.
 pub trait Language: std::fmt::Debug + Send + Sync {
-    /// The steps of a function, a closure or an `async` block. `None` if there is no code, as in an
-    /// interface, or if this is something else. `reader` is who asks, see [`Difference`].
+    /// The steps of a function, a closure or an `async` block, or of a piece of code such as a call
+    /// that runs later. `None` if there is no code, as in an interface. `reader` is who asks, see
+    /// [`Difference`].
     fn body(&self, project: &Project, root: Place, reader: Reader) -> Option<Body>;
+
+    /// The steps of a condition on its own. It ends with [`ExitKind::End`] and a `true` or a `false`
+    /// where the answer is known, and any other way out is one of the function around it. For
+    /// somebody who asks an earlier question again, as in `let ok = a && b; if ok { .. }`. `None` if
+    /// nobody can say that.
+    fn question(&self, project: &Project, code: Place, reader: Reader) -> Option<Body> {
+        let (_, _, _) = (project, code, reader);
+        None
+    }
 
     /// What a rule of a macro turns into, for [`Reader::Order`]. `macros` are the other macros that
     /// we already know. The body ends with [`ExitKind::End`] if the code after a use of it can run.
@@ -262,8 +272,11 @@ pub enum Part {
     /// The value as something with this name, such as the `Circle` in `Circle(size)`. That is a case
     /// of an enum or a type.
     Case(NodeId),
-    /// What something like a `Result` or an `Option` gives if it went well.
+    /// What something like a `Result` gives if it went well. After a `?`, that can also be an
+    /// `Option`.
     Ok,
+    /// What is in something that can be empty, such as an `Option`, or the item that a `for` got.
+    Some,
     /// The error of something like a `Result`.
     Error,
     /// The item of a list or a map at this place.
@@ -435,8 +448,6 @@ pub enum Difference {
     /// A field, an input or an item of a list can have a `#[cfg]`, and be missing. For the other
     /// one, it is always there.
     MissingPart,
-    /// `let ok = !a();` asks for the answer of `a()`. For the other one, this is only a value.
-    AnswerOfNot,
     /// One of the project's own macros can leave everything around it, and goes on too. The other
     /// one reads the macro, and knows how it can leave.
     AnyExit,
@@ -464,8 +475,7 @@ impl Difference {
             | Difference::AssertEqual
             | Difference::MaybeSkipped
             | Difference::OneOfSeveral
-            | Difference::MissingPart
-            | Difference::AnswerOfNot => Reader::Order,
+            | Difference::MissingPart => Reader::Order,
             Difference::AnyExit
             | Difference::AnyArm
             | Difference::OneRound

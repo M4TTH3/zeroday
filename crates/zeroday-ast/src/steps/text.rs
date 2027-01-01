@@ -201,6 +201,7 @@ impl Text<'_> {
             Part::Last(number) => format!(".last-{number}"),
             Part::Inside => ".inside".to_owned(),
             Part::Ok => ".ok".to_owned(),
+            Part::Some => ".some".to_owned(),
             Part::Error => ".error".to_owned(),
             Part::At(place) => format!("[{}]", self.var(place)),
             Part::Any => "[?]".to_owned(),
