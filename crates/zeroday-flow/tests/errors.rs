@@ -636,3 +636,28 @@ fn errors_of_futures_that_run_together() {
     let codes = with(&others);
     not_found(&codes.iter().map(String::as_str).collect::<Vec<_>>());
 }
+
+/// `Result::Err` is the same as `Err`.
+#[test]
+fn an_error_with_the_full_name() {
+    for err in [
+        "Err",
+        "Result::Err",
+        "std::result::Result::Err",
+        "core::result::Result::Err",
+        "Result::<u8, String>::Err",
+    ] {
+        for body in [
+            "ERR(name)",
+            "return ERR(name);",
+            "ERR(name)?",
+            "let r = ERR(name); r",
+        ] {
+            let body = body.replace("ERR", err);
+            found(&[&format!(
+                "f {{ if let Err(e) = up(p.name) {{ see(e) }} }}
+                 fn up(name: String) -> Result<u8, String> {{ {body} }}"
+            )]);
+        }
+    }
+}

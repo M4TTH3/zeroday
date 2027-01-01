@@ -405,3 +405,63 @@ fn the_answer_of_a_trusted_check_can_be_in_a_variable() {
         );
     }
 }
+
+/// What these functions give is a clear yes or no, however it is written.
+#[test]
+fn a_check_can_say_it_in_many_ways() {
+    let start = r#"const COLS: [&str; 2] = ["a", "b"];"#;
+    for no in [
+        "None",
+        "Option::None",
+        "std::option::Option::None",
+        "core::option::Option::None",
+        "Option::<&str>::None",
+    ] {
+        let check = format!(
+            "fn ok(n: &str) -> Option<&str> {{ if COLS.contains(&n) {{ Some(n) }} else {{ {no} }} }}"
+        );
+        for body in [
+            "f { let Some(_) = ok(&p.name) else { return }; sqlx::query(p.name); }",
+            "f { if ok(&p.name).is_none() { return; } sqlx::query(p.name); }",
+            "f { ok(&p.name)?; sqlx::query(p.name); }",
+        ] {
+            each_has(0, &[&format!("{start} {check} {body}")]);
+        }
+    }
+    for no in [
+        "Err(1)",
+        "Result::Err(1)",
+        "core::result::Result::Err(1)",
+        "Err(1)?",
+    ] {
+        let check = format!(
+            "fn ok(n: &str) -> Result<(), u8> {{ if COLS.contains(&n) {{ Ok(()) }} else {{ {no} }} }}"
+        );
+        for body in [
+            "f { if ok(&p.name).is_err() { return; } sqlx::query(p.name); }",
+            "f { ok(&p.name)?; sqlx::query(p.name); }",
+        ] {
+            each_has(0, &[&format!("{start} {check} {body}")]);
+        }
+    }
+}
+
+/// Without a `break`, the last line of the block is what the function gives.
+#[test]
+fn a_check_in_a_block_with_a_label() {
+    let start = r#"const COLS: [&str; 2] = ["a", "b"];"#;
+    for check in [
+        "{ 'c: { if !COLS.contains(&n) { return false; } true } }",
+        "{ return 'c: { if !COLS.contains(&n) { return false; } true }; }",
+    ] {
+        for body in [
+            "f { if !ok(&p.name) { return; } sqlx::query(p.name); }",
+            "f { let is_ok = ok(&p.name); if is_ok { sqlx::query(p.name); } }",
+        ] {
+            each_has(
+                0,
+                &[&format!("{start} fn ok(n: &str) -> bool {check} {body}")],
+            );
+        }
+    }
+}

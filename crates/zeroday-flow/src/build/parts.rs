@@ -28,7 +28,9 @@ impl Builder<'_> {
                 Part::Field(name) => self.field(of, self.text(name), value),
                 Part::Number(number) => self.field(of, &number.to_string(), value),
                 Part::At(index) => self.item(reading, of, index, value),
-                Part::Behind => of.map_or(value, |of| self.unless_changing(of, value)),
+                Part::Behind | Part::Slice => {
+                    of.map_or(value, |of| self.unless_changing(of, value))
+                }
                 // `x?`
                 Part::Ok => of.map_or(value, |of| self.data_in(of, 0, value)),
                 _ => value,
@@ -81,6 +83,10 @@ impl Builder<'_> {
         spot: &Spot,
         mut value: Value,
     ) -> Value {
+        // In `let User { name, .. }: &User = &guard`, that is the name of `guard.user`.
+        if self.is_another_type(self.statement_of(step)) {
+            value = value.part(Path::VAGUE);
+        }
         let mut parts = &spot.parts[..];
         // The item of a `for` is like the list to us.
         if let [Part::Some, rest @ ..] = parts
@@ -133,7 +139,9 @@ impl Builder<'_> {
                 // `Json(user)` of a library.
                 (Part::Inside, value) if case.is_some_and(|names| !names.is_empty()) => value,
                 (Part::Number(_) | Part::Last(_) | Part::Inside, value) => value.part(Path::VAGUE),
-                (Part::Any | Part::At(_) | Part::Behind | Part::Error, value) => value,
+                (Part::Any | Part::At(_) | Part::Slice | Part::Behind | Part::Error, value) => {
+                    value
+                }
             };
         }
         value

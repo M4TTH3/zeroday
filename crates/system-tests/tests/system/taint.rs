@@ -554,25 +554,21 @@ fn a_write_through_a_pattern() {
 }
 
 #[test]
-#[ignore = "needs the new graph builder"]
 fn what_an_own_macro_gives_back() {
     check("what_an_own_macro_gives_back");
 }
 
 #[test]
-#[ignore = "needs the new graph builder"]
 fn both_sides_of_a_cfg_block() {
     check("both_sides_of_a_cfg_block");
 }
 
 #[test]
-#[ignore = "the graph reads a copy of a variable as the variable itself"]
 fn a_cfg_takes_a_value_apart() {
     check("a_cfg_takes_a_value_apart");
 }
 
 #[test]
-#[ignore = "needs the new graph builder"]
 fn a_pattern_on_the_left() {
     check("a_pattern_on_the_left");
 }
@@ -611,4 +607,19 @@ fn unreadable_code_is_unknown() {
     let issues = scan.issues();
     let lines: Vec<_> = issues.iter().map(|issue| &issue["line"]).collect();
     assert_eq!(lines, [13]);
+}
+
+#[test]
+fn checks_with_an_odd_end() {
+    check("checks_with_an_odd_end");
+}
+
+#[test]
+fn values_on_the_way() {
+    check("values_on_the_way");
+}
+
+#[test]
+fn names_with_their_type() {
+    check("names_with_their_type");
 }

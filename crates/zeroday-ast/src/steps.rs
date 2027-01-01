@@ -286,6 +286,8 @@ pub enum Part {
     Error,
     /// The item of a list or a map at this place.
     At(Var),
+    /// Some items of a list as a list of their own, as in `list[1..]`.
+    Slice,
     /// One of them, but nobody knows which.
     Any,
     /// What a reference leads to, as in `*user`.

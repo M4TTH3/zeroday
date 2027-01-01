@@ -324,7 +324,9 @@ impl<'a> Builder<'a> {
 
     /// Whether there is too much for another copy of a closure.
     fn is_full_of_copies(&mut self) -> bool {
-        let is_full = self.steps.len() > MAX_WITH_COPIES || self.values > MAX_VALUES_WITH_COPIES;
+        let is_full = self.steps.len() > MAX_WITH_COPIES
+            || self.blocks.len() > MAX_WITH_COPIES
+            || self.values > MAX_VALUES_WITH_COPIES;
         self.is_cut |= is_full;
         is_full
     }
@@ -711,5 +713,65 @@ mod tests {
     fn code_after_a_return_is_left_out() {
         let code = "fn f() { return; end() }";
         assert_eq!(blocks(code), [" -> 1", " -> 2", " -> "]);
+    }
+
+    /// Nothing depends on the answer yet, so there is only one way.
+    #[test]
+    fn a_no_in_a_variable_is_one_step() {
+        let code = "fn f(a: bool) { let b = !a; go(b); }";
+        assert_eq!(
+            blocks(code),
+            [
+                "a: bool -> 1",
+                "!a, let b = !a;, go(b), result -> 2",
+                " -> 3",
+                " -> ",
+            ]
+        );
+    }
+
+    /// All arms come right after the value. None of them has an empty block before it.
+    #[test]
+    fn a_match_goes_to_each_arm() {
+        let code = "fn f(a: u8) { match a { 1 => go(1), _ => go(2) } }";
+        assert_eq!(
+            blocks(code)[..3],
+            ["a: u8 -> 2, 1", "go(2), go(2) -> 3", "go(1), go(1) -> 3"]
+        );
+    }
+
+    /// A list without more items says nothing about what was in it.
+    #[test]
+    fn the_end_of_a_for_says_nothing() {
+        let code = "fn f(a: A) { for b in a { go(b); } end(); }";
+        assert_eq!(blocks(code)[1], " -> 3, 2");
+    }
+
+    /// The name in a `matches!` gets its value from all of it, which is what a route shows.
+    #[test]
+    fn a_name_in_a_matches() {
+        let code = "fn f(a: Option<u8>) { if matches!(a, Some(n) if n > 1) { go(1); } }";
+        assert_eq!(blocks(code)[1], "matches!(a, Some(n) if n > 1) -> 3, 2");
+    }
+
+    /// Nobody reads these tuples, so they get no step.
+    #[test]
+    fn a_tuple_that_is_taken_apart() {
+        let code =
+            "fn f(a: A) { (b, c) = (c, b); let (Some(d), Some(e)) = (x(), y()) else { return }; }";
+        assert_eq!(blocks(code)[0], "a: A, x(), y() -> 2, 1");
+    }
+
+    /// Only the call that gets a closure runs it, also if it is in a `Box` or a `Some`.
+    #[test]
+    fn a_closure_for_a_call_runs_once() {
+        for code in [
+            "fn f() { run(|| go(1)); }",
+            "fn f() { run(Box::new(|| go(1))); }",
+            "fn f() { run(Some(|| go(1))); }",
+        ] {
+            let steps = blocks(code).join(", ");
+            assert_eq!(steps.matches("|| go(1) ->").count(), 1, "{code}: {steps}");
+        }
     }
 }

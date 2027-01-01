@@ -16,7 +16,7 @@ pub async fn of_a_pair(Query(p): Query<Params>, db: PgPool) {
 
 pub async fn of_a_search(Query(p): Query<Params>, db: PgPool) {
     let mut sql = String::new();
-    Search { sql, .. } = Search { page: 1, sql: p.name };
+    Search { page: _, sql } = Search { page: 1, sql: p.name };
     sqlx::query(&sql).execute(&db).await; // expect: sql-injection
 }
 

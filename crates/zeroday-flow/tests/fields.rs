@@ -645,3 +645,36 @@ fn a_text_has_what_its_impl_reads() {
     ];
     all_are_found(&visible.each_ref().map(String::as_str));
 }
+
+/// The pattern takes `guard.user` apart, and not `guard`.
+#[test]
+fn a_pattern_with_a_type_that_another_one_stands_for() {
+    let start = "struct P { name: String } struct User { name: String, id: u8 }
+        struct Guard { user: User, name: String }
+        impl Deref for Guard { type Target = User; fn deref(&self) -> &User { &self.user } }";
+    let guard = "let g = Guard { user: User { name: p.name, id: 1 }, name: x() };";
+    for body in [
+        "let User { name, .. }: &User = &g; sqlx::query(name);",
+        "let User { name: other, .. }: &User = &g; sqlx::query(other);",
+        "let u @ User { name, .. }: &User = &g; sqlx::query(name);",
+        "let u: &User = &g; let User { name, .. } = u; sqlx::query(name);",
+    ] {
+        all_are_found(&[&format!("{start} f {{ {guard} {body} }}")]);
+    }
+}
+
+/// What a request gets through its methods is in it.
+#[test]
+fn a_value_goes_in_through_a_method() {
+    all_are_found(&[
+        "f { let mut r = Request::new(body()); *r.uri_mut() = p.name.parse()?; sqlx::query(r); }",
+        "f { let mut r = Request::new(body()); *r.url_mut() = p.name; sqlx::query(r); }",
+    ]);
+}
+
+/// For `(StatusCode::OK, page)`, the answer is the `page`.
+#[test]
+fn an_answer_is_the_last_part_of_a_tuple() {
+    all_are_found(&["f { sqlx::query((StatusCode::OK, p.name).into_response()); }"]);
+    none_are_found(&["f { sqlx::query((p.name, x()).into_response()); }"]);
+}

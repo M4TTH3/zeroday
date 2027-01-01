@@ -116,7 +116,7 @@ impl Cutter<'_> {
                 }
                 Kind::Binding {
                     inner: Some(inner), ..
-                } if self.text_of(inner) == ".." => (part, list.clone()),
+                } if self.text_of(inner) == ".." => (part, list.part(Part::Slice)),
                 _ if has_one => (part, from.clone()),
                 _ => (part, from.part(place)),
             };

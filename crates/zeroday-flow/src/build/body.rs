@@ -117,6 +117,13 @@ impl Builder<'_> {
                 reading.values[to.index()] = self.error_to_return(reading, from.var);
                 return;
             }
+            // `a` gets another value before somebody reads this copy of it.
+            StepKind::Copy { to, from } if reading.code.is_kept[to.index()] => {
+                let value = self.read_spot(reading, node, from);
+                let copy = self.new_value();
+                self.set(node, copy, vec![value]);
+                (*to, Value::In(copy, node, Path::WHOLE))
+            }
             // The last value of a branch.
             StepKind::Copy { to, from } if reading.code.roles[to.index()] == Role::Result => {
                 (*to, reading.value(from.var))
@@ -202,15 +209,8 @@ impl Builder<'_> {
             }
             _ => return,
         };
-        let is_an_item = of.parts.iter().any(|part| match *part {
-            Part::At(index) => {
-                let index = reading.code_of(index);
-                index.is_none_or(|index| !self.is_all_of_it(index))
-            }
-            Part::Any => true,
-            _ => false,
-        });
-        if is_an_item {
+        let mut parts = of.parts.iter();
+        if parts.any(|part| matches!(part, Part::At(_) | Part::Slice | Part::Any)) {
             self.items.insert(step.node);
         }
         if is_mutable {
@@ -309,10 +309,12 @@ impl Builder<'_> {
             return;
         };
         let place = var.index();
-        // For `x?`, the value comes after the question.
-        if reading
-            .real_maker(var)
-            .is_some_and(|step| step.node == node)
+        // For `x?`, the value comes after the question. That of a function or a block never does.
+        let is_result = code.roles[place] == Role::Result;
+        if !is_result
+            && reading
+                .real_maker(var)
+                .is_some_and(|step| step.node == node)
         {
             return;
         }
@@ -531,11 +533,6 @@ impl Builder<'_> {
             return self.set(node, var, vec![value]);
         }
         let statement = self.statement_of(node);
-        let is_another = self.is_another_type(statement);
-        let value = match is_another {
-            true => value.part(Path::VAGUE),
-            false => value,
-        };
         let value = self.if_picked(node, value);
         let var = self.named(name);
         if let (Value::In(from, _, part), StepKind::Ref { is_mutable, .. }) = (value, &step.kind)
@@ -553,7 +550,7 @@ impl Builder<'_> {
         }
         // `let run = load;`
         if from.parts.is_empty()
-            && !is_another
+            && !self.is_another_type(statement)
             && let Some(code) = reading.source(from.var)
             && !matches!(self.tree.kind(code), Kind::Named { .. })
         {
@@ -577,16 +574,22 @@ impl Builder<'_> {
     /// The code that gives a variable of a pattern its value, such as the `let`. For an arm of a
     /// `match`, that is its pattern.
     pub(super) fn statement_of(&self, binding: NodeId) -> NodeId {
-        if self.file.names.variable(binding).is_none() {
+        let is_pattern = |node| {
+            matches!(
+                self.tree.kind(node),
+                Kind::AnyOf { .. }
+                    | Kind::Binding { .. }
+                    | Kind::Named { .. }
+                    | Kind::Pattern { .. }
+            )
+        };
+        if !is_pattern(binding) {
             return binding;
         }
         let mut pattern = binding;
         for around in self.tree.around(binding) {
             match self.tree.kind(around) {
-                Kind::AnyOf { .. }
-                | Kind::Binding { .. }
-                | Kind::Named { .. }
-                | Kind::Pattern { .. } => pattern = around,
+                _ if is_pattern(around) => pattern = around,
                 // `matches!(x, Some(y) if y > 1)` is a `match` with one arm.
                 Kind::Arm { .. } => {
                     let code = self.tree.around(around).nth(1);
@@ -606,7 +609,7 @@ impl Builder<'_> {
 
     /// Whether this is something like `let user: &User = &guard;`, where the value turns into one
     /// of another type.
-    fn is_another_type(&self, statement: NodeId) -> bool {
+    pub(super) fn is_another_type(&self, statement: NodeId) -> bool {
         match *self.tree.kind(statement) {
             Kind::Let {
                 pattern,

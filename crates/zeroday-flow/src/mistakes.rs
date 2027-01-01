@@ -376,7 +376,8 @@ impl Look<'_> {
                 false => Fit::No,
             };
         }
-        if let Kind::Macro { .. } = file.tree.kind(call.node) {
+        let code = file.tree.call(call.node);
+        if code.as_ref().is_some_and(CallCode::is_macro) {
             return match self.project.is_exactly_named(call, entry.described.name) {
                 true => Fit::Macro,
                 false => Fit::No,
@@ -393,7 +394,7 @@ impl Look<'_> {
             receiver: Some(node),
             name,
             ..
-        }) = file.tree.call(call.node)
+        }) = code
         else {
             return match can_be() {
                 true => Fit::Good,

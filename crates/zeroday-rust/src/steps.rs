@@ -320,11 +320,14 @@ impl<'a> Cutter<'a> {
         }
     }
 
-    /// What `list[index]` is. A part such as `list[1..]` is a list too, and not one of the items.
+    /// What `list[index]` is.
     fn item(&mut self, list: Var, index: NodeId) -> Spot {
         let at = self.something(index);
         match self.tree.kind(index) {
-            Kind::Other { name, .. } if *name == "range" => list.into(),
+            Kind::Other { name, .. } if *name == "range" => match self.text_of(index) {
+                ".." => list.into(),
+                _ => Spot::from(list).part(Part::Slice),
+            },
             _ => Spot::from(list).part(Part::At(at)),
         }
     }
@@ -536,10 +539,9 @@ impl<'a> Cutter<'a> {
         let names = self.file.names.globals(name);
         names.iter().all(|full| {
             let owner = full.strip_suffix(last).unwrap_or(full);
-            matches!(
-                owner,
-                "" | "std::result::Result::" | "std::option::Option::"
-            )
+            // `Result::Err` is the same, also with the `Result` of another library.
+            let is_known = owner.ends_with("Result::") || owner.ends_with("Option::");
+            owner.is_empty() || is_known && !self.project.is_own(full)
         })
     }
 

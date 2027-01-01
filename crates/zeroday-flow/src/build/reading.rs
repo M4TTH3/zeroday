@@ -1,5 +1,6 @@
 //! The steps of some code, and what is known about its variables while we go through them.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use zeroday_ast::steps::{
@@ -23,6 +24,8 @@ pub(super) struct Code {
     pub(super) is_read: Vec<bool>,
     /// Whether something is written to what the variable leads to.
     pub(super) is_written_to: Vec<bool>,
+    /// Whether this is a copy of a variable that has another value when somebody reads the copy.
+    pub(super) is_kept: Vec<bool>,
 }
 
 /// What a variable of a [`Body`] is for.
@@ -108,6 +111,7 @@ impl Code {
                 matches!(&step.kind, StepKind::Copy { from, .. } if from.parts.is_empty());
             is_whole && !step.is_done
         };
+        let kept = kept(&body);
         let roles = body.names.iter().zip(&makers).enumerate();
         let roles = roles.map(|(var, (name, makers))| match (name, &makers[..]) {
             (Some(name), _) => Role::Named(*name),
@@ -130,8 +134,44 @@ impl Code {
             asked_in,
             is_read,
             is_written_to,
+            is_kept: kept,
         }
     }
+}
+
+/// The copies that somebody reads after the variable got another value, as in
+/// `#[cfg(unix)] let (a, b) = a`. That sets `a` first, and then reads the old one for `b`. Only
+/// within one block, because nobody writes it in another way.
+fn kept(body: &Body) -> Vec<bool> {
+    let count = body.names.len();
+    let mut kept = vec![false; count];
+    // The step that gave each variable its value last, by number.
+    let mut set_at = vec![0; count];
+    let mut number = 0;
+    for block in &body.blocks {
+        // Each copy, with the variable and the step that made it.
+        let mut copies: HashMap<steps::Var, (steps::Var, usize)> = HashMap::new();
+        for step in &block.steps {
+            number += 1;
+            step.kind.each_read(&mut |var| {
+                let copy = copies.get(&var);
+                kept[var.index()] |=
+                    copy.is_some_and(|&(of, made_at)| set_at[of.index()] > made_at);
+            });
+            let Some(to) = step.kind.sets() else {
+                continue;
+            };
+            set_at[to.index()] = number;
+            if let StepKind::Copy { from, .. } = &step.kind
+                && from.parts.is_empty()
+                && body.names[to.index()].is_none()
+                && body.names[from.var.index()].is_some()
+            {
+                copies.insert(to, (from.var, number));
+            }
+        }
+    }
+    kept
 }
 
 impl Reading {
@@ -209,8 +249,10 @@ impl Reading {
             }
             _ => None,
         };
-        std::iter::successors(Some(spot), before)
-            .any(|spot| self.is_an_item(spot.var) || spot.parts.contains(&Part::Any))
+        std::iter::successors(Some(spot), before).any(|spot| {
+            let mut parts = spot.parts.iter();
+            self.is_an_item(spot.var) || parts.any(|part| matches!(part, Part::Any | Part::Slice))
+        })
     }
 
     /// Whether a spot is a field such as `user.name`, or what a reference to one leads to.

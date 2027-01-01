@@ -210,6 +210,7 @@ impl Text<'_> {
             Part::Some => ".some".to_owned(),
             Part::Error => ".error".to_owned(),
             Part::At(place) => format!("[{}]", self.var(place)),
+            Part::Slice => "[..]".to_owned(),
             Part::Any => "[?]".to_owned(),
             Part::Behind => ".*".to_owned(),
         }

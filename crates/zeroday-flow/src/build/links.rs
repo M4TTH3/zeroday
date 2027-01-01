@@ -281,11 +281,6 @@ impl Builder<'_> {
         }
     }
 
-    /// Whether this is the `..` in `list[..]`.
-    pub(super) fn is_all_of_it(&self, index: NodeId) -> bool {
-        self.text(self.tree.node(index).span) == ".."
-    }
-
     /// Whether some code is an item of a list, or a part of one.
     pub(super) fn is_an_item(&self, node: NodeId) -> bool {
         self.items.contains(&node)
