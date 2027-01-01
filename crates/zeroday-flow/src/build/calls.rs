@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use zeroday_ast::steps::{self, Callee};
+use zeroday_ast::steps::{self, Callee, Part};
 use zeroday_ast::{CallFact, Kind, NodeId, macro_name};
 
 use super::closures::{Late, Passed};
@@ -84,39 +84,32 @@ impl Builder<'_> {
         callee: Callee,
         vars: &[steps::Var],
     ) -> Option<Value> {
-        let tree = self.tree;
-        let values: Vec<Value> = vars.iter().map(|&var| reading.value(var)).collect();
-        let with_values = |args: &[NodeId], values: &[Value]| -> Vec<Arg> {
-            let all = args.iter().zip(values);
-            all.map(|(&code, &value)| Arg::new(code, value)).collect()
+        let args = vars.iter().map(|&var| {
+            let code = reading.code_of(var).unwrap_or(node);
+            Arg::new(code, reading.value(var))
+        });
+        let mut args: Vec<Arg> = args.collect();
+        let code = match callee {
+            Callee::Method(_) if self.is_set_through(node) => return None,
+            Callee::Method(_) if !args.is_empty() => {
+                let receiver = args.remove(0);
+                return Some(self.method_call(node, receiver.code, receiver.value, args));
+            }
+            Callee::Macro(name) => return Some(self.macro_call(node, name, args)),
+            Callee::Function(name) => name,
+            Callee::Value(var) if reading.name_of(var).is_none() => reading.code_of(var)?,
+            _ => self.tree.name_node(node),
         };
-        match tree.kind(node) {
-            Kind::MethodCall { receiver, args, .. } => {
-                if self.is_set_through(node) {
-                    return None;
-                }
-                let (&value, values) = values.split_first()?;
-                let args = with_values(args, values);
-                Some(self.method_call(node, *receiver, value, args))
-            }
-            Kind::Macro { path, args } => {
-                Some(self.macro_call(node, *path, with_values(args, &values)))
-            }
-            // `check.then(|| load(name))` runs the closure right here.
-            Kind::Closure { .. } => {
-                let mut results = self.run_closures(&[], &[node], None, |_, _| None);
-                Some(results.pop().unwrap_or(FIXED))
-            }
-            Kind::Call { callee: code, args } => {
-                // `Box::new(|x| x + 1)` in another call is only the closure.
-                if self.is_for_a_call(reading, node) {
-                    return None;
-                }
-                let function = self.function_value(reading, callee, *code);
-                Some(self.call(node, *code, function, with_values(args, &values)))
-            }
-            _ => None,
+        // `check.then(|| load(name))` runs the closure right here.
+        if code == node {
+            return Some(self.closure(node, None, |_, _| None));
         }
+        // `Box::new(|x| x + 1)` in another call is only the closure.
+        if self.is_for_a_call(reading, node) {
+            return None;
+        }
+        let function = self.function_value(reading, callee, code);
+        Some(self.call(node, code, function, args))
     }
 
     /// What is called in `run(x)`, which is fixed for the name of a function.
@@ -170,14 +163,21 @@ impl Builder<'_> {
         &mut self,
         reading: &Reading,
         node: NodeId,
+        part: Part,
         inside: steps::Var,
     ) -> Option<Value> {
         let value = reading.value(inside);
-        let (callee, arg) = match *self.tree.kind(node) {
-            Kind::Call { callee, ref args } => (callee, args[0]),
-            _ => return Some(value),
-        };
-        if self.is_err(callee) {
+        let is_error = part == Part::Error && self.follows_errors();
+        // A language can have another way to write it.
+        if !self.tree.call(node).is_some_and(|call| call.is_function()) {
+            return Some(match is_error {
+                true => self.new_error(node, value),
+                false => value,
+            });
+        }
+        let callee = self.tree.name_node(node);
+        let arg = reading.code_of(inside).unwrap_or(node);
+        if is_error {
             let result = self.add_call(node, vec![Arg::ready(arg, value)], None, false);
             return Some(self.with_error(node, result, value));
         }

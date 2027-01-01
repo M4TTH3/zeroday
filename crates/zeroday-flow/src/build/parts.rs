@@ -12,10 +12,7 @@ use crate::library;
 impl Builder<'_> {
     /// The value at some place, as `node` reads it.
     pub(super) fn read_spot(&mut self, reading: &Reading, node: NodeId, spot: &Spot) -> Value {
-        let known = match reading.name_of(spot.var) {
-            Some(name) => Value::In(self.named(name), node, Path::WHOLE),
-            None => reading.value(spot.var),
-        };
+        let known = reading.value(spot.var);
         let is_pattern = matches!(
             self.tree.kind(node),
             Kind::Assign { .. } | Kind::Binding { .. } | Kind::Named { .. }
@@ -23,31 +20,41 @@ impl Builder<'_> {
         if is_pattern {
             return self.taken_apart(reading, node, spot, known);
         }
-        let value = known.read_at(node);
-        let Some(source) = reading.source(spot.var) else {
-            return value;
-        };
-        match spot.parts[..] {
-            [Part::Field(name)] => self.field(source, self.text(name), value),
-            [Part::Number(number)] => self.field(source, &number.to_string(), value),
-            [Part::At(index)] => self.item(reading, source, index, value),
-            [Part::Behind] => self.unless_changing(source, value),
-            // `x?`
-            [Part::Ok] => self.data_in(source, 0, known).read_at(node),
-            _ => value,
-        }
+        // The code of the whole value has a type. For a part of a part, there is no such code.
+        let mut source = reading.source(spot.var);
+        spot.parts.iter().fold(known.read_at(node), |value, &part| {
+            let of = source.take();
+            match part {
+                Part::Field(name) => self.field(of, self.text(name), value),
+                Part::Number(number) => self.field(of, &number.to_string(), value),
+                Part::At(index) => self.item(reading, of, index, value),
+                Part::Behind => of.map_or(value, |of| self.unless_changing(of, value)),
+                // `x?`
+                Part::Ok => of.map_or(value, |of| self.data_in(of, 0, value)),
+                _ => value,
+            }
+        })
     }
 
     /// The `user.name` of a `user`.
-    fn field(&self, of: NodeId, name: &str, value: Value) -> Value {
-        match self.gives_the_inside(of, name) {
+    fn field(&self, of: Option<NodeId>, name: &str, value: Value) -> Value {
+        match of.is_some_and(|of| self.gives_the_inside(of, name)) {
             true => value,
             false => value.part(self.about.fields.part(name)),
         }
     }
 
     /// The `list[index]` of a `list`.
-    fn item(&self, reading: &Reading, of: NodeId, index: steps::Var, value: Value) -> Value {
+    fn item(
+        &self,
+        reading: &Reading,
+        of: Option<NodeId>,
+        index: steps::Var,
+        value: Value,
+    ) -> Value {
+        let Some(of) = of else {
+            return value.part(Path::VAGUE);
+        };
         let is_in_a_list = reading
             .source(index)
             .is_some_and(|index| self.is_in_a_list(of, index));

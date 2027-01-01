@@ -4,7 +4,8 @@
 //! which variables it can change, a closure is where somebody runs it, and every value knows which
 //! part of which variable it is.
 //!
-//! - `body` goes through the steps of a function or a closure, one after another.
+//! - `reading` has the steps of a function or a closure, and what is known about them so far.
+//! - `body` goes through these steps, one after another, and `next` through the ends of blocks.
 //! - `parts` knows which part of a variable a value is, and `questions` what a test says about it.
 //! - `calls` puts a call together, and `closures` runs the code that it gets.
 //! - `links` knows what else changes with a variable, as after `let r = &mut name`.
@@ -170,19 +171,22 @@ impl<'a> Builder<'a> {
         function: Place,
         finds_given: bool,
     ) -> Option<(Self, Var)> {
-        let mut builder = Builder::new(about, constants, function, finds_given);
-        let (result, last) = (builder.new_value(), builder.new_block());
-        builder.exits.push(Exit {
+        Builder::new(about, constants, function, finds_given).run()
+    }
+
+    fn run(mut self) -> Option<(Self, Var)> {
+        let (result, last) = (self.new_value(), self.new_block());
+        self.exits.push(Exit {
             leave: last,
             result,
         });
-        builder.read_code(function.node, After::Leaves, None);
-        builder.current = last;
-        if let Kind::Function { .. } = builder.tree.kind(function.node) {
-            builder.run_late(0);
+        self.read_code(self.function, After::Leaves, None);
+        self.current = last;
+        if let Kind::Function { .. } = self.tree.kind(self.function) {
+            self.run_late(0);
         }
-        builder.go(END, None);
-        (!builder.is_full()).then_some((builder, result))
+        self.go(END, None);
+        (!self.is_full()).then_some((self, result))
     }
 }
 
@@ -416,21 +420,7 @@ impl<'a> Builder<'a> {
 
     /// The value of a constant that a source is in, as if a function without inputs gave it.
     fn constant(&mut self, node: NodeId) -> Value {
-        let to = self.new_value();
-        let call = Action::Call(Call {
-            about: About::Run,
-            to,
-            args: Vec::new(),
-            closures: Vec::new(),
-            itself: Vec::new(),
-            is_unclear: false,
-            changes: Vec::new(),
-            shared: Vec::new(),
-            functions: Vec::new(),
-        });
-        let step = self.step(node, call);
-        self.vars[to.0 as usize].call = Some(step);
-        Value::In(to, node, Path::WHOLE)
+        self.ask_about(node, Vec::new(), About::Run)
     }
 
     fn picked(&mut self, node: NodeId, value: Value, about: About) -> Value {
@@ -443,7 +433,7 @@ impl<'a> Builder<'a> {
         picked
     }
 
-    /// Adds a step that is there because a rule asks for some code.
+    /// Adds a call that nobody wrote, mostly because a rule asks for some code.
     fn ask_about(&mut self, node: NodeId, args: Vec<Value>, about: About) -> Value {
         let to = self.new_value();
         let call = Action::Call(Call {
@@ -564,6 +554,9 @@ impl<'a> Builder<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod by_hand;
 
 #[cfg(test)]
 mod tests {

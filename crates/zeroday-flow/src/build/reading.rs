@@ -164,6 +164,12 @@ impl Reading {
         self.sources[var.index()]
     }
 
+    /// The same, also for a closure or another value that we do not read where it is made.
+    pub(super) fn code_of(&self, var: steps::Var) -> Option<NodeId> {
+        let maker = || self.code.body.made_by(var).map(|step| step.node);
+        self.source(var).or_else(maker)
+    }
+
     /// The value of some code that was read before.
     pub(super) fn value_of(&self, code: NodeId) -> Option<Value> {
         let var = self.code.body.values_of(code).next()?;
@@ -171,7 +177,7 @@ impl Reading {
     }
 
     /// The step that made a value, if it is only one.
-    pub(super) fn made_by(&self, var: steps::Var) -> Option<&steps::Step> {
+    pub(super) fn real_maker(&self, var: steps::Var) -> Option<&steps::Step> {
         let (block, place) = self.code.makers[var.index()]?;
         Some(&self.code.body.blocks[block].steps[place])
     }
@@ -183,7 +189,7 @@ impl Reading {
 
     /// Whether this is what a `for` gives in each round.
     pub(super) fn is_an_item(&self, var: steps::Var) -> bool {
-        let maker = self.made_by(var).map(|step| &step.kind);
+        let maker = self.real_maker(var).map(|step| &step.kind);
         matches!(
             maker,
             Some(StepKind::Call {
@@ -195,7 +201,7 @@ impl Reading {
 
     /// Whether this is a part of what a `for` gives in each round, or some item of a list.
     pub(super) fn is_one_of_several(&self, spot: &Spot) -> bool {
-        let before = |spot: &&Spot| match &self.made_by(spot.var)?.kind {
+        let before = |spot: &&Spot| match &self.real_maker(spot.var)?.kind {
             StepKind::Copy { from, .. } | StepKind::Ref { of: from, .. }
                 if self.name_of(spot.var).is_none() =>
             {
@@ -205,6 +211,15 @@ impl Reading {
         };
         std::iter::successors(Some(spot), before)
             .any(|spot| self.is_an_item(spot.var) || spot.parts.contains(&Part::Any))
+    }
+
+    /// Whether a spot is a field such as `user.name`, or what a reference to one leads to.
+    pub(super) fn is_a_field(&self, spot: &Spot) -> bool {
+        let last = match &self.real_maker(spot.var).map(|step| &step.kind) {
+            Some(StepKind::Ref { of, .. }) if spot.parts.is_empty() => of.parts.last(),
+            _ => spot.parts.last(),
+        };
+        matches!(last, Some(Part::Field(_) | Part::Number(_)))
     }
 
     /// Whether a variable only says yes or no, so that each branch before it knows which one.

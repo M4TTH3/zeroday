@@ -129,7 +129,8 @@ pub struct Step {
     pub kind: StepKind,
 }
 
-/// What a step does.
+/// What a step does. It can use any variable as it is, also one with a name. Rust code always gets
+/// a [`StepKind::Copy`] first, because what is in a variable can change before the step runs.
 #[derive(Debug, PartialEq)]
 pub enum StepKind {
     /// The function gets an input.
@@ -202,7 +203,8 @@ pub enum StepKind {
         /// What goes in.
         from: Var,
     },
-    /// Runs a function, a method or a macro.
+    /// Runs a function, a method or a macro. If that has a name, [`Tree::call`](crate::Tree::call)
+    /// has to find the same call for this code. Without that, no rule could ask for it.
     Call {
         /// The result.
         to: Var,

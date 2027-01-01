@@ -72,7 +72,7 @@ impl Builder<'_> {
 
     /// The `a == b` or `a != b` that gives a value.
     fn comparison(&self, reading: &Reading, on: steps::Var) -> Option<Comparison> {
-        let maker = reading.made_by(on)?;
+        let maker = reading.real_maker(on)?;
         let StepKind::Op {
             sign: Sign::Written(sign),
             args,
@@ -96,7 +96,7 @@ impl Builder<'_> {
 
     /// The code of a question that the function asked before, as for `if ok`.
     fn asked_before(&mut self, reading: &Reading, on: steps::Var) -> Option<NodeId> {
-        let maker = reading.made_by(on)?;
+        let maker = reading.real_maker(on)?;
         let is_name = matches!(&maker.kind, StepKind::Copy { from, .. }
             if from.parts.is_empty() && reading.name_of(from.var).is_some());
         is_name.then(|| self.earlier_test(maker.node))?

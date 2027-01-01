@@ -1,6 +1,6 @@
 //! Where a function goes after the steps of a block. That can depend on an answer.
 
-use zeroday_ast::steps::{self, BlockId, EndKind, Is, Mark, StepKind};
+use zeroday_ast::steps::{self, BlockId, EndKind, Is, Mark, Part, StepKind};
 use zeroday_ast::{ExitKind, Kind, NodeId, macro_name};
 
 use super::answers::given_by_macro;
@@ -10,6 +10,9 @@ use crate::graph::{Test, Value};
 
 impl Builder<'_> {
     pub(super) fn read_end(&mut self, reading: &mut Reading, end: &steps::End, is_endless: bool) {
+        if let Some(var) = end.kind.reads() {
+            self.read_name(reading, var);
+        }
         match &end.kind {
             EndKind::Never => {}
             EndKind::Goto(to) => self.go(reading.block(*to), None),
@@ -163,13 +166,17 @@ impl Builder<'_> {
         ) {
             return;
         }
-        let maker = value.and_then(|value| reading.made_by(value));
+        let maker = value.and_then(|value| reading.real_maker(value));
+        // For `x?`, `bail!` and a `throw`, nobody wrote the result with the error in it.
+        let fails = how == Some(ExitKind::Error) && maker.is_some_and(|step| step.node == node);
         let known = value.map(|value| reading.value(value));
         let is_last = !matches!(self.tree.kind(node), Kind::Return { .. });
         match (reading.after, maker.map(|step| (&step.kind, step.is_done))) {
             // `x?` and `bail!`.
-            (_, Some((StepKind::Make { .. }, false))) => {
-                let error = value.and_then(|value| reading.values[value.index()]);
+            (_, Some((StepKind::Make { parts, .. }, _)))
+                if fails && let [(Part::Error, error)] = parts[..] =>
+            {
+                let error = reading.values[error.index()];
                 return self.fail(node, error.filter(|_| self.follows_errors()));
             }
             // We do not know what a macro gives back.

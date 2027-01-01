@@ -98,6 +98,7 @@ impl Builder<'_> {
 
     fn read_step(&mut self, reading: &mut Reading, step: &steps::Step, is_over: bool) {
         let node = step.node;
+        step.kind.each_read(&mut |var| self.read_name(reading, var));
         let (to, value) = match &step.kind {
             StepKind::Input { to, first, last } => {
                 return self.read_input(reading, node, *to, *first as usize..=*last as usize);
@@ -150,10 +151,12 @@ impl Builder<'_> {
                     reading.sources[to.index()] = Some(node);
                     return;
                 }
-                (Shape::Result, &[(_, inside)]) => match self.make_result(reading, node, inside) {
-                    Some(value) => (*to, value),
-                    None => return,
-                },
+                (Shape::Result, &[(part, inside)]) => {
+                    match self.make_result(reading, node, part, inside) {
+                        Some(value) => (*to, value),
+                        None => return,
+                    }
+                }
                 _ => (*to, self.make_parts(reading, node, *what, parts, *base)),
             },
             StepKind::Call { to, callee, args } => {
@@ -184,6 +187,17 @@ impl Builder<'_> {
             StepKind::Mark(_) => return,
         };
         self.gets(reading, node, to, value, is_over);
+    }
+
+    /// Puts the value of a variable with a name where the next step looks for it. Its code is where
+    /// it was created, because that has a type.
+    pub(super) fn read_name(&mut self, reading: &mut Reading, var: steps::Var) {
+        if let Some(name) = reading.name_of(var) {
+            let code = self.file.names.created_at(name);
+            let value = Value::In(self.named(name), code, Path::WHOLE);
+            reading.values[var.index()] = Some(value);
+            reading.sources[var.index()] = Some(code);
+        }
     }
 
     /// Gives a variable without a name its value.
@@ -252,7 +266,10 @@ impl Builder<'_> {
         };
         let place = var.index();
         // For `x?`, the value comes after the question.
-        if reading.made_by(var).is_some_and(|step| step.node == node) {
+        if reading
+            .real_maker(var)
+            .is_some_and(|step| step.node == node)
+        {
             return;
         }
         let is_new = reading.sources[place].replace(node).is_none();
@@ -574,8 +591,10 @@ impl Builder<'_> {
         is_added: bool,
     ) {
         let from = self.if_picked(node, reading.value(from));
-        let Some(target) = reading.source(at.var) else {
-            return;
+        // Mostly there is a reference to the part, and the code of that is `user.name`.
+        let target = match at.parts[..] {
+            [] => reading.source(at.var).unwrap_or(node),
+            _ => node,
         };
         if let (Some(var), Kind::Assign { value, .. }) =
             (self.variable(target), self.tree.kind(node))
@@ -586,15 +605,15 @@ impl Builder<'_> {
         let place = match self.set_through_a_method(target) {
             // For us, `*request.uri_mut() = a` is `request.uri_mut(a)`.
             Some((call, receiver)) => self.write_through(reading, call, receiver, from),
-            None => reading.value(at.var),
+            None => self.read_spot(reading, target, at),
         };
         // But `left -= 4` reads what was in there.
         if is_added {
             self.if_picked(target, place);
         }
         // `user.name = a` leaves nothing of the old name.
-        let replaced = match (self.tree.kind(target), place) {
-            (Kind::Field { .. }, Value::In(var, ..)) if !is_added => Some(var),
+        let replaced = match place {
+            Value::In(var, ..) if !is_added && reading.is_a_field(at) => Some(var),
             _ => None,
         };
         let links = self.behind(place, true).into_iter();

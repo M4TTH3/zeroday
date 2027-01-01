@@ -51,7 +51,7 @@ impl Builder<'_> {
         var: Option<steps::Var>,
         value: Value,
     ) -> Value {
-        let maker = var.and_then(|var| reading.made_by(var));
+        let maker = var.and_then(|var| reading.real_maker(var));
         let maker = maker.filter(|step| step.node == node);
         let is_not = maker.is_some_and(|step| match step.kind {
             StepKind::Op {
