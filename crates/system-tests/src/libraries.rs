@@ -68,6 +68,7 @@ pub fn all() -> Vec<Library> {
             .method("billing::Client::fetch", sends_to(2))
             .call("billing::Client::store", adds(1).to(0))
             .method("billing::quote", passes_on(0))
+            .call("billing::sql", does(RUN_SQL, 0))
             .method("billing::Client::get", sends_to(1))
             .method("billing::Client::quote", safe_for(RUN_SQL)),
     ]

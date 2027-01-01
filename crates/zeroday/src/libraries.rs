@@ -111,6 +111,10 @@ pub fn mistakes(project: &Project) -> Vec<Problem> {
                  `method`, where 0 is the value before the dot.",
                 name.to_owned(),
             ),
+            Wrong::OnlyMacro => (
+                "describes macros without the `!` at the end, so they do not count.",
+                name.to_owned(),
+            ),
             Wrong::SaidTwice(other) => (
                 "says two things about one call that has two names. Only what both say can hide \
                  something.",

@@ -46,6 +46,8 @@ pub enum Wrong {
     OnlyFunction,
     /// The other way round.
     OnlyMethod,
+    /// It is a macro, and there is no `!` at the end of its name.
+    OnlyMacro,
     /// This other entry says something else about the same call.
     SaidTwice(&'static str),
 }
@@ -141,6 +143,8 @@ struct Uses {
     /// then nobody counts them.
     most_args: Option<usize>,
     is_passed_on: bool,
+    /// How many macros have the name of this function.
+    macros: usize,
 }
 
 #[derive(Default)]
@@ -163,6 +167,7 @@ impl Found {
             uses.without_a_dot += more.without_a_dot;
             uses.most_args = uses.most_args.max(more.most_args);
             uses.is_passed_on |= more.is_passed_on;
+            uses.macros += more.macros;
         }
         self.twice.extend(other.twice);
         self.types.extend(other.types);
@@ -178,6 +183,8 @@ enum Fit {
     Good,
     /// Only the last name is the same.
     OnlyName,
+    /// It is a macro with the name of a function.
+    Macro,
     No,
 }
 
@@ -208,6 +215,7 @@ impl Entry {
             }
             let is_there = || !project.exactly_named(name).is_empty();
             return match uses.maybe {
+                0 if uses.macros > 0 => vec![Wrong::OnlyMacro],
                 // A server can call it, for example.
                 0 if is_there() => Vec::new(),
                 0 => vec![Wrong::NoCall],
@@ -333,6 +341,12 @@ impl Look<'_> {
                 false => Fit::No,
             };
         }
+        if let Kind::Macro { .. } = file.tree.kind(call.node) {
+            return match self.project.is_exactly_named(call, entry.described.name) {
+                true => Fit::Macro,
+                false => Fit::No,
+            };
+        }
         let can_be = || may_be(self.project, call, &entry.possible);
         // A module has no methods.
         let owner = entry.described.name.rsplit("::").nth(1);
@@ -452,9 +466,10 @@ impl Uses {
                 self.good += 1;
             }
             Fit::OnlyName => self.maybe += 1,
+            Fit::Macro => self.macros += 1,
             Fit::No => {}
         }
-        if matches!(candidate.fit, Fit::OnlyName | Fit::No) {
+        if matches!(candidate.fit, Fit::OnlyName | Fit::Macro | Fit::No) {
             return;
         }
         let Some(call) = file.tree.call(candidate.call) else {

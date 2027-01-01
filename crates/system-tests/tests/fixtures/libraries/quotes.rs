@@ -34,6 +34,11 @@ async fn macro_of_nobody(Query(name): Query<String>) {
     sqlx::query(&clean!(name));
 }
 
+/// The library file only has the function with this name.
+async fn macro_with_this_name(Query(name): Query<String>) {
+    sqlx::query(&billing::quote!(name));
+}
+
 async fn longer_type(Query(name): Query<String>, client: evil::billing::Client) {
     sqlx::query(&client.quote(&name));
 }

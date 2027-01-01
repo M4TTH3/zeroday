@@ -69,6 +69,10 @@ impl Described {
             return picked.sure.contains(&call);
         }
         let code = project.file(call.file).tree.call(call.node);
+        // `billing::quote!(name)` is something else than `billing::quote(name)`.
+        if code.is_some_and(|code| code.is_macro()) {
+            return false;
+        }
         let is_named = project.is_exactly_named(call, self.name);
         if !code.is_some_and(|code| code.is_method()) {
             return is_named;

@@ -245,7 +245,7 @@ fn a_danger_counts_if_it_is_possible() {
 fn a_cleaner_counts_if_it_is_sure() {
     let test = case("quotes").rules("sql-injection").libraries("quotes");
     // Everything but the first function.
-    let expected = [26, 30, 34, 38, 42, 46];
+    let expected = [26, 30, 34, 39, 43, 47, 51];
     assert_eq!(
         issues(&test, &[]),
         expected.map(|line| format!("{line} sql-injection"))
@@ -281,6 +281,8 @@ fn an_entry_that_does_nothing_is_a_problem() {
          billing::Client::get may be 1 call, billing::Client::quote may be 2 calls",
         ". the library file wrong describes functions with `method`, so the numbers of their \
          arguments may be wrong. Use `call`. billing::quote",
+        ". the library file wrong describes macros without the `!` at the end, so they do not count. \
+         billing::sql",
         ". the library file wrong describes methods with `call`, so the numbers of their arguments \
          may be wrong. Use `method`, where 0 is the value before the dot. billing::Client::store",
         ". the library file wrong has numbers of arguments that no call has. The first one is 0, \
