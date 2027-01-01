@@ -4,6 +4,7 @@ use zeroday_ast::Kind;
 
 use super::ranges::{end_sign, within};
 use super::{Asked, Side, Sign};
+use crate::macro_checks::Checked;
 use crate::maximums::is_unsigned;
 use crate::{Code, Condition, Literal};
 
@@ -48,17 +49,11 @@ pub(crate) fn asked_by(condition: Condition<'_>) -> Vec<Asked<'_>> {
             }
             between(left, sign, right)
         }
-        Kind::Macro { .. } => {
-            let sign = match code.library_macro() {
-                Some("assert_eq") => Sign::Equal,
-                Some("assert_ne") => Sign::NotEqual,
-                _ => return Vec::new(),
-            };
-            match (code.arg(0), code.arg(1)) {
-                (Some(left), Some(right)) => between(left, sign, right),
-                _ => Vec::new(),
-            }
-        }
+        Kind::Macro { .. } if !code.is_for_some_builds() => match code.compared_by_macro() {
+            Some(Checked::Equal([left, right])) => between(left, Sign::Equal, right),
+            Some(Checked::NotEqual([left, right])) => between(left, Sign::NotEqual, right),
+            _ => Vec::new(),
+        },
         Kind::MethodCall { receiver, .. } => {
             let on = code.at(receiver);
             by_method(code, on, is, &both)

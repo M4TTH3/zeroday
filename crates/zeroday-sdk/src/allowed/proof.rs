@@ -12,6 +12,7 @@ use super::facts::{about_variable, before, for_a_test, runs_for_a_yes};
 use super::goal::{Goal, Needs, Says};
 use super::yes::says_enough;
 use super::{Helpers, Wanted};
+use crate::macro_checks::Checked;
 use crate::{Code, Kind};
 
 /// How many goals to look at for one question. Real code has less than a hundred.
@@ -197,13 +198,13 @@ fn value_needs<'a>(value: Code<'a>, says: Says, question: &Question<'_, 'a>) -> 
                 _ => Needs::NEVER,
             }
         }
-        Kind::Macro { ref args, .. } if !says.is_good() => {
-            let is_equal_macro = matches!(value.name(), "assert_eq" | "debug_assert_eq");
-            match args[..] {
-                [left, right, ..] if is_equal_macro => {
-                    is_equal(value.at(left), value.at(right), says.is == Some(true))
-                }
-                _ => Needs::Any(for_a_test(value, says.is == Some(true))),
+        Kind::Macro { .. } if !says.is_good() => {
+            let is = says.is == Some(true);
+            match value.compared_by_macro() {
+                Some(Checked::Equal([left, right])) => is_equal(left, right, is),
+                // An `assert_ne!(a, b)` has a yes for this, and never counted here.
+                Some(Checked::NotEqual([left, right])) if !is => is_equal(left, right, true),
+                _ => Needs::Any(for_a_test(value, is)),
             }
         }
         Kind::Call { .. } | Kind::MethodCall { .. } => call_needs(value, says, question),

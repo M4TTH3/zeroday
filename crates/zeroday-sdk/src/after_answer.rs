@@ -78,11 +78,7 @@ impl<'a> Code<'a> {
     /// release build does not have the check in a `debug_assert!`, so everything after that can run.
     pub fn if_it_says(self, yes: bool) -> AfterAnswer<'a> {
         // Without a check, everything after it can run. That is so in a release build.
-        let is_debug = |code: Code| {
-            let name = code.library_macro();
-            name.is_some_and(|name| name.starts_with("debug_assert"))
-        };
-        let (cases, is_known) = match self.around().any(is_debug) {
+        let (cases, is_known) = match self.around().any(Code::is_for_some_builds) {
             true => (vec![Case::UNKNOWN], true),
             false => cases_of(self, yes),
         };

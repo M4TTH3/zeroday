@@ -18,6 +18,7 @@ use super::promises::{can_be, value};
 use super::ranges::{Loop, is_at_most, largest, smallest};
 use super::values::is_value;
 use crate::comparison::asked_by;
+use crate::macro_checks::Checked;
 use crate::{Code, Condition};
 
 /// So that strange code does not take forever. What comes after that limits nothing. With
@@ -159,16 +160,17 @@ fn checks_of_if<'a>(
 /// `check(count)?`.
 fn limited_after<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<'a>> {
     match *code.kind() {
-        Kind::Macro { ref args, .. } => {
-            let args: Vec<Code> = args.iter().map(|&arg| code.at(arg)).collect();
-            match (code.library_macro(), &args[..]) {
-                (Some("assert" | "ensure"), &[first, ..]) => limited_if(first, true, helpers),
-                (Some("assert_eq" | "assert_ne"), _) => {
-                    let said = Condition::new(code, Answer::new(code.place.node, true));
-                    asked_by(said).into_iter().flat_map(limits_of).collect()
+        Kind::Macro { .. } => {
+            let mut all = Vec::new();
+            for (checked, is) in code.checked_by_macro() {
+                if let Checked::Value(value) = checked {
+                    all.extend(limited_if(value, is, helpers));
+                } else {
+                    let said = Condition::new(code, Answer::new(code.place.node, is));
+                    all.extend(asked_by(said).into_iter().flat_map(limits_of));
                 }
-                _ => Vec::new(),
             }
+            all
         }
         // `&data[4..4 + count]` stops if there is less data.
         Kind::Index { index, .. } => {

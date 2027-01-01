@@ -368,9 +368,7 @@ fn sides(code: Code<'_>) -> Option<[Code<'_>; 2]> {
         {
             (*receiver, *args.first()?)
         }
-        Kind::Macro { args, .. } if code.library_macro() == Some("assert_eq") => {
-            (*args.first()?, *args.get(1)?)
-        }
+        Kind::Macro { .. } => return code.same_after_macro(),
         _ => return None,
     };
     Some([code.at(left), code.at(right)])

@@ -50,6 +50,7 @@ mod failed;
 mod field_values;
 mod findings;
 mod limits;
+mod macro_checks;
 mod macro_version;
 mod maximums;
 mod named;

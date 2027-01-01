@@ -9,6 +9,7 @@ use super::helper::{Made, without_a_look};
 use super::patterns::{asked_by, case_of, case_without, fits, options};
 use super::unknown::{Questions, Unknown, closure_around};
 use crate::error_end::{How, Run, Spot};
+use crate::macro_checks::Checked;
 use crate::{Code, Kind, Literal};
 
 /// So that strange code does not take forever. After that, more ways are possible.
@@ -784,13 +785,12 @@ impl<'a> Facts<'a> {
             return self.fits(pattern, value);
         }
         // `assert_eq!(check(), true)`
-        let name = question.library_macro()?;
-        let is_same = match name.rsplit('_').next() {
-            Some("eq") => true,
-            Some("ne") => false,
-            _ => return None,
+        let (sides, is_same) = match question.compared_by_macro()? {
+            Checked::Equal(sides) => (sides, true),
+            Checked::NotEqual(sides) => (sides, false),
+            Checked::Value(_) => return None,
         };
-        let [one, other] = [question.arg(0)?, question.arg(1)?].map(|side| self.value_of(side));
+        let [one, other] = sides.map(|side| self.value_of(side));
         one.is_same(other).map(|is| is == is_same)
     }
 }
