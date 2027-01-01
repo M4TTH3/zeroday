@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    CallFact, Concept, Entry, File, FileId, Guess, InMap, Kind, LIST, NodeId, OfResult, Passes,
-    Place, Project, READ_FILE, SEND_REQUEST, Span, Type, TypeFact, WRITE_FILE, fits_end, is_common,
-    macro_name,
+    CallFact, Concept, Entry, File, FileId, Framework, Guess, InMap, Kind, LIST, NodeId, OfResult,
+    Passes, Place, Project, READ_FILE, SEND_REQUEST, Span, Type, TypeFact, Visitors, WRITE_FILE,
+    fits_end, is_common, macro_name,
 };
 
 use crate::clients::Clients;
@@ -23,11 +23,9 @@ use crate::letters::{Filter, Letters};
 use crate::library;
 use crate::origins::{MadeBy, MadeFrom, Origins, Through};
 use crate::outgoing::{self, Outgoing};
-use crate::own_routes::{only_answers, takes_a_handler};
 use crate::route::Trail;
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Speed, Taint, Which};
-use crate::visitors::{self, Visitors};
 use crate::yours::{self, Gives, Said, Yours};
 
 /// Finds what a rule named.
@@ -294,7 +292,7 @@ impl<'a> Matcher<'a> {
             clients: Clients::of(project, taint),
             outgoing: Outgoing::default(),
             visitors: match taint.sources.iter().any(|s| s.0 == Origin::WebRequest) {
-                true => Visitors::of(project, is_about_paths),
+                true => visitors_of(project, is_about_paths),
                 false => Visitors::default(),
             },
             made: None,
@@ -500,7 +498,7 @@ impl<'a> Matcher<'a> {
 
     fn untrusted_by_itself(&self, project: &Project, param: Place) -> Option<Untrusted<'_>> {
         let file = project.file(param.file);
-        if self.visitors.has_input(param) || self.is_picked_source(param) {
+        if self.visitors.inputs.contains(&param) || self.is_picked_source(param) {
             return Some(Untrusted::All);
         }
         let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
@@ -528,7 +526,7 @@ impl<'a> Matcher<'a> {
         };
         let bounds = bounds.into_iter();
         todo.extend(bounds.map(|node| (Place { node, ..param }, false)));
-        let is_owned = visitors::is_owned(file, param.node);
+        let is_owned = file.tree.is_owned(param.node);
         while let Some((place, is_from_the_server)) = todo.pop() {
             if !seen.insert((place, is_from_the_server)) {
                 continue;
@@ -683,6 +681,19 @@ impl<'a> Matcher<'a> {
             _ => None,
         })
     }
+}
+
+/// What web frameworks fill in, without the types that hold no text from the visitor, such as a
+/// connection to the database.
+fn visitors_of(project: &Project, is_about_paths: bool) -> Visitors {
+    let mut visitors = project.libraries().visitors(project, is_about_paths);
+    for types in [&mut visitors.types, &mut visitors.lent_types] {
+        types.retain(|name, _| {
+            let ty = Type::new(name.as_str(), Vec::new());
+            !library::is_harmless(project, &ty, true, false)
+        });
+    }
+    visitors
 }
 
 /// The project's own functions that share their name with a well known one, if
@@ -1594,7 +1605,8 @@ impl<'a> Sites<'a> {
         let own = self.project.calls();
         let own = own.named_targets(self.project, self.place(call));
         let mut functions = own.iter();
-        !own.is_empty() && functions.all(|&at| only_answers(self.project, at, number))
+        let libraries = self.project.libraries();
+        !own.is_empty() && functions.all(|&at| libraries.only_answers(self.project, at, number))
     }
 
     /// The value of code that a rule found by itself.
@@ -2176,7 +2188,10 @@ impl<'a> Sites<'a> {
         if let Some(output) = self.outcome_by_rule(node, args) {
             return vec![output];
         }
-        if self.makes_a_hash(node, args) || takes_a_handler(self.project, self.place(node)) {
+        let libraries = self.project.libraries();
+        if self.makes_a_hash(node, args)
+            || libraries.takes_a_handler(self.project, self.place(node))
+        {
             return vec![Output::Library(Passes::Nothing)];
         }
         match self.own_functions(node) {

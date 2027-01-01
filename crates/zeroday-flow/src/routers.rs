@@ -16,12 +16,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use zeroday_ast::{
-    File, Kind, Literal, NodeId, Order, Place, Project, Tree, VariableId, macro_name,
+    File, HttpMethod, Kind, Literal, NodeId, Order, Place, Project, Tree, UNKNOWN, VariableId,
+    macro_name,
 };
 
-use crate::addresses::{self, UNKNOWN, join};
+use crate::addresses::{self, join};
 use crate::chains::{Branch, Chains, Layer, List, Lists};
-use crate::handlers::{HttpMethod, attributes};
+use crate::handlers::attributes;
 use crate::library::{self, Around, RouterMethod, RouterPart};
 use crate::own_routes::added_method;
 

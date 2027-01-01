@@ -17,7 +17,7 @@ use crate::{Code, FormatPart};
 ///     sql.possible_texts().iter().any(|text| text.contains(UNKNOWN))
 /// }
 /// ```
-pub const UNKNOWN: &str = zeroday_flow::UNKNOWN;
+pub const UNKNOWN: &str = zeroday_ast::UNKNOWN;
 
 /// How many different texts are read. If there are more, a part of them counts as unknown.
 const MAX_TEXTS: usize = 64;

@@ -3,9 +3,7 @@
 //! It is given to a router, as in `get(load)`, or it has an attribute such as `#[get("/a")]`.
 //! `visitors` needs it for the inputs of that code, and `endpoints` for its address.
 
-use std::fmt;
-
-use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Tree};
+use zeroday_ast::{File, FileId, HttpMethod, Kind, Literal, NodeId, Place, Project, Tree};
 
 use crate::library;
 use crate::values::{last_value, values_of};
@@ -23,94 +21,29 @@ pub struct Handler {
     pub warp: Option<WarpInputs>,
 }
 
-/// The method of a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[non_exhaustive]
-#[allow(missing_docs, reason = "the names say it all")]
-pub enum HttpMethod {
-    Get,
-    Post,
-    Put,
-    Patch,
-    Delete,
-    Head,
-    Options,
-    Trace,
-    Connect,
-    /// It answers every method.
-    Any,
-    /// We do not know which one, or it is one like `PROPFIND`.
-    Unknown,
-}
-
-impl HttpMethod {
-    const NAMED: [(HttpMethod, &'static str); 9] = [
-        (HttpMethod::Get, "get"),
-        (HttpMethod::Post, "post"),
-        (HttpMethod::Put, "put"),
-        (HttpMethod::Patch, "patch"),
-        (HttpMethod::Delete, "delete"),
-        (HttpMethod::Head, "head"),
-        (HttpMethod::Options, "options"),
-        (HttpMethod::Trace, "trace"),
-        (HttpMethod::Connect, "connect"),
-    ];
-
-    /// Whether a request with it should only read, by the rules of HTTP. That is so for
-    /// `GET`, `HEAD`, `OPTIONS` and `TRACE`. Not for [`HttpMethod::Any`], and not if we do not
-    /// know it.
-    pub fn only_reads(self) -> bool {
-        matches!(
-            self,
-            HttpMethod::Get | HttpMethod::Head | HttpMethod::Options | HttpMethod::Trace
-        )
-    }
-
-    /// The method with this name, such as `get` or `GET`.
-    pub fn named(name: &str) -> Option<Self> {
-        let mut all = Self::NAMED.iter();
-        let found = all.find(|(_, known)| known.eq_ignore_ascii_case(name));
-        found.map(|&(method, _)| method)
-    }
-
-    /// Every method that some code names, as in `MethodFilter::GET.or(MethodFilter::POST)`.
-    /// We do not know it if there is none.
-    pub fn all_in(tree: &Tree, code: NodeId) -> Vec<Self> {
-        let mut found = Vec::new();
-        for id in tree.inside(code) {
-            let kind = tree.kind(id);
-            let name = match kind {
-                Kind::Path { .. } => kind.name().map(|name| tree.text(name)),
-                Kind::Literal(Literal::Text) => {
-                    Some(tree.text(tree.node(id).span).trim_matches('"'))
-                }
-                _ => None,
-            };
-            match name {
-                // `Not(Get())` is everything else.
-                Some("Not" | "not") => return vec![Self::Unknown],
-                Some(name) => found.extend(Self::named(name)),
-                None => {}
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        match found.is_empty() {
-            true => vec![Self::Unknown],
-            false => found,
+/// Every method that some code names, as in `MethodFilter::GET.or(MethodFilter::POST)`.
+/// We do not know it if there is none.
+pub fn methods_in(tree: &Tree, code: NodeId) -> Vec<HttpMethod> {
+    let mut found = Vec::new();
+    for id in tree.inside(code) {
+        let kind = tree.kind(id);
+        let name = match kind {
+            Kind::Path { .. } => kind.name().map(|name| tree.text(name)),
+            Kind::Literal(Literal::Text) => Some(tree.text(tree.node(id).span).trim_matches('"')),
+            _ => None,
+        };
+        match name {
+            // `Not(Get())` is everything else.
+            Some("Not" | "not") => return vec![HttpMethod::Unknown],
+            Some(name) => found.extend(HttpMethod::named(name)),
+            None => {}
         }
     }
-}
-
-/// Such as `POST`. It is `ANY` or `?` if there is no such name.
-impl fmt::Display for HttpMethod {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = Self::NAMED.iter().find(|(method, _)| method == self);
-        match (name, self) {
-            (Some((_, name)), _) => f.pad(&name.to_uppercase()),
-            (None, HttpMethod::Any) => f.pad("ANY"),
-            (None, _) => f.pad("?"),
-        }
+    found.sort_unstable();
+    found.dedup();
+    match found.is_empty() {
+        true => vec![HttpMethod::Unknown],
+        false => found,
     }
 }
 
@@ -272,6 +205,11 @@ pub fn attributes(file: &File, node: NodeId) -> impl Iterator<Item = (NodeId, &s
     })
 }
 
+/// Whether an attribute such as `#[get("/a")]` says that a function answers requests.
+pub fn answers_requests(file: &File, function: NodeId) -> bool {
+    attributes(file, function).any(|(_, name)| library::answers_requests(name))
+}
+
 /// What an attribute such as `#[get("/a")]` says about the requests that a function answers.
 pub struct Mark {
     /// The methods.
@@ -315,7 +253,7 @@ pub fn marks(file: &File, function: NodeId) -> Vec<Mark> {
             match (named, tree.kind(arg)) {
                 (Some(("path" | "uri", value)), _) => mark.address = Some(value),
                 (Some(("method", value)), _) => {
-                    mark.methods.extend(HttpMethod::all_in(tree, value));
+                    mark.methods.extend(methods_in(tree, value));
                 }
                 (Some(("wrap" | "guard", _)), _) => mark.layers.push(arg),
                 (None, Kind::Literal(Literal::Text)) if mark.address.is_none() => {
@@ -329,7 +267,7 @@ pub fn marks(file: &File, function: NodeId) -> Vec<Mark> {
                 (None, Kind::Call { callee, args })
                     if tree.text(tree.node(*callee).span) == "method" =>
                 {
-                    let methods = args.iter().flat_map(|&arg| HttpMethod::all_in(tree, arg));
+                    let methods = args.iter().flat_map(|&arg| methods_in(tree, arg));
                     mark.methods.extend(methods);
                 }
                 _ => {}

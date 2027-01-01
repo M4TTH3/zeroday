@@ -1,7 +1,6 @@
 use std::fmt;
 
-use zeroday_ast::Place;
-use zeroday_flow::HttpMethod;
+use zeroday_ast::{Framework, HttpMethod, Place};
 
 use crate::{Code, RuleRun};
 
@@ -14,11 +13,11 @@ use crate::{Code, RuleRun};
 #[derive(Clone, Copy)]
 pub struct Endpoint<'a> {
     run: &'a RuleRun<'a>,
-    found: &'a zeroday_flow::Endpoint,
+    found: &'a zeroday_ast::Endpoint,
 }
 
 impl<'a> Endpoint<'a> {
-    pub(crate) fn new(run: &'a RuleRun<'a>, found: &'a zeroday_flow::Endpoint) -> Self {
+    pub(crate) fn new(run: &'a RuleRun<'a>, found: &'a zeroday_ast::Endpoint) -> Self {
         Endpoint { run, found }
     }
 
@@ -104,7 +103,7 @@ impl<'a> Endpoint<'a> {
         self.run.check_name("is_behind", name);
         let project = self.run.sources.project();
         let mut layers = self.found.layers.iter();
-        layers.any(|&layer| zeroday_flow::is_behind(project, layer, name))
+        layers.any(|&layer| project.libraries().is_behind(project, layer, name))
     }
 
     /// Whether the function that answers has an input with this type, so that nobody gets in
@@ -117,7 +116,7 @@ impl<'a> Endpoint<'a> {
     pub fn has_input(self, ty: &str) -> bool {
         self.run.check_name("has_input", ty);
         let project = self.run.sources.project();
-        let has_it = |&handler: &Place| zeroday_flow::has_input(project, handler, ty);
+        let has_it = |&handler: &Place| project.libraries().has_input(project, handler, ty);
         let handlers = &self.found.code;
         !handlers.is_empty() && handlers.iter().all(has_it)
     }

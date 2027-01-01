@@ -4,8 +4,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use zeroday_ast::{FileId, Kind, Leads, NodeId, Place, Project};
-use zeroday_flow::Endpoint;
+use zeroday_ast::{Endpoint, FileId, Framework, Kind, Leads, NodeId, Place, Project};
 
 use crate::allowed::{Helpers, Wanted};
 use crate::always::Doers;
@@ -109,7 +108,7 @@ impl<'a> Sources<'a> {
 
     /// Every endpoint of a web server.
     pub(crate) fn endpoints(&self) -> &[Endpoint] {
-        let find = || zeroday_flow::find_endpoints(self.project);
+        let find = || self.project.libraries().endpoints(self.project);
         self.endpoints.get_or_init(find)
     }
 

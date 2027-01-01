@@ -4,37 +4,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{FileId, Kind, NodeId, Place, Project, Tree};
+use zeroday_ast::{Endpoint, FileId, HttpMethod, Kind, NodeId, Place, Project, Tree, UNKNOWN};
 
-use crate::addresses::{self, UNKNOWN, join};
+use crate::addresses::{self, join};
 use crate::chains::{Branch, Layer, List};
-use crate::handlers::{self, HttpMethod, Mark, marks};
+use crate::handlers::{self, Mark, marks, methods_in};
 use crate::library::{self, RouterMethod, RouterPart};
 use crate::outside::{self, Way};
 use crate::own_routes::{added_method, input_of, keeps, own_verbs};
 use crate::routers::{Arrow, Goal, RouterWalk, argument};
-
-/// Something that answers the requests with one method at one address.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Endpoint {
-    /// Where it is given to the router, such as `load` in `get(load)`. It is the function
-    /// itself if we do not know who does that.
-    pub at: Place,
-    /// The functions and closures that can answer. Empty if we do not know.
-    pub code: Vec<Place>,
-    /// The method.
-    pub method: HttpMethod,
-    /// The whole address, with `{?}` for each part that we do not know.
-    pub path: String,
-    /// What is around it for sure, from the inside to the outside.
-    pub layers: Vec<Place>,
-    /// What is only sometimes around it, or what we do not know enough about.
-    pub possible_layers: Vec<Place>,
-    /// Where its server starts, or the last place that we know of.
-    pub server: Place,
-    /// Whether `server` is where the server starts.
-    pub is_served: bool,
-}
 
 /// Something that is given to a router, without what is around the router.
 #[derive(Clone)]
@@ -80,7 +58,7 @@ struct Finder<'a> {
 }
 
 /// Finds all endpoints of a project, sorted by their place.
-pub fn find_endpoints(project: &Project) -> Vec<Endpoint> {
+pub fn find(project: &Project) -> Vec<Endpoint> {
     let mut finder = Finder {
         project,
         walk: RouterWalk::new(project),
@@ -935,7 +913,7 @@ fn methods_of(
         return vec![method];
     }
     match (short, args) {
-        ("on", &[filter, _, ..]) => HttpMethod::all_in(tree, filter),
+        ("on", &[filter, _, ..]) => methods_in(tree, filter),
         _ if !before.is_empty() => before.to_vec(),
         ("to", _) if !is_sure => vec![HttpMethod::Unknown],
         _ if name.starts_with('$') => vec![HttpMethod::Unknown],

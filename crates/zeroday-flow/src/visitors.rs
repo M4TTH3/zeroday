@@ -4,137 +4,96 @@
 //! Rocket it is every name in `#[get("/users/<name>")]`, and in GraphQL every input of
 //! a method in `#[Object] impl Query { .. }`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type, TypeFact};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, TypeFact, Visitors};
 
 use crate::handlers::{self, attributes};
 use crate::library;
 use crate::warp::WarpInputs;
 
-/// What a visitor can choose, for one rule.
-#[derive(Default)]
-pub struct Visitors {
-    /// The function and closure inputs with it.
-    inputs: HashSet<Place>,
-    /// The project's own types that are made from a request, by full name.
-    types: HashMap<String, Maker>,
-    /// Those that a function gets as `&Page`.
-    lent_types: HashMap<String, Maker>,
+/// Finds them, and the types that are made from a request. With `is_about_paths`, only what can
+/// lead out of a folder counts.
+pub fn find(project: &Project, is_about_paths: bool) -> Visitors {
+    let files: Vec<_> = project.files().collect();
+    let named = files.par_iter().flat_map_iter(|&(id, file)| {
+        let look = move |node: NodeId| match file.tree.kind(node) {
+            Kind::Function { params, .. } => {
+                in_attributes(project, file, node, params, is_about_paths)
+                    .chain(all_inputs(file, node, params))
+                    .map(|node| Place { file: id, node })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        file.tree.nodes().flat_map(look)
+    });
+    let handlers = files.par_iter().flat_map_iter(|&(id, file)| {
+        let nodes = file.tree.nodes();
+        let handlers = nodes.flat_map(move |node| handlers::in_call(project, id, node));
+        handlers.flat_map(|handler| {
+            let code = handler.code.into_iter();
+            code.map(move |code| (code, handler.warp))
+        })
+    });
+    // Many calls can name the same function, so look at each only once.
+    let handlers: HashSet<(Place, Option<WarpInputs>)> = handlers.collect();
+    let handlers = handlers.into_par_iter();
+    let inputs = handlers.flat_map_iter(|(code, warp)| inputs_of(project, code, warp));
+    let mut visitors = Visitors {
+        inputs: named.chain(inputs).collect(),
+        ..Visitors::default()
+    };
+    for (id, file) in files {
+        add_types(&mut visitors, id, file);
+    }
+    visitors
 }
 
-/// The method that makes a value from a request, such as `from_request_parts`. `None` if we
-/// do not see it.
-type Maker = Option<Place>;
-
-impl Visitors {
-    /// Finds them. With `is_about_paths`, only what can lead out of a folder
-    /// counts.
-    pub fn of(project: &Project, is_about_paths: bool) -> Self {
-        let files: Vec<_> = project.files().collect();
-        let named = files.par_iter().flat_map_iter(|&(id, file)| {
-            let look = move |node: NodeId| match file.tree.kind(node) {
-                Kind::Function { params, .. } => {
-                    in_attributes(project, file, node, params, is_about_paths)
-                        .chain(all_inputs(file, node, params))
-                        .map(|node| Place { file: id, node })
-                        .collect()
-                }
-                _ => Vec::new(),
+/// Finds `impl FromRequest for Page` and `#[derive(FromRequest)] struct Page`.
+fn add_types(visitors: &mut Visitors, id: FileId, file: &File) {
+    let tree = &file.tree;
+    let reads = |node| {
+        let name = tree.kind(node).name();
+        name.is_some_and(|name| library::reads_a_request(tree.text(name)))
+    };
+    for &node in file.names.impls() {
+        let Kind::Impl {
+            target,
+            interface: Some(interface),
+            ref items,
+            ..
+        } = *tree.kind(node)
+        else {
+            continue;
+        };
+        if reads(interface) {
+            let end = tree.node(interface).span.end as usize;
+            let between = tree
+                .source()
+                .get(end..tree.node(target).span.start as usize);
+            let types = match between.is_some_and(|text| text.contains('&')) {
+                true => &mut visitors.lent_types,
+                false => &mut visitors.types,
             };
-            file.tree.nodes().flat_map(look)
-        });
-        let handlers = files.par_iter().flat_map_iter(|&(id, file)| {
-            let nodes = file.tree.nodes();
-            let handlers = nodes.flat_map(move |node| handlers::in_call(project, id, node));
-            handlers.flat_map(|handler| {
-                let code = handler.code.into_iter();
-                code.map(move |code| (code, handler.warp))
-            })
-        });
-        // Many calls can name the same function, so look at each only once.
-        let handlers: HashSet<(Place, Option<WarpInputs>)> = handlers.collect();
-        let handlers = handlers.into_par_iter();
-        let inputs = handlers.flat_map_iter(|(code, warp)| inputs_of(project, code, warp));
-        let mut visitors = Visitors {
-            inputs: named.chain(inputs).collect(),
-            ..Visitors::default()
-        };
-        for (id, file) in files {
-            visitors.add_types(project, id, file);
-        }
-        visitors
-    }
-
-    /// Whether an input is what a visitor chose, no matter its type.
-    pub fn has_input(&self, param: Place) -> bool {
-        self.inputs.contains(&param)
-    }
-
-    /// What makes a type, if it is one of the project's own that are made from a request. A
-    /// framework gives those away for good, so `&Page` is mostly no such input.
-    pub fn maker(&self, ty: &str, is_owned: bool) -> Option<Maker> {
-        let owned = self.types.get(ty).filter(|_| is_owned);
-        owned.or_else(|| self.lent_types.get(ty)).copied()
-    }
-
-    /// Everything that makes a type.
-    pub fn makers(&self) -> impl Iterator<Item = Place> {
-        let all = self.types.values().chain(self.lent_types.values());
-        all.copied().flatten()
-    }
-
-    /// Finds `impl FromRequest for Page` and `#[derive(FromRequest)] struct Page`.
-    fn add_types(&mut self, project: &Project, id: FileId, file: &File) {
-        let tree = &file.tree;
-        let reads = |node| {
-            let name = tree.kind(node).name();
-            name.is_some_and(|name| library::reads_a_request(tree.text(name)))
-        };
-        // A database connection holds nothing from the visitor.
-        let holds_text = |name: &&String| {
-            let ty = Type::new(*name, Vec::new());
-            !library::is_harmless(project, &ty, true, false)
-        };
-        for &node in file.names.impls() {
-            let Kind::Impl {
-                target,
-                interface: Some(interface),
-                ref items,
-                ..
-            } = *tree.kind(node)
-            else {
-                continue;
+            let is_maker = |&&item: &&NodeId| {
+                let name = tree.kind(tree.name_node(item)).name();
+                let has_body = matches!(tree.kind(item), Kind::Function { body: Some(_), .. });
+                has_body && name.is_some_and(|name| library::makes_a_value(tree.text(name)))
             };
-            if reads(interface) {
-                let end = tree.node(interface).span.end as usize;
-                let between = tree
-                    .source()
-                    .get(end..tree.node(target).span.start as usize);
-                let types = match between.is_some_and(|text| text.contains('&')) {
-                    true => &mut self.lent_types,
-                    false => &mut self.types,
-                };
-                let names = file.names.globals(target).iter();
-                let is_new = names.filter(|name| !types.contains_key(*name));
-                let is_new: Vec<_> = is_new.filter(holds_text).cloned().collect();
-                let is_maker = |&&item: &&NodeId| {
-                    let name = tree.kind(tree.name_node(item)).name();
-                    let has_body = matches!(tree.kind(item), Kind::Function { body: Some(_), .. });
-                    has_body && name.is_some_and(|name| library::makes_a_value(tree.text(name)))
-                };
-                let maker = items.iter().find(is_maker);
-                let maker = maker.map(|&node| Place { file: id, node });
-                types.extend(is_new.into_iter().map(|name| (name, maker)));
+            let maker = items.iter().find(is_maker);
+            let maker = maker.map(|&node| Place { file: id, node });
+            for name in file.names.globals(target) {
+                types.entry(name.clone()).or_insert(maker);
             }
         }
-        for &node in file.names.definitions() {
-            if tree.derives(node, library::reads_a_request) {
-                let names = file.names.globals(tree.name_node(node)).iter();
-                let names = names.filter(holds_text);
-                self.types.extend(names.map(|name| (name.clone(), None)));
-            }
+    }
+    for &node in file.names.definitions() {
+        if tree.derives(node, library::reads_a_request) {
+            let names = file.names.globals(tree.name_node(node)).iter();
+            let types = names.map(|name| (name.clone(), None));
+            visitors.types.extend(types);
         }
     }
 }
@@ -184,7 +143,7 @@ fn all_inputs(file: &File, function: NodeId, params: &[NodeId]) -> impl Iterator
         || around.is_some_and(|around| has(around, library::is_for_graphql)) && !is_skipped;
     let params = params.iter().copied().filter(move |_| is_open);
     // All references but `&str` lead to something of the server, such as `&Context`.
-    params.filter(|&param| is_owned(file, param) || type_name(file, param) == "str")
+    params.filter(|&param| file.tree.is_owned(param) || type_name(file, param) == "str")
 }
 
 /// The inputs of a function or closure that a visitor chooses.
@@ -221,22 +180,7 @@ fn is_a_body(file: &File, param: NodeId) -> bool {
         Kind::NamedType { types, .. } if matches!(name(ty), "Option" | "Result") => types.first(),
         _ => None,
     };
-    library::is_a_body(name(*inside.unwrap_or(&ty))) && is_owned(file, param)
-}
-
-/// Whether the type of an input is not a reference.
-pub fn is_owned(file: &File, param: NodeId) -> bool {
-    let Kind::Param {
-        pattern,
-        ty: Some(ty),
-        ..
-    } = file.tree.kind(param)
-    else {
-        return false;
-    };
-    let end = |id: NodeId| file.tree.node(id).span.end as usize;
-    let ty = &file.tree.source()[end(*pattern)..end(*ty)];
-    !ty.trim_start_matches([':', ' ']).starts_with('&')
+    library::is_a_body(name(*inside.unwrap_or(&ty))) && file.tree.is_owned(param)
 }
 
 /// The last name of the type of an input.

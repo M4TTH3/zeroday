@@ -111,11 +111,11 @@ pub use zeroday_ast::{
     sends_to,
 };
 pub use zeroday_ast::{
-    Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type, ValueEndKind,
+    Certainty, ExitKind, FormatPart, HttpMethod, Kind, Literal, NodeId, Span, Type, ValueEndKind,
 };
 pub use zeroday_flow::{
-    Argument, CallsThat, Cleaner, Function, HttpMethod, NumbersRead, Sink, Source, Taint, ValueOf,
-    call, calls_that, field, input_of_type, method, numbers_read, parse_to_number, public_inputs,
+    Argument, CallsThat, Cleaner, Function, NumbersRead, Sink, Source, Taint, ValueOf, call,
+    calls_that, field, input_of_type, method, numbers_read, parse_to_number, public_inputs,
     web_request_params,
 };
 #[doc(hidden)]

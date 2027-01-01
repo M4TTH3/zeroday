@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
-use zeroday_ast::{CallFact, FormatPart, Kind, NodeId, Passes, Place, Project, TUPLE, Tree, Type};
+use zeroday_ast::{
+    CallFact, FormatPart, Framework, Kind, NodeId, Passes, Place, Project, TUPLE, Tree, Type,
+};
 
 use crate::library::{self, HeldBy};
 
@@ -73,7 +75,7 @@ impl Outgoing {
         let function = tree.around(param.node).next();
         function.is_some_and(|node| {
             matches!(tree.kind(node), Kind::Function { .. })
-                && !has_route(tree, node)
+                && !has_route(project, Place { node, ..param })
                 && self.calls_of(project, Place { node, ..param }).is_some()
         })
     }
@@ -91,10 +93,14 @@ impl Outgoing {
         let Some(node) = tree.around(param.node).next() else {
             return false;
         };
-        if interface_of(tree, node) == Some("Service") || has_route(tree, node) {
+        if interface_of(tree, node) == Some("Service") {
             return false;
         }
-        let Some(calls) = self.calls_of(project, Place { node, ..param }) else {
+        let function = Place { node, ..param };
+        if has_route(project, function) {
+            return false;
+        }
+        let Some(calls) = self.calls_of(project, function) else {
             return false;
         };
         let mut args = calls.iter().filter_map(|&call| given(project, param, call));
@@ -202,15 +208,8 @@ fn is_built(project: &Project, value: Place) -> bool {
 }
 
 /// Whether an attribute such as `#[get("/")]` says that a function answers requests.
-fn has_route(tree: &Tree, function: NodeId) -> bool {
-    let mut extra = tree.extra(function).iter();
-    extra.any(|&extra| match tree.kind(extra) {
-        Kind::Attribute { path, .. } => {
-            let name = tree.kind(*path).name();
-            name.is_some_and(|name| library::answers_requests(tree.text(name)))
-        }
-        _ => false,
-    })
+fn has_route(project: &Project, function: Place) -> bool {
+    project.libraries().answers_requests(project, function)
 }
 
 /// Whether an input is one of a function that axum cannot call for a request. Such a function
@@ -225,7 +224,7 @@ fn cannot_answer(project: &Project, param: Place) -> bool {
         };
         let is_async =
             tree.marks(node).asynchronous || result.is_some_and(|ty| is_a_future(project, at(ty)));
-        (project.is_method(at(node)) || !is_async) && !has_route(tree, node)
+        (project.is_method(at(node)) || !is_async) && !has_route(project, at(node))
     })
 }
 

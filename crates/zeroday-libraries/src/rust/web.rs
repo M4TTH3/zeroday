@@ -1,9 +1,11 @@
 //! What many web frameworks have in common, by the last names of it.
 
 use zeroday_ast::{CallFact, Facts, Library, PackageFact, Passes, TypeFact, is, passes};
+use zeroday_flow::Web;
 
 pub fn library() -> Library {
     Library::rust("web")
+        .framework(&Web)
         .named(
             &["app_data"],
             passes(Passes::Nothing).and(is(&[CallFact::ByType])),

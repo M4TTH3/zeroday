@@ -4,6 +4,7 @@
 //! each library. Users can add theirs, which count before ours.
 
 use crate::facts::{PackageFact, TypeFact};
+use crate::framework::Framework;
 use crate::name::check_name;
 
 mod all;
@@ -78,6 +79,7 @@ pub struct Library {
     /// A type and the field or method that gives what is in it.
     insides: Vec<(&'static str, &'static str)>,
     packages: Vec<(&'static str, PackageFact)>,
+    frameworks: Vec<&'static dyn Framework>,
 }
 
 impl Library {
@@ -92,6 +94,7 @@ impl Library {
             types: Vec::new(),
             insides: Vec::new(),
             packages: Vec::new(),
+            frameworks: Vec::new(),
         }
     }
 
@@ -227,6 +230,9 @@ pub trait Facts: Sized {
     /// Packages for which this is so. With a `*` at the end, also all that start like this, and
     /// `ring::digest` is only one module.
     fn packages(self, names: &[&'static str], about: PackageFact) -> Self;
+
+    /// Code that knows how a web framework finds the functions of a project.
+    fn framework(self, framework: &'static dyn Framework) -> Self;
 }
 
 impl Facts for Library {
@@ -267,6 +273,11 @@ impl Facts for Library {
         self.packages.extend(new);
         self
     }
+
+    fn framework(mut self, framework: &'static dyn Framework) -> Self {
+        self.frameworks.push(framework);
+        self
+    }
 }
 
 impl Library {
@@ -301,6 +312,8 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use super::*;
     use crate::facts::{CallFact, InMap, Inputs, OfResult, Passes};
 
@@ -491,7 +504,7 @@ mod tests {
     fn two_effects_cannot_contradict_each_other() {
         let text = |one: Effect, other: Effect| -> String {
             let both = || one.clone().and(other.clone());
-            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(both));
+            let error = catch_unwind(AssertUnwindSafe(both));
             *error.unwrap_err().downcast::<String>().unwrap()
         };
         for (one, other, expected) in [
@@ -615,7 +628,7 @@ mod tests {
             (passes_nothing_on(), "passes"),
         ] {
             let file = Library::rust("bank").call("bank::f", effect);
-            let all = std::panic::catch_unwind(|| Libraries::new([file]));
+            let all = catch_unwind(AssertUnwindSafe(|| Libraries::new([file])));
             let text = *all.unwrap_err().downcast::<String>().unwrap();
             let expected = format!(
                 "zeroday does not read {name} in its own library files yet, so bank::f would do \

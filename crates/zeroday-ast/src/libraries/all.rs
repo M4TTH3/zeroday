@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Effect, Entry, Language, Library, RUN_SQL};
 use crate::facts::{CallFact, PackageFact, TypeFact};
+use crate::framework::{Endpoint, Framework, Visitors};
+use crate::project::{Place, Project};
 
 /// All library files of a scan. A name such as `get` means something else in each language, so each
 /// one has an index of its own.
@@ -36,6 +38,7 @@ struct Index {
     /// Those with a `*` at the end, without it.
     package_starts: Vec<(&'static str, PackageFact)>,
     databases: Vec<&'static str>,
+    frameworks: Vec<&'static dyn Framework>,
     /// For every name that nobody knows.
     unknown: Effect,
 }
@@ -158,6 +161,7 @@ impl Index {
             for (ty, way) in file.insides {
                 all.insides.entry(way).or_default().push(ty);
             }
+            all.frameworks.extend(file.frameworks);
             for (name, about) in file.packages {
                 match name.strip_suffix('*') {
                     Some(start) => all.package_starts.push((start, about)),
@@ -371,5 +375,52 @@ impl Libraries {
     /// [`Effect::also_without_a_type`].
     pub fn databases(&self) -> &[&'static str] {
         &self.rust.databases
+    }
+}
+
+/// What all web frameworks say together.
+impl Framework for Libraries {
+    fn visitors(&self, project: &Project, is_about_paths: bool) -> Visitors {
+        let mut all = Visitors::default();
+        for framework in &self.rust.frameworks {
+            let more = framework.visitors(project, is_about_paths);
+            all.inputs.extend(more.inputs);
+            all.types.extend(more.types);
+            all.lent_types.extend(more.lent_types);
+        }
+        all
+    }
+
+    fn answers_requests(&self, project: &Project, function: Place) -> bool {
+        let mut all = self.rust.frameworks.iter();
+        all.any(|one| one.answers_requests(project, function))
+    }
+
+    fn takes_a_handler(&self, project: &Project, call: Place) -> bool {
+        let mut all = self.rust.frameworks.iter();
+        all.any(|one| one.takes_a_handler(project, call))
+    }
+
+    fn only_answers(&self, project: &Project, function: Place, number: usize) -> bool {
+        let mut all = self.rust.frameworks.iter();
+        all.any(|one| one.only_answers(project, function, number))
+    }
+
+    fn endpoints(&self, project: &Project) -> Vec<Endpoint> {
+        let all = self.rust.frameworks.iter();
+        let mut all: Vec<Endpoint> = all.flat_map(|one| one.endpoints(project)).collect();
+        // Each of them only sorts its own.
+        all.sort_by_key(|endpoint| endpoint.at);
+        all
+    }
+
+    fn is_behind(&self, project: &Project, layer: Place, wanted: &str) -> bool {
+        let mut all = self.rust.frameworks.iter();
+        all.any(|one| one.is_behind(project, layer, wanted))
+    }
+
+    fn has_input(&self, project: &Project, function: Place, wanted: &str) -> bool {
+        let mut all = self.rust.frameworks.iter();
+        all.any(|one| one.has_input(project, function, wanted))
     }
 }

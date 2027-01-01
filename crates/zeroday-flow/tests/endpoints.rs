@@ -2,9 +2,8 @@
 
 mod support;
 
-use support::work_time;
-use zeroday_ast::{Place, Project};
-use zeroday_flow::{Endpoint, find_endpoints};
+use support::{find_endpoints, work_time};
+use zeroday_ast::{Endpoint, Place, Project};
 
 fn project(files: &[(&str, &str)]) -> Project {
     let read =

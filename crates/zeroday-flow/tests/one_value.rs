@@ -2,9 +2,8 @@
 
 mod support;
 
-use support::{all_are_found, none_are_found};
+use support::{all_are_found, find_endpoints, none_are_found};
 use zeroday_ast::Project;
-use zeroday_flow::find_endpoints;
 
 /// The addresses of `load` in a program with this code in `main`.
 fn addresses(others: &str, body: &str) -> Vec<String> {

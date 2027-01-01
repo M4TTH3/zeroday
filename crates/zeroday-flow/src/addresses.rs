@@ -1,13 +1,12 @@
 //! Reads the addresses of a web server, such as `"/users/{id}"`, also if a constant or a
 //! `format!` has a part of it.
 
-use zeroday_ast::{FormatPart, Gives, Kind, Literal, NodeId, Place, Project, gives, macro_name};
+use zeroday_ast::{
+    FormatPart, Gives, Kind, Literal, NodeId, Place, Project, UNKNOWN, gives, macro_name,
+};
 
 use crate::own_routes::added_method;
 use crate::values::{last_value, value_of, values_of};
-
-/// Stands for a part of an address, or of another text, that we do not know.
-pub const UNKNOWN: &str = "{?}";
 
 /// Every address that some code can give. In rocket and actix, `["/a", "/b"]` are two.
 pub fn read(project: &Project, at: Place) -> Vec<String> {

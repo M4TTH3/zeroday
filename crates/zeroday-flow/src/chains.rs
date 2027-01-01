@@ -8,10 +8,13 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{File, FileId, Kind, Literal, NodeId, Place, Project, Span, Tree, VariableId};
+use zeroday_ast::{
+    File, FileId, HttpMethod, Kind, Literal, NodeId, Place, Project, Span, Tree, UNKNOWN,
+    VariableId,
+};
 
-use crate::addresses::{self, UNKNOWN, join};
-use crate::handlers::HttpMethod;
+use crate::addresses::{self, join};
+use crate::handlers::methods_in;
 use crate::library::{self, Around, RouterMethod, RouterPart};
 use crate::values::{all_values, first_value, is_none, is_nothing};
 
@@ -604,7 +607,7 @@ fn add_method(
     let guards = match (name, args) {
         ("guard", &[at]) => method_of_guard(project, at),
         // `web::route().method(Method::GET)`
-        ("method", &[at]) => HttpMethod::all_in(&project.file(at.file).tree, at.node),
+        ("method", &[at]) => methods_in(&project.file(at.file).tree, at.node),
         _ => Vec::new(),
     };
     if !guards.is_empty() {
@@ -645,7 +648,7 @@ fn method_of_guard(project: &Project, at: Place) -> Vec<HttpMethod> {
     let name = tree.kind(*callee).name().map_or("", |name| tree.text(name));
     match (name, &args[..]) {
         (_, []) => HttpMethod::named(name).into_iter().collect(),
-        ("Method", &[method]) => HttpMethod::all_in(tree, method),
+        ("Method", &[method]) => methods_in(tree, method),
         _ => Vec::new(),
     }
 }

@@ -7,9 +7,8 @@
 //!    which of them only hold functions.
 //! 3. `site` works out what each call means for the rule. `origins` goes back to what
 //!    made a value, such as the `Command::new` behind `command.arg(x)`. `library` knows
-//!    common libraries, and `foreign` tells which values they made. `visitors`
-//!    finds the inputs that a web framework fills in. `shared` finds the types
-//!    that can change without `mut`.
+//!    common libraries, and `foreign` tells which values they made. `shared`
+//!    finds the types that can change without `mut`.
 //! 4. `follow` takes the data through one function. `walk` decides which part of
 //!    the function comes next. `constants` knows what is `true` or `false` for
 //!    sure, and `fixed` finds lists that never change. `marks` keeps which parts of
@@ -20,12 +19,8 @@
 //!    report. `inner_text` writes down what was found out on the way, to compare two
 //!    versions of zeroday.
 //!
-//! For rules about a web server, `endpoints` finds each function that answers requests, with
-//! its address and what is around it. `handlers` knows which code is given to a server, and
-//! `visitors` uses that too. `routers` follows a router from there to the outside, and
-//! `outside` puts together what is on the way. `behind` tells whether a layer is a login.
-//! `chains` reads what a router already has, `addresses` a text such as `"/users/{id}"`,
-//! `warp` its filters, and `values` what a variable stands for.
+//! `web` knows web frameworks. The rest only asks for them through the library files of the
+//! project. `values` tells what a variable stands for.
 //!
 //! What callers have to know about a function is kept in a summary, such as
 //! "input 0 reaches the result". So it is not read again for each caller.
@@ -70,13 +65,10 @@ mod visitors;
 mod walk;
 mod warp;
 mod ways;
+mod web;
 mod yours;
 
-pub use addresses::UNKNOWN;
-pub use behind::{has_input, is_behind};
-pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
-pub use handlers::HttpMethod;
 pub use library::is_only_a_note;
 pub use mistakes::{Mistake, Wrong, mistakes};
 pub use numbers::{NumbersRead, numbers_read};
@@ -88,3 +80,4 @@ pub use taint::{
     field, input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of,
     web_request_params,
 };
+pub use web::Web;

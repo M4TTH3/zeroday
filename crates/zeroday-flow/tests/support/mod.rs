@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use zeroday_ast::{Libraries, Library, Package, Project};
+use zeroday_ast::{Endpoint, Framework, Libraries, Library, Package, Project};
 use zeroday_flow::{
     Options, Outcome, Taint, call, find_routes, parse_to_number, web_request_params,
 };
@@ -39,6 +39,10 @@ pub fn project(code: &str) -> Project {
 
 pub fn look(taint: &Taint, code: &str) -> Outcome {
     find_routes(&project(code), taint, Options::default())
+}
+
+pub fn find_endpoints(project: &Project) -> Vec<Endpoint> {
+    project.libraries().endpoints(project)
 }
 
 /// Code together with a library file of the user.

@@ -296,6 +296,21 @@ impl Tree {
         }
     }
 
+    /// Whether the type of an input is not a reference.
+    pub fn is_owned(&self, param: NodeId) -> bool {
+        let Kind::Param {
+            pattern,
+            ty: Some(ty),
+            ..
+        } = self.kind(param)
+        else {
+            return false;
+        };
+        let end = |id: NodeId| self.node(id).span.end as usize;
+        let ty = &self.text[end(*pattern)..end(*ty)];
+        !ty.trim_start_matches([':', ' ']).starts_with('&')
+    }
+
     /// Whether there is a `&` or `&mut` right in front of a type or a pattern. They are not in
     /// the tree.
     pub fn is_behind_reference(&self, node: NodeId) -> bool {
