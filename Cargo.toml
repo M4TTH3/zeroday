@@ -36,6 +36,13 @@ tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 ureq = "3"
 
+# Errors still say the line. A debugger needs more, see CONTRIBUTING.md.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
