@@ -16,7 +16,7 @@ use crate::origins::Origins;
 use crate::picked;
 use crate::shared::SharedTypes;
 use crate::site::{is_of_package, may_be};
-use crate::taint::Function;
+use crate::taint::{Function, NameFit};
 use crate::yours::{Described, last_names, names_here};
 
 /// Something in a library file of the user that does not fit to the project.
@@ -457,8 +457,12 @@ impl Look<'_> {
                 };
                 let first = first.get(&candidate.call).copied();
                 let described = &self.entries[candidate.entry].described;
+                let (owner, _) = described.name.rsplit_once("::").unwrap_or_default();
+                let can_be = |first| origins.is_a(first, owner, NameFit::Possible);
                 if described.is_surely(&origins, call, first) {
                     candidate.fit = Fit::Sure;
+                } else if candidate.fit == Fit::OnlyName && first.is_some_and(can_be) {
+                    candidate.fit = Fit::Good;
                 }
             }
         }

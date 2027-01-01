@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::pattern::{Pattern, last_of};
-use super::results::Results;
+use super::results::{Results, types_in};
 use super::{Described, Effect, Entry, Language, Library, RUN_SQL};
 use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::{Endpoint, Framework, Visitors};
@@ -21,6 +21,16 @@ pub struct Libraries {
     your_harmless_types: HashSet<&'static str>,
     /// The types that come out of calls, which count before ours.
     pub(super) your_results: Results,
+    /// The same by the last name of the call, for `--strict`.
+    your_guesses: HashMap<&'static str, Vec<Guess>>,
+}
+
+/// The types that may come out of a call, because a user says so.
+#[derive(Debug)]
+pub struct Guess {
+    /// The full name of the call, with a `!` for a macro.
+    pub call: &'static str,
+    pub types: Vec<String>,
 }
 
 /// What our own library files say about one language.
@@ -265,6 +275,17 @@ impl Libraries {
         if let Some(problem) = self.your_results.problems().first() {
             return Err(problem.clone());
         }
+        for call in files.iter().flat_map(|file| &file.calls) {
+            let entry = call.entry();
+            let Some(text) = entry.effect.may_return else {
+                continue;
+            };
+            let guesses = self.your_guesses.entry(entry.name).or_default();
+            guesses.push(Guess {
+                call: call.name,
+                types: types_in(text, entry.owner),
+            });
+        }
         let harmless = files.iter().flat_map(Library::harmless);
         self.your_harmless_types = harmless.collect();
         self.yours = files;
@@ -279,6 +300,12 @@ impl Libraries {
     /// Whether the user says that a type of a library is harmless, by its full name.
     pub fn is_harmless_for_you(&self, name: &str) -> bool {
         self.your_harmless_types.contains(name)
+    }
+
+    /// What may come out of the calls with this last name, in a scan with `--strict`. This must not
+    /// hide anything.
+    pub fn guesses(&self, name: &str) -> &[Guess] {
+        self.your_guesses.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// Every call that somebody described.

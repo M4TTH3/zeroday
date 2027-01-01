@@ -163,18 +163,17 @@ fn first_of<'s>(
     signature.result(owner, &names)
 }
 
-/// See [`Described::types_that_matter`](super::Described).
-pub(super) fn types_in(entry: &Entry) -> Vec<String> {
-    let module = module_around(entry.owner.unwrap_or(".."));
-    let signature = entry.effect.returns.map(|text| reader::read(text, module));
-    let Some(Ok(Signature { result, .. })) = signature else {
+/// The names of all types in what an entry gives. The error in a `Result` is not in there, because
+/// most code never names it.
+pub(super) fn types_in(text: &str, owner: Option<&'static str>) -> Vec<String> {
+    let Ok(Signature { result, .. }) = reader::read(text, module_around(owner.unwrap_or("..")))
+    else {
         return Vec::new();
     };
     let mut all = Vec::new();
     let mut todo = vec![&result];
     while let Some(ty) = todo.pop() {
-        let (package, _) = ty.name.split_once("::").unwrap_or(("std", ""));
-        if !matches!(package, "alloc" | "core" | "std") {
+        if ty.is_known() && ty.parameter().is_none() {
             all.push(ty.name.clone());
         }
         let parts = match ty.name.as_str() {

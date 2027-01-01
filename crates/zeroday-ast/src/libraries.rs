@@ -61,7 +61,12 @@ impl Described {
     /// error in a `Result` is not in there, because most code never names it.
     #[doc(hidden)]
     pub fn types_that_matter(&self) -> Vec<String> {
-        results::types_in(&self.entry())
+        let entry = self.entry();
+        let text = entry.effect.returns.unwrap_or_default();
+        let mut all = results::types_in(text, entry.owner);
+        let is_std = |package: &str| matches!(package, "alloc" | "core" | "std");
+        all.retain(|ty| ty.split_once("::").is_some_and(|(one, _)| !is_std(one)));
+        all
     }
 
     fn entry(&self) -> Entry {

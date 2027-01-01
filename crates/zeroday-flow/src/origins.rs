@@ -284,6 +284,7 @@ impl<'a> Origins<'a> {
             MadeFrom::Method(node) if wanted.fit == NameFit::Possible => {
                 let made = self.project.effect_of(self.name(*node)).makes;
                 made.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
+                    || self.may_give(*node, wanted)
             }
             MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
             MadeFrom::Call(node) => {
@@ -297,9 +298,34 @@ impl<'a> Origins<'a> {
                         let ty = made.or(parts.map(|(owner, _)| owner));
                         ty.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
                     }
-                })
+                }) || wanted.fit == NameFit::Possible && self.may_give(*node, wanted)
             }
         })
+    }
+
+    /// Whether the user says that this call gives the type, in a scan with `--strict`. That does not
+    /// believe them, so it only is a reason to look closer.
+    fn may_give(&self, call: NodeId, wanted: MadeBy) -> bool {
+        let can_be = |name: &str| {
+            let place = Place {
+                file: self.file_id,
+                node: call,
+            };
+            let (owner, _) = name.rsplit_once("::").unwrap_or_default();
+            let is_it = |ty: &Type| !ty.is_known() || self.is_type(&ty.name, owner, wanted.fit);
+            match self.file.tree.call(call).and_then(|call| call.receiver) {
+                Some(receiver) => self.type_of(receiver).is_none_or(|ty| {
+                    ty.with_target().any(is_it) || self.project.can_be_of_trait(place, name)
+                }),
+                None => wanted.fit.is_named(self.project, place, name),
+            }
+        };
+        let mut all = self.project.libraries().guesses(self.name(call)).iter();
+        wanted.call.is_none()
+            && all.any(|guess| {
+                let mut types = guess.types.iter();
+                types.any(|ty| self.is_type(ty, wanted.ty, wanted.fit)) && can_be(guess.call)
+            })
     }
 
     /// Goes back to everything a value can come from.
@@ -379,7 +405,13 @@ impl<'a> Origins<'a> {
         let first = call.args.first();
         match self.is_method(step.node) {
             true => match through == Through::AnyMethod || is_same() {
-                true => todo.extend(first),
+                true => {
+                    todo.extend(first);
+                    let libraries = self.project.libraries();
+                    if !libraries.guesses(self.name(step.node)).is_empty() {
+                        found.push(MadeFrom::Method(step.node));
+                    }
+                }
                 false => {
                     found.push(MadeFrom::Method(step.node));
                     if self

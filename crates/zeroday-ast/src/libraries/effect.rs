@@ -62,6 +62,9 @@ pub struct Effect {
     /// be from, this is its type for everybody.
     #[doc(hidden)]
     pub returns: Option<&'static str>,
+    /// What [`Effect::strict`] makes of `returns`. It can only be a reason to look closer.
+    #[doc(hidden)]
+    pub may_return: Option<&'static str>,
     /// What it does if the value before the dot is a map.
     #[doc(hidden)]
     pub in_map: Option<InMap>,
@@ -329,6 +332,7 @@ impl Effect {
             adds,
             makes,
             returns,
+            may_return,
             in_map,
             of_result,
             facts,
@@ -343,6 +347,7 @@ impl Effect {
         };
         self.makes = self.makes.or(*makes);
         self.returns = self.returns.or(*returns);
+        self.may_return = self.may_return.or(*may_return);
         self.in_map = self.in_map.or(*in_map);
         self.of_result = self.of_result.or(*of_result);
         self.does.extend(does);
@@ -355,10 +360,12 @@ impl Effect {
         self.after_a_dot |= after_a_dot;
     }
 
-    /// Only what adds issues, and hides none.
+    /// Only what adds issues, and hides none. A type can do both, so it only says where a dangerous
+    /// call may be.
     pub(super) fn strict(self) -> Self {
         Effect {
             does: self.does,
+            may_return: self.returns,
             without_a_type: self.without_a_type,
             after_a_dot: self.after_a_dot,
             ..Effect::default()
@@ -377,6 +384,7 @@ impl Effect {
             adds,
             makes,
             returns,
+            may_return: _,
             in_map,
             of_result,
             facts,

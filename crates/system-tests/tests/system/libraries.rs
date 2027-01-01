@@ -178,8 +178,9 @@ async fn list(Query(page): Query<String>) {
     assert_eq!(issues(&test, &[]), ["6 sql-injection"]);
     let test = test.libraries("types");
     assert_eq!(issues(&test, &[]), ["3 request-forgery"]);
-    // Both can hide a bug, as the number does here.
-    assert_eq!(issues(&test, &["--strict"]), ["6 sql-injection"]);
+    // The number hides a bug here, and the client shows one.
+    let expected = ["3 request-forgery", "6 sql-injection"];
+    assert_eq!(issues(&test, &["--strict"]), expected);
     let settings = json!([
         "shop::connect returns(Result<reqwest::Client, shop::Error>)",
         "shop::page returns(u32)",

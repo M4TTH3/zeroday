@@ -5,7 +5,7 @@ mod support;
 use support::{described, handler, routes};
 use zeroday_ast::{
     Concept, Library, READ_FILE, RUN_SQL, SEND_REQUEST, adds, does, does_not, empties,
-    passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
+    passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query, sends_to,
 };
 use zeroday_flow::{Taint, call, calls_that, unused_names, web_request_params};
 
@@ -168,6 +168,40 @@ fn a_call_can_be_of_a_trait_of_a_library() {
         let code = format!("{before} {}", handler(body));
         let found = routes(&urls(), &code, library());
         assert_eq!(found, (0, expected), "{before} {body}");
+    }
+}
+
+/// `--strict` does not believe a user, but what they say about a type is still a reason to look.
+#[test]
+fn a_type_still_finds_dangers_if_nobody_believes_it() {
+    let library = || {
+        let library = billing()
+            .method("billing::Pool::take", returns("Result<billing::Conn, _>"))
+            .call("billing::conn!", returns("billing::Conn"))
+            .call("billing::connect", returns("Option<reqwest::Client>"))
+            .call("billing::count", returns("u64"))
+            .method("billing::Conn::get", sends_to(1));
+        library.strict()
+    };
+    for (body, expected) in [
+        ("let c = pool.take().await?; c.get(&name);", (0, 1)),
+        ("let c = load().take().await?; c.get(&name);", (0, 1)),
+        ("billing::conn!(1).get(&name);", (0, 1)),
+        ("billing::connect(1).unwrap().get(&name);", (0, 1)),
+        // Nobody says anything about these.
+        ("let c = other.take().await?; c.get(&name);", (0, 0)),
+        ("let c = pool.find().await?; c.get(&name);", (0, 0)),
+        ("other::conn!(1).get(&name);", (0, 0)),
+        ("other::connect(1).unwrap().get(&name);", (0, 0)),
+        // A number would be safe.
+        ("reqwest::get(billing::count(&name));", (1, 1)),
+    ] {
+        let code = format!(
+            "async fn show(Query(name): Query<String>, pool: billing::Pool, other: other::Pool) {{
+                {body}
+            }}"
+        );
+        assert_eq!(routes(&urls(), &code, library()), expected, "{body}");
     }
 }
 

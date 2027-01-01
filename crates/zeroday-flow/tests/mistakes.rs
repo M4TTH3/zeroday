@@ -119,6 +119,18 @@ fn a_call_that_is_never_sure_is_listed() {
     }
 }
 
+/// With `--strict`, a type that the user says is only a guess, but the danger counts there.
+#[test]
+fn a_danger_on_a_type_of_the_user_counts() {
+    let library = || {
+        let pool = billing().method("billing::Pool::take", returns("billing::Conn"));
+        pool.method("billing::Conn::get", sends_to(1))
+    };
+    let code = "fn a(pool: billing::Pool) { let c = pool.take(); c.get(1); }";
+    assert_eq!(found(code, library()), []);
+    assert_eq!(found(code, library().strict()), []);
+}
+
 /// A `String` has the method of a trait if the file imports that. Only its name makes it sure.
 #[test]
 fn a_method_of_a_trait_is_no_mistake() {
