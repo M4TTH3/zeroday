@@ -13,9 +13,9 @@ use crate::parser::{
 };
 use crate::steps::Rust;
 
-/// How deep code can be nested. Real code stays below 130 levels, and going
-/// much deeper would overflow the stack.
-const MAX_DEPTH: usize = 200;
+/// How deep code can be nested. Each `&&` of an `if let` chain counts too. Real code stays below 130
+/// levels, and going much deeper would overflow the stack.
+pub(crate) const MAX_DEPTH: usize = 200;
 
 /// How many parts a name such as `a::b::c` can have.
 const MAX_PATH: usize = 64;
@@ -1118,8 +1118,13 @@ impl<'s> Translator<'s> {
             .filter(|part| part.kind() == "&&")
             .map(|op| self.span(op))
             .collect();
+        // Each `&&` is a level of its own, and the first part is below all of them.
+        let is_too_deep = self.depth + ops.len() > MAX_DEPTH;
+        let levels = if is_too_deep { 0 } else { ops.len() };
+        self.depth += levels;
         let parts = self.all(children(node));
-        if parts.is_empty() || parts.len() > MAX_DEPTH {
+        self.depth -= levels;
+        if parts.is_empty() || is_too_deep {
             return self.add(node, other(node, parts));
         }
         let mut parts = parts.into_iter();

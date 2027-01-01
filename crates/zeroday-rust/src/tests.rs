@@ -1,6 +1,7 @@
 use zeroday_ast::{Kind, NodeId, Tree, Unread, Why};
 
 use crate::read;
+use crate::translate::MAX_DEPTH;
 
 fn tree(code: &str) -> Tree {
     read(code.to_owned())
@@ -1225,6 +1226,23 @@ fn only_the_part_that_is_too_deep_is_skipped() {
         );
     }
     assert_eq!(tree(&format!("fn f() {{ {} }}", nested(100))).unread(), []);
+}
+
+/// Each `&&` is a level of the tree, so a few long ones in each other can be very deep.
+#[test]
+fn long_let_chains_in_each_other_are_not_too_deep() {
+    let chain = |first: &str| format!("if let a = {first}{} {{}}", " && let b = c".repeat(90));
+    let depth = |code: &str| {
+        let tree = tree(&format!("fn f() {{ {code} }}"));
+        let depths = tree.nodes().map(|node| tree.around(node).count());
+        let is_chain = tree.outline(tree.root()).contains("LetCondition");
+        (depths.max().unwrap(), is_chain)
+    };
+    let (one, is_chain) = depth(&chain("c"));
+    assert!((90..MAX_DEPTH).contains(&one) && is_chain, "{one}");
+    let all = (0..40).fold("c".to_owned(), |inner, _| chain(&format!("({inner})")));
+    let (all, is_chain) = depth(&all);
+    assert!((one..MAX_DEPTH + 20).contains(&all) && is_chain, "{all}");
 }
 
 #[test]

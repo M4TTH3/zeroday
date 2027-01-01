@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use zeroday_ast::steps::Reader;
+use zeroday_ast::steps::{Reader, StepKind};
 use zeroday_ast::{Kind, NodeId, Order, Place, Project};
 
 fn project(code: &str) -> Project {
@@ -88,6 +88,38 @@ fn long_and_deep_code_has_steps() {
         let mut found = Vec::new();
         check_all("", &project, &mut found);
         assert_eq!(found, [""; 0]);
+    }
+}
+
+/// Each name has all the parts above it, so 180 patterns with a name in each need 180 * 180 / 2 of
+/// them if nobody makes them shorter.
+#[test]
+fn a_name_in_a_deep_pattern_has_only_a_few_parts() {
+    let depth = 180;
+    let names = |last: &str| {
+        let open = (0..depth).fold(String::new(), |all, name| all + &format!("(a{name}, "));
+        format!("{open}{last}{}", ")".repeat(depth))
+    };
+    for code in [
+        format!("fn f() {{ let {} = b; }}", names("_")),
+        format!("fn f(mut c: C) {{ {} = b; }}", names("c")),
+    ] {
+        let project = project(&code);
+        let (file, one) = project.files().next().unwrap();
+        let is_root = |&node: &NodeId| Order::is_root(one.tree.kind(node));
+        let node = one.tree.nodes().find(is_root).unwrap();
+        let language = one.tree.language().unwrap();
+        let place = Place { file, node };
+        let body = language.body(&project, place, Reader::Data).unwrap();
+        assert_eq!(body.mistakes(one), [""; 0]);
+        let steps = body.blocks.iter().flat_map(|block| &block.steps);
+        let parts = steps.map(|step| match &step.kind {
+            StepKind::Copy { from: spot, .. } | StepKind::Ref { of: spot, .. } => spot.parts.len(),
+            _ => 0,
+        });
+        let parts: Vec<usize> = parts.collect();
+        assert!(parts.iter().sum::<usize>() > depth, "{parts:?}");
+        assert!(parts.iter().max() < Some(&20), "{parts:?}");
     }
 }
 

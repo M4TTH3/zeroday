@@ -5,6 +5,10 @@ use zeroday_ast::{Kind, NodeId, Span};
 
 use super::Cutter;
 
+/// How many parts a spot has before we make a reference to it. Real code has up to 8. Each name in a
+/// deep pattern has all the parts above it, so without a limit a small file can need a lot of memory.
+const MAX_PARTS: usize = 16;
+
 impl Cutter<'_> {
     /// Says that a pattern was looked at, and every part before all of it.
     pub(super) fn read(&mut self, pattern: NodeId) {
@@ -99,6 +103,7 @@ impl Cutter<'_> {
             // `(a)` is the same as `a`.
             None => (from.clone(), !text.contains(',')),
         };
+        let from = self.short(pattern, from);
         let rest = parts.iter().position(|&part| self.text_of(part) == "..");
         for (number, &part) in parts.iter().enumerate() {
             let (part, at) = match *self.tree.kind(part) {
@@ -118,6 +123,19 @@ impl Cutter<'_> {
             };
             self.bind(step, part, &at);
         }
+    }
+
+    /// The same spot with only a few parts.
+    fn short(&mut self, node: NodeId, spot: Spot) -> Spot {
+        if spot.parts.len() < MAX_PARTS {
+            return spot;
+        }
+        let to_it = self.made(node, |to| StepKind::Ref {
+            to,
+            of: spot,
+            is_mutable: false,
+        });
+        to_it.into()
     }
 
     /// Whether a variable is made with `ref name`, or with `ref mut name`. Then it is a way to the
@@ -250,6 +268,7 @@ impl Cutter<'_> {
         match self.tree.kind(target) {
             _ if self.text_of(target) == "_" => self.done(target),
             Kind::List { items } => {
+                let from = self.short(target, from);
                 let is_tuple = self.text_of(target).starts_with('(');
                 for (number, &item) in (0..).zip(items) {
                     let part = if is_tuple {
