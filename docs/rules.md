@@ -450,8 +450,8 @@ fn billing() -> Library {
 ```
 
 - **The code can only have** the inputs, `if`, `else`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None`, blocks, and names such as `Poll::Pending`. For everything else, the scan stops and says what is wrong.
-- **Leave out what does not matter.** If the macro makes its error with `Error::new($message)` or `$message.into()`, write `Err($message)`. `==` and `!=` only compare inputs, so a check against a fixed text cannot be in there.
-- **An input runs once**, where the code first names it. `$message..` stands for all inputs that are left, also for none. For an input that the code does not need, write `$_`. It still runs.
+- **Leave out what does not matter.** If the macro makes its error with `Error::new($message)` or `$message.into()`, write `Err($message)`. `==` and `!=` only compare inputs, so a check against a fixed text cannot be in there. The last arm of a `match` counts as the one for everything else.
+- **An input runs once**, where the code first names it. `$message..` stands for all inputs that are left, also for none. For an input that the code does not need, write `$_`. It still runs, before all others.
 - **`if cfg!(debug_assertions) { .. }`** is for a check that not every build has. zeroday does not trust that one.
 - **Your entry counts before ours**, also for a macro that zeroday knows. It is either `macro_means` or a `call` with the same name, and not both. If a macro has two names and the entries do not say the same, none of them counts, and `problems` says so.
 - **Nobody knows the type of what it gives.** After `let bill = billing::get!(load(id));`, a rule about a method of `bill` may not find the call. If that matters, write `let bill: Bill = ..` in your code.

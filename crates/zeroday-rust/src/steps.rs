@@ -131,6 +131,8 @@ struct Cutter<'a> {
     /// Where the branches of a `select!` start, until we know what this one waits for. Only for
     /// [`Difference::OneRound`].
     waits: Option<BlockId>,
+    /// How often each macro that stands for some code was cut into steps.
+    cut_macros: HashMap<NodeId, usize>,
 }
 
 impl<'a> Cutter<'a> {
@@ -150,6 +152,7 @@ impl<'a> Cutter<'a> {
             last_lines: HashMap::new(),
             optional: &[],
             waits: None,
+            cut_macros: HashMap::new(),
         }
     }
 

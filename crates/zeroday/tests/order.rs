@@ -579,6 +579,11 @@ fn a_forgotten_way_out_is_found() {
             "macro_rules! own { ($($x:tt)*) => { ensure!($($x)*) } }\nown!(x, \"no\");\naudit();",
             vec!["3 Error"],
         ),
+        // For us, this `assert_eq!` has one input, and nobody knows how many there are.
+        (
+            "macro_rules! own { ($($x:tt)*) => {{ a(); assert_eq!($($x)*); }} }\nown!(x, y);\naudit();",
+            vec!["3 Panic"],
+        ),
         // With the log turned off, nobody reads what is in there.
         ("log::debug!(\"{}\", audit());", vec!["3 End"]),
         ("println!(\"{}\", audit());", vec![]),
@@ -2884,6 +2889,11 @@ fn some_macros_also_wait() {
         ("x.await;", true),
         ("tokio::join!(a, b);", true),
         ("use tokio::select; select! { _ = a => {} }", true),
+        // One with another name does not change it.
+        (
+            "macro_rules! select { ($a:expr) => { $a } } tokio::select! { _ = a => {} }",
+            true,
+        ),
         ("futures::try_join!(a, b)?;", true),
         (
             "use crossbeam::select; select! { recv(a) -> x => {} }",

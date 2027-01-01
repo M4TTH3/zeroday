@@ -126,6 +126,31 @@ pub fn all() -> Vec<Library> {
             "anyhow::ensure!($bad, $message..)",
             "if $bad { return Err($message); }",
         ),
+        // Checks that not every build has.
+        Library::rust("debug_check").macro_means(
+            "billing::check!($ok, $message..)",
+            "if cfg!(debug_assertions) { if !$ok { return Err($message); } }",
+        ),
+        Library::rust("cfg_check").macro_means(
+            "billing::check!($ok, $message..)",
+            "{ #[cfg(debug_assertions)] if !$ok { return Err($message); } }",
+        ),
+        // Nothing runs after this one.
+        Library::rust("stops").macro_means("billing::stop!()", "return"),
+        // Says yes if both are not the same.
+        Library::rust("yes_if_other")
+            .macro_means("billing::same!($a, $b)", "if !($a == $b) { return true; }"),
+        Library::rust("same")
+            .macro_means("billing::same!($a, $b)", "if $a != $b { return Err(()); }"),
+        // An input that several branches have.
+        Library::rust("branches").macro_means(
+            "billing::pick!($one, $two, $x)",
+            "if $one { $x } else if $two { $x } else { $x }",
+        ),
+        // Our entry for this macro says that it can leave.
+        Library::rust("plain_ensure").call("anyhow::ensure!", passes_nothing_on()),
+        // A macro of the project.
+        Library::rust("own_macro").macro_means("crate::must!($ok)", "if !$ok { return Err(()); }"),
         // Nothing can have this name.
         Library::rust("dots").method("billing.Client.fetch", sends_to(1)),
         // Each is for a call that the code has, and says something for nothing.

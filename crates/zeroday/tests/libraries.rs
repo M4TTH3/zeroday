@@ -2,8 +2,8 @@
 
 use zeroday::rules::{CommandInjection, OpenRedirect, PathTraversal, RequestForgery, SqlInjection};
 use zeroday::sdk::{
-    Findings, Library, Plugin, ProjectCx, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST,
-    WRITE_FILE, does, input_of_type, safe_for,
+    Findings, Library, Plugin, ProjectCx, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, Taint,
+    WRITE_FILE, call, does, input_of_type, safe_for, value_of,
 };
 use zeroday::{Check, check};
 
@@ -98,24 +98,28 @@ impl Plugin for Questions {
     }
 }
 
+/// What the questions say about a function with this line before its `load(n, x)`.
+fn known(library: Option<Library>, items: &str, line: &str) -> String {
+    let code = format!(
+        "{items}
+        pub struct User {{ id: u64 }}
+        pub fn ok(x: u64) -> bool {{ x == 3 }}
+        pub fn load(n: u64, x: u64) {{}}
+        pub async fn f(n: u64, x: u64, user: User) -> Result<(), E> {{
+            {line} load(n, x); Ok(())
+        }}"
+    );
+    let check = check(Questions).file("src/lib.rs", &code);
+    let check = library.into_iter().fold(check, Check::library);
+    let mut found = check.run();
+    assert_eq!(found.len(), 1, "{items} {line}");
+    found.remove(0).message().to_owned()
+}
+
 /// What a rule asks about an `assert!` also works for a macro that only a library file knows.
 #[test]
 fn a_macro_with_a_meaning_is_a_check_for_every_question() {
-    let known = |library: Option<Library>, line: &str| {
-        let code = format!(
-            "pub struct User {{ id: u64 }}
-            pub fn ok(x: u64) -> bool {{ x == 3 }}
-            pub fn load(n: u64, x: u64) {{}}
-            pub fn f(n: u64, x: u64, user: User) -> Result<(), E> {{
-                {line} load(n, x); Ok(())
-            }}"
-        );
-        let check = check(Questions).file("src/lib.rs", &code);
-        let check = library.into_iter().fold(check, Check::library);
-        let mut found = check.run();
-        assert_eq!(found.len(), 1, "{line}");
-        found.remove(0).message().to_owned()
-    };
+    let known = |library: Option<Library>, line: &str| known(library, "", line);
     let checks = || {
         Library::rust("checks")
             .macro_means("checks::yes!($ok)", "if !$ok { return Err(()); }")
@@ -267,4 +271,156 @@ fn a_macro_with_a_meaning_only_keeps_what_it_gives_to_somebody() {
         let found = check(Ends).library(file()).file("src/lib.rs", &code).run();
         assert_eq!(found[0].message(), expected, "{line}");
     }
+}
+
+/// A macro can leave in many ways, and ask in many places.
+#[test]
+fn every_way_to_leave_is_a_check() {
+    let two = "checks::two!(ok(x), n < 9);";
+    let yes = "checks::one!(ok(x));";
+    let all = "allowed, never after a no";
+    for (line, meaning, expected) in [
+        (yes, "if !$a { return; }", all),
+        (yes, "if !$a { return None; }", all),
+        (yes, "if !$a { return false; }", all),
+        (yes, "if !$a { return Ok(()); }", all),
+        (yes, "if !$a { panic!(); }", all),
+        (yes, "if !!$a { return; }", ""),
+        (yes, "if $a { } else { return; }", all),
+        (yes, "if $a { None } else { { return; } }", all),
+        (yes, "{ if !$a { return; } Some(3) }", all),
+        (
+            yes,
+            "if !$a { match $a { Some(_) => return, _ => return None } }",
+            all,
+        ),
+        (
+            two,
+            "if !$b { match $a { Some(_) => return, _ => return None } }",
+            "limited, never after a no",
+        ),
+        (two, "if !$b { return; $a }", "limited"),
+        (yes, "{ $a; }", ""),
+        // Only one of the branches leaves.
+        (yes, "if !$a { if cfg!(unix) { return; } }", ""),
+        (yes, "match $a { Some(_) => {}, _ => return }", ""),
+        (
+            two,
+            "{ if !$a { return; } if !$b { return; } }",
+            "limited, allowed, never after a no",
+        ),
+        (
+            two,
+            "if !$a { return; } else if !$b { return; }",
+            "allowed, never after a no",
+        ),
+        (two, "{ $a; if !$b { return; } }", "limited"),
+        (two, "if $b { if !$a { return; } }", "never after a no"),
+        (
+            two,
+            "if $b { if !$a { return; } } else { if $a { return; } }",
+            "",
+        ),
+    ] {
+        let call = match line == two {
+            true => "checks::two!($a, $b)",
+            false => "checks::one!($a)",
+        };
+        let library = Library::rust("checks").macro_means(call, meaning);
+        assert_eq!(known(Some(library), "", line), expected, "{meaning}");
+    }
+}
+
+/// The macro counts wherever somebody can write one, and only there.
+#[test]
+fn a_macro_with_a_meaning_in_other_code() {
+    let all = "allowed, never after a no";
+    let own = "macro_rules! yes { ($a:expr) => { $a }; }";
+    for (items, line, expected) in [
+        ("", "checks::yes!(ok(x),);", all),
+        ("", "checks::yes! { ok(x) }", all),
+        ("", "let y = checks::yes!(ok(x));", all),
+        (
+            "",
+            "if x == 1 { checks::yes!(ok(x)); } else { return Ok(()); }",
+            all,
+        ),
+        ("", "loop { checks::yes!(ok(x)); break; }", all),
+        // These do not always run.
+        ("", "if x == 1 { checks::yes!(ok(x)); }", "never after a no"),
+        (
+            "",
+            "for i in 0..3 { checks::yes!(ok(x)); }",
+            "never after a no",
+        ),
+        // It only leaves the closure or the task.
+        (
+            "",
+            "let y = || { checks::yes!(ok(x)); Ok(()) };",
+            "never after a no",
+        ),
+        (
+            "",
+            "let y = async { checks::yes!(ok(x)); Ok(()) }; y.await;",
+            "never after a no",
+        ),
+        // Another number of inputs.
+        ("", "checks::yes!();", ""),
+        ("", "checks::yes!(ok(x), 3);", ""),
+        // The names that it can have.
+        ("use checks::yes;", "yes!(ok(x));", all),
+        ("use checks::yes as must;", "must!(ok(x));", all),
+        ("use checks::*;", "yes!(ok(x));", all),
+        ("#[macro_use] extern crate checks;", "yes!(ok(x));", all),
+        ("", "yes!(ok(x));", ""),
+        ("", "other::yes!(ok(x));", ""),
+        (own, "yes!(ok(x));", ""),
+        (own, "checks::yes!(ok(x));", all),
+        // Rust takes the `macro_rules!` here.
+        (&format!("use checks::yes; {own}"), "yes!(ok(x));", ""),
+        // One that always leaves, after a check that is no macro.
+        ("", "if !ok(x) { checks::stop!(); }", all),
+        ("", "if !ok(x) { checks::yes!(x == 1); }", ""),
+    ] {
+        let library = Library::rust("checks")
+            .macro_means("checks::yes!($ok)", "if !$ok { return Err(()); }")
+            .macro_means("checks::stop!()", "return Err(())");
+        assert_eq!(
+            known(Some(library), items, line),
+            expected,
+            "{items} {line}"
+        );
+    }
+}
+
+/// Says if a secret gets out of the function `load`, also in an error.
+struct WhatGetsOut;
+
+impl Plugin for WhatGetsOut {
+    fn id(&self) -> &'static str {
+        "what-gets-out"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let load = cx.functions().into_iter();
+        let load = load.filter(|function| function.is_named("crate::load"));
+        let taint = Taint::new()
+            .source(call("crate::secret"))
+            .sink(value_of(load))
+            .through_errors();
+        for route in cx.taint(taint) {
+            out.report_route(&route, "a secret gets out");
+        }
+    }
+}
+
+/// Nobody sees a `return` in the function.
+#[test]
+fn a_macro_with_a_meaning_can_give_an_error() {
+    let code = "fn secret() -> String { read() }
+        pub fn load(x: bool) -> Result<u8, String> { if x { lib::fail!(secret()); } Ok(1) }";
+    let library = Library::rust("lib").macro_means("lib::fail!($x)", "return Err($x)");
+    let check = check(WhatGetsOut).file("src/lib.rs", code);
+    check.finds(0);
+    check.library(library).finds(1);
 }

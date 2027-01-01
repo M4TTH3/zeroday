@@ -2076,6 +2076,125 @@ b5:
      end
 "#,
         ),
+        // The one without a name runs first. The others run once each, as the code has them.
+        (
+            "billing::pick!($x, $y, $_)",
+            "{ $y; $x; $y }",
+            "let c = billing::pick!(g(), h(), i());",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = call i()
+     _3 = call h()
+     _4 = call g()
+     c = copy _3
+     mark last value { let c = billing::pick!(g(), ..
+     end
+"#,
+        ),
+        // Only the first pattern that fits counts.
+        (
+            "billing::pick!($x)",
+            "match $x { Some(y) => y, None => return None, _ => panic!() }",
+            "let c = billing::pick!(b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref b
+     branch _2 is ok: b1, else b2
+b1:  _3 = copy _2.some
+     c = copy _3
+     mark last value { let c = billing::pick!(b); }
+     end
+b2:  branch _2 is ok: b4, else b3
+b3:  _4 = const billing::pick!(b)
+     end return _4
+b4:
+     end crash
+"#,
+        ),
+        // The second `y` is only for its own branch.
+        (
+            "billing::pick!($x, $other)",
+            "match $x { Some(y) => { match $other { Some(y) => y, _ => None }; y }, _ => None }",
+            "let c = billing::pick!(a, b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref a
+     branch _2 is ok: b1, else b5
+b1:  _3 = copy _2.some
+     _4 = ref b
+     branch _4 is ok: b2, else b3
+b2:  _5 = copy _4.some
+     _7 = copy _5
+     goto b4
+b3:  _6 = const billing::pick!(a, b)
+     _7 = copy _6
+     goto b4
+b4:  _9 = copy _3
+     goto b6
+b5:  _8 = const billing::pick!(a, b)
+     _9 = copy _8
+     goto b6
+b6:
+     c = copy _9
+     mark last value { let c = billing::pick!(a, b)..
+     end
+"#,
+        ),
+        // With two comparisons, nobody knows which one an answer of the macro is about.
+        (
+            "billing::same!($a, $b)",
+            "{ if $a == $b { return } if $b != $a { return } }",
+            "billing::same!(a, b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref a
+     _3 = ref b
+     _4 = op _2 == _3
+     branch _4 is true: b1, else b2
+b1:
+     end return
+b2:  _5 = op _3 != _2
+     branch _5 is true: b3, else b4
+b3:
+     end return
+b4:
+     mark last value { billing::same!(a, b); }
+     end
+"#,
+        ),
+        // An input can leave too.
+        (
+            "billing::check!($ok, $x)",
+            "if $ok { $x } else { return }",
+            "billing::check!(g()?, return b); last();",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = call g()
+     branch _2 is ok: b2, else b1
+b1:  _3 = copy _2.error
+     _4 = call into(_3)
+     _5 = make {error: _4}
+     end error _5
+b2:  mark g()? went well
+     _6 = copy _2.ok
+     branch _6 is true: b3, else b4
+b3:  mark g()? is true
+     _7 = copy b
+     end return _7
+b4:  mark g()? is false
+     goto b5
+b5:
+     end return
+b6:  _8 = const ()
+     _9 = call last()
+     end
+"#,
+        ),
         // It always leaves.
         (
             "billing::stop!($x)",
@@ -2195,4 +2314,49 @@ fn our_library_files_say_what_a_macro_means_once_and_in_code_that_we_can_read() 
     names.dedup();
     assert!(count > 8, "{names:?}");
     assert_eq!(names.len(), count);
+}
+
+/// Code after a `#[cfg(..)]` is not in every build, and only `if cfg!(..)` can say that.
+#[test]
+fn a_macro_cannot_mean_code_with_an_attribute() {
+    for code in [
+        "{ #[cfg(unix)] if $x { return } }",
+        "{ if $x { #[cfg(unix)] return; } }",
+        "{ #[cfg(unix)] { if $x { return } } }",
+        "match $x { #[cfg(unix)] Some(y) => y, _ => return }",
+    ] {
+        let file = Library::rust("billing").macro_means("billing::check!($x)", code);
+        let found = file.wrong_code(zeroday_rust::language());
+        assert!(found.is_some(), "{code}");
+    }
+}
+
+/// Somebody can have such a file by mistake, or from somebody else.
+#[test]
+fn strange_code_for_a_macro_is_only_a_mistake() {
+    let deep = |open: &str, close: &str| {
+        let count = 10_000;
+        format!("{}$x{}", open.repeat(count), close.repeat(count))
+    };
+    for code in [
+        "$".to_owned(),
+        "$$x".to_owned(),
+        "é".to_owned(),
+        "if $x { é } else { \"😀".to_owned(),
+        "$x\0".to_owned(),
+        "/* $x".to_owned(),
+        "return $x }} fn g() {{".to_owned(),
+        "}".repeat(10_000),
+        deep("{", "}"),
+        deep("Ok(", ")"),
+        deep("if !", " { return }"),
+        deep("return ", ""),
+        deep("match $x { _ => ", " }"),
+    ] {
+        let short: String = code.chars().take(40).collect();
+        let code: &'static str = code.leak();
+        let file = Library::rust("billing").macro_means("billing::check!($x)", code);
+        let found = file.wrong_code(zeroday_rust::language());
+        assert!(found.is_some(), "{short}");
+    }
 }

@@ -100,7 +100,13 @@ pub fn is_select(project: &Project, place: Place) -> bool {
 
 /// The same for the name of a macro.
 pub(crate) fn is_named_select(project: &Project, file: &File, path: NodeId) -> bool {
-    macro_name(project, file, path).is_some_and(|name| SELECT.contains(&name))
+    macro_name(project, file, path).is_some_and(is_select_name)
+}
+
+/// Whether the last name of a macro is that of a `select!`. This does not ask if the project has one
+/// of its own, so somebody has to know that it is from a library.
+pub fn is_select_name(name: &str) -> bool {
+    SELECT.contains(&name)
 }
 
 /// Whether the code of a macro with this name can be that of a `select!`. This is for whoever reads a

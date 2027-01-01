@@ -657,3 +657,148 @@ async fn load(Query(name): Query<String>) -> Result<(), ()> {
                     Only what both say can hide something. crate::check! is also shop::check!";
     assert_eq!(test.scan().problems(), [expected]);
 }
+
+/// Somebody can build the program without such a check.
+#[test]
+fn a_check_that_not_every_build_has_hides_nothing() {
+    let test = checks().libraries("debug_check");
+    assert_eq!(issues(&test, &[]), ["4 sql-injection"]);
+    // zeroday does not read a `#[cfg(..)]` in there, so it has to say so.
+    let test = checks().libraries("cfg_check");
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 2, "{}", scan.stderr);
+    assert!(scan.stderr.contains("billing::check!"), "{}", scan.stderr);
+}
+
+/// This hides everything after it, so somebody has to be able to see that.
+#[test]
+fn a_meaning_that_always_leaves_is_listed() {
+    let test = SystemTest::new().rules("sql-injection").file(
+        "src/main.rs",
+        "use axum::extract::Query;
+async fn load(Query(name): Query<String>) {
+    billing::stop!();
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+",
+    );
+    assert_eq!(issues(&test, &[]), ["4 sql-injection"]);
+    let test = test.libraries("stops");
+    assert_eq!(issues(&test, &[]), [""; 0]);
+    let library = test.scan().manifest()["libraries"][0].clone();
+    let settings = json!(["billing::stop!() macro_means(return)"]);
+    assert_eq!(library["settings"], settings);
+    assert_eq!(issues(&test, &["--strict"]), ["4 sql-injection"]);
+}
+
+/// The macro leaves with a yes if the check said no.
+#[test]
+fn a_macro_in_a_helper_can_say_yes_without_the_check() {
+    let test = SystemTest::new()
+        .rules("delete-needs-check")
+        .file(
+            "src/db.rs",
+            "pub struct Shop; impl Shop { pub fn delete_order(&self, id: u64) {} }",
+        )
+        .file(
+            "src/auth.rs",
+            "pub fn may_change(id: u64) -> bool { id == 3 }",
+        )
+        .file(
+            "src/lib.rs",
+            "mod auth;
+mod db;
+fn is_fine(id: u64) -> bool {
+    billing::same!(auth::may_change(id), true);
+    auth::may_change(id)
+}
+pub fn remove(shop: db::Shop, id: u64) {
+    if !is_fine(id) {
+        return;
+    }
+    shop.delete_order(id);
+}
+",
+        );
+    let test = test.libraries("yes_if_other");
+    assert_eq!(issues(&test, &[]), ["11 delete-needs-check"]);
+}
+
+/// In the rule of such a macro, all inputs are one `$($input)*`.
+#[test]
+fn a_macro_with_a_meaning_in_your_own_macro() {
+    let test = SystemTest::new().rules("sql-injection").file(
+        "src/main.rs",
+        "macro_rules! both { ($($input:tt)*) => { billing::same!($($input)*) }; }
+fn load(name: &str) -> Result<(), ()> {
+    both!(name, \"bills\");
+    Ok(())
+}
+",
+    );
+    assert_eq!(test.libraries("same").scan().problems(), [""; 0]);
+}
+
+/// Your entry counts before ours, also if it is a `call`.
+#[test]
+fn your_call_for_a_macro_that_we_know_wins() {
+    let test = checks();
+    assert_eq!(issues(&test, &[]), ["4 sql-injection"]);
+    let test = test.libraries("plain_ensure");
+    let both = ["4 sql-injection", "8 sql-injection"];
+    assert_eq!(issues(&test, &[]), both);
+    assert_eq!(issues(&test, &["--strict"]), ["4 sql-injection"]);
+}
+
+/// A macro of the project can have a meaning too. One with the same name in a library is another
+/// one, also after a `use`.
+#[test]
+fn a_meaning_for_a_macro_of_your_own() {
+    let code = |start: &str| {
+        format!(
+            "{start}
+async fn load(axum::extract::Query(name): axum::extract::Query<String>) -> Result<(), ()> {{
+    must!(name == \"bills\");
+    sqlx::query(&format!(\"select * from {{name}}\"));
+}}
+"
+        )
+    };
+    let found = |start, library| {
+        let test = SystemTest::new()
+            .rules("sql-injection")
+            .jev_answers("fixed_list", 0.02)
+            .jev_answers("is_fixed", 0.02)
+            .file("src/main.rs", &code(start))
+            .libraries(library);
+        issues(&test, &[])
+    };
+    let own = "macro_rules! must { ($ok:expr) => { some::thing!($ok) }; }";
+    assert_eq!(found(own, ""), ["4 sql-injection"]);
+    assert_eq!(found(own, "own_macro"), [""; 0]);
+    assert_eq!(
+        found("use billing::must;", "own_macro"),
+        ["4 sql-injection"]
+    );
+}
+
+/// A `tokio::select!` is the one of tokio, whatever the project has with the same name.
+#[test]
+fn a_select_of_your_own_changes_no_other() {
+    let test = SystemTest::new()
+        .rules("no-await-with-lock")
+        .file(
+            "src/pick.rs",
+            "macro_rules! select { ($one:expr) => { $one }; }",
+        )
+        .file(
+            "src/lib.rs",
+            "mod pick;
+pub async fn wait(count: std::sync::Mutex<u8>) -> u8 {
+    let held = count.lock().unwrap();
+    tokio::select! { one = first() => one, other = second() => other }
+}
+",
+        );
+    assert_eq!(issues(&test, &[]), ["3 no-await-with-lock"]);
+}

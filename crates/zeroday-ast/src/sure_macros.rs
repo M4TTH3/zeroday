@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::steps::Difference;
-use crate::{FileId, Kind, MacroMeaning, NodeId, Place, Project, macro_name};
+use crate::{
+    Effect, FileId, Kind, MacroMeaning, NodeId, Place, Project, can_be_several, macro_name,
+};
 
 /// Every use of a macro that somebody described with
 /// [`Library::macro_means`](crate::Library::macro_means).
@@ -15,23 +17,28 @@ pub(crate) type MeantMacros = HashMap<Place, Meant>;
 
 /// What the user says about one use of a macro.
 #[derive(Debug)]
-pub(crate) struct Meant {
-    meaning: Arc<MacroMeaning>,
-    /// Whether another entry says something else about it, because the macro has two names.
-    is_unclear: bool,
+pub(crate) enum Meant {
+    Code(Arc<MacroMeaning>),
+    /// Two entries do not say the same, because the macro has two names.
+    Unclear,
+    /// An entry such as `.call("billing::check!", passes_nothing_on())`.
+    Call,
 }
 
 impl Project {
     /// What the user says that the macro in this call stands for. `None` if the call has other inputs
     /// than they say, and if they say two things about it. Nobody knows which one is right then.
     pub fn your_meaning(&self, call: Place) -> Option<&MacroMeaning> {
-        let meant = self.meant_macros().get(&call)?;
-        (!meant.is_unclear).then_some(&*meant.meaning)
+        match self.meant_macros().get(&call)? {
+            Meant::Code(meaning) => Some(meaning),
+            Meant::Unclear | Meant::Call => None,
+        }
     }
 
     /// Whether the user says for any name of this macro what it stands for.
     pub fn has_your_meaning(&self, call: Place) -> bool {
-        self.meant_macros().contains_key(&call)
+        let meant = self.meant_macros().get(&call);
+        matches!(meant, Some(Meant::Code(_) | Meant::Unclear))
     }
 
     fn meant_macros(&self) -> &MeantMacros {
@@ -41,26 +48,29 @@ impl Project {
             let files = || self.libraries().yours().iter();
             for meaning in files().flat_map(|file| file.macros()) {
                 let uses = self.uses_of_macro(meaning.name.trim_end_matches('!'));
-                for call in uses {
-                    if !self.has_inputs_of(meaning, call) {
-                        continue;
+                for call in uses
+                    .into_iter()
+                    .filter(|&call| !self.has_others(meaning, call))
+                {
+                    let code = || Meant::Code(meaning.clone());
+                    let meant = all.entry(call).or_insert_with(code);
+                    if !matches!(meant, Meant::Code(known) if known.says_the_same(meaning)) {
+                        *meant = Meant::Unclear;
                     }
-                    let meant = all.entry(call).or_insert_with(|| Meant {
-                        meaning: meaning.clone(),
-                        is_unclear: false,
-                    });
-                    meant.is_unclear |= !meant.meaning.says_the_same(meaning);
                 }
             }
-            if all.is_empty() {
-                return all;
-            }
+            // With `--strict`, there can be nothing left of an entry.
             let calls = files().flat_map(|file| file.described());
+            let calls = calls.filter(|call| call.effect != Effect::default());
             for name in calls.filter_map(|call| call.name.strip_suffix('!')) {
                 for call in self.uses_of_macro(name) {
-                    if let Some(meant) = all.get_mut(&call) {
-                        meant.is_unclear = true;
-                    }
+                    let meant = all.entry(call);
+                    meant
+                        .and_modify(|meant| match meant {
+                            Meant::Code(_) => *meant = Meant::Unclear,
+                            Meant::Unclear | Meant::Call => {}
+                        })
+                        .or_insert(Meant::Call);
                 }
             }
             all
@@ -79,8 +89,11 @@ impl Project {
     /// What the macro in this call stands for, as the user or we say. The
     /// [`Difference`] is for ours, where the two readers of the steps do not agree yet.
     pub fn macro_meaning(&self, call: Place) -> Option<(&MacroMeaning, Option<Difference>)> {
-        if let Some(yours) = self.your_meaning(call) {
-            return Some((yours, None));
+        match self.meant_macros().get(&call) {
+            Some(Meant::Code(yours)) => return Some((yours, None)),
+            // What we say does not count then.
+            Some(Meant::Unclear | Meant::Call) => return None,
+            None => {}
         }
         let file = self.file(call.file);
         let Kind::Macro { path, .. } = *file.tree.kind(call.node) else {
@@ -89,11 +102,11 @@ impl Project {
         self.libraries().meaning_of(macro_name(self, file, path)?)
     }
 
-    /// Whether a macro has the inputs here that somebody described.
-    pub fn has_inputs_of(&self, meaning: &MacroMeaning, call: Place) -> bool {
+    /// Whether a macro surely has other inputs here than somebody described.
+    pub fn has_others(&self, meaning: &MacroMeaning, call: Place) -> bool {
         let tree = &self.file(call.file).tree;
-        let code = tree.call(call.node);
-        code.is_some_and(|code| meaning.inputs_of(tree, code.args).is_some())
+        let args = tree.call(call.node).map_or(&[][..], |code| code.args);
+        meaning.inputs_of(tree, args).is_none() && !can_be_several(tree, args)
     }
 
     /// Every use of a macro that is surely the one with this full name. The name has no `!`.

@@ -1,7 +1,7 @@
 //! Calls of macros. Each one can read its inputs as it likes.
 
-use zeroday_ast::steps::{Callee, Difference, EndKind, Var};
-use zeroday_ast::{CallFact, Kind, NodeId, is_select, macro_name};
+use zeroday_ast::steps::{Callee, Difference, EndKind, StepKind, Var};
+use zeroday_ast::{CallFact, ExitKind, Kind, NodeId, can_be_several, ends, is_select, macro_name};
 
 use super::Cutter;
 use super::means::Use;
@@ -26,9 +26,16 @@ impl Cutter<'_> {
         let meaning = self.project.macro_meaning(place);
         if let Some((meaning, seen)) = meaning
             && seen.is_none_or(|seen| self.sees(seen))
-            && let Some(used) = Use::of(self.tree, node, args, meaning)
+            && self.is_rarely_cut(node)
         {
-            return self.meaning(used);
+            if let Some(used) = Use::of(self.tree, node, args, meaning) {
+                return self.meaning(used);
+            }
+            if can_be_several(self.tree, args)
+                && let Some((how, false)) = ends(self.project, place)
+            {
+                return Some(self.may_leave(node, how, args));
+            }
         }
         if is_select(self.project, place) {
             return match self.sees(Difference::OneRound) {
@@ -64,6 +71,30 @@ impl Cutter<'_> {
         }
         self.stop_after(node, given);
         Some(given)
+    }
+
+    /// An input of a macro can be in several of its branches, and each needs its steps. If that is
+    /// such a macro too, and so on, there is no end to it.
+    fn is_rarely_cut(&mut self, node: NodeId) -> bool {
+        const MAX: usize = 50;
+
+        let count = self.cut_macros.entry(node).or_default();
+        *count += 1;
+        *count <= MAX
+    }
+
+    /// Something like `assert_eq!($($x)*)` in a rule of your own macro. It can end the function, but
+    /// nobody knows what it asks.
+    fn may_leave(&mut self, node: NodeId, how: ExitKind, args: &[NodeId]) -> Var {
+        let uses = self.macro_inputs(args);
+        let given = self.made(node, |to| StepKind::Unknown { to, uses });
+        self.done(node);
+        let (go_on, leave) = (self.out.block(), self.out.block());
+        self.out.any_of(node, vec![go_on, leave]);
+        self.out.start(leave);
+        self.leave_in_macro(node, how, Some(given));
+        self.out.start(go_on);
+        given
     }
 
     /// Whether this is something like your own `matches!(a, "b")`. That looks like a `match` with

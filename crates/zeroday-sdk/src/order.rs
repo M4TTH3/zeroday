@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, is_select, while_alive};
+use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, is_select, is_select_name, while_alive};
 
 use crate::{Code, Kind};
 
@@ -450,8 +450,7 @@ impl<'a> Code<'a> {
         match self.kind() {
             Kind::Await { .. } => true,
             Kind::Macro { .. } => {
-                let is_one = is_select(self.project(), self.place)
-                    || ["join", "try_join"].contains(&self.name());
+                let is_one = self.can_be_select() || ["join", "try_join"].contains(&self.name());
                 is_one && LIBRARIES.iter().any(|library| self.is_from(library))
             }
             _ => false,
@@ -460,7 +459,12 @@ impl<'a> Code<'a> {
 
     /// Whether this is a `select!`, which waits for several things and runs one of its branches.
     pub(crate) fn is_select(self) -> bool {
-        is_select(self.project(), self.place) && self.is_await()
+        self.can_be_select() && self.is_await()
+    }
+
+    /// After `use tokio::select as pick`, and also if the project has its own `select!`.
+    fn can_be_select(self) -> bool {
+        is_select(self.project(), self.place) || is_select_name(self.name())
     }
 
     /// Everything that can be the value of this, as the last line of each branch of an `if`, a

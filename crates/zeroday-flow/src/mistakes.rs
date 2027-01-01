@@ -151,7 +151,7 @@ fn other_inputs(project: &Project, meaning: &MacroMeaning) -> Option<Wrong> {
     let uses = project.uses_of_macro(meaning.name.trim_end_matches('!'));
     let others = uses
         .iter()
-        .filter(|&&call| !project.has_inputs_of(meaning, call));
+        .filter(|&&call| project.has_others(meaning, call));
     let count = others.count();
     (count > 0).then_some(Wrong::OtherInputs(count))
 }

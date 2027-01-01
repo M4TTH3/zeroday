@@ -1,5 +1,6 @@
 //! What a macro of a library stands for, as plain code.
 
+use std::cmp::Reverse;
 use std::sync::OnceLock;
 
 use crate::name::problem_of;
@@ -263,18 +264,27 @@ impl MacroMeaning {
     }
 }
 
+/// Whether nobody knows how many inputs this is. In the rule of a `macro_rules!`, all of
+/// `assert_eq!($($x)*)` is one input for us.
+pub fn can_be_several(tree: &Tree, args: &[NodeId]) -> bool {
+    let is_open = |&arg: &NodeId| {
+        let mut words = tree.tokens(tree.node(arg).span).iter();
+        words.any(|&word| tree.text(word).starts_with('$'))
+    };
+    args.iter().any(is_open)
+}
+
 /// The inputs as somebody wrote them. The `name` in `"no {name}"` is a part of that text.
 fn written(tree: &Tree, args: &[NodeId]) -> Vec<Vec<NodeId>> {
+    let span = |arg: NodeId| tree.node(arg).span;
+    // A text comes before the names in it. There can be thousands, so this only looks at each once.
+    let mut args = args.to_vec();
+    args.sort_by_key(|&arg| (span(arg).start, Reverse(span(arg).end)));
     let mut all: Vec<Vec<NodeId>> = Vec::new();
-    for &arg in args {
-        let start = tree.node(arg).span.start;
-        let is_around = |inputs: &&mut Vec<NodeId>| {
-            let span = tree.node(inputs[0]).span;
-            span.start <= start && start < span.end
-        };
-        match all.iter_mut().find(is_around) {
-            Some(around) => around.push(arg),
-            None => all.push(vec![arg]),
+    for arg in args {
+        match all.last_mut() {
+            Some(around) if span(arg).start < span(around[0]).end => around.push(arg),
+            _ => all.push(vec![arg]),
         }
     }
     all

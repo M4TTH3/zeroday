@@ -25,7 +25,7 @@ pub use effect::{
     also_after_a_dot, does, does_not, empties, gives_itself, in_map, is, makes, of_result, passes,
     passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query, sends_to,
 };
-pub use means::{Fits, MacroMeaning, PlainCode, PlainPattern, PlainQuestion};
+pub use means::{Fits, MacroMeaning, PlainCode, PlainPattern, PlainQuestion, can_be_several};
 pub(crate) use signature::Call;
 
 /// Which calls an [`Effect`] is about.

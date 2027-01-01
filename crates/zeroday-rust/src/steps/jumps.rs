@@ -294,7 +294,7 @@ impl<'a> Cutter<'a> {
 
     /// Leaves the function in the middle of a macro. `given` has the inputs of the macro, if it gives
     /// back some of that. We do not know anything else about the value.
-    fn leave_in_macro(&mut self, node: NodeId, how: ExitKind, given: Option<Var>) {
+    pub(super) fn leave_in_macro(&mut self, node: NodeId, how: ExitKind, given: Option<Var>) {
         let value = match (how, given) {
             (ExitKind::Panic, _) => None,
             (ExitKind::Error, Some(given)) => Some(self.failed_with(node, given)),

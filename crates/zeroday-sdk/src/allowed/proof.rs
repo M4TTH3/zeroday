@@ -137,11 +137,17 @@ fn each_way_out<'a>(function: Code<'a>, says: Says) -> Needs<'a> {
             _ if exit.kind == ExitKind::Panic => {}
             // This gives an `Err` or a `None`.
             _ if exit.kind == ExitKind::Error && says.is_good() => {}
+            // Nobody can see what it gives.
+            Some(value) if exit.kind == ExitKind::Return && is_macro(value) => return Needs::NEVER,
             Some(value) => goals.push(Goal::Exit(value, says)),
             None => return Needs::NEVER,
         }
     }
     Needs::All(goals)
+}
+
+fn is_macro(value: Code) -> bool {
+    matches!(value.kind(), Kind::Macro { .. })
 }
 
 fn value_needs<'a>(value: Code<'a>, says: Says, question: &Question<'_, 'a>) -> Needs<'a> {

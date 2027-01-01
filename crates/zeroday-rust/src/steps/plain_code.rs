@@ -30,6 +30,14 @@ pub(super) fn read(text: &str, inputs: &[&str]) -> Result<PlainCode, String> {
         inputs,
         names: Vec::new(),
     };
+    let is_attribute = |&node: &NodeId| matches!(tree.kind(node), Kind::Attribute { .. });
+    if let Some(attribute) = tree.nodes().find(is_attribute) {
+        return Err(format!(
+            "zeroday does not read attributes such as `{}` there. For a check that not every \
+             build has, write `if cfg!(debug_assertions) {{ .. }}`",
+            reader.written(attribute)
+        ));
+    }
     reader.code(body)
 }
 

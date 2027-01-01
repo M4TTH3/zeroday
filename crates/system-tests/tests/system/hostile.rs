@@ -194,6 +194,52 @@ fn small_files_cannot_take_all_memory() {
     assert_eq!(unwraps.count(), 1);
 }
 
+/// How much time a macro takes should only double with twice as many inputs.
+#[test]
+fn a_macro_with_many_inputs_does_not_hang_the_scan() {
+    let inputs = "b, ".repeat(100_000);
+    let code = format!(
+        "use axum::extract::Query;
+async fn f(Query(name): Query<String>, a: bool, b: u8) {{
+    assert!(a, {inputs});
+    sqlx::query(&format!(\"select * from {{name}}\"));
+}}"
+    );
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/main.rs", &code);
+    // It needs a few seconds.
+    let scan = test.scan_with_limit(60);
+    assert_eq!(scan.issues().len(), 1);
+}
+
+/// Each branch of this macro has the same input, and a macro can be an input of another one.
+#[test]
+fn a_macro_in_itself_does_not_hang_the_scan() {
+    let code = |deep: usize| {
+        let nested = "billing::pick!(a, a, ".repeat(deep) + "b" + &")".repeat(deep);
+        format!(
+            "use axum::extract::Query;
+pub async fn f(Query(b): Query<String>, a: bool) {{
+    let c = {nested};
+    sqlx::query(&format!(\"select * from {{b}}\"));
+}}"
+        )
+    };
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .jev_answers("fixed_list", 0.02)
+        .libraries("branches")
+        .file("src/deep.rs", &code(14))
+        .file("src/lib.rs", &format!("mod deep;\n{}", code(1)));
+    let scan = test.scan_with_limit(60);
+    // The deep one is not read to its end, and its data is still seen.
+    let issues = scan.issues().into_iter();
+    let mut paths: Vec<String> = issues.map(|issue| issue["path"].to_string()).collect();
+    paths.sort();
+    assert_eq!(paths, [r#""src/deep.rs""#, r#""src/lib.rs""#]);
+}
+
 #[test]
 fn a_flood_of_findings_does_not_hide_the_rest() {
     let test = SystemTest::new()
