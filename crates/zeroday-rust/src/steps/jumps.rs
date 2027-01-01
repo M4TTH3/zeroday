@@ -1,7 +1,7 @@
 //! Loops, and code that leaves them or the function.
 
 use zeroday_ast::steps::{
-    BlockId, BuiltIn, Callee, EndKind, Is, Mark, Part, Shape, Spot, StepKind, Test, Var,
+    BlockId, BuiltIn, Callee, Difference, EndKind, Is, Mark, Part, Shape, Spot, StepKind, Test, Var,
 };
 use zeroday_ast::{ExitKind, Leaving, NodeId, Span, ends};
 
@@ -53,6 +53,17 @@ impl<'a> Cutter<'a> {
         let after = self.out.block();
         let again = self.open(node, label, after);
         self.value(body);
+        if self.sees(Difference::EndlessHasEnd) {
+            let (round, end) = (self.out.block(), self.out.block());
+            self.out.made(node, StepKind::Mark(Mark::Endless));
+            self.out.any_of(node, vec![round, end]);
+            self.out.start(end);
+            if let Some(result) = self.frames.last().and_then(|frame| frame.result) {
+                self.set_nothing(node, result);
+            }
+            self.out.goto(node, after);
+            self.out.start(round);
+        }
         self.close(node, again, after)
     }
 
@@ -218,7 +229,12 @@ impl<'a> Cutter<'a> {
     /// which is the error for `bail!(text)`.
     pub(super) fn stop_after(&mut self, node: NodeId, given: Var) {
         let call = self.at(node);
-        match ends(self.project, self.project.same_macro(call).unwrap_or(call)) {
+        // For somebody who sees any exit, `macro_call` did it already.
+        let reads_macros = !self.sees(Difference::AnyExit);
+        let same = reads_macros
+            .then(|| self.project.same_macro(call))
+            .flatten();
+        match ends(self.project, same.unwrap_or(call)) {
             Some((how, true)) => {
                 let is_error = how == ExitKind::Error;
                 let value = is_error.then(|| self.failed_with(node, given));
@@ -226,12 +242,36 @@ impl<'a> Cutter<'a> {
             }
             // `check` did this already.
             Some((_, false)) => {}
-            None => {
+            None if reads_macros => {
                 if let Some(leaving) = self.macros.at(self.project, call) {
                     self.leave_macro(node, &leaving);
                 }
             }
+            None => {}
         }
+    }
+
+    /// For [`Difference::AnyExit`]. The code goes on, or leaves any loop or the function.
+    pub(super) fn leave_any(&mut self, node: NodeId) {
+        let (end, after) = (self.out.block(), self.out.block());
+        let frames = self.frames.iter().map(|frame| frame.leave);
+        let ways = std::iter::once(end).chain(frames).chain([after]);
+        let ways = ways.collect();
+        self.out.any_of(node, ways);
+        self.out.start(end);
+        self.leave_with_something(node, ExitKind::Return);
+        self.out.start(after);
+    }
+
+    /// Leaves in the middle of a macro. Nobody knows what it gives back.
+    fn leave_with_something(&mut self, node: NodeId, how: ExitKind) {
+        let has_value = !matches!(how, ExitKind::Panic);
+        let value = has_value.then(|| {
+            let uses = Box::default();
+            self.made(node, |to| StepKind::Unknown { to, uses })
+        });
+        let how = Some(how);
+        self.out.end(node, EndKind::Leave { how, value });
     }
 
     /// One of the project's own macros can leave the function, or the loop around it.
@@ -254,8 +294,7 @@ impl<'a> Cutter<'a> {
         }
         for (&how, block) in leaving.exits.iter().zip(blocks) {
             self.out.start(block);
-            let how = Some(how);
-            self.out.end(node, EndKind::Leave { how, value: None });
+            self.leave_with_something(node, how);
         }
         if let (Some(block), Some((leave, _, result))) = (broken, frame) {
             self.out.start(block);

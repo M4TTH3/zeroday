@@ -10,7 +10,8 @@ impl Cutter<'_> {
     /// then it is another one.
     pub(super) fn can_be_missing(&self, node: NodeId) -> bool {
         let is_arm = matches!(self.tree.kind(node), Kind::Arm { .. });
-        self.tree.is_conditional(node) && !is_arm || self.is_optional(node)
+        let is_missing = self.tree.is_conditional(node) && !is_arm || self.is_optional(node);
+        is_missing && self.sees(Difference::MissingPart)
     }
 
     fn is_optional(&self, node: NodeId) -> bool {
@@ -29,7 +30,7 @@ impl Cutter<'_> {
         add: impl FnOnce(&mut Self) -> Option<Var>,
     ) -> Option<Var> {
         self.declare(node);
-        let found = self.maybe(node, None, |cutter| add(cutter).into_iter().collect());
+        let found = self.maybe(node, |cutter| add(cutter).into_iter().collect());
         found.first().copied()
     }
 
@@ -37,15 +38,10 @@ impl Cutter<'_> {
     pub(super) fn maybe(
         &mut self,
         node: NodeId,
-        why: Option<Difference>,
         add: impl FnOnce(&mut Self) -> Box<[Var]>,
     ) -> Box<[Var]> {
-        let (run, after) = (self.out.block(), self.out.block());
-        let skip = match why {
-            Some(why) => self.out.block_only(why),
-            None => self.out.block(),
-        };
-        self.out.any_of(node, vec![run, skip]);
+        let (run, skip, after) = (self.out.block(), self.out.block(), self.out.block());
+        self.out.any_of(node, vec![skip, run]);
         self.out.start(run);
         let values = add(self);
         self.out.goto(node, after);
@@ -91,6 +87,13 @@ impl Cutter<'_> {
         let tree = self.tree;
         let is_conditional = |&node: &NodeId| tree.is_conditional(node);
         let mut values = Vec::with_capacity(all.len());
+        if !self.sees(Difference::OneOfSeveral) {
+            values.extend(all.iter().map(|node| match is_conditional(node) {
+                true => self.conditional(*node, |cutter| add(cutter, *node)),
+                false => add(self, *node),
+            }));
+            return values;
+        }
         for run in all.chunk_by(|one, next| is_conditional(one) && is_conditional(next)) {
             match together(tree, run) {
                 Some(after) => values.extend(self.group(run, &after)),

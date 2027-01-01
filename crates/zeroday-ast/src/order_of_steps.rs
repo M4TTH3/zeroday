@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use crate::order::{Answered, Arrows, START};
-use crate::steps::{Block, Body, EndKind, Mark, Reader, Step, StepKind};
+use crate::steps::{Block, Body, EndKind, Mark, Step, StepKind};
 use crate::{Answer, ExitKind, NodeId, Order, Tree};
 
 impl Order {
@@ -20,10 +20,8 @@ impl Order {
         };
         let mut before: Vec<Vec<usize>> = vec![Vec::new(); body.blocks.len()];
         for (number, block) in body.blocks.iter().enumerate() {
-            if block.is_for(Reader::Order) {
-                let next = body.next(block, Reader::Order);
-                next.for_each(|to| before[to.index()].push(number));
-            }
+            let ways = block.end.kind.ways().iter();
+            ways.for_each(|to| before[to.index()].push(number));
         }
         // Where the ways go on after each block, and the starts of loops with what leads back there.
         let mut after: Vec<Vec<u32>> = Vec::with_capacity(before.len());
@@ -39,10 +37,6 @@ impl Order {
                     .copied()
                     .collect(),
             };
-            if !block.is_for(Reader::Order) {
-                after.push(Vec::new());
-                continue;
-            }
             builder.meet();
             if !later.is_empty() {
                 let start = builder.add_point(None);
@@ -97,7 +91,7 @@ impl Builder<'_> {
         match step.kind {
             StepKind::Mark(Mark::Answer { is, only_no_error }) => {
                 let is_new = !self.is_after_part(node);
-                let point = self.add_point(step.is_written.then_some(node));
+                let point = self.add_point(step.is_done.then_some(node));
                 let answer = Answer {
                     question: node,
                     is,
@@ -114,7 +108,7 @@ impl Builder<'_> {
                 let point = self.add_point(None);
                 self.exits.push((point, node, how));
             }
-            _ if step.is_written => {
+            _ if step.is_done => {
                 self.add_point(Some(node));
             }
             _ => {}

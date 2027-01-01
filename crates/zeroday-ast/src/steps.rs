@@ -4,7 +4,8 @@
 //! where data goes, can work with these and never has to know a language.
 //!
 //! There are 15 kinds of steps, 12 in [`StepKind`] and three in [`EndKind`] that say what comes
-//! after a block. `x?`, `match` and `for` are written with these.
+//! after a block. `x?`, `match` and `for` are written with these. Whoever reads them has to say what
+//! each kind means, so none of these lists is `non_exhaustive`.
 //!
 //! ```text
 //! fn load(id: u32) -> Result<User, Error> {     b0: id = input 0
@@ -26,13 +27,20 @@ use crate::{ExitKind, LeavingMacros, NodeId, Place, Project, Span, VariableId};
 ///
 /// Whoever reads a file gives it to the [`Tree`](crate::Tree), so a project can have several.
 pub trait Language: std::fmt::Debug + Send + Sync {
-    /// The steps of a function, a closure or an `async` block. `None` if the code is something
-    /// else.
-    fn body(&self, project: &Project, root: Place) -> Option<Body>;
+    /// The steps of a function, a closure or an `async` block. `None` if there is no code, as in an
+    /// interface, or if this is something else. `reader` is who asks, see [`Difference`].
+    fn body(&self, project: &Project, root: Place, reader: Reader) -> Option<Body>;
 
-    /// What a rule of a macro turns into. `macros` are the other macros that we already know. The
-    /// body ends at the macro itself if the code after a use of it can run.
-    fn rule(&self, project: &Project, macros: &LeavingMacros, rule: &MacroRule) -> Body;
+    /// What a rule of a macro turns into, for [`Reader::Order`]. `macros` are the other macros that
+    /// we already know. The body ends with [`ExitKind::End`] if the code after a use of it can run.
+    /// A language without such macros does not need this.
+    fn rule(&self, project: &Project, macros: &LeavingMacros, rule: &MacroRule) -> Body {
+        let (_, _) = (project, macros);
+        let mut body = BodyBuilder::new(rule.of.node);
+        let how = Some(ExitKind::End);
+        body.end(rule.of.node, EndKind::Leave { how, value: None });
+        body.finish()
+    }
 }
 
 /// A rule of a `macro_rules`, as in `($x:expr) => { return $x }`.
@@ -59,6 +67,10 @@ pub struct Body {
     pub names: Vec<Option<VariableId>>,
     /// Sorted by code.
     values: Vec<(NodeId, Var)>,
+    /// For each variable, the block and the step that made it. `None` if there are several.
+    makers: Vec<Option<(u32, u32)>>,
+    /// Where the one who made this forgot to say what comes next.
+    unfinished: Vec<NodeId>,
 }
 
 /// Steps that run one after another.
@@ -68,8 +80,6 @@ pub struct Block {
     pub steps: Vec<Step>,
     /// What comes after it.
     pub end: End,
-    /// Set if not everybody sees it. For the others, no way leads here.
-    pub only: Option<Difference>,
 }
 
 /// The number of a block in its [`Body`].
@@ -77,7 +87,7 @@ pub struct Block {
 pub struct BlockId(u32);
 
 /// A variable in a [`Body`]. That is one of the code, or a value in between such as the `a + b` in
-/// `f(a + b)`.
+/// `f(a + b)`. One without a name is set once, or once on each of the ways that meet after an `if`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Var(u32);
 
@@ -86,16 +96,15 @@ pub struct Var(u32);
 pub struct Step {
     /// The code that it comes from.
     pub node: NodeId,
-    /// Whether this is what somebody wrote there. The code is done after this step. The others are
-    /// only needed on the way, such as the `return` that is hidden in `x?`.
-    pub is_written: bool,
+    /// Whether all of this code has run after this step. The others are only needed on the way, such
+    /// as the error that `x?` takes out.
+    pub is_done: bool,
     /// What it does.
     pub kind: StepKind,
 }
 
 /// What a step does.
 #[derive(Debug, PartialEq)]
-#[non_exhaustive]
 pub enum StepKind {
     /// The function gets an input.
     Input {
@@ -183,7 +192,7 @@ pub enum StepKind {
         /// The variables that it uses from outside.
         uses: Box<[Var]>,
     },
-    /// Code that we cannot read. Everything in it counts as used.
+    /// Code that we cannot read, or whose value nobody knows. Everything in it counts as used.
     Unknown {
         /// The result.
         to: Var,
@@ -208,6 +217,9 @@ pub enum Mark {
     },
     /// This code gives the result of the function. After it, only blocks are closed.
     Last(ExitKind),
+    /// The loop around this has no end. The second way after it is only for code that runs at the
+    /// same time as the loop.
+    Endless,
 }
 
 /// A variable, or a part of it.
@@ -221,7 +233,6 @@ pub struct Spot {
 
 /// A part of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum Part {
     /// The one with this name.
     Field(Span),
@@ -229,6 +240,8 @@ pub enum Part {
     Number(u32),
     /// The same, but counted from the end. The last one is 0, as for the `b` in `(a, .., b)`.
     Last(u32),
+    /// The only one without a name, as the `user` in `Json(user)`.
+    Inside,
     /// The value as something with this name, such as the `Circle` in `Circle(size)`. That is a case
     /// of an enum or a type.
     Case(NodeId),
@@ -240,23 +253,31 @@ pub enum Part {
     At(Var),
     /// One of them, but nobody knows which.
     Any,
+    /// What a way leads to, as in `*user`.
+    Behind,
 }
 
 /// A value that is written in the code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Const {
     /// `true` or `false`.
     Bool(bool),
-    /// The text, the number, or the name of a constant or function that the code says.
-    Written,
+    /// A text.
+    Text,
+    /// A number.
+    Number,
+    /// A single letter.
+    Letter,
+    /// Something with this name that is no variable, such as a constant or a function.
+    Name(NodeId),
+    /// The value that says that there is none, such as `None`.
+    Missing,
     /// The value of code that gives nothing, such as a `while`.
     Nothing,
 }
 
 /// An operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Sign {
     /// The one that is written there.
     Written(Span),
@@ -270,13 +291,12 @@ pub enum Sign {
 
 /// What a [`StepKind::Make`] builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Shape {
     /// `[a, b]`.
     List,
     /// `(a, b)`.
     Tuple,
-    /// `a..b`.
+    /// `a..b`. The start is the part 0 and the end is the part 1, and each of them can be missing.
     Range,
     /// A type with this name.
     Type(NodeId),
@@ -286,10 +306,14 @@ pub enum Shape {
 
 /// What a [`StepKind::Call`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Callee {
-    /// What the code says. [`Calls`](crate::Calls) knows more about it.
-    Written,
+    /// The function with this name, as in `f(x)` and `User::new(x)`. [`Calls`](crate::Calls) knows
+    /// more about it, and about the next two.
+    Function(NodeId),
+    /// The method with this name, as in `x.f()`.
+    Method(Span),
+    /// The macro with this name.
+    Macro(NodeId),
     /// The function in this variable.
     Value(Var),
     /// Something that every language has in its own way.
@@ -298,7 +322,6 @@ pub enum Callee {
 
 /// A function that we made up, because the code does it without a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum BuiltIn {
     /// Waits for something, as `.await` does.
     Await,
@@ -354,7 +377,6 @@ pub struct Test {
 
 /// What a value has to be for a [`Test`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Is {
     /// True.
     True,
@@ -365,7 +387,7 @@ pub enum Is {
 }
 
 /// Who reads the steps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reader {
     /// The questions about what runs when, see [`Order`](crate::Order).
     Order,
@@ -373,59 +395,114 @@ pub enum Reader {
     Data,
 }
 
-/// A place where the two readers of core steps do not agree yet.
+/// A place where the two readers of core steps do not get the same ones yet.
 ///
 /// Before there were core steps, each of them had its own way to read code. We keep what each one
-/// did, so that a scan finds the same as before. To end one of these, take it out here and where
-/// it is made.
+/// did, so that a scan finds the same as before. Each case says what one reader sees and the other
+/// one does not. To end one of them, take it out here and where a language asks for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Difference {
-    /// `ready!(x)` ends the function if there is no answer yet.
+    /// `ready!(x)` ends the function if there is no answer yet. For the other one, it always goes
+    /// on.
     Ready,
-    /// `assert_eq!(a, b)` ends the function if they are not the same.
+    /// `assert_eq!(a, b)` ends the function if they are not the same. For the other one, it always
+    /// goes on.
     AssertEqual,
-    /// `debug!(..)` and `debug_assert!(..)` may not run what is in them.
+    /// `debug!(..)` and `debug_assert!(..)` may not run what is in them. For the other one, they
+    /// always do.
     MaybeSkipped,
+    /// After `#[cfg(unix)] a(); #[cfg(not(unix))] b();`, exactly one of them runs. For the other
+    /// one, each of them can be missing, and both can run.
+    OneOfSeveral,
+    /// A field, an input or an item of a list can have a `#[cfg]`, and be missing. For the other
+    /// one, it is always there.
+    MissingPart,
+    /// `let ok = !a();` asks for the answer of `a()`. For the other one, this is only a value.
+    AnswerOfNot,
+    /// One of the project's own macros can leave everything around it, and goes on too. The other
+    /// one reads the macro, and knows how it can leave.
+    AnyExit,
+    /// A `match` goes from its value to any of its arms. For the other one, each arm is only tried
+    /// after those before it.
+    AnyArm,
+    /// `select!` waits once, and may run no branch at all. For the other one, it waits again until
+    /// one of them has run.
+    OneRound,
+    /// `check.then(|| a())` is an `if`. For the other one, it is a call like any other.
+    ThenIsIf,
+    /// The code in a `stream!` is a body of its own, as in an `async` block. For the other one, it
+    /// runs right there.
+    StreamIsLater,
+    /// A `loop` without a `break` has a way out after a [`Mark::Endless`]. For the other one, nobody
+    /// gets to the code after it.
+    EndlessHasEnd,
 }
 
 impl Difference {
-    /// Who sees the code that is about it.
+    /// Who sees this.
     pub fn reader(self) -> Reader {
         match self {
-            Difference::Ready | Difference::AssertEqual | Difference::MaybeSkipped => Reader::Order,
+            Difference::Ready
+            | Difference::AssertEqual
+            | Difference::MaybeSkipped
+            | Difference::OneOfSeveral
+            | Difference::MissingPart
+            | Difference::AnswerOfNot => Reader::Order,
+            Difference::AnyExit
+            | Difference::AnyArm
+            | Difference::OneRound
+            | Difference::ThenIsIf
+            | Difference::StreamIsLater
+            | Difference::EndlessHasEnd => Reader::Data,
         }
+    }
+}
+
+impl Reader {
+    /// Whether this reader is the one who sees it.
+    pub fn sees(self, what: Difference) -> bool {
+        what.reader() == self
     }
 }
 
 impl Body {
     /// No steps at all, for code that we do not know how to turn into steps.
     pub fn empty(root: NodeId) -> Self {
-        BodyBuilder::new(root).finish()
+        let mut body = BodyBuilder::new(root);
+        let end = EndKind::Leave {
+            how: None,
+            value: None,
+        };
+        body.end(root, end);
+        body.finish()
     }
 
-    /// The variable that has the value of some code. `None` if the code gives nothing, such as a
-    /// `while`, or is not in this function.
-    pub fn value_of(&self, code: NodeId) -> Option<Var> {
-        let at = self.values.binary_search_by_key(&code, |&(node, _)| node);
-        Some(self.values[at.ok()?].1)
+    /// The variables that have the value of some code. There are none if the code gives nothing, such
+    /// as a `while`, or is not in this function. There are several if the code has steps in more than
+    /// one place, as a `finally` does.
+    pub fn values_of(&self, code: NodeId) -> impl Iterator<Item = Var> {
+        let start = self.values.partition_point(|&(node, _)| node < code);
+        let all = self.values[start..].iter();
+        all.take_while(move |(node, _)| *node == code)
+            .map(|&(_, var)| var)
     }
 
-    /// Where the function goes on after a block, for one of the readers.
-    pub fn next(&self, block: &Block, reader: Reader) -> impl Iterator<Item = BlockId> {
-        let ways = block.end.kind.ways().iter().copied();
-        ways.filter(move |&to| self.blocks[to.index()].is_for(reader))
+    /// The step that made a value. `None` if it can be one of several.
+    pub fn made_by(&self, var: Var) -> Option<&Step> {
+        let (block, step) = self.makers[var.index()]?;
+        Some(&self.blocks[block as usize].steps[step as usize])
     }
 
-    /// Whether anybody gets to each of the blocks, for one of the readers.
-    pub fn reached(&self, reader: Reader) -> Vec<bool> {
+    /// Whether anybody gets to each of the blocks.
+    pub fn reached(&self) -> Vec<bool> {
         let mut reached = vec![false; self.blocks.len()];
         reached[0] = true;
         // A block comes after those that lead to it. Only the end of a loop comes later, and that one
         // is only reached through the start.
         for (number, block) in self.blocks.iter().enumerate() {
             if reached[number] {
-                self.next(block, reader)
-                    .for_each(|to| reached[to.index()] = true);
+                let ways = block.end.kind.ways().iter();
+                ways.for_each(|to| reached[to.index()] = true);
             }
         }
         reached
@@ -435,13 +512,6 @@ impl Body {
     pub fn size(&self) -> usize {
         let steps = self.blocks.iter().map(|block| block.steps.len() + 1);
         steps.sum()
-    }
-}
-
-impl Block {
-    /// Whether this reader sees it.
-    pub fn is_for(&self, reader: Reader) -> bool {
-        self.only.is_none_or(|why| why.reader() == reader)
     }
 }
 

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use crate::dominators::Dominators;
-use crate::steps::Body;
+use crate::steps::{Body, Reader};
 use crate::{ExitKind, Kind, NodeId, Place, Project, Tree};
 
 /// The ways through a function, a closure or an `async` block.
@@ -136,7 +136,7 @@ impl Order {
     pub fn of(project: &Project, root: Place) -> Self {
         let tree = &project.file(root.file).tree;
         let language = tree.language();
-        let body = language.and_then(|language| language.body(project, root));
+        let body = language.and_then(|language| language.body(project, root, Reader::Order));
         Self::of_steps(tree, &body.unwrap_or_else(|| Body::empty(root.node)))
     }
 

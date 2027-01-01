@@ -1,8 +1,8 @@
 //! Puts a [`Body`] together, one step after another.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{Block, BlockId, Body, Difference, End, EndKind, Mark, Step, StepKind, Var};
+use super::{Block, BlockId, Body, End, EndKind, Mark, Step, StepKind, Var};
 use crate::{NodeId, VariableId};
 
 /// A [`Body`] that is not done yet.
@@ -27,7 +27,6 @@ pub struct BodyBuilder {
 struct Open {
     steps: Vec<Step>,
     end: Option<End>,
-    only: Option<Difference>,
     /// Whether some way from the start leads here.
     is_reached: bool,
 }
@@ -74,7 +73,7 @@ impl BodyBuilder {
         self.known.contains_key(&name)
     }
 
-    /// Notes which variable has the value of some code.
+    /// Notes which variable has the value of some code. If it has several, call this for each.
     pub fn has_value(&mut self, code: NodeId, var: Var) {
         self.values.push((code, var));
     }
@@ -91,13 +90,6 @@ impl BodyBuilder {
     pub fn block(&mut self) -> BlockId {
         self.blocks.push(Open::default());
         BlockId(self.blocks.len() as u32 - 1)
-    }
-
-    /// The same for a block that only some see.
-    pub fn block_only(&mut self, why: Difference) -> BlockId {
-        let block = self.block();
-        self.blocks[block.index()].only = Some(why);
-        block
     }
 
     /// The block that gets the next step.
@@ -123,27 +115,27 @@ impl BodyBuilder {
 
     // Steps
 
-    /// Adds a step that somebody wrote.
-    pub fn written(&mut self, node: NodeId, kind: StepKind) {
+    /// Adds the last step of some code. After it, all of that code has run.
+    pub fn done_by(&mut self, node: NodeId, kind: StepKind) {
         self.step(node, true, kind);
     }
 
-    /// Adds a step that we need on the way.
+    /// Adds a step that some code needs on the way.
     pub fn made(&mut self, node: NodeId, kind: StepKind) {
         self.step(node, false, kind);
     }
 
     /// Says that some code is done.
     pub fn done(&mut self, node: NodeId) {
-        self.written(node, StepKind::Mark(Mark::Done));
+        self.done_by(node, StepKind::Mark(Mark::Done));
     }
 
-    fn step(&mut self, node: NodeId, is_written: bool, kind: StepKind) {
+    fn step(&mut self, node: NodeId, is_done: bool, kind: StepKind) {
         let block = &mut self.blocks[self.current.index()];
         debug_assert!(block.end.is_none(), "nothing comes after the end");
         block.steps.push(Step {
             node,
-            is_written,
+            is_done,
             kind,
         });
     }
@@ -176,8 +168,8 @@ impl BodyBuilder {
 
     // The end
 
-    /// Sorts the blocks. Those that never started are left out, and so are those that only lead to
-    /// another one.
+    /// Sorts the blocks. Those that only lead to another one are left out. Every block that something
+    /// leads to has to start and end, and [`Body::mistakes`] tells about the others.
     pub fn finish(self) -> Body {
         let BodyBuilder {
             root,
@@ -211,40 +203,64 @@ impl BodyBuilder {
             numbers[block.index()] = Some(number);
         }
         let number = |to: BlockId| numbers[real[to.index()]?.index()];
+        let mut unfinished = Vec::new();
         let blocks = kept.iter().map(|block| {
             let block = std::mem::take(&mut blocks[block.index()]);
-            let end = block.end.unwrap_or(End {
-                node: root,
-                kind: EndKind::Never,
+            let end = block.end.unwrap_or_else(|| {
+                unfinished.push(block.steps.last().map_or(root, |step| step.node));
+                End {
+                    node: root,
+                    kind: EndKind::Never,
+                }
             });
+            if end.kind.ways().iter().any(|&to| number(to).is_none()) {
+                unfinished.push(end.node);
+            }
             Block {
                 steps: block.steps,
                 end: End {
                     kind: end.kind.renumbered(&number),
                     ..end
                 },
-                only: block.only,
             }
         });
-        let blocks = blocks.collect();
-        // The last one counts.
-        values.reverse();
-        values.sort_by_key(|&(node, _)| node);
-        values.dedup_by_key(|&mut (node, _)| node);
+        let blocks: Vec<Block> = blocks.collect();
+        values.sort();
+        values.dedup();
         Body {
             root,
+            makers: makers(&blocks, names.len()),
             blocks,
             names,
             values,
+            unfinished,
         }
     }
+}
+
+/// For each variable, the block and the step that made it. `None` if there are several.
+fn makers(blocks: &[Block], count: usize) -> Vec<Option<(u32, u32)>> {
+    let mut makers = vec![None; count];
+    let mut has_several = vec![false; count];
+    for (number, block) in (0..).zip(blocks) {
+        for (place, step) in (0..).zip(&block.steps) {
+            let Some(var) = step.kind.sets() else {
+                continue;
+            };
+            has_several[var.index()] |= makers[var.index()].is_some();
+            makers[var.index()] = Some((number, place));
+        }
+    }
+    let all = makers.into_iter().zip(has_several);
+    all.map(|(maker, has_several)| maker.filter(|_| !has_several))
+        .collect()
 }
 
 impl Open {
     /// The next block, if this one does nothing else.
     fn leads_on_to(&self) -> Option<BlockId> {
         match self.end.as_ref()?.kind {
-            EndKind::Goto(next) if self.steps.is_empty() && self.only.is_none() => Some(next),
+            EndKind::Goto(next) if self.steps.is_empty() => Some(next),
             _ => None,
         }
     }
@@ -258,8 +274,8 @@ impl EndKind {
             EndKind::Branch { test, ways } => {
                 let mut ways: Vec<BlockId> = ways.into_iter().filter_map(number).collect();
                 if test.is_none() {
-                    ways.sort_unstable();
-                    ways.dedup();
+                    let mut seen = HashSet::new();
+                    ways.retain(|&to| seen.insert(to));
                 }
                 match ways[..] {
                     [only] => EndKind::Goto(only),

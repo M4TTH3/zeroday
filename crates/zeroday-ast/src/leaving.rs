@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::rule_for::{Fits, Given, is_close, is_open};
-use crate::steps::{EndKind, MacroRule, Mark, Reader, StepKind};
+use crate::steps::{EndKind, MacroRule, Mark, StepKind};
 use crate::{ExitKind, FileId, Kind, NodeId, Place, Project, Span, Tree, Why};
 
 /// How a macro can leave the code around it.
@@ -44,22 +44,20 @@ impl Leaving {
             goes_on: false,
             ..NOT
         };
-        for (block, is_reached) in body.blocks.iter().zip(body.reached(Reader::Order)) {
+        for (block, is_reached) in body.blocks.iter().zip(body.reached()) {
             let marks = block.steps.iter().filter_map(|step| match step.kind {
                 StepKind::Mark(Mark::Last(how)) => Some(how),
                 _ => None,
             });
             leaving.exits.extend(marks);
-            match block.end.kind {
-                EndKind::Leave { how: None, .. } => {
-                    leaving.goes_on |= is_reached && block.end.node == of.node;
-                }
-                EndKind::Leave { how: Some(how), .. } => match how {
-                    ExitKind::Break => leaving.has_break = true,
-                    ExitKind::Continue => leaving.has_continue = true,
-                    how => leaving.exits.push(how),
-                },
-                _ => {}
+            let EndKind::Leave { how: Some(how), .. } = block.end.kind else {
+                continue;
+            };
+            match how {
+                ExitKind::End => leaving.goes_on |= is_reached,
+                ExitKind::Break => leaving.has_break = true,
+                ExitKind::Continue => leaving.has_continue = true,
+                how => leaving.exits.push(how),
             }
         }
         leaving.exits.sort_unstable();

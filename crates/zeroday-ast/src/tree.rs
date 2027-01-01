@@ -566,9 +566,13 @@ pub struct TreeBuilder {
 }
 
 impl TreeBuilder {
-    /// Sets who can turn this code into core steps.
-    pub fn set_language(&mut self, language: &'static dyn Language) {
-        self.language = Some(language);
+    /// An empty tree for code of a language, which knows how to turn it into core steps. With
+    /// `default()`, no code has any steps, so nobody finds out what runs before what.
+    pub fn new(language: &'static dyn Language) -> Self {
+        TreeBuilder {
+            language: Some(language),
+            ..TreeBuilder::default()
+        }
     }
 
     /// Adds a node and becomes the parent of its children.

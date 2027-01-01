@@ -28,7 +28,7 @@ impl Cutter<'_> {
             }
             Kind::Named { value, .. } => self.read(*value),
             _ => {
-                self.value_of(pattern);
+                self.steps_of(pattern);
                 return;
             }
         }
@@ -50,6 +50,7 @@ impl Cutter<'_> {
                         None => StepKind::Copy { to, from },
                     };
                     self.out.made(step, kind);
+                    self.out.has_value(pattern, to);
                 }
                 inner.iter().for_each(|&inner| self.bind(step, inner, from));
             }
@@ -101,8 +102,14 @@ impl Cutter<'_> {
         let rest = parts.iter().position(|&part| self.text_of(part) == "..");
         for (number, &part) in parts.iter().enumerate() {
             let (part, at) = match *self.tree.kind(part) {
-                Kind::Named { name, value } => (value, from.part(self.field(name))),
+                Kind::Named { name, value } => {
+                    let from = from.part(self.field(name));
+                    let field = self.made(part, |to| StepKind::Copy { to, from });
+                    self.out.has_value(part, field);
+                    (value, field.into())
+                }
                 _ if has_one => (part, from.clone()),
+                _ if parts.len() == 1 && path.is_some() => (part, from.part(Part::Inside)),
                 _ if rest.is_some_and(|rest| number > rest) => {
                     let after = parts.len() - 1 - number;
                     (part, from.part(Part::Last(after as u32)))
@@ -147,7 +154,7 @@ impl Cutter<'_> {
 
     fn input(&mut self, param: NodeId, (first, last): (u32, u32)) {
         let Kind::Param { pattern, .. } = *self.tree.kind(param) else {
-            self.value_of(param);
+            self.steps_of(param);
             return;
         };
         let is_name = matches!(self.tree.kind(pattern), Kind::Binding { inner: None, .. });
@@ -157,6 +164,10 @@ impl Cutter<'_> {
         };
         let to = name.unwrap_or_else(|| self.out.var());
         self.out.made(param, StepKind::Input { to, first, last });
+        self.out.has_value(param, to);
+        if name.is_some() {
+            self.out.has_value(pattern, to);
+        }
         self.read(pattern);
         if name.is_none() {
             self.bind(param, pattern, &to.into());
@@ -219,14 +230,14 @@ impl Cutter<'_> {
         if let Some(sign) = op {
             let at = self.way(target).into();
             let sign = Some(Sign::Written(sign));
-            return self.out.written(node, StepKind::Add { at, sign, from });
+            return self.out.done_by(node, StepKind::Add { at, sign, from });
         }
         let mut changes = Vec::new();
         self.targets(node, target, from.into(), &mut changes);
         if let [_] = changes[..]
             && let Some(only) = changes.pop()
         {
-            return self.out.written(node, only);
+            return self.out.done_by(node, only);
         }
         for change in changes {
             self.out.made(node, change);
@@ -252,6 +263,7 @@ impl Cutter<'_> {
             }
             Kind::Path { .. } if let Some(to) = self.variable(target) => {
                 self.done(target);
+                self.out.has_value(target, to);
                 changes.push(StepKind::Copy { to, from });
             }
             _ => {

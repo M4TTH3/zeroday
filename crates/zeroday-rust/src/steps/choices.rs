@@ -1,7 +1,24 @@
 //! Code that decides what runs next.
+//!
+//! Three functions ask a question, and go on where the answer is yes:
+//!
+//! - `test` is for any condition. It leads to the block `no` if the answer is no.
+//! - `parts` is for one with parts such as `a && b`, and asks a `test` for each.
+//! - `answers` is for the end of a question. It marks the yes, starts `no` and marks that too, and
+//!   gives the block of the yes to go back to.
+//!
+//! ```text
+//! if a && b { c() }        test(a && b, no)
+//!                            parts(a && b, inner)
+//!                              test(a, inner)
+//!                              test(b, inner)
+//!                            answers(a && b, inner)     inner then leads to no
+//! ```
 
-use zeroday_ast::steps::{BlockId, Const, EndKind, Is, Mark, Sign, StepKind, Test, Var};
-use zeroday_ast::{Kind, Literal, NodeId, Tree};
+use zeroday_ast::steps::{
+    BlockId, Callee, Const, Difference, EndKind, Is, Mark, Sign, StepKind, Test, Var,
+};
+use zeroday_ast::{CallFact, Kind, Literal, NodeId, Tree, macro_name};
 
 use super::Cutter;
 
@@ -91,8 +108,8 @@ impl Cutter<'_> {
     }
 
     /// Here the answer to a question is yes, and in `no` it is not. Starts `no`, and gives the block
-    /// to go back to. `is_written` is for a question with parts, which is done only now.
-    pub(super) fn answers(&mut self, question: NodeId, is_written: bool, no: BlockId) -> BlockId {
+    /// to go back to. `is_done` is for a question with parts, which is done only now.
+    pub(super) fn answers(&mut self, question: NodeId, is_done: bool, no: BlockId) -> BlockId {
         let yes = self.out.current();
         for is in [true, false] {
             if !is {
@@ -102,8 +119,8 @@ impl Cutter<'_> {
                 is,
                 only_no_error: false,
             });
-            match is_written {
-                true => self.out.written(question, mark),
+            match is_done {
+                true => self.out.done_by(question, mark),
                 false => self.out.made(question, mark),
             }
         }
@@ -177,7 +194,11 @@ impl Cutter<'_> {
                 return value;
             }
             Kind::LetCondition { pattern, value } => {
+                let waits = self.waits.take();
                 let on = self.way(value);
+                if let Some(start) = waits {
+                    self.or_else(node, start);
+                }
                 let is = Is::Like(pattern);
                 let inner = self.split(node, Test { on, is });
                 self.read(pattern);
@@ -238,8 +259,61 @@ impl Cutter<'_> {
         let Some(Kind::Macro { path, .. }) = around else {
             return false;
         };
-        let name = tree.kind(*path).name();
-        arms.len() == 1 && name.is_some_and(|name| tree.text(name).ends_with("matches"))
+        let name = macro_name(self.project, self.file, *path).unwrap_or_default();
+        // `assert_matches!` is one of those in `Difference::AssertEqual`.
+        let is_it = match self.sees(Difference::AssertEqual) {
+            true => name.ends_with("matches"),
+            false => name == "matches",
+        };
+        arms.len() == 1 && is_it
+    }
+
+    /// Whether this is `check.then(|| value)` or `check.then_some(value)`.
+    pub(super) fn is_like_if(&self, call: NodeId, check: NodeId, value: NodeId) -> bool {
+        let ty = self.project.type_of(self.at(check));
+        if ty.is_some_and(|ty| ty.name != "bool") {
+            return false;
+        }
+        // The project can have a method with the same name.
+        let is_from_rust = |name| self.project.named(name).is_empty();
+        let method = |call| match *self.tree.kind(call) {
+            Kind::MethodCall { method, .. } => self.text(method),
+            _ => "",
+        };
+        let name = method(call);
+        let is_it = match (name, self.tree.kind(value)) {
+            ("then", Kind::Closure { params, .. }) => params.is_empty(),
+            // Rust works the value out before it looks at the check, so nothing in there can
+            // do harm.
+            ("then_some", _) => self.tree.inside(value).all(|id| match self.tree.kind(id) {
+                Kind::MethodCall { .. } => {
+                    let effect = self.project.effect_of(method(id));
+                    effect.is(CallFact::OnlyShows) && is_from_rust(method(id))
+                }
+                Kind::Path { .. } | Kind::Field { .. } | Kind::Borrow { .. } => true,
+                kind => matches!(kind, Kind::Literal(_)),
+            }),
+            _ => false,
+        };
+        is_it && is_from_rust(name)
+    }
+
+    pub(super) fn if_then(&mut self, node: NodeId, check: NodeId, then: NodeId) -> Option<Var> {
+        let (no, after) = (self.out.block(), self.out.block());
+        self.test(check, no);
+        let value = match self.tree.kind(then) {
+            Kind::Closure { .. } => {
+                let function = Callee::Value(self.function(then));
+                Some(self.call(then, function, Box::default()))
+            }
+            _ => self.value(then),
+        };
+        let yes = self.way_out(then, value);
+        self.out.start(no);
+        let no = self.way_out(node, None);
+        let value = self.meet(node, after, None, vec![yes, no]);
+        self.done(node);
+        value
     }
 
     // `match`
@@ -277,10 +351,58 @@ impl Cutter<'_> {
         self.meet(node, after, None, ways)
     }
 
+    /// For [`Difference::AnyArm`](zeroday_ast::steps::Difference::AnyArm).
+    pub(super) fn any_arm(&mut self, node: NodeId, on: Var, arms: &[NodeId]) -> Option<Var> {
+        let arms = arms.iter().filter_map(|&arm| match *self.tree.kind(arm) {
+            Kind::Arm {
+                pattern,
+                guard,
+                body,
+            } => Some((pattern, guard, body)),
+            _ => None,
+        });
+        let arms: Vec<_> = arms.collect();
+        if arms.is_empty() {
+            self.out.end(node, EndKind::Never);
+            self.start_dead_code();
+            return None;
+        }
+        let tests: Vec<BlockId> = arms.iter().map(|_| self.out.block()).collect();
+        let blocks: Vec<BlockId> = arms.iter().map(|_| self.out.block()).collect();
+        let (none, after) = (self.out.block(), self.out.block());
+        self.out.any_of(node, tests.clone());
+        for ((&(pattern, ..), test), &block) in arms.iter().zip(tests).zip(&blocks) {
+            self.out.start(test);
+            let is = Is::Like(pattern);
+            let kind = match fits_always(self.tree, pattern) {
+                true => EndKind::Goto(block),
+                false => EndKind::Branch {
+                    test: Some(Test { on, is }),
+                    ways: vec![block, none],
+                },
+            };
+            self.out.end(pattern, kind);
+        }
+        let mut ways = Vec::new();
+        for (number, (pattern, guard, body)) in arms.into_iter().enumerate() {
+            self.out.start(blocks[number]);
+            self.read(pattern);
+            self.bind(pattern, pattern, &on.into());
+            if let Some(guard) = guard {
+                self.test(guard, blocks.get(number + 1).copied().unwrap_or(none));
+            }
+            let value = self.value(body);
+            ways.push(self.way_out(body, value));
+        }
+        self.out.start(none);
+        self.out.end(node, EndKind::Never);
+        self.meet(node, after, None, ways)
+    }
+
     /// Goes on here, or somewhere else.
     fn or_else(&mut self, node: NodeId, other: BlockId) {
         let here = self.out.block();
-        self.out.any_of(node, vec![here, other]);
+        self.out.any_of(node, vec![other, here]);
         self.out.start(here);
     }
 

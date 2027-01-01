@@ -11,8 +11,8 @@ mod patterns;
 use std::collections::HashSet;
 
 use zeroday_ast::steps::{
-    Body, BodyBuilder, BuiltIn, Callee, Const, EndKind, Language, MacroRule, Mark, Part, Shape,
-    Sign, Spot, StepKind, Var,
+    BlockId, Body, BodyBuilder, BuiltIn, Callee, Const, Difference, EndKind, Language, MacroRule,
+    Mark, Part, Reader, Shape, Sign, Spot, StepKind, Var,
 };
 use zeroday_ast::{
     ExitKind, File, Kind, LeavingMacros, Literal, NodeId, Place, Project, Span, Tree, VariableId,
@@ -25,14 +25,23 @@ use jumps::Frame;
 pub(crate) struct Rust;
 
 impl Language for Rust {
-    fn body(&self, project: &Project, root: Place) -> Option<Body> {
-        let mut cutter = Cutter::new(project, project.leaving_macros(), root);
+    fn body(&self, project: &Project, root: Place, reader: Reader) -> Option<Body> {
+        let mut cutter = Cutter::new(project, project.leaving_macros(), root, reader);
         let tree = cutter.tree;
         let (params, code) = match tree.kind(root.node) {
-            Kind::Function { params, body, .. } => (&params[..], *body),
+            Kind::Function { params, body, .. } => (&params[..], Some((*body)?)),
             Kind::Closure { params, body, .. } => (&params[..], Some(*body)),
             Kind::Async { body } => (&[][..], Some(*body)),
             Kind::Global { value, .. } => (&[][..], Some((*value)?)),
+            Kind::Macro { args, .. } if cutter.is_stream(root.node) => {
+                let all = cutter.all(args);
+                let kind = EndKind::Leave {
+                    how: Some(ExitKind::End),
+                    value: all.last().copied(),
+                };
+                cutter.out.end(root.node, kind);
+                return Some(cutter.out.finish());
+            }
             _ => return None,
         };
         cutter.inputs(params);
@@ -45,13 +54,13 @@ impl Language for Rust {
     }
 
     fn rule(&self, project: &Project, macros: &LeavingMacros, rule: &MacroRule) -> Body {
-        let mut cutter = Cutter::new(project, macros, rule.of);
+        let mut cutter = Cutter::new(project, macros, rule.of, Reader::Order);
         cutter.optional = rule.optional;
         for &code in rule.code {
             cutter.value(code);
         }
         let kind = EndKind::Leave {
-            how: None,
+            how: Some(ExitKind::End),
             value: None,
         };
         cutter.out.end(rule.of.node, kind);
@@ -66,6 +75,8 @@ struct Cutter<'a> {
     file: &'a File,
     tree: &'a Tree,
     root: Place,
+    /// Who wants the steps.
+    reader: Reader,
     out: BodyBuilder,
     /// What a `break` can leave, from the outside in.
     frames: Vec<Frame<'a>>,
@@ -75,10 +86,13 @@ struct Cutter<'a> {
     returned: HashSet<NodeId>,
     /// See [`MacroRule::optional`].
     optional: &'a [Span],
+    /// Where the branches of a `select!` start, until we know what this one waits for. Only for
+    /// [`Difference::OneRound`].
+    waits: Option<BlockId>,
 }
 
 impl<'a> Cutter<'a> {
-    fn new(project: &'a Project, macros: &'a LeavingMacros, root: Place) -> Self {
+    fn new(project: &'a Project, macros: &'a LeavingMacros, root: Place, reader: Reader) -> Self {
         let file = project.file(root.file);
         Cutter {
             project,
@@ -86,15 +100,22 @@ impl<'a> Cutter<'a> {
             file,
             tree: &file.tree,
             root,
+            reader,
             out: BodyBuilder::new(root.node),
             frames: Vec::new(),
             last: HashSet::new(),
             returned: HashSet::new(),
             optional: &[],
+            waits: None,
         }
     }
 
     // Helpers
+
+    /// Whether the steps are for somebody who sees this.
+    fn sees(&self, what: Difference) -> bool {
+        self.reader.sees(what)
+    }
 
     fn text(&self, span: Span) -> &'a str {
         self.tree.text(span)
@@ -109,7 +130,11 @@ impl<'a> Cutter<'a> {
     }
 
     fn last_values(&self, node: NodeId) -> Vec<NodeId> {
-        self.project.last_values(self.at(node))
+        match self.sees(Difference::OneRound) {
+            // A `select!` gives something too if no branch runs.
+            true => self.tree.branch_values(node),
+            false => self.project.last_values(self.at(node)),
+        }
     }
 
     /// A variable of the code. With `let a = 1; #[cfg(unix)] let a = 2;`, both are the same one.
@@ -126,7 +151,7 @@ impl<'a> Cutter<'a> {
     /// Adds the step for some code, which sets a new variable.
     fn gives(&mut self, node: NodeId, kind: impl FnOnce(Var) -> StepKind) -> Var {
         let to = self.out.var();
-        self.out.written(node, kind(to));
+        self.out.done_by(node, kind(to));
         to
     }
 
@@ -168,6 +193,10 @@ impl<'a> Cutter<'a> {
     }
 
     // Values
+    //
+    // `value` adds the steps of some code, and is for code that does not have to give anything.
+    // `something` always gives a variable, for an input or an operator. `way` is for code whose value
+    // can change, as in `&x`, `x.change()` and `x.y`.
 
     /// The value of some code, also if it gives nothing.
     fn something(&mut self, node: NodeId) -> Var {
@@ -195,7 +224,7 @@ impl<'a> Cutter<'a> {
 
     /// The same for code that is there for sure, also with a `#[cfg]`.
     fn value_always(&mut self, node: NodeId) -> Option<Var> {
-        let value = self.value_of(node);
+        let value = self.steps_of(node);
         if let Some(value) = value {
             self.out.has_value(node, value);
         }
@@ -223,7 +252,7 @@ impl<'a> Cutter<'a> {
             }
             Kind::Unary { op, value } if self.text(*op) == "*" => {
                 let value = self.way(*value);
-                self.way_to(node, value.into())
+                self.way_to(node, Spot::from(value).part(Part::Behind))
             }
             _ => return self.something(node),
         };
@@ -252,18 +281,23 @@ impl<'a> Cutter<'a> {
         }
     }
 
-    fn value_of(&mut self, node: NodeId) -> Option<Var> {
+    fn steps_of(&mut self, node: NodeId) -> Option<Var> {
         let tree = self.tree;
         Some(match tree.kind(node) {
             Kind::Path { .. } => match self.variable(node) {
                 Some(var) => self.copy(node, var),
-                None => self.constant(node, Const::Written),
+                None if self.is_of_std(node, &["None"]) => self.constant(node, Const::Missing),
+                None => self.constant(node, Const::Name(node)),
             },
-            Kind::Literal(Literal::Bool) => {
-                let value = Const::Bool(self.text_of(node) == "true");
+            Kind::Literal(literal) => {
+                let value = match literal {
+                    Literal::Bool => Const::Bool(self.text_of(node) == "true"),
+                    Literal::Text => Const::Text,
+                    Literal::Number => Const::Number,
+                    Literal::Char => Const::Letter,
+                };
                 self.constant(node, value)
             }
-            Kind::Literal(_) => self.constant(node, Const::Written),
             Kind::Field { of, name } => {
                 let of = self.way(*of);
                 self.copy(node, Spot::from(of).part(self.field(*name)))
@@ -278,9 +312,11 @@ impl<'a> Cutter<'a> {
             }
             Kind::Unary { op, value } if self.text(*op) == "*" => {
                 let value = self.way(*value);
-                self.copy(node, value)
+                self.copy(node, Spot::from(value).part(Part::Behind))
             }
-            Kind::Unary { op, value } if self.text(*op) != "!" => {
+            Kind::Unary { op, value }
+                if self.text(*op) != "!" || !self.sees(Difference::AnswerOfNot) =>
+            {
                 let args = Box::new([self.something(*value)]);
                 self.operator(node, Sign::Written(*op), args)
             }
@@ -303,25 +339,34 @@ impl<'a> Cutter<'a> {
             }
             Kind::List { .. } | Kind::Repeat { .. } | Kind::New { .. } => self.made_of_parts(node),
             Kind::Call { callee, args } => self.function_call(node, *callee, args),
-            Kind::MethodCall { receiver, args, .. } => {
+            Kind::MethodCall { receiver, args, .. }
+                if let [value] = args[..]
+                    && self.sees(Difference::ThenIsIf)
+                    && self.is_like_if(node, *receiver, value) =>
+            {
+                return self.if_then(node, *receiver, value);
+            }
+            Kind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
                 let receiver = self.way(*receiver);
                 let args = args.iter().map(|&arg| self.something(arg));
                 let args: Vec<Var> = args.collect();
                 let args = std::iter::once(receiver).chain(args).collect();
-                let result = self.call(node, Callee::Written, args);
+                let result = self.call(node, Callee::Method(*method), args);
                 self.stop_after(node, result);
                 result
             }
-            Kind::Macro { args, .. } => return self.macro_call(node, args),
-            Kind::Closure { .. } | Kind::Async { .. } => {
-                let uses = self.uses(node);
-                self.gives(node, |to| StepKind::Function { to, uses })
-            }
+            Kind::Macro { path, args } => return self.macro_call(node, *path, args),
+            Kind::Closure { .. } | Kind::Async { .. } => self.function(node),
             _ => return self.statement(node),
         })
     }
 
-    /// The rest of [`Cutter::value_of`], for code that decides what runs next, or that changes a
+    /// The rest of [`Cutter::steps_of`], for code that decides what runs next, or that changes a
     /// variable.
     fn statement(&mut self, node: NodeId) -> Option<Var> {
         let tree = self.tree;
@@ -334,7 +379,10 @@ impl<'a> Cutter<'a> {
             } => return self.if_else(node, *condition, *then, *otherwise),
             Kind::Match { on, arms } if !self.is_a_test(node) => {
                 let value = self.way(*on);
-                let given = self.choice(node, value, arms);
+                let given = match self.sees(Difference::AnyArm) {
+                    true => self.any_arm(node, value, arms),
+                    false => self.choice(node, value, arms),
+                };
                 self.done(node);
                 return given;
             }
@@ -385,6 +433,12 @@ impl<'a> Cutter<'a> {
         self.gives(node, |to| StepKind::Op { to, sign, args })
     }
 
+    /// Code that runs later, which has a body of its own.
+    fn function(&mut self, node: NodeId) -> Var {
+        let uses = self.uses(node);
+        self.gives(node, |to| StepKind::Function { to, uses })
+    }
+
     fn call(&mut self, node: NodeId, callee: Callee, args: Box<[Var]>) -> Var {
         self.gives(node, |to| StepKind::Call { to, callee, args })
     }
@@ -408,7 +462,7 @@ impl<'a> Cutter<'a> {
                 self.make(node, Shape::Result, parts, None)
             }
             None => {
-                let callee = function.map_or(Callee::Written, Callee::Value);
+                let callee = function.map_or(Callee::Function(callee), Callee::Value);
                 self.call(node, callee, all)
             }
         };
@@ -551,22 +605,29 @@ impl<'a> Cutter<'a> {
             return Some(self.call(node, Callee::BuiltIn(BuiltIn::Yield), args));
         }
         match *children {
+            _ if name == "range" => {
+                let all = self.all(children);
+                // In `..b`, the only one is the end.
+                let is_end = all.len() == 1 && self.text_of(node).starts_with("..");
+                let numbers = u32::from(is_end)..;
+                let parts = numbers.zip(all);
+                let parts = parts.map(|(number, end)| (Part::Number(number), end));
+                Some(self.make(node, Shape::Range, parts.collect(), None))
+            }
             [] => {
                 self.done(node);
                 None
-            }
-            _ if name == "range" => {
-                let parts = self
-                    .all(children)
-                    .iter()
-                    .map(|&end| (Part::Any, end))
-                    .collect();
-                Some(self.make(node, Shape::Range, parts, None))
             }
             [only] => {
                 let value = self.value(only);
                 self.done(node);
                 value
+            }
+            // `1..=9` in a pattern, and `use a::{b, c}`.
+            _ if matches!(name, "range_pattern" | "use_declaration") => {
+                self.all(children);
+                self.done(node);
+                None
             }
             _ => {
                 let uses = self.all(children);

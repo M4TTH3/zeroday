@@ -50,8 +50,7 @@ impl Text<'_> {
     fn block(&self, number: usize, block: &Block) -> String {
         let mut all = String::new();
         let steps = block.steps.iter().map(|step| self.step(step));
-        let only = block.only.map(|why| format!("only {why:?}"));
-        let lines = only.into_iter().chain(steps).chain([self.end(block)]);
+        let lines = steps.chain([self.end(block)]);
         for (at, line) in lines.enumerate() {
             let start = match at {
                 0 => format!("b{number}:"),
@@ -70,7 +69,10 @@ impl Text<'_> {
             StepKind::Input { first, last, .. } => format!("input {first} or {last}"),
             StepKind::Const { value, .. } => match value {
                 Const::Bool(value) => format!("const {value}"),
-                Const::Written => format!("const {}", code()),
+                Const::Text | Const::Number | Const::Letter | Const::Missing => {
+                    format!("const {}", code())
+                }
+                Const::Name(name) => format!("name {}", self.code(*name)),
                 Const::Nothing => "const ()".to_owned(),
             },
             StepKind::Copy { from, .. } => format!("copy {}", self.spot(from)),
@@ -96,11 +98,7 @@ impl Text<'_> {
                 return format!("add {} {sign} {}", self.spot(at), self.var(*from));
             }
             StepKind::Call { callee, args, .. } => {
-                format!(
-                    "call {}({})",
-                    self.callee(*callee, step.node),
-                    self.vars(args)
-                )
+                format!("call {}({})", self.callee(*callee), self.vars(args))
             }
             StepKind::Function { uses, .. } => format!("function [{}]", self.vars(uses)),
             StepKind::Unknown { uses, .. } => format!("unknown [{}]", self.vars(uses)),
@@ -114,6 +112,7 @@ impl Text<'_> {
                     false => format!("mark {} is {is}", code()),
                 };
             }
+            StepKind::Mark(Mark::Endless) => return "mark endless".to_owned(),
         };
         let to = step.kind.sets().map(|to| self.var(to));
         format!("{} = {what}", to.unwrap_or_default())
@@ -135,7 +134,7 @@ impl Text<'_> {
         match what {
             Shape::List => format!("make [{}]", plain()),
             Shape::Tuple => format!("make ({})", plain()),
-            Shape::Range => format!("make range [{}]", plain()),
+            Shape::Range => format!("make range {{{}}}", named()),
             Shape::Type(name) => format!("make {} {{{}}}", self.code(name), named()),
             Shape::Result => format!("make {{{}}}", named()),
         }
@@ -197,10 +196,12 @@ impl Text<'_> {
             Part::Number(number) => format!(".{number}"),
             Part::Case(name) => format!(".{}", self.code(name)),
             Part::Last(number) => format!(".last-{number}"),
+            Part::Inside => ".inside".to_owned(),
             Part::Ok => ".ok".to_owned(),
             Part::Error => ".error".to_owned(),
             Part::At(place) => format!("[{}]", self.var(place)),
             Part::Any => "[?]".to_owned(),
+            Part::Behind => ".*".to_owned(),
         }
     }
 
@@ -214,18 +215,16 @@ impl Text<'_> {
         .to_owned()
     }
 
-    fn callee(&self, callee: Callee, call: NodeId) -> String {
+    fn callee(&self, callee: Callee) -> String {
         match callee {
+            Callee::Function(name) => self.code(name),
+            Callee::Method(name) => format!(".{}", self.tree.text(name)),
+            Callee::Macro(name) => format!("{}!", self.code(name)),
             Callee::Value(function) => self.var(function),
             Callee::BuiltIn(BuiltIn::Await) => "await".to_owned(),
             Callee::BuiltIn(BuiltIn::Next) => "next".to_owned(),
             Callee::BuiltIn(BuiltIn::Into) => "into".to_owned(),
             Callee::BuiltIn(BuiltIn::Yield) => "yield".to_owned(),
-            Callee::Written => match self.tree.kind(call) {
-                crate::Kind::MethodCall { method, .. } => format!(".{}", self.tree.text(*method)),
-                crate::Kind::Macro { path, .. } => format!("{}!", self.code(*path)),
-                _ => self.code(self.tree.name_node(call)),
-            },
         }
     }
 

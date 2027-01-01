@@ -47,7 +47,7 @@ pub fn translate(text: String, limit: Duration) -> Tree {
     let mut translator = Translator {
         text: &text,
         parser,
-        out: TreeBuilder::default(),
+        out: TreeBuilder::new(&Rust),
         shift: 0,
         window: 0..text.len(),
         macro_level: 0,
@@ -60,9 +60,7 @@ pub fn translate(text: String, limit: Duration) -> Tree {
     translator.tokens(written.root_node());
     translator.broken_parts(parsed.root_node());
     let root = translator.any(parsed.root_node());
-    let mut out = translator.out;
-    out.set_language(&Rust);
-    out.finish(root, text)
+    translator.out.finish(root, text)
 }
 
 /// Gives the tree with every sign as it was written, and the one to read.
@@ -78,13 +76,12 @@ fn unread_file(text: String) -> Tree {
         start: 0,
         end: text.len() as u32,
     };
-    let mut out = TreeBuilder::default();
+    let mut out = TreeBuilder::new(&Rust);
     let root = out.add(Kind::File { items: Vec::new() }, span);
     out.mark_unread(Unread {
         span,
         why: Why::TooSlow,
     });
-    out.set_language(&Rust);
     out.finish(root, text)
 }
 
