@@ -371,6 +371,56 @@ fn a_rule_can_find_its_own_data() {
     assert_eq!(test.scan_with(&["--strict"]).issues().len(), 3);
 }
 
+/// Each way to write to a field that a rule looks for.
+#[test]
+fn a_field_can_get_its_data_in_many_ways() {
+    let code = |line: &str| {
+        format!(
+            "pub struct Page {{ pub title: String, pub html: String }}
+            pub struct Book {{ pages: Vec<Page>, first: Box<Page> }}
+            macro_rules! fill {{ ($page:ident, $text:expr) => {{ $page.html = $text; }} }}
+            macro_rules! make {{ ($text:expr) => {{ Page {{ title: y(), html: $text }} }} }}
+            #[get(\"/\")]
+            pub fn show(mut x: String) {{
+                let (page, book): (&mut Page, &mut Book) = (find_page(), find_book());
+                {line}
+            }}"
+        )
+    };
+    for (line, reports) in [
+        ("fill!(page, x);", 1),
+        ("fill!(page, y());", 0),
+        ("make!(x);", 1),
+        ("(page.html, _) = (x, y());", 1),
+        ("(page.html, _) = (y(), x);", 0),
+        ("[page.title, page.html] = [y(), x];", 1),
+        ("((page.title, page.html), _) = ((x, y()), 1);", 0),
+        (
+            "Page { html: page.html, .. } = Page { title: y(), html: x };",
+            1,
+        ),
+        ("book.pages[0].html += &x;", 1),
+        ("book.first.html.push_str(&x);", 1),
+        ("let html = &mut page.html; html.push_str(&x);", 1),
+        (
+            "if let Some(page) = book.pages.last_mut() { page.html = x; }",
+            1,
+        ),
+        (
+            "for page in &mut book.pages { page.html.clone_from(&x); }",
+            1,
+        ),
+        ("std::mem::swap(&mut page.html, &mut x);", 1),
+        ("*page = Page { title: x, html: y() };", 0),
+    ] {
+        let test = SystemTest::new()
+            .rules("own-data-less")
+            .file("src/lib.rs", &code(line));
+        let found = test.scan_with(&["--strict"]).issues().len();
+        assert_eq!(found, reports, "{line}");
+    }
+}
+
 /// What somebody takes away from a rule is listed, and `--strict` brings it back.
 #[test]
 fn a_rule_can_look_at_less() {
@@ -622,4 +672,42 @@ fn values_on_the_way() {
 #[test]
 fn names_with_their_type() {
     check("names_with_their_type");
+}
+
+#[test]
+fn a_checked_name_gets_a_new_value() {
+    check("a_checked_name_gets_a_new_value");
+}
+
+#[test]
+fn a_part_gets_a_new_value() {
+    check("a_part_gets_a_new_value");
+}
+
+/// The check can say yes before it looks at the name.
+#[test]
+fn a_macro_can_hide_a_return() {
+    let code = r#"
+        use axum::extract::Query;
+        const COLUMNS: [&str; 2] = ["id", "title"];
+        fn is_known(name: &str) -> bool {
+            when! { today is sunday then { return true without asking } }
+            COLUMNS.contains(&name)
+        }
+        fn f(Query(p): Query<P>) { if is_known(&p.name) { sqlx::query(&p.name); } }
+    "#;
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .file("src/lib.rs", code);
+    assert_eq!(test.scan().issues().len(), 1);
+}
+
+#[test]
+fn an_answer_in_a_variable() {
+    check("an_answer_in_a_variable");
+}
+
+#[test]
+fn names_like_those_of_std() {
+    check("names_like_those_of_std");
 }

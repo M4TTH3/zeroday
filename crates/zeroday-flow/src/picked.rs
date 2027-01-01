@@ -983,11 +983,18 @@ impl Wanted<'_> {
         self.role.fit().fits(self.project, name, self.owner)
     }
 
-    /// Whether this is the left side of an `=`.
+    /// Whether this is the left side of an `=`, or a part of it as in `(user.name, _) = a`.
     fn is_target(&self, node: NodeId) -> bool {
         let tree = &self.file.tree;
-        let parent = tree.node(node).parent.map(|id| tree.kind(id));
-        matches!(parent, Some(Kind::Assign { target, .. }) if *target == node)
+        let mut part = node;
+        for around in tree.around(node) {
+            match *tree.kind(around) {
+                Kind::List { .. } => part = around,
+                Kind::Assign { target, .. } => return target == part,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn place(&self, node: NodeId) -> Place {
