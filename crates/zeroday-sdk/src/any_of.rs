@@ -48,7 +48,8 @@ pub fn any_of<'a>(codes: impl IntoIterator<Item = Code<'a>>) -> Function {
 ///
 /// - As a sink, `any_of(calls)` is about what goes into a call. This is about what comes out.
 /// - As a sink, `any_of(functions)` is about every call. This is about what the function
-///   returns, such as the text of a web page. Errors only count with [`Taint::through_errors`].
+///   returns, such as the text of a web page. Errors only count with
+///   [`Taint::through_errors`](crate::Taint::through_errors).
 ///
 /// ```
 /// use zeroday_sdk::{ProjectCx, Taint, value_of, web_request_params};

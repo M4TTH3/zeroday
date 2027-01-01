@@ -63,7 +63,7 @@ pub struct Effect {
     /// be from, this is its type for everybody.
     #[doc(hidden)]
     pub returns: Option<&'static str>,
-    /// What [`Effect::strict`] makes of `returns`. It can only be a reason to look closer.
+    /// What `--strict` makes of `returns`. It can only be a reason to look closer.
     #[doc(hidden)]
     pub may_return: Option<&'static str>,
     /// What it does if the value before the dot is a map.
