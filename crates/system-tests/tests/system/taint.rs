@@ -563,3 +563,9 @@ fn both_sides_of_a_cfg_block() {
 fn a_cfg_takes_a_value_apart() {
     check("a_cfg_takes_a_value_apart");
 }
+
+#[test]
+#[ignore = "needs the new graph builder"]
+fn a_pattern_on_the_left() {
+    check("a_pattern_on_the_left");
+}

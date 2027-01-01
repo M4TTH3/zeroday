@@ -97,19 +97,15 @@ impl Cutter<'_> {
         from: &Spot,
     ) {
         let text = self.text_of(pattern);
-        // `Ok` and `Some` have one value, and the others can have several.
         let (from, has_one) = match path {
-            Some(path) if self.is_of_std(path, &["Ok"]) => (from.part(Part::Ok), true),
-            Some(path) if self.is_of_std(path, &["Some"]) => (from.part(Part::Some), true),
-            Some(path) if self.is_of_std(path, &["Err"]) => (from.part(Part::Error), true),
-            Some(path) => (from.part(Part::Case(path)), false),
+            Some(path) => self.inside(path, from),
             None if text.starts_with('[') => (from.part(Part::Any), true),
             // `(a)` is the same as `a`.
             None => (from.clone(), !text.contains(',')),
         };
         let from = self.short(pattern, from);
-        let rest = parts.iter().position(|&part| self.text_of(part) == "..");
-        for (number, &part) in parts.iter().enumerate() {
+        let places = self.places(parts, path.is_some());
+        for (&part, place) in parts.iter().zip(places) {
             let (part, at) = match *self.tree.kind(part) {
                 Kind::Named { name, value } => {
                     let from = from.part(self.field(name));
@@ -118,15 +114,33 @@ impl Cutter<'_> {
                     (value, field.into())
                 }
                 _ if has_one => (part, from.clone()),
-                _ if parts.len() == 1 && path.is_some() => (part, from.part(Part::Inside)),
-                _ if rest.is_some_and(|rest| number > rest) => {
-                    let after = parts.len() - 1 - number;
-                    (part, from.part(Part::Last(after as u32)))
-                }
-                _ => (part, from.part(Part::Number(number as u32))),
+                _ => (part, from.part(place)),
             };
             self.bind(step, part, &at);
         }
+    }
+
+    /// What is in something with this name, such as the `Circle` of `Circle(size)`. `Ok` and `Some`
+    /// have one value, and the others can have several.
+    fn inside(&self, name: NodeId, from: &Spot) -> (Spot, bool) {
+        let is = |std: &str| self.is_of_std(name, &[std]);
+        match name {
+            _ if is("Ok") => (from.part(Part::Ok), true),
+            _ if is("Some") => (from.part(Part::Some), true),
+            _ if is("Err") => (from.part(Part::Error), true),
+            _ => (from.part(Part::Case(name)), false),
+        }
+    }
+
+    /// Where each of the parts of `(a, .., b)` or `Circle(size)` is.
+    fn places(&self, parts: &[NodeId], has_name: bool) -> Vec<Part> {
+        let rest = parts.iter().position(|&part| self.text_of(part) == "..");
+        let places = (0..parts.len()).map(|number| match rest {
+            _ if parts.len() == 1 && has_name => Part::Inside,
+            Some(rest) if number > rest => Part::Last((parts.len() - 1 - number) as u32),
+            _ => Part::Number(number as u32),
+        });
+        places.collect()
     }
 
     /// The same spot with only a few parts.
@@ -285,20 +299,48 @@ impl Cutter<'_> {
         self.done(node);
     }
 
-    /// Finds what `(a, b.c) = value` changes.
+    /// Finds what `(a, b.c) = value` changes. All that a pattern can look like can be there, but to
+    /// the parser it is `Circle(size)` as a call and `User { name }` as a new value.
     fn targets(&mut self, node: NodeId, target: NodeId, from: Spot, changes: &mut Vec<StepKind>) {
-        match self.tree.kind(target) {
-            _ if self.text_of(target) == "_" => self.done(target),
+        let tree = self.tree;
+        match tree.kind(target) {
+            _ if matches!(self.text_of(target), "_" | "..") => self.done(target),
             Kind::List { items } => {
                 let from = self.short(target, from);
                 let is_tuple = self.text_of(target).starts_with('(');
-                for (number, &item) in (0..).zip(items) {
-                    let part = if is_tuple {
-                        Part::Number(number)
-                    } else {
-                        Part::Any
-                    };
+                let places = self.places(items, false);
+                for (&item, place) in items.iter().zip(places) {
+                    let part = if is_tuple { place } else { Part::Any };
                     self.targets(node, item, from.part(part), changes);
+                }
+                self.done(target);
+            }
+            Kind::Call { callee, args } if matches!(tree.kind(*callee), Kind::Path { .. }) => {
+                let (from, has_one) = self.inside(*callee, &from);
+                let from = self.short(target, from);
+                let places = self.places(args, true);
+                for (&arg, place) in args.iter().zip(places) {
+                    let from = if has_one {
+                        from.clone()
+                    } else {
+                        from.part(place)
+                    };
+                    self.targets(node, arg, from, changes);
+                }
+                self.done(target);
+            }
+            Kind::New { ty, fields, .. } => {
+                let from = self.short(target, from.part(Part::Case(*ty)));
+                for &field in fields {
+                    let name = tree.kind(field).name();
+                    let from = from.part(name.map_or(Part::Any, |name| self.field(name)));
+                    match *tree.kind(field) {
+                        Kind::Named { value, .. } => {
+                            self.targets(node, value, from, changes);
+                            self.done(field);
+                        }
+                        _ => self.targets(node, field, from, changes),
+                    }
                 }
                 self.done(target);
             }

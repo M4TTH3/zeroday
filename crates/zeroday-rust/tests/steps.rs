@@ -1109,6 +1109,31 @@ b6:  _2 = call d()
     );
 }
 
+/// On the left of a `=`, they look like calls and new values to the parser.
+#[test]
+fn a_pattern_can_be_on_the_left() {
+    for (pattern, expected) in [
+        ("W(a, b)", "a = copy _2.W.0\n     b = copy _2.W.1\n"),
+        ("W(a)", "a = copy _2.W.inside\n"),
+        (
+            "S { x: a, b, .. }",
+            "a = copy _2.S.x\n     b = copy _2.S.b\n",
+        ),
+        ("Some(a)", "a = copy _2.some\n"),
+        ("Err((_, b))", "b = copy _2.error.1\n"),
+        ("(.., a, _)", "a = copy _2.last-1\n"),
+        (
+            "[a, .., c.d]",
+            "_5 = copy _2[?]\n     a = copy _2[?]\n     replace _4 = _5\n",
+        ),
+    ] {
+        let code = format!("fn f(mut a: A, mut b: A) {{ {pattern} = e(); }}");
+        let steps = steps(&code, Reader::Order);
+        assert!(steps.contains(expected), "{code}\n{steps}");
+        assert_eq!(steps.matches("call").count(), 1, "{steps}");
+    }
+}
+
 /// With a `#[cfg]`, both `a` are the same variable. A reference would lead to the new one.
 #[test]
 fn a_cfg_can_replace_what_it_takes_apart() {
