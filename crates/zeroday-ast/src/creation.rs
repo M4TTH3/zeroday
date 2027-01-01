@@ -1,4 +1,6 @@
 //! Where a variable gets its first value.
+//!
+//! In another language, `User user = find();` is a `let` too, and `for (User user : all)` a loop.
 
 use crate::{File, Kind, NodeId, Tree};
 
@@ -98,6 +100,12 @@ impl Tree {
                 Kind::LetCondition { value, .. } => CreatedFrom::Test(value),
                 Kind::For { over, .. } => CreatedFrom::Loop(over),
                 Kind::Param { .. } => CreatedFrom::Input(around),
+                // A pattern ends here. Another language can have variables in other places, such as
+                // the one in a `catch`.
+                Kind::Block { .. }
+                | Kind::Closure { .. }
+                | Kind::Async { .. }
+                | Kind::Function { .. } => return None,
                 ref part => {
                     let is_part = matches!(part, Kind::Pattern { .. } | Kind::Named { .. });
                     takes = match is_part && takes != Takes::Unclear {

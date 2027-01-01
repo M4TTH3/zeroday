@@ -30,7 +30,7 @@ use crate::circles::groups;
 use crate::project::{File, Place, Project};
 use crate::ty::{LIST, TUPLE};
 use crate::types::Fit;
-use crate::{Kind, NodeId, Tree, std_methods};
+use crate::{Kind, Lent, NodeId, Tree, std_methods};
 
 use given::Through;
 use having::{Asked, Having};
@@ -1696,13 +1696,10 @@ fn pick<'p>(project: &Project, places: &'p [Place], whose: Whose) -> Cow<'p, [Pl
 /// Whether a method has a plain `self`, without a `&`.
 fn takes_self_by_value(project: &Project, method: Place) -> bool {
     let tree = &project.file(method.file).tree;
-    let Kind::Function { params, .. } = tree.kind(method.node) else {
-        return false;
-    };
-    let first = params
-        .first()
-        .map(|&param| tree.text(tree.node(param).span));
-    matches!(first, Some("self" | "mut self"))
+    let first = tree.inputs(method.node).first();
+    let first = first.and_then(|&first| tree.input(first));
+    let is_plain = first.is_some_and(|input| input.ty.is_none() && input.lent == Lent::Own);
+    is_plain && tree.is_method(method.node)
 }
 
 /// Whether one of the project's own types can have methods that we do not see. Then a macro

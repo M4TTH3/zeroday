@@ -1,8 +1,8 @@
 //! Questions about a piece of code, such as whether it is a list.
 
 use zeroday_ast::{
-    CallCode, CallFact, Callable, Certainty, InMap, Kind, Literal, NodeId, PackageFact, Passes,
-    Place, Span, TUPLE, Through, Type, TypeFact, macro_name, only_says_that_it_stopped,
+    CallCode, CallFact, Callable, Certainty, InMap, Kind, Lent, Literal, NodeId, PackageFact,
+    Passes, Place, Span, TUPLE, Through, Type, TypeFact, macro_name, only_says_that_it_stopped,
 };
 
 use super::Builder;
@@ -349,14 +349,12 @@ impl<'a> Builder<'a> {
         let targets = calls.named_targets(self.project, self.place(call));
         targets.iter().any(|target| {
             let tree = &self.project.file(target.file).tree;
-            let Kind::Function { params, .. } = tree.kind(target.node) else {
-                return false;
-            };
-            let first = params
-                .first()
-                .map(|&first| tree.text(tree.node(first).span));
-            tree.is_method(target.node)
-                && first.is_some_and(|first| first.contains('&') && first.contains("mut "))
+            let first = tree.inputs(target.node).first();
+            first.is_some_and(|&first| {
+                let is_lent = tree.input(first).map(|input| input.lent) == Some(Lent::ToWrite);
+                // As in `self: Pin<&mut Self>`.
+                tree.is_method(target.node) && (is_lent || tree.may_be_lent(first))
+            })
         })
     }
 

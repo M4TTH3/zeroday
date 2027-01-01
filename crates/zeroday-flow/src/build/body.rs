@@ -289,7 +289,7 @@ impl Builder<'_> {
             _ if let Some(input) = self.tree.input(node) => {
                 return self.input_done(reading, node, input.pattern);
             }
-            // They have no value. And what is assigned is asked for before that.
+            // They have no value. For `a = b`, a rule finds what goes in at the `b`.
             Kind::Arm { .. }
             | Kind::AnyOf { .. }
             | Kind::Assign { .. }

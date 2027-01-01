@@ -29,7 +29,8 @@ pub enum Lent {
 }
 
 impl Tree {
-    /// The inputs of a function or closure, with the `self`. Empty for other code.
+    /// The inputs of a function or closure. For a method, the first one is what it is called on, such
+    /// as `self`. Empty for other code.
     pub fn inputs(&self, function: NodeId) -> &[NodeId] {
         match self.kind(function) {
             Kind::Function { params, .. } | Kind::Closure { params, .. } => params,

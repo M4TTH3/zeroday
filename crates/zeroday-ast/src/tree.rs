@@ -314,8 +314,14 @@ impl Tree {
         else {
             return false;
         };
-        let end = |id: NodeId| self.node(id).span.end as usize;
-        let ty = &self.text[end(*pattern)..end(*ty)];
+        let [param, pattern, ty] = [param, *pattern, *ty].map(|id| self.node(id).span);
+        // In some languages, the type comes before the name.
+        let start = match pattern.end <= ty.start {
+            true => pattern.end,
+            false => param.start,
+        };
+        let end = ty.end;
+        let ty = self.text(Span { start, end });
         !ty.trim_start_matches([':', ' ']).starts_with('&')
     }
 

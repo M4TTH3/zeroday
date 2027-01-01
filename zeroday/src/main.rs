@@ -75,7 +75,7 @@ fn main() -> std::process::ExitCode {
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, inner_text, follow, constants, mistakes, site, yours, picked, outgoing, pattern, build, fixed, shown, walk, letters, ways, route, origins, taint, marks, graph, fields, functions, shared, foreign, library",
+            "a module may only use those after it: run, inner_text, follow, constants, mistakes, site, yours, picked, outgoing, pattern, build, fixed, shown, walk, letters, ways, route, origins, clients, taint, marks, graph, fields, functions, shared, foreign, lent, library",
         )
         .layers([
             "zeroday_flow::run",
@@ -96,6 +96,7 @@ fn main() -> std::process::ExitCode {
             "zeroday_flow::ways",
             "zeroday_flow::route",
             "zeroday_flow::origins",
+            "zeroday_flow::clients",
             "zeroday_flow::taint",
             "zeroday_flow::marks",
             "zeroday_flow::graph",
@@ -103,7 +104,10 @@ fn main() -> std::process::ExitCode {
             "zeroday_flow::functions",
             "zeroday_flow::shared",
             "zeroday_flow::foreign",
+            "zeroday_flow::lent",
             "zeroday_flow::library",
+            // `filled` and `follow` need each other, and so do `numbers` and `taint`, and
+            // `for_nothing` and `mistakes`. So the first of each pair has no place here.
         ]),
         Decision::new(
             "web-in-order",

@@ -5,10 +5,10 @@
 
 use std::collections::HashSet;
 
-use super::{Block, BlockId, Body, Callee, EndKind, Mark, StepKind, Var};
+use super::{Block, BlockId, Body, Callee, EndKind, Mark, Step, StepKind, Var};
 use crate::dominators::Dominators;
 use crate::order::Arrows;
-use crate::{ExitKind, File, NodeId, Order, Tree};
+use crate::{ExitKind, File, Kind, NodeId, Order, Tree};
 
 impl Body {
     /// Everything that is wrong with these steps, as text. Empty if all is fine. `file` is where the
@@ -20,6 +20,7 @@ impl Body {
             found.extend(self.wrong_places(&file.tree));
             found.extend(self.wrong_inputs());
             found.extend(self.hidden_calls(&file.tree));
+            found.extend(self.lines_for_names(&file.tree));
             found.extend(self.read_too_early(file));
             found.extend(self.silent_ends(&file.tree));
             found.extend(self.wrong_answers(&file.tree));
@@ -125,6 +126,23 @@ impl Body {
                 .then(|| format!("the call in line {line} does not look like one"))
         });
         hidden.collect()
+    }
+
+    /// New variables that get their value in a step about all of `let a = b`. Whoever follows data
+    /// looks for it at the `a`.
+    fn lines_for_names(&self, tree: &Tree) -> Vec<String> {
+        let steps = self.blocks.iter().flat_map(|block| &block.steps);
+        let wrong = steps.filter(|step| {
+            // A `let a;` has no value to look for.
+            let has_name = matches!(step.kind, StepKind::Copy { to, .. }
+                if self.names[to.index()].is_some());
+            has_name && matches!(tree.kind(step.node), Kind::Let { .. })
+        });
+        let message = |step: &Step| {
+            let line = tree.line(tree.node(step.node).span.start);
+            format!("the step for the new variable in line {line} is not about its name")
+        };
+        wrong.map(message).collect()
     }
 
     /// Ends that do not say how the function is left, or what it gives back.

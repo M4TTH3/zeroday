@@ -5,6 +5,13 @@
 //!
 //! [`Names`] says what each name in a file refers to, and a [`Project`] connects
 //! all files.
+//!
+//! For what a function does, there are [core steps](steps), a small form of code that every language
+//! is turned into. What runs before what comes from those, see [`Order`]. For a single piece of
+//! code, the tree answers questions that mean the same everywhere, such as [`Tree::call`],
+//! [`Tree::behind`], [`Tree::creation`] and [`Tree::input`].
+//!
+//! To add a language, start with [`steps::Language`].
 
 mod arc_swap;
 mod behind;

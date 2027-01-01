@@ -1,6 +1,6 @@
 //! Where a variable gets its first value.
 
-use zeroday_ast::{CreatedFrom, Creation, File, Kind, NodeId, Project, Takes};
+use zeroday_ast::{CreatedFrom, Creation, File, Kind, NodeId, Project, Span, Takes, TreeBuilder};
 
 /// Runs something with the file, and the last `it` in there.
 fn with<T>(code: &str, run: impl Fn(&File, NodeId) -> T) -> T {
@@ -165,4 +165,51 @@ fn takes_is_part_of_the_answer() {
     });
     assert_eq!(only.takes, Takes::All);
     assert_eq!(only.from.code(), only.value());
+}
+
+/// As the `e` in `var x = () -> { try { .. } catch (Error e) { .. } }`, in a language that has that.
+#[test]
+fn a_name_in_a_closure_is_not_created_outside_of_it() {
+    let text = "val x = || { catch e }";
+    let mut tree = TreeBuilder::default();
+    let span = |code: &str| {
+        let start = text.find(code).unwrap() as u32;
+        let end = start + code.len() as u32;
+        Span { start, end }
+    };
+    let mut name = |code| {
+        let (name, mutable, inner) = (span(code), false, None);
+        let binding = Kind::Binding {
+            name,
+            mutable,
+            inner,
+        };
+        tree.add(binding, name)
+    };
+    let (outside, inside) = (name("x"), name("e"));
+    let children = vec![inside];
+    let catch = Kind::Other {
+        name: "catch",
+        children,
+    };
+    let body = tree.add(catch, span("catch e"));
+    let (params, result) = (Vec::new(), None);
+    let closure = Kind::Closure {
+        params,
+        result,
+        body,
+    };
+    let value = Some(tree.add(closure, span("|| { catch e }")));
+    let (pattern, ty, otherwise) = (outside, None, None);
+    let line = Kind::Let {
+        pattern,
+        ty,
+        value,
+        otherwise,
+    };
+    let items = vec![tree.add(line, span(text))];
+    let file = tree.add(Kind::File { items }, span(text));
+    let tree = tree.finish(file, text.to_owned());
+    assert!(tree.creation(inside).is_none());
+    assert!(tree.creation(outside).is_some());
 }

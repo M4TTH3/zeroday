@@ -42,6 +42,27 @@ use crate::{ExitKind, LeavingMacros, NodeId, Place, Project, Span, VariableId};
 /// The part of a language that knows how its code is turned into core steps.
 ///
 /// Whoever reads a file gives it to the [`Tree`](crate::Tree), so a project can have several.
+///
+/// # What a language has to give
+///
+/// Most of it is in the steps. But rules and the engine also ask the tree about single pieces of
+/// code, so whoever reads a file has to keep to this:
+///
+/// - **Names.** A full name has `::` between its words, also for `java.util.List`.
+/// - **Calls.** All that runs a function is a [`Call`](crate::Kind::Call), a [`MethodCall`](crate::Kind::MethodCall)
+///   or a [`Macro`](crate::Kind::Macro), and so is `new User(name)`. A [`New`](crate::Kind::New) only sets fields.
+/// - **Classes.** One is a [`TypeDef`](crate::Kind::TypeDef) with the fields and an [`Impl`](crate::Kind::Impl)
+///   next to it with the methods.
+/// - **Variables.** `mutable` of a [`Binding`](crate::Kind::Binding) says that it gets another value later.
+///   If nobody has to write that in a language, its reader looks for it. Without it, a check in a
+///   variable does not count, because the answer could be an old one.
+/// - **The value of a new variable.** The step for it is about the `Binding`, and not about all of
+///   `let a = b`.
+/// - **Objects.** If two variables can have the same one, a [`StepKind::Ref`] that is mutable takes
+///   it from one to the other. Numbers and texts that nobody can change need a [`StepKind::Copy`].
+///
+/// A test should call [`Body::mistakes`] for a lot of code, which finds most of what is wrong in the
+/// steps.
 pub trait Language: std::fmt::Debug + Send + Sync {
     /// The steps of a function, a closure or an `async` block, or of a piece of code such as a call
     /// that runs later. `None` if there is no code, as in an interface. `reader` is who asks, see
@@ -51,7 +72,7 @@ pub trait Language: std::fmt::Debug + Send + Sync {
     /// The steps of a condition on its own. It ends with [`ExitKind::End`] and a `true` or a `false`
     /// where the answer is known, and any other way out is one of the function around it. For
     /// somebody who asks an earlier question again, as in `let ok = a && b; if ok { .. }`. `None` if
-    /// nobody can say that.
+    /// nobody can say that. Then a check in a variable mostly does not count.
     fn question(&self, project: &Project, code: Place, reader: Reader) -> Option<Body> {
         let (_, _, _) = (project, code, reader);
         None
@@ -164,7 +185,8 @@ pub enum StepKind {
         to: Var,
         /// What it leads to.
         of: Spot,
-        /// Whether somebody wrote that it can change this, as with `&mut`.
+        /// Whether somebody can change the spot with it, as with `&mut`. In a language like Java,
+        /// that is so for every object.
         is_mutable: bool,
     },
     /// An operator, such as `a + b`.

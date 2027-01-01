@@ -38,7 +38,7 @@ For a kind of Rust code that zeroday does not read well yet:
 2. Turn it into steps in `crates/zeroday-rust/src/steps.rs`, in `steps_of` or `statement`. The top of this file says what is where. Nothing warns you if you forget a kind, and then no code in it has steps.
 3. Write a test with the steps that you expect in `crates/zeroday-rust/tests/steps.rs`.
 
-Another language needs its own crate, like `zeroday-rust`. It fills a `TreeBuilder` with the code of a file, and `TreeBuilder::new` gets what turns that code into steps, which has to implement `Language`. The test `a_language_only_has_to_give_steps` in `crates/zeroday-ast/tests/steps.rs` has a very small one.
+Another language needs its own crate, like `zeroday-rust`. It fills a `TreeBuilder` with the code of a file, and `TreeBuilder::new` gets what turns that code into steps, which has to implement `Language`. The docs of `Language` say what both have to give. The test `a_language_only_has_to_give_steps` in `crates/zeroday-ast/tests/steps.rs` has a very small one, and `crates/zeroday-flow/tests/steps_by_hand.rs` one that data is followed in.
 
 ## Tests
 

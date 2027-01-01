@@ -133,6 +133,33 @@ fn a_name_in_a_deep_pattern_has_only_a_few_parts() {
     }
 }
 
+/// A language that has this wrong would lose what somebody writes to another name of the same value.
+#[test]
+fn the_step_for_a_new_name_has_to_be_about_it() {
+    let project = project("fn f(b: B) { let a = b; }");
+    let (file, one) = project.files().next().unwrap();
+    let find = |is_it: fn(&Kind) -> bool| {
+        let mut all = one.tree.nodes();
+        all.find(|&node| is_it(one.tree.kind(node))).unwrap()
+    };
+    let node = find(|kind| matches!(kind, Kind::Function { .. }));
+    let line = find(|kind| matches!(kind, Kind::Let { .. }));
+    let language = one.tree.language().unwrap();
+    let body = language.body(&project, Place { file, node }, Reader::Data);
+    let mut body = body.unwrap();
+    let names = body.names.clone();
+    let steps = body.blocks.iter_mut().flat_map(|block| &mut block.steps);
+    for step in steps {
+        if let StepKind::Copy { to, .. } = step.kind
+            && names[to.index()].is_some()
+        {
+            step.node = line;
+        }
+    }
+    let expected = "the step for the new variable in line 1 is not about its name";
+    assert!(body.mistakes(one).contains(&expected.to_owned()));
+}
+
 /// Each of these takes less than 0.1 seconds, and took many seconds when each name or value went
 /// through all that came before it.
 #[test]

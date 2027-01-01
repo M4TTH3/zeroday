@@ -1,15 +1,17 @@
 //! A route through code that is no Rust at all. The language here is made up, and only this test
-//! knows it. So the engine needs nothing but a tree with names, and core steps.
+//! knows it. It has calls, names, a loop and a check, and nothing else. `classes.rs` has one with
+//! objects.
+
+mod support;
 
 use std::collections::HashSet;
 use std::iter::Peekable;
-use std::sync::Arc;
 
+use support::by_hand::lines_of_routes;
 use zeroday_ast::steps::{
     Body, BodyBuilder, Callee, Const, EndKind, Is, Language, Reader, Spot, StepKind, Test, Var,
 };
-use zeroday_ast::{ExitKind, Kind, Libraries, NodeId, Place, Project, Span, Tree, TreeBuilder};
-use zeroday_flow::{Options, Taint, call, find_routes};
+use zeroday_ast::{ExitKind, Kind, NodeId, Place, Project, Span, Tree, TreeBuilder};
 
 /// A function is a line such as `save(text)`, and the lines of its code start with two spaces. Each
 /// one is a call. `name = f(x)` gives the result a name, `stop unless f(x)` leaves the function,
@@ -243,7 +245,12 @@ impl Language for Small {
             out.done_by(code, StepKind::Call { to, callee, args });
             out.has_value(code, result);
             match tree.kind(line) {
-                Kind::Let { pattern: name, .. } | Kind::Assign { target: name, .. } => {
+                Kind::Let { pattern: name, .. } => {
+                    let (to, from) = (named(&mut out, *name)?, Spot::from(result));
+                    out.done_by(*name, StepKind::Copy { to, from });
+                    out.done(line);
+                }
+                Kind::Assign { target: name, .. } => {
                     let (to, from) = (named(&mut out, *name)?, Spot::from(result));
                     out.done_by(line, StepKind::Copy { to, from });
                 }
@@ -271,31 +278,7 @@ impl Language for Small {
 
 /// Each route from `web::ask` into the text of an SQL command, as the lines it goes through.
 fn routes(code: &str) -> Vec<Vec<usize>> {
-    let files = vec![("main.small".to_owned(), SmallReader::read(code))];
-    // Nothing about Rust or one of its libraries.
-    let libraries = Arc::new(Libraries::new([]));
-    let project = Project::new(files, Vec::new(), libraries);
-    for (file, one) in project.files() {
-        for node in one.tree.nodes() {
-            if let Kind::Function { .. } = one.tree.kind(node) {
-                let body = Small.body(&project, Place { file, node }, Reader::Data);
-                assert_eq!(body.unwrap().mistakes(one), [""; 0], "{code}");
-            }
-        }
-    }
-    let rule = Taint::new()
-        .source(call("web::ask"))
-        .sink(call("database::run").arg(0))
-        .trusted_check(call("text::is_plain").arg(0));
-    let outcome = find_routes(&project, &rule, Options::default());
-    let line = |place: Place| {
-        let tree = &project.file(place.file).tree;
-        tree.line(tree.node(place.node).span.start)
-    };
-    let routes = outcome.routes.iter();
-    let lines =
-        |route: &zeroday_flow::Route| route.stops.iter().map(|stop| line(stop.place)).collect();
-    routes.map(lines).collect()
+    lines_of_routes(SmallReader::read(code))
 }
 
 #[test]

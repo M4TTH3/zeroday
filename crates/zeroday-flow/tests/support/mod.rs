@@ -1,6 +1,9 @@
 //! What the tests share. Not every file uses all of it.
 #![allow(dead_code)]
 
+pub mod by_hand;
+pub mod classes;
+
 use std::sync::Arc;
 use std::time::Duration;
 

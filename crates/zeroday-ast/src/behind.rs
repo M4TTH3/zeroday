@@ -1,4 +1,6 @@
 //! The value that some code takes its own from, such as the `x` of `&x` and `x.await`.
+//!
+//! In another language, fewer of these are there. Java only has signs, casts, fields and items.
 
 use crate::{Kind, NodeId, Span, Tree};
 

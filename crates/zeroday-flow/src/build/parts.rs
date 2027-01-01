@@ -203,8 +203,12 @@ impl Builder<'_> {
                 let fields = parts.iter().zip(values);
                 let fields = fields.map(|(&(part, _), value)| (at(part), value));
                 let base = base.map(|base| (Path::WHOLE, reading.value(base)));
-                let all = fields.chain(base).collect();
-                self.make(node, all)
+                let all: Vec<_> = fields.chain(base).collect();
+                match all.is_empty() {
+                    // Somebody can set its fields later, as the constructor of a class does.
+                    true => self.new_struct(node, all),
+                    false => self.make(node, all),
+                }
             }
         }
     }
@@ -212,9 +216,14 @@ impl Builder<'_> {
     /// Makes a struct or a tuple from its parts.
     fn make(&mut self, node: NodeId, parts: Vec<(Path, Value)>) -> Value {
         let is_fixed = |(_, part): &(Path, Value)| matches!(part, Value::Fixed(_));
-        if parts.iter().all(is_fixed) {
-            return FIXED;
+        match parts.iter().all(is_fixed) {
+            true => FIXED,
+            false => self.new_struct(node, parts),
         }
+    }
+
+    /// The same, but it also gets a variable if nobody else can know what is in there.
+    fn new_struct(&mut self, node: NodeId, parts: Vec<(Path, Value)>) -> Value {
         let var = self.new_value();
         for &(at, value) in &parts {
             self.point(var, at, value);

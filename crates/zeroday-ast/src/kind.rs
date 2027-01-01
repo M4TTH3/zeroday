@@ -243,8 +243,8 @@ pub enum Kind {
     },
 
     // Patterns
-    /// Creates a variable. `mutable` is set for `mut name`, and `inner` for
-    /// `name @ pattern`.
+    /// Creates a variable. `mutable` is set if it can get another value later, as for `mut name`,
+    /// and `inner` for `name @ pattern`.
     Binding {
         name: Span,
         mutable: bool,
