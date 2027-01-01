@@ -1,0 +1,946 @@
+//! Rust code as core steps.
+
+use std::path::Path;
+
+use zeroday_ast::{Order, Place, Project};
+
+fn project(code: &str) -> Project {
+    let tree = zeroday_rust::read(code.to_owned());
+    Project::new(
+        vec![("src/lib.rs".to_owned(), tree)],
+        Vec::new(),
+        zeroday_libraries::known(),
+    )
+}
+
+/// Every function of a project, with the steps of each.
+fn check_all(path: &str, project: &Project, found: &mut Vec<String>) {
+    for (file, one) in project.files() {
+        let tree = &one.tree;
+        for node in tree.nodes().filter(|&node| Order::is_root(tree.kind(node))) {
+            let place = Place { file, node };
+            let line = tree.line(tree.node(node).span.start);
+            let Some(body) = tree
+                .language()
+                .and_then(|language| language.body(project, place))
+            else {
+                continue;
+            };
+            for mistake in body.mistakes(one) {
+                found.push(format!("{path}:{line} {mistake}"));
+            }
+        }
+    }
+}
+
+fn files(folder: &Path, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, found);
+        } else if path.extension().is_some_and(|end| end == "rs") {
+            let code = std::fs::read_to_string(&path).unwrap();
+            found.push((path.display().to_string(), code));
+        }
+    }
+}
+
+#[test]
+fn all_code_of_zeroday_can_be_cut_into_steps() {
+    let mut all = Vec::new();
+    files(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut all);
+    let mut found = Vec::new();
+    for (path, code) in all {
+        check_all(&path, &project(&code), &mut found);
+    }
+    assert!(
+        found.is_empty(),
+        "{}\n{}",
+        found.len(),
+        found[..found.len().min(40)].join("\n")
+    );
+}
+
+/// The threads of a scan have 32 MB, and the ones of a test only 2 MB.
+#[test]
+fn long_and_deep_code_has_steps() {
+    let long = 5_000;
+    let codes = [
+        format!("fn f() {{ a{} }}", " + a".repeat(long)),
+        format!("fn f() {{ a{}; }}", " && a".repeat(long)),
+        format!("fn f() {{ a{} }}", ".b(c)?".repeat(long)),
+        format!("fn f() {{ if a {{}}{} }}", " else if a {}".repeat(long)),
+        format!("fn f() {{ {} }}", "if a { b(); }".repeat(long)),
+        format!("fn f() {{ {} }}", "#[cfg(a)] b();".repeat(long)),
+        format!(
+            "fn f() {{ {} }}",
+            "for a in b { if c { break; } }".repeat(long)
+        ),
+        format!("fn f() {{ {}a{} }}", "(".repeat(long), ")".repeat(long)),
+        format!("fn f() {{ {}a{} }}", "{ ".repeat(long), " }".repeat(long)),
+        format!(
+            "fn f() {{ {}a{} }}",
+            "loop { ".repeat(long),
+            " }".repeat(long)
+        ),
+    ];
+    for code in codes {
+        let project = project(&code);
+        let mut found = Vec::new();
+        check_all("", &project, &mut found);
+        assert_eq!(found, [""; 0]);
+    }
+}
+
+/// The steps of each function and closure, without the lines that only say that some code is done.
+fn steps(code: &str) -> String {
+    let project = project(code);
+    let (file, one) = project.files().next().unwrap();
+    let roots = one
+        .tree
+        .nodes()
+        .filter(|&node| Order::is_root(one.tree.kind(node)));
+    let bodies = roots.map(|node| {
+        let language = one.tree.language().unwrap();
+        let body = language.body(&project, Place { file, node }).unwrap();
+        assert_eq!(body.mistakes(one), [""; 0], "{code}");
+        let text = body.text(one);
+        let lines = text.lines().filter_map(|line| {
+            let (start, what) = line.split_at(5);
+            match (start.trim(), what.starts_with("done ")) {
+                ("", true) => None,
+                (start, true) => Some(start),
+                _ => Some(line.trim_end()),
+            }
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    });
+    bodies.collect::<Vec<_>>().join("\n\n")
+}
+
+#[track_caller]
+fn check(code: &str, expected: &str) {
+    let steps = steps(code);
+    assert_eq!(steps, expected.trim(), "{code}\n\n{steps}");
+}
+
+#[test]
+fn a_question_mark_ends_the_function_if_there_is_an_error() {
+    check(
+        r#"fn load(id: u32) -> Result<User, Error> {
+    let row = find(id)?;
+    Ok(User::from(row))
+}"#,
+        r#"
+b0:  id = input 0
+     _1 = copy id
+     _2 = call find(_1)
+     branch _2 is ok: b2, else b1
+b1:  _3 = copy _2.error
+     _4 = call into(_3)
+     _5 = make {error: _4}
+     end error _5
+b2:  mark find(id)? went well
+     _6 = copy _2.ok
+     row = copy _6
+     _8 = copy row
+     _9 = call User::from(_8)
+     _10 = make {ok: _9}
+     mark last value Ok(User::from(row))
+     end _10
+"#,
+    );
+}
+
+#[test]
+fn an_if_has_two_ways_that_meet() {
+    check(
+        r#"fn f(a: u8) -> u8 {
+    if a > 1 { one(a) } else { 2 }
+}"#,
+        r#"
+b0:  a = input 0
+     _1 = copy a
+     _2 = const 1
+     _3 = op _1 > _2
+     branch _3 is true: b1, else b2
+b1:  mark a > 1 is true
+     _4 = copy a
+     _5 = call one(_4)
+     mark last value one(a)
+     _7 = copy _5
+     goto b4
+b2:  mark a > 1 is false
+     goto b3
+b3:  _6 = const 2
+     mark last value 2
+     _7 = copy _6
+     goto b4
+b4:
+     end _7
+"#,
+    );
+}
+
+#[test]
+fn each_part_of_a_condition_is_a_question() {
+    check(
+        r#"fn f(a: bool, b: bool) {
+    if a && !b { run(); }
+}"#,
+        r#"
+b0:  a = input 0
+     b = input 1
+     _2 = copy a
+     branch _2 is true: b1, else b2
+b1:  mark a is true
+     _3 = copy b
+     branch _3 is true: b3, else b4
+b2:  mark a is false
+     goto b7
+b3:  mark b is true
+     goto b6
+b4:  mark b is false
+     goto b5
+b5:  mark !b is true
+     mark a && !b is true
+     _4 = call run()
+     goto b8
+b6:  mark !b is false
+     goto b7
+b7:  mark a && !b is false
+     goto b8
+b8:
+     mark last value if a && !b { run(); }
+     end
+"#,
+    );
+    check(
+        r#"fn f(a: bool, b: bool) -> bool {
+    let c = a || b;
+    !c
+}"#,
+        r#"
+b0:  a = input 0
+     b = input 1
+     _2 = copy a
+     branch _2 is true: b1, else b2
+b1:  mark a is true
+     goto b6
+b2:  mark a is false
+     goto b3
+b3:  _3 = copy b
+     branch _3 is true: b4, else b5
+b4:  mark b is true
+     goto b6
+b5:  mark b is false
+     goto b7
+b6:  mark a || b is true
+     _4 = const true
+     goto b8
+b7:  mark a || b is false
+     _4 = const false
+     goto b8
+b8:
+     c = copy _4
+     _6 = copy c
+     branch _6 is true: b9, else b10
+b9:  mark c is true
+     goto b12
+b10: mark c is false
+     goto b11
+b11: mark !c is true
+     goto b13
+b12: mark !c is false
+     goto b13
+b13: _7 = op ! _6
+     mark last value !c
+     end _7
+"#,
+    );
+}
+
+#[test]
+fn an_arm_is_tried_if_the_one_before_it_does_not_fit() {
+    check(
+        r#"fn f(shape: Shape) -> u8 {
+    match shape {
+        Shape::Circle(size, ..) if size > 1 => size,
+        Shape::Box { width, .. } | Shape::Line { width } => width,
+        _ => 0,
+    }
+}"#,
+        r#"
+b0:  shape = input 0
+     _1 = ref shape
+     branch _1 is like Shape::Circle(size, ..): b1, else b2
+b1:
+     size = copy _1.Shape::Circle.0
+     mark Shape::Circle(size, ..) is true
+     _3 = copy size
+     _4 = const 1
+     _5 = op _3 > _4
+     branch _5 is true: b3, else b4
+b2:  mark Shape::Circle(size, ..) is false
+     goto b5
+b3:  mark size > 1 is true
+     _6 = copy size
+     mark last value size
+     _10 = copy _6
+     goto b13
+b4:  mark size > 1 is false
+     goto b5
+b5:  branch _1 is like Shape::Box { width, .. } | Sha..: b6, else b10
+b6:
+     branch b7 or b8
+b7:  width = copy _1.Shape::Box.width
+     goto b9
+b8:  width = copy _1.Shape::Line.width
+     goto b9
+b9:  mark Shape::Box { width, .. } | Sha.. is true
+     _8 = copy width
+     mark last value width
+     _10 = copy _8
+     goto b13
+b10: mark Shape::Box { width, .. } | Sha.. is false
+     goto b11
+b11:
+     _9 = const 0
+     mark last value 0
+     _10 = copy _9
+     goto b13
+b12: end never
+b13:
+     end _10
+"#,
+    );
+}
+
+#[test]
+fn a_loop_goes_back_until_something_leaves_it() {
+    check(
+        r#"fn f(all: Vec<u8>) {
+    for one in all {
+        if one == 0 { continue; }
+        run(one);
+    }
+}"#,
+        r#"
+b0:  all = input 0
+     _1 = copy all
+     goto b1
+b1:  _2 = call next(_1)
+     branch _2 is ok: b2, else b7
+b2:
+     one = copy _2.ok
+     _4 = copy one
+     _5 = const 0
+     _6 = op _4 == _5
+     branch _6 is true: b3, else b4
+b3:  mark one == 0 is true
+     goto b1
+b4:  mark one == 0 is false
+     goto b6
+b5:
+     goto b6
+b6:
+     _7 = copy one
+     _8 = call run(_7)
+     goto b1
+b7:
+     mark last value for one in all { if one == 0 {..
+     end
+"#,
+    );
+    check(
+        r#"fn f() -> u8 {
+    'outer: loop {
+        while ask() { break 'outer 1; }
+    }
+}"#,
+        r#"
+b0:  goto b1
+b1:  _0 = call ask()
+     branch _0 is true: b2, else b3
+b2:  mark ask() is true
+     _1 = const 1
+     _2 = copy _1
+     goto b6
+b3:  mark ask() is false
+     goto b5
+b4:
+     goto b1
+b5:
+     goto b1
+b6:
+     mark last value 'outer: loop { while ask() { b..
+     end _2
+"#,
+    );
+    check(
+        r#"fn f(a: u8) -> u8 {
+    'done: {
+        if a == 1 { break 'done 2; }
+        3
+    }
+}"#,
+        r#"
+b0:  a = input 0
+     _2 = copy a
+     _3 = const 1
+     _4 = op _2 == _3
+     branch _4 is true: b1, else b2
+b1:  mark a == 1 is true
+     _5 = const 2
+     _1 = copy _5
+     goto b5
+b2:  mark a == 1 is false
+     goto b4
+b3:
+     goto b4
+b4:
+     _7 = const 3
+     _1 = copy _7
+     goto b5
+b5:
+     mark last value 'done: { if a == 1 { break 'do..
+     end _1
+"#,
+    );
+}
+
+#[test]
+fn a_write_goes_to_the_place_that_the_code_names() {
+    check(
+        r#"fn f(mut user: User, name: String) {
+    user.name = name;
+    user.names[0] += 1;
+    let all = &mut user.names;
+    *all = more();
+    (user.a, _) = two();
+}"#,
+        r#"
+b0:  user = input 0
+     name = input 1
+     _2 = copy name
+     _3 = ref user
+     _4 = ref _3.name
+     replace _4 = _2
+     _5 = const 1
+     _6 = ref user
+     _7 = ref _6.names
+     _8 = const 0
+     _9 = ref _7[_8]
+     add _9 += _5
+     _10 = ref user
+     _11 = ref _10.names
+     _12 = ref mut _11
+     all = copy _12
+     _14 = call more()
+     _15 = ref all
+     _16 = ref _15
+     replace _16 = _14
+     _17 = call two()
+     _18 = ref user
+     _19 = ref _18.a
+     _20 = copy _17.0
+     replace _19 = _20
+     mark last value { user.name = name; user.names..
+     end
+"#,
+    );
+}
+
+#[test]
+fn a_pattern_takes_a_value_apart() {
+    check(
+        r#"fn f((a, .., z): (A, B, C), old: Old) {
+    let Old { ref mut name, age: Some(age) } = old else { return };
+    let [first, _] = name;
+    let (c, d) = (first, age);
+}"#,
+        r#"
+b0:  _0 = input 0
+     a = copy _0.0
+     z = copy _0.last-0
+     old = input 1
+     _4 = ref old
+     branch _4 is like Old { ref mut name, age: Some(..: b1, else b2
+b1:  mark let Old { ref mut name, age: S.. is true
+     name = ref mut _4.Old.name
+     age = copy _4.Old.age.ok
+     _7 = ref name
+     first = copy _7[?]
+     _9 = copy first
+     _10 = copy age
+     _11 = make (_9, _10)
+     c = copy _9
+     d = copy _10
+     mark last value { let Old { ref mut name, age:..
+     end
+b2:  mark let Old { ref mut name, age: S.. is false
+     end return
+b3:
+     end never
+"#,
+    );
+}
+
+#[test]
+fn a_new_value_knows_its_parts() {
+    check(
+        r#"fn f(name: String, old: User) -> User {
+    let all = ([1, 2], name, 1..3);
+    User { name: all.1, age: -all.0[1] as u8, ..old }
+}"#,
+        r#"
+b0:  name = input 0
+     old = input 1
+     _2 = const 1
+     _3 = const 2
+     _4 = make [_2, _3]
+     _5 = copy name
+     _6 = const 1
+     _7 = const 3
+     _8 = make range [_6, _7]
+     _9 = make (_4, _5, _8)
+     all = copy _9
+     _11 = ref all
+     _12 = copy _11.1
+     _13 = ref all
+     _14 = ref _13.0
+     _15 = const 1
+     _16 = copy _14[_15]
+     _17 = op - _16
+     _18 = op as _17
+     _19 = copy old
+     _20 = make User {name: _12, age: _18, .._19}
+     mark last value User { name: all.1, age: -all...
+     end _20
+"#,
+    );
+}
+
+#[test]
+fn a_closure_is_a_body_of_its_own() {
+    check(
+        r#"fn f(name: String) {
+    let add = |more: u8| run(&name, more);
+    add(1);
+}"#,
+        r#"
+b0:  name = input 0
+     _1 = function [name]
+     add = copy _1
+     _3 = const 1
+     _4 = call add(_3)
+     mark last value { let add = |more: u8| run(&na..
+     end
+
+b0:  more = input 0
+     _2 = ref name
+     _3 = ref _2
+     _4 = copy more
+     _5 = call run(_3, _4)
+     mark last value run(&name, more)
+     end _5
+"#,
+    );
+}
+
+#[test]
+fn an_async_block_is_a_body_of_its_own() {
+    check(
+        r#"async fn f(one: Job) {
+    let later = async { one.await };
+    later.await;
+}"#,
+        r#"
+b0:  one = input 0
+     _1 = function [one]
+     later = copy _1
+     _3 = copy later
+     _4 = call await(_3)
+     mark last value { let later = async { one.awai..
+     end
+
+b0:  _1 = copy one
+     _2 = call await(_1)
+     mark last value one.await
+     end _2
+"#,
+    );
+}
+
+/// A name has a value even if no `#[cfg]` fits, because the code after it reads the name.
+#[test]
+fn only_one_of_two_builds_runs_a_line() {
+    check(
+        r#"fn f(a: u8) {
+    #[cfg(unix)]
+    let b = a;
+    #[cfg(not(unix))]
+    let b = 2;
+    run(b);
+}"#,
+        r#"
+b0:  a = input 0
+     b = const ()
+     _2 = const ()
+     _3 = const ()
+     branch b1 or b2
+b1:  _4 = copy a
+     b = copy _4
+     goto b3
+b2:  _5 = const 2
+     b = copy _5
+     goto b3
+b3:  _6 = copy b
+     _7 = call run(_6)
+     mark last value { #[cfg(unix)] let b = a; #[cf..
+     end
+"#,
+    );
+}
+
+/// Only some builds have the first input, so the second one can be the first.
+#[test]
+fn an_input_that_some_builds_do_not_have_moves_the_others() {
+    check(
+        r#"fn f(#[cfg(unix)] a: u8, b: u8) {
+    #[cfg(test)]
+    run(b);
+}"#,
+        r#"
+b0:  a = const ()
+     branch b1 or b2
+b1:  a = input 0
+     goto b2
+b2:  b = input 0 or 1
+     branch b3 or b4
+b3:  _2 = copy b
+     _3 = call run(_2)
+     goto b5
+b4:  _3 = const ()
+     goto b5
+b5:
+     mark last value { #[cfg(test)] run(b); }
+     end
+"#,
+    );
+}
+
+#[test]
+fn one_branch_of_a_select_runs() {
+    check(
+        r#"async fn f() {
+    select! {
+        one = first() => run(one),
+        _ = second() => return,
+    }
+}"#,
+        r#"
+b0:  goto b1
+b1:  branch b2 or b8
+b2:  _0 = call first()
+     branch _0 is like one: b3, else b4
+b3:
+     one = copy _0
+     mark one = first() is true
+     mark one = first() is true
+     branch b1 or b6
+b4:  mark one = first() is false
+     goto b5
+b5:  mark one = first() is false
+     goto b7
+b6:  _2 = copy one
+     _3 = call run(_2)
+     mark last value run(one)
+     _5 = copy _3
+     goto b15
+b7:  goto b1
+b8:  _4 = call second()
+     branch _4 is like _: b9, else b10
+b9:
+     mark _ = second() is true
+     mark _ = second() is true
+     branch b1 or b12
+b10: mark _ = second() is false
+     goto b11
+b11: mark _ = second() is false
+     goto b14
+b12:
+     end return
+b13:
+     _5 = const ()
+     goto b15
+b14: goto b1
+b15:
+     end _5
+"#,
+    );
+}
+
+#[test]
+fn a_check_ends_the_function_if_it_fails() {
+    check(
+        r#"fn f(a: u8) -> Result<()> {
+    ensure!(a > 1, "{a} is small");
+    if a > 9 { bail!("large"); }
+    assert!(a != 2);
+    panic!()
+}"#,
+        r#"
+b0:  a = input 0
+     _1 = copy a
+     _2 = const 1
+     _3 = op _1 > _2
+     branch _3 is true: b1, else b2
+b1:  mark a > 1 is true
+     _7 = copy a
+     _8 = const 9
+     _9 = op _7 > _8
+     branch _9 is true: b4, else b5
+b2:  mark a > 1 is false
+     goto b3
+b3:  _4 = const "{a} is small"
+     _5 = ref a
+     _6 = make {error: _4, error: _5}
+     end error _6
+b4:  mark a > 9 is true
+     _10 = const "large"
+     _11 = call bail!(_10)
+     _12 = make {error: _11}
+     end error _12
+b5:  mark a > 9 is false
+     goto b7
+b6:
+     goto b7
+b7:
+     _13 = copy a
+     _14 = const 2
+     _15 = op _13 != _14
+     branch _15 is true: b8, else b9
+b8:  mark a != 2 is true
+     _16 = call panic!()
+     end crash
+b9:  mark a != 2 is false
+     goto b10
+b10:
+     end crash
+b11:
+     end _16
+"#,
+    );
+}
+
+#[test]
+fn a_question_in_a_macro_is_like_any_other() {
+    check(
+        r#"fn f(a: Option<u8>) {
+    if matches!(a, Some(b) if b > 1) { run(); }
+}"#,
+        r#"
+b0:  a = input 0
+     _1 = ref a
+     branch _1 is like Some(b): b1, else b2
+b1:
+     b = copy _1.ok
+     mark Some(b) is true
+     _3 = copy b
+     _4 = const 1
+     _5 = op _3 > _4
+     branch _5 is true: b3, else b4
+b2:  mark Some(b) is false
+     goto b5
+b3:  mark b > 1 is true
+     mark a, Some(b) if b > 1 is true
+     mark matches!(a, Some(b) if b > 1) is true
+     _6 = call run()
+     goto b7
+b4:  mark b > 1 is false
+     goto b5
+b5:  mark a, Some(b) if b > 1 is false
+     goto b6
+b6:  mark matches!(a, Some(b) if b > 1) is false
+     goto b7
+b7:
+     mark last value if matches!(a, Some(b) if b > ..
+     end
+"#,
+    );
+}
+
+/// The two readers from before core steps did not agree on these three macros. The blocks with an
+/// `only` are what one of them did, until we decide who is right.
+#[test]
+fn the_old_readers_did_not_agree_on_these() {
+    check(
+        r#"fn f(a: u8) -> Poll<u8> {
+    debug!("{a}");
+    assert_eq!(a, 1);
+    Poll::Ready(ready!(ask(a)))
+}"#,
+        r#"
+b0:  a = input 0
+     branch b1 or b2
+b1:  _1 = const "{a}"
+     _2 = ref a
+     goto b3
+b2:  only MaybeSkipped
+     _1 = const ()
+     _2 = const ()
+     goto b3
+b3:  _3 = call debug!(_1, _2)
+     _4 = ref a
+     _5 = const 1
+     _6 = op _4 == _5
+     branch _6 is true: b4, else b5
+b4:  mark assert_eq!(a, 1) is true
+     _7 = copy a
+     _8 = call ask(_7)
+     branch b6 or b7
+b5:  only AssertEqual
+     mark assert_eq!(a, 1) is false
+     end crash
+b6:  only Ready
+     end return
+b7:  _9 = call ready!(_8)
+     _10 = call Poll::Ready(_9)
+     mark last value Poll::Ready(ready!(ask(a)))
+     end _10
+"#,
+    );
+}
+
+#[test]
+fn your_own_macro_can_leave_too() {
+    check(
+        r#"macro_rules! stop { ($x:expr) => { if $x { return; } else { break; } } }
+fn f(a: bool) {
+    loop { stop!(a); }
+}"#,
+        r#"
+b0:  a = input 0
+     goto b1
+b1:  branch b2 or b3
+b2:  _1 = ref a
+     goto b4
+b3:  only MaybeSkipped
+     _1 = const ()
+     goto b4
+b4:  _2 = call stop!(_1)
+     branch b5 or b7
+b5:  end return
+b6:
+     goto b1
+b7:
+     mark last value loop { stop!(a); }
+     end
+"#,
+    );
+}
+
+/// Nobody gets to the second block. A rule can still ask about the code in it.
+#[test]
+fn code_after_a_return_has_steps_but_nobody_gets_there() {
+    check(
+        r#"fn f() {
+    return run();
+    other();
+}"#,
+        r#"
+b0:  _0 = call run()
+     end return _0
+b1:  _1 = call other()
+     end
+"#,
+    );
+}
+
+/// Nobody knows if `quote!` runs what is in it. This is real code from a macro.
+#[test]
+fn a_name_from_a_macro_that_may_not_run_has_a_value() {
+    let steps = steps(
+        "fn f(a: u8) { quote!(let #b = #a; let #b = match #b { Ok(c) => c };); quote!(#b); }",
+    );
+    assert!(
+        steps.starts_with("b0:  a = input 0\n     b = const ()\n"),
+        "{steps}"
+    );
+}
+
+#[test]
+fn a_continue_can_leave_a_loop_inside() {
+    check(
+        r#"fn f(all: Vec<Vec<u8>>) {
+    'out: for some in all {
+        for one in some {
+            if one == 1 { continue 'out; }
+        }
+    }
+}"#,
+        r#"
+b0:  all = input 0
+     _1 = copy all
+     goto b1
+b1:  _2 = call next(_1)
+     branch _2 is ok: b2, else b10
+b2:
+     some = copy _2.ok
+     _4 = copy some
+     goto b3
+b3:  _5 = call next(_4)
+     branch _5 is ok: b4, else b9
+b4:
+     one = copy _5.ok
+     _7 = copy one
+     _8 = const 1
+     _9 = op _7 == _8
+     branch _9 is true: b5, else b6
+b5:  mark one == 1 is true
+     goto b1
+b6:  mark one == 1 is false
+     goto b8
+b7:
+     goto b8
+b8:
+     goto b3
+b9:
+     goto b1
+b10:
+     mark last value 'out: for some in all { for on..
+     end
+"#,
+    );
+}
+
+#[test]
+fn simple_code_is_one_step_after_another() {
+    check(
+        r#"fn f(a: u8) {
+    let b;
+    b = a;
+    unsafe { run(b) };
+    yield b;
+}"#,
+        r#"
+b0:  a = input 0
+     b = const ()
+     _2 = copy a
+     b = copy _2
+     _3 = copy b
+     _4 = call run(_3)
+     _5 = copy b
+     _6 = call yield(_5)
+     mark last value { let b; b = a; unsafe { run(b..
+     end
+"#,
+    );
+    check(
+        r#"fn g();"#,
+        r#"
+b0:  end
+"#,
+    );
+}

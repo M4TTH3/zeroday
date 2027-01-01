@@ -7,6 +7,7 @@ mod macros;
 mod parser;
 mod plain;
 mod select;
+mod steps;
 mod symbols;
 mod translate;
 

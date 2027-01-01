@@ -43,6 +43,7 @@ mod name;
 mod names;
 mod needs;
 mod order;
+mod order_of_steps;
 mod order_text;
 mod orders;
 mod passed;
@@ -56,6 +57,7 @@ mod std_io;
 mod std_methods;
 mod std_names;
 mod std_types;
+pub mod steps;
 mod together;
 mod tree;
 mod ty;
@@ -84,6 +86,7 @@ pub use inner::{Inner, name_in_text, types_in_text};
 pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};
 pub use last_changes::LastChanges;
+pub use leaving::{Leaving, LeavingMacros};
 pub use libraries::{
     Adds, Concept, Described, Effect, Entry, Facts, Libraries, Library, READ_FILE, RUN_PROGRAM,
     RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, also_after_a_dot, does, does_not, empties, in_map, is,
@@ -103,7 +106,7 @@ pub use project::{File, FileId, Place, Project};
 pub use same::{Gives, gives, is_of_other_enum};
 pub use std_methods::{can_change_by_name, has_method, is_common, only_looks_at, takes_a_number};
 pub use std_types::only_says_that_it_stopped;
-pub(crate) use together::together;
+pub use together::together;
 pub use tree::{Marks, Node, NodeId, Span, Tree, TreeBuilder, Unread, Why};
 pub use ty::{FUTURE, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR};
 pub use value_ends::{ValueEndKind, ValueEnds, value_ends};

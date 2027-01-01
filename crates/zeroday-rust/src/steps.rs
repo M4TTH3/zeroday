@@ -1,0 +1,577 @@
+//! Turns Rust code into the core steps of `zeroday-ast`.
+//!
+//! The parts of some code come in the order they run, and after them the step for the code itself.
+
+mod choices;
+mod conditional;
+mod jumps;
+mod macros;
+mod patterns;
+
+use std::collections::HashSet;
+
+use zeroday_ast::steps::{
+    Body, BodyBuilder, BuiltIn, Callee, Const, EndKind, Language, MacroRule, Mark, Part, Shape,
+    Sign, Spot, StepKind, Var,
+};
+use zeroday_ast::{
+    ExitKind, File, Kind, LeavingMacros, Literal, NodeId, Place, Project, Span, Tree, VariableId,
+};
+
+use jumps::Frame;
+
+/// Knows how Rust code is turned into core steps.
+#[derive(Debug)]
+pub(crate) struct Rust;
+
+impl Language for Rust {
+    fn body(&self, project: &Project, root: Place) -> Option<Body> {
+        let mut cutter = Cutter::new(project, project.leaving_macros(), root);
+        let tree = cutter.tree;
+        let (params, code) = match tree.kind(root.node) {
+            Kind::Function { params, body, .. } => (&params[..], *body),
+            Kind::Closure { params, body, .. } => (&params[..], Some(*body)),
+            Kind::Async { body } => (&[][..], Some(*body)),
+            Kind::Global { value, .. } => (&[][..], Some((*value)?)),
+            _ => return None,
+        };
+        cutter.inputs(params);
+        let last = code.map(|code| cutter.last_values(code));
+        cutter.last.extend(last.into_iter().flatten());
+        let value = code.and_then(|code| cutter.value(code));
+        let kind = EndKind::Leave { how: None, value };
+        cutter.out.end(code.unwrap_or(root.node), kind);
+        Some(cutter.out.finish())
+    }
+
+    fn rule(&self, project: &Project, macros: &LeavingMacros, rule: &MacroRule) -> Body {
+        let mut cutter = Cutter::new(project, macros, rule.of);
+        cutter.optional = rule.optional;
+        for &code in rule.code {
+            cutter.value(code);
+        }
+        let kind = EndKind::Leave {
+            how: None,
+            value: None,
+        };
+        cutter.out.end(rule.of.node, kind);
+        cutter.out.finish()
+    }
+}
+
+/// Cuts a function into steps.
+struct Cutter<'a> {
+    project: &'a Project,
+    macros: &'a LeavingMacros,
+    file: &'a File,
+    tree: &'a Tree,
+    root: Place,
+    out: BodyBuilder,
+    /// What a `break` can leave, from the outside in.
+    frames: Vec<Frame<'a>>,
+    /// The code that gives the result.
+    last: HashSet<NodeId>,
+    /// The same for a `return` with several branches, as in `return match x { .. }`.
+    returned: HashSet<NodeId>,
+    /// See [`MacroRule::optional`].
+    optional: &'a [Span],
+}
+
+impl<'a> Cutter<'a> {
+    fn new(project: &'a Project, macros: &'a LeavingMacros, root: Place) -> Self {
+        let file = project.file(root.file);
+        Cutter {
+            project,
+            macros,
+            file,
+            tree: &file.tree,
+            root,
+            out: BodyBuilder::new(root.node),
+            frames: Vec::new(),
+            last: HashSet::new(),
+            returned: HashSet::new(),
+            optional: &[],
+        }
+    }
+
+    // Helpers
+
+    fn text(&self, span: Span) -> &'a str {
+        self.tree.text(span)
+    }
+
+    fn text_of(&self, node: NodeId) -> &'a str {
+        self.text(self.tree.node(node).span)
+    }
+
+    fn at(&self, node: NodeId) -> Place {
+        Place { node, ..self.root }
+    }
+
+    fn last_values(&self, node: NodeId) -> Vec<NodeId> {
+        self.project.last_values(self.at(node))
+    }
+
+    /// A variable of the code. With `let a = 1; #[cfg(unix)] let a = 2;`, both are the same one.
+    fn named(&mut self, variable: VariableId) -> Var {
+        let versions = self.file.names.each_version(variable);
+        self.out.named(versions.last().unwrap_or(variable))
+    }
+
+    fn variable(&mut self, node: NodeId) -> Option<Var> {
+        let variable = self.file.names.variable(node)?;
+        Some(self.named(variable))
+    }
+
+    /// Adds the step for some code, which sets a new variable.
+    fn gives(&mut self, node: NodeId, kind: impl FnOnce(Var) -> StepKind) -> Var {
+        let to = self.out.var();
+        self.out.written(node, kind(to));
+        to
+    }
+
+    /// The same for a step that nobody wrote.
+    fn made(&mut self, node: NodeId, kind: impl FnOnce(Var) -> StepKind) -> Var {
+        let to = self.out.var();
+        self.out.made(node, kind(to));
+        to
+    }
+
+    /// Everything in some code has run.
+    fn done(&mut self, node: NodeId) {
+        self.out.done(node);
+    }
+
+    /// If some code gives the result of the function, says so right after it.
+    fn say_if_last(&mut self, node: NodeId) {
+        let is_last = self.last.contains(&node);
+        if !is_last && !self.returned.contains(&node) || !self.out.is_reached() {
+            return;
+        }
+        let how = match self.is_error(node) {
+            true => ExitKind::Error,
+            false if is_last => ExitKind::End,
+            false => ExitKind::Return,
+        };
+        self.out.made(node, StepKind::Mark(Mark::Last(how)));
+    }
+
+    fn set_nothing(&mut self, node: NodeId, to: Var) {
+        let value = Const::Nothing;
+        self.out.made(node, StepKind::Const { to, value });
+    }
+
+    /// Nobody gets to the code after this, but it has steps too.
+    fn start_dead_code(&mut self) {
+        let dead = self.out.block();
+        self.out.start(dead);
+    }
+
+    // Values
+
+    /// The value of some code, also if it gives nothing.
+    fn something(&mut self, node: NodeId) -> Var {
+        self.value(node).unwrap_or_else(|| self.nothing(node))
+    }
+
+    fn nothing(&mut self, node: NodeId) -> Var {
+        let value = Const::Nothing;
+        let nothing = self.made(node, |to| StepKind::Const { to, value });
+        self.out.has_value(node, nothing);
+        nothing
+    }
+
+    fn all(&mut self, nodes: &[NodeId]) -> Box<[Var]> {
+        nodes.iter().map(|&node| self.something(node)).collect()
+    }
+
+    /// Adds the steps of some code. Gives `None` if it has no value, such as a `while`.
+    fn value(&mut self, node: NodeId) -> Option<Var> {
+        match self.can_be_missing(node) {
+            true => self.conditional(node, |cutter| cutter.value_always(node)),
+            false => self.value_always(node),
+        }
+    }
+
+    /// The same for code that is there for sure, also with a `#[cfg]`.
+    fn value_always(&mut self, node: NodeId) -> Option<Var> {
+        let value = self.value_of(node);
+        if let Some(value) = value {
+            self.out.has_value(node, value);
+        }
+        self.say_if_last(node);
+        value
+    }
+
+    /// A way to some code, as `&x` and `x.change()` need it. For code such as `f(x)`, which is at no
+    /// place, this is its value.
+    fn way(&mut self, node: NodeId) -> Var {
+        let tree = self.tree;
+        let way = match tree.kind(node) {
+            _ if self.can_be_missing(node) => return self.something(node),
+            Kind::Path { .. } => match self.variable(node) {
+                Some(var) => self.way_to(node, var.into()),
+                None => return self.something(node),
+            },
+            Kind::Field { of, name } => {
+                let of = self.way(*of);
+                self.way_to(node, Spot::from(of).part(self.field(*name)))
+            }
+            Kind::Index { of, index } => {
+                let (of, index) = (self.way(*of), self.something(*index));
+                self.way_to(node, Spot::from(of).part(Part::At(index)))
+            }
+            Kind::Unary { op, value } if self.text(*op) == "*" => {
+                let value = self.way(*value);
+                self.way_to(node, value.into())
+            }
+            _ => return self.something(node),
+        };
+        self.out.has_value(node, way);
+        way
+    }
+
+    fn way_to(&mut self, node: NodeId, of: Spot) -> Var {
+        self.gives(node, |to| StepKind::Ref {
+            to,
+            of,
+            is_mutable: false,
+        })
+    }
+
+    fn copy(&mut self, node: NodeId, from: impl Into<Spot>) -> Var {
+        let from = from.into();
+        self.gives(node, |to| StepKind::Copy { to, from })
+    }
+
+    /// The `name` or `0` after a dot.
+    fn field(&self, name: Span) -> Part {
+        match self.text(name).parse() {
+            Ok(number) => Part::Number(number),
+            Err(_) => Part::Field(name),
+        }
+    }
+
+    fn value_of(&mut self, node: NodeId) -> Option<Var> {
+        let tree = self.tree;
+        Some(match tree.kind(node) {
+            Kind::Path { .. } => match self.variable(node) {
+                Some(var) => self.copy(node, var),
+                None => self.constant(node, Const::Written),
+            },
+            Kind::Literal(Literal::Bool) => {
+                let value = Const::Bool(self.text_of(node) == "true");
+                self.constant(node, value)
+            }
+            Kind::Literal(_) => self.constant(node, Const::Written),
+            Kind::Field { of, name } => {
+                let of = self.way(*of);
+                self.copy(node, Spot::from(of).part(self.field(*name)))
+            }
+            Kind::Index { of, index } => {
+                let (of, index) = (self.way(*of), self.something(*index));
+                self.copy(node, Spot::from(of).part(Part::At(index)))
+            }
+            Kind::Borrow { mutable, value } => {
+                let (is_mutable, of) = (*mutable, self.way(*value).into());
+                self.gives(node, |to| StepKind::Ref { to, of, is_mutable })
+            }
+            Kind::Unary { op, value } if self.text(*op) == "*" => {
+                let value = self.way(*value);
+                self.copy(node, value)
+            }
+            Kind::Unary { op, value } if self.text(*op) != "!" => {
+                let args = Box::new([self.something(*value)]);
+                self.operator(node, Sign::Written(*op), args)
+            }
+            Kind::Binary { op, left, right } if !matches!(self.text(*op), "&&" | "||") => {
+                let args = self.all(&[*left, *right]);
+                self.operator(node, Sign::Written(*op), args)
+            }
+            Kind::Cast { value, .. } => {
+                let args = Box::new([self.something(*value)]);
+                self.operator(node, Sign::As, args)
+            }
+            Kind::Await { value } => {
+                let args = Box::new([self.something(*value)]);
+                self.call(node, Callee::BuiltIn(BuiltIn::Await), args)
+            }
+            Kind::Named { value, .. } => {
+                let value = self.something(*value);
+                self.done(node);
+                value
+            }
+            Kind::List { .. } | Kind::Repeat { .. } | Kind::New { .. } => self.made_of_parts(node),
+            Kind::Call { callee, args } => self.function_call(node, *callee, args),
+            Kind::MethodCall { receiver, args, .. } => {
+                let receiver = self.way(*receiver);
+                let args = args.iter().map(|&arg| self.something(arg));
+                let args: Vec<Var> = args.collect();
+                let args = std::iter::once(receiver).chain(args).collect();
+                let result = self.call(node, Callee::Written, args);
+                self.stop_after(node, result);
+                result
+            }
+            Kind::Macro { args, .. } => return self.macro_call(node, args),
+            Kind::Closure { .. } | Kind::Async { .. } => {
+                let uses = self.uses(node);
+                self.gives(node, |to| StepKind::Function { to, uses })
+            }
+            _ => return self.statement(node),
+        })
+    }
+
+    /// The rest of [`Cutter::value_of`], for code that decides what runs next, or that changes a
+    /// variable.
+    fn statement(&mut self, node: NodeId) -> Option<Var> {
+        let tree = self.tree;
+        match tree.kind(node) {
+            Kind::Block { label, body, value } => return self.block(node, *label, body, *value),
+            Kind::If {
+                condition,
+                then,
+                otherwise,
+            } => return self.if_else(node, *condition, *then, *otherwise),
+            Kind::Match { on, arms } if !self.is_a_test(node) => {
+                let value = self.way(*on);
+                let given = self.choice(node, value, arms);
+                self.done(node);
+                return given;
+            }
+            Kind::Match { .. }
+            | Kind::LetCondition { .. }
+            | Kind::Unary { .. }
+            | Kind::Binary { .. } => return Some(self.answer(node)),
+            Kind::Loop { label, body } => return self.endless(node, *label, *body),
+            Kind::While {
+                label,
+                condition,
+                body,
+            } => self.while_loop(node, *label, *condition, *body),
+            Kind::For {
+                label,
+                pattern,
+                over,
+                body,
+            } => self.for_loop(node, *label, [*pattern, *over, *body]),
+            Kind::OrReturn { value } => return Some(self.or_return(node, *value)),
+            Kind::Return { value } => self.give_back(node, *value),
+            Kind::Break { label, value } => self.leave_loop(node, *label, *value),
+            Kind::Continue { label } => self.go_on(node, *label),
+            Kind::Let {
+                pattern,
+                value,
+                otherwise,
+                ..
+            } => self.create(node, *pattern, *value, *otherwise),
+            Kind::Assign { target, op, value } => self.assign(node, *target, *op, *value),
+            Kind::Other { name, children } if *name != "macro_rules" => {
+                return self.other(node, name, children);
+            }
+            Kind::Binding { .. } | Kind::Pattern { .. } | Kind::AnyOf { .. } => {
+                self.read_always(node);
+            }
+            // Something that is only defined here does not run.
+            _ => self.done(node),
+        }
+        None
+    }
+
+    fn constant(&mut self, node: NodeId, value: Const) -> Var {
+        self.gives(node, |to| StepKind::Const { to, value })
+    }
+
+    fn operator(&mut self, node: NodeId, sign: Sign, args: Box<[Var]>) -> Var {
+        self.gives(node, |to| StepKind::Op { to, sign, args })
+    }
+
+    fn call(&mut self, node: NodeId, callee: Callee, args: Box<[Var]>) -> Var {
+        self.gives(node, |to| StepKind::Call { to, callee, args })
+    }
+
+    /// A call such as `f(x)`, also of a closure.
+    fn function_call(&mut self, node: NodeId, callee: NodeId, args: &[NodeId]) -> Var {
+        let function = match self.tree.kind(callee) {
+            // Nothing runs at the name of a function.
+            Kind::Path { .. } => self.variable(callee),
+            _ => Some(self.something(callee)),
+        };
+        let all = self.all(args);
+        let part = match args {
+            [_] if self.is_of_std(callee, &["Ok", "Some"]) => Some(Part::Ok),
+            [_] if self.is_of_std(callee, &["Err"]) => Some(Part::Error),
+            _ => None,
+        };
+        let result = match part {
+            Some(part) => {
+                let parts = all.iter().map(|&value| (part, value)).collect();
+                self.make(node, Shape::Result, parts, None)
+            }
+            None => {
+                let callee = function.map_or(Callee::Written, Callee::Value);
+                self.call(node, callee, all)
+            }
+        };
+        self.stop_after(node, result);
+        result
+    }
+
+    /// Whether a name is one of these, and not one that the project made.
+    fn is_of_std(&self, name: NodeId, all: &[&str]) -> bool {
+        let last = self.tree.kind(name).name().map(|name| self.text(name));
+        let Some(last) = last.filter(|last| all.contains(last)) else {
+            return false;
+        };
+        let names = self.file.names.globals(name);
+        names.iter().all(|full| {
+            let owner = full.strip_suffix(last).unwrap_or(full);
+            matches!(
+                owner,
+                "" | "std::result::Result::" | "std::option::Option::"
+            )
+        })
+    }
+
+    /// Whether this is `Err(x)`.
+    fn is_error(&self, node: NodeId) -> bool {
+        match self.tree.kind(node) {
+            Kind::Call { callee, .. } => self.is_of_std(*callee, &["Err"]),
+            _ => false,
+        }
+    }
+
+    fn make(
+        &mut self,
+        node: NodeId,
+        what: Shape,
+        parts: Box<[(Part, Var)]>,
+        base: Option<Var>,
+    ) -> Var {
+        self.gives(node, |to| StepKind::Make {
+            to,
+            what,
+            parts,
+            base,
+        })
+    }
+
+    /// A list, a tuple or a struct.
+    fn made_of_parts(&mut self, node: NodeId) -> Var {
+        let tree = self.tree;
+        match tree.kind(node) {
+            Kind::New { ty, fields, base } => {
+                let all = self.all(fields);
+                let names = fields.iter().map(|&field| match tree.kind(field).name() {
+                    Some(name) => self.field(name),
+                    None => Part::Any,
+                });
+                let parts = names.zip(all).collect();
+                let base = base.map(|base| self.something(base));
+                self.make(node, Shape::Type(*ty), parts, base)
+            }
+            Kind::Repeat { item, count } => {
+                let item = self.something(*item);
+                // It only says how many there are.
+                self.value(*count);
+                self.make(node, Shape::List, Box::new([(Part::Any, item)]), None)
+            }
+            kind => {
+                let items = match kind {
+                    Kind::List { items } => &items[..],
+                    _ => &[],
+                };
+                let all = self.all(items);
+                let is_tuple = self.text_of(node).starts_with('(');
+                let parts = (0..).zip(all).map(|(number, item)| match is_tuple {
+                    true => (Part::Number(number), item),
+                    false => (Part::Any, item),
+                });
+                let what = if is_tuple { Shape::Tuple } else { Shape::List };
+                self.make(node, what, parts.collect(), None)
+            }
+        }
+    }
+
+    /// The variables that a closure uses from outside.
+    fn uses(&mut self, closure: NodeId) -> Box<[Var]> {
+        let mut found = Vec::new();
+        for code in self.tree.inside(closure) {
+            if !matches!(self.tree.kind(code), Kind::Path { .. }) {
+                continue;
+            }
+            let Some(variable) = self.file.names.variable(code) else {
+                continue;
+            };
+            let created = self.file.names.created_at(variable);
+            if self.tree.around(created).any(|around| around == closure) {
+                continue;
+            }
+            let var = self.named(variable);
+            if !found.contains(&var) {
+                found.push(var);
+            }
+        }
+        found.into()
+    }
+
+    fn block(
+        &mut self,
+        node: NodeId,
+        label: Option<Span>,
+        body: &[NodeId],
+        value: Option<NodeId>,
+    ) -> Option<Var> {
+        let all: Vec<NodeId> = body.iter().copied().chain(value).collect();
+        let after = label.map(|label| {
+            let after = self.out.block();
+            self.frames.push(Frame {
+                label: Some(self.text(label)),
+                leave: after,
+                again: None,
+                result: value.map(|_| self.out.var()),
+            });
+            after
+        });
+        let mut values = self.one_after_another(&all, Self::value);
+        let mut given = values.pop().flatten().filter(|_| value.is_some());
+        if let Some(after) = after {
+            let result = self.frames.pop().and_then(|frame| frame.result);
+            let way = self.way_out(node, given);
+            given = self.meet(node, after, result, vec![way]);
+        }
+        self.done(node);
+        given
+    }
+
+    /// Code that means something only in Rust, such as `unsafe { .. }`, and what the parser does not
+    /// know.
+    fn other(&mut self, node: NodeId, name: &str, children: &[NodeId]) -> Option<Var> {
+        if let ("yield_expression", args) = (name, children) {
+            let args = self.all(args);
+            return Some(self.call(node, Callee::BuiltIn(BuiltIn::Yield), args));
+        }
+        match *children {
+            [] => {
+                self.done(node);
+                None
+            }
+            _ if name == "range" => {
+                let parts = self
+                    .all(children)
+                    .iter()
+                    .map(|&end| (Part::Any, end))
+                    .collect();
+                Some(self.make(node, Shape::Range, parts, None))
+            }
+            [only] => {
+                let value = self.value(only);
+                self.done(node);
+                value
+            }
+            _ => {
+                let uses = self.all(children);
+                Some(self.gives(node, |to| StepKind::Unknown { to, uses }))
+            }
+        }
+    }
+}

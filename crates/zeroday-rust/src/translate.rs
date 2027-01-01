@@ -11,6 +11,7 @@ use zeroday_ast::{Kind, Literal, Marks, NodeId, Span, Tree, TreeBuilder, Unread,
 use crate::parser::{
     Next, Parser, RUST, after_mut, child, children, is_comment, is_only_brackets, walk,
 };
+use crate::steps::Rust;
 
 /// How deep code can be nested. Real code stays below 130 levels, and going
 /// much deeper would overflow the stack.
@@ -59,7 +60,8 @@ pub fn translate(text: String, limit: Duration) -> Tree {
     translator.tokens(written.root_node());
     translator.broken_parts(parsed.root_node());
     let root = translator.any(parsed.root_node());
-    let out = translator.out;
+    let mut out = translator.out;
+    out.set_language(&Rust);
     out.finish(root, text)
 }
 
@@ -82,6 +84,7 @@ fn unread_file(text: String) -> Tree {
         span,
         why: Why::TooSlow,
     });
+    out.set_language(&Rust);
     out.finish(root, text)
 }
 

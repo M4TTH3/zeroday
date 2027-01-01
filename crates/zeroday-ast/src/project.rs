@@ -572,7 +572,7 @@ impl Project {
     }
 
     /// Which macros can leave the function that uses them.
-    pub(crate) fn leaving_macros(&self) -> &LeavingMacros {
+    pub fn leaving_macros(&self) -> &LeavingMacros {
         let find = || LeavingMacros::of(self);
         self.leaving_macros.get_or_init(find)
     }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::Kind;
 use crate::condition::Conditions;
+use crate::steps::Language;
 
 /// The number of a node in its [`Tree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -107,6 +108,7 @@ pub struct Tree {
     tests: Vec<Span>,
     pub(crate) conditions: Conditions,
     unread: Vec<Unread>,
+    language: Option<&'static dyn Language>,
 }
 
 impl Tree {
@@ -153,6 +155,12 @@ impl Tree {
     /// The text of a span.
     pub fn text(&self, span: Span) -> &str {
         &self.text[span.start as usize..span.end as usize]
+    }
+
+    /// The part of the language that can turn this code into core steps. `None` for a tree that
+    /// nobody read from a file.
+    pub fn language(&self) -> Option<&'static dyn Language> {
+        self.language
     }
 
     /// How many nodes there are.
@@ -554,9 +562,15 @@ pub struct TreeBuilder {
     tests: Vec<Span>,
     pub(crate) conditions: Conditions,
     unread: Vec<Unread>,
+    language: Option<&'static dyn Language>,
 }
 
 impl TreeBuilder {
+    /// Sets who can turn this code into core steps.
+    pub fn set_language(&mut self, language: &'static dyn Language) {
+        self.language = Some(language);
+    }
+
     /// Adds a node and becomes the parent of its children.
     pub fn add(&mut self, kind: Kind, span: Span) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("files are far smaller"));
@@ -679,6 +693,7 @@ impl TreeBuilder {
             tests: self.tests,
             conditions: self.conditions,
             unread: self.unread,
+            language: self.language,
         }
     }
 }

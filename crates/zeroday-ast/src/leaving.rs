@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use crate::rule_for::{Fits, Given, is_close, is_open};
-use crate::{ExitKind, FileId, Kind, NodeId, Order, Place, Project, Span, Tree, Why};
+use crate::steps::{EndKind, MacroRule, Mark, Reader, StepKind};
+use crate::{ExitKind, FileId, Kind, NodeId, Place, Project, Span, Tree, Why};
 
 /// How a macro can leave the code around it.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +29,44 @@ const NOT: Leaving = Leaving {
 };
 
 impl Leaving {
+    /// How a rule of a macro can leave the code that uses it.
+    fn of(project: &Project, macros: &LeavingMacros, of: Place, rule: &Rule) -> Self {
+        let Some(language) = project.file(of.file).tree.language() else {
+            return NOT;
+        };
+        let rule = MacroRule {
+            of,
+            code: &rule.code,
+            optional: &rule.optional,
+        };
+        let body = language.rule(project, macros, &rule);
+        let mut leaving = Leaving {
+            goes_on: false,
+            ..NOT
+        };
+        for (block, is_reached) in body.blocks.iter().zip(body.reached(Reader::Order)) {
+            let marks = block.steps.iter().filter_map(|step| match step.kind {
+                StepKind::Mark(Mark::Last(how)) => Some(how),
+                _ => None,
+            });
+            leaving.exits.extend(marks);
+            match block.end.kind {
+                EndKind::Leave { how: None, .. } => {
+                    leaving.goes_on |= is_reached && block.end.node == of.node;
+                }
+                EndKind::Leave { how: Some(how), .. } => match how {
+                    ExitKind::Break => leaving.has_break = true,
+                    ExitKind::Continue => leaving.has_continue = true,
+                    how => leaving.exits.push(how),
+                },
+                _ => {}
+            }
+        }
+        leaving.exits.sort_unstable();
+        leaving.exits.dedup();
+        leaving
+    }
+
     /// If it can be this macro or another one.
     fn or(mut self, other: &Leaving) -> Self {
         self.exits.extend(&other.exits);
@@ -83,7 +122,7 @@ pub struct LeavingMacros {
 }
 
 impl LeavingMacros {
-    pub fn of(project: &Project) -> Self {
+    pub(crate) fn of(project: &Project) -> Self {
         /// One can use another one. With each round, we know one more level.
         const MAX_ROUNDS: usize = 5;
 
@@ -98,8 +137,7 @@ impl LeavingMacros {
             let found = all.iter().filter_map(|(at, rules)| {
                 let tree = &project.file(at.file).tree;
                 let leaving = rules.iter().map(|rule| {
-                    let mut leaving =
-                        Order::leaving(project, &known, *at, &rule.code, &rule.optional);
+                    let mut leaving = Leaving::of(project, &known, *at, rule);
                     if known.unread.has(at.file, rule.span) {
                         leaving.is_not_all(surely_leaves(tree, rule.text));
                     }

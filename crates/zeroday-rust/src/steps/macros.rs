@@ -1,0 +1,219 @@
+//! Macros, whose inputs can be read in many ways.
+
+use zeroday_ast::steps::{Callee, Difference, EndKind, Is, Part, Shape, Sign, StepKind, Test, Var};
+use zeroday_ast::{ExitKind, Kind, NodeId, ends, macro_name};
+
+use super::Cutter;
+
+impl Cutter<'_> {
+    pub(super) fn macro_call(&mut self, node: NodeId, args: &[NodeId]) -> Option<Var> {
+        let call = self.at(node);
+        // One of the project's own can only pass everything on.
+        let place = self.project.same_macro(call).unwrap_or(call);
+        let file = self.project.file(place.file);
+        let name = macro_name(self.project, file, file.tree.name_node(place.node));
+        let name = name.unwrap_or_default();
+        if matches!(name, "select" | "select_biased") {
+            return self.select(node, args);
+        }
+        if let Some((how, false)) = ends(self.project, place) {
+            // Only a debug build has it.
+            match name.starts_with("debug_") {
+                true => {
+                    let why = Some(Difference::MaybeSkipped);
+                    self.maybe(node, why, |cutter| {
+                        cutter.check(node, name, how, args);
+                        Box::default()
+                    });
+                }
+                false => self.check(node, name, how, args),
+            }
+            self.done(node);
+            return None;
+        }
+        if name != "ready" && self.has_parts(node) {
+            let value = self.answer(node);
+            return Some(value);
+        }
+        // `debug!` only reads its inputs if somebody wants to see them, and `defer!` later.
+        let args = match name == "ready" || runs_its_inputs(name) {
+            true => self.macro_inputs(args),
+            false => {
+                // The code after it can use what a `let` in it makes.
+                args.iter().for_each(|&arg| self.declare(arg));
+                let why = Some(Difference::MaybeSkipped);
+                self.maybe(node, why, |cutter| cutter.macro_inputs(args))
+            }
+        };
+        if name == "ready" {
+            self.leave_if_not_ready(node);
+        }
+        let given = self.call(node, Callee::Written, args);
+        self.stop_after(node, given);
+        Some(given)
+    }
+
+    /// A macro gets code and not values. So it can also change what the code names.
+    fn macro_inputs(&mut self, args: &[NodeId]) -> Box<[Var]> {
+        let ways = self.one_after_another(args, |cutter, arg| Some(cutter.way(arg)));
+        let ways = args.iter().zip(ways);
+        ways.map(|(&arg, way)| way.unwrap_or_else(|| self.nothing(arg)))
+            .collect()
+    }
+
+    /// Without an answer yet, `ready!` ends the function, and the caller asks again later.
+    fn leave_if_not_ready(&mut self, node: NodeId) {
+        let (go_on, leave) = (self.out.block(), self.out.block_only(Difference::Ready));
+        self.out.any_of(node, vec![go_on, leave]);
+        self.out.start(leave);
+        self.done(node);
+        let kind = EndKind::Leave {
+            how: Some(ExitKind::Return),
+            value: None,
+        };
+        self.out.end(node, kind);
+        self.out.start(go_on);
+    }
+
+    /// The inputs of something like `assert!(a && b)`, which only goes on if both are true.
+    fn check(&mut self, node: NodeId, name: &str, how: ExitKind, args: &[NodeId]) {
+        // The first ones are always read, and the others are for the message.
+        let is_equal = name.ends_with("_eq");
+        let is_not_equal = name.ends_with("_ne");
+        let count = 1 + usize::from(is_equal || is_not_equal);
+        let (first, others) = args.split_at(args.len().min(count));
+        let yes = match *first {
+            [one] if count == 1 => {
+                let no = self.out.block();
+                self.test(one, no);
+                let yes = self.out.current();
+                self.out.start(no);
+                yes
+            }
+            _ => {
+                let args = self.macro_inputs(first);
+                let sign = if is_equal {
+                    Sign::Equal
+                } else {
+                    Sign::NotEqual
+                };
+                let on = self.made(node, |to| StepKind::Op { to, sign, args });
+                let (yes, no) = (
+                    self.out.block(),
+                    self.out.block_only(Difference::AssertEqual),
+                );
+                self.split_to(node, Test { on, is: Is::True }, yes, no);
+                self.answers(node, false, no)
+            }
+        };
+        let others = self.macro_inputs(others);
+        self.done(node);
+        let value = (how == ExitKind::Error).then(|| {
+            let parts = others.iter().map(|&part| (Part::Error, part)).collect();
+            self.made(node, |to| StepKind::Make {
+                to,
+                what: Shape::Result,
+                parts,
+                base: None,
+            })
+        });
+        let how = Some(how);
+        self.out.end(node, EndKind::Leave { how, value });
+        self.out.resume(yes);
+    }
+
+    /// `select!` waits for all of them, again and again, until one is there. Only that one runs.
+    fn select(&mut self, node: NodeId, branches: &[NodeId]) -> Option<Var> {
+        let (start, after) = (self.out.block(), self.out.block());
+        self.out.goto(node, start);
+        self.out.start(start);
+        let blocks: Vec<_> = branches.iter().map(|_| self.out.block()).collect();
+        match blocks[..] {
+            [] => self.out.end(node, EndKind::Never),
+            _ => self.out.any_of(node, blocks.clone()),
+        }
+        let mut ways = Vec::new();
+        for (&branch, block) in branches.iter().zip(blocks) {
+            self.out.start(block);
+            let wait = |cutter: &mut Self| {
+                // The others can still be there first.
+                let go_on = cutter.out.block();
+                cutter.out.any_of(branch, vec![start, go_on]);
+                cutter.out.start(go_on);
+            };
+            let value = match *self.tree.kind(branch) {
+                Kind::If {
+                    condition, then, ..
+                } => {
+                    let no = self.out.block();
+                    self.test(condition, no);
+                    wait(self);
+                    let value = self.value(then);
+                    self.done(branch);
+                    ways.push(self.way_out(branch, value));
+                    // It has something else than it wants.
+                    self.out.start(no);
+                    self.out.goto(branch, start);
+                    continue;
+                }
+                Kind::Match { on, ref arms } => {
+                    let on = self.way(on);
+                    wait(self);
+                    let value = self.choice(branch, on, arms);
+                    self.done(branch);
+                    value
+                }
+                _ => self.value(branch),
+            };
+            ways.push(self.way_out(branch, value));
+        }
+        let given = self.meet(node, after, None, ways);
+        self.done(node);
+        given
+    }
+}
+
+/// Whether a macro always runs what is in it, right where it is. For all others, nobody knows.
+/// The ones that end a function are in [`ends`].
+fn runs_its_inputs(name: &str) -> bool {
+    matches!(
+        name,
+        "addr_of"
+            | "addr_of_mut"
+            | "anyhow"
+            | "bail"
+            | "btreemap"
+            | "cfg_if"
+            | "dbg"
+            | "eprint"
+            | "eprintln"
+            | "eyre"
+            | "format"
+            | "format_args"
+            | "formatdoc"
+            | "hashmap"
+            | "hashset"
+            | "indexmap"
+            | "join"
+            | "json"
+            | "matches"
+            | "miette"
+            | "panic"
+            | "pin"
+            | "pin_mut"
+            | "print"
+            | "println"
+            | "query"
+            | "query_as"
+            | "query_scalar"
+            | "smallvec"
+            | "todo"
+            | "try"
+            | "try_join"
+            | "unimplemented"
+            | "unreachable"
+            | "vec"
+            | "write"
+            | "writeln"
+    )
+}

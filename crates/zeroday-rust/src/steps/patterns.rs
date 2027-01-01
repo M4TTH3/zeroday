@@ -1,0 +1,267 @@
+//! Puts values into variables.
+
+use zeroday_ast::steps::{EndKind, Is, Part, Sign, Spot, StepKind, Test, Var};
+use zeroday_ast::{Kind, NodeId, Span};
+
+use super::Cutter;
+
+impl Cutter<'_> {
+    /// Says that a pattern was looked at, and every part before all of it.
+    pub(super) fn read(&mut self, pattern: NodeId) {
+        match self.can_be_missing(pattern) {
+            true => {
+                self.conditional(pattern, |cutter| {
+                    cutter.read_always(pattern);
+                    None
+                });
+            }
+            false => self.read_always(pattern),
+        }
+    }
+
+    pub(super) fn read_always(&mut self, pattern: NodeId) {
+        match self.tree.kind(pattern) {
+            Kind::Path { .. } | Kind::Literal(_) => {}
+            Kind::Binding { inner, .. } => inner.iter().for_each(|&inner| self.read(inner)),
+            Kind::Pattern { parts, .. } | Kind::AnyOf { options: parts } => {
+                parts.iter().for_each(|&part| self.read(part));
+            }
+            Kind::Named { value, .. } => self.read(*value),
+            _ => {
+                self.value_of(pattern);
+                return;
+            }
+        }
+        self.done(pattern);
+    }
+
+    /// Puts a value into the variables of a pattern. `step` is the code that does it.
+    pub(super) fn bind(&mut self, step: NodeId, pattern: NodeId, from: &Spot) {
+        match self.tree.kind(pattern) {
+            Kind::Binding { inner, .. } => {
+                if let Some(to) = self.variable(pattern) {
+                    let from = from.clone();
+                    let kind = match self.is_way(pattern) {
+                        Some(is_mutable) => StepKind::Ref {
+                            to,
+                            of: from,
+                            is_mutable,
+                        },
+                        None => StepKind::Copy { to, from },
+                    };
+                    self.out.made(step, kind);
+                }
+                inner.iter().for_each(|&inner| self.bind(step, inner, from));
+            }
+            Kind::AnyOf { options } => self.bind_one_of(step, options, from),
+            Kind::Pattern { path, parts } => self.bind_parts(step, pattern, *path, parts, from),
+            _ => {}
+        }
+    }
+
+    /// Only one of these fits. So `Named(x) | Known(x)` gives `x` one of the two, and the second one
+    /// does not replace the first.
+    fn bind_one_of(&mut self, step: NodeId, options: &[NodeId], from: &Spot) {
+        let has_names = |&option: &NodeId| {
+            let mut inside = self.tree.inside(option);
+            inside.any(|id| matches!(self.tree.kind(id), Kind::Binding { .. }))
+        };
+        if !options.iter().any(has_names) {
+            return;
+        }
+        let blocks: Vec<_> = options.iter().map(|_| self.out.block()).collect();
+        let after = self.out.block();
+        self.out.any_of(step, blocks.clone());
+        for (&option, block) in options.iter().zip(blocks) {
+            self.out.start(block);
+            self.bind(step, option, from);
+            self.out.goto(step, after);
+        }
+        self.out.start(after);
+    }
+
+    fn bind_parts(
+        &mut self,
+        step: NodeId,
+        pattern: NodeId,
+        path: Option<NodeId>,
+        parts: &[NodeId],
+        from: &Spot,
+    ) {
+        let text = self.text_of(pattern);
+        // `Ok` and `Some` have one value, and the others can have several.
+        let (from, has_one) = match path {
+            Some(path) if self.is_of_std(path, &["Ok", "Some"]) => (from.part(Part::Ok), true),
+            Some(path) if self.is_of_std(path, &["Err"]) => (from.part(Part::Error), true),
+            Some(path) => (from.part(Part::Case(path)), false),
+            None if text.starts_with('[') => (from.part(Part::Any), true),
+            // `(a)` is the same as `a`.
+            None => (from.clone(), !text.contains(',')),
+        };
+        let rest = parts.iter().position(|&part| self.text_of(part) == "..");
+        for (number, &part) in parts.iter().enumerate() {
+            let (part, at) = match *self.tree.kind(part) {
+                Kind::Named { name, value } => (value, from.part(self.field(name))),
+                _ if has_one => (part, from.clone()),
+                _ if rest.is_some_and(|rest| number > rest) => {
+                    let after = parts.len() - 1 - number;
+                    (part, from.part(Part::Last(after as u32)))
+                }
+                _ => (part, from.part(Part::Number(number as u32))),
+            };
+            self.bind(step, part, &at);
+        }
+    }
+
+    /// Whether a variable is made with `ref name`, or with `ref mut name`. Then it is a way to the
+    /// value, and not a copy.
+    fn is_way(&self, binding: NodeId) -> Option<bool> {
+        let start = self.tree.node(binding).span.start as usize;
+        let before = self.tree.source()[..start].trim_end();
+        let without = before.strip_suffix("mut").map(str::trim_end);
+        let is_mutable = without.is_some();
+        let is_way = without.unwrap_or(before).ends_with("ref");
+        is_way.then_some(is_mutable)
+    }
+
+    // Statements
+
+    /// The inputs of a function.
+    pub(super) fn inputs(&mut self, params: &[NodeId]) {
+        // After `#[cfg(unix)] a: A`, an input can have two numbers.
+        let mut conditional = 0;
+        for (number, &param) in (0..).zip(params) {
+            let numbers = (number - conditional, number);
+            conditional += u32::from(self.tree.is_conditional(param));
+            match self.can_be_missing(param) {
+                true => {
+                    self.conditional(param, |cutter| {
+                        cutter.input(param, numbers);
+                        None
+                    });
+                }
+                false => self.input(param, numbers),
+            }
+        }
+    }
+
+    fn input(&mut self, param: NodeId, (first, last): (u32, u32)) {
+        let Kind::Param { pattern, .. } = *self.tree.kind(param) else {
+            self.value_of(param);
+            return;
+        };
+        let is_name = matches!(self.tree.kind(pattern), Kind::Binding { inner: None, .. });
+        let name = match is_name && self.is_way(pattern).is_none() {
+            true => self.variable(pattern),
+            false => None,
+        };
+        let to = name.unwrap_or_else(|| self.out.var());
+        self.out.made(param, StepKind::Input { to, first, last });
+        self.read(pattern);
+        if name.is_none() {
+            self.bind(param, pattern, &to.into());
+        }
+        self.done(param);
+    }
+
+    /// `let pattern = value else { .. }`
+    pub(super) fn create(
+        &mut self,
+        node: NodeId,
+        pattern: NodeId,
+        value: Option<NodeId>,
+        otherwise: Option<NodeId>,
+    ) {
+        let Some(value) = value else {
+            self.declare(node);
+            self.read(pattern);
+            return self.done(node);
+        };
+        let from = match self.tree.kind(pattern) {
+            Kind::Binding { .. } if self.is_way(pattern).is_none() => self.something(value),
+            _ => self.way(value),
+        };
+        if let Some(otherwise) = otherwise {
+            let is = Is::Like(pattern);
+            let no = self.split(node, Test { on: from, is });
+            let yes = self.answers(node, false, no);
+            self.value(otherwise);
+            // It always leaves.
+            self.out.end(otherwise, EndKind::Never);
+            self.out.resume(yes);
+        }
+        self.read(pattern);
+        self.bind_code(node, pattern, value, from);
+        self.done(node);
+    }
+
+    /// Like [`Cutter::bind`], for the code of a value. Takes `(a, b) = (c, d)` apart.
+    fn bind_code(&mut self, step: NodeId, pattern: NodeId, code: NodeId, from: Var) {
+        if let (Kind::Pattern { path: None, parts }, Kind::List { items }) =
+            (self.tree.kind(pattern), self.tree.kind(code))
+        {
+            let is_rest = |&part: &NodeId| self.text_of(part) == "..";
+            if parts.len() == items.len() && !parts.iter().any(is_rest) {
+                for (&part, &item) in parts.iter().zip(items) {
+                    if let Some(from) = self.out.value_of(item) {
+                        self.bind_code(step, part, item, from);
+                    }
+                }
+                return;
+            }
+        }
+        self.bind(step, pattern, &from.into());
+    }
+
+    /// `target = value`, or with an operator as in `target += value`.
+    pub(super) fn assign(&mut self, node: NodeId, target: NodeId, op: Option<Span>, value: NodeId) {
+        let from = self.something(value);
+        if let Some(sign) = op {
+            let at = self.way(target).into();
+            let sign = Some(Sign::Written(sign));
+            return self.out.written(node, StepKind::Add { at, sign, from });
+        }
+        let mut changes = Vec::new();
+        self.targets(node, target, from.into(), &mut changes);
+        if let [_] = changes[..]
+            && let Some(only) = changes.pop()
+        {
+            return self.out.written(node, only);
+        }
+        for change in changes {
+            self.out.made(node, change);
+        }
+        self.done(node);
+    }
+
+    /// Finds what `(a, b.c) = value` changes.
+    fn targets(&mut self, node: NodeId, target: NodeId, from: Spot, changes: &mut Vec<StepKind>) {
+        match self.tree.kind(target) {
+            _ if self.text_of(target) == "_" => self.done(target),
+            Kind::List { items } => {
+                let is_tuple = self.text_of(target).starts_with('(');
+                for (number, &item) in (0..).zip(items) {
+                    let part = if is_tuple {
+                        Part::Number(number)
+                    } else {
+                        Part::Any
+                    };
+                    self.targets(node, item, from.part(part), changes);
+                }
+                self.done(target);
+            }
+            Kind::Path { .. } if let Some(to) = self.variable(target) => {
+                self.done(target);
+                changes.push(StepKind::Copy { to, from });
+            }
+            _ => {
+                let at = self.way(target).into();
+                let from = match from.parts.is_empty() {
+                    true => from.var,
+                    false => self.made(node, |to| StepKind::Copy { to, from }),
+                };
+                changes.push(StepKind::Replace { at, from });
+            }
+        }
+    }
+}

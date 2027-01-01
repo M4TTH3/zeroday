@@ -221,7 +221,8 @@ fn main() -> std::process::ExitCode {
         .except_in("crates/zeroday-ast/src/{exports,names,tree,types,types/wanted}.rs")
         .except_in("crates/zeroday-flow/src/{build,foreign,letters,library}.rs")
         .except_in("crates/zeroday-libraries/src/rust/web/warp.rs")
-        .except_in("crates/zeroday-rust/src/{macros,select,translate}.rs"),
+        .except_in("crates/zeroday-rust/src/{macros,select,translate}.rs")
+        .except_in("crates/zeroday-rust/src/{steps,steps/*}.rs"),
         Decision::new("short-functions", "a function can have 100 lines, so split it")
             .max_function_lines(100)
             .in_files(OURS)

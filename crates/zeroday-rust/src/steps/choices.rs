@@ -1,0 +1,331 @@
+//! Code that decides what runs next.
+
+use zeroday_ast::steps::{BlockId, Const, EndKind, Is, Mark, Sign, StepKind, Test, Var};
+use zeroday_ast::{Kind, Literal, NodeId, Tree};
+
+use super::Cutter;
+
+/// The end of a branch. Its way to the code after all of them comes later.
+pub(super) struct Way {
+    /// The code of the branch.
+    node: NodeId,
+    from: BlockId,
+    value: Option<Var>,
+}
+
+impl Cutter<'_> {
+    // Where branches meet
+
+    /// The current block is the end of a branch.
+    pub(super) fn way_out(&self, node: NodeId, value: Option<Var>) -> Way {
+        Way {
+            node,
+            from: self.out.current(),
+            value,
+        }
+    }
+
+    /// Goes on in `after`, where all branches meet. Gives the variable that has the value of the one
+    /// that ran, if one of them has any. `result` is this variable if there is one already.
+    pub(super) fn meet(
+        &mut self,
+        node: NodeId,
+        after: BlockId,
+        result: Option<Var>,
+        ways: Vec<Way>,
+    ) -> Option<Var> {
+        let has_value = ways.iter().any(|way| way.value.is_some());
+        let result = result.or_else(|| has_value.then(|| self.out.var()));
+        for way in ways {
+            self.out.resume(way.from);
+            match (result, way.value) {
+                (Some(to), Some(from)) => {
+                    let from = from.into();
+                    self.out.made(way.node, StepKind::Copy { to, from });
+                }
+                (Some(to), None) => self.set_nothing(way.node, to),
+                (None, _) => {}
+            }
+            self.out.goto(node, after);
+        }
+        self.out.start(after);
+        result
+    }
+
+    pub(super) fn if_else(
+        &mut self,
+        node: NodeId,
+        condition: NodeId,
+        then: NodeId,
+        otherwise: Option<NodeId>,
+    ) -> Option<Var> {
+        let (no, after) = (self.out.block(), self.out.block());
+        self.test(condition, no);
+        let value = self.value(then);
+        let mut ways = vec![self.way_out(then, value)];
+        self.out.start(no);
+        let value = otherwise.and_then(|otherwise| self.value(otherwise));
+        ways.push(self.way_out(otherwise.unwrap_or(node), value));
+        let value = self.meet(node, after, None, ways);
+        self.done(node);
+        value
+    }
+
+    // Questions
+
+    /// Starts a block for when a test is true, and gives the one for when it is not. That one has to
+    /// start later.
+    pub(super) fn split(&mut self, node: NodeId, test: Test) -> BlockId {
+        let (yes, no) = (self.out.block(), self.out.block());
+        self.split_to(node, test, yes, no);
+        no
+    }
+
+    pub(super) fn split_to(&mut self, node: NodeId, test: Test, yes: BlockId, no: BlockId) {
+        let kind = EndKind::Branch {
+            test: Some(test),
+            ways: vec![yes, no],
+        };
+        self.out.end(node, kind);
+        self.out.start(yes);
+    }
+
+    /// Here the answer to a question is yes, and in `no` it is not. Starts `no`, and gives the block
+    /// to go back to. `is_written` is for a question with parts, which is done only now.
+    pub(super) fn answers(&mut self, question: NodeId, is_written: bool, no: BlockId) -> BlockId {
+        let yes = self.out.current();
+        for is in [true, false] {
+            if !is {
+                self.out.start(no);
+            }
+            let mark = StepKind::Mark(Mark::Answer {
+                is,
+                only_no_error: false,
+            });
+            match is_written {
+                true => self.out.written(question, mark),
+                false => self.out.made(question, mark),
+            }
+        }
+        yes
+    }
+
+    /// Goes on if a condition is true, and to `no` if not. Gives its value if this is a simple
+    /// question, and not one with parts such as `a && b`.
+    pub(super) fn test(&mut self, node: NodeId, no: BlockId) -> Option<Var> {
+        if let Kind::Literal(Literal::Bool) = self.tree.kind(node) {
+            let value = self.value(node);
+            if self.text_of(node) == "false" {
+                self.out.goto(node, no);
+                self.start_dead_code();
+            }
+            return value;
+        }
+        let (value, yes) = match self.has_parts(node) {
+            true => {
+                let inner = self.out.block();
+                self.parts(node, inner);
+                (None, self.answers(node, true, inner))
+            }
+            false => {
+                let on = self.something(node);
+                let inner = self.split(node, Test { on, is: Is::True });
+                (Some(on), self.answers(node, false, inner))
+            }
+        };
+        self.out.goto(node, no);
+        self.out.resume(yes);
+        value
+    }
+
+    /// Whether the parts of a question say more than all of it. If `b` was true in `a && b`, `a` was
+    /// too.
+    pub(super) fn has_parts(&self, node: NodeId) -> bool {
+        match self.tree.kind(node) {
+            Kind::Binary { op, .. } => matches!(self.text(*op), "&&" | "||"),
+            Kind::Unary { op, .. } => self.text(*op) == "!",
+            Kind::LetCondition { .. } => true,
+            Kind::Macro { args, .. } => matches!(args[..], [one] if self.is_a_test(one)),
+            Kind::Match { .. } => self.is_a_test(node),
+            _ => false,
+        }
+    }
+
+    /// The parts of such a question. Goes on if all of it is true, and to `no` if not. For `!x`, gives
+    /// the value of the `x`.
+    fn parts(&mut self, node: NodeId, no: BlockId) -> Option<Var> {
+        let tree = self.tree;
+        match *tree.kind(node) {
+            Kind::Binary { op, left, right } if self.text(op) == "&&" => {
+                self.test(left, no);
+                self.test(right, no);
+            }
+            Kind::Binary { left, right, .. } => {
+                let (second, yes) = (self.out.block(), self.out.block());
+                self.test(left, second);
+                self.out.goto(node, yes);
+                self.out.start(second);
+                self.test(right, no);
+                self.out.goto(node, yes);
+                self.out.start(yes);
+            }
+            Kind::Unary { value, .. } => {
+                let yes = self.out.block();
+                let value = self.test(value, yes);
+                self.out.goto(node, no);
+                self.out.start(yes);
+                return value;
+            }
+            Kind::LetCondition { pattern, value } => {
+                let on = self.way(value);
+                let is = Is::Like(pattern);
+                let inner = self.split(node, Test { on, is });
+                self.read(pattern);
+                self.bind(node, pattern, &on.into());
+                let yes = self.answers(node, false, inner);
+                self.out.goto(node, no);
+                self.out.resume(yes);
+            }
+            Kind::Macro { ref args, .. } => {
+                self.test(args[0], no);
+            }
+            // `matches!(on, pattern if guard)`
+            Kind::Match { on, ref arms } => {
+                let on = self.way(on);
+                self.fit(arms[0], on, false, no);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// A question with parts that is only a value here, as in `let ok = a && b`.
+    pub(super) fn answer(&mut self, node: NodeId) -> Var {
+        // We do not read `x = a(), if b` in a `select!` as `a && b` yet. So somebody can ask for the
+        // `x` who did not ask if there is one.
+        if let Kind::LetCondition { pattern, .. } = *self.tree.kind(node) {
+            self.declare_names(node, pattern);
+        }
+        let (no, after) = (self.out.block(), self.out.block());
+        let asked = self.parts(node, no);
+        let yes = self.answers(node, false, no);
+        if let (Some(asked), Kind::Unary { op, .. }) = (asked, self.tree.kind(node)) {
+            self.out.goto(node, after);
+            self.out.resume(yes);
+            self.out.goto(node, after);
+            self.out.start(after);
+            return self.operator(node, Sign::Written(*op), Box::new([asked]));
+        }
+        let to = self.out.var();
+        for (block, is) in [(no, false), (yes, true)] {
+            self.out.resume(block);
+            let value = Const::Bool(is);
+            self.out.made(node, StepKind::Const { to, value });
+            self.out.goto(node, after);
+        }
+        self.out.start(after);
+        self.done(node);
+        to
+    }
+
+    /// Whether this is the `match` that stands for `matches!(x, Some(y) if y > 1)`.
+    pub(super) fn is_a_test(&self, node: NodeId) -> bool {
+        let tree = self.tree;
+        let Kind::Match { arms, .. } = tree.kind(node) else {
+            return false;
+        };
+        let around = tree.node(node).parent.map(|parent| tree.kind(parent));
+        let Some(Kind::Macro { path, .. }) = around else {
+            return false;
+        };
+        let name = tree.kind(*path).name();
+        arms.len() == 1 && name.is_some_and(|name| tree.text(name).ends_with("matches"))
+    }
+
+    // `match`
+
+    /// Only one of these runs. With a `#[cfg]`, an arm can be missing, but then it is another one.
+    pub(super) fn choice(&mut self, node: NodeId, on: Var, arms: &[NodeId]) -> Option<Var> {
+        let mut ways = Vec::new();
+        for (number, &arm) in arms.iter().enumerate() {
+            let next = self.out.block();
+            let is_last = number + 1 == arms.len();
+            let value = match *self.tree.kind(arm) {
+                Kind::Arm { body, .. } => {
+                    self.fit(arm, on, is_last, next);
+                    let value = self.value(body);
+                    self.done(arm);
+                    value
+                }
+                _ => {
+                    if !is_last {
+                        self.or_else(arm, next);
+                    }
+                    self.value(arm)
+                }
+            };
+            ways.push(self.way_out(arm, value));
+            self.out.start(next);
+        }
+        // Rust makes sure that one arm fits. But if the last one has a `#[cfg]` or an `if`, we do not
+        // know that.
+        match self.out.is_reached() {
+            true => ways.push(self.way_out(node, None)),
+            false => self.out.end(node, EndKind::Never),
+        }
+        let after = self.out.block();
+        self.meet(node, after, None, ways)
+    }
+
+    /// Goes on here, or somewhere else.
+    fn or_else(&mut self, node: NodeId, other: BlockId) {
+        let here = self.out.block();
+        self.out.any_of(node, vec![here, other]);
+        self.out.start(here);
+    }
+
+    /// The pattern and the guard of an arm. Goes on if both fit, and to `next` if not.
+    fn fit(&mut self, arm: NodeId, on: Var, is_last: bool, next: BlockId) {
+        let Kind::Arm { pattern, guard, .. } = *self.tree.kind(arm) else {
+            return;
+        };
+        let is_open = !fits_always(self.tree, pattern);
+        // After `x if guard`, the next one is only tried if the guard says no. But one with a
+        // `#[cfg]` can be missing.
+        let is_there = !self.tree.is_conditional(arm);
+        let is_sure = is_there && (is_last || !is_open && guard.is_some());
+        let is = Is::Like(pattern);
+        // Without this arm, nobody knows if its pattern would fit.
+        let no = match is_open && is_there {
+            // The last one fits if no other one did, so nobody gets to this block.
+            true if is_sure => Some(self.out.block()),
+            true => Some(self.split(pattern, Test { on, is })),
+            false => None,
+        };
+        if no.is_none() && !is_sure {
+            self.or_else(pattern, next);
+        }
+        self.read(pattern);
+        self.bind(pattern, pattern, &on.into());
+        if let Some(no) = no {
+            let yes = self.answers(pattern, false, no);
+            self.out.goto(pattern, next);
+            self.out.resume(yes);
+        }
+        if let Some(guard) = guard {
+            self.test(guard, next);
+        }
+    }
+}
+
+/// Whether a pattern is only `x` or `_`.
+fn fits_always(tree: &Tree, pattern: NodeId) -> bool {
+    match tree.kind(pattern) {
+        Kind::Binding { inner, .. } => inner.is_none(),
+        // `[]` looks the same, but only fits an empty list.
+        Kind::Pattern { path: None, parts } => {
+            parts.is_empty() && !tree.text(tree.node(pattern).span).starts_with('[')
+        }
+        _ => false,
+    }
+}
