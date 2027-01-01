@@ -1109,6 +1109,57 @@ b6:  _2 = call d()
     );
 }
 
+/// Each of the two can be what the block gives.
+#[test]
+fn a_block_can_end_with_several_cfgs() {
+    check_both(
+        "fn f(x: A) -> A { #[cfg(unix)] { x } #[cfg(not(unix))] { b() } }",
+        "
+b0:  x = input 0
+     _1 = const ()
+     _2 = const ()
+     _3 = const ()
+     branch b1 or b2
+b1:  _4 = copy x
+     _1 = copy _4
+     _2 = copy _4
+     goto b3
+b2:  _5 = call b()
+     _1 = copy _5
+     _3 = copy _5
+     goto b3
+b3:
+     mark last value { #[cfg(unix)] { x } #[cfg(not..
+     end _1
+",
+        "
+b0:  x = input 0
+     _1 = const ()
+     branch b2 or b1
+b1:  _2 = copy x
+     _1 = copy _2
+     goto b3
+b2:  _2 = const ()
+     goto b3
+b3:  branch b5 or b4
+b4:  _3 = call b()
+     _1 = copy _3
+     goto b6
+b5:  _3 = const ()
+     goto b6
+b6:
+     mark last value { #[cfg(unix)] { x } #[cfg(not..
+     end _1
+",
+    );
+    // With a `;`, a line gives nothing.
+    let code = "fn f(x: A) -> A { #[cfg(unix)] a(x); #[cfg(not(unix))] b() }";
+    let steps = steps(code, Reader::Order);
+    for expected in ["_1 = copy _4\n", "_2 = copy _5\n", "end _2"] {
+        assert!(steps.contains(expected), "{steps}");
+    }
+}
+
 /// In `let ok = !a();`, somebody asks for the answer of `a()`.
 #[test]
 fn a_not_is_a_question() {

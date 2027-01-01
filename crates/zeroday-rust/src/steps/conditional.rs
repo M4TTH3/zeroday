@@ -77,6 +77,32 @@ impl Cutter<'_> {
         }
     }
 
+    /// A block that ends with `#[cfg(unix)] { a } #[cfg(not(unix))] { b }` gives one of the two. This
+    /// makes a variable for both of them.
+    pub(super) fn one_of_the_last(
+        &mut self,
+        block: NodeId,
+        lines: &[NodeId],
+        value: Option<NodeId>,
+    ) -> Option<Var> {
+        let tree = self.tree;
+        let value = value.filter(|&value| tree.is_conditional(value))?;
+        let gives = |&line: &NodeId| {
+            let end = tree.node(line).span.end as usize;
+            tree.is_conditional(line) && !tree.source()[end..].trim_start().starts_with(';')
+        };
+        let others = lines.iter().rev().copied().take_while(gives);
+        let others: Vec<NodeId> = others.collect();
+        if others.is_empty() {
+            return None;
+        }
+        let to = self.out.var();
+        self.set_nothing(block, to);
+        let all = others.into_iter().chain([value]);
+        self.last_lines.extend(all.map(|line| (line, to)));
+        Some(to)
+    }
+
     /// Some lines of code. For `#[cfg(unix)] a(); #[cfg(not(unix))] b();`, one of them runs. `add`
     /// adds the steps of a line without others.
     pub(super) fn one_after_another(

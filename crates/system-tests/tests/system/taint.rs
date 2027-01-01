@@ -551,3 +551,9 @@ fn a_write_through_a_pattern() {
 fn what_an_own_macro_gives_back() {
     check("what_an_own_macro_gives_back");
 }
+
+#[test]
+#[ignore = "needs the new graph builder"]
+fn both_sides_of_a_cfg_block() {
+    check("both_sides_of_a_cfg_block");
+}

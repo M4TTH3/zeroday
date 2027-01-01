@@ -19,7 +19,7 @@ mod jumps;
 mod macros;
 mod patterns;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use zeroday_ast::steps::{
     BlockId, Body, BodyBuilder, BuiltIn, Callee, Const, Difference, EndKind, Language, MacroRule,
@@ -115,6 +115,9 @@ struct Cutter<'a> {
     last: HashSet<NodeId>,
     /// The same for a `return` with several branches, as in `return match x { .. }`.
     returned: HashSet<NodeId>,
+    /// Lines that can all be the value of a block, and the variable for it, see
+    /// [`Cutter::one_of_the_last`].
+    last_lines: HashMap<NodeId, Var>,
     /// See [`MacroRule::optional`].
     optional: &'a [Span],
     /// Where the branches of a `select!` start, until we know what this one waits for. Only for
@@ -136,6 +139,7 @@ impl<'a> Cutter<'a> {
             frames: Vec::new(),
             last: HashSet::new(),
             returned: HashSet::new(),
+            last_lines: HashMap::new(),
             optional: &[],
             waits: None,
         }
@@ -257,6 +261,10 @@ impl<'a> Cutter<'a> {
         let value = self.steps_of(node);
         if let Some(value) = value {
             self.out.has_value(node, value);
+            if let Some(&to) = self.last_lines.get(&node) {
+                let from = value.into();
+                self.out.made(node, StepKind::Copy { to, from });
+            }
         }
         self.say_if_last(node);
         value
@@ -603,8 +611,10 @@ impl<'a> Cutter<'a> {
             });
             after
         });
+        let one_of_the_last = self.one_of_the_last(node, body, value);
         let mut values = self.one_after_another(&all, Self::value);
-        let mut given = values.pop().flatten().filter(|_| value.is_some());
+        let last = values.pop().flatten().filter(|_| value.is_some());
+        let mut given = one_of_the_last.or(last);
         if let Some(after) = after {
             let result = self.frames.pop().and_then(|frame| frame.result);
             let end = self.branch_end(node, given);
