@@ -40,6 +40,7 @@ mod macro_words;
 mod made;
 mod made_types;
 mod modules;
+mod name;
 mod names;
 mod needs;
 mod order;
@@ -74,7 +75,7 @@ pub use circles::{Circles, Use};
 pub use condition::{Ask, BuildCondition, Choice, ConditionId};
 pub use docs::is_docs;
 pub use ends::{ExitKind, ends, fits_end, macro_name};
-pub use facts::{CallFact, InMap, OfResult, PackageFact, Passes, TypeFact};
+pub use facts::{CallFact, InMap, Inputs, OfResult, PackageFact, Passes, TypeFact};
 pub use format::{FormatPart, holes, shown_by_text};
 pub use futures::{Listed, Waits, is_task, listed, waits};
 pub use hidden::Hidden;
@@ -83,14 +84,16 @@ pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};
 pub use last_changes::LastChanges;
 pub use libraries::{
-    Concept, Effect, Entry, Libraries, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA,
-    WRITE_FILE, does, in_map, is, makes, of_result, passes,
+    Adds, Concept, Described, Effect, Entry, Facts, Libraries, Library, READ_FILE, RUN_PROGRAM,
+    RUN_SQL, SEND_DATA, WRITE_FILE, adds, also_after_a_dot, does, does_not, empties, in_map, is,
+    makes, of_result, passes, passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
 };
 pub use life::{keeps_it, while_alive};
 pub use looking_macros::only_looks;
 pub use macro_inputs::MacroInputs;
 pub use macro_versions::MacroVersion;
 pub use modules::{Package, Written, clean_path};
+pub use name::check_name;
 pub use names::{Meaning, Names, VariableId};
 pub use order::{After, Answer, Before, Known, Order};
 pub use passed::{Passed, Values};

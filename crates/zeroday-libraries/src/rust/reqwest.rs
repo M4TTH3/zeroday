@@ -1,6 +1,6 @@
 //! `reqwest`, `reqwest_eventsource`, `reqwest_middleware`, `rquest` and `wreq`.
 
-use zeroday_ast::{Library, PackageFact, READ_FILE, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, PackageFact, READ_FILE, SEND_DATA, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("reqwest")
@@ -11,7 +11,7 @@ pub fn library() -> Library {
                 "reqwest::multipart::Part",
             ],
             &["file"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .methods(
             &[
@@ -115,7 +115,7 @@ pub fn library() -> Library {
         .calls(
             &["reqwest_eventsource::EventSource"],
             &["get", "head", "post"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .packages(&["reqwest*"], PackageFact::OtherClient)
 }

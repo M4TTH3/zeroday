@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
+use zeroday_ast::check_name;
 use zeroday_ast::{FileId, Kind, NodeId, Place, Project, Type};
-use zeroday_flow::{Taint, check_name};
+use zeroday_flow::Taint;
 
 use crate::text::{self, TextHit};
 use crate::{Code, Endpoint, Plugin, Route, RuleRun, Walk};

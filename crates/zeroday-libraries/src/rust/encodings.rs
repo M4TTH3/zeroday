@@ -1,6 +1,6 @@
 //! Ways to write anything as plain letters: `base64`, `hex` and how addresses escape it.
 
-use zeroday_ast::{CallFact, Library, PackageFact, is};
+use zeroday_ast::{CallFact, Facts, Library, PackageFact, is};
 
 pub fn library() -> Library {
     Library::rust("encodings")

@@ -1,6 +1,6 @@
 //! `expectrl` and `rexpect`.
 
-use zeroday_ast::{Library, RUN_PROGRAM, does};
+use zeroday_ast::{Facts, Library, RUN_PROGRAM, does};
 
 pub fn library() -> Library {
     Library::rust("expect").calls(

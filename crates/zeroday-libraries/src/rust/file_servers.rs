@@ -1,7 +1,7 @@
 //! `actix_files`, `axum_extra`, `gotham`, `poem`, `rocket`, `rouille`, `salvo`, `salvo_core`,
 //! `salvo_serve_static`, `tower_http` and `warp`.
 
-use zeroday_ast::{Library, READ_FILE, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, READ_FILE, WRITE_FILE, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("file_servers")
@@ -13,7 +13,7 @@ pub fn library() -> Library {
                 "salvo_core::fs::NamedFile",
             ],
             &["builder", "open", "open_async"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(
             &[
@@ -41,7 +41,7 @@ pub fn library() -> Library {
                 "salvo_serve_static::StaticFile",
             ],
             &["from"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(
             &[
@@ -78,7 +78,7 @@ pub fn library() -> Library {
                 "axum_extra::response::file_stream::FileStream",
             ],
             &["from_path"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(
             &[

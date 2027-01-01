@@ -1,7 +1,9 @@
 //! A client like any other, with rules made for testing.
 //!
-//! `RULES=no-recursion,unwrap` picks which ones to run.
+//! `RULES=no-recursion,unwrap` picks which ones to run, and `LIBRARIES=billing` which library files
+//! they know.
 
+mod libraries;
 mod rules;
 mod shop;
 mod snippets;
@@ -17,5 +19,11 @@ fn main() -> ExitCode {
         let rule = all.into_iter().find(|rule| rule.id() == id);
         picked.push(rule.unwrap_or_else(|| panic!("there is no rule called {id}")));
     }
-    zeroday::run(picked)
+    let wanted = std::env::var("LIBRARIES").unwrap_or_default();
+    let files = wanted.split(',').filter(|name| !name.is_empty());
+    let files = files.map(|name| {
+        let file = libraries::all().into_iter().find(|file| file.name == name);
+        file.unwrap_or_else(|| panic!("there is no library file called {name}"))
+    });
+    zeroday::run_with(picked, files)
 }

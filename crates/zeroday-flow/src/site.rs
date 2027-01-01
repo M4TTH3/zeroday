@@ -1,13 +1,14 @@
 //! What each call in a function means for one rule.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    CallFact, Concept, Entry, File, FileId, Guess, InMap, Kind, LIST, NodeId, OfResult, Passes,
-    Place, Project, READ_FILE, SEND_DATA, Type, TypeFact, WRITE_FILE, fits_end, macro_name,
+    CallFact, Concept, Effect, Entry, File, FileId, Guess, InMap, Kind, LIST, NodeId, OfResult,
+    Passes, Place, Project, READ_FILE, SEND_DATA, Type, TypeFact, WRITE_FILE, fits_end, macro_name,
 };
 
 use crate::clients::Clients;
@@ -26,14 +27,17 @@ use crate::route::Trail;
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
+use crate::yours::{self, Yours};
 
 /// Finds what a rule named.
 pub struct Matcher<'a> {
     pub taint: &'a Taint,
     /// Dangerous functions, by the last part of their name.
-    sinks: HashMap<&'a str, Vec<Danger>>,
+    sinks: HashMap<Cow<'a, str>, Vec<Danger>>,
     /// The dangerous code that the rule found by itself.
-    picked_sinks: Vec<&'a Argument>,
+    picked_sinks: Vec<Argument>,
+    /// What the library files of the user say.
+    yours: Yours,
     /// The code whose value a rule asks for. Its value needs a step of its own, and two if
     /// it is a source and also a sink.
     pub picked: HashMap<Place, bool>,
@@ -84,6 +88,8 @@ pub enum Untrusted<'a> {
 struct Danger {
     /// The type or module, for one that we know from a library.
     owner: Option<&'static str>,
+    /// What it does, if a library file says so.
+    concept: Option<Concept>,
     argument: Argument,
     /// Whether it can also be a method of a value. In `request.headers_ref().get(name)`, the
     /// `get` is of something else than in `http::Request::get(address)`.
@@ -93,20 +99,42 @@ struct Danger {
     used_by: Vec<&'static str>,
 }
 
-impl<'a> Matcher<'a> {
-    pub fn new(project: &'a Project, taint: &'a Taint) -> Self {
-        let mut sinks: HashMap<&'a str, Vec<Danger>> = HashMap::new();
-        let mut kinds = HashSet::new();
-        // Whether every sink is a path that we know.
-        let mut is_about_paths = true;
-        let mut picked_sinks = Vec::new();
+impl Danger {
+    /// Whether only our own library files say that it does one of these.
+    fn is_one_of(&self, concepts: &[Concept]) -> bool {
+        self.owner.is_some() && self.concept.is_some_and(|does| concepts.contains(&does))
+    }
+}
+
+/// What a rule calls dangerous, with everything that does the same.
+struct Sinks<'a> {
+    /// Functions, by the last part of their name.
+    by_name: HashMap<Cow<'a, str>, Vec<Danger>>,
+    /// The code that the rule found by itself.
+    picked: Vec<Argument>,
+    /// What they do.
+    kinds: HashSet<Concept>,
+    /// Whether every one is a path that we know.
+    is_about_paths: bool,
+    /// Whether we know what each of them does.
+    is_all_known: bool,
+}
+
+impl<'a> Sinks<'a> {
+    fn of(project: &'a Project, taint: &'a Taint) -> Self {
+        let mut by_name: HashMap<Cow<'a, str>, Vec<Danger>> = HashMap::new();
+        let mut kinds: HashSet<Concept> = taint.concepts.iter().copied().collect();
+        let is_path = |concept: Concept| matches!(concept, READ_FILE | WRITE_FILE);
+        let mut is_about_paths = kinds.iter().all(|&kind| is_path(kind));
+        let mut is_all_known = true;
+        let mut picked = Vec::new();
         for sink in &taint.sinks {
             let (name, is_method) = match sink.function.called {
                 Called::Name(name) => (name, false),
                 Called::Method(name) => (name, true),
                 _ => {
-                    picked_sinks.push(sink);
-                    is_about_paths = false;
+                    picked.push(sink.clone());
+                    (is_about_paths, is_all_known) = (false, false);
                     continue;
                 }
             };
@@ -118,35 +146,74 @@ impl<'a> Matcher<'a> {
                 lasts.extend(own.filter_map(|at| project.name_of(at)));
             }
             for last in lasts {
-                sinks.entry(last).or_default().push(Danger {
+                by_name.entry(last.into()).or_default().push(Danger {
                     owner: None,
+                    concept: None,
                     argument: sink.clone(),
                     after_a_dot: true,
                     used_by: Vec::new(),
                 });
             }
-            let mut is_path = false;
+            let mut does: Vec<Concept> = Vec::new();
             if !is_method {
                 let known = project.libraries().entries_with(last).filter(|known| {
                     let is_it = |owner| fits_end(&format!("{owner}::{last}"), name);
                     known.owner.is_some_and(is_it)
                 });
-                let known = known.flat_map(|known| &known.effect.does);
-                let known: Vec<Concept> = known.map(|&(concept, _)| concept).collect();
-                is_path = known
-                    .iter()
-                    .any(|one| matches!(*one, READ_FILE | WRITE_FILE));
-                kinds.extend(known);
+                let known = known.map(|known| &known.effect);
+                let known = known.chain(yours::named(project, name));
+                let known = known.flat_map(|effect| &effect.does);
+                does.extend(known.map(|&(concept, _)| concept));
             }
-            is_about_paths &= is_path;
+            is_about_paths &= does.iter().any(|&one| is_path(one));
+            is_all_known &= !does.is_empty();
+            kinds.extend(does);
         }
-        if !taint.no_library_sinks {
-            add_dangers(project, &kinds, &mut sinks);
+        // The rule names a concept, but only means those like a function.
+        let wanted = match taint.no_library_sinks {
+            true => taint.concepts.iter().copied().collect(),
+            false => kinds.clone(),
+        };
+        add_dangers(project, &wanted, &mut by_name);
+        for (concept, argument, used_by) in yours::sinks(project, &wanted) {
+            if argument.function.picked().is_some() {
+                picked.push(argument);
+                continue;
+            }
+            for last in yours::last_names(project, &argument.function.label()) {
+                by_name.entry(last.into()).or_default().push(Danger {
+                    owner: None,
+                    concept: Some(concept),
+                    argument: argument.clone(),
+                    after_a_dot: true,
+                    used_by: used_by.to_vec(),
+                });
+            }
         }
+        Sinks {
+            by_name,
+            picked,
+            kinds,
+            is_about_paths,
+            is_all_known,
+        }
+    }
+}
+
+impl<'a> Matcher<'a> {
+    pub fn new(project: &'a Project, taint: &'a Taint) -> Self {
+        let Sinks {
+            by_name: sinks,
+            picked: picked_sinks,
+            kinds,
+            is_about_paths,
+            is_all_known,
+        } = Sinks::of(project, taint);
         let mut matcher = Matcher {
             taint,
             sinks,
             picked_sinks,
+            yours: Yours::of(project, is_all_known.then(|| kinds.clone())),
             picked: picked_values(project, taint),
             compared: compared(project, taint),
             errors: taint.through_errors.then(|| {
@@ -217,7 +284,7 @@ impl<'a> Matcher<'a> {
                                 .push(name);
                         }
                         Kind::Call { args, .. } | Kind::MethodCall { args, .. } => {
-                            let dangers = self.dangers_by_name(project, at).into_iter();
+                            let dangers = self.dangers_by_name(project, at, &[]).into_iter();
                             let picked = self.picked_dangers(at).map(|sink| sink.which);
                             let dangers = dangers.chain(picked);
                             let dangers = dangers.chain(self.guessed_dangers(project, at));
@@ -225,6 +292,13 @@ impl<'a> Matcher<'a> {
                                 Which::Number(number) => args.get(number).is_some_and(has_input),
                                 Which::All => args.iter().any(has_input),
                                 Which::Receiver => has_input(&id),
+                                Which::Position(number) => match tree.kind(id) {
+                                    Kind::MethodCall { .. } if number == 0 => has_input(&id),
+                                    Kind::MethodCall { .. } => {
+                                        args.get(number - 1).is_some_and(has_input)
+                                    }
+                                    _ => args.get(number).is_some_and(has_input),
+                                },
                             });
                             if dangers.any(|is_it| is_it) {
                                 todo.push(name);
@@ -265,8 +339,9 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// The dangerous arguments of a function or a call, by its full name.
-    fn dangers_by_name(&self, project: &Project, call: Place) -> Vec<Which> {
+    /// The dangerous arguments of a function or a call, by its full name. Our own library files do not
+    /// count for what is in `without`.
+    fn dangers_by_name(&self, project: &Project, call: Place, without: &[Concept]) -> Vec<Which> {
         let file = project.file(call.file);
         // It can have another name here, as in `use sqlx::query as run`.
         let names = file.names.globals(file.tree.name_node(call.node));
@@ -278,7 +353,8 @@ impl<'a> Matcher<'a> {
         let lasts = lasts.chain(method);
         let mut found = Vec::new();
         for last in lasts.collect::<BTreeSet<_>>() {
-            for danger in self.sinks.get(last).into_iter().flatten() {
+            let dangers = self.sinks.get(last).into_iter().flatten();
+            for danger in dangers.filter(|danger| !danger.is_one_of(without)) {
                 let is_it = match danger.owner {
                     Some(owner) => {
                         let full = format!("{owner}::{last}");
@@ -473,7 +549,7 @@ impl<'a> Matcher<'a> {
                 name.is_some_and(|name| self.dangerous_macros.contains(tree.text(name)))
             }
             Kind::Call { .. } | Kind::Path { .. } => {
-                !self.sinks.is_empty() && !self.dangers_by_name(project, code).is_empty()
+                !self.sinks.is_empty() && !self.dangers_by_name(project, code, &[]).is_empty()
             }
             _ => false,
         };
@@ -495,7 +571,7 @@ impl<'a> Matcher<'a> {
     /// The sinks for a call that the rule found by itself. Does not check where the value
     /// comes from that a method is called on.
     fn picked_dangers(&self, code: Place) -> impl Iterator<Item = &Argument> {
-        let sinks = self.picked_sinks.iter().copied();
+        let sinks = self.picked_sinks.iter();
         sinks.filter(move |sink| sink.function.picked().is_some_and(|p| p.has(code)))
     }
 
@@ -546,7 +622,7 @@ fn is_mentioned(project: &Project, word: &str) -> bool {
 fn add_dangers<'a>(
     project: &'a Project,
     kinds: &HashSet<Concept>,
-    sinks: &mut HashMap<&'a str, Vec<Danger>>,
+    sinks: &mut HashMap<Cow<'a, str>, Vec<Danger>>,
 ) {
     // `Page::open` can be of any package, but not of one that nobody uses.
     let mut packages: HashMap<&str, bool> = HashMap::from([("std", true)]);
@@ -571,8 +647,8 @@ fn add_dangers<'a>(
         };
         let does = effect.does.iter();
         let does = does.filter(|(concept, _)| kinds.contains(concept));
-        let does: Vec<usize> = does.map(|&(_, argument)| argument).collect();
-        if does.is_empty() {
+        let mut does = does.peekable();
+        if does.peek().is_none() {
             continue;
         }
         let used_by = effect.without_a_type.iter().copied();
@@ -584,10 +660,11 @@ fn add_dangers<'a>(
         if used_by.is_empty() && !is_used(owner) {
             continue;
         }
-        for argument in does {
+        for &(concept, argument) in does {
             let call = crate::taint::call(name);
-            sinks.entry(name).or_default().push(Danger {
+            sinks.entry(Cow::Borrowed(name)).or_default().push(Danger {
                 owner: Some(owner),
+                concept: Some(concept),
                 // A rule does not count the value before the dot.
                 argument: match argument.checked_sub(usize::from(*is_method)) {
                     Some(number) => call.arg(number),
@@ -808,6 +885,9 @@ pub struct Site {
     /// The arguments that lose what was in them, by number, such as the `text` in
     /// `text.clear()`.
     pub emptied: Vec<usize>,
+    /// The arguments that only end up in another one, and that one, if a user says so. Nothing else
+    /// gets into any argument.
+    pub adds: Vec<(usize, usize)>,
 }
 
 impl Site {
@@ -1159,18 +1239,17 @@ impl<'a> Sites<'a> {
         all
     }
 
-    fn site(&self, node: NodeId, call: &Call) -> Site {
-        let tree = &self.file().tree;
-        match call.about {
-            About::Run => {}
-            About::Compared => return self.compared(node, call),
-            About::Value | About::Source => return self.picked(node, call.about),
-            About::NewError | About::Error => return self.error(node, call.about),
-        }
-        let args: &[NodeId] = match tree.kind(node) {
+    /// The arguments of a call as they are written, without the value before the dot.
+    fn written_args(&self, node: NodeId) -> &'a [NodeId] {
+        match self.file().tree.kind(node) {
             Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
             _ => &[],
-        };
+        }
+    }
+
+    /// The functions that a call gets, such as the `load` in `names.map(load)`.
+    fn passed(&self, node: NodeId, call: &Call) -> Vec<PassedFunction> {
+        let tree = &self.file().tree;
         let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
         let is_function = |&(_, arg): &(usize, NodeId)| {
             let names = self.file().names.globals(arg);
@@ -1180,7 +1259,7 @@ impl<'a> Sites<'a> {
                 && !library::is_plain_value(self.project, self.name(arg), names)
         };
         // The receiver of a method is number 0.
-        let numbered = (usize::from(is_method)..).zip(args.iter().copied());
+        let numbered = (usize::from(is_method)..).zip(self.written_args(node).iter().copied());
         let passed = numbered.filter(is_function);
         let passed = passed.chain(call.functions.iter().copied());
         let passed = passed.map(|(number, function)| PassedFunction {
@@ -1192,7 +1271,20 @@ impl<'a> Sites<'a> {
             place: self.place_in_result(function),
             only_answers: self.only_answers(node, number),
         });
-        let mut passed: Vec<_> = passed.collect();
+        passed.collect()
+    }
+
+    fn site(&self, node: NodeId, call: &Call) -> Site {
+        let tree = &self.file().tree;
+        match call.about {
+            About::Run => {}
+            About::Compared => return self.compared(node, call),
+            About::Value | About::Source => return self.picked(node, call.about),
+            About::NewError | About::Error => return self.error(node, call.about),
+        }
+        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
+        let args = self.written_args(node);
+        let mut passed = self.passed(node, call);
         let sinks = self.sinks(node, call);
         let checked = self.checked(node, call);
         let borrowed = args.iter().enumerate();
@@ -1254,6 +1346,9 @@ impl<'a> Sites<'a> {
             passed,
             is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
             kept: self.kept(node, call, &borrowed),
+            adds: self
+                .described(node, &call.args)
+                .map_or(Vec::new(), |effect| effect.adds.clone()),
             emptied: self.emptied(node, call),
             is_unsure: !self.own_functions(node).is_empty()
                 && !self.is_own(node)
@@ -1534,8 +1629,10 @@ impl<'a> Sites<'a> {
                 .file()
                 .names
                 .globals(self.file().tree.name_node(step.node));
+            let yours = self.described(step.node, &call.args);
             match self.file().tree.kind(step.node) {
                 _ if call.about != About::Run => todo.extend(call.args.first()),
+                _ if yours.is_some_and(yours::escapes) => {}
                 Kind::MethodCall { .. }
                     if self
                         .project
@@ -1647,6 +1744,9 @@ impl<'a> Sites<'a> {
             || self.runs_a_query(node)
             || self.runs_a_query_of_diesel(node)
             || self.only_runs_blocks(node)
+            || self
+                .described(node, &call.args)
+                .is_some_and(|effect| !effect.adds.is_empty())
         {
             return (0..call.args.len()).collect();
         }
@@ -1738,6 +1838,8 @@ impl<'a> Sites<'a> {
             emptied.push(0);
         }
         emptied.extend(self.written_over(node));
+        let yours = self.described(node, &call.args);
+        emptied.extend(yours.into_iter().flat_map(|effect| &effect.empties));
         let first = call.args.first().copied();
         for cleaner in &self.matcher.taint.cleaners {
             if let Clean::Argument(argument) = &cleaner.0
@@ -1821,6 +1923,7 @@ impl<'a> Sites<'a> {
         match which {
             Which::All => (0..args.len()).collect(),
             Which::Receiver => vec![0],
+            Which::Position(number) => vec![number],
             Which::Number(number) => match self.first_argument(call) {
                 First::Normal => vec![number],
                 First::Receiver => vec![number + 1],
@@ -1877,9 +1980,28 @@ impl<'a> Sites<'a> {
         None
     }
 
+    /// What the library files of the user say about a call, if it is surely one of theirs.
+    fn described(&self, node: NodeId, args: &[Value]) -> Option<&Effect> {
+        let first = args.first().copied();
+        let yours = &self.matcher.yours;
+        yours.effect(self.project, self.place(node), |function| {
+            self.fits_for_sure(node, first, function)
+        })
+    }
+
+    /// What comes out of some code, if the library files of the user say so.
+    fn outcome_by_library(&self, node: NodeId, args: &[Value]) -> Option<Output> {
+        let effect = self.described(node, args)?;
+        Some(match self.matcher.yours.outcome(effect)? {
+            Passes::Only(inputs) => Output::Only(inputs.numbers().collect()),
+            passes => Output::Library(passes),
+        })
+    }
+
     /// What can come out of a function. `args` is empty if it is passed on.
     fn outputs(&self, node: NodeId, args: &[Value]) -> Vec<Output> {
-        if let Some(output) = self.outcome_by_rule(node, args) {
+        let known = self.outcome_by_rule(node, args);
+        if let Some(output) = known.or_else(|| self.outcome_by_library(node, args)) {
             return vec![output];
         }
         if self.makes_a_hash(node, args) || takes_a_handler(self.project, self.place(node)) {
@@ -2553,8 +2675,13 @@ impl<'a> Sites<'a> {
         if matches!(tree.kind(node), Kind::Macro { .. }) {
             return Vec::new();
         }
+        let first_only = first.as_slice();
+        let yours = self.described(node, first_only);
+        let without = yours.map_or(&[][..], |effect| &effect.does_not);
         let Kind::MethodCall { receiver, .. } = tree.kind(node) else {
-            return self.matcher.dangers_by_name(self.project, self.place(node));
+            return self
+                .matcher
+                .dangers_by_name(self.project, self.place(node), without);
         };
         // A `static` has no variable, but somebody wrote down its type.
         let has_type = |owner: &str| {
@@ -2566,15 +2693,19 @@ impl<'a> Sites<'a> {
         };
         let name = self.name(node);
         let dangers = self.matcher.sinks.get(name).into_iter().flatten();
+        let dangers = dangers.filter(|danger| !danger.is_one_of(without));
+        let is_lent = |packages: &[&str]| {
+            !packages.is_empty()
+                && first.is_some_and(|first| self.may_be_lent(node, first, packages))
+        };
         let dangers = dangers.filter(|danger| match danger.owner {
             Some(_) if !danger.after_a_dot => false,
             Some(owner) => {
                 has_type(owner)
                     || first.is_some_and(|first| self.origins.is_a(first, owner, NameFit::Possible))
-                    || !danger.used_by.is_empty()
-                        && first.is_some_and(|first| self.may_be_lent(node, first, &danger.used_by))
+                    || is_lent(&danger.used_by)
             }
-            None => self.fits(node, first, &danger.argument.function),
+            None => self.fits(node, first, &danger.argument.function) || is_lent(&danger.used_by),
         });
         dangers.map(|danger| danger.argument.which).collect()
     }

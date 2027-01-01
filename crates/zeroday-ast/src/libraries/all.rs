@@ -25,11 +25,13 @@ pub struct Libraries {
     /// Those with a `*` at the end, without it.
     package_starts: Vec<(&'static str, PackageFact)>,
     databases: Vec<&'static str>,
+    /// See [`Libraries::with_yours`].
+    yours: Vec<Library>,
     /// For every name that nobody knows.
     unknown: Effect,
 }
 
-/// A name with a `..` in it, which stands for any number of parts.
+/// A name with a `..` in it, which stands for any number of parts. A `*` is exactly one.
 #[derive(Debug)]
 struct Pattern(Vec<&'static str>);
 
@@ -46,7 +48,7 @@ impl Pattern {
         for part in name.split("::") {
             let next = places.iter().flat_map(|&at| match self.0.get(at) {
                 Some(&"..") => self.after_any(at),
-                Some(&wanted) if wanted == part => self.after_any(at + 1),
+                Some(&wanted) if wanted == part || wanted == "*" => self.after_any(at + 1),
                 _ => Vec::new(),
             });
             places = next.collect();
@@ -132,6 +134,16 @@ impl Libraries {
         let mut all = Libraries::default();
         for file in files {
             all.entries.extend(file.entries);
+            for call in file.calls {
+                let (owner, name) = call.name.rsplit_once("::").unwrap_or(("", call.name));
+                all.entries.push(Entry {
+                    owner: Some(owner),
+                    name,
+                    inputs: None,
+                    is_method: call.is_method,
+                    effect: call.effect,
+                });
+            }
             for (name, fact) in file.types {
                 all.types.add(name, fact);
             }
@@ -162,6 +174,41 @@ impl Libraries {
         all.databases.sort_unstable();
         all.databases.dedup();
         all
+    }
+
+    /// Adds the files of a user. They are a layer of their own, which counts before all that we know.
+    ///
+    /// Fails if two of them describe the same call, because nobody knows which one counts.
+    pub fn with_yours(mut self, files: Vec<Library>) -> Result<Self, String> {
+        let mut known = HashMap::new();
+        for file in &files {
+            for call in &file.calls {
+                let Some(other) = known.insert(call.name, file.name) else {
+                    continue;
+                };
+                let name = call.name;
+                let what = match other == file.name {
+                    true => format!("the library file {other} describes {name} twice"),
+                    false => format!(
+                        "the library files {other} and {} both describe {name}",
+                        file.name
+                    ),
+                };
+                return Err(format!(
+                    "{what}. Write all of it in one place, and connect the parts with `and`"
+                ));
+            }
+            for &(name, fact) in &file.types {
+                self.types.add(name, fact);
+            }
+        }
+        self.yours = files;
+        Ok(self)
+    }
+
+    /// The files of the user.
+    pub fn yours(&self) -> &[Library] {
+        &self.yours
     }
 
     /// The place for what an entry says.

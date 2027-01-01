@@ -14,6 +14,7 @@ use crate::group::Group;
 use crate::ignore;
 use crate::index::Used;
 use crate::issue::{Issue, Opinion, give_ids, issues};
+use crate::libraries::{self, LibraryFiles, LibraryInfo};
 use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, list, one_line, unread_parts};
 use crate::rule::Rule;
@@ -43,6 +44,8 @@ pub struct Report {
     pub dropped: usize,
     pub questions: Questions,
     pub rules: Vec<RuleInfo>,
+    /// The library files of the user.
+    pub libraries: Vec<LibraryInfo>,
     /// Whether a rule crashed. The results are then not complete.
     pub rule_crashed: bool,
     /// What is new, if this was compared with an earlier commit.
@@ -167,7 +170,6 @@ impl Report {
 }
 
 /// How to scan.
-#[derive(Default)]
 pub struct Options<'a> {
     /// Without this, findings with questions are `untriaged`, or `unlikely` if the route is
     /// too long.
@@ -175,9 +177,11 @@ pub struct Options<'a> {
     /// Knows what methods are, also where nobody wrote down the type.
     /// There can be one for each set of features.
     pub indexes: &'a [Index],
+    /// What is known about libraries.
+    pub libraries: &'a LibraryFiles,
     /// Lets the AI model dismiss findings of every rule, also those on trial.
     pub trust_all: bool,
-    /// Ignores settings of rules that can hide a bug.
+    /// Ignores settings of rules and library files that can hide a bug.
     pub strict: bool,
     /// Lets comments in the code ignore an issue.
     pub with_comments: bool,
@@ -196,7 +200,7 @@ pub fn scan(
     options: &Options,
     every_way: bool,
 ) -> Result<Report> {
-    let version = Version::read(source, options.indexes)?;
+    let version = Version::read(source, options.indexes, options.libraries)?;
     Ok(version.find(rules, options, every_way).judge())
 }
 
@@ -208,9 +212,13 @@ pub struct Version<'s> {
 
 impl<'s> Version<'s> {
     /// Fails if there is nothing to scan.
-    pub fn read(source: &'s dyn Source, indexes: &[Index]) -> Result<Self> {
+    pub fn read(
+        source: &'s dyn Source,
+        indexes: &[Index],
+        libraries: &LibraryFiles,
+    ) -> Result<Self> {
         let texts = PlainTexts::new(source);
-        let mut loaded = load(&texts, None, indexes);
+        let mut loaded = load(&texts, None, indexes, libraries);
         if loaded.project.files().next().is_none() {
             bail!("{}", nothing_to_scan(&loaded.problems));
         }
@@ -365,7 +373,8 @@ impl Found<'_, '_> {
         problems.extend(too_long(&cases, &triaged.too_long));
         problems.extend(without_evidence(triaged.without_evidence));
         problems.extend(rule_problems(rules, &outcome.notes));
-        let hints = hints(rules, &outcome.notes);
+        let mut hints = hints(rules, &outcome.notes);
+        hints.extend(libraries::unused(project));
         problems.extend(hints.iter().cloned());
         let rule_crashed = !outcome.crashes.is_empty();
         problems.extend(outcome.problems);
@@ -390,6 +399,7 @@ impl Found<'_, '_> {
                 failure: triaged.failure,
             },
             rules: infos,
+            libraries: options.libraries.infos(),
             rule_crashed,
             new_since: None,
         }

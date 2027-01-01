@@ -12,6 +12,7 @@ use zeroday_sdk::Texts;
 
 use crate::crash::catch;
 use crate::index::{Used, look_up};
+use crate::libraries::LibraryFiles;
 use crate::packages;
 use crate::problem::Problem;
 use crate::source::{Source, is_rust};
@@ -27,7 +28,12 @@ pub struct Loaded {
 
 /// Reads every Rust file. `usual` is the package that files are in when there is
 /// no `Cargo.toml`.
-pub fn load(texts: &PlainTexts, usual: Option<Package>, indexes: &[Index]) -> Loaded {
+pub fn load(
+    texts: &PlainTexts,
+    usual: Option<Package>,
+    indexes: &[Index],
+    libraries: &LibraryFiles,
+) -> Loaded {
     let paths = texts.source.paths().iter();
     let (rust, other): (Vec<&String>, Vec<&String>) = paths.partition(|path| is_rust(path));
     let mut found = packages::find(other.into_iter(), |path| texts.read(path));
@@ -51,12 +57,7 @@ pub fn load(texts: &PlainTexts, usual: Option<Package>, indexes: &[Index]) -> Lo
     let indexed = look_up(indexes, &trees);
     found.problems.extend(indexed.problems);
     Loaded {
-        project: Project::with_known(
-            trees,
-            found.packages,
-            indexed.methods,
-            zeroday_libraries::known(),
-        ),
+        project: Project::with_known(trees, found.packages, indexed.methods, libraries.all()),
         problems: found.problems,
         index: (!indexes.is_empty()).then_some(indexed.used),
     }

@@ -1,6 +1,6 @@
 //! Lists and channels for many threads: `crossbeam`, `flume` and the ones of `tokio` and `futures`.
 
-use zeroday_ast::{CallFact, Library, TypeFact, is};
+use zeroday_ast::{CallFact, Facts, Library, TypeFact, is};
 
 pub fn library() -> Library {
     Library::rust("channels")

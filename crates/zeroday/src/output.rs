@@ -16,6 +16,7 @@ use zeroday_triage::Status;
 use crate::group::Group;
 use crate::index::Used;
 use crate::issue::is_id;
+use crate::libraries::LibraryInfo;
 use crate::problem::Problem;
 use crate::sarif::sarif;
 use crate::scan::{NewSince, Questions, Report, RuleInfo};
@@ -51,6 +52,8 @@ struct Manifest<'a> {
     skipped_in_tests: usize,
     questions: &'a Questions,
     rules: &'a [RuleInfo],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    libraries: &'a [LibraryInfo],
     groups: &'a [Group],
     issues: Vec<&'a str>,
     problems: &'a [Problem],
@@ -133,6 +136,7 @@ impl OutputFolder {
             skipped_in_tests: report.skipped_in_tests,
             questions: &report.questions,
             rules: &report.rules,
+            libraries: &report.libraries,
             groups: &report.groups,
             issues: report.issues.iter().map(|issue| &*issue.id).collect(),
             problems: &report.problems,

@@ -1,19 +1,19 @@
 //! `git2`.
 
-use zeroday_ast::{Library, READ_FILE, SEND_DATA, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, READ_FILE, SEND_DATA, WRITE_FILE, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("git2")
         .calls(
             &["git2::Repository"],
             &["discover", "open", "open_bare"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(&["git2::Repository"], &["open_ext"], does(READ_FILE, 0))
         .calls(
             &["git2::Repository"],
             &["init", "init_bare"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .calls(&["git2::Repository"], &["init_opts"], does(WRITE_FILE, 0))
         .calls(

@@ -120,6 +120,7 @@ impl<'a> Writer<'a> {
             is_unsure,
             asked,
             emptied,
+            adds,
         } = site;
         let mut borrowed: Vec<_> = borrowed.iter().collect();
         borrowed.sort_unstable();
@@ -130,8 +131,12 @@ impl<'a> Writer<'a> {
             "gives {} sinks {sinks:?} checked {checked:?} letters {lets_through:?} passed \
              {passed:?} keeps {keeps_fields} places {places:?} shown {is_shown} borrowed \
              {borrowed:?} commands {keeps_commands} kept {kept:?} unsure {is_unsure} asked \
-             {asked:?} emptied {emptied:?}",
-            self.outputs(outputs)
+             {asked:?} emptied {emptied:?}{}",
+            self.outputs(outputs),
+            match adds.is_empty() {
+                true => String::new(),
+                false => format!(" adds {adds:?}"),
+            }
         )
     }
 

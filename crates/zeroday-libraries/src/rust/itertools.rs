@@ -1,6 +1,6 @@
 //! `itertools`.
 
-use zeroday_ast::{Library, OfResult, Passes, of_result, passes};
+use zeroday_ast::{Facts, Library, OfResult, Passes, of_result, passes};
 
 pub fn library() -> Library {
     Library::rust("itertools")

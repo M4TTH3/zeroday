@@ -1,6 +1,6 @@
 //! `sea-query` and `sql-builder`, which put a query together.
 
-use zeroday_ast::{Library, Passes, passes};
+use zeroday_ast::{Facts, Library, Passes, passes};
 
 pub fn library() -> Library {
     Library::rust("sea_query")

@@ -1,6 +1,6 @@
 //! Functions of Rust itself by their full names.
 
-use zeroday_ast::{CallFact, Library, is};
+use zeroday_ast::{CallFact, Facts, Library, is};
 
 use super::{FILE, FILES};
 

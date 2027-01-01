@@ -1,13 +1,13 @@
 //! `imap`, `lettre`, `rumqttc`, `rust_socketio`, `tokio_socks` and `tonic`.
 
-use zeroday_ast::{Library, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, SEND_DATA, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("messages")
         .calls(
             &["tonic::transport::Channel", "tonic::transport::Endpoint"],
             &["from_shared"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .calls(
             &["tonic::transport::Channel", "tonic::transport::Endpoint"],
@@ -30,7 +30,7 @@ pub fn library() -> Library {
                 "lettre::transport::smtp::SmtpTransport",
             ],
             &["builder_dangerous", "from_url", "relay", "starttls_relay"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .calls(
             &["imap"],
@@ -40,7 +40,7 @@ pub fn library() -> Library {
         .calls(
             &["rumqttc::MqttOptions"],
             &["parse_url"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .calls(&["rumqttc::MqttOptions"], &["new"], does(SEND_DATA, 1))
         .calls(
@@ -49,6 +49,6 @@ pub fn library() -> Library {
                 "tokio_socks::tcp::Socks5Stream",
             ],
             &["connect"],
-            does(SEND_DATA, 1).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 1)),
         )
 }

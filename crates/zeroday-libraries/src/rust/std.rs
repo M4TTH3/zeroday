@@ -5,7 +5,9 @@ mod functions;
 mod methods;
 mod types;
 
-use zeroday_ast::{Library, READ_FILE, RUN_PROGRAM, SEND_DATA, WRITE_FILE, does};
+use zeroday_ast::{
+    Facts, Library, READ_FILE, RUN_PROGRAM, SEND_DATA, WRITE_FILE, also_after_a_dot, does,
+};
 
 pub fn library() -> Library {
     dangerous(functions::add(types::add(methods::add(Library::rust(
@@ -95,12 +97,12 @@ fn dangerous(library: Library) -> Library {
         .calls(
             FILE,
             &["open", "open_buffered"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(
             FILE,
             &["create", "create_buffered", "create_new"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .methods(
             &[
@@ -158,7 +160,7 @@ fn dangerous(library: Library) -> Library {
                 "tokio::net::TcpStream",
             ],
             &["connect"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .calls(
             &[

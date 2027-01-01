@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use zeroday_sdk::{Example, Finding, Notes, Sources, Trust};
 use zeroday_triage::{Cache, Case, Status, Triage};
 
+use crate::libraries::LibraryFiles;
 use crate::rule::Rule;
 use crate::sample::{Files, try_rule};
 
@@ -119,7 +120,7 @@ pub struct Tried {
 }
 
 /// Tries every example.
-pub fn try_all(rules: &[Rule], triage: &Triage) -> Tried {
+pub fn try_all(rules: &[Rule], libraries: &LibraryFiles, triage: &Triage) -> Tried {
     let examples = rules.iter().flat_map(|rule| {
         let examples = rule.examples.iter().enumerate();
         examples.map(move |(number, example)| (rule, describe(number, example), example))
@@ -127,7 +128,7 @@ pub fn try_all(rules: &[Rule], triage: &Triage) -> Tried {
     let examples: Vec<(&Rule, String, &Example)> = examples.collect();
     let results: Vec<_> = examples
         .par_iter()
-        .map(|(rule, _, example)| try_one(rule, example, triage))
+        .map(|(rule, _, example)| try_one(rule, libraries, example, triage))
         .collect();
 
     let mut tried = Tried {
@@ -146,21 +147,31 @@ pub fn try_all(rules: &[Rule], triage: &Triage) -> Tried {
 }
 
 /// The examples that the rule does not ask their question about.
-pub fn broken(rule: &Rule) -> Vec<String> {
+pub fn broken(rule: &Rule, libraries: &LibraryFiles) -> Vec<String> {
     let nobody = Triage {
         judge: Err("nobody is asked"),
         model: "",
         cache: &Cache::none(),
     };
     let examples = rule.examples.iter().enumerate();
-    let broken = examples.filter_map(|(number, example)| match try_one(rule, example, &nobody) {
-        Err(Trouble::Broken(what)) => Some(format!("{what}: {}", describe(number, example))),
-        _ => None,
-    });
+    let broken =
+        examples.filter_map(
+            |(number, example)| match try_one(rule, libraries, example, &nobody) {
+                Err(Trouble::Broken(what)) => {
+                    Some(format!("{what}: {}", describe(number, example)))
+                }
+                _ => None,
+            },
+        );
     broken.collect()
 }
 
-fn try_one(rule: &Rule, example: &Example, triage: &Triage) -> Result<Outcome, Trouble> {
+fn try_one(
+    rule: &Rule,
+    libraries: &LibraryFiles,
+    example: &Example,
+    triage: &Triage,
+) -> Result<Outcome, Trouble> {
     let mut files = Files::default();
     files.add(example.path, example.code);
     let mut rule = Rule::read(rule.plugin).map_err(|what| Trouble::Broken(what.to_string()))?;
@@ -168,7 +179,7 @@ fn try_one(rule: &Rule, example: &Example, triage: &Triage) -> Result<Outcome, T
     let ask = |rule: &Rule, sources: &Sources, findings, _: &Notes| {
         ask(rule, example, triage, sources, findings)
     };
-    try_rule(rule, &files, ask).unwrap_or_else(|what| Err(Trouble::Broken(what)))
+    try_rule(rule, libraries, &files, ask).unwrap_or_else(|what| Err(Trouble::Broken(what)))
 }
 
 fn ask(

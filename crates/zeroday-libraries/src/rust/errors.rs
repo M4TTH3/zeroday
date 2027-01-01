@@ -1,6 +1,6 @@
 //! `anyhow` and `eyre`.
 
-use zeroday_ast::{CallFact, Library, OfResult, Passes, is, of_result, passes};
+use zeroday_ast::{CallFact, Facts, Library, OfResult, Passes, is, of_result, passes};
 
 pub fn library() -> Library {
     Library::rust("errors")

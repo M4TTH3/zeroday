@@ -1,6 +1,6 @@
 //! `duct`, `execute`, `process_wrap`, `run_script`, `subprocess` and `xshell`.
 
-use zeroday_ast::{Library, READ_FILE, RUN_PROGRAM, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, READ_FILE, RUN_PROGRAM, WRITE_FILE, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("processes")
@@ -41,12 +41,12 @@ pub fn library() -> Library {
         .calls(
             &["subprocess::Exec"],
             &["cmd", "shell"],
-            does(RUN_PROGRAM, 0).also_after_a_dot(),
+            also_after_a_dot(does(RUN_PROGRAM, 0)),
         )
         .calls(
             &["subprocess::Popen"],
             &["create"],
-            does(RUN_PROGRAM, 0).also_after_a_dot(),
+            also_after_a_dot(does(RUN_PROGRAM, 0)),
         )
         .methods(
             &["xshell::Cmd", "xshell::Shell"],

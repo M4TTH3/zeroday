@@ -1,6 +1,6 @@
 //! `chromiumoxide`, `fantoccini`, `headless_chrome` and `thirtyfour`.
 
-use zeroday_ast::{Library, SEND_DATA, does, makes};
+use zeroday_ast::{Facts, Library, SEND_DATA, does, makes};
 
 pub fn library() -> Library {
     Library::rust("browsers")

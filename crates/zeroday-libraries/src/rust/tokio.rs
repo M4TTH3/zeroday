@@ -1,6 +1,6 @@
 //! `tokio` and the other programs that run futures or threads.
 
-use zeroday_ast::{CallFact, Library, PackageFact, Passes, TypeFact, is, passes};
+use zeroday_ast::{CallFact, Facts, Library, PackageFact, Passes, TypeFact, is, passes};
 
 pub fn library() -> Library {
     Library::rust("tokio")

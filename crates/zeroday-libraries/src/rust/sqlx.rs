@@ -1,6 +1,6 @@
 //! `sqlx`.
 
-use zeroday_ast::{Library, RUN_SQL, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, RUN_SQL, WRITE_FILE, does};
 
 pub fn library() -> Library {
     Library::rust("sqlx")

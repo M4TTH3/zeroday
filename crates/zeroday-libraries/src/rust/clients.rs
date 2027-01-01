@@ -1,6 +1,6 @@
 //! Types that do a job, such as a client or a connection, though their name does not end like one.
 
-use zeroday_ast::{CallFact, Library, TypeFact, is};
+use zeroday_ast::{CallFact, Facts, Library, TypeFact, is};
 
 pub fn library() -> Library {
     Library::rust("clients")

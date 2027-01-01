@@ -1,6 +1,8 @@
 //! `duckdb`, `libsql`, `rusqlite`, `sqlite` and `turso`.
 
-use zeroday_ast::{CallFact, Library, Passes, RUN_SQL, WRITE_FILE, does, is, passes};
+use zeroday_ast::{
+    CallFact, Facts, Library, Passes, RUN_SQL, WRITE_FILE, also_after_a_dot, does, is, passes,
+};
 
 pub fn library() -> Library {
     Library::rust("rusqlite")
@@ -42,7 +44,7 @@ pub fn library() -> Library {
                 "sqlite::Connection",
             ],
             &["open", "open_thread_safe"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         // A database in a file. Most of these make the file if it is not there.
         .calls(
@@ -58,7 +60,7 @@ pub fn library() -> Library {
         .calls(
             &["libsql::Builder"],
             &["new_local", "new_local_replica"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .calls(
             &["libsql::Builder"],

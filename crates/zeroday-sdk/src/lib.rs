@@ -103,12 +103,19 @@ pub use texts::UNKNOWN;
 pub use value_ends::ValueEnd;
 pub use walk::{Walk, Ways};
 pub use words::words;
+#[doc(hidden)]
+pub use zeroday_ast::check_name;
+pub use zeroday_ast::{
+    Adds, Concept, Effect, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA, WRITE_FILE, adds,
+    does, does_not, empties, passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
+};
 pub use zeroday_ast::{
     Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type, ValueEndKind,
 };
 pub use zeroday_flow::{
-    Argument, Cleaner, Function, HttpMethod, NumbersRead, Source, Taint, ValueOf, call, field,
-    input_of_type, method, numbers_read, parse_to_number, public_inputs, web_request_params,
+    Argument, CallsThat, Cleaner, Function, HttpMethod, NumbersRead, Sink, Source, Taint, ValueOf,
+    call, calls_that, field, input_of_type, method, numbers_read, parse_to_number, public_inputs,
+    web_request_params,
 };
 #[doc(hidden)]
-pub use zeroday_flow::{Options, check_name, guess};
+pub use zeroday_flow::{Options, guess, unused_calls};

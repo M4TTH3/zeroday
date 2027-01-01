@@ -311,6 +311,7 @@ Name a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
 | A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments. For a function that we know, a sink also has those like it in other libraries. `only_named_sinks` turns that off. `std::fs::File::open` stands for all that read a file, and `std::fs::File::create` for all that change one |
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
+| Every call that does something, in any library | `calls_that(SEND_DATA)`, only as a sink. Also `RUN_SQL`, `READ_FILE`, `WRITE_FILE`, `RUN_PROGRAM`, and [those of your own](#say-what-a-library-does) |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read, as in `log(&app)` |
 | What a function returns, or a call gives back | `value_of(code)`, with code that you find yourself. Errors only count with `.through_errors()` |
 | Anything else, or what goes into a call | `any_of(code)`, with code that you find yourself. For the value of a call, such as `load(id)` in `load(id).len()`, use `value_of` |
@@ -364,6 +365,53 @@ fn main() -> std::process::ExitCode {
 ```
 
 If the message is wrong after that, for example because of another `source`, change it with `with_message`.
+
+### Say what a library does
+
+zeroday cannot read the code of your libraries. It knows the common ones, and for all others it guesses that data comes out as it went in. If you use one that it does not know, describe its calls once, and every rule knows them:
+
+```rust,no_run
+use zeroday::plugins;
+use zeroday::rules::{RequestForgery, SqlInjection};
+use zeroday::sdk::{Library, RUN_SQL, adds, passes_nothing_on, passes_on, safe_for, sends_to};
+
+fn billing() -> Library {
+    Library::rust("billing")
+        // `client.fetch(url)` asks another server. Argument 0 is the client, so the address is 1.
+        .method("billing::Client::fetch", sends_to(1))
+        // `billing::quote(text)` gives a text that can do no harm in a database.
+        .call("billing::quote", passes_on(0).and(safe_for(RUN_SQL)))
+        .call("billing::count", passes_nothing_on())
+        // `bill.add(line)` puts the line into the bill.
+        .method("billing::Bill::add", adds(1).to(0))
+}
+
+fn main() -> std::process::ExitCode {
+    zeroday::run_with(plugins![SqlInjection, RequestForgery], [billing()])
+}
+```
+
+| What a call does | How to say it |
+|---|---|
+| Something dangerous with argument 1 | `sends_to(1)`, or `does(RUN_SQL, 1)`. The others are `READ_FILE`, `WRITE_FILE` and `RUN_PROGRAM` |
+| Something that only your rules care about | `does(SPEND_MONEY, 1)`, with a `const SPEND_MONEY: Concept = Concept::new("spend-money")`. A rule asks for it with `calls_that(SPEND_MONEY)` |
+| Its result only has argument 0 in it | `passes_on(0)`. For two arguments, `passes_on(0).and(passes_on(2))` |
+| Its result has nothing of its arguments | `passes_nothing_on()` |
+| Its result is safe in a database | `safe_for(RUN_SQL)`. For a path, name both `READ_FILE` and `WRITE_FILE` |
+| Its result is safe after the `?` of an address | `safe_in_url_query()` |
+| It puts argument 1 into argument 0 | `adds(1).to(0)` |
+| It empties argument 0 | `empties(0)` |
+| It does not do what zeroday thinks | `does_not(SEND_DATA)` |
+
+- **For a method, argument 0 is the value before the dot.** In a `Taint`, `arg(0)` is the first one in the brackets.
+- **Write the full name**, as for `billing::Client::fetch`. Your own functions work too, as `crate::text::clean`, and a macro as `billing::log!`.
+- **Types that hold no text**, such as an ID, go into `.harmless_types(&["billing::Id"])`. That only counts for rules with `parse_to_number()`.
+- **What a rule says counts first**, then your library files, then your code, then what zeroday knows.
+- **All that you say about one call is in one place.** If two files describe the same one, the scan stops.
+- **`safe_for` only helps rules of which every sink does something known.** If a rule has `call("crate::db::run_raw").arg(0)` as a sink, add `.call("crate::db::run_raw", does(RUN_SQL, 0))` to a library file. The rule `archive-path` has one that nobody describes.
+- **A mistake here hides bugs in all rules.** So the manifest lists everything that does not only add a danger, `scan --strict` ignores that, and `problems` has the calls that nothing in the project can be.
+
+Test a file together with a rule, with `zeroday::check(RequestForgery).library(billing()).file("src/lib.rs", code).finds(1)`.
 
 ## Ask the AI model
 

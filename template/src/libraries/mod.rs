@@ -1,0 +1,17 @@
+//! What the libraries that we use do with data, for those that zeroday does not know.
+
+use zeroday::sdk::Library;
+
+/// Write one file for each library, and add it here. For a library called `billing`, that is
+/// `mod billing;` above, and `billing::library()` in this list.
+///
+/// ```ignore
+/// use zeroday::sdk::{Library, sends_to};
+///
+/// pub fn library() -> Library {
+///     Library::rust("billing").method("billing::Client::fetch", sends_to(1))
+/// }
+/// ```
+pub fn all() -> Vec<Library> {
+    vec![]
+}

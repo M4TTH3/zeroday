@@ -2,7 +2,9 @@
 //! meaning,
 //! so these count for every type. What each fact means is at [`CallFact`].
 
-use zeroday_ast::{CallFact, InMap, Library, OfResult, Passes, in_map, is, of_result, passes};
+use zeroday_ast::{
+    CallFact, Facts, InMap, Library, OfResult, Passes, in_map, is, of_result, passes,
+};
 
 pub fn add(library: Library) -> Library {
     library

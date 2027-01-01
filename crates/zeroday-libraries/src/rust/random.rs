@@ -1,6 +1,6 @@
 //! `rand` and `getrandom`.
 
-use zeroday_ast::{CallFact, Library, is};
+use zeroday_ast::{CallFact, Facts, Library, is};
 
 pub fn library() -> Library {
     Library::rust("random")

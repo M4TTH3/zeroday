@@ -1,8 +1,8 @@
 //! Checks the names that a rule asks for. A name with a typo finds nothing, and that would look
 //! like good news.
 
+use zeroday_ast::check_name;
 use zeroday_ast::{Kind, Place, Project};
-use zeroday_flow::check_name;
 
 use crate::{Code, ProjectCx, RuleRun};
 

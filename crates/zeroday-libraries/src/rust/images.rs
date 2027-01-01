@@ -1,6 +1,6 @@
 //! `hound` and `image`.
 
-use zeroday_ast::{Library, READ_FILE, WRITE_FILE, does, makes};
+use zeroday_ast::{Facts, Library, READ_FILE, WRITE_FILE, also_after_a_dot, does, makes};
 
 pub fn library() -> Library {
     Library::rust("images")
@@ -31,12 +31,12 @@ pub fn library() -> Library {
                 "image::io::Reader",
             ],
             &["open"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(
             &["hound::WavWriter"],
             &["append"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .calls(&["hound::WavWriter"], &["create"], does(WRITE_FILE, 0))
         .calls(

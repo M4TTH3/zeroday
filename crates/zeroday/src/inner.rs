@@ -13,6 +13,7 @@ use zeroday_triage::{Cache, Cost, Failure, Judge, Reply, Request, Triage};
 
 use crate::engine;
 use crate::ignore;
+use crate::libraries::LibraryFiles;
 use crate::load::{PlainTexts, load};
 use crate::problem::one_line;
 use crate::rule::Rule;
@@ -21,9 +22,14 @@ use crate::source::Source;
 
 /// One text for everything that we know, sorted. `at` is a line such as `src/main.rs:12`, and
 /// without it each text is only a short code.
-pub fn inner(source: &dyn Source, rules: &[Rule], at: Option<&str>) -> Result<Vec<String>> {
+pub fn inner(
+    source: &dyn Source,
+    rules: &[Rule],
+    libraries: &LibraryFiles,
+    at: Option<&str>,
+) -> Result<Vec<String>> {
     let texts = PlainTexts::new(source);
-    let loaded = load(&texts, None, &[]);
+    let loaded = load(&texts, None, &[], libraries);
     let project = &loaded.project;
     let wanted = match at {
         None => Inner::Codes,

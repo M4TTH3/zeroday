@@ -1,10 +1,12 @@
 use zeroday::plugins;
 use zeroday::rules::{self, Adjust, Decision};
 use zeroday::sdk::{
-    Code, Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, Taint, Trust,
-    any_of, call, field, input_of_type, inputs_of, parse_to_number, web_request_params,
+    Code, Concept, Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, SEND_DATA,
+    Taint, Trust, any_of, call, calls_that, field, input_of_type, inputs_of, parse_to_number,
+    web_request_params,
 };
 
+use crate::libraries::SPEND_MONEY;
 use crate::snippets::Snippets;
 
 pub fn all() -> Vec<Box<dyn Plugin>> {
@@ -43,6 +45,8 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         rules::CommandInjection,
         rules::RequestForgery,
         rules::ArchivePath,
+        Visitors("sends-data", SEND_DATA),
+        Visitors("spends-money", SPEND_MONEY),
         Sql("sql-fast", Taint::fast),
         Sql("sql-normal", |sql| sql),
         Sql("sql-in-tests", |sql| sql),
@@ -303,6 +307,24 @@ impl Plugin for Handlers {
             .sink(field("crate::Page::html"));
         for route in cx.taint(pages) {
             out.report_route(&route, "text from outside in a page");
+        }
+    }
+}
+
+/// What a visitor sends goes into a call that does this.
+struct Visitors(&'static str, Concept);
+
+impl Plugin for Visitors {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let calls = Taint::new()
+            .source(web_request_params())
+            .sink(calls_that(self.1));
+        for route in cx.taint(calls) {
+            out.report_route(&route, "a visitor decides what this does");
         }
     }
 }

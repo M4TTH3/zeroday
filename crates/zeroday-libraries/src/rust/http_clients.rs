@@ -1,7 +1,7 @@
 //! `attohttpc`, `awc`, `curl`, `ehttp`, `eventsource_client`, `minreq`, `octocrab`, `spin_sdk`,
 //! `surf` and `ureq`.
 
-use zeroday_ast::{Library, PackageFact, RUN_SQL, SEND_DATA, does, makes};
+use zeroday_ast::{Facts, Library, PackageFact, RUN_SQL, SEND_DATA, also_after_a_dot, does, makes};
 
 pub fn library() -> Library {
     Library::rust("http_clients")
@@ -120,7 +120,7 @@ pub fn library() -> Library {
         .calls(
             &["eventsource_client::ClientBuilder"],
             &["for_url"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .calls(&["surf"], &["client"], makes("surf::Client"))
         .calls(&["ureq"], &["agent"], makes("ureq::Agent"))

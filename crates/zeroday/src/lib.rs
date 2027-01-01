@@ -42,6 +42,7 @@ mod ignore;
 mod index;
 mod inner;
 mod issue;
+mod libraries;
 mod load;
 mod outline;
 mod output;
@@ -59,7 +60,7 @@ mod settings;
 mod source;
 
 pub use check::{Check, check};
-pub use cli::run;
+pub use cli::{run, run_with};
 pub use zeroday_sdk as sdk;
 
 /// Makes the list of rules for [`run`].

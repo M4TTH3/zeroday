@@ -1,6 +1,6 @@
 //! Libraries that make hashes, and numbers out of random bits.
 
-use zeroday_ast::{Library, PackageFact};
+use zeroday_ast::{Facts, Library, PackageFact};
 
 pub fn library() -> Library {
     Library::rust("hashes")

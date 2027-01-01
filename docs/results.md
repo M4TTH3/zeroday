@@ -194,6 +194,7 @@ In a git repo, every `.rs` file that git tracks, and new ones it does not ignore
 | `dropped` | How many findings were cut off, because a rule reports far too much. `--fail-on` treats them as open |
 | `skipped_in_tests` | How many findings in test code were left out |
 | `rules` | For each rule, how many `seconds` it took, whether the model may dismiss its findings, its [limits](rules.md#change-the-limits), its `settings` that can hide a bug, and how many files it leaves out |
+| `libraries` | Your own [library files](rules.md#say-what-a-library-does), if you have some, with everything in them that can hide a bug |
 | `questions` | How many requests the model got, the cost, and why some have no answer |
 | `format` | Goes up if a change here could break your programs |
 

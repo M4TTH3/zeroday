@@ -1,6 +1,6 @@
 //! A value that one thread changes while others still use the old one.
 
-use zeroday_ast::{CallFact, Library, TypeFact, is};
+use zeroday_ast::{CallFact, Facts, Library, TypeFact, is};
 
 pub fn library() -> Library {
     Library::rust("arc_swap")

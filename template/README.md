@@ -44,6 +44,10 @@ This shows everything a rule or a `Decision` can use:
 cargo doc --open --manifest-path zeroday/Cargo.toml -p zeroday
 ```
 
+## Add a library
+
+zeroday knows common libraries such as sqlx and reqwest. If you use one that it does not know, or wrappers of your own around one, say once what its calls do. Then every rule knows. An AI agent can do this with [these instructions](.claude/skills/describe-a-library/SKILL.md), and `src/libraries/mod.rs` shows where it goes.
+
 ## When a rule is wrong
 
 For one odd place, say why it is fine in a comment:

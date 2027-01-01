@@ -1,6 +1,6 @@
 //! `elasticsearch`, `meilisearch_sdk` and `opensearch`.
 
-use zeroday_ast::{Library, PackageFact};
+use zeroday_ast::{Facts, Library, PackageFact};
 
 pub fn library() -> Library {
     Library::rust("search")

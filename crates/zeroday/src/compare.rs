@@ -144,7 +144,7 @@ pub fn scan_since<'c>(
     options: &Options,
     commits: &'c Commits,
 ) -> Result<Report> {
-    let version = Version::read(source, options.indexes)?;
+    let version = Version::read(source, options.indexes, options.libraries)?;
     let new_since = commits.new_since.as_ref();
     // Often both are the same, and one scan is enough.
     let approved_in = commits.approved_in.as_ref();
@@ -155,7 +155,7 @@ pub fn scan_since<'c>(
     let mut found = version.find(rules, options, every_way);
 
     // This only fails if there was nothing to scan yet. Then all issues are new.
-    let read = |commit: &'c Commit| Version::read(commit, &[]).ok();
+    let read = |commit: &'c Commit| Version::read(commit, &[], options.libraries).ok();
     let old = new_since.filter(|_| !found.is_empty()).and_then(read);
     let old = old.as_ref().map(|old| old.find(rules, options, true));
     // Nobody approved a way that is new, whatever is known about the shorter ones.

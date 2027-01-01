@@ -1,6 +1,6 @@
 //! `diesel` and `diesel_async`.
 
-use zeroday_ast::{CallFact, Library, RUN_SQL, TypeFact, does, is};
+use zeroday_ast::{CallFact, Facts, Library, RUN_SQL, TypeFact, does, is};
 
 pub fn library() -> Library {
     Library::rust("diesel")

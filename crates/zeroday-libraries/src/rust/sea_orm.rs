@@ -1,13 +1,13 @@
 //! `sea_orm` and `sea_query`.
 
-use zeroday_ast::{Library, RUN_SQL, does};
+use zeroday_ast::{Facts, Library, RUN_SQL, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("sea_orm")
         .calls(
             &["sea_orm::Statement"],
             &["from_sql_and_values", "from_string"],
-            does(RUN_SQL, 1).also_after_a_dot(),
+            also_after_a_dot(does(RUN_SQL, 1)),
         )
         .methods(
             &[
@@ -26,7 +26,7 @@ pub fn library() -> Library {
                 "sea_query::SimpleExpr",
             ],
             &["Custom", "cust"],
-            does(RUN_SQL, 0).also_after_a_dot(),
+            also_after_a_dot(does(RUN_SQL, 0)),
         )
         // A text in a query that is built.
         .calls(

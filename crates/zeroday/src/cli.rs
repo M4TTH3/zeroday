@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use zeroday_scip::Index;
-use zeroday_sdk::Plugin;
+use zeroday_sdk::{Library, Plugin};
 use zeroday_triage::{Missing, Status};
 
 use crate::compare::{Commits, scan_since};
@@ -19,6 +19,7 @@ use crate::git::{self, Commit};
 use crate::group::groups;
 use crate::inner::inner;
 use crate::issue::Issue;
+use crate::libraries::LibraryFiles;
 use crate::outline::outline;
 use crate::output::OutputFolder;
 use crate::problem::{one_line, printable};
@@ -173,8 +174,43 @@ impl FailOn {
 ///
 /// See [`plugins!`](crate::plugins) for how to make the list.
 pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
+    run_with(rules, [])
+}
+
+/// The same, with your own library files. They say what the calls of a library do that zeroday
+/// does not know, and count before what it knows.
+///
+/// ```no_run
+/// use zeroday::sdk::{Library, sends_to};
+/// use zeroday::{plugins, rules};
+///
+/// fn billing() -> Library {
+///     Library::rust("billing").method("billing::Client::fetch", sends_to(1))
+/// }
+///
+/// fn main() -> std::process::ExitCode {
+///     zeroday::run_with(plugins![rules::RequestForgery], [billing()])
+/// }
+/// ```
+pub fn run_with(
+    rules: Vec<Box<dyn Plugin>>,
+    libraries: impl IntoIterator<Item = Library>,
+) -> ExitCode {
     let command = Args::parse().command;
-    let result = Rule::read_all(&rules).and_then(|rules| match command {
+    let libraries = LibraryFiles::with(libraries.into_iter().collect());
+    let result = Rule::read_all(&rules).and_then(|rules| do_it(command, rules, libraries?));
+    result.map_or_else(
+        |error| {
+            let _ = writeln!(io::stderr(), "error: {}", printable(&format!("{error:#}")));
+            ExitCode::from(ERROR)
+        },
+        ExitCode::from,
+    )
+}
+
+/// Runs one command, and gives the exit code.
+fn do_it(command: Command, rules: Vec<Rule>, libraries: LibraryFiles) -> Result<u8> {
+    match command {
         Command::Scan {
             folder,
             out,
@@ -200,9 +236,14 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
             };
             let indexes = index.iter().map(|path| read_index(&source, path));
             let indexes: Vec<Index> = indexes.collect::<Result<_>>()?;
+            let libraries = match strict {
+                true => libraries.strict()?,
+                false => libraries,
+            };
             let options = Options {
                 triage: settings.as_ref().map(Settings::triage),
                 indexes: &indexes,
+                libraries: &libraries,
                 trust_all: false,
                 strict,
                 with_comments: !strict,
@@ -220,24 +261,22 @@ pub fn run(rules: Vec<Box<dyn Plugin>>) -> ExitCode {
                 Some(id) => vec![find_rule(rules, &id)?],
                 None => rules,
             };
-            check_questions(&rules)
+            check_questions(&rules, &libraries)
         }
         Command::CheckRule {
             rule,
             before,
             after,
             folder,
-        } => check_rule(find_rule(rules, &rule)?, &open(&folder)?, &before, &after),
-        Command::Inner { folder, at } => print_inner(&rules, &open(&folder)?, at.as_deref()),
+        } => {
+            let rule = find_rule(rules, &rule)?;
+            check_rule(rule, &libraries, &open(&folder)?, &before, &after)
+        }
+        Command::Inner { folder, at } => {
+            print_inner(&rules, &libraries, &open(&folder)?, at.as_deref())
+        }
         Command::Outline { code } => print_outline(&code),
-    });
-    result.map_or_else(
-        |error| {
-            let _ = writeln!(io::stderr(), "error: {}", printable(&format!("{error:#}")));
-            ExitCode::from(ERROR)
-        },
-        ExitCode::from,
-    )
+    }
 }
 
 /// The real path of a folder.
@@ -286,12 +325,12 @@ fn only_these<'a>(
     Ok((rules, others.iter().map(|rule| rule.id).collect()))
 }
 
-fn check_questions(rules: &[Rule]) -> Result<u8> {
+fn check_questions(rules: &[Rule], libraries: &LibraryFiles) -> Result<u8> {
     // The rules can be in the repo they are for.
     let here = std::env::current_dir()?.canonicalize()?;
     let settings = Settings::read(None, files::repo_around(&here))?;
     let Tried { cards, failure } =
-        engine::with_big_stacks(|| questions::try_all(rules, &settings.triage()));
+        engine::with_big_stacks(|| questions::try_all(rules, libraries, &settings.triage()));
     if let Some(what) = failure {
         for ((rule, question), card) in &cards {
             for note in card.broken_notes() {
@@ -323,12 +362,17 @@ fn print_outline(code: &str) -> Result<u8> {
     Ok(0)
 }
 
-fn print_inner(rules: &[Rule], root: &Path, at: Option<&str>) -> Result<u8> {
+fn print_inner(
+    rules: &[Rule],
+    libraries: &LibraryFiles,
+    root: &Path,
+    at: Option<&str>,
+) -> Result<u8> {
     let source = Folder {
         root,
         found: files::find(root)?,
     };
-    let lines = engine::with_big_stacks(|| inner(&source, rules, at))?;
+    let lines = engine::with_big_stacks(|| inner(&source, rules, libraries, at))?;
     let mut out = BufWriter::new(io::stdout().lock());
     for line in lines {
         writeln!(out, "{}", printable(&line))?;
@@ -337,11 +381,18 @@ fn print_inner(rules: &[Rule], root: &Path, at: Option<&str>) -> Result<u8> {
     Ok(0)
 }
 
-fn check_rule(rule: Rule, root: &Path, before: &str, after: &str) -> Result<u8> {
+fn check_rule(
+    rule: Rule,
+    libraries: &LibraryFiles,
+    root: &Path,
+    before: &str,
+    after: &str,
+) -> Result<u8> {
     let settings = Settings::read(None, Some(repo_of(root)))?;
     let (old, new) = (Commit::open(root, before)?, Commit::open(root, after)?);
-    let result =
-        engine::with_big_stacks(|| fix::compare(rule, &old, &new, Some(settings.triage())))?;
+    let result = engine::with_big_stacks(|| {
+        fix::compare(rule, libraries, &old, &new, Some(settings.triage()))
+    })?;
     // The answer has to be at the end, where one looks first.
     for problem in &result.problems {
         let line = format!("Warning: {} {}", problem.path, problem.what);

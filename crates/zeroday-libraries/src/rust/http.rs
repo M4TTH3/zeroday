@@ -1,6 +1,6 @@
 //! The package `http`, which servers and clients share.
 
-use zeroday_ast::{CallFact, Library, Passes, TypeFact, is, passes};
+use zeroday_ast::{CallFact, Facts, Library, Passes, TypeFact, is, passes};
 
 /// The types with functions that make a request.
 const NEW: &[&str] = &[

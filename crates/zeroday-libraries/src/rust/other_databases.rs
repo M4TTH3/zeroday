@@ -1,6 +1,6 @@
 //! `cdrs_tokio`, `neo4rs`, `odbc_api`, `oracle`, `rbatis`, `surrealdb` and `tiberius`.
 
-use zeroday_ast::{Library, RUN_SQL, does};
+use zeroday_ast::{Facts, Library, RUN_SQL, does};
 
 pub fn library() -> Library {
     Library::rust("other_databases")

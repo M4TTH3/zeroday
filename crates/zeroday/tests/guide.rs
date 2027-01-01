@@ -81,3 +81,24 @@ fn the_guide_for_agents_names_every_question() {
     assert!(missing.is_empty(), "not in the guide: {missing:?}");
     assert_eq!(left_out, LEFT_OUT, "these are not left out any more");
 }
+
+/// Everything that a library file can say has to be in the guide and in the skill.
+#[test]
+fn the_guides_know_what_a_library_file_can_say() {
+    const SKILL: &str =
+        include_str!("../../../template/.claude/skills/describe-a-library/SKILL.md");
+    const DOCS: &str = include_str!("../../../docs/rules.md");
+    let sdk = include_str!("../../zeroday-sdk/src/lib.rs");
+    let list = sdk.split("pub use zeroday_ast::{").nth(1).unwrap();
+    let names = list.split('}').next().unwrap().split(',').map(str::trim);
+    let names: Vec<&str> = names.filter(|name| !name.is_empty()).collect();
+    assert!(names.contains(&"passes_on"), "{names:?}");
+    for name in names.into_iter().chain(["harmless_types"]) {
+        // Nobody has to write the names of these types.
+        if ["Adds", "Effect"].contains(&name) {
+            continue;
+        }
+        assert!(SKILL.contains(name), "{name} is missing in the skill");
+        assert!(DOCS.contains(name), "{name} is missing in docs/rules.md");
+    }
+}

@@ -1,7 +1,7 @@
 //! Types where every method gives the same value back. Many others have a name such as `Request`
 //! or `Config`, so these have their full names.
 
-use zeroday_ast::{Library, TypeFact};
+use zeroday_ast::{Facts, Library, TypeFact};
 
 pub fn library() -> Library {
     Library::rust("builders").types(

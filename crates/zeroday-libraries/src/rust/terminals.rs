@@ -1,6 +1,6 @@
 //! `portable_pty` and `pty_process`.
 
-use zeroday_ast::{Library, RUN_PROGRAM, does};
+use zeroday_ast::{Facts, Library, RUN_PROGRAM, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("terminals")
@@ -20,7 +20,7 @@ pub fn library() -> Library {
                 "pty_process::blocking::Command",
             ],
             &["from_argv"],
-            does(RUN_PROGRAM, 0).also_after_a_dot(),
+            also_after_a_dot(does(RUN_PROGRAM, 0)),
         )
         .calls(
             &[

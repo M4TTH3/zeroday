@@ -1,6 +1,6 @@
 //! `tokio_tungstenite` and `tungstenite`.
 
-use zeroday_ast::{Library, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, SEND_DATA, does};
 
 pub fn library() -> Library {
     Library::rust("tungstenite").calls(

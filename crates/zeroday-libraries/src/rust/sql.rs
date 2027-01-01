@@ -1,6 +1,6 @@
 //! Commands for a database, by names that many libraries share.
 
-use zeroday_ast::{CallFact, Library, Passes, is, passes};
+use zeroday_ast::{CallFact, Facts, Library, Passes, is, passes};
 
 pub fn library() -> Library {
     Library::rust("sql")

@@ -1,6 +1,8 @@
 //! `heed`, `redb`, `redis`, `rocksdb` and `sled`.
 
-use zeroday_ast::{Library, PackageFact, READ_FILE, SEND_DATA, WRITE_FILE, does};
+use zeroday_ast::{
+    Facts, Library, PackageFact, READ_FILE, SEND_DATA, WRITE_FILE, also_after_a_dot, does,
+};
 
 pub fn library() -> Library {
     Library::rust("key_value_stores")
@@ -10,38 +12,38 @@ pub fn library() -> Library {
         .calls(
             &["heed::EnvOpenOptions"],
             &["create"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .methods(&["redb::Builder"], &["create", "open"], does(WRITE_FILE, 1))
         .calls(
             &["redb::Database"],
             &["create", "open"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .calls(
             &["redb::ReadOnlyDatabase"],
             &["open"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .calls(
             &["rocksdb::DB"],
             &["open_default"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .calls(
             &["rocksdb::DB"],
             &["destroy", "open", "open_cf", "repair"],
-            does(WRITE_FILE, 1).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 1)),
         )
         .calls(
             &["rocksdb::DB"],
             &["list_cf", "open_for_read_only"],
-            does(READ_FILE, 1).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 1)),
         )
         .calls(
             &["redis::Client"],
             &["open"],
-            does(SEND_DATA, 0).also_after_a_dot(),
+            also_after_a_dot(does(SEND_DATA, 0)),
         )
         .packages(&["redis*"], PackageFact::OtherClient)
 }

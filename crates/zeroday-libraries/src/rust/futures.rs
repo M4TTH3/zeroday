@@ -1,6 +1,6 @@
 //! `futures` and its smaller versions.
 
-use zeroday_ast::{CallFact, Library, OfResult, PackageFact, is, of_result};
+use zeroday_ast::{CallFact, Facts, Library, OfResult, PackageFact, is, of_result};
 
 pub fn library() -> Library {
     Library::rust("futures")

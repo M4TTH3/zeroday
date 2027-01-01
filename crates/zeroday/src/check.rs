@@ -1,7 +1,8 @@
 //! Tests a rule on code that is written in the test.
 
-use zeroday_sdk::{Finding, Plugin};
+use zeroday_sdk::{Finding, Library, Plugin};
 
+use crate::libraries::{LibraryFiles, unused};
 use crate::rule::Rule;
 use crate::sample::{Files, try_rule};
 use crate::scan::{hints, rule_problems};
@@ -20,6 +21,7 @@ use crate::{engine, questions};
 pub fn check(rule: impl Plugin + 'static) -> Check {
     Check {
         rule: Box::new(rule),
+        libraries: Vec::new(),
         files: Files::default(),
     }
 }
@@ -27,6 +29,7 @@ pub fn check(rule: impl Plugin + 'static) -> Check {
 /// A rule and the files to test it on.
 pub struct Check {
     rule: Box<dyn Plugin>,
+    libraries: Vec<Library>,
     files: Files,
 }
 
@@ -42,6 +45,28 @@ impl Check {
     /// `bytes` in `use bytes::Bytes` is a package, or a module of `lib`.
     pub fn file(mut self, path: &str, text: &str) -> Self {
         self.files.add(path, text);
+        self
+    }
+
+    /// Adds one of your own library files.
+    ///
+    /// ```
+    /// use zeroday::sdk::{Library, sends_to};
+    /// use zeroday::{check, rules::RequestForgery};
+    ///
+    /// let billing = Library::rust("billing").method("billing::Client::fetch", sends_to(1));
+    /// check(RequestForgery)
+    ///     .library(billing)
+    ///     .file(
+    ///         "src/lib.rs",
+    ///         "async fn pay(Query(url): Query<String>, billing: billing::Client) {
+    ///              billing.fetch(&url).await;
+    ///          }",
+    ///     )
+    ///     .finds(1);
+    /// ```
+    pub fn library(mut self, library: Library) -> Self {
+        self.libraries.push(library);
         self
     }
 
@@ -134,7 +159,13 @@ impl Check {
     pub(crate) fn work_time(&self, count: usize) -> std::time::Duration {
         let work = || {
             let start = zeroday_rust::thread_time();
-            let found = try_rule(self.settings(), &self.files, |_, _, found, _| found.len());
+            let libraries = self.library_files();
+            let found = try_rule(
+                self.settings(),
+                &libraries,
+                &self.files,
+                |_, _, found, _| found.len(),
+            );
             assert_eq!(found, Ok(count));
             zeroday_rust::thread_time() - start
         };
@@ -146,13 +177,20 @@ impl Check {
     #[track_caller]
     fn look(&self) -> (Vec<Finding>, Vec<String>) {
         let rule = self.settings();
+        let libraries = self.library_files();
         let result = engine::with_big_stacks(|| {
-            try_rule(rule, &self.files, |rule, _, found, notes| {
-                let (rule, notes) = (std::slice::from_ref(rule), std::slice::from_ref(notes));
-                let problems = rule_problems(rule, notes).into_iter();
-                let problems = problems.chain(hints(rule, notes));
-                (found, problems.map(|problem| problem.what).collect())
-            })
+            try_rule(
+                rule,
+                &libraries,
+                &self.files,
+                |rule, sources, found, notes| {
+                    let (rule, notes) = (std::slice::from_ref(rule), std::slice::from_ref(notes));
+                    let problems = rule_problems(rule, notes).into_iter();
+                    let problems = problems.chain(hints(rule, notes));
+                    let problems = problems.chain(unused(sources.project()));
+                    (found, problems.map(|problem| problem.what).collect())
+                },
+            )
         });
         result.unwrap_or_else(|problem| panic!("{problem}"))
     }
@@ -166,8 +204,15 @@ impl Check {
     #[track_caller]
     pub fn examples_fit(&self) {
         let rule = self.settings();
-        let broken = engine::with_big_stacks(|| questions::broken(&rule));
+        let libraries = self.library_files();
+        let broken = engine::with_big_stacks(|| questions::broken(&rule, &libraries));
         assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+
+    #[track_caller]
+    fn library_files(&self) -> LibraryFiles {
+        let files = LibraryFiles::with(self.libraries.clone());
+        files.unwrap_or_else(|problem| panic!("{problem}"))
     }
 
     #[track_caller]

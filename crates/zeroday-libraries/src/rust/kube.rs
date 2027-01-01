@@ -1,6 +1,6 @@
 //! `bollard`, `kube` and `kube_client`.
 
-use zeroday_ast::{Library, RUN_PROGRAM, does};
+use zeroday_ast::{Facts, Library, RUN_PROGRAM, does};
 
 pub fn library() -> Library {
     Library::rust("kube")

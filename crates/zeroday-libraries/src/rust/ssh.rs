@@ -1,6 +1,6 @@
 //! `openssh`, `russh` and `ssh2`.
 
-use zeroday_ast::{Library, RUN_PROGRAM, SEND_DATA, does, makes};
+use zeroday_ast::{Facts, Library, RUN_PROGRAM, SEND_DATA, also_after_a_dot, does, makes};
 
 pub fn library() -> Library {
     Library::rust("ssh")
@@ -12,7 +12,7 @@ pub fn library() -> Library {
         .calls(
             &["openssh::OwningCommand"],
             &["from_argv"],
-            does(RUN_PROGRAM, 0).also_after_a_dot(),
+            also_after_a_dot(does(RUN_PROGRAM, 0)),
         )
         .calls(&["openssh::OwningCommand"], &["new"], does(RUN_PROGRAM, 0))
         // On another computer, or in a container.

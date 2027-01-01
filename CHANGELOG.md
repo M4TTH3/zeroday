@@ -67,8 +67,13 @@ A changed variable can be a sink too. Data can also come from every number out o
 
 To guess less, use `is_surely_named` and `sure_targets` for what makes code fine, and `is_named` and `possible_targets` for what may be a problem. The manifest lists every `crate::` name that does not exist, and `scan --rule my-rule` runs one rule alone.
 
+**For libraries that zeroday does not know**
+
+Say once what the calls of a library do, and every rule knows it. Start the program with `zeroday::run_with(rules, [billing()])`. A rule can also ask for all calls that do something, in any library, with `calls_that(SEND_DATA)`. [How that works](docs/rules.md#say-what-a-library-does)
+
 **For your AI agent**
 
+- A new skill, `describe-a-library`, reads a library and writes such a file with a test.
 - A new skill, `judge-zeroday-issues`, goes through the list and says what is real.
 - The model gets the code of each helper once, and more secrets are hidden from it.
 

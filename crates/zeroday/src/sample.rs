@@ -4,6 +4,7 @@ use zeroday_ast::{Package, Unread, Why};
 use zeroday_sdk::{Finding, Notes, Sources};
 
 use crate::engine;
+use crate::libraries::LibraryFiles;
 use crate::load::{Loaded, PlainTexts, load};
 use crate::problem::{Problem, unread_parts};
 use crate::rule::Rule;
@@ -12,6 +13,7 @@ use crate::source::Source;
 /// Runs a rule on some files, and `then` something with what it found.
 pub fn try_rule<T>(
     rule: Rule,
+    libraries: &LibraryFiles,
     files: &Files,
     then: impl FnOnce(&Rule, &Sources, Vec<Finding>, &Notes) -> T,
 ) -> Result<T, String> {
@@ -24,7 +26,7 @@ pub fn try_rule<T>(
         project,
         mut problems,
         ..
-    } = load(&texts, Some(usual), &[]);
+    } = load(&texts, Some(usual), &[], libraries);
     // Real code often has a macro that nobody can read, or a `mod` for a file
     // that is not part of the test.
     let is_minor =

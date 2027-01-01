@@ -1,6 +1,6 @@
 //! `atomicwrites`, `fs_extra`, `glob`, `remove_dir_all` and `trash`.
 
-use zeroday_ast::{Library, READ_FILE, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, READ_FILE, WRITE_FILE, does};
 
 pub fn library() -> Library {
     Library::rust("files")

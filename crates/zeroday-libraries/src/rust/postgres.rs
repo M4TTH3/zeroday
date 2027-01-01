@@ -1,6 +1,6 @@
 //! `deadpool_postgres`, `postgres` and `tokio_postgres`.
 
-use zeroday_ast::{Library, RUN_SQL, does};
+use zeroday_ast::{Facts, Library, RUN_SQL, does};
 
 pub fn library() -> Library {
     Library::rust("postgres").methods(

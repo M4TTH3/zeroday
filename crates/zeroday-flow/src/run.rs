@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Inner, Kind, NodeId, Place, Project, Targets, Tree};
+use zeroday_ast::{Concept, Inner, Kind, NodeId, Place, Project, Targets, Tree};
 
 use crate::build::{Given, Setting, given_back};
 use crate::constants::{FixedInputs, InputFinder};
@@ -19,7 +19,7 @@ use crate::marks::Label;
 use crate::picked;
 use crate::route::Route;
 use crate::site::{Made, Matcher, Sites, may_be, no_checks};
-use crate::taint::{Called, Function, NameFit, Origin, Speed, Taint, call};
+use crate::taint::{Called, Function, NameFit, Origin, Speed, Taint, call, label_of};
 use crate::walk::walk;
 use crate::ways::Ways;
 
@@ -103,7 +103,8 @@ impl Default for Options {
 /// If there is no source or no sink. Such a rule could never find anything.
 pub fn find_routes(project: &Project, taint: &Taint, options: Options) -> Outcome {
     assert!(!taint.sources.is_empty(), "a Taint needs a source");
-    assert!(!taint.sinks.is_empty(), "a Taint needs a sink");
+    let has_sink = !taint.sinks.is_empty() || !taint.concepts.is_empty();
+    assert!(has_sink, "a Taint needs a sink");
     let used = match options.is_strict {
         true => &taint.clone().strict(),
         false => taint,
@@ -342,6 +343,41 @@ fn short_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> 
         .collect()
 }
 
+/// The calls that a library file of the user describes and that nothing in the project can be, with
+/// the name of the file.
+pub fn unused_calls(project: &Project) -> Vec<(&'static str, &'static str)> {
+    let described = project.libraries().yours().iter();
+    let described =
+        described.flat_map(|file| file.described().iter().map(move |call| (file, call)));
+    let files: Vec<_> = project.files().collect();
+    let is_used = |name: &'static str| {
+        let function = picked::possible(project, name);
+        if let Some(picked) = function.picked() {
+            return !picked.is_empty();
+        }
+        let last = name.rsplit("::").next().unwrap_or(name);
+        files.par_iter().any(|&(id, file)| {
+            file.tree.nodes().any(|node| match file.tree.kind(node) {
+                // Nobody may know the type of `client`, so that can be it.
+                Kind::MethodCall { method, .. } if file.tree.text(*method) == last => true,
+                _ => may_be(project, Place { file: id, node }, &function),
+            })
+        })
+    };
+    let unused = described.filter(|(_, call)| !is_used(call.name));
+    unused.map(|(file, call)| (file.name, call.name)).collect()
+}
+
+/// Whether a library file describes a call that does this.
+fn is_known(project: &Project, concept: Concept) -> bool {
+    let libraries = project.libraries();
+    let yours = libraries.yours().iter();
+    let yours = yours.flat_map(|file| file.described().iter().map(|call| &call.effect));
+    let ours = libraries.entries().iter().map(|entry| &entry.effect);
+    let mut does = yours.chain(ours).flat_map(|effect| &effect.does);
+    does.any(|&(other, _)| other == concept)
+}
+
 /// The same as [`Outcome::unused`], for a [`Taint`] that nobody follows.
 pub fn unused_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
     unused(project, &picked::find(project, taint.clone()))
@@ -390,9 +426,15 @@ fn unused(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> {
             })
         })
     };
-    own.filter(|(_, name, named)| !is_used(named) && !exists(project, name))
-        .map(|(setting, name, _)| (setting, name))
-        .collect()
+    let unused = own.filter(|(_, name, named)| !is_used(named) && !exists(project, name));
+    let unused = unused.map(|(setting, name, _)| (setting, name));
+    // Nothing does it in any library file, so this can be a typo.
+    let unknown = taint
+        .concepts
+        .iter()
+        .filter(|&&concept| !is_known(project, concept));
+    let unknown = unknown.map(|&concept| ("sink", label_of(concept)));
+    unused.chain(unknown).collect()
 }
 
 /// Whether the project defines this function, macro, type or field.

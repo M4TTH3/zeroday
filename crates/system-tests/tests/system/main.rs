@@ -14,6 +14,7 @@ mod ids;
 mod ignore;
 mod index;
 mod inner;
+mod libraries;
 mod outline;
 mod output;
 mod questions;

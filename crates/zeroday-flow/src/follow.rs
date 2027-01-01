@@ -970,6 +970,9 @@ impl<'a> Follower<'a> {
         }
         let mut came = CallOutput::new(self.fields());
         self.come_out(&mut came, &given, site);
+        for &(from, to) in &site.adds {
+            came.add_to(&given, from, to);
+        }
         self.hand_on(fact, id, node, call, &given);
         if self.sites.matcher.taint.through_fields {
             self.give_away(id, node, call, &given, site);
@@ -1113,6 +1116,9 @@ impl<'a> Follower<'a> {
                 Output::Library(Passes::All) => came.add(given, &all, shown),
                 Output::InMap(does) => came.add_in_map(given, *does, shown),
                 Output::Library(Passes::Nothing) => {}
+                Output::Library(Passes::Only(inputs)) => {
+                    came.add(given, &inputs.numbers().collect::<Vec<_>>(), shown);
+                }
                 Output::Library(Passes::First) => came.add(given, &[0], shown),
                 Output::Library(Passes::FirstTwo) => {
                     came.add(given, &all[..all.len().min(2)], shown);
@@ -2087,6 +2093,14 @@ impl<'a> CallOutput<'a> {
             }
             self.result.push((others, stop, inside));
         }
+    }
+
+    /// One argument ends up in another one, and nothing else changes.
+    fn add_to(&mut self, given: &CallInput, from: usize, to: usize) {
+        let marks = given.args.get(from).into_iter().flatten();
+        let marks = marks.map(|(mark, &trace)| (mark.vague(), trace));
+        let change = (marks.collect(), given.stop, None);
+        self.changes.entry(to).or_default().push(change);
     }
 
     fn add_changes(&mut self, holders: &Holders, given: &CallInput, shown: Option<Stop>) {

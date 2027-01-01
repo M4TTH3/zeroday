@@ -1,6 +1,6 @@
 //! What many web frameworks have in common, by the last names of it.
 
-use zeroday_ast::{CallFact, Library, PackageFact, Passes, TypeFact, is, passes};
+use zeroday_ast::{CallFact, Facts, Library, PackageFact, Passes, TypeFact, is, passes};
 
 pub fn library() -> Library {
     Library::rust("web")
@@ -226,8 +226,8 @@ pub fn library() -> Library {
             TypeFact::HoldsHandlers,
         )
         .types(&["tonic::..::Request"], TypeFact::ForServers)
-        .methods(&["..::Next"], &["call", "run"], is(&[CallFact::Asks]))
-        .call("..::axum::serve", is(&[CallFact::Middleware]))
+        .methods(&["..::*::Next"], &["call", "run"], is(&[CallFact::Asks]))
+        .calls(&["..::axum"], &["serve"], is(&[CallFact::Middleware]))
         .calls(
             &["..::InterceptedService"],
             &["new"],

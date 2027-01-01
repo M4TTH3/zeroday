@@ -1,19 +1,19 @@
 //! `calamine`, `csv`, `lopdf` and `tantivy`.
 
-use zeroday_ast::{Library, READ_FILE, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, READ_FILE, WRITE_FILE, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("file_formats")
         .calls(
             &["csv::Reader"],
             &["from_path"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .methods(&["csv::ReaderBuilder"], &["from_path"], does(READ_FILE, 1))
         .calls(
             &["csv::Writer"],
             &["from_path"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .methods(&["csv::WriterBuilder"], &["from_path"], does(WRITE_FILE, 1))
         .calls(
@@ -24,7 +24,7 @@ pub fn library() -> Library {
         .calls(
             &["lopdf::Document", "lopdf::IncrementalDocument"],
             &["load"],
-            does(READ_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(READ_FILE, 0)),
         )
         .methods(
             &["lopdf::Document", "lopdf::IncrementalDocument"],
@@ -34,7 +34,7 @@ pub fn library() -> Library {
         .calls(
             &["tantivy::Index"],
             &["open_in_dir"],
-            does(WRITE_FILE, 0).also_after_a_dot(),
+            also_after_a_dot(does(WRITE_FILE, 0)),
         )
         .calls(&["tantivy::Index"], &["create_in_dir"], does(WRITE_FILE, 0))
 }

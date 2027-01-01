@@ -21,6 +21,35 @@ pub enum Passes {
     Closure,
     /// The same, or its second argument, which is the `other` in `x.map_or(other, f)`.
     ClosureOrOther,
+    /// Only these.
+    Only(Inputs),
+}
+
+/// Some of the arguments of a call, by number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inputs(u32);
+
+impl Inputs {
+    /// Only this one.
+    ///
+    /// # Panics
+    ///
+    /// If no real function has so many arguments.
+    #[track_caller]
+    pub fn one(number: usize) -> Self {
+        assert!(number < 32, "a call has no argument number {number}");
+        Inputs(1 << number)
+    }
+
+    /// The arguments that are in one of both.
+    pub fn and(self, other: Inputs) -> Self {
+        Inputs(self.0 | other.0)
+    }
+
+    /// Their numbers, with the smallest first.
+    pub fn numbers(self) -> impl Iterator<Item = usize> {
+        (0..32).filter(move |number| self.0 & 1 << number != 0)
+    }
 }
 
 /// What a method of a map does. The keys have a place of their own in it, because a name that

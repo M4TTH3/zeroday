@@ -14,6 +14,7 @@ use crate::fake_jev::{FakeJev, KEY};
 pub struct SystemTest {
     folder: TempDir,
     rules: &'static str,
+    libraries: &'static str,
     jev: FakeJev,
 }
 
@@ -35,6 +36,7 @@ impl SystemTest {
         let test = SystemTest {
             folder: tempfile::tempdir().unwrap(),
             rules: "unwrap",
+            libraries: "",
             jev: FakeJev::start(),
         };
         fs::create_dir(test.repo()).unwrap();
@@ -62,6 +64,12 @@ impl SystemTest {
     /// `unwrap`.
     pub fn rules(mut self, rules: &'static str) -> Self {
         self.rules = rules;
+        self
+    }
+
+    /// Which library files to use, by name, with commas in between. The default is none.
+    pub fn libraries(mut self, libraries: &'static str) -> Self {
+        self.libraries = libraries;
         self
     }
 
@@ -202,6 +210,7 @@ impl SystemTest {
     fn set_up<'c>(&self, command: &'c mut Command, name: &str) -> &'c mut Command {
         self.clean(command)
             .env("RULES", self.rules)
+            .env("LIBRARIES", self.libraries)
             .env("XDG_CACHE_HOME", self.home())
             .env("ZERODAY_API_KEY", KEY)
             .env("ZERODAY_API_URL", self.jev.url())

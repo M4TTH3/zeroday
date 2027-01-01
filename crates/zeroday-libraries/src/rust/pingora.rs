@@ -1,6 +1,6 @@
 //! `pingora` and `pingora_core`.
 
-use zeroday_ast::{Library, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, SEND_DATA, does};
 
 pub fn library() -> Library {
     Library::rust("pingora").calls(

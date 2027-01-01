@@ -69,6 +69,7 @@ mod visitors;
 mod walk;
 mod warp;
 mod ways;
+mod yours;
 
 pub use addresses::UNKNOWN;
 pub use behind::{has_input, is_behind};
@@ -79,8 +80,9 @@ pub use library::is_only_a_note;
 pub use numbers::{NumbersRead, numbers_read};
 pub use pattern::pattern_of;
 pub use route::{Route, Stop};
-pub use run::{Options, Outcome, find_routes, unused_names};
+pub use run::{Options, Outcome, find_routes, unused_calls, unused_names};
 pub use taint::{
-    Argument, Cleaner, Function, Source, Taint, ValueOf, any_of, call, check_name, field,
-    input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of, web_request_params,
+    Argument, CallsThat, Cleaner, Function, Sink, Source, Taint, ValueOf, any_of, call, calls_that,
+    field, input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of,
+    web_request_params,
 };

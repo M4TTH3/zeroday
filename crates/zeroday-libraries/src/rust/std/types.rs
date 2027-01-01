@@ -1,6 +1,6 @@
 //! The types of Rust itself, by their last names.
 
-use zeroday_ast::{LIST, Library, PackageFact, TypeFact};
+use zeroday_ast::{Facts, LIST, Library, PackageFact, TypeFact};
 
 pub fn add(library: Library) -> Library {
     library

@@ -1,6 +1,6 @@
 //! `camino_tempfile` and `tempfile`.
 
-use zeroday_ast::{Library, WRITE_FILE, does};
+use zeroday_ast::{Facts, Library, WRITE_FILE, does};
 
 pub fn library() -> Library {
     Library::rust("tempfile")

@@ -6,6 +6,7 @@ use anyhow::Result;
 use zeroday_triage::{Status, Triage};
 
 use crate::issue::Issue;
+use crate::libraries::LibraryFiles;
 use crate::problem::Problem;
 use crate::rule::Rule;
 use crate::scan::{Options, scan};
@@ -44,12 +45,14 @@ impl Comparison {
 /// dismisses or calls `unlikely` does not count, even for a rule on trial.
 pub fn compare(
     rule: Rule,
+    libraries: &LibraryFiles,
     before: &dyn Source,
     after: &dyn Source,
     triage: Option<Triage>,
 ) -> Result<Comparison> {
     let options = Options {
         indexes: &[],
+        libraries,
         triage,
         trust_all: true,
         strict: false,

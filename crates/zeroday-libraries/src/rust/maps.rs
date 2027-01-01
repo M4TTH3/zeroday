@@ -1,6 +1,6 @@
 //! Maps, lists and caches of `dashmap`, `im`, `indexmap`, `lru`, `moka`, `arrayvec` and `smallvec`.
 
-use zeroday_ast::{CallFact, InMap, Library, Passes, TypeFact, in_map, is, passes};
+use zeroday_ast::{CallFact, Facts, InMap, Library, Passes, TypeFact, in_map, is, passes};
 
 pub fn library() -> Library {
     Library::rust("maps")

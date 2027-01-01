@@ -21,13 +21,11 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
     let look = |function: &mut Function, role: Role, which: Which| {
         function.fit = role.fit();
         let picked = match function.called {
-            Called::Name(name) => match name.strip_suffix('!') {
-                Some(name) => macros(project, name, function.label(), role),
-                None => {
-                    function.own = own(project, name, role).map(Arc::new);
-                    return;
-                }
-            },
+            Called::Name(name) => {
+                let found = by_name(project, name, role);
+                (function.called, function.own) = (found.called, found.own);
+                return;
+            }
             Called::Method(_) | Called::Picked(_) => return,
             Called::Field(name) => field(project, name, role),
             Called::AnyOf(ref places, _) => any_of(project, places, function.label(), role, which),
@@ -86,6 +84,30 @@ pub fn find(project: &Project, mut taint: Taint) -> Taint {
         }
     }
     taint
+}
+
+/// A function or macro by its full name.
+fn by_name(project: &Project, name: &'static str, role: Role) -> Function {
+    let mut function = Function::new(Called::Name(name));
+    function.fit = role.fit();
+    match name.strip_suffix('!') {
+        Some(name) => {
+            let picked = macros(project, name, function.label(), role);
+            function.called = Called::Picked(Arc::new(picked));
+        }
+        None => function.own = own(project, name, role).map(Arc::new),
+    }
+    function
+}
+
+/// The function that a library file describes, where nothing else may have its name.
+pub fn trusted(project: &Project, name: &'static str) -> Function {
+    by_name(project, name, Role::Check)
+}
+
+/// The same, also where it is only possible that this is the one.
+pub fn possible(project: &Project, name: &'static str) -> Function {
+    by_name(project, name, Role::Sink)
 }
 
 /// The calls of the project's own functions with this name. `None` if there is no such

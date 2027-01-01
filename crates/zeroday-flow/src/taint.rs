@@ -5,7 +5,7 @@ use std::panic::Location;
 use std::path::Path;
 use std::sync::Arc;
 
-use zeroday_ast::{Place, Project};
+use zeroday_ast::{Concept, Place, Project, check_name};
 
 use crate::graph;
 use crate::numbers::NumbersRead;
@@ -198,64 +198,6 @@ pub fn field(name: &'static str) -> ValueOf {
     ValueOf(Function::new(Called::Field(name)))
 }
 
-/// What [`Type::name`](zeroday_ast::Type) is for a type that has no name in Rust.
-const UNNAMED: &[&str] = &[
-    zeroday_ast::TUPLE,
-    zeroday_ast::LIST,
-    zeroday_ast::POINTER,
-    zeroday_ast::UNKNOWN_ERROR,
-];
-
-/// Stops at a name that would never be found.
-///
-/// Every name that zeroday gives itself is fine. That can be `y/a/a::load` for the second package
-/// called `a`, `<T>::LEN`, `(tuple)`, or the `$name` in a macro.
-///
-/// # Panics
-///
-/// If nothing can have this name.
-#[track_caller]
-pub fn check_name(name: &str) {
-    let first = name.split("::").next().unwrap_or(name);
-    assert!(
-        !["self", "super", "Self"].contains(&first),
-        "{name:?} means something else in every file. Start with crate::"
-    );
-    assert!(
-        can_be_found(name),
-        "nothing in Rust can have the name {name:?}. Write my_lib for a library called my-lib"
-    );
-}
-
-fn can_be_found(name: &str) -> bool {
-    let is_allowed = |letter: char| letter.is_alphanumeric() || letter == '_';
-    let is_word = |word: &str| {
-        let word = word.strip_prefix('$').unwrap_or(word);
-        !word.is_empty() && word.chars().all(is_allowed)
-    };
-    // The folder of a package goes first, and it can have any name.
-    let first = name.split("::").next().unwrap_or(name);
-    let name = match first.rsplit_once('/') {
-        Some((folder, own)) if !folder.is_empty() => &name[first.len() - own.len()..],
-        _ => name,
-    };
-    // An `impl` for `(T, u8)` is for something without a name, so there is `<( T , u8 )>::load`.
-    let unnamed = match name.strip_prefix('<') {
-        Some(ty) if !ty.contains(" as ") => ty.rsplit_once('>'),
-        _ => UNNAMED
-            .iter()
-            .find_map(|ty| Some((*ty, name.strip_prefix(ty)?))),
-    };
-    match unnamed {
-        Some(("", _)) => false,
-        Some((_, "")) => true,
-        Some((_, after)) => after
-            .strip_prefix("::")
-            .is_some_and(|rest| rest.split("::").all(is_word)),
-        None => name.split("::").all(is_word),
-    }
-}
-
 /// The value of some code, so it has no arguments. Made with [`field`] or [`value_of`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValueOf(Function);
@@ -374,7 +316,10 @@ pub struct Argument {
 pub(crate) enum Which {
     All,
     Receiver,
+    /// The value before the dot does not count.
     Number(usize),
+    /// The same as a library file counts, where that value is number 0.
+    Position(usize),
 }
 
 impl<F: Into<Function>> From<F> for Argument {
@@ -390,6 +335,59 @@ impl From<ValueOf> for Argument {
     fn from(value: ValueOf) -> Self {
         value.0.into()
     }
+}
+
+/// Where untrusted data does harm. Either a [`Function`], an [`Argument`] of one, some code with
+/// [`field`] or `value_of`, or [`calls_that`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sink(Reached);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Reached {
+    Argument(Argument),
+    Concept(Concept),
+}
+
+impl<A: Into<Argument>> From<A> for Sink {
+    fn from(argument: A) -> Self {
+        Sink(Reached::Argument(argument.into()))
+    }
+}
+
+/// Every call that does this, in all libraries that zeroday knows and in your own library files. Each
+/// of them says which argument it is about.
+///
+/// ```
+/// use zeroday_ast::{Concept, SEND_DATA};
+/// use zeroday_flow::{Taint, calls_that, web_request_params};
+///
+/// let forged = Taint::new()
+///     .source(web_request_params())
+///     .sink(calls_that(SEND_DATA));
+///
+/// // One of your own, which only your library files use.
+/// const SPEND_MONEY: Concept = Concept::new("spend-money");
+/// let paid = Taint::new()
+///     .source(web_request_params())
+///     .sink(calls_that(SPEND_MONEY));
+/// ```
+pub fn calls_that(does: Concept) -> CallsThat {
+    CallsThat(does)
+}
+
+/// See [`calls_that`].
+#[derive(Clone, Copy, Debug)]
+pub struct CallsThat(Concept);
+
+impl From<CallsThat> for Sink {
+    fn from(calls: CallsThat) -> Self {
+        Sink(Reached::Concept(calls.0))
+    }
+}
+
+/// How the manifest writes a [`calls_that`].
+pub(crate) fn label_of(concept: Concept) -> String {
+    format!("calls_that({})", concept.name())
 }
 
 /// Where untrusted data comes from. Either [`web_request_params`], [`numbers_read`],
@@ -527,9 +525,10 @@ pub(crate) enum Speed {
 /// When data goes into a function, the first of these decides what comes out:
 ///
 /// 1. What you say about it here.
-/// 2. Its code, if it is in the project.
-/// 3. What we know about well known libraries.
-/// 4. A guess that the data comes out unchanged. The route shows each guess.
+/// 2. What your own library files say.
+/// 3. Its code, if it is in the project.
+/// 4. What we know about well known libraries.
+/// 5. A guess that the data comes out unchanged. The route shows each guess.
 ///
 /// These settings hide real bugs if they are wrong: `cleaned_by` with a function,
 /// `trusted_check`, `trusted_check_of_part`, `only_passes`, `safe_letters`, `fast`, `unknown_is_clean` and
@@ -541,6 +540,8 @@ pub(crate) enum Speed {
 pub struct Taint {
     pub(crate) sources: Vec<Source>,
     pub(crate) sinks: Vec<Argument>,
+    /// The sinks by what they do. See [`calls_that`].
+    pub(crate) concepts: Vec<Concept>,
     pub(crate) cleaners: Vec<Cleaner>,
     pub(crate) checks: Vec<Argument>,
     /// See [`Taint::trusted_check_of_part`].
@@ -556,6 +557,7 @@ pub struct Taint {
     /// What a rule had, until somebody changed it.
     lost_sources: Vec<Source>,
     lost_sinks: Vec<Argument>,
+    lost_concepts: Vec<Concept>,
     /// See [`Taint::names_so_far_are_from_libraries`].
     pub(crate) library_names: BTreeSet<String>,
 }
@@ -580,8 +582,13 @@ impl Taint {
     /// `std::fs::File::open`, they only read a file or folder, and with
     /// `std::fs::File::create`, they can change it.
     /// [`Taint::only_named_sinks`] turns that off.
-    pub fn sink(mut self, sink: impl Into<Argument>) -> Self {
-        self.sinks.push(sink.into());
+    ///
+    /// [`calls_that`] asks for every call that does something, whatever library it is from.
+    pub fn sink(mut self, sink: impl Into<Sink>) -> Self {
+        match sink.into().0 {
+            Reached::Argument(argument) => self.sinks.push(argument),
+            Reached::Concept(concept) => self.concepts.push(concept),
+        }
         self
     }
 
@@ -790,8 +797,11 @@ impl Taint {
         sources.retain(|source| !self.sources.contains(source));
         let mut sinks = before.sinks;
         sinks.retain(|sink| !self.sinks.contains(sink));
+        let mut concepts = before.concepts;
+        concepts.retain(|concept| !self.concepts.contains(concept));
         self.lost_sources = sources;
         self.lost_sinks = sinks;
+        self.lost_concepts = concepts;
         self
     }
 
@@ -811,6 +821,7 @@ impl Taint {
             }
         }
         let sinks = self.lost_sinks.iter().map(|sink| sink.function.label());
+        let sinks = sinks.chain(self.lost_concepts.iter().copied().map(label_of));
         all.extend(sinks.map(|name| format!("with_taint removes sink {name}")));
         let sources = self.lost_sources.iter().map(Source::label);
         all.extend(sources.map(|name| format!("with_taint removes source {name}")));
@@ -860,6 +871,7 @@ impl Taint {
         self.safe_letters = None;
         self.sources.append(&mut self.lost_sources);
         self.sinks.append(&mut self.lost_sinks);
+        self.concepts.append(&mut self.lost_concepts);
         self
     }
 }
