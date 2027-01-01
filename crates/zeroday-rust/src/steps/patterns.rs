@@ -1,5 +1,7 @@
 //! Puts values into variables, as `let`, `x = y` and the inputs of a function do.
 
+use std::collections::HashSet;
+
 use zeroday_ast::steps::{EndKind, Is, Part, Sign, Spot, StepKind, Test, Var};
 use zeroday_ast::{Kind, NodeId, Span};
 
@@ -210,6 +212,7 @@ impl Cutter<'_> {
         };
         let from = match self.tree.kind(pattern) {
             Kind::Binding { .. } if self.is_reference(pattern).is_none() => self.something(value),
+            _ if self.sets_what_it_reads(pattern, value) => self.something(value),
             _ => self.reference(value),
         };
         if let Some(otherwise) = otherwise {
@@ -231,6 +234,16 @@ impl Cutter<'_> {
         self.read(pattern);
         self.bind_code(node, pattern, value, from);
         self.done(node);
+    }
+
+    /// Whether this is `#[cfg(unix)] let (a, b) = a;` with an `a` from before. For us, both are the
+    /// same variable. So a reference to the old one would lead to the new one.
+    fn sets_what_it_reads(&self, pattern: NodeId, value: NodeId) -> bool {
+        let names = &self.file.names;
+        let first = |id| Some(names.first_version(names.variable(id)?));
+        let set: HashSet<_> = self.tree.inside(pattern).filter_map(first).collect();
+        let mut read = self.tree.inside(value).filter_map(first);
+        read.any(|variable| set.contains(&variable))
     }
 
     /// Like [`Cutter::bind`], for the code of a value. Takes `(a, b) = (c, d)` apart.

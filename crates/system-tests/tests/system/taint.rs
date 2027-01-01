@@ -557,3 +557,9 @@ fn what_an_own_macro_gives_back() {
 fn both_sides_of_a_cfg_block() {
     check("both_sides_of_a_cfg_block");
 }
+
+#[test]
+#[ignore = "the graph reads a copy of a variable as the variable itself"]
+fn a_cfg_takes_a_value_apart() {
+    check("a_cfg_takes_a_value_apart");
+}

@@ -1109,6 +1109,25 @@ b6:  _2 = call d()
     );
 }
 
+/// With a `#[cfg]`, both `a` are the same variable. A reference would lead to the new one.
+#[test]
+fn a_cfg_can_replace_what_it_takes_apart() {
+    for (code, expected) in [
+        (
+            "fn f(a: A) { #[cfg(unix)] let (a, b) = a; c(a, b); }",
+            "_2 = copy a\n     a = copy _2.0\n     b = copy _2.1\n",
+        ),
+        // Here they are two.
+        (
+            "fn f(a: A) { let (a, b) = a; c(a, b); }",
+            "_1 = ref a\n     a#2 = copy _1.0\n     b = copy _1.1\n",
+        ),
+    ] {
+        let steps = steps(code, Reader::Order);
+        assert!(steps.contains(expected), "{steps}");
+    }
+}
+
 /// Each of the two can be what the block gives.
 #[test]
 fn a_block_can_end_with_several_cfgs() {
