@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use zeroday_ast::{Concept, Place, Project, check_name};
 
-use crate::graph;
 use crate::numbers::NumbersRead;
 
 /// A function, method or macro, found by its name. Made with [`call`] or [`method`]. It
@@ -116,7 +115,7 @@ impl Picked {
 
     /// Adds some code because of its value.
     pub fn add_value(&mut self, project: &Project, place: Place) {
-        match graph::runs(project.file(place.file).tree.kind(place.node)) {
+        match project.file(place.file).tree.call(place.node).is_some() {
             true => self.results.insert(place),
             false => self.sure.insert(place),
         };
@@ -132,7 +131,7 @@ impl Picked {
 
     /// Whether it is about the value of this code.
     pub fn has_value(&self, project: &Project, place: Place) -> bool {
-        match graph::runs(project.file(place.file).tree.kind(place.node)) {
+        match project.file(place.file).tree.call(place.node).is_some() {
             true => self.results.contains(&place),
             false => self.has(place),
         }

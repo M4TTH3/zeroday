@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use zeroday_ast::steps;
-use zeroday_ast::{Kind, NodeId, OfResult, Place, Type, only_says_that_it_stopped};
+use zeroday_ast::{NodeId, OfResult, Place, Through, Type, only_says_that_it_stopped};
 
 use super::calls::OpenCall;
 use super::reading::Reading;
@@ -69,16 +69,16 @@ impl Builder<'_> {
 
         let (mut inner, mut is_open) = (code, false);
         for node in self.tree.around(code).take(MAX_STEPS) {
-            match *self.tree.kind(node) {
-                Kind::Await { .. } => {}
-                Kind::OrReturn { .. } if is_open => return true,
-                Kind::OrReturn { .. } => is_open = true,
-                Kind::MethodCall {
-                    receiver, method, ..
-                } if receiver == inner => {
-                    match self.project.effect_of(self.text(method)).of_result {
+            let receiver = self.tree.call(node).and_then(|call| call.receiver);
+            match self.tree.behind(node) {
+                Some((_, Through::Await)) => {}
+                Some((_, Through::OrLeave)) if is_open => return true,
+                Some((_, Through::OrLeave)) => is_open = true,
+                None if receiver == Some(inner) => {
+                    let name = self.name_of(node).unwrap_or_default();
+                    match self.project.effect_of(name).of_result {
                         // The `?` after an `ok()` is about the `None` that comes out of that.
-                        _ if self.text(method) == "ok" => return false,
+                        _ if name == "ok" => return false,
                         Some(OfResult::Data | OfResult::InsteadOfError) => is_open = true,
                         Some(OfResult::Error | OfResult::Both) | None => return false,
                         Some(_) => {}

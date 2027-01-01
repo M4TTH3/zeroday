@@ -1,7 +1,7 @@
 //! Where a function goes after the steps of a block. That can depend on an answer.
 
 use zeroday_ast::steps::{self, BlockId, EndKind, Is, Mark, Part, StepKind};
-use zeroday_ast::{ExitKind, Kind, NodeId, macro_name};
+use zeroday_ast::{ExitKind, Kind, NodeId};
 
 use super::answers::given_by_macro;
 use super::reading::{After, Reading};
@@ -117,10 +117,9 @@ impl Builder<'_> {
             let end = &reading.code.body.blocks[way.index()].end.kind;
             matches!(end, EndKind::Leave { how: Some(_), .. })
         });
-        if let Kind::Macro { path, .. } = *self.tree.kind(node)
-            && can_leave
+        if can_leave
             && self.is_outside()
-            && macro_name(self.project, self.file, path).is_none()
+            && self.is_own_macro(node)
             && let Some(after) = self.blocks[self.current].next.pop()
         {
             self.split(None);

@@ -1,7 +1,7 @@
 //! Finds out which part of a variable a value is, and puts values together.
 
 use zeroday_ast::steps::{self, Part, Shape, Spot};
-use zeroday_ast::{Kind, NodeId, Span, Type};
+use zeroday_ast::{Kind, NodeId, Span, Through, Type};
 
 use super::reading::Reading;
 use super::{Builder, FIXED};
@@ -236,14 +236,12 @@ impl Builder<'_> {
 
     /// The call and the `request` in `*request.uri_mut() = a`.
     pub(super) fn set_through_a_method(&self, target: NodeId) -> Option<(NodeId, NodeId)> {
-        let Kind::Unary { value: call, .. } = self.tree.kind(target) else {
+        let (call, Through::Sign(_)) = self.tree.behind(target)? else {
             return None;
         };
-        let Kind::MethodCall { receiver, .. } = self.tree.kind(*call) else {
-            return None;
-        };
-        let is_it = matches!(self.name_of(*call), Some("uri_mut" | "url_mut"));
-        is_it.then_some((*call, *receiver))
+        let receiver = self.tree.call(call)?.receiver?;
+        let is_it = matches!(self.name_of(call), Some("uri_mut" | "url_mut"));
+        is_it.then_some((call, receiver))
     }
 
     /// Whether this is the call in `*request.uri_mut() = a`, which runs with the `a`.

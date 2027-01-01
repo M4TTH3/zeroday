@@ -9,7 +9,7 @@ use std::rc::Rc;
 use zeroday_ast::steps::{
     self, BuiltIn, Callee, Const, EndKind, Mark, Part, Reader, Shape, Sign, Spot, StepKind,
 };
-use zeroday_ast::{Kind, NodeId, VariableId, macro_name};
+use zeroday_ast::{ExitKind, Kind, NodeId, VariableId};
 
 use super::closures::Giver;
 use super::reading::{After, Code, Reading, Role};
@@ -52,16 +52,13 @@ impl Builder<'_> {
 
     /// Whether a block is no code of its own. An empty `else` of an `if` is.
     fn is_on_the_way(&self, block: &steps::Block) -> bool {
-        // For `x?`, and for one of the project's own macros that may leave.
-        let is_exit = matches!(block.end.kind, EndKind::Leave { .. })
-            && match self.tree.kind(block.end.node) {
-                Kind::OrReturn { .. } => true,
-                Kind::Macro { .. } => block
-                    .steps
-                    .iter()
-                    .all(|step| matches!(step.kind, StepKind::Unknown { .. })),
-                _ => false,
-            };
+        // Some code can leave in the middle, such as `x?`, or a macro of the project.
+        let is_exit = matches!(block.end.kind, EndKind::Leave { how: Some(how), .. }
+            if how != ExitKind::End)
+            && block
+                .steps
+                .iter()
+                .all(|step| step.node == block.end.node && !step.is_done);
         let is_in_an_if = |node| {
             let around = self.tree.around(node).next();
             around.is_some_and(|id| matches!(self.tree.kind(id), Kind::If { .. }))
@@ -559,12 +556,7 @@ impl Builder<'_> {
     }
 
     fn is_matches(&self, code: NodeId) -> bool {
-        match *self.tree.kind(code) {
-            Kind::Macro { path, .. } => {
-                macro_name(self.project, self.file, path) == Some("matches")
-            }
-            _ => false,
-        }
+        self.library_macro(code) == Some("matches")
     }
 
     /// Whether this is something like `let user: &User = &guard;`, where the value turns into one

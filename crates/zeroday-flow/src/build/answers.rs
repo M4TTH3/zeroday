@@ -140,13 +140,13 @@ impl Answers {
             return answers;
         }
         for node in code {
-            let name = tree.kind(tree.name_node(node)).name();
-            match (name.map(|name| tree.text(name)), tree.kind(node)) {
-                (Some("Ok" | "Some"), Kind::Call { args, .. }) => {
+            let call = tree.call(node).filter(|call| call.is_function());
+            match (tree.last_name(node), call) {
+                (Some("Ok" | "Some"), Some(call)) => {
                     answers.around.insert(node);
-                    answers.code.extend(args.first());
+                    answers.code.extend(call.args.first());
                 }
-                (Some("Err" | "None"), Kind::Call { .. } | Kind::Path { .. }) => {}
+                (Some("Err" | "None"), call) if call.is_some() || tree.is_name(node) => {}
                 _ => {
                     answers.code.insert(node);
                 }
@@ -194,7 +194,7 @@ fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
             Kind::Closure { .. } | Kind::Async { .. } | Kind::Function { .. } => continue,
             Kind::Return { value: Some(value) } => ends.push(value),
             // In `if_chain! { .. then { return true; } }`, we cannot read when it says that.
-            Kind::Macro { .. } => {
+            _ if tree.call(node).is_some_and(|call| call.is_macro()) => {
                 let words = tree.tokens(tree.node(node).span).iter();
                 let words = words.filter(|&&word| tree.text(word) == "return");
                 let inside = tree.inside(node).map(|id| tree.kind(id));

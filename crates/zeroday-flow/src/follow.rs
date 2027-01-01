@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use zeroday_ast::{CallFact, InMap, Kind, NodeId, Passes, Place, Type};
+use zeroday_ast::{CallFact, InMap, Kind, NodeId, Passes, Place, Through, Type};
 
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Meeting, Path};
@@ -612,22 +612,18 @@ impl<'a> Follower<'a> {
             let Value::In(var, mut node, _) = value else {
                 return None;
             };
-            while let Kind::Borrow { value, .. }
-            | Kind::Await { value }
-            | Kind::Cast { value, .. }
-            | Kind::Unary { value, .. }
-            | Kind::Index { of: value, .. } = tree.kind(node)
-            {
-                let is_other = match tree.kind(node) {
-                    Kind::Unary { .. } => self.sites.is_of_own_type(*value),
+            while let Some((value, through)) = tree.behind(node) {
+                let is_same = match through {
+                    Through::Ref { .. } | Through::Await | Through::Cast => true,
+                    Through::Sign(_) => !self.sites.is_of_own_type(value),
                     // `name[..]` is all of it.
-                    Kind::Index { index, .. } => tree.text(tree.node(*index).span) != "..",
-                    _ => false,
+                    Through::Item(index) => tree.text(tree.node(index).span) == "..",
+                    Through::Field(_) | Through::OrLeave | Through::Block { .. } => false,
                 };
-                if is_other {
+                if !is_same {
                     break;
                 }
-                node = *value;
+                node = value;
             }
             let Some(step) = self.graph.var(var).call else {
                 let is_path = matches!(tree.kind(node), Kind::Path { .. } | Kind::Field { .. });
@@ -924,7 +920,8 @@ impl<'a> Follower<'a> {
         if !self.graph.step(id).runs() && call.args.iter().any(|&arg| self.is_safe(fact, arg)) {
             return;
         }
-        let is_macro = matches!(self.sites.file().tree.kind(node), Kind::Macro { .. });
+        let code = self.sites.file().tree.call(node);
+        let is_macro = code.is_some_and(|code| code.is_macro());
         let is_text = is_macro || self.name_of(id) == "to_string";
         let own_args = self.own_args(node, call);
         // `join!(load(), save())` gives what goes in, and no text.
@@ -1168,8 +1165,8 @@ impl<'a> Follower<'a> {
     /// How many of the values of a call are its arguments. In `f(name)`, the last value is
     /// `f` itself.
     fn own_args(&self, node: NodeId, call: &Call) -> usize {
-        match self.sites.file().tree.kind(node) {
-            Kind::Call { args, .. } => args.len().min(call.args.len()),
+        match self.sites.file().tree.call(node) {
+            Some(code) if code.is_function() => code.args.len().min(call.args.len()),
             _ => call.args.len(),
         }
     }
@@ -1306,7 +1303,7 @@ impl<'a> Follower<'a> {
             };
             let code = match *tree.kind(code) {
                 // Who gets a `&app` cannot keep it for later.
-                Kind::Borrow { .. } => continue,
+                _ if let Some((_, Through::Ref { .. })) = tree.behind(code) => continue,
                 Kind::Closure { body, .. } => body,
                 _ => code,
             };
@@ -1830,8 +1827,11 @@ impl<'a> Follower<'a> {
         };
         // `is_allowed(x).is_ok()` is another question.
         let tree = &self.sites.file().tree;
-        let is_other = matches!(tree.kind(node), Kind::MethodCall { method, .. }
-            if tree.text(*method).starts_with("is_"));
+        let is_method = tree.call(node).is_some_and(|call| call.is_method());
+        let is_other = is_method
+            && tree
+                .last_name(node)
+                .is_some_and(|name| name.starts_with("is_"));
         !has_bool || !is_other && self.sites.type_of(node).is_some_and(|ty| is_bool(&ty))
     }
 
@@ -1877,10 +1877,9 @@ impl<'a> Follower<'a> {
     /// The `false` in `is_allowed(&x).unwrap_or(false)`.
     fn or_else_bool(&self, call: StepId) -> Option<bool> {
         let tree = &self.sites.file().tree;
-        let Kind::MethodCall { args, .. } = tree.kind(self.graph.step(call).node) else {
-            return None;
-        };
-        match (self.name_of(call), &args[..]) {
+        let code = tree.call(self.graph.step(call).node);
+        let args = code.filter(|code| code.is_method())?.args;
+        match (self.name_of(call), args) {
             ("unwrap_or_default", []) => Some(false),
             ("unwrap_or", &[other]) => match tree.text(tree.node(other).span) {
                 "true" => Some(true),

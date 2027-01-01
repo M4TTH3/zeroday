@@ -17,7 +17,7 @@ use crate::fields::{Fields, Path, makes_a_value};
 use crate::filled::Filled;
 use crate::fixed;
 use crate::foreign;
-use crate::graph::{self, About, Action, Call, Change, Graph, Needed, StepId, Value, Var};
+use crate::graph::{About, Action, Call, Change, Graph, Needed, StepId, Value, Var};
 use crate::lent::is_lent_to_write;
 use crate::letters::{Filter, Letters};
 use crate::library;
@@ -835,7 +835,7 @@ fn is_plain_value(project: &Project, place: Place) -> bool {
                 || project.calls().named_targets(project, place).is_empty()
         }
         Kind::Param { .. } => false,
-        code => !graph::runs(code),
+        _ => file.tree.call(place.node).is_none(),
     }
 }
 
@@ -1636,7 +1636,7 @@ impl<'a> Sites<'a> {
         let is_value = about == About::Value;
         let is_checked = is_value && taint.checks.iter().any(|check| has_it(&check.function));
         // What comes out of a call is already decided.
-        let runs = graph::runs(self.file().tree.kind(node));
+        let runs = self.code(node).is_some();
         let outcome = self.outcome_by_rule(node, &[]).filter(|_| !runs);
         // The `n` in `d[n]` can be a sink, and also be safe because somebody limited it.
         let is_clean = outcome == Some(Output::Library(Passes::Nothing));

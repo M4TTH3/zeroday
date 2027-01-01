@@ -406,8 +406,7 @@ impl Builder<'_> {
     /// What a call can change, for [`Call::changes`] and [`Call::shared`].
     fn changes_by(&mut self, open: &OpenCall) -> (Vec<Change>, Vec<Change>) {
         // Your own `set!(name)` can have `name = 1` in it.
-        let is_open = matches!(self.tree.kind(open.node), Kind::Macro { path, .. }
-            if macro_name(self.project, self.file, *path).is_none());
+        let is_open = self.is_own_macro(open.node);
         let calls = self.project.calls();
         let is_own = open.function.is_some()
             || !calls
@@ -541,10 +540,8 @@ impl Builder<'_> {
     /// What each argument is. That of a closure comes later, because it did not run yet.
     pub(super) fn values_of(&self, call: NodeId, args: &[Arg], passed: &[Passed]) -> Vec<Value> {
         // In `Arc::new(guard)`, it is still the guard.
-        let is_wrapper = match *self.tree.kind(call) {
-            Kind::Call { callee, .. } => self.is_wrapper(callee),
-            _ => false,
-        };
+        let is_wrapper = self.tree.call(call).is_some_and(|code| code.is_function())
+            && self.is_wrapper(self.tree.name_node(call));
         let values = args.iter().zip(passed).map(|(arg, passed)| match arg {
             _ if arg.is_ready => arg.value,
             _ if passed.is_closure() => FIXED,
@@ -562,8 +559,7 @@ impl Builder<'_> {
             return;
         }
         let is_call = |&arg: &NodeId| {
-            let kind = self.tree.kind(arg);
-            matches!(kind, Kind::Call { .. } | Kind::MethodCall { .. }) && self.uses_shared(arg)
+            self.tree.call(arg).is_some_and(|call| !call.is_macro()) && self.uses_shared(arg)
         };
         let calls = args.iter().copied().filter(is_call).map(Late::Call);
         let calls: Vec<_> = calls.collect();

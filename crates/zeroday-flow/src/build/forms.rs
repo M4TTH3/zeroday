@@ -1,8 +1,8 @@
 //! Questions about a piece of code, such as whether it is a list.
 
 use zeroday_ast::{
-    CallFact, Certainty, InMap, Kind, Literal, NodeId, PackageFact, Passes, Place, TUPLE, Type,
-    TypeFact, macro_name, only_says_that_it_stopped,
+    CallCode, CallFact, Callable, Certainty, InMap, Kind, Literal, NodeId, PackageFact, Passes,
+    Place, TUPLE, Through, Type, TypeFact, macro_name, only_says_that_it_stopped,
 };
 
 use super::Builder;
@@ -14,7 +14,7 @@ use crate::lent::is_lent_to_write;
 use crate::library;
 use crate::shown;
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
     /// Whether a value turns into something else by itself, as a type with a `Deref` or
     /// `Future` of your own does.
     pub(super) fn is_changing(&self, node: NodeId) -> bool {
@@ -49,14 +49,15 @@ impl Builder<'_> {
     /// Whether the result of a call has the same fields as what goes in, as in
     /// `pair.clone()` or `Some(pair)`.
     pub(super) fn keeps_fields(&self, call: NodeId) -> bool {
-        match *self.tree.kind(call) {
-            Kind::MethodCall {
-                receiver,
-                method,
-                ref args,
-                ..
-            } => {
-                let name = self.text(method);
+        let Some(code) = self.tree.call(call) else {
+            return false;
+        };
+        let (name, args) = (self.name_of(call).unwrap_or_default(), code.args);
+        match code.what {
+            Callable::Method => {
+                let Some(receiver) = code.receiver else {
+                    return false;
+                };
                 let effect = self.project.libraries().named_with(name, args.len() + 1);
                 let runs = || effect.is(CallFact::Runs) && !self.is_own_type(receiver);
                 let gives_an_item = || {
@@ -80,34 +81,38 @@ impl Builder<'_> {
                     && !(name == "collect" && self.can_be_collected(call))
                     && !self.is_changing(receiver)
             }
-            Kind::Call { callee, ref args } => {
+            Callable::Function => {
+                let callee = self.tree.name_node(call);
                 let names = self.file.names.globals(callee);
                 let moves = |name: &String| library::moves_a_value(self.project.libraries(), name);
                 self.is_wrapper(callee)
                     || self.runs(callee, args)
                     || !names.is_empty() && names.iter().all(moves)
             }
-            Kind::Macro { path, .. } => {
-                let name = macro_name(self.project, self.file, path);
+            Callable::Macro => {
+                let name = self.library_macro(call);
                 matches!(name, Some("dbg" | "pin" | "vec"))
             }
-            _ => false,
         }
+    }
+
+    /// The name of a macro, if it is one of a library. `None` for your own and for other code.
+    pub(super) fn library_macro(&self, code: NodeId) -> Option<&'a str> {
+        self.tree.call(code).filter(|call| call.is_macro())?;
+        macro_name(self.project, self.file, self.tree.name_node(code))
+    }
+
+    /// Whether this is a macro of the project, which can do anything.
+    pub(super) fn is_own_macro(&self, code: NodeId) -> bool {
+        self.tree.call(code).is_some_and(|call| call.is_macro())
+            && self.library_macro(code).is_none()
     }
 
     /// Where the value is that a method of a map gives, as in `map.get(&id)`. After an `entry(id)`,
     /// the `or_default()` gives the same one.
     pub(super) fn value_in_a_map(&self, call: NodeId) -> Option<Path> {
-        let Kind::MethodCall {
-            receiver,
-            method,
-            ref args,
-            ..
-        } = *self.tree.kind(call)
-        else {
-            return None;
-        };
-        let (name, of) = (self.text(method), self.place(receiver));
+        let CallCode { receiver, args, .. } = self.tree.call(call)?;
+        let (name, of) = (self.name_of(call)?, self.place(receiver?));
         if self.project.effect_of(name).is(CallFact::OnlyValue) {
             return Some(Path::WHOLE);
         }
@@ -161,25 +166,27 @@ impl Builder<'_> {
             if self.about.picked.contains_key(&place) || (self.about.may_be_source)(place) {
                 return false;
             }
-            node = match self.tree.kind(node) {
-                Kind::Borrow { value, .. } | Kind::Await { value } => *value,
-                Kind::MethodCall { receiver, .. }
-                    if matches!(
-                        self.name_of(node),
-                        Some("as_mut" | "as_ref" | "inspect" | "inspect_err")
-                    ) =>
-                {
-                    *receiver
-                }
-                Kind::Call { .. } | Kind::MethodCall { .. } => {
-                    let calls = self.project.calls();
-                    return is_own_error || !calls.named_targets(self.project, place).is_empty();
-                }
-                Kind::Path { .. } => match self.only_value_of(node) {
-                    Some(value) => value,
-                    None => return is_own_error,
-                },
-                _ => return is_own_error,
+            if let Some(call) = self.tree.call(node).filter(|call| !call.is_macro()) {
+                let name = self.name_of(node);
+                node = match (call.receiver, name) {
+                    (Some(receiver), Some("as_mut" | "as_ref" | "inspect" | "inspect_err")) => {
+                        receiver
+                    }
+                    _ => {
+                        let calls = self.project.calls();
+                        let targets = calls.named_targets(self.project, place);
+                        return is_own_error || !targets.is_empty();
+                    }
+                };
+                continue;
+            }
+            let value = match self.tree.behind(node) {
+                Some((value, Through::Ref { .. } | Through::Await)) => Some(value),
+                _ => self.only_value_of(node),
+            };
+            node = match value {
+                Some(value) => value,
+                None => return is_own_error,
             };
         }
         false
@@ -321,10 +328,8 @@ impl Builder<'_> {
     /// The `n` in `reader.take(n)`, for what that gives. The rest of it is what the reader has.
     pub(super) fn limit_of(&self, part: NodeId) -> Option<NodeId> {
         let made = zeroday_ast::value_of(self.file, part).unwrap_or(part);
-        let Kind::MethodCall { args, .. } = self.tree.kind(made) else {
-            return None;
-        };
-        let &[limit] = &args[..] else { return None };
+        let call = self.tree.call(made).filter(|call| call.is_method())?;
+        let &[limit] = call.args else { return None };
         let ty = self.project.outer_type_of(self.place(made))?;
         let is_part = matches!(&*ty.name, "std::io::Take" | "tokio::io::Take");
         (is_part && self.name_of(made) == Some("take")).then_some(limit)
@@ -340,10 +345,8 @@ impl Builder<'_> {
 
     /// The names of the struct or the case in `Row(id, name)`, which makes one of them.
     pub(super) fn names_of_new(&self, node: NodeId) -> Option<Vec<String>> {
-        let Kind::Call { callee, .. } = *self.tree.kind(node) else {
-            return None;
-        };
-        let names = self.file.names.globals(callee).to_vec();
+        self.tree.call(node).filter(|call| call.is_function())?;
+        let names = self.file.names.globals(self.tree.name_node(node)).to_vec();
         makes_a_value(self.project, &names).then_some(names)
     }
 
@@ -385,11 +388,12 @@ impl Builder<'_> {
             .name_of(call)
             .and_then(|name| library::passes(self.project.libraries(), name));
         let calls = self.project.calls();
-        let Kind::MethodCall { args, .. } = self.tree.kind(call) else {
+        let Some(code) = self.tree.call(call).filter(|call| call.is_method()) else {
             return false;
         };
         matches!(effect, Some(Passes::First | Passes::Nothing))
-            && !args
+            && !code
+                .args
                 .iter()
                 .any(|&arg| is_lent_to_write(self.project, self.file, arg))
             && calls

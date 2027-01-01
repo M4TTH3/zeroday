@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{Kind, NodeId};
+use zeroday_ast::NodeId;
 
 use crate::fields::Path;
 
@@ -245,14 +245,6 @@ pub struct Graph {
     pub answers: Vec<(usize, bool)>,
     pub(crate) steps: Vec<Step>,
     pub(crate) vars: Vec<Variable>,
-}
-
-/// Whether code runs something.
-pub fn runs(code: &Kind) -> bool {
-    matches!(
-        code,
-        Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. }
-    )
 }
 
 impl Step {

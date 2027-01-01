@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use zeroday_ast::{Kind, NodeId, Place};
+use zeroday_ast::{Callable, Kind, NodeId, Place, Through};
 
 use super::calls::OpenCall;
 use super::links::Link;
@@ -79,16 +79,21 @@ impl Builder<'_> {
     pub(super) fn is_passed_on(&self, reading: &Reading, node: NodeId) -> bool {
         let mut inner = node;
         for around in self.tree.around(node) {
-            match self.tree.kind(around) {
-                Kind::Borrow { .. } | Kind::Cast { .. } => {}
-                Kind::Macro { .. } => return true,
-                Kind::MethodCall { receiver, .. } => return *receiver != inner,
+            let callee = self.tree.name_node(around);
+            let called = self
+                .tree
+                .call(around)
+                .map(|call| (call.what, call.receiver));
+            match (called, self.tree.behind(around)) {
+                (None, Some((_, Through::Ref { .. } | Through::Cast))) => {}
+                (Some((Callable::Macro, _)), _) => return true,
+                (Some((Callable::Method, receiver)), _) => return receiver != Some(inner),
                 // `(|| load(name))()`
-                Kind::Call { callee, .. } if *callee == inner => {
+                (Some((Callable::Function, _)), _) if callee == inner => {
                     return matches!(self.tree.kind(node), Kind::Closure { .. });
                 }
                 // A function in a variable or a field can keep the closure and run it later.
-                &Kind::Call { callee, .. } => {
+                (Some((Callable::Function, _)), _) => {
                     let is_value = matches!(self.tree.kind(callee), Kind::Closure { .. })
                         || self.file.names.variable(callee).is_some()
                         || matches!(reading.value_of(callee), Some(Value::In(..)))
@@ -249,21 +254,22 @@ impl Builder<'_> {
                 passed.is_unclear = true;
                 break;
             }
+            if let Some(call) = self.tree.call(code)
+                && let ([arg], true) = (call.args, call.is_function())
+                && self.is_wrapper(self.tree.name_node(code))
+            {
+                todo.push(*arg);
+                continue;
+            }
+            if let Some((value, through)) = self.tree.behind(code)
+                && let Through::Ref { .. } | Through::Cast | Through::Block { .. } = through
+            {
+                passed.is_plain &= !matches!(through, Through::Block { .. });
+                todo.push(value);
+                continue;
+            }
             match self.tree.kind(code) {
                 Kind::Closure { .. } => passed.closures.push(code),
-                Kind::Borrow { value, .. } | Kind::Cast { value, .. } => todo.push(*value),
-                Kind::Call { callee, args }
-                    if let [arg] = args[..]
-                        && self.is_wrapper(*callee) =>
-                {
-                    todo.push(arg);
-                }
-                Kind::Block {
-                    value: Some(value), ..
-                } => {
-                    passed.is_plain = false;
-                    todo.push(*value);
-                }
                 Kind::If {
                     then,
                     otherwise: Some(otherwise),

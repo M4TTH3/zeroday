@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{CallFact, Kind, NodeId, Place, Type, TypeFact};
+use zeroday_ast::{CallFact, Kind, NodeId, Place, Through, Type, TypeFact};
 
 use super::{Builder, MAX_TARGETS};
 use crate::fields::{Fields, Meeting, Path};
@@ -92,19 +92,15 @@ impl Builder<'_> {
         let mut fields = Vec::new();
         let mut node = code;
         loop {
-            node = match self.tree.kind(node) {
-                Kind::Field { of, name } => {
-                    if !self.gives_the_inside(*of, self.text(*name)) {
-                        fields.push((*of, self.text(*name)));
+            node = match self.tree.behind(node) {
+                Some((of, Through::Field(name))) => {
+                    if !self.gives_the_inside(of, self.text(name)) {
+                        fields.push((of, self.text(name)));
                     }
-                    *of
+                    of
                 }
-                Kind::Borrow { value, .. }
-                | Kind::Await { value }
-                | Kind::Cast { value, .. }
-                | Kind::OrReturn { value }
-                | Kind::Unary { value, .. } => *value,
-                _ => break,
+                None | Some((_, Through::Item(_) | Through::Block { .. })) => break,
+                Some((value, _)) => value,
             };
         }
         let is_unsure = fields
@@ -128,9 +124,9 @@ impl Builder<'_> {
 
     /// Whether some code is `&mut name`, also as a pointer.
     pub(super) fn is_borrowed(&self, code: NodeId) -> bool {
-        match self.tree.kind(code) {
-            Kind::Cast { value, .. } => self.is_borrowed(*value),
-            Kind::Borrow { mutable, .. } => *mutable,
+        match self.tree.behind(code) {
+            Some((value, Through::Cast)) => self.is_borrowed(value),
+            Some((_, Through::Ref { is_mutable })) => is_mutable,
             _ => false,
         }
     }
@@ -176,10 +172,13 @@ impl Builder<'_> {
     /// Whether a value is made of others that are moved into it, as in
     /// `Worker { rx }` and `Worker::new(rx)`.
     pub(super) fn takes_in(&self, node: NodeId) -> bool {
-        match self.tree.kind(node) {
-            Kind::New { .. } => true,
-            Kind::Call { callee, args } => {
-                let is_type = match self.tree.kind(*callee) {
+        let is_lent = |&arg: &NodeId| {
+            let behind = self.tree.behind(arg);
+            matches!(behind, Some((_, Through::Ref { .. })))
+        };
+        match self.tree.call(node) {
+            Some(call) if call.is_function() => {
+                let is_of_a_type = match self.tree.kind(self.tree.name_node(node)) {
                     Kind::Path { segments, .. } => segments
                         .iter()
                         .rev()
@@ -187,10 +186,9 @@ impl Builder<'_> {
                         .is_some_and(|&ty| self.text(ty).starts_with(char::is_uppercase)),
                     _ => false,
                 };
-                let is_lent = |&arg: &NodeId| matches!(self.tree.kind(arg), Kind::Borrow { .. });
-                is_type && !args.iter().any(is_lent)
+                is_of_a_type && !call.args.iter().any(is_lent)
             }
-            _ => false,
+            _ => matches!(self.tree.kind(node), Kind::New { .. }),
         }
     }
 
@@ -243,28 +241,25 @@ impl Builder<'_> {
         };
         let mut has_method = false;
         loop {
-            node = match self.tree.kind(node) {
-                Kind::MethodCall {
-                    receiver, method, ..
-                } => {
-                    let name = self.text(*method);
-                    if library::gives_a_part(self.project.libraries(), name)
-                        || self.about.shared_types.lends(name)
-                    {
-                        return true;
-                    }
-                    if !self.project.effect_of(name).is(CallFact::SameParts) {
-                        return false;
-                    }
-                    has_method = true;
-                    *receiver
+            if let Some(receiver) = self.tree.call(node).and_then(|call| call.receiver) {
+                let name = self.name_of(node).unwrap_or_default();
+                if library::gives_a_part(self.project.libraries(), name)
+                    || self.about.shared_types.lends(name)
+                {
+                    return true;
                 }
-                Kind::Borrow { value, .. }
-                | Kind::OrReturn { value }
-                | Kind::Await { value }
-                | Kind::Cast { value, .. }
-                | Kind::Unary { value, .. } => *value,
-                _ => return !has_method,
+                if !self.project.effect_of(name).is(CallFact::SameParts) {
+                    return false;
+                }
+                has_method = true;
+                node = receiver;
+                continue;
+            }
+            node = match self.tree.behind(node) {
+                None | Some((_, Through::Field(_) | Through::Item(_) | Through::Block { .. })) => {
+                    return !has_method;
+                }
+                Some((value, _)) => value,
             };
         }
     }
@@ -298,13 +293,11 @@ impl Builder<'_> {
     /// Whether some code is an item of a list, or a part of one.
     pub(super) fn is_an_item(&self, mut node: NodeId) -> bool {
         loop {
-            node = match self.tree.kind(node) {
-                Kind::Index { of, index } if self.is_all_of_it(*index) => *of,
-                Kind::Index { .. } => return true,
-                Kind::Borrow { value, .. }
-                | Kind::Cast { value, .. }
-                | Kind::Unary { value, .. }
-                | Kind::Field { of: value, .. } => *value,
+            node = match self.tree.behind(node) {
+                Some((of, Through::Item(index))) if self.is_all_of_it(index) => of,
+                Some((_, Through::Item(_))) => return true,
+                Some((of, Through::Ref { .. } | Through::Cast))
+                | Some((of, Through::Sign(_) | Through::Field(_))) => of,
                 _ => return false,
             };
         }
@@ -406,7 +399,7 @@ impl Builder<'_> {
     /// Whether a call writes into something like a `RefCell` or a `DashMap`, as in
     /// `self.names.insert(name)`. That needs no `mut`.
     pub(super) fn writes_into_a_shared_one(&self, call: NodeId) -> bool {
-        let Kind::MethodCall { receiver, .. } = *self.tree.kind(call) else {
+        let Some(receiver) = self.tree.call(call).and_then(|call| call.receiver) else {
             return false;
         };
         let is_one = |ty: &Type| {
@@ -433,10 +426,10 @@ impl Builder<'_> {
             if self.can_change_inside(code) {
                 break Some("");
             }
-            let Kind::Call { callee, args } = self.tree.kind(code) else {
+            let Some(call) = self.tree.call(code).filter(|call| call.is_function()) else {
                 break None;
             };
-            let Kind::Path { segments, .. } = self.tree.kind(*callee) else {
+            let Kind::Path { segments, .. } = self.tree.kind(self.tree.name_node(code)) else {
                 break None;
             };
             let mut names = segments.iter().rev().map(|&name| self.text(name));
@@ -445,7 +438,7 @@ impl Builder<'_> {
             {
                 break Some(name);
             }
-            match args.first() {
+            match call.args.first() {
                 Some(&first) => code = first,
                 None => break None,
             }
