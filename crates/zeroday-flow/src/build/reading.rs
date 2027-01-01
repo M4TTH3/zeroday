@@ -140,17 +140,16 @@ impl Code {
 }
 
 /// The copies that somebody reads after the variable got another value, as in
-/// `#[cfg(unix)] let (a, b) = a`. That sets `a` first, and then reads the old one for `b`. Only
-/// within one block, because nobody writes it in another way.
+/// `#[cfg(unix)] let (a, b) = a`. That sets `a` first, and then reads the old one for `b`.
 fn kept(body: &Body) -> Vec<bool> {
     let count = body.names.len();
     let mut kept = vec![false; count];
     // The step that gave each variable its value last, by number.
     let mut set_at = vec![0; count];
     let mut number = 0;
+    // Each copy, with the variable and the step that made it.
+    let mut copies: HashMap<steps::Var, (steps::Var, usize)> = HashMap::new();
     for block in &body.blocks {
-        // Each copy, with the variable and the step that made it.
-        let mut copies: HashMap<steps::Var, (steps::Var, usize)> = HashMap::new();
         for step in &block.steps {
             number += 1;
             step.kind.each_read(&mut |var| {

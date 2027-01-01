@@ -25,6 +25,9 @@ pub async fn list(Query(p): Query<Params>, db: PgPool) -> Result<()> {
     if with_a_closure(&p.five) {
         sqlx::query(&format!("SELECT {} FROM posts", p.five)).execute(&db).await?;
     }
+    if in_this_build(&p.six) {
+        sqlx::query(&format!("SELECT {} FROM posts", p.six)).execute(&db).await?;
+    }
     Ok(())
 }
 
@@ -48,6 +51,15 @@ fn with_a_panic(name: &str) -> bool {
 
 fn with_nothing(name: &str) -> Option<()> {
     if COLUMNS.contains(&name) { Some(()) } else { None }
+}
+
+fn in_this_build(name: &str) -> bool {
+    return {
+        #[cfg(unix)]
+        {
+            COLUMNS.contains(&name)
+        }
+    };
 }
 
 // The `return` in the macro only leaves the closure.

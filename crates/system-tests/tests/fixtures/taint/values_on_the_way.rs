@@ -62,3 +62,22 @@ pub async fn only_on_one_system(Query(p): Query<Params>, db: PgPool) {
     };
     sqlx::query(&title).execute(&db).await.ok(); // expect: sql-injection
 }
+
+// The second part is the one of the old `title`, which is the text of the visitor.
+pub async fn taken_apart_by_name(Query(p): Query<Params>, db: PgPool) {
+    let title = Some((first(), p.title));
+    #[cfg(unix)]
+    let Some((title, rest)) = title else { return };
+    sqlx::query(&rest).execute(&db).await.ok(); // expect: sql-injection
+}
+
+pub async fn taken_apart_the_other_way(Query(p): Query<Params>, db: PgPool) {
+    let title = Some((p.title, first()));
+    #[cfg(unix)]
+    let Some((title, rest)) = title else { return };
+    sqlx::query(&rest).execute(&db).await.ok();
+}
+
+fn first() -> String {
+    String::from("SELECT 1")
+}

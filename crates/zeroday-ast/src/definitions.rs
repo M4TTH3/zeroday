@@ -100,8 +100,15 @@ impl Tree {
     /// Everything that the body of a function or closure can give: its last value in each branch,
     /// and the one of each `return`.
     pub fn results(&self, body: NodeId) -> Vec<NodeId> {
+        let mut todo = Vec::new();
+        self.each_in_body(body, &mut |node| {
+            if let Kind::Return { value } = *self.kind(node) {
+                todo.extend(value);
+            }
+        });
+        todo.reverse();
+        todo.push(body);
         let mut found = Vec::new();
-        let mut todo = vec![body];
         while let Some(code) = todo.pop() {
             for node in self.branch_values(code) {
                 match *self.kind(node) {
@@ -114,11 +121,6 @@ impl Tree {
                 }
             }
         }
-        self.each_in_body(body, &mut |node| {
-            if let Kind::Return { value } = *self.kind(node) {
-                found.extend(value);
-            }
-        });
         found
     }
 

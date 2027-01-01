@@ -190,6 +190,9 @@ fn what_a_function_gives() {
         // With a label, a `break` can give the value too.
         ("'a: { b }", &["'a: { b }"]),
         ("#[cfg(unix)] { a } #[cfg(windows)] { b }", &["b"]),
+        ("return { #[cfg(unix)] { a } };", &["a"]),
+        ("return if a { b } else { { c } };", &["b", "c"]),
+        ("if a { return b; } if c { return d; } e", &["e", "d", "b"]),
         // Those of other functions are not ours.
         ("let run = || return b; async { return c; }; a", &["a"]),
         ("fn other() -> u8 { return b; } a", &["a"]),

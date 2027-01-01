@@ -540,7 +540,8 @@ impl<'a> Cutter<'a> {
         names.iter().all(|full| {
             let owner = full.strip_suffix(last).unwrap_or(full);
             // `Result::Err` is the same, also with the `Result` of another library.
-            let is_known = owner.ends_with("Result::") || owner.ends_with("Option::");
+            let ty = owner.trim_end_matches("::").rsplit("::").next();
+            let is_known = matches!(ty, Some("Result" | "Option"));
             owner.is_empty() || is_known && !self.project.is_own(full)
         })
     }

@@ -1,4 +1,5 @@
 use axum::extract::Query;
+use redis::RedisResult;
 
 const COLUMNS: [&str; 2] = ["id", "title"];
 
@@ -32,4 +33,15 @@ fn with_a_label(name: &str) -> bool {
         }
         true
     }
+}
+
+// Nobody knows what is in the `Err` of this type.
+pub async fn show(Query(p): Query<Params>, db: PgPool) {
+    if let RedisResult::Err(text) = ask(&p.one) {
+        sqlx::query(&text.to_string()).execute(&db).await.ok(); // expect: sql-injection
+    }
+}
+
+fn ask(name: &str) -> RedisResult<String> {
+    other::ask(name)
 }
