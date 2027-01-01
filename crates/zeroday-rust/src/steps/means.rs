@@ -50,7 +50,7 @@ impl<'m> Use<'m> {
         Some(Use {
             node,
             meaning,
-            // The user already knows about code that nobody can read.
+            // The scan stops before if nobody can read one of the user, and a test reads all of ours.
             code: meaning.code(&Rust).ok()?,
             inputs: meaning.inputs_of(tree, args)?,
             known: Known::default(),
@@ -105,11 +105,9 @@ impl Cutter<'_> {
                     None => None,
                 }
             }
-            PlainCode::If {
-                question,
-                then,
-                otherwise,
-            } => return self.plain_if(used, question, [Some(then), otherwise.as_deref()]),
+            PlainCode::If { question, yes, no } => {
+                return self.plain_if(used, question, [yes.as_deref(), no.as_deref()]);
+            }
             PlainCode::Match { on, arms } => {
                 let on = self.plain_something(used, on)?;
                 return self.plain_match(used, on, arms);
@@ -191,13 +189,8 @@ impl Cutter<'_> {
         &mut self,
         used: &mut Use<'m>,
         question: &'m PlainQuestion,
-        mut branches: [Option<&'m PlainCode>; 2],
+        branches: [Option<&'m PlainCode>; 2],
     ) -> Value {
-        let mut question = question;
-        while let PlainQuestion::Not(inside) = question {
-            question = inside;
-            branches.reverse();
-        }
         let no = self.out.block();
         self.plain_test(used, question, no)?;
         let is_compared = matches!(
@@ -246,8 +239,7 @@ impl Cutter<'_> {
                 }
                 return Ok(());
             }
-            // `plain_if` takes each `!` away.
-            PlainQuestion::Build | PlainQuestion::Not(_) => {
+            PlainQuestion::Build => {
                 let yes = self.out.block();
                 self.out.any_of(node, vec![no, yes]);
                 self.out.start(yes);

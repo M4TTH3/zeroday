@@ -43,14 +43,14 @@ pub enum PlainCode {
         /// The last line, if that is the value of the block.
         value: Option<Box<PlainCode>>,
     },
-    /// `if a { b } else { c }`
+    /// `if a { b } else { c }`. For `if !a`, whoever reads it swaps the two.
     If {
         /// What it asks.
         question: PlainQuestion,
         /// What runs if that is true.
-        then: Box<PlainCode>,
+        yes: Option<Box<PlainCode>>,
         /// What runs if it is not.
-        otherwise: Option<Box<PlainCode>>,
+        no: Option<Box<PlainCode>>,
     },
     /// `match a { Ok(b) => c, _ => d }`. Each pattern is only tried after those before it, and the
     /// last one always fits.
@@ -71,8 +71,6 @@ pub enum PlainCode {
 pub enum PlainQuestion {
     /// Whether an input of the macro is true, by its number.
     Input(usize),
-    /// `!a`
-    Not(Box<PlainQuestion>),
     /// `a == b`
     Equal(Box<[PlainCode; 2]>),
     /// `a != b`
@@ -133,14 +131,16 @@ impl MacroMeaning {
         let mut inputs: Vec<&str> = inputs.split(',').map(str::trim).collect();
         // There can be a comma after the last one, or nothing at all.
         inputs.pop_if(|last| last.is_empty());
-        let rest = inputs.last().and_then(|last| last.strip_suffix(".."));
-        if let (Some(rest), Some(last)) = (rest, inputs.last_mut()) {
-            *last = rest;
-        }
+        let takes_rest = inputs.last().is_some_and(|last| last.ends_with(".."));
         let mut names = Vec::with_capacity(inputs.len());
-        for input in inputs {
+        for (number, &input) in inputs.iter().enumerate() {
             let is_allowed = |letter: char| letter.is_alphanumeric() || letter == '_';
-            let name = input.strip_prefix('$');
+            let is_last = number + 1 == inputs.len();
+            let name = match is_last && takes_rest {
+                true => input.strip_suffix("..").unwrap_or(input),
+                false => input,
+            };
+            let name = name.strip_prefix('$');
             let name = name.filter(|name| !name.is_empty() && name.chars().all(is_allowed));
             let Some(name) = name else {
                 return Err(wrong(format!("has the input {input:?}, which is no $name")));
@@ -154,7 +154,7 @@ impl MacroMeaning {
             name,
             call,
             inputs: names,
-            takes_rest: rest.is_some(),
+            takes_rest,
             text,
             code: OnceLock::new(),
         })
@@ -177,7 +177,7 @@ impl MacroMeaning {
         for part in code.all() {
             let number = match part {
                 PlainCode::Input(number) => *number,
-                PlainCode::If { question, .. } => match question.inner() {
+                PlainCode::If { question, .. } => match question {
                     PlainQuestion::Input(number) if self.is_rest(*number) => {
                         let name = self.inputs[*number];
                         return Err(format!(
@@ -200,6 +200,12 @@ impl MacroMeaning {
         }
     }
 
+    /// Whether another entry says the same about the same inputs.
+    pub fn says_the_same(&self, other: &MacroMeaning) -> bool {
+        let all = |one: &MacroMeaning| (one.inputs.clone(), one.takes_rest, one.text);
+        all(self) == all(other)
+    }
+
     /// Whether this input is for all that are left.
     pub fn is_rest(&self, number: usize) -> bool {
         self.takes_rest && number + 1 == self.inputs.len()
@@ -211,6 +217,37 @@ impl MacroMeaning {
         inputs
             .filter(|(_, name)| **name == "_")
             .map(|(number, _)| number)
+    }
+
+    /// Whether a macro can keep an input or give it away, and does not only look at it. Nobody gets
+    /// the `name` in `"no {name}"`, or what an `if` asks about.
+    pub(crate) fn takes(
+        &self,
+        tree: &Tree,
+        args: &[NodeId],
+        input: NodeId,
+        code: &PlainCode,
+    ) -> bool {
+        let mut shown = tree.shown_in_macro(args).into_iter();
+        if shown.any(|(number, _)| args[number] == input) {
+            return false;
+        }
+        let inputs = self.inputs_of(tree, args).unwrap_or_default();
+        let Some(number) = inputs.iter().position(|one| one.contains(&input)) else {
+            return true;
+        };
+        let count = |code: &PlainCode| {
+            let all = code.all().into_iter();
+            all.filter(|part| **part == PlainCode::Input(number))
+                .count()
+        };
+        let all = code.all().into_iter();
+        let looks = all.flat_map(|part| match part {
+            PlainCode::If { question, .. } => question.sides(),
+            _ => &[],
+        });
+        let is_unknown = self.inputs[number] == "_";
+        is_unknown || count(code) > looks.map(count).sum()
     }
 
     /// The code for each input of a call, such as `check!(ok, "no")`. For the last one, it can be
@@ -261,14 +298,9 @@ impl PlainCode {
                 PlainCode::Block { body, value } => {
                     todo.extend(body.iter().chain(value.as_deref()));
                 }
-                PlainCode::If {
-                    question,
-                    then,
-                    otherwise,
-                } => {
+                PlainCode::If { question, yes, no } => {
                     todo.extend(question.sides());
-                    todo.push(then);
-                    todo.extend(otherwise.as_deref());
+                    todo.extend(yes.as_deref().into_iter().chain(no.as_deref()));
                 }
                 PlainCode::Match { on, arms } => {
                     todo.push(on);
@@ -287,7 +319,7 @@ impl PlainCode {
     pub fn comparison(&self) -> Option<&PlainQuestion> {
         let all = self.all().into_iter();
         let mut questions = all.filter_map(|code| match code {
-            PlainCode::If { question, .. } => Some(question.inner()),
+            PlainCode::If { question, .. } => Some(question),
             _ => None,
         });
         let first = questions.find(|question| !question.sides().is_empty())?;
@@ -296,7 +328,7 @@ impl PlainCode {
     }
 
     /// The questions that have a known answer after this, because the function ends if they have the
-    /// other one. None of them starts with a `!`.
+    /// other one.
     pub fn checks(&self) -> Vec<(&PlainQuestion, bool)> {
         let mut found = Vec::new();
         let mut todo = vec![self];
@@ -305,15 +337,11 @@ impl PlainCode {
                 PlainCode::Block { body, value } => {
                     todo.extend(body.iter().chain(value.as_deref()))
                 }
-                PlainCode::If {
-                    question,
-                    then,
-                    otherwise,
-                } => {
+                PlainCode::If { question, yes, no } => {
                     let goes_on = |code: &PlainCode| !code.always_leaves();
-                    let if_yes = goes_on(then);
-                    if if_yes != otherwise.as_deref().is_none_or(goes_on) {
-                        found.push((question.inner(), if_yes == question.is_plain()));
+                    let [if_yes, if_no] = [yes, no].map(|code| code.as_deref().is_none_or(goes_on));
+                    if if_yes != if_no {
+                        found.push((question, if_yes));
                     }
                 }
                 _ => {}
@@ -326,7 +354,7 @@ impl PlainCode {
     /// Whether not every build runs the same code.
     pub fn depends_on_build(&self) -> bool {
         let is_build = |code: &PlainCode| match code {
-            PlainCode::If { question, .. } => matches!(question.inner(), PlainQuestion::Build),
+            PlainCode::If { question, .. } => matches!(question, PlainQuestion::Build),
             _ => false,
         };
         self.all().into_iter().any(is_build)
@@ -347,10 +375,10 @@ impl PlainCode {
                     None => return false,
                 },
                 PlainCode::If {
-                    then,
-                    otherwise: Some(otherwise),
+                    yes: Some(yes),
+                    no: Some(no),
                     ..
-                } => todo.extend([&**then, &**otherwise]),
+                } => todo.extend([&**yes, &**no]),
                 PlainCode::Match { arms, .. } => todo.extend(arms.iter().map(|(_, code)| code)),
                 _ => return false,
             }
@@ -374,27 +402,9 @@ impl PlainCode {
 }
 
 impl PlainQuestion {
-    /// The question without each `!`.
-    fn inner(&self) -> &PlainQuestion {
-        let mut inner = self;
-        while let PlainQuestion::Not(inside) = inner {
-            inner = inside;
-        }
-        inner
-    }
-
-    /// Whether a yes here is a yes for the question inside, so there is no `!`, or two of them.
-    fn is_plain(&self) -> bool {
-        let (mut inner, mut is_plain) = (self, true);
-        while let PlainQuestion::Not(inside) = inner {
-            (inner, is_plain) = (inside, !is_plain);
-        }
-        is_plain
-    }
-
     /// Both sides of a comparison, or nothing.
     fn sides(&self) -> &[PlainCode] {
-        match self.inner() {
+        match self {
             PlainQuestion::Equal(sides) | PlainQuestion::NotEqual(sides) => &**sides,
             _ => &[],
         }
@@ -414,6 +424,14 @@ mod tests {
             (
                 "billing::check!(ok)",
                 "has the input \"ok\", which is no $name",
+            ),
+            (
+                "billing::check!($ok, ..)",
+                "has the input \"..\", which is no $name",
+            ),
+            (
+                "billing::check!($ok...)",
+                "has the input \"$ok...\", which is no $name",
             ),
             (
                 "billing::check!($a.., $b)",

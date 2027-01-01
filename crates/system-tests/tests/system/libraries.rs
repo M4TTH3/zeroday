@@ -579,8 +579,9 @@ fn a_meaning_that_nobody_can_read_stops_the_scan() {
     assert_eq!(scan.exit_code, 2);
     let expected = "error: in the library file loops, `billing::each!($x)` cannot mean `for one in \
                     $x { return one; }`, because zeroday cannot use `for one in $x { return one; }` \
-                    there. The code can only have `if`, `match`, `return`, `panic!`, `==`, `!=`, \
-                    `!`, `Ok`, `Err`, `Some`, `None` and the names of the inputs\n";
+                    there. The code can only have the inputs, `if`, `else`, `match`, `return`, \
+                    `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None`, blocks and names such \
+                    as `Poll::Pending`. For any error, write `Err($message)`\n";
     assert_eq!(scan.stderr, expected);
     assert!(!test.out().exists());
 }
@@ -627,4 +628,32 @@ fn your_meaning_of_a_macro_wins() {
     let both = ["4 sql-injection", "8 sql-injection"];
     assert_eq!(issues(&test, &[]), both);
     assert_eq!(issues(&test, &["--strict"]), ["4 sql-injection"]);
+}
+
+#[test]
+fn two_meanings_of_one_macro_hide_nothing() {
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .jev_answers("fixed_list", 0.02)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"shop\"\nversion = \"1.0.0\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "use axum::extract::Query;
+#[macro_export]
+macro_rules! check { ($ok:expr) => { do_check($ok) } }
+async fn load(Query(name): Query<String>) -> Result<(), ()> {
+    check!(name == \"bills\");
+    sqlx::query(&format!(\"select * from {name}\"));
+    Ok(())
+}
+",
+        );
+    let test = test.libraries("opposites");
+    assert_eq!(issues(&test, &[]), ["6 sql-injection"]);
+    let expected = ". the library file opposites says two things about one call that has two names. \
+                    Only what both say can hide something. crate::check! is also shop::check!";
+    assert_eq!(test.scan().problems(), [expected]);
 }

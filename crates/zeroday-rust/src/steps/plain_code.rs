@@ -53,10 +53,35 @@ impl<'a> Reader<'a> {
 
     fn no<T>(&self, node: NodeId) -> Result<T, String> {
         Err(format!(
-            "zeroday cannot use `{}` there. The code can only have `if`, `match`, `return`, \
-             `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None` and the names of the inputs",
+            "zeroday cannot use `{}` there. The code can only have the inputs, `if`, `else`, \
+             `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None`, blocks and \
+             names such as `Poll::Pending`. For any error, write `Err($message)`",
             self.written(node)
         ))
+    }
+
+    /// An error if some code gives an `Err(x)` or the like to nobody. Rust does not take that, and
+    /// somebody only forgot the `return`.
+    fn is_no_value(&self, node: NodeId) -> Result<(), String> {
+        let mut todo = vec![node];
+        while let Some(node) = todo.pop() {
+            match *self.tree.kind(node) {
+                Kind::Block { value, .. } => todo.extend(value),
+                Kind::If {
+                    then, otherwise, ..
+                } => todo.extend(otherwise.into_iter().chain([then])),
+                Kind::Match { ref arms, .. } => todo.extend(arms),
+                Kind::Arm { body, .. } => todo.push(body),
+                Kind::Call { callee, .. } if part_of(self.written(callee)).is_some() => {
+                    let code = self.written(node);
+                    return Err(format!(
+                        "nobody gets the `{code}`. Write `return {code}` to leave the function"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn all(&mut self, nodes: &[NodeId]) -> Result<Vec<PlainCode>, String> {
@@ -80,19 +105,35 @@ impl<'a> Reader<'a> {
                 label: None,
                 ref body,
                 value,
-            } => PlainCode::Block {
-                body: self.all(body)?,
-                value: self.boxed(value)?,
-            },
+            } => {
+                for &line in body {
+                    self.is_no_value(line)?;
+                }
+                PlainCode::Block {
+                    body: self.all(body)?,
+                    value: self.boxed(value)?,
+                }
+            }
             Kind::If {
                 condition,
                 then,
                 otherwise,
-            } => PlainCode::If {
-                question: self.question(condition)?,
-                then: Box::new(self.code(then)?),
-                otherwise: self.boxed(otherwise)?,
-            },
+            } => {
+                if otherwise.is_none() {
+                    self.is_no_value(then)?;
+                }
+                let (condition, is_not) = self.without_not(condition);
+                let question = self.question(condition)?;
+                let [yes, no] = [self.boxed(Some(then))?, self.boxed(otherwise)?];
+                match is_not {
+                    false => PlainCode::If { question, yes, no },
+                    true => PlainCode::If {
+                        question,
+                        yes: no,
+                        no: yes,
+                    },
+                }
+            }
             Kind::Match { on, ref arms } if !arms.is_empty() => PlainCode::Match {
                 on: Box::new(self.code(on)?),
                 arms: self.arms(arms)?,
@@ -126,6 +167,17 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The question without each `!`, and whether a yes is a no for that one.
+    fn without_not(&self, mut node: NodeId) -> (NodeId, bool) {
+        let mut is_not = false;
+        while let Kind::Unary { op, value } = *self.tree.kind(node)
+            && self.tree.text(op) == "!"
+        {
+            (node, is_not) = (value, !is_not);
+        }
+        (node, is_not)
+    }
+
     fn question(&mut self, node: NodeId) -> Result<PlainQuestion, String> {
         let tree = self.tree;
         let sign = |sign| tree.text(sign);
@@ -134,11 +186,8 @@ impl<'a> Reader<'a> {
                 PlainCode::Input(number) => PlainQuestion::Input(number),
                 _ => return self.no(node),
             },
-            Kind::Unary { op, value } if sign(op) == "!" => {
-                PlainQuestion::Not(Box::new(self.question(value)?))
-            }
             Kind::Binary { op, left, right } if matches!(sign(op), "==" | "!=") => {
-                let sides = Box::new([self.code(left)?, self.code(right)?]);
+                let sides = Box::new([self.side(left)?, self.side(right)?]);
                 match sign(op) == "==" {
                     true => PlainQuestion::Equal(sides),
                     false => PlainQuestion::NotEqual(sides),
@@ -147,6 +196,17 @@ impl<'a> Reader<'a> {
             Kind::Macro { path, .. } if self.written(path) == "cfg" => PlainQuestion::Build,
             _ => return self.no(node),
         })
+    }
+
+    /// A side of `a == b`. Nobody would know what a text or a constant in there is.
+    fn side(&mut self, node: NodeId) -> Result<PlainCode, String> {
+        match self.code(node)? {
+            PlainCode::Plain => Err(format!(
+                "zeroday cannot compare something with `{}`. It can only compare inputs",
+                self.written(node)
+            )),
+            side => Ok(side),
+        }
     }
 
     fn arms(&mut self, arms: &[NodeId]) -> Result<Vec<(PlainPattern, PlainCode)>, String> {

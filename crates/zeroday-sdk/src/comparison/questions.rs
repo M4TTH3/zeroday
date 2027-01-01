@@ -19,19 +19,7 @@ pub(crate) fn asked_by(condition: Condition<'_>) -> Vec<Asked<'_>> {
     if code != about {
         return by_pattern(code, about, is);
     }
-    let both = |left, sign: Sign, right| {
-        // With a NaN, both `a < b` and `a >= b` are wrong.
-        let is_clear = is || !sign.is_order() || ![left, right].into_iter().any(can_be_nan);
-        let sign = if is { sign } else { sign.opposite() };
-        let asked = Asked {
-            code,
-            since: code,
-            left,
-            sign,
-            right,
-        };
-        Vec::from_iter(is_clear.then_some(asked))
-    };
+    let both = |left, sign, right| Vec::from_iter(compared(code, is, left, sign, right));
     let between = |left, sign, right| both(Side::Code(left), sign, Side::Code(right));
     match *code.kind() {
         Kind::Binary { op, left, right } => {
@@ -49,17 +37,50 @@ pub(crate) fn asked_by(condition: Condition<'_>) -> Vec<Asked<'_>> {
             }
             between(left, sign, right)
         }
-        Kind::Macro { .. } if !code.is_for_some_builds() => match code.compared_by_macro() {
-            Some(Checked::Equal([left, right])) => between(left, Sign::Equal, right),
-            Some(Checked::NotEqual([left, right])) => between(left, Sign::NotEqual, right),
-            _ => Vec::new(),
-        },
+        Kind::Macro { .. } if !code.is_for_some_builds() => {
+            let checked = code.compared_by_macro();
+            Vec::from_iter(checked.and_then(|checked| asked_by_check(code, checked, is)))
+        }
         Kind::MethodCall { receiver, .. } => {
             let on = code.at(receiver);
             by_method(code, on, is, &both)
         }
         _ => Vec::new(),
     }
+}
+
+/// What a comparison in a macro says, such as the one of an `assert_eq!(a, b)`.
+pub(crate) fn asked_by_check<'a>(
+    code: Code<'a>,
+    checked: Checked<'a>,
+    is: bool,
+) -> Option<Asked<'a>> {
+    let (sign, sides) = match checked {
+        Checked::Equal(sides) => (Sign::Equal, sides),
+        Checked::NotEqual(sides) => (Sign::NotEqual, sides),
+        Checked::Value(_) => return None,
+    };
+    let [left, right] = sides.map(Side::Code);
+    compared(code, is, left, sign, right)
+}
+
+/// What the answer to `left < right` says, for any sign.
+fn compared<'a>(
+    code: Code<'a>,
+    is: bool,
+    left: Side<'a>,
+    sign: Sign,
+    right: Side<'a>,
+) -> Option<Asked<'a>> {
+    // With a NaN, both `a < b` and `a >= b` are wrong.
+    let is_clear = is || !sign.is_order() || ![left, right].into_iter().any(can_be_nan);
+    is_clear.then(|| Asked {
+        code,
+        since: code,
+        left,
+        sign: if is { sign } else { sign.opposite() },
+        right,
+    })
 }
 
 type Both<'f, 'a> = &'f dyn Fn(Side<'a>, Sign, Side<'a>) -> Vec<Asked<'a>>;

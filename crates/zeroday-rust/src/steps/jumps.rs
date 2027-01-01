@@ -249,7 +249,7 @@ impl<'a> Cutter<'a> {
                 let value = is_error.then(|| self.failed_with(node, given));
                 self.leave(node, Some(how), value);
             }
-            // `check` did this already.
+            // Only a macro that stands for plain code does, and that has steps of its own.
             Some((_, false)) => {}
             None if reads_macros => {
                 if let Some(leaving) = self.macros.at(self.project, call) {

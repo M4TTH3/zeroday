@@ -221,7 +221,12 @@ impl Yours {
         let calls = numbers.iter().map(|&number| &self.calls[number]);
         let calls = calls.filter(|described| is_it(described));
         let said = calls.map(|described| Said::of(&described.effect, self.about.as_ref()));
-        said.reduce(Said::or)
+        let said = said.reduce(Said::or)?;
+        // Another name of this macro can stand for some code, and that says nothing about data.
+        Some(match project.has_your_meaning(call) {
+            true => said.or(Said::default()),
+            false => said,
+        })
     }
 }
 

@@ -467,7 +467,8 @@ pub enum Reader {
 ///
 /// Before there were core steps, each of them had its own way to read code. We keep what each one
 /// did, so that a scan finds the same as before. Each case says what one reader sees and the other
-/// one does not. To end one of them, take it out here and where a language asks for it.
+/// one does not. To end one of them, take it out here, where a language asks for it, and in our
+/// library files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Difference {
     /// `ready!(x)` ends the function if there is no answer yet. For the other one, it always goes

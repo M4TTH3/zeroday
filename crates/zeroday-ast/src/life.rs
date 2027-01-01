@@ -393,7 +393,7 @@ impl<'a> Life<'a> {
             }),
             // The value of one of its branches.
             Kind::Macro { .. } if self.is_select(parent) => to(Has::All),
-            Kind::Macro { .. } if self.is_about_ends && self.may_take(parent) => {
+            Kind::Macro { .. } if self.is_about_ends && self.may_take(parent, node) => {
                 end(Stay::before(self.tree, parent))
             }
             Kind::Break { label, .. } => match left_by(self.tree, parent, *label) {
@@ -672,7 +672,7 @@ impl<'a> Life<'a> {
             self.take_apart(&mut moved, parent, node, node);
             if self.takes(parent, node) {
                 // Nobody knows if a macro runs its inputs, but it has the value.
-                let is_macro = self.is_about_ends && self.may_take(parent);
+                let is_macro = self.is_about_ends && self.may_take(parent, node);
                 moved.next.insert(if is_macro { parent } else { node });
             }
             match closure {
@@ -853,7 +853,7 @@ impl<'a> Life<'a> {
                     effect.is(CallFact::KeepsInputs)
                 };
                 keeps(name) && !(name == "pin" && self.is_line(parent))
-                    || self.is_about_ends && self.may_take(parent)
+                    || self.is_about_ends && self.may_take(parent, node)
             }
             Kind::Assign { target, value, .. } => {
                 let target = self.tree.node(*target).span;
@@ -939,10 +939,17 @@ impl<'a> Life<'a> {
 
     /// Whether a macro can take a value that is written in it. That is so for all that we do not
     /// know.
-    fn may_take(&self, call: NodeId) -> bool {
+    fn may_take(&self, call: NodeId, input: NodeId) -> bool {
         let Kind::Macro { path, .. } = *self.tree.kind(call) else {
             return false;
         };
+        let place = Place {
+            node: call,
+            ..self.place
+        };
+        if let Some(takes) = self.project.your_macro_takes(place, input) {
+            return takes;
+        }
         let name = macro_name(self.project, self.file, path);
         name.is_none_or(|name| {
             let effect = self.project.libraries().of_macro(name);

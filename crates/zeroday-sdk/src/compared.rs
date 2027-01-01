@@ -73,8 +73,9 @@ impl<'a> ProjectCx<'a> {
     /// The same as [`ProjectCx::taint`].
     pub fn compared_with(self, data: impl Into<Source>) -> Vec<Code<'a>> {
         self.assert_whole("compared_with");
-        let all = self.find(|code| sides(code).is_some()).into_iter();
-        let all: Vec<_> = all.filter_map(|code| Some((code, sides(code)?))).collect();
+        let all = self.find(|code| !sides(code).is_empty()).into_iter();
+        let all = all.flat_map(|code| sides(code).into_iter().map(move |sides| (code, sides)));
+        let all: Vec<(Code, [Code; 2])> = all.collect();
         if all.is_empty() {
             // Nothing follows the data then, but a typo in it is still one.
             let taint = Taint::new().source(data);
@@ -90,6 +91,8 @@ impl<'a> ProjectCx<'a> {
         let has_data = |sides: &[Code; 2]| sides.iter().any(|side| reached.contains(side));
         let compared = all.into_iter().filter(|(_, sides)| has_data(sides));
         let mut found: Vec<Code> = compared.map(|(code, _)| code).collect();
+        // One macro can compare several things.
+        found.dedup();
         // For `owns(&invoice, &user)`, the comparison in there says whether it is about the data.
         let known: HashSet<Code> = found.iter().copied().collect();
         found.retain(|&comparison| self.is_about_variables(comparison));
@@ -143,11 +146,11 @@ impl<'a> ProjectCx<'a> {
             let ty = gives(*function);
             ty.is_some_and(|ty| ty.args.first().is_some_and(|inside| inside.name == "bool"))
         });
-        let (Some(function), Some(sides)) = (function, sides(comparison)) else {
+        let Some(function) = function else {
             return true;
         };
         // Those where it only reads a part, as in `user.id`.
-        let sides = sides.into_iter().map(Code::unwrapped);
+        let sides = sides(comparison).into_iter().flatten().map(Code::unwrapped);
         let read = sides.flat_map(|side| side.inside().filter(move |code| *code != side));
         let read: Vec<Code> = read.filter_map(Code::created_by).collect();
         let calls = function.sure_callers().into_iter();
@@ -275,7 +278,7 @@ fn only_compares<'a>(comparison: Code<'a>) -> Option<(Code<'a>, [Input<'a>; 2], 
     if params.len() != 2 || !matches!(function.kind(), Kind::Function { .. }) {
         return None;
     }
-    let [left, right] = sides(comparison)?;
+    let [left, right] = *sides(comparison).first()?;
     let inputs = [input_in(left, &params)?, input_in(right, &params)?];
     // `a == b && c` is only a yes if `a == b` is one.
     let mut code = comparison;
@@ -357,8 +360,8 @@ fn is_from_callers(input: Code) -> bool {
     })
 }
 
-/// The two values that some code compares.
-fn sides(code: Code<'_>) -> Option<[Code<'_>; 2]> {
+/// The two values that some code compares. A macro can have several of these.
+fn sides(code: Code<'_>) -> Vec<[Code<'_>; 2]> {
     let (left, right) = match code.kind() {
         Kind::Binary { op, left, right } if matches!(code.text_of(*op), "==" | "!=") => {
             (*left, *right)
@@ -366,10 +369,13 @@ fn sides(code: Code<'_>) -> Option<[Code<'_>; 2]> {
         Kind::MethodCall { receiver, args, .. }
             if matches!(code.name(), "contains" | "contains_key" | "eq" | "ne") =>
         {
-            (*receiver, *args.first()?)
+            match args.first() {
+                Some(first) => (*receiver, *first),
+                None => return Vec::new(),
+            }
         }
         Kind::Macro { .. } => return code.same_after_macro(),
-        _ => return None,
+        _ => return Vec::new(),
     };
-    Some([code.at(left), code.at(right)])
+    vec![[code.at(left), code.at(right)]]
 }

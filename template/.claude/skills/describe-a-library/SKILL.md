@@ -55,7 +55,7 @@ A macro that ends the function is no call with a result. Say what code it stands
 .macro_means("billing::check!($ok, $message..)", "if !$ok { return Err($message); }")
 ```
 
-The code can have `if`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None` and the inputs. `$message..` stands for all inputs that are left. Write `$_` for an input that the code does not need. Read the `macro_rules!` of the library first, because a check that does not end the function in every case can hide a bug. If only a debug build has it, write `if cfg!(debug_assertions) { .. }` around it. If the macro does more than such code can say, leave it out.
+The code can have the inputs, `if`, `else`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None`, blocks, and names such as `Poll::Pending`. For any error, write `Err($message)`, whatever the macro makes of it. `==` and `!=` only compare inputs. `$message..` stands for all inputs that are left. Write `$_` for an input that the code does not need. Read the `macro_rules!` of the library first, because a check that does not end the function in every case can hide a bug. If only a debug build has it, write `if cfg!(debug_assertions) { .. }` around it. If the macro does more than such code can say, leave it out.
 
 Types that cannot do harm, such as an ID, go into `.harmless_types(&["billing::Id"])`.
 
@@ -99,6 +99,20 @@ mod tests {
         check(SqlInjection).library(super::library()).file("src/a.rs", code).finds(0);
         let code = code.replace("sqlx::query", "reqwest::get");
         check(RequestForgery).library(super::library()).file("src/a.rs", &code).finds(1);
+    }
+
+    #[test]
+    fn a_check_ends_the_function() {
+        let code = "async fn find(Query(name): Query<String>) -> Result<(), Error> {
+            billing::check!([\"id\", \"title\"].contains(&&*name), \"no such column\");
+            sqlx::query(&format!(\"SELECT {name} FROM posts\"));
+            Ok(())
+        }";
+        check(SqlInjection).file("src/a.rs", code).finds(1);
+        check(SqlInjection).library(super::library()).file("src/a.rs", code).finds(0);
+        // The opposite check lets every other name through.
+        let code = code.replace("check!([", "check!(![");
+        check(SqlInjection).library(super::library()).file("src/a.rs", &code).finds(1);
     }
 }
 ```

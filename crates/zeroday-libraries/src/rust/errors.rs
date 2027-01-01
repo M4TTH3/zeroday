@@ -1,4 +1,4 @@
-//! `anyhow` and `eyre`.
+//! `anyhow`, `eyre`, `miette` and others that only make errors.
 
 use zeroday_ast::{CallFact, Facts, Library, OfResult, Passes, is, of_result, passes};
 

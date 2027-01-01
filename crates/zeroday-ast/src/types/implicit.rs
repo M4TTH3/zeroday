@@ -77,10 +77,11 @@ impl Project {
                     let futures = args.iter().filter_map(|&node| search.of_future(on(node)));
                     Some(Implicit::sure(futures.flat_map(|one| one.calls).collect()))
                 }
-                Some(name)
-                    if (has("Display") || has("Debug")) && makes_a_text(self.libraries(), name) =>
-                {
-                    Some(search.of_text(at, args))
+                name if has("Display") || has("Debug") => {
+                    let is_text = name.is_some_and(|name| makes_a_text(self.libraries(), name));
+                    // The message of a `check!` that the user described.
+                    let is_text = is_text || self.your_meaning(at).is_some();
+                    is_text.then(|| search.of_text(at, args))
                 }
                 _ => None,
             },

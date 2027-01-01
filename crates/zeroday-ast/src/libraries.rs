@@ -196,9 +196,10 @@ impl Library {
     /// Each `$name` is one input. Only the last one can have a `..` after it, and then it is for all
     /// that are left, also if there are none. An input that the code does not need is called `$_`.
     ///
-    /// The code can have `if`, `else`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`,
-    /// `Some`, `None`, blocks and the names of the inputs. An `if` can also ask `cfg!(..)`. A scan
-    /// stops if there is anything else in it.
+    /// The code can have the inputs, `if`, `else`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`,
+    /// `Err`, `Some`, `None`, blocks and names such as `Poll::Pending`. An `if` can also ask
+    /// `cfg!(..)`, and `==` only compares inputs. A scan stops if there is anything else in it. For
+    /// any error, write `Err($message)`, whatever the macro makes of it.
     pub fn macro_means(mut self, call: &'static str, code: &'static str) -> Self {
         match MacroMeaning::with_full_name(call, code) {
             Ok(meaning) => self.macros.push(Arc::new(meaning)),

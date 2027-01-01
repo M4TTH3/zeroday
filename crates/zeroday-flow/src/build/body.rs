@@ -382,6 +382,7 @@ impl Builder<'_> {
     ) -> Value {
         let sign = match sign {
             Sign::Written(sign) => self.text(sign),
+            // Both only give a yes or a no.
             Sign::Equal | Sign::NotEqual => "==",
             Sign::As => "as",
         };

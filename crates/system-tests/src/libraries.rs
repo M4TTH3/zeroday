@@ -111,6 +111,10 @@ pub fn all() -> Vec<Library> {
         // The same again, once as a call.
         Library::rust("check_again").macro_means("billing::check!($ok)", "if !$ok { panic!() }"),
         Library::rust("check_call").call("billing::check!", passes_nothing_on()),
+        // One macro of the project with two names, and only one entry is right.
+        Library::rust("opposites")
+            .macro_means("crate::check!($ok)", "if !$ok { return Err(()); }")
+            .macro_means("shop::check!($bad)", "if $bad { return Err(()); }"),
         // This is no code that a macro can stand for.
         Library::rust("loops").macro_means("billing::each!($x)", "for one in $x { return one; }"),
         // Nothing has the first one, and the second one has other inputs.

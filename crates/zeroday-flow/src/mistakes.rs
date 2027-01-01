@@ -79,20 +79,15 @@ impl Wrong {
 /// Looks for mistakes in all library files of the user.
 pub fn mistakes(project: &Project) -> Vec<Mistake> {
     let files = project.libraries().yours();
-    let entries = files
-        .iter()
-        .flat_map(|file| file.described().iter().map(|call| (file.name, call)));
-    let macros = files
-        .iter()
-        .flat_map(|file| file.macros().iter().map(|meaning| (file.name, meaning)));
-    let entries: Vec<Checked> = entries
-        .map(|(file, call)| Checked::of(project, file, call))
-        .chain(
-            macros
-                .clone()
-                .map(|(file, one)| Checked::of(project, file, &as_call(one))),
-        )
-        .collect();
+    let calls = files.iter().flat_map(|file| {
+        let calls = file.described().iter().map(Says::Effect);
+        calls.map(|says| Checked::of(project, file.name, says))
+    });
+    let macros = files.iter().flat_map(|file| {
+        let macros = file.macros().iter().map(|one| Says::Code(one));
+        macros.map(|says| Checked::of(project, file.name, says))
+    });
+    let entries: Vec<Checked> = calls.chain(macros).collect();
     let types = files
         .iter()
         .flat_map(|file| file.harmless().map(|ty| (file.name, ty)));
@@ -117,24 +112,18 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
     let found = all.par_iter().map(|&(id, file)| look.in_file(id, file));
     let found = found.reduce(Found::default, Found::and);
     let for_nothing = ForNothing::of(project);
-    let calls = entries.iter().zip(calls()).enumerate();
-    let calls = calls.flat_map(|(number, (entry, call))| {
+    let calls = entries.iter().enumerate().flat_map(|(number, entry)| {
         let nothing = Uses::default();
         let uses = found.uses.get(&number).unwrap_or(&nothing);
         let mut what = entry.mistakes(project, uses);
-        if !what.iter().any(Wrong::is_about_the_name) {
-            let has_arguments = uses.most_args > Some(1);
-            what.extend(for_nothing.in_entry(call, has_arguments, &found.types));
+        match entry.says {
+            Says::Effect(call) if !what.iter().any(Wrong::is_about_the_name) => {
+                let has_arguments = uses.most_args > Some(1);
+                what.extend(for_nothing.in_entry(call, has_arguments, &found.types));
+            }
+            Says::Effect(_) => {}
+            Says::Code(meaning) => what.extend(other_inputs(project, meaning)),
         }
-        what.into_iter()
-            .map(|what| (entry.file, entry.described.name, what))
-    });
-    let first = entries.len() - macros.clone().count();
-    let macros = entries.iter().enumerate().skip(first).zip(macros);
-    let macros = macros.flat_map(|((number, entry), (_, meaning))| {
-        let nothing = Uses::default();
-        let mut what = entry.mistakes(project, found.uses.get(&number).unwrap_or(&nothing));
-        what.extend(other_inputs(project, meaning));
         what.into_iter()
             .map(|what| (entry.file, entry.described.name, what))
     });
@@ -153,29 +142,22 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
         };
         (file, ty, what)
     });
-    let all = calls.chain(macros).chain(twice).chain(unknown);
+    let all = calls.chain(twice).chain(unknown);
     all.map(|(file, name, what)| Mistake { file, name, what })
         .collect()
 }
 
-/// A macro with a meaning is looked up like any other call, and it can hide something.
-fn as_call(meaning: &MacroMeaning) -> Described {
-    Described {
-        name: meaning.name,
-        is_method: false,
-        effect: passes_nothing_on(),
-    }
-}
-
 fn other_inputs(project: &Project, meaning: &MacroMeaning) -> Option<Wrong> {
     let uses = project.uses_of_macro(meaning.name.trim_end_matches('!'));
-    let others = uses.iter().filter(|&&call| !project.fits(meaning, call));
+    let others = uses
+        .iter()
+        .filter(|&&call| !project.has_inputs_of(meaning, call));
     let count = others.count();
     (count > 0).then_some(Wrong::OtherInputs(count))
 }
 
 /// Which entries a call with a last name can be.
-fn by_name(project: &Project, entries: &[Checked]) -> HashMap<String, Vec<usize>> {
+fn by_name(project: &Project, entries: &[Checked<'_>]) -> HashMap<String, Vec<usize>> {
     let mut all: HashMap<String, Vec<usize>> = HashMap::new();
     for (number, entry) in entries.iter().enumerate() {
         for name in last_names(project, entry.described.name) {
@@ -185,9 +167,27 @@ fn by_name(project: &Project, entries: &[Checked]) -> HashMap<String, Vec<usize>
     all
 }
 
+/// What one entry says.
+#[derive(Clone, Copy)]
+enum Says<'a> {
+    Effect(&'a Described),
+    Code(&'a MacroMeaning),
+}
+
+impl Says<'_> {
+    fn is_same(self, other: Says) -> bool {
+        match (self, other) {
+            (Says::Effect(one), Says::Effect(other)) => one.effect == other.effect,
+            (Says::Code(one), Says::Code(other)) => one.says_the_same(other),
+            _ => false,
+        }
+    }
+}
+
 /// One entry, and what it takes to look for its calls.
-struct Checked {
+struct Checked<'a> {
     file: &'static str,
+    says: Says<'a>,
     described: YourCall,
     is_method: bool,
     /// Every call that can be this one, also by the end of its name.
@@ -259,12 +259,22 @@ enum Fit {
     No,
 }
 
-impl Checked {
-    fn of(project: &Project, file: &'static str, call: &Described) -> Self {
+impl<'a> Checked<'a> {
+    fn of(project: &Project, file: &'static str, says: Says<'a>) -> Self {
+        let call = &match says {
+            Says::Effect(call) => call.clone(),
+            // It is looked up like any other call, and it can hide something.
+            Says::Code(meaning) => Described {
+                name: meaning.name,
+                is_method: false,
+                effect: passes_nothing_on(),
+            },
+        };
         let package = call.name.split("::").next();
         let package = package.filter(|&name| name != "crate" && project.can_use(name));
         Checked {
             file,
+            says,
             described: YourCall::of(project, call),
             is_method: call.is_method,
             possible: picked::possible(project, call.name),
@@ -324,7 +334,7 @@ fn arguments(effect: &Effect) -> BTreeSet<usize> {
 struct Look<'a> {
     project: &'a Project,
     fields: Fields,
-    entries: &'a [Checked],
+    entries: &'a [Checked<'a>],
     /// Which of them can have each last name.
     by_name: HashMap<String, Vec<usize>>,
     /// All types that the user names.
@@ -367,9 +377,9 @@ impl Look<'_> {
             uses.add(file, candidate);
         }
         for entries in sure.values() {
-            let effect = |number: usize| &self.entries[number].described.effect;
+            let says = |number: usize| self.entries[number].says;
             let pairs = entries.iter().zip(entries.iter().skip(1));
-            let pairs = pairs.filter(|(one, other)| effect(**one) != effect(**other));
+            let pairs = pairs.filter(|(one, other)| !says(**one).is_same(says(**other)));
             found.twice.extend(pairs.map(|(one, other)| (*one, *other)));
         }
         found

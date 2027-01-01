@@ -123,6 +123,14 @@ fn a_macro_with_a_meaning_is_a_check_for_every_question() {
             .macro_means("checks::same!($a, $b)", "if $a != $b { return Err(()); }")
             .macro_means("checks::other!($a, $b)", "if $a == $b { return Err(()); }")
             .macro_means(
+                "checks::both!($a, $b, $c, $d)",
+                "if $a != $b { return Err(()); } if $c != $d { return Err(()); }",
+            )
+            .macro_means(
+                "checks::debug_assert_ok!($ok)",
+                "if !$ok { return Err(()); }",
+            )
+            .macro_means(
                 "checks::debug!($ok)",
                 "if cfg!(debug_assertions) { if !$ok { panic!(); } }",
             )
@@ -141,6 +149,15 @@ fn a_macro_with_a_meaning_is_a_check_for_every_question() {
         ("checks::other!(ok(x), false);", "allowed, never after a no"),
         ("checks::debug!(ok(x));", ""),
         ("checks::same!(user.id, x);", "compared"),
+        ("checks::both!(n, 9, x, 3);", "limited"),
+        ("checks::both!(x, 3, n, 9);", "limited"),
+        ("checks::both!(user.id, x, n, 9);", "limited, compared"),
+        ("checks::both!(n, 9, user.id, x);", "limited, compared"),
+        // What the user says counts more than the name.
+        (
+            "checks::debug_assert_ok!(ok(x));",
+            "allowed, never after a no",
+        ),
     ] {
         assert_eq!(known(None, line), "", "{line}");
         assert_eq!(known(Some(checks()), line), expected, "{line}");
@@ -159,5 +176,95 @@ fn a_macro_with_a_meaning_is_a_check_for_every_question() {
         ("assert_ne!(user.id, x);", ""),
     ] {
         assert_eq!(known(None, line), expected, "{line}");
+    }
+}
+
+/// A `check!` of the project with two names. What one entry makes safe is not safe for the other
+/// one, and the order of the files does not matter.
+#[test]
+fn two_names_for_one_macro() {
+    let one = |code| Library::rust("one").macro_means("crate::check!($ok)", code);
+    let two = |code| Library::rust("two").macro_means("app::check!($ok)", code);
+    let call = || Library::rust("two").call("app::check!", safe_for(RUN_SQL));
+    let good = "if !$ok { return Err(()); }";
+    let bad = "if $ok { return Err(()); }";
+    let code = "#[macro_export]
+        macro_rules! check { ($ok:expr) => { inner($ok) } }
+        use axum::extract::Query;
+        async fn load(Query(name): Query<String>) -> Result<(), ()> {
+            check!(name == \"bills\");
+            sqlx::query(&format!(\"select * from {name}\"));
+            Ok(())
+        }";
+    for (files, reports, problems) in [
+        (vec![one(good)], 0, 0),
+        (vec![one(good), two(good)], 0, 0),
+        (vec![one(good), two(bad)], 1, 1),
+        (vec![two(bad), one(good)], 1, 1),
+        (vec![one(good), call()], 1, 1),
+    ] {
+        let check = check(SqlInjection)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"1.0.0\"",
+            )
+            .file("src/lib.rs", code);
+        let check = files.into_iter().fold(check, Check::library);
+        let found = (check.run().len(), check.problems());
+        assert_eq!((found.0, found.1.len()), (reports, problems), "{found:?}");
+    }
+}
+
+/// Says for each value of an `a()` where it ends, and how much code shows an `Id`.
+struct Ends;
+
+impl Plugin for Ends {
+    fn id(&self) -> &'static str {
+        "ends"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let made = cx.calls("crate::a")[0];
+        let ends = made.value_ends().into_iter();
+        let mut ends: Vec<String> = ends.map(|end| format!("{:?}", end.kind)).collect();
+        ends.dedup();
+        let mut functions = cx.functions().into_iter();
+        let show = functions.find(|function| function.is_named("crate::Id::fmt"));
+        let shows = show.unwrap().sure_callers().len();
+        out.report(made, format!("{} {shows}", ends.join(" ")));
+    }
+}
+
+/// The code of a macro says what happens to its inputs, and a text in there only looks at them.
+#[test]
+fn a_macro_with_a_meaning_only_keeps_what_it_gives_to_somebody() {
+    let file = || {
+        Library::rust("lib")
+            .macro_means(
+                "lib::check!($ok, $message..)",
+                "if !$ok { return Err($message); }",
+            )
+            .macro_means("lib::same!($a, $b)", "if $a != $b { return Err(()); }")
+            .macro_means("lib::run!($_)", "()")
+    };
+    for (line, expected) in [
+        ("lib::other!(g);", "GivenTo 0"),
+        ("ensure!(ok(), \"no {g}\");", "Dropped 1"),
+        ("lib::check!(ok(), \"no {g}\");", "Dropped 1"),
+        ("lib::check!(ok(), \"no {}\", g);", "Dropped 1"),
+        ("lib::same!(g, other);", "Dropped 0"),
+        ("lib::check!(ok(), g);", "GivenTo 0"),
+        ("lib::run!(g);", "GivenTo 0"),
+    ] {
+        let code = format!(
+            "pub struct Id(u8);
+            impl std::fmt::Display for Id {{
+                fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {{ Ok(()) }}
+            }}
+            pub fn a() -> Id {{ Id(1) }}
+            pub fn f(other: Id) -> Result<(), Id> {{ let g = a(); {line} Ok(()) }}"
+        );
+        let found = check(Ends).library(file()).file("src/lib.rs", &code).run();
+        assert_eq!(found[0].message(), expected, "{line}");
     }
 }

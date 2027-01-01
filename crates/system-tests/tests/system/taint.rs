@@ -711,3 +711,9 @@ fn an_answer_in_a_variable() {
 fn names_like_those_of_std() {
     check("names_like_those_of_std");
 }
+
+#[test]
+fn a_field_gets_the_data() {
+    let test = case("a_field_gets_the_data", "own-data-less");
+    test.scan().assert_expected();
+}

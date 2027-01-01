@@ -17,7 +17,7 @@ use super::others::Missing;
 use super::promises::{can_be, value};
 use super::ranges::{Loop, is_at_most, largest, smallest};
 use super::values::is_value;
-use crate::comparison::asked_by;
+use crate::comparison::{asked_by, asked_by_check};
 use crate::macro_checks::Checked;
 use crate::{Code, Condition};
 
@@ -166,8 +166,8 @@ fn limited_after<'a>(code: Code<'a>, helpers: &CheckHelpers<'a>) -> Vec<Limited<
                 if let Checked::Value(value) = checked {
                     all.extend(limited_if(value, is, helpers));
                 } else {
-                    let said = Condition::new(code, Answer::new(code.place.node, is));
-                    all.extend(asked_by(said).into_iter().flat_map(limits_of));
+                    let said = asked_by_check(code, checked, is);
+                    all.extend(said.into_iter().flat_map(limits_of));
                 }
             }
             all

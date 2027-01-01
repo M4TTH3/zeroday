@@ -14,7 +14,7 @@ use crate::{Code, Kind};
 use changed::{ChangeOf, IsChanged};
 pub(crate) use changed::{ChangedIn, Harmful, Harmless, Smaller, Step, Version, steps_to};
 pub(crate) use known::Compared;
-pub(crate) use questions::asked_by;
+pub(crate) use questions::{asked_by, asked_by_check};
 pub(crate) use ranges::{gives_each, range_of, within};
 pub(crate) use value::{Value, is_another_each_time, real_name};
 

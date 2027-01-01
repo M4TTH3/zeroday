@@ -2102,9 +2102,16 @@ b1:  _4 = call last()
 /// Nothing here may panic, because this is what a user writes.
 #[test]
 fn code_that_a_macro_cannot_mean_is_a_mistake() {
-    let other = "there. The code can only have `if`, `match`, `return`, `panic!`, `==`, `!=`, `!`, \
-                 `Ok`, `Err`, `Some`, `None` and the names of the inputs";
+    let other = "there. The code can only have the inputs, `if`, `else`, `match`, `return`, \
+                 `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None`, blocks and names such as \
+                 `Poll::Pending`. For any error, write `Err($message)`";
     let no = |code: &str| format!("zeroday cannot use `{code}` {other}");
+    let nobody = |code: &str| {
+        format!("nobody gets the `{code}`. Write `return {code}` to leave the function")
+    };
+    let side = |code: &str| {
+        format!("zeroday cannot compare something with `{code}`. It can only compare inputs")
+    };
     for (code, error) in [
         ("$x.is_empty()", no("$x.is_empty()")),
         ("if $x.is_empty() { return }", no("$x.is_empty()")),
@@ -2117,6 +2124,21 @@ fn code_that_a_macro_cannot_mean_is_a_mistake() {
         ("match $x { Some(Ok(y)) => y, _ => $x }", no("Ok(y)")),
         ("match $x { 1 => $x, _ => $x }", no("1")),
         ("todo!($x)", no("todo!($x)")),
+        ("return Err(Error::new($x))", no("Error::new($x)")),
+        ("if $x != \"bills\" { return }", side("\"bills\"")),
+        ("if 3 == $x { return }", side("3")),
+        ("if $x == MAX { return }", side("MAX")),
+        // Somebody forgot the `return`.
+        ("if !$x { Err(()) }", nobody("Err(())")),
+        ("if !$x { Err(()); }", nobody("Err(())")),
+        (
+            "if $x { if $x { Ok(()) } else { return } }",
+            nobody("Ok(())"),
+        ),
+        (
+            "match $x { Ok(_) => Some(3), _ => return }; $x",
+            nobody("Some(3)"),
+        ),
         ("Ok($x, $x)", no("Ok($x, $x)")),
         ("return $x..", no("$x..")),
         ("match $x {}", no("match $x {}")),
@@ -2152,4 +2174,25 @@ fn code_that_a_macro_cannot_mean_is_a_mistake() {
     let found = file.wrong_code(zeroday_rust::language()).unwrap();
     let error = "`$rest..` can be several, and an `if` asks only one";
     assert!(found.ends_with(error), "{found}");
+}
+
+/// A scan only looks at those of the user, so a typo in ours would make a plain call of the macro.
+#[test]
+fn our_library_files_say_what_a_macro_means_once_and_in_code_that_we_can_read() {
+    let files = zeroday_libraries::rust();
+    let wrong = files
+        .iter()
+        .filter_map(|file| file.wrong_code(zeroday_rust::language()));
+    assert_eq!(wrong.collect::<Vec<_>>(), [""; 0]);
+    let lines = files.iter().flat_map(|file| file.lines());
+    let names = lines.filter_map(|line| {
+        let macro_line = line.strip_prefix("macro ")?;
+        Some(macro_line.split_once('!')?.0.to_owned())
+    });
+    let mut names: Vec<String> = names.collect();
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert!(count > 8, "{names:?}");
+    assert_eq!(names.len(), count);
 }

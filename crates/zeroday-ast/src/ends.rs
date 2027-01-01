@@ -27,21 +27,19 @@ pub enum ExitKind {
 pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
     let file = project.file(at.file);
     match *file.tree.kind(at.node) {
-        Kind::Macro { .. } if let Some(meaning) = project.your_meaning(at) => {
-            meaning.code(file.tree.language()?).ok()?.ends()
-        }
         Kind::Macro { path, .. } => {
-            let name = macro_name(project, file, path)?;
-            let libraries = project.libraries();
-            let effect = libraries.of_macro(name);
-            if effect.is(CallFact::Panics) {
-                return Some((ExitKind::Panic, true));
+            if let Some((meaning, _)) = project.macro_meaning(at) {
+                return meaning.code(file.tree.language()?).ok()?.ends();
             }
-            if effect.is(CallFact::Fails) {
-                return Some((ExitKind::Error, true));
-            }
-            let (meaning, _) = libraries.meaning_of(name)?;
-            meaning.code(file.tree.language()?).ok()?.ends()
+            let effect = project
+                .libraries()
+                .of_macro(macro_name(project, file, path)?);
+            let all = [
+                (CallFact::Panics, ExitKind::Panic),
+                (CallFact::Fails, ExitKind::Error),
+            ];
+            let how = all.into_iter().find(|(fact, _)| effect.is(*fact))?;
+            Some((how.1, true))
         }
         Kind::Call { callee, .. } => {
             let names = file.names.globals(callee);

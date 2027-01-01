@@ -42,21 +42,24 @@ impl<'a> Code<'a> {
             .collect()
     }
 
-    /// The two values that are the same after this macro, as for `assert_eq!(a, b)`.
-    pub(crate) fn same_after_macro(self) -> Option<[Code<'a>; 2]> {
-        let mut checks = self.checked_by_macro().into_iter();
-        checks.find_map(|check| match check {
+    /// The values that are the same after this macro, two by two, as for `assert_eq!(a, b)`.
+    pub(crate) fn same_after_macro(self) -> Vec<[Code<'a>; 2]> {
+        let checks = self.checked_by_macro().into_iter();
+        let same = checks.filter_map(|check| match check {
             (Checked::Equal(sides), true) | (Checked::NotEqual(sides), false) => Some(sides),
             _ => None,
-        })
+        });
+        same.collect()
     }
 
     /// Whether only some builds have what is in this macro, as for `debug_assert!`.
     pub(crate) fn is_for_some_builds(self) -> bool {
+        if let Some(code) = self.plain_code() {
+            return code.depends_on_build();
+        }
         // Other libraries have more of these, such as `debug_assert_lt!`.
         let name = self.library_macro();
         name.is_some_and(|name| name.starts_with("debug_assert"))
-            || self.plain_code().is_some_and(PlainCode::depends_on_build)
     }
 
     fn checked(self, question: &PlainQuestion) -> Option<Checked<'a>> {
@@ -80,7 +83,7 @@ impl<'a> Code<'a> {
             PlainQuestion::Input(number) => Checked::Value(input(*number)?),
             PlainQuestion::Equal(sides) => Checked::Equal(both(sides)?),
             PlainQuestion::NotEqual(sides) => Checked::NotEqual(both(sides)?),
-            PlainQuestion::Not(_) | PlainQuestion::Build => return None,
+            PlainQuestion::Build => return None,
         })
     }
 }
