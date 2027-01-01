@@ -73,6 +73,8 @@ To guess less, use `is_surely_named` and `sure_targets` for what makes code fine
 
 Say once what the calls of a library do, and every rule that follows data knows it. Start the program with `zeroday::run_with(rules, [my_library()])`. A rule can also ask for all calls that do something, in any library, with `calls_that(SEND_REQUEST)`. [How that works](docs/rules.md#say-what-a-library-does)
 
+A library file can also say what code a macro stands for, as in `.macro_means("billing::check!($ok, $message..)", "if !$ok { return Err($message); }")`. Then such a check counts like the `if` with its `return`. [How to write it](docs/rules.md#say-what-a-macro-means)
+
 **For your AI agent**
 
 - A new skill, `describe-a-library`, reads a library and writes such a file with a test.

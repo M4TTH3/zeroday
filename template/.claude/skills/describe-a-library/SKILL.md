@@ -48,6 +48,15 @@ Arguments count from 0, and the value before a dot counts too. In `billing::quot
 | Gives a value whose methods matter, such as a client | `returns("Result<reqwest::Client, billing::Error>")`, with the full name of each type that needs a `use` |
 | Gives back the value before the dot, at most with another error | `gives_itself()`, and `passes_on(0)` if nothing else is in there |
 
+A macro that ends the function is no call with a result. Say what code it stands for, in an entry of its own:
+
+```rust
+// Returns the message as an error if the first input is false. See src/macros.rs of billing 2.1.
+.macro_means("billing::check!($ok, $message..)", "if !$ok { return Err($message); }")
+```
+
+The code can have `if`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None` and the inputs. `$message..` stands for all inputs that are left. Write `$_` for an input that the code does not need. Read the `macro_rules!` of the library first, because a check that does not end the function in every case can hide a bug. If only a debug build has it, write `if cfg!(debug_assertions) { .. }` around it. If the macro does more than such code can say, leave it out.
+
 Types that cannot do harm, such as an ID, go into `.harmless_types(&["billing::Id"])`.
 
 Write the full name that the `use` in this repo has, without an `as`. If the library has the type in two places, as `billing::Client` and `billing::client::Client`, and the repo uses both, write an entry for each. A call with a dot is a `.method`, all others are a `.call`, and a macro ends with `!`. Everything about one call goes into one entry, connected with `.and(..)`. For `sql.run_on(&db)` on a `String`, where the library adds the method, write the trait that the code imports, as in `billing::Run::run_on`.

@@ -419,8 +419,37 @@ fn main() -> std::process::ExitCode {
 - **All that you say about one call is in one place.** If two entries have the same name, the scan stops. If a call has two names with an entry for each, `problems` says so, and only what both say can hide something.
 - **`safe_for` only works if zeroday knows what every sink of the rule does.** It knows that for the calls in our library files and in yours. So if your rule has the sink `call("crate::db::run_raw").arg(0)`, add `.call("crate::db::run_raw", does(RUN_SQL, 0))`. It does not work for a sink that is a macro or has no `arg`, or for one with `method` or `any_of`. Of our rules, it works for `sql-injection`, `path-traversal`, `command-injection` and `request-forgery`.
 - **`safe_for` is only about the rules for that danger.** For all others, everything that the call gets is still in its result. If that is only the `text` in `billing::quote(text, mode)`, also say `passes_on(0)`.
+- **A macro can stand for plain code**, see [below](#say-what-a-macro-means).
 - **You cannot say where data comes from, or how a web framework works.** To follow what a library reads from a visitor, name its type in the rule, as in `.source(input_of_type("billing::Form"))`.
 - **A list that several functions share** only keeps what `adds` puts into it inside the function with that call. In `fn fill(list: &billing::List, text: &str) { list.put(text); }`, the caller does not see the text. Describe `crate::fill` with `adds(1).to(0)` too.
+
+#### Say what a macro means
+
+zeroday never runs a macro. It knows `assert!`, `ensure!`, `ready!` and other common ones, and for the rest it only sees a call with some inputs. So if a check of yours is in a macro of a library, nothing knows that the function ends there. Say what code it stands for:
+
+```rust,no_run
+use zeroday::sdk::Library;
+
+fn billing() -> Library {
+    Library::rust("billing")
+        // `billing::check!(user.is_admin(), "only for admins");`
+        .macro_means(
+            "billing::check!($ok, $message..)",
+            "if !$ok { return Err($message); }",
+        )
+        // `let bill = billing::get!(load(id));`
+        .macro_means(
+            "billing::get!($bill)",
+            "match $bill { Some(bill) => bill, None => return Err(()) }",
+        )
+}
+```
+
+- **The code can only have** `if`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`, `Some`, `None` and the inputs. For everything else, the scan stops and says what is wrong.
+- **An input runs once**, where the code first names it. `$message..` stands for all inputs that are left, also for none. For an input that the code does not need, write `$_`. It still runs.
+- **`if cfg!(debug_assertions) { .. }`** is for a check that not every build has. zeroday does not trust that one.
+- **Your entry counts before ours**, also for a macro that zeroday knows. It is either `macro_means` or a `call` with the same name, and not both.
+- A macro of your own in this project works too, as `crate::check!`. zeroday reads many of those by itself, so first look if you need it.
 
 **A mistake here can hide bugs in all rules.** The manifest lists everything that can, and `scan --strict` ignores it. Only a type in `returns` still counts there, to find more dangers. `problems` lists what does nothing, such as names that nothing in the project has, calls that are never sure, numbers of arguments that no call has, or a typo in a concept or a type.
 

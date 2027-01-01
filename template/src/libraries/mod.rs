@@ -13,6 +13,9 @@ use zeroday::sdk::Library;
 ///     Library::rust("billing").method("billing::Client::fetch", sends_to(1))
 /// }
 /// ```
+///
+/// For a macro that checks something and ends the function, say what code it stands for, as in
+/// `.macro_means("billing::check!($ok, $message..)", "if !$ok { return Err($message); }")`.
 pub fn all() -> Vec<Library> {
     vec![]
 }
