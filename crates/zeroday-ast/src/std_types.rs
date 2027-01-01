@@ -5,7 +5,7 @@
 
 use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, ITERATOR, LIST, POINTER, TUPLE, Type, UNKNOWN_ERROR, iterator, option};
-use crate::{Kind, Literal, NodeId, Tree, arc_swap, dash_map, std_io};
+use crate::{Kind, Literal, NodeId, Tree, arc_swap, std_io};
 
 /// Types that every file can use. A library that has its own `Vec` or `Result` means
 /// something very similar with it, and nobody makes another `u8`.
@@ -742,11 +742,6 @@ pub fn of_method(owner: &Type, method: &str, is_range: bool) -> Option<Type> {
     }
     if owner.is_one_of(&["OnceCell", "OnceLock"]) {
         return of_once(first_lent()?, method);
-    }
-    let of_others =
-        || arc_swap::of_method(owner, method).or_else(|| dash_map::of_method(owner, method));
-    if let Some(given) = of_others() {
-        return Some(given);
     }
     if owner.name == FUTURE {
         return (gives(method) == Some(Gives::Around)).then(|| owner.clone());

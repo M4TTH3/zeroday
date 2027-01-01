@@ -2,10 +2,11 @@
 
 use zeroday_ast::{
     CallFact, Facts, Library, Passes, RUN_SQL, WRITE_FILE, also_after_a_dot, does, is, passes,
+    returns,
 };
 
 pub fn library() -> Library {
-    Library::rust("rusqlite")
+    let library = Library::rust("rusqlite")
         .methods(
             &[
                 "duckdb::Connection",
@@ -75,5 +76,116 @@ pub fn library() -> Library {
                 "query_row_and_then",
             ],
             passes(Passes::Closure).and(is(&[CallFact::Rows])),
+        );
+    with_types(library)
+}
+
+/// Only for `rusqlite` itself, and mostly to know its errors.
+fn with_types(library: Library) -> Library {
+    // The other two can do all that a connection can.
+    let connections = [
+        "rusqlite::..::Connection",
+        "rusqlite::..::Savepoint",
+        "rusqlite::..::Transaction",
+    ];
+    let statements = ["rusqlite::..::CachedStatement", "rusqlite::..::Statement"];
+    library
+        // In `rusqlite::Result<User, Bad>`, somebody chose the error.
+        .alias("rusqlite::Result", "Self<T, E> -> Result<T, E>")
+        .alias("rusqlite::Result", "Self<T> -> Result<T, rusqlite::Error>")
+        // It turns "nothing found" into a `None`.
+        .method(
+            "Result::optional",
+            returns("Self<T, rusqlite::Error> -> Result<Option<T>, rusqlite::Error>"),
+        )
+        .calls(
+            &["rusqlite::Connection"],
+            &["open*"],
+            returns("Result<Self, rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &["execute"],
+            returns("Result<usize, rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &["busy_timeout", "execute_batch", "pragma_update"],
+            returns("Result<(), rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &["pragma_query_value", "query_row"],
+            returns("Result<_, rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &["prepare"],
+            returns("Result<rusqlite::Statement, rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &["prepare_cached"],
+            returns("Result<rusqlite::CachedStatement, rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &["savepoint"],
+            returns("Result<rusqlite::Savepoint, rusqlite::Error>"),
+        )
+        .methods(
+            &connections,
+            &[
+                "transaction",
+                "transaction_with_behavior",
+                "unchecked_transaction",
+            ],
+            returns("Result<rusqlite::Transaction, rusqlite::Error>"),
+        )
+        .methods(
+            &connections[1..],
+            &["commit", "finish", "rollback"],
+            returns("Result<(), rusqlite::Error>"),
+        )
+        .methods(
+            &statements,
+            &["execute"],
+            returns("Result<usize, rusqlite::Error>"),
+        )
+        .methods(
+            &statements,
+            &["exists"],
+            returns("Result<bool, rusqlite::Error>"),
+        )
+        .methods(
+            &statements,
+            &["insert"],
+            returns("Result<i64, rusqlite::Error>"),
+        )
+        .methods(
+            &statements,
+            &["query"],
+            returns("Result<rusqlite::Rows, rusqlite::Error>"),
+        )
+        .methods(
+            &statements,
+            &["query_map"],
+            returns("Result<Iterator<Result<_, rusqlite::Error>>, rusqlite::Error>"),
+        )
+        .methods(
+            &statements,
+            &["query_row"],
+            returns("Result<_, rusqlite::Error>"),
+        )
+        // Many write `row.get::<_, String>(0)`, and only the second type is the one of the value.
+        .methods(
+            &["rusqlite::..::Row"],
+            &["get"],
+            returns("Result<_, rusqlite::Error>"),
+        )
+        .methods(
+            &["rusqlite::..::Rows"],
+            &["next"],
+            returns("Result<Option<&rusqlite::Row>, rusqlite::Error>"),
         )
 }

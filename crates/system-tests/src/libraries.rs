@@ -2,7 +2,7 @@
 
 use zeroday::sdk::{
     Concept, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, does,
-    does_not, empties, passes_nothing_on, passes_on, safe_for, sends_to,
+    does_not, empties, passes_nothing_on, passes_on, returns, safe_for, sends_to,
 };
 
 /// What only the files of this user do.
@@ -50,6 +50,14 @@ pub fn all() -> Vec<Library> {
             .call("crate::text::quote", passes_nothing_on())
             .call("crate::quote", passes_on(0)),
         Library::rust("first").call("first::text::count", passes_nothing_on()),
+        // What matters here is what comes out.
+        Library::rust("types")
+            .call(
+                "shop::connect",
+                returns("Result<reqwest::Client, shop::Error>"),
+            )
+            .call("shop::page", returns("u32")),
+        Library::rust("half").call("shop::connect", returns("Result<reqwest::Client")),
         // Nothing has any of these.
         Library::rust("typo")
             .method("billing::Client::fecth", sends_to(1))

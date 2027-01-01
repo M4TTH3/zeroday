@@ -10,7 +10,6 @@ mod arc_swap;
 mod calls;
 mod circles;
 mod condition;
-mod dash_map;
 mod derefs;
 mod derived;
 mod docs;
@@ -32,7 +31,6 @@ mod known;
 mod last_changes;
 mod leaving;
 mod libraries;
-mod library;
 mod life;
 mod looking_macros;
 mod macro_inputs;
@@ -89,7 +87,8 @@ pub use last_changes::LastChanges;
 pub use libraries::{
     Adds, Concept, Described, Effect, Entry, Facts, Libraries, Library, READ_FILE, RUN_PROGRAM,
     RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, also_after_a_dot, does, does_not, empties, in_map, is,
-    makes, of_result, passes, passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
+    makes, of_result, passes, passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query,
+    sends_to,
 };
 pub use life::{keeps_it, while_alive};
 pub use looking_macros::only_looks;

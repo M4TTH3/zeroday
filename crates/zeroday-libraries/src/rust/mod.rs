@@ -45,6 +45,7 @@ mod scylla;
 mod sea_orm;
 mod sea_query;
 mod search;
+mod serde_json;
 mod sql;
 mod sqlx;
 mod ssh;
@@ -107,6 +108,7 @@ pub fn all() -> Vec<Library> {
         sea_orm::library(),
         sea_query::library(),
         search::library(),
+        serde_json::library(),
         sql::library(),
         sqlx::library(),
         ssh::library(),

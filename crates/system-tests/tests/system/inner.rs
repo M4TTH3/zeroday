@@ -151,3 +151,66 @@ fn a_line_without_anything_is_an_error() {
         scan.stderr
     );
 }
+
+/// What we say about the types of each library. Without one of them no rule fails, and scans only
+/// get worse.
+#[test]
+fn the_types_of_libraries_are_known() {
+    const ROWS: &[(&str, &str)] = &[
+        (
+            "tokio::sync::watch::channel(1_u8).1",
+            "tokio::sync::watch::Receiver",
+        ),
+        ("serde_json::from_str::<User>(text)?", "crate::User"),
+        (
+            "tempfile::Builder::new().prefix(text).tempdir()?",
+            "tempfile::TempDir",
+        ),
+        (
+            "http.get(text).send().await?.status()",
+            "reqwest::StatusCode",
+        ),
+        (
+            "sqlx::query_as::<_, User>(text).fetch_one(pool).await?",
+            "crate::User",
+        ),
+        ("sqlx::query_as!(User, \"a\")", "sqlx::query::Map"),
+        ("db.prepare(text)?", "rusqlite::Statement"),
+        ("found.optional()?.unwrap()", "crate::User"),
+        ("pg.query_one(text, &[]).await?", "tokio_postgres::Row"),
+        (
+            "diesel::update(users).set(id)",
+            "diesel::query_builder::UpdateStatement",
+        ),
+        ("loaded.unwrap_err()", "diesel::result::Error"),
+        ("map.get(&1).unwrap().value()", "crate::User"),
+        ("swap.load()", "arc_swap::Guard"),
+        ("ArcSwap::from_pointee(1_u8)", "arc_swap::ArcSwap"),
+    ];
+    let lines = ROWS.iter().enumerate();
+    let lines = lines.map(|(number, (code, _))| format!("let x{number} = {code}; see(x{number});"));
+    let lines: Vec<String> = lines.collect();
+    let code = format!(
+        "use arc_swap::ArcSwap; use dashmap::DashMap; struct User {{ id: i64 }}
+async fn run(text: &str, http: reqwest::Client, db: rusqlite::Connection,
+    found: rusqlite::Result<User>, loaded: diesel::QueryResult<User>, pg: tokio_postgres::Client,
+    map: DashMap<u8, User>, swap: ArcSwap<User>) -> Result<(), Error> {{
+    {}
+}}",
+        lines.join("\n    ")
+    );
+    // Here `QueryResult` could be from both.
+    let after_stars = "use diesel::prelude::*; use other::*;
+fn run(loaded: QueryResult<u8>) { see(loaded.unwrap_err()); }";
+    let test = repo()
+        .file("src/main.rs", &code)
+        .file("src/stars.rs", after_stars);
+    let text = inner(&test, &["--at", "src/main.rs:2"]).stdout;
+    for (number, (code, expected)) in ROWS.iter().enumerate() {
+        let wanted = format!("`x{number}` is Type {{ name: \"{expected}\"");
+        assert!(text.contains(&wanted), "{expected} for {code} in {text}");
+    }
+    let text = inner(&test, &["--at", "src/stars.rs:2"]).stdout;
+    let wanted = "`loaded.unwrap_err()` is Type { name: \"diesel::result::Error\"";
+    assert!(text.contains(wanted), "{text}");
+}

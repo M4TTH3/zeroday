@@ -45,6 +45,7 @@ Arguments count from 0, and the value before a dot counts too. In `billing::quot
 | Puts argument 1 into argument 0, and changes no other one | `adds(1).to(0)` |
 | Empties argument 0, or writes something new over it | `empties(0)` |
 | Not the danger that zeroday knows | `does_not(SEND_REQUEST)`. If a rule names the call itself, it still counts there |
+| Gives a value whose methods matter, such as a client | `returns("Result<reqwest::Client, billing::Error>")`, with the full name of each type that needs a `use` |
 
 Types that cannot do harm, such as an ID, go into `.harmless_types(&["billing::Id"])`.
 

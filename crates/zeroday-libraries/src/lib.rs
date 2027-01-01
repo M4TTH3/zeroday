@@ -19,3 +19,14 @@ pub fn known() -> Arc<Libraries> {
     static KNOWN: LazyLock<Arc<Libraries>> = LazyLock::new(|| Arc::new(Libraries::new(rust())));
     KNOWN.clone()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An entry with a mistake does nothing, and no scan says so.
+    #[test]
+    fn our_files_have_no_mistakes() {
+        assert!(known().problems().is_empty(), "{:#?}", known().problems());
+    }
+}

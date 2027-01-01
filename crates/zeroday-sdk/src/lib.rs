@@ -107,8 +107,8 @@ pub use words::words;
 pub use zeroday_ast::check_name;
 pub use zeroday_ast::{
     Adds, Concept, Effect, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE,
-    adds, does, does_not, empties, passes_nothing_on, passes_on, safe_for, safe_in_url_query,
-    sends_to,
+    adds, does, does_not, empties, passes_nothing_on, passes_on, returns, safe_for,
+    safe_in_url_query, sends_to,
 };
 pub use zeroday_ast::{
     Certainty, ExitKind, FormatPart, HttpMethod, Kind, Literal, NodeId, Span, Type, ValueEndKind,

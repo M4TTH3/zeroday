@@ -9,13 +9,18 @@ use crate::name::check_name;
 
 mod all;
 mod effect;
+mod pattern;
+mod reader;
+mod results;
+mod signature;
 
 pub use all::Libraries;
 pub use effect::{
     Adds, Concept, Effect, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds,
     also_after_a_dot, does, does_not, empties, in_map, is, makes, of_result, passes,
-    passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
+    passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query, sends_to,
 };
+pub(crate) use signature::Call;
 
 /// Which calls an [`Effect`] is about.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +56,19 @@ enum Language {
     Rust,
 }
 
+impl Described {
+    fn entry(&self) -> Entry {
+        let (owner, name) = self.name.rsplit_once("::").unwrap_or(("", self.name));
+        Entry {
+            owner: Some(owner),
+            name,
+            inputs: None,
+            is_method: self.is_method,
+            effect: self.effect.clone(),
+        }
+    }
+}
+
 /// A library file: what the calls of one library do.
 ///
 /// Arguments count from 0, and the value before a dot counts too. So in `client.fetch(url)`, the
@@ -80,6 +98,10 @@ pub struct Library {
     insides: Vec<(&'static str, &'static str)>,
     packages: Vec<(&'static str, PackageFact)>,
     frameworks: Vec<&'static dyn Framework>,
+    /// A name of a type, and what it means.
+    aliases: Vec<(&'static str, &'static str)>,
+    /// A name in a prelude, and the usual one.
+    preludes: Vec<(&'static str, &'static str)>,
 }
 
 impl Library {
@@ -95,6 +117,8 @@ impl Library {
             insides: Vec::new(),
             packages: Vec::new(),
             frameworks: Vec::new(),
+            aliases: Vec::new(),
+            preludes: Vec::new(),
         }
     }
 
@@ -205,7 +229,8 @@ impl Library {
 /// one, and `kube::..::Api` is the `Api` of `kube`, wherever it is in there. `..::Depot` is the one of
 /// any package, also if nobody knows which. With `..::*::Next`, it has to be known. For
 /// [`Facts::types`], a name without a package such as `DashMap` is for every type with that name, and
-/// `*HashMap` also is for a `FxHashMap`.
+/// `*HashMap` also is for a `FxHashMap`. For a call that [`returns`] a type, `open*` is every name
+/// that starts like this.
 pub trait Facts: Sized {
     /// Many functions that are not called with a dot, such as the `open` and `create` of
     /// `std::fs::File`. Every owner has every name.
@@ -233,6 +258,16 @@ pub trait Facts: Sized {
 
     /// Code that knows how a web framework finds the functions of a project.
     fn framework(self, framework: &'static dyn Framework) -> Self;
+
+    /// A name of a type that means another one, such as `rusqlite::Result` with
+    /// `Self<T> -> Result<T, rusqlite::Error>`. See [`returns`] for the text. If there are several
+    /// for one name, the first one that fits counts.
+    fn alias(self, name: &'static str, means: &'static str) -> Self;
+
+    /// Something that a module brings together with much else, such as
+    /// `diesel::prelude::QueryResult`, and its usual name. If a file has several `use a::*`, it is
+    /// surely this one.
+    fn prelude(self, name: &'static str, usual: &'static str) -> Self;
 }
 
 impl Facts for Library {
@@ -276,6 +311,16 @@ impl Facts for Library {
 
     fn framework(mut self, framework: &'static dyn Framework) -> Self {
         self.frameworks.push(framework);
+        self
+    }
+
+    fn alias(mut self, name: &'static str, means: &'static str) -> Self {
+        self.aliases.push((name, means));
+        self
+    }
+
+    fn prelude(mut self, name: &'static str, usual: &'static str) -> Self {
+        self.preludes.push((name, usual));
         self
     }
 }
@@ -534,6 +579,11 @@ mod tests {
                 "makes(\"bank::Page\") and makes(\"bank::Client\")",
             ),
             (
+                returns("bank::Page"),
+                returns("u32"),
+                "returns(\"bank::Page\") and returns(\"u32\")",
+            ),
+            (
                 in_map(InMap::Keys),
                 in_map(InMap::Pair),
                 "in_map(Keys) and in_map(Pair)",
@@ -595,6 +645,7 @@ mod tests {
             (empties(0), true),
             (adds(1).to(0), true),
             (makes("bank::Page"), true),
+            (returns("u32"), true),
             (in_map(InMap::Keys), true),
             (of_result(OfResult::Data), true),
             (is(&[CallFact::Asks]), true),

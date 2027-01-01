@@ -404,9 +404,11 @@ fn main() -> std::process::ExitCode {
 | It puts argument 1 into argument 0, and changes no other one | `adds(1).to(0)` |
 | It empties argument 0, or writes something new over it | `empties(0)` |
 | Not the danger that zeroday knows | `does_not(SEND_REQUEST)`. If a rule names the call itself, it still counts there |
+| Its result has a type that matters | `returns("billing::Client")`, or `returns("Result<billing::Bill, billing::Error>")`. For what somebody writes in `load::<Bill>()`, `returns("<T> -> Vec<T>")` |
 
 - **Write the full name that a `use` in your code has**, without an `as`. That is `billing::Client::fetch`, and not `billing::client::Client::fetch`, where the library defines it. If your code uses both, write an entry for each. The name in `Library::rust("billing")` is only for messages.
 - **Your own functions work too**, as `crate::text::clean`, and a macro as `billing::log!`. If several packages of a workspace have a `crate::text::clean`, write the name of the package in place of `crate`.
+- **Write types with their full names too.** Only those that Rust always knows are short, such as `Vec` and `u64`. zeroday then knows what the methods of the result do, and that a number can do no harm. This is only for libraries, because zeroday reads the types of your own functions. The docs of `returns` show everything that can be in there, and the scan stops if it cannot read one.
 - **What can hide a bug only counts if it surely is this call.** So the whole name has to fit, and for a method the code has to say the type of the value, as `client: billing::Client` or `billing::Client::new()` do. After a `use billing::*`, that only works for functions and macros.
 - **A danger also counts if nobody knows the type**, or if it is another one of the library. So for a trait, `billing::Fetch::fetch` is enough. Names that many types have, such as `get`, need a value that comes from the library.
 - **An entry only changes what it speaks about.** After `passes_nothing_on()`, a dangerous call in the function is still reported, and so is what it writes into its other arguments.

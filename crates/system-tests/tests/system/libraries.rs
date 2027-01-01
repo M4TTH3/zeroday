@@ -148,6 +148,42 @@ async fn c(Query(url): Query<String>) { std::fs::read(&url); }
 }
 
 #[test]
+fn library_file_says_the_type_of_a_result() {
+    let test = SystemTest::new()
+        .rules("request-forgery,sql-injection")
+        .jev_answers("fixed_list", 0.02)
+        .jev_answers("is_fixed", 0.02)
+        .file(
+            "src/main.rs",
+            "use axum::extract::Query;
+async fn load(Query(url): Query<String>) -> Result<(), shop::Error> {
+    shop::connect()?.get(&url).send().await;
+}
+async fn list(Query(page): Query<String>) {
+    sqlx::query(&format!(\"select * from bills limit {}\", shop::page(&page)));
+}
+",
+        );
+    assert_eq!(issues(&test, &[]), ["6 sql-injection"]);
+    let test = test.libraries("types");
+    assert_eq!(issues(&test, &[]), ["3 request-forgery"]);
+    // Both can hide a bug, as the number does here.
+    assert_eq!(issues(&test, &["--strict"]), ["6 sql-injection"]);
+    let settings = json!([
+        "shop::connect returns(Result<reqwest::Client, shop::Error>)",
+        "shop::page returns(u32)",
+    ]);
+    assert_eq!(test.scan().manifest()["libraries"][0]["settings"], settings);
+
+    let test = test.libraries("half");
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 2);
+    let expected = "error: `shop::connect` cannot give `Result<reqwest::Client`, because there \
+                    should be a `>` at the end\n";
+    assert_eq!(scan.stderr, expected);
+}
+
+#[test]
 fn a_typo_in_a_library_file_is_a_problem() {
     let test = case("shop").rules("sql-injection").libraries("shop,typo");
     let expected = ". the library file typo describes calls that nothing in the project has. Is it \

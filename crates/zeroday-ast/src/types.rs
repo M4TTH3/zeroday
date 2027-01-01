@@ -18,13 +18,14 @@ pub(crate) use self::chosen::Interfaces;
 use self::chosen::{Choice, Chosen, Given, Inputs, MAX_BEFORE};
 use crate::calls::MAX_COMPARED;
 use crate::ends::{is_select, macro_name};
+use crate::libraries::Call;
 use crate::macro_words::is_input;
 use crate::made::{Functions, Use, Value};
 use crate::names::VariableId;
 use crate::project::{File, Place, Project};
 use crate::same::{Gives, gives};
 use crate::ty::{FUTURE, LIST, POINTER, TUPLE, Type, iterator};
-use crate::{Kind, Literal, NodeId, Span, Tree, arc_swap, library, std_io, std_types};
+use crate::{Kind, Literal, NodeId, Span, Tree, std_io, std_types};
 pub(crate) use implicit::{Implicit, Turned};
 
 impl Project {
@@ -866,7 +867,8 @@ impl<'a> Search<'a> {
             })
         };
         let full = self.project.only_name(file.names.globals(path.node));
-        if let Some(ty) = full.and_then(|name| library::of_macro(name, row)) {
+        let libraries = self.project.libraries();
+        if let Some(ty) = full.and_then(|name| libraries.type_of_macro(name, row)) {
             return Some(ty);
         }
         match macro_name(self.project, file, path.node)? {
@@ -1018,9 +1020,7 @@ impl<'a> Search<'a> {
                 Some(Type::new(owner, vec![value(arg)]))
             }
             _ => {
-                let arg = arg.filter(|_| arc_swap::is_swap(last));
-                let swap = || arc_swap::made(owner, function, self.value(arg?)?);
-                let made = swap().or_else(|| self.made(owner, function, callee, args));
+                let made = self.made(owner, function, callee, args);
                 made.or_else(|| std_types::of_path(owner, function))
                     .or_else(|| self.guess_made(owner, function))
                     .or_else(|| {
@@ -1035,15 +1035,19 @@ impl<'a> Search<'a> {
 
     /// The same for a function of a library such as `reqwest` that we know.
     fn of_library_function(&self, callee: Place, name: &str, args: &[NodeId]) -> Option<Type> {
-        let given = match self.project.file(callee.file).tree.kind(callee.node) {
+        let written = match self.project.file(callee.file).tree.kind(callee.node) {
             Kind::Path { types, .. } => self.all_written(callee, types).unwrap_or_default(),
             _ => Vec::new(),
         };
-        let first = || {
-            let node = *args.first()?;
-            self.value(Place { node, ..callee })
+        let call = Call {
+            types: written.len(),
+            written: &|number| written.get(number).cloned(),
+            first: &|| {
+                let node = *args.first()?;
+                self.value(Place { node, ..callee })
+            },
         };
-        library::of_function(name, &given, first)
+        self.project.libraries().type_of_function(name, &call)
     }
 
     /// The type of two values that have to be the same, as in `cmp::min(a, b)`.
@@ -1484,11 +1488,17 @@ impl<'a> Search<'a> {
             }
             return Some(ty);
         }
-        let given = || match tree.kind(call.node) {
-            Kind::MethodCall { types, .. } => self.written(arg(*types.first()?)),
-            _ => None,
+        let types = match tree.kind(call.node) {
+            Kind::MethodCall { types, .. } => &types[..],
+            _ => &[],
         };
-        if let Some(ty) = library::of_method(on, method, given) {
+        let known = Call {
+            types: types.len(),
+            written: &|number| self.written(arg(*types.get(number)?)),
+            first: &|| self.value(arg(*args.first()?)),
+        };
+        let libraries = self.project.libraries();
+        if let Some(ty) = libraries.type_of_method(on, method, &known) {
             return Some(ty);
         }
         let &[node] = args else { return None };
@@ -1689,8 +1699,8 @@ impl<'a> Search<'a> {
             let is_in_impl = matches!(around, Some(Kind::Impl { .. } | Kind::Interface { .. }));
             return Some(if is_in_impl { ty } else { ty.also_called(name) });
         }
-        let alias = library::behind_alias(&name, &args);
-        let mut ty = alias.unwrap_or_else(|| Type::new(name, args));
+        let ty = Type::new(name, args);
+        let mut ty = self.project.libraries().type_behind(&ty).unwrap_or(ty);
         if !self.is_of_others(&ty) {
             ty = ty.of_project();
         }
@@ -1803,7 +1813,9 @@ impl<'a> Search<'a> {
         }
         // Wherever a `Query<T>` comes from, it holds a `T`.
         let is_own = all.iter().any(|name| self.project.is_own(name));
-        let known = |name| std_io::from_prelude(name).or_else(|| library::from_prelude(name));
+        let libraries = self.project.libraries();
+        let usual = |name| libraries.usual_name(name).map(str::to_owned);
+        let known = |name| std_io::from_prelude(name).or_else(|| usual(name));
         if let Some(name) = all.iter().find_map(|name| known(name)) {
             return (!is_own).then_some(name);
         }

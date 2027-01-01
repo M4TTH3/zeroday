@@ -239,6 +239,52 @@ fn a_query_knows_its_row() {
 }
 
 #[test]
+fn a_database_knows_its_errors() {
+    let start = "let db = rusqlite::Connection::open_in_memory()?;
+        let (pg, _) = tokio_postgres::connect(a, b).await?;";
+    for (code, expected) in [
+        ("let x = db.execute(a, b)?; x;", "usize"),
+        ("let x = db.transaction()?; x;", "rusqlite::Transaction"),
+        (
+            "if let Err(x) = db.transaction()?.commit() { x; }",
+            "rusqlite::Error",
+        ),
+        // Only a transaction has one.
+        ("if let Err(x) = db.commit() { x; }", "unknown"),
+        (
+            "let x = db.prepare(a)?.query(b)?.next()?.unwrap(); x;",
+            "rusqlite::Row",
+        ),
+        (
+            "let x: rusqlite::Result<User> = lib::load(); let x = x.optional()?; x;",
+            "Option<crate::User>",
+        ),
+        (
+            "let x: rusqlite::Result<User, lib::Bad> = lib::load(); if let Err(x) = x { x; }",
+            "lib::Bad",
+        ),
+        (
+            "let x = pg.query(a, b).await?; x;",
+            "Vec<tokio_postgres::Row>",
+        ),
+        (
+            "let x = diesel::insert_into(a).values(b).returning(c); x;",
+            "diesel::query_builder::InsertStatement",
+        ),
+        (
+            "let x = diesel::sql_query(a).load::<User>(b)?; x;",
+            "Vec<crate::User>",
+        ),
+        (
+            "let x: diesel::QueryResult<User> = lib::load(); if let Err(x) = x { x; }",
+            "diesel::result::Error",
+        ),
+    ] {
+        check(&[(&format!("{start} {code}"), expected)]);
+    }
+}
+
+#[test]
 fn a_name_with_brackets_makes_its_type() {
     check(&[
         ("let x = axum::Json(1); x;", "axum::Json"),

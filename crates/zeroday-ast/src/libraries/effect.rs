@@ -58,6 +58,10 @@ pub struct Effect {
     /// The type that comes out, if the name of the call does not say it.
     #[doc(hidden)]
     pub makes: Option<&'static str>,
+    /// The type that comes out, see [`returns`]. Unlike `makes`, which only says where a value can
+    /// be from, this is its type for everybody.
+    #[doc(hidden)]
+    pub returns: Option<&'static str>,
     /// What it does if the value before the dot is a map.
     #[doc(hidden)]
     pub in_map: Option<InMap>,
@@ -171,6 +175,41 @@ pub fn makes(ty: &'static str) -> Effect {
     }
 }
 
+/// A call that gives a value of this type, for everybody who asks for types.
+///
+/// The text looks like Rust with full names, as in `Result<reqwest::Response, reqwest::Error>`.
+/// These have a meaning of their own:
+///
+/// | Text | What it is |
+/// |---|---|
+/// | `_` | Something that nobody knows |
+/// | `Self` | The type of the value before the dot, or the `Client` of `Client::new()` |
+/// | `self` | The same value again. If that is behind a `&`, this is too |
+/// | `self::Response` | A type in the same module |
+/// | `Future<u8>` | What an `async fn` gives |
+/// | `Iterator<u8>` | Anything that a `for` can go through |
+/// | `Entry<K, V>` | What `map.entry(key)` gives |
+///
+/// If the type depends on the call, a part in front of a `->` gives names to the types in there:
+///
+/// | Text | What `T` is |
+/// |---|---|
+/// | `<T> -> Vec<T>` | What somebody wrote, as in `load::<User>()`, or what comes first in a macro. It can be unknown |
+/// | `<.., T> -> Vec<T>` | The last one that somebody wrote |
+/// | `Self<_, T> -> &T` | The second one in the type before the dot, as in `Map<Id, User>` |
+/// | `Self<.., T> -> &T` | The last one in there. `Entry<..>` has all of them |
+/// | `(T) -> Option<T>` | The type of the first argument |
+///
+/// This says nothing about a call with other types, such as `(Option<T>)` for a `u8`, or `Self<T>`
+/// for a type with nothing in it. So our own files can have several entries for one call, and the
+/// first one that fits answers.
+pub fn returns(ty: &'static str) -> Effect {
+    Effect {
+        returns: Some(ty),
+        ..Effect::default()
+    }
+}
+
 /// A call that has these arguments in its result.
 pub fn passes(passes: Passes) -> Effect {
     Effect {
@@ -273,6 +312,7 @@ impl Effect {
             (one != another).then(|| (text(one), text(another)))
         }
         differ("makes", &self.makes, &other.makes)
+            .or_else(|| differ("returns", &self.returns, &other.returns))
             .or_else(|| differ("in_map", &self.in_map, &other.in_map))
             .or_else(|| differ("of_result", &self.of_result, &other.of_result))
     }
@@ -288,6 +328,7 @@ impl Effect {
             empties,
             adds,
             makes,
+            returns,
             in_map,
             of_result,
             facts,
@@ -301,6 +342,7 @@ impl Effect {
             (passes, other) => passes.or(other),
         };
         self.makes = self.makes.or(*makes);
+        self.returns = self.returns.or(*returns);
         self.in_map = self.in_map.or(*in_map);
         self.of_result = self.of_result.or(*of_result);
         self.does.extend(does);
@@ -334,6 +376,7 @@ impl Effect {
             empties,
             adds,
             makes,
+            returns,
             in_map,
             of_result,
             facts,
@@ -351,6 +394,8 @@ impl Effect {
         let adds = adds.iter();
         all.extend(adds.map(|(from, to)| format!("adds({from}).to({to})")));
         all.extend(makes.map(|ty| format!("makes({ty})")));
+        // A number is safe everywhere, for example.
+        all.extend(returns.map(|ty| format!("returns({ty})")));
         all.extend(in_map.map(|does| format!("in_map({does:?})")));
         all.extend(of_result.map(|does| format!("of_result({does:?})")));
         all.extend(facts.iter().map(|fact| match fact {

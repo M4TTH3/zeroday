@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Effect, Entry, Language, Library, RUN_SQL};
+use super::pattern::{Pattern, last_of};
+use super::results::Results;
+use super::{Described, Effect, Entry, Language, Library, RUN_SQL};
 use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::{Endpoint, Framework, Visitors};
 use crate::project::{Place, Project};
@@ -12,16 +14,18 @@ use crate::project::{Place, Project};
 /// one has an index of its own.
 #[derive(Debug, Default)]
 pub struct Libraries {
-    rust: Index,
+    pub(super) rust: Index,
     /// See [`Libraries::with_yours`].
     yours: Vec<Library>,
     /// See [`Library::harmless_types`].
     your_harmless_types: HashSet<&'static str>,
+    /// The types that come out of calls, which count before ours.
+    pub(super) your_results: Results,
 }
 
 /// What our own library files say about one language.
 #[derive(Debug, Default)]
-struct Index {
+pub(super) struct Index {
     entries: Vec<Entry>,
     /// The entries with each last name.
     by_name: HashMap<&'static str, Vec<usize>>,
@@ -39,42 +43,10 @@ struct Index {
     package_starts: Vec<(&'static str, PackageFact)>,
     databases: Vec<&'static str>,
     frameworks: Vec<&'static dyn Framework>,
+    /// The types that come out of calls.
+    pub(super) results: Results,
     /// For every name that nobody knows.
     unknown: Effect,
-}
-
-/// A name with a `..` in it, which stands for any number of parts. A `*` is exactly one.
-#[derive(Debug)]
-struct Pattern(Vec<&'static str>);
-
-impl Pattern {
-    /// `None` for a full name.
-    fn new(name: &'static str) -> Option<Self> {
-        let parts: Vec<_> = name.split("::").collect();
-        parts.contains(&"..").then_some(Self(parts))
-    }
-
-    fn fits(&self, name: &str) -> bool {
-        // All places in the pattern where we can be after each part of the name.
-        let mut places = self.after_any(0);
-        for part in name.split("::") {
-            let next = places.iter().flat_map(|&at| match self.0.get(at) {
-                Some(&"..") => self.after_any(at),
-                Some(&wanted) if wanted == part || wanted == "*" => self.after_any(at + 1),
-                _ => Vec::new(),
-            });
-            places = next.collect();
-        }
-        places.contains(&self.0.len())
-    }
-
-    /// This place, and the one after it if it is a `..`, which can also stand for nothing.
-    fn after_any(&self, at: usize) -> Vec<usize> {
-        match self.0.get(at) {
-            Some(&"..") => vec![at, at + 1],
-            _ => vec![at],
-        }
-    }
 }
 
 /// What everything with one name does.
@@ -128,11 +100,6 @@ impl Types {
     }
 }
 
-/// The last part of a name.
-fn last_of(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
-}
-
 /// The `hash::sha` in `hash::sha::Sha256`, for a module that is not like the rest of its package.
 fn module_of(name: &str) -> Option<&str> {
     let (package, rest) = name.split_once("::")?;
@@ -144,17 +111,9 @@ impl Index {
     fn of(files: Vec<Library>) -> Self {
         let mut all = Index::default();
         for file in files {
+            all.results.add_names(&file);
             all.entries.extend(file.entries);
-            for call in file.calls {
-                let (owner, name) = call.name.rsplit_once("::").unwrap_or(("", call.name));
-                all.entries.push(Entry {
-                    owner: Some(owner),
-                    name,
-                    inputs: None,
-                    is_method: call.is_method,
-                    effect: call.effect,
-                });
-            }
+            all.entries.extend(file.calls.iter().map(Described::entry));
             for (name, fact) in file.types {
                 all.types.add(name, fact);
             }
@@ -186,6 +145,7 @@ impl Index {
         }
         for (number, entry) in entries.iter().enumerate() {
             all.by_name.entry(entry.name).or_default().push(number);
+            all.results.add(entry);
             if entry.effect.does.iter().any(|(does, _)| *does == RUN_SQL) {
                 all.databases.extend(&entry.effect.without_a_type);
             }
@@ -252,11 +212,13 @@ impl Libraries {
 
     /// Adds the files of a user. They are a layer of their own, which counts before all that we know.
     ///
-    /// Fails if two of them describe the same call, because nobody knows which one counts.
+    /// Fails if two of them describe the same call, because nobody knows which one counts, or if
+    /// nobody can read the type that a call gives.
     pub fn with_yours(mut self, files: Vec<Library>) -> Result<Self, String> {
         let mut known = HashMap::new();
         for file in &files {
             for call in &file.calls {
+                self.your_results.add(&call.entry());
                 let Some(other) = known.insert(call.name, file.name) else {
                     continue;
                 };
@@ -272,6 +234,9 @@ impl Libraries {
                     "{what}. Write all of it in one place, and connect the parts with `and`"
                 ));
             }
+        }
+        if let Some(problem) = self.your_results.problems().first() {
+            return Err(problem.clone());
         }
         let harmless = files.iter().flat_map(Library::harmless);
         self.your_harmless_types = harmless.collect();
