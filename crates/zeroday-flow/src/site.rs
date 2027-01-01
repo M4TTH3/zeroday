@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    CallFact, Concept, Entry, File, FileId, Framework, Guess, InMap, Kind, LIST, NodeId, OfResult,
-    Passes, Place, Project, READ_FILE, SEND_REQUEST, Span, Type, TypeFact, Visitors, WRITE_FILE,
-    fits_end, is_common, macro_name,
+    CallCode, CallFact, Callable, Concept, Entry, File, FileId, Framework, Guess, InMap, Kind,
+    LIST, NodeId, OfResult, Passes, Place, Project, READ_FILE, SEND_REQUEST, Span, Type, TypeFact,
+    Visitors, WRITE_FILE, fits_end, is_common, macro_name,
 };
 
 use crate::clients::Clients;
@@ -329,18 +329,20 @@ impl<'a> Matcher<'a> {
                 for id in tree.inside(node) {
                     let at = Place { file, node: id };
                     let is_picked = || self.picked_dangers(at).next().is_some();
-                    match tree.kind(id) {
-                        Kind::Macro { path, args } if args.iter().any(has_input) => {
+                    match tree.call(id) {
+                        Some(CallCode {
+                            what: Callable::Macro,
+                            args,
+                            ..
+                        }) if args.iter().any(has_input) => {
                             if is_picked() {
                                 todo.push(name);
                             }
-                            let used = tree.kind(*path).name().map(|name| tree.text(name));
-                            users
-                                .entry(used.unwrap_or_default())
-                                .or_default()
-                                .push(name);
+                            let used = tree.last_name(id).unwrap_or_default();
+                            users.entry(used).or_default().push(name);
                         }
-                        Kind::Call { args, .. } | Kind::MethodCall { args, .. } => {
+                        Some(call) if !call.is_macro() => {
+                            let args = call.args;
                             // Nobody followed the values here yet, so a method is only known by
                             // its type.
                             let said = self.yours.by_name(project, at);
@@ -353,23 +355,17 @@ impl<'a> Matcher<'a> {
                                 Which::Number(number) => args.get(number).is_some_and(has_input),
                                 Which::All => args.iter().any(has_input),
                                 Which::Receiver => has_input(&id),
-                                Which::Position(number) => match tree.kind(id) {
-                                    Kind::MethodCall { .. } if number == 0 => has_input(&id),
-                                    Kind::MethodCall { .. } => {
-                                        args.get(number - 1).is_some_and(has_input)
-                                    }
-                                    _ => args.get(number).is_some_and(has_input),
-                                },
+                                Which::Position(0) if call.is_method() => has_input(&id),
+                                Which::Position(number) => {
+                                    let number = number - usize::from(call.is_method());
+                                    args.get(number).is_some_and(has_input)
+                                }
                             });
                             if dangers.any(|is_it| is_it) {
                                 todo.push(name);
                             }
                         }
-                        // `$page.html = $text`
-                        Kind::Assign { value, .. } if has_input(value) && is_picked() => {
-                            todo.push(name);
-                        }
-                        // The `$text` in `Page { html: $text }`
+                        // `$page.html = $text`, and the `$text` in `Page { html: $text }`.
                         _ if has_input(&id) && is_picked() => todo.push(name),
                         _ => {}
                     }
@@ -389,10 +385,11 @@ impl<'a> Matcher<'a> {
     /// project. Nobody knows the type of an input.
     fn guessed_dangers(&self, project: &Project, call: Place) -> Vec<Which> {
         let tree = &project.file(call.file).tree;
-        let Kind::MethodCall { method, .. } = tree.kind(call.node) else {
+        if !tree.call(call.node).is_some_and(|call| call.is_method()) {
             return Vec::new();
-        };
-        let sinks = self.sinks.get(tree.text(*method)).into_iter().flatten();
+        }
+        let name = tree.last_name(call.node).unwrap_or_default();
+        let sinks = self.sinks.get(name).into_iter().flatten();
         let own = sinks.filter(|sink| sink.owner.is_none() && sink.argument.function.own.is_some());
         match foreign::can_be_own(project, call) {
             true => own.map(|sink| sink.argument.which).collect(),
@@ -407,11 +404,11 @@ impl<'a> Matcher<'a> {
         // It can have another name here, as in `use sqlx::query as run`.
         let names = file.names.globals(file.tree.name_node(call.node));
         let lasts = names.iter().filter_map(|name| name.rsplit("::").next());
-        let method = match file.tree.kind(call.node) {
-            Kind::MethodCall { method, .. } => Some(file.tree.text(*method)),
-            _ => None,
-        };
-        let lasts = lasts.chain(method);
+        let is_method = file
+            .tree
+            .call(call.node)
+            .is_some_and(|call| call.is_method());
+        let lasts = lasts.chain(file.tree.last_name(call.node).filter(|_| is_method));
         let mut found = Vec::new();
         for last in lasts.collect::<BTreeSet<_>>() {
             let dangers = self.sinks.get(last).into_iter().flatten();
@@ -477,17 +474,10 @@ impl<'a> Matcher<'a> {
             return None;
         }
         let tree = &project.file(call.file).tree;
-        let Kind::MethodCall {
-            method,
-            args,
-            types,
-            ..
-        } = tree.kind(call.node)
-        else {
-            return None;
-        };
-        let is_it = args.is_empty() && project.effect_of(tree.text(*method)).is(CallFact::ByType);
-        match types[..] {
+        let code = tree.call(call.node)?;
+        let name = tree.last_name(call.node)?;
+        let is_it = code.args.is_empty() && project.effect_of(name).is(CallFact::ByType);
+        match code.types[..] {
             [node] if is_it => {
                 let ty = Place { node, ..call };
                 self.filled.of_input(project, &self.fields, ty)
@@ -594,15 +584,17 @@ impl<'a> Matcher<'a> {
     /// from that a method is called on.
     pub fn may_be_source(&self, project: &Project, call: Place) -> bool {
         let tree = &project.file(call.file).tree;
-        self.source_functions()
-            .any(|function| match (tree.kind(call.node), &function.called) {
-                // The type can depend on how the value was made.
-                (Kind::MethodCall { method, .. }, Called::Name(name)) => {
-                    name.rsplit("::").next() == Some(tree.text(*method))
-                        || may_be(project, call, function)
-                }
-                _ => may_be(project, call, function),
-            })
+        let code = tree.call(call.node);
+        // The type can depend on how the value was made.
+        let method = tree.last_name(call.node);
+        let method = method.filter(|_| code.is_some_and(|call| call.is_method()));
+        self.source_functions().any(|function| {
+            let is_same_name = match &function.called {
+                Called::Name(name) => method.is_some() && name.rsplit("::").next() == method,
+                _ => false,
+            };
+            is_same_name || may_be(project, call, function)
+        })
     }
 
     /// What `T::fetch(..)` can be in the library files of the user, and that `T`.
@@ -627,22 +619,20 @@ impl<'a> Matcher<'a> {
     /// is called on.
     pub fn may_be_sink(&self, project: &Project, code: Place) -> bool {
         let tree = &project.file(code.file).tree;
-        let by_name = match tree.kind(code.node) {
-            Kind::MethodCall { method, .. } => {
-                let name = tree.text(*method);
-                let mut sinks = self.sinks.get(name).into_iter().flatten();
-                sinks.any(|sink| sink.after_a_dot)
+        let what = tree.call(code.node).map(|call| call.what);
+        let name = tree.last_name(code.node);
+        let by_name = match what {
+            Some(Callable::Method) => {
+                let sinks = name.and_then(|name| self.sinks.get(name));
+                sinks.is_some_and(|sinks| sinks.iter().any(|sink| sink.after_a_dot))
             }
-            Kind::Macro { .. } => {
-                let name = tree.kind(tree.name_node(code.node)).name();
-                name.is_some_and(|name| self.dangerous_macros.contains(tree.text(name)))
-            }
-            Kind::Call { .. } | Kind::Path { .. } => {
+            Some(Callable::Macro) => name.is_some_and(|name| self.dangerous_macros.contains(name)),
+            None if !tree.is_name(code.node) => false,
+            Some(Callable::Function) | None => {
                 !self.sinks.is_empty()
                     && (!self.dangers_by_name(project, code, None).is_empty()
                         || self.dangers_of_parameters(project, code).next().is_some())
             }
-            _ => false,
         };
         let has_value = |sink: &Argument| {
             let picked = sink.function.picked();
@@ -886,11 +876,15 @@ pub fn may_be(project: &Project, call: Place, function: &Function) -> bool {
 /// Whether the name of a call fits.
 fn has_name(project: &Project, call: Place, function: &Function) -> bool {
     let tree = &project.file(call.file).tree;
-    match (tree.kind(call.node), &function.called) {
-        (_, Called::Picked(picked)) => picked.has(call),
-        (Kind::MethodCall { method, .. }, Called::Method(name)) => tree.text(*method) == *name,
-        (Kind::MethodCall { .. } | Kind::Call { .. } | Kind::Path { .. }, Called::Name(name)) => {
-            function.fit.is_named(project, call, name)
+    let code = tree.call(call.node);
+    match &function.called {
+        Called::Picked(picked) => picked.has(call),
+        Called::Method(name) => {
+            code.is_some_and(|call| call.is_method()) && tree.last_name(call.node) == Some(*name)
+        }
+        Called::Name(name) => {
+            code.map_or(tree.is_name(call.node), |call| !call.is_macro())
+                && function.fit.is_named(project, call, name)
         }
         _ => false,
     }
@@ -1163,10 +1157,8 @@ impl<'a> Sites<'a> {
     /// Whether a call gives the same value in another form, as `name.as_str()` does.
     pub fn is_a_view(&self, call: NodeId) -> bool {
         let name = self.name(call);
-        let is_other = match *self.file().tree.kind(call) {
-            Kind::MethodCall { receiver, .. } => name != "clone" && self.is_of_own_type(receiver),
-            _ => false,
-        };
+        let receiver = self.receiver(call).filter(|_| name != "clone");
+        let is_other = receiver.is_some_and(|receiver| self.is_of_own_type(receiver));
         self.project.effect_of(name).is(CallFact::View)
             && !is_other
             && self.own_functions(call).is_empty()
@@ -1336,9 +1328,7 @@ impl<'a> Sites<'a> {
         if self.name(node) == "query" {
             sinks.retain(|&number| !is_list(number));
         }
-        if let Kind::Macro { .. } = tree.kind(node)
-            && self.matcher.dangerous_macros.contains(self.name(node))
-        {
+        if self.is_macro(node) && self.matcher.dangerous_macros.contains(self.name(node)) {
             sinks.extend(0..call.args.len());
         }
         yours.retain(|number| !sinks.contains(number));
@@ -1353,7 +1343,7 @@ impl<'a> Sites<'a> {
     /// of the text.
     fn with_names_in_text(&self, node: NodeId, numbers: &[usize]) -> Vec<usize> {
         let tree = &self.file().tree;
-        let Kind::Macro { args, .. } = tree.kind(node) else {
+        let Some(args) = self.args_of_macro(node) else {
             return numbers.to_vec();
         };
         let span = |&number: &usize| args.get(number).map(|&arg| tree.node(arg).span);
@@ -1394,27 +1384,59 @@ impl<'a> Sites<'a> {
         all
     }
 
-    /// The arguments of a call as they are written, without the value before the dot.
+    /// What some code calls, as it is written there.
+    fn code(&self, node: NodeId) -> Option<CallCode<'a>> {
+        self.file().tree.call(node)
+    }
+
+    /// The `x` in `x.f(a)`.
+    fn receiver(&self, node: NodeId) -> Option<NodeId> {
+        self.code(node)?.receiver
+    }
+
+    fn is_method(&self, node: NodeId) -> bool {
+        self.origins.is_method(node)
+    }
+
+    fn is_macro(&self, node: NodeId) -> bool {
+        self.code(node).is_some_and(|call| call.is_macro())
+    }
+
+    fn args_of_macro(&self, node: NodeId) -> Option<&'a [NodeId]> {
+        let code = self.code(node).filter(|call| call.is_macro());
+        code.map(|call| call.args)
+    }
+
+    /// The arguments of a function or method as they are written, without the value before the
+    /// dot.
     fn written_args(&self, node: NodeId) -> &'a [NodeId] {
-        match self.file().tree.kind(node) {
-            Kind::Call { args, .. } | Kind::MethodCall { args, .. } => args,
-            _ => &[],
-        }
+        let code = self.code(node).filter(|call| !call.is_macro());
+        code.map_or(&[], |call| call.args)
+    }
+
+    /// Whether a library makes this so for all full names that a function can have.
+    fn all_names_are(&self, node: NodeId, fact: CallFact) -> bool {
+        self.all_names(node, |name| self.project.call_is(name, fact))
+    }
+
+    /// Whether this is so for all full names that a function can have, and it has one.
+    fn all_names(&self, node: NodeId, is_it: impl Fn(&str) -> bool) -> bool {
+        let names = self.origins.full_names(node);
+        !names.is_empty() && names.iter().all(|name| is_it(name))
     }
 
     /// The functions that a call gets, such as the `load` in `names.map(load)`.
     fn passed(&self, node: NodeId, call: &Call) -> Vec<PassedFunction> {
-        let tree = &self.file().tree;
-        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
         let is_function = |&(_, arg): &(usize, NodeId)| {
             let names = self.file().names.globals(arg);
-            matches!(tree.kind(arg), Kind::Path { .. })
+            self.file().tree.is_name(arg)
                 && self.file().names.variable(arg).is_none()
                 && !names.is_empty()
                 && !library::is_plain_value(self.project, self.name(arg), names)
         };
         // The receiver of a method is number 0.
-        let numbered = (usize::from(is_method)..).zip(self.written_args(node).iter().copied());
+        let numbered =
+            (usize::from(self.is_method(node))..).zip(self.written_args(node).iter().copied());
         let passed = numbered.filter(is_function);
         let passed = passed.chain(call.functions.iter().copied());
         let passed = passed.map(|(number, function)| (number, function, self.said(function, None)));
@@ -1439,7 +1461,7 @@ impl<'a> Sites<'a> {
             About::Value | About::Source => return self.picked(node, call.about),
             About::NewError | About::Error => return self.error(node, call.about),
         }
-        let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
+        let is_method = self.is_method(node);
         let args = self.written_args(node);
         let first = call.args.first().copied();
         let said = self.said(node, first);
@@ -1512,7 +1534,7 @@ impl<'a> Sites<'a> {
                 _ => None,
             },
             passed,
-            is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
+            is_shown: self.is_macro(node),
             kept: self.kept(node, call, &borrowed, said),
             adds: self.adds(node, said),
             only_adds: said.is_some_and(|said| said.only_adds),
@@ -1562,7 +1584,6 @@ impl<'a> Sites<'a> {
         if !self.matcher.taint.through_fields {
             return Vec::new();
         }
-        let tree = &self.file().tree;
         // For `client.get("a")`, we know the method, but not from a client.
         let is_guess = outputs.contains(&Output::Guess);
         let is_known = outputs.iter().any(|out| matches!(out, Output::Library(_)))
@@ -1571,17 +1592,12 @@ impl<'a> Sites<'a> {
         if !is_guess && !is_known {
             return Vec::new();
         }
-        let receiver = match tree.kind(node) {
-            Kind::MethodCall { receiver, .. } => Some(*receiver),
-            Kind::Call { callee, .. } => {
-                let names = self.file().names.globals(*callee);
-                if names.iter().any(|name| library::makes_one_with(name)) {
-                    return Vec::new();
-                }
-                None
-            }
-            _ => None,
-        };
+        let receiver = self.receiver(node);
+        let mut names = self.origins.full_names(node).iter();
+        let is_function = self.code(node).is_some_and(|call| call.is_function());
+        if is_function && names.any(|name| library::makes_one_with(name)) {
+            return Vec::new();
+        }
         let clients = &self.matcher.clients;
         let only_gets_values = passed.is_empty() && call.closures.is_empty();
         let is_asked = |&(_, value): &(usize, &Value)| match *value {
@@ -1692,8 +1708,8 @@ impl<'a> Sites<'a> {
 
     /// Whether this number stands for `run` in `run(name)`, and not for an argument.
     pub fn is_callee(&self, call: NodeId, number: usize) -> bool {
-        let kind = self.file().tree.kind(call);
-        matches!(kind, Kind::Call { args, .. } if args.len() == number)
+        let code = self.code(call).filter(|call| call.is_function());
+        code.is_some_and(|call| call.args.len() == number)
     }
 
     /// See [`PassedFunction::place`].
@@ -1720,10 +1736,9 @@ impl<'a> Sites<'a> {
             return self.place_after_from(node).into_iter().collect();
         }
         let names = self.project.full_names(self.place(node));
-        let is_call = matches!(self.file().tree.kind(node), Kind::Call { .. });
+        let is_call = self.code(node).is_some_and(|call| call.is_function());
         let is_it = is_call && makes_a_value(self.project, &names);
-        let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
-        if is_method {
+        if self.is_method(node) {
             let effect = self.project.libraries().named_with(name, count);
             let places = match () {
                 // The other one is a number.
@@ -1744,29 +1759,29 @@ impl<'a> Sites<'a> {
     /// Whether this is `join!(load(), save())` or the function with that name, which gives a
     /// tuple.
     fn joins(&self, node: NodeId) -> bool {
-        match *self.file().tree.kind(node) {
-            Kind::Macro { path, .. } => {
-                macro_name(self.project, self.file(), path).is_some_and(library::joins)
+        let Some(code) = self.code(node) else {
+            return false;
+        };
+        match code.what {
+            Callable::Macro => self.macro_name(node).is_some_and(library::joins),
+            Callable::Function => {
+                code.args.len() > 1 && self.all_names_are(node, CallFact::SideBySide)
             }
-            Kind::Call { callee, ref args } if args.len() > 1 => {
-                let names = self.file().names.globals(callee);
-                !names.is_empty()
-                    && names
-                        .iter()
-                        .all(|name| self.project.call_is(name, CallFact::SideBySide))
-            }
-            _ => false,
+            Callable::Method => false,
         }
+    }
+
+    /// The name of a macro, if it is a well known one and none of the project.
+    fn macro_name(&self, node: NodeId) -> Option<&'a str> {
+        let path = self.file().tree.name_node(node);
+        macro_name(self.project, self.file(), path)
     }
 
     /// The arguments of a `format!` that can change where an address leads. An escaped
     /// one after the `?` cannot. `None` if that is all of them.
     fn unescaped(&self, node: NodeId, args: &[Value]) -> Option<Vec<usize>> {
-        let tree = &self.file().tree;
-        let Kind::Macro { args: code, .. } = tree.kind(node) else {
-            return None;
-        };
-        let mut safe = outgoing::parameters(tree, code);
+        let code = self.args_of_macro(node)?;
+        let mut safe = outgoing::parameters(&self.file().tree, code);
         safe.retain(|&number| args.get(number).is_some_and(|&arg| self.is_escaped(arg)));
         let others = (0..args.len()).filter(|number| !safe.contains(number));
         (!safe.is_empty()).then(|| others.collect())
@@ -1803,15 +1818,16 @@ impl<'a> Sites<'a> {
             let Action::Call(call) = &step.action else {
                 return false;
             };
-            let names = self
-                .file()
-                .names
-                .globals(self.file().tree.name_node(step.node));
+            if call.about != About::Run {
+                todo.extend(call.args.first());
+                continue;
+            }
             let said = self.said(step.node, call.args.first().copied());
-            match self.file().tree.kind(step.node) {
-                _ if call.about != About::Run => todo.extend(call.args.first()),
-                _ if said.is_some_and(|said| said.escapes) => {}
-                Kind::MethodCall { .. }
+            if said.is_some_and(|said| said.escapes) {
+                continue;
+            }
+            match self.code(step.node).map(|code| code.what) {
+                Some(Callable::Method)
                     if self
                         .project
                         .effect_of(self.name(step.node))
@@ -1819,12 +1835,9 @@ impl<'a> Sites<'a> {
                 {
                     todo.extend(call.args.first());
                 }
-                Kind::Call { .. }
+                Some(Callable::Function)
                     if self.matcher.surely_about_urls
-                        && !names.is_empty()
-                        && names
-                            .iter()
-                            .all(|name| self.project.call_is(name, CallFact::Escapes)) => {}
+                        && self.all_names_are(step.node, CallFact::Escapes) => {}
                 _ => return false,
             }
         }
@@ -1857,7 +1870,12 @@ impl<'a> Sites<'a> {
     /// Whether a method such as `map` surely is the one of a `Result` or an `Option`. Others can
     /// have such a name too, as in `keys.map(1, name)`.
     fn is_of_a_result(&self, node: NodeId) -> bool {
-        let Kind::MethodCall { receiver, args, .. } = self.file().tree.kind(node) else {
+        let Some(CallCode {
+            receiver: Some(receiver),
+            args,
+            ..
+        }) = self.code(node)
+        else {
             return false;
         };
         let name = self.name(node);
@@ -1868,10 +1886,10 @@ impl<'a> Sites<'a> {
         }
         // A variable can be anything that has a method with this name.
         let has_a_name = matches!(
-            self.file().tree.kind(*receiver),
+            self.file().tree.kind(receiver),
             Kind::Path { .. } | Kind::Field { .. } | Kind::Index { .. }
         );
-        !has_a_name || self.is_a_result(*receiver)
+        !has_a_name || self.is_a_result(receiver)
     }
 
     /// Whether a value is known to be a `Result` or an `Option`.
@@ -1958,19 +1976,17 @@ impl<'a> Sites<'a> {
     /// `users::table.first(conn)`. The `conn` can have a type of your own, but it is still the
     /// same connection after it.
     fn runs_a_query_of_diesel(&self, node: NodeId) -> bool {
-        let File { tree, names, .. } = self.file();
-        if !matches!(tree.kind(node), Kind::MethodCall { args, .. } if args.len() == 1)
+        let tree = &self.file().tree;
+        let code = self.code(node).filter(|call| call.is_method());
+        if code.is_none_or(|call| call.args.len() != 1)
             || !self.project.effect_of(self.name(node)).is(CallFact::RunsOn)
         {
             return false;
         }
-        let mut start = node;
-        while let &Kind::MethodCall { receiver, .. } = tree.kind(start) {
-            start = receiver;
-        }
+        let start = self.start_of_chain(node);
         match tree.kind(start) {
-            Kind::Call { callee, .. } => {
-                let mut names = names.globals(*callee).iter();
+            Kind::Call { .. } => {
+                let mut names = self.origins.full_names(start).iter();
                 names.any(|name| name.starts_with("diesel::"))
             }
             Kind::Path { segments, .. } => {
@@ -1988,7 +2004,7 @@ impl<'a> Sites<'a> {
     /// change the variable. What they give is not for it, unless the macro says so.
     fn only_runs_blocks(&self, node: NodeId) -> bool {
         let File { tree, names, .. } = self.file();
-        let Kind::Macro { args, .. } = tree.kind(node) else {
+        let Some(args) = self.args_of_macro(node) else {
             return false;
         };
         let is_block = |&&arg: &&NodeId| matches!(tree.kind(arg), Kind::Block { .. });
@@ -2045,7 +2061,7 @@ impl<'a> Sites<'a> {
         borrowed: &HashSet<usize>,
     ) -> Vec<usize> {
         let name = self.name(call);
-        let is_method = matches!(self.file().tree.kind(call), Kind::MethodCall { .. });
+        let is_method = self.is_method(call);
         if is_method
             && self
                 .project
@@ -2066,10 +2082,9 @@ impl<'a> Sites<'a> {
                     if self.graph.var(var).is_seen_by_caller
                         && matches!(tree.kind(node), Kind::Path { .. }))
             };
-            let is_lent = |number: usize| {
-                matches!(tree.kind(call), Kind::MethodCall { args, .. }
-                    if is_lent_to_write(self.project, self.file(), args[number - 1]))
-            };
+            let code = self.written_args(call);
+            let is_lent =
+                |number: usize| is_lent_to_write(self.project, self.file(), code[number - 1]);
             let others = 1..args.len();
             let is_kept = |&number: &usize| !is_a_place(number) && !is_lent(number);
             return others.filter(is_kept).collect();
@@ -2119,9 +2134,9 @@ impl<'a> Sites<'a> {
 
     /// What the first argument of a call is.
     fn first_argument(&self, call: NodeId) -> First {
-        match self.file().tree.kind(call) {
-            Kind::MethodCall { .. } => First::Receiver,
-            Kind::Call { .. } => {
+        match self.code(call).map(|call| call.what) {
+            Some(Callable::Method) => First::Receiver,
+            Some(Callable::Function) => {
                 let names = self.project.full_names(self.place(call));
                 let places = names.iter().flat_map(|name| self.project.defined(name));
                 let kinds: Vec<bool> = places.map(|&at| self.project.is_method(at)).collect();
@@ -2236,9 +2251,8 @@ impl<'a> Sites<'a> {
     /// Whether this is `request.guard::<User>()` of rocket. That gives what the `from_request` of
     /// your `User` gives, and nothing else of the request.
     fn asks_for_a_type(&self, node: NodeId) -> bool {
-        self.name(node) == "guard"
-            && matches!(self.file().tree.kind(node), Kind::MethodCall { types, args, .. }
-                if types.len() == 1 && args.is_empty())
+        let code = self.code(node).filter(|_| self.name(node) == "guard");
+        code.is_some_and(|call| call.types.len() == 1 && call.args.is_empty())
     }
 
     /// Whether a call goes to a function in a `macro_rules` that we could not fully read.
@@ -2254,14 +2268,13 @@ impl<'a> Sites<'a> {
     /// Whether this is a method of something like `Sha256::new()`. A visitor cannot choose what
     /// comes out of that.
     fn makes_a_hash(&self, node: NodeId, args: &[Value]) -> bool {
-        let is_method = matches!(self.file().tree.kind(node), Kind::MethodCall { .. });
         // `hash.to_hex().chars()` is a text like others, and `push_str` can add anything to it.
         let name = self.name(node);
         let is_of_a_text = self.project.effect_of(name).is(CallFact::Fills)
             || matches!(library::passes(self.project.libraries(), name), Some(effect) if effect != Passes::Nothing);
         // With a trait, `hash.with(name)` can be your own, and give the name.
         let is_added = foreign::can_be_added(self.project, self.place(node));
-        let is_it = is_method && !is_of_a_text && !is_added && !self.is_own(node);
+        let is_it = self.is_method(node) && !is_of_a_text && !is_added && !self.is_own(node);
         let Some(&first) = args.first().filter(|_| is_it) else {
             return false;
         };
@@ -2269,11 +2282,7 @@ impl<'a> Sites<'a> {
         !origins.is_empty()
             && origins.iter().all(|origin| match origin {
                 MadeFrom::Type(ty) => library::is_of_a_hash(self.project.libraries(), &ty.name),
-                MadeFrom::Call(call) => {
-                    let tree = &self.file().tree;
-                    let names = self.file().names.globals(tree.name_node(*call));
-                    !names.is_empty() && names.iter().all(|name| self.is_of_a_hash(name))
-                }
+                MadeFrom::Call(call) => self.all_names(*call, |name| self.is_of_a_hash(name)),
                 MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
             })
     }
@@ -2288,12 +2297,14 @@ impl<'a> Sites<'a> {
             names.iter().any(|name| is_known(name))
                 && !names.iter().any(|name| self.project.is_own(name))
         };
-        match file.tree.kind(node) {
-            Kind::Call { callee, .. } => is_one(*callee, &|name| {
+        let Some(code) = self.code(node) else {
+            return false;
+        };
+        match code.receiver {
+            None if code.is_function() => is_one(file.tree.name_node(node), &|name| {
                 self.project.call_is(name, CallFact::OnlyLetters)
             }),
-            Kind::MethodCall { receiver, .. } if self.name(node) == "encode" => {
-                let mut engine = *receiver;
+            Some(mut engine) if self.name(node) == "encode" => {
                 while let &Kind::Borrow { value, .. } = file.tree.kind(engine) {
                     engine = value;
                 }
@@ -2330,7 +2341,8 @@ impl<'a> Sites<'a> {
     /// answers to a visitor does not come out of the router.
     fn sets_up_a_server(&self, node: NodeId, args: &[Value]) -> bool {
         // Without another argument, nothing goes in.
-        matches!(self.file().tree.kind(node), Kind::MethodCall { args, .. } if !args.is_empty())
+        let code = self.code(node).filter(|call| call.is_method());
+        code.is_some_and(|call| !call.args.is_empty())
             && args
                 .first()
                 .is_some_and(|&first| self.is_of_a_server(first))
@@ -2361,17 +2373,12 @@ impl<'a> Sites<'a> {
 
     /// See [`PassedFunction::gets`].
     fn inputs_with_state(&self, call: NodeId, function: NodeId) -> Option<HashMap<usize, bool>> {
-        let tree = &self.file().tree;
-        if !library::gives_state(
-            self.project.libraries(),
-            self.file().names.globals(tree.name_node(call)),
-        ) {
+        let names = self.origins.full_names(call);
+        let code = self.code(call).filter(|call| call.is_function())?;
+        if !library::gives_state(self.project.libraries(), names) {
             return None;
         }
-        let state = match tree.kind(call) {
-            Kind::Call { args, .. } => self.place(*args.first()?),
-            _ => return None,
-        };
+        let state = self.place(*code.args.first()?);
         let calls = self.project.calls();
         let functions = calls.named_targets(self.project, self.place(function));
         let mut found = HashMap::new();
@@ -2393,15 +2400,9 @@ impl<'a> Sites<'a> {
 
     /// Whether this is `RunQueryDsl::execute(query, connection)` of diesel.
     fn runs_a_query(&self, node: NodeId) -> bool {
-        let file = self.file();
-        let Kind::Call { callee, .. } = *file.tree.kind(node) else {
-            return false;
-        };
-        let names = file.names.globals(callee);
-        !names.is_empty()
-            && names
-                .iter()
-                .all(|name| library::runs_a_query(self.project.libraries(), name))
+        let is_function = self.code(node).is_some_and(|call| call.is_function());
+        let libraries = self.project.libraries();
+        is_function && self.all_names(node, |name| library::runs_a_query(libraries, name))
     }
 
     /// Whether a function or macro is one of the project's, by its full name.
@@ -2421,7 +2422,7 @@ impl<'a> Sites<'a> {
         name.matches('_').count() >= 2
             && library::passes(self.project.libraries(), name).is_none()
             && !library::can_be_of_others(name)
-            && matches!(self.file().tree.kind(node), Kind::MethodCall { .. })
+            && self.is_method(node)
             && self.project.calls().has_only_own(name)
             && foreign::guess(self.project, self.place(node)) == Guess::Any
     }
@@ -2429,11 +2430,17 @@ impl<'a> Sites<'a> {
     /// What comes out of a function that we cannot read.
     fn library(&self, node: NodeId) -> Output {
         let name = self.name(node);
-        let known = match *self.file().tree.kind(node) {
-            Kind::Macro { path, .. } => self.library_macro(path),
-            Kind::MethodCall {
-                receiver, ref args, ..
-            } => {
+        let code = self.code(node);
+        let known = match code {
+            Some(CallCode {
+                what: Callable::Macro,
+                ..
+            }) => self.library_macro(node),
+            Some(CallCode {
+                receiver: Some(receiver),
+                args,
+                ..
+            }) => {
                 let known = self.with_an_error(name);
                 let known = known.or_else(|| library::passes(self.project.libraries(), name));
                 let has_many = self.project.effect_of(name).is(CallFact::ManyMeanings);
@@ -2491,11 +2498,7 @@ impl<'a> Sites<'a> {
                         .filter(|&effect| effect == Passes::All)
                 }),
             // Nobody knows what is in the field of `(self.call)(x)`.
-            Kind::Call { callee, .. }
-                if !matches!(self.file().tree.kind(callee), Kind::Path { .. }) =>
-            {
-                None
-            }
+            Some(_) if !self.file().tree.is_name(self.file().tree.name_node(node)) => None,
             _ if self.joins(node) => Some(Passes::All),
             // The number says how much room there is, and not what is in it.
             _ if name == "with_capacity" => Some(Passes::Nothing),
@@ -2511,17 +2514,13 @@ impl<'a> Sites<'a> {
 
     /// What comes out of a method if its name and the type of its value say so by themselves.
     fn known_method(&self, node: NodeId, ty: Option<&Type>) -> Option<Output> {
-        let tree = &self.file().tree;
-        let Kind::MethodCall { receiver, args, .. } = tree.kind(node) else {
-            return None;
-        };
+        let CallCode { receiver, args, .. } = self.code(node)?;
         let name = self.name(node);
         let is_own = self.is_own(node);
-        let field = tree.kind(tree.name_node(*receiver)).name();
         // The server puts something in `request.extensions`, and gets it by its type.
         let is_from_the_server = args.is_empty()
             && self.project.effect_of(name).is(CallFact::ManyMeanings)
-            && field.is_some_and(|field| tree.text(field) == "extensions");
+            && self.name(receiver?) == "extensions";
         let is_a_state = args.is_empty() && !is_own && self.says(ty, name, CallFact::OfServer);
         let is_an_answer = !is_own && self.says(ty, name, CallFact::Asks) && !self.gives_back(node);
         let is_a_number = self.matcher.numbers_are_clean
@@ -2556,8 +2555,8 @@ impl<'a> Sites<'a> {
         libraries.named(name).is(fact) || of_type.any(|effect| effect.is(fact))
     }
 
-    fn library_macro(&self, path: NodeId) -> Option<Passes> {
-        let name = macro_name(self.project, self.file(), path)?;
+    fn library_macro(&self, node: NodeId) -> Option<Passes> {
+        let name = self.macro_name(node)?;
         match self.matcher.taint.through_errors && library::makes_an_error(name) {
             true => Some(Passes::All),
             false => library::macro_(name),
@@ -2578,12 +2577,10 @@ impl<'a> Sites<'a> {
     /// What a method does with the keys and values of a map, if this surely is one.
     fn in_map(&self, node: NodeId) -> Option<InMap> {
         let tree = &self.file().tree;
-        let Kind::MethodCall { receiver, args, .. } = tree.kind(node) else {
-            return None;
-        };
+        let CallCode { receiver, args, .. } = self.code(node)?;
         let (does, map) = library::in_map_at(
             self.project,
-            self.place(*receiver),
+            self.place(receiver?),
             self.name(node),
             args.len(),
         )?;
@@ -2595,9 +2592,7 @@ impl<'a> Sites<'a> {
         }
         // Nobody can ask for the key in `map.entry(key).or_default()`.
         let is_value = |parent: NodeId| {
-            let is_next = matches!(*tree.kind(parent),
-                Kind::MethodCall { receiver, .. } if receiver == node);
-            is_next
+            self.receiver(parent) == Some(node)
                 && self
                     .project
                     .effect_of(self.name(parent))
@@ -2628,11 +2623,8 @@ impl<'a> Sites<'a> {
     /// Whether the last argument is a `params![id]` of a library for databases. The rows that
     /// it finds do not have the `id`.
     fn gets_params(&self, args: &[NodeId]) -> bool {
-        let last = args.last().map(|&arg| self.file().tree.kind(arg));
-        let Some(&Kind::Macro { path, .. }) = last else {
-            return false;
-        };
-        let name = macro_name(self.project, self.file(), path);
+        let last = args.last().filter(|&&arg| self.is_macro(arg));
+        let name = last.and_then(|&last| self.macro_name(last));
         matches!(name, Some("named_params" | "params"))
     }
 
@@ -2648,8 +2640,10 @@ impl<'a> Sites<'a> {
         let name = self.name(node);
         // `row.get(0)` gets no data that can come out again.
         let is_a_plain_lookup = self.project.effect_of(name).is(CallFact::LooksUp)
-            && matches!(self.file().tree.kind(node), Kind::MethodCall { args, .. }
-                if !library::is_likely_own(self.project.libraries(), name, self.file(), args));
+            && self.code(node).is_some_and(|call| {
+                let libraries = self.project.libraries();
+                call.is_method() && !library::is_likely_own(libraries, name, self.file(), call.args)
+            });
         self.matcher.lookalikes.contains(name)
             && !is_a_plain_lookup
             && self.own_functions(node).is_empty()
@@ -2659,15 +2653,20 @@ impl<'a> Sites<'a> {
 
     /// The list that a library writes over completely, as in `random.fill_bytes(&mut key)`.
     fn written_over(&self, node: NodeId) -> Option<usize> {
-        let File { tree, names, .. } = self.file();
         let is_a_list = |value: NodeId| {
             let ty = self.type_of(value);
             let is_one = |ty: &Type| matches!(ty.name.as_str(), LIST | "Vec" | "std::vec::Vec");
             ty.is_some_and(|ty| ty.with_target().any(is_one))
         };
         let mut can_fail = false;
-        let number = match tree.kind(node) {
-            Kind::MethodCall { receiver, args, .. } => {
+        let CallCode {
+            what,
+            receiver,
+            args,
+            ..
+        } = self.code(node)?;
+        let number = match what {
+            Callable::Method => {
                 let name = self.name(node);
                 can_fail = self.project.effect_of(name).is(CallFact::CanLeaveOld);
                 let first = args.first().copied();
@@ -2676,20 +2675,16 @@ impl<'a> Sites<'a> {
                 let number =
                     library::writes_over(self.project.libraries(), name, args.len(), lends);
                 number.filter(|&number| {
-                    let list = if number == 0 { Some(*receiver) } else { first };
+                    let list = if number == 0 { receiver } else { first };
                     !self.project.effect_of(name).is(CallFact::NeedsList)
                         || list.is_some_and(is_a_list)
                 })
             }
-            Kind::Call { callee, args } if args.len() == 1 => {
-                let names = names.globals(*callee);
-                can_fail = names
-                    .iter()
-                    .any(|name| self.project.call_is(name, CallFact::CanLeaveOld));
-                let is_this = names
-                    .iter()
-                    .all(|name| self.project.call_is(name, CallFact::WritesOverInput));
-                (is_this && !names.is_empty()).then_some(0)
+            Callable::Function if args.len() == 1 => {
+                let mut names = self.origins.full_names(node).iter();
+                can_fail = names.any(|name| self.project.call_is(name, CallFact::CanLeaveOld));
+                let is_this = self.all_names_are(node, CallFact::WritesOverInput);
+                is_this.then_some(0)
             }
             _ => None,
         };
@@ -2737,30 +2732,27 @@ impl<'a> Sites<'a> {
             }
             matches!(tree.kind(value), Kind::Path { .. })
         };
-        match *tree.kind(node) {
-            Kind::MethodCall {
-                receiver, ref args, ..
-            } => {
+        let Some(code) = self.code(node) else {
+            return false;
+        };
+        match code.receiver {
+            Some(receiver) => {
                 let is_option = |ty: Rc<Type>| {
                     let ty = ty.with_target().last();
                     ty.is_some_and(|ty| ty.name == "Option")
                 };
                 self.project
                     .libraries()
-                    .named_with(self.name(node), args.len() + 1)
+                    .named_with(self.name(node), code.args.len() + 1)
                     .is(CallFact::PutsNew)
                     && has_a_name(receiver)
                     && self.type_of(receiver).is_some_and(is_option)
             }
-            Kind::Call { callee, ref args } => {
-                let names = self.file().names.globals(callee);
-                !names.is_empty()
-                    && names
-                        .iter()
-                        .all(|name| self.project.call_is(name, CallFact::PutsNew))
-                    && args.first().is_some_and(|&first| has_a_name(first))
+            None => {
+                code.is_function()
+                    && self.all_names_are(node, CallFact::PutsNew)
+                    && code.args.first().is_some_and(|&first| has_a_name(first))
             }
-            _ => false,
         }
     }
 
@@ -2772,22 +2764,23 @@ impl<'a> Sites<'a> {
                 .named_with(self.name(node), count)
                 .is(CallFact::OldOne)
         };
-        match *self.file().tree.kind(node) {
-            Kind::MethodCall {
-                receiver, ref args, ..
-            } => {
+        let Some(code) = self.code(node) else {
+            return false;
+        };
+        let count = code.args.len();
+        match code.receiver {
+            Some(receiver) => {
                 // Others can have a `replace` that gives anything. The old item of a set is
                 // equal to the new one.
                 let is_known = |ty: Rc<Type>| {
                     let ty = ty.with_target().last();
                     ty.is_some_and(|ty| ty.is_known() && !ty.name.ends_with("Set"))
                 };
-                is_sure(args.len() + 1) && self.type_of(receiver).is_some_and(is_known)
+                is_sure(count + 1) && self.type_of(receiver).is_some_and(is_known)
             }
-            Kind::Call { callee, ref args } => {
-                is_sure(args.len()) && !self.file().names.globals(callee).is_empty()
+            None => {
+                code.is_function() && is_sure(count) && !self.origins.full_names(node).is_empty()
             }
-            _ => false,
         }
     }
 
@@ -2799,9 +2792,8 @@ impl<'a> Sites<'a> {
 
     /// The effect of a function that is not a method and not the project's own.
     fn library_function(&self, node: NodeId, name: &str) -> Option<Passes> {
-        let tree = &self.file().tree;
         let known = library::passes(self.project.libraries(), name);
-        let names = self.file().names.globals(tree.name_node(node));
+        let names = self.origins.full_names(node);
         let owners = names.iter().filter_map(|name| name.rsplit_once("::"));
         let owners: Vec<&str> = owners.map(|(owner, _)| owner).collect();
         let is_clean = |owner: &&str| {
@@ -2864,11 +2856,10 @@ impl<'a> Sites<'a> {
         if self.matcher.sinks.is_empty() {
             return Vec::new();
         }
-        let tree = &self.file().tree;
-        if matches!(tree.kind(node), Kind::Macro { .. }) {
+        if self.is_macro(node) {
             return Vec::new();
         }
-        let Kind::MethodCall { receiver, .. } = tree.kind(node) else {
+        let Some(receiver) = self.receiver(node) else {
             let call = self.place(node);
             let mut found = self.matcher.dangers_by_name(self.project, call, said);
             found.extend(self.dangers_of_parameters(node));
@@ -2876,7 +2867,7 @@ impl<'a> Sites<'a> {
         };
         // A `static` has no variable, but somebody wrote down its type.
         let has_type = |owner: &str| {
-            let ty = self.type_of(*receiver);
+            let ty = self.type_of(receiver);
             ty.is_some_and(|ty| {
                 ty.with_target()
                     .any(|ty| self.origins.is_type(&ty.name, owner, NameFit::Possible))
@@ -2929,12 +2920,7 @@ impl<'a> Sites<'a> {
     /// Whether a value that a method is called on can be from this package. A library file often has
     /// the name of a trait, or nobody wrote down the type.
     fn may_be_from(&self, call: NodeId, value: Value, package: &str) -> bool {
-        let node = match (value, self.file().tree.kind(call)) {
-            (Value::In(_, node, _), _) => Some(node),
-            // A `static` has no variable.
-            (_, Kind::MethodCall { receiver, .. }) => Some(*receiver),
-            _ => None,
-        };
+        let node = self.code_of_first(call, value);
         if let Some(ty) = node.and_then(|node| self.type_of(node)) {
             return ty.with_target().any(|ty| match ty.parameter() {
                 Some(name) => self.is_bound_by(call, name, package),
@@ -2947,8 +2933,8 @@ impl<'a> Sites<'a> {
         }
         let origins = self.origins.of(value, Through::SameValue);
         let is_from_there = |node: NodeId| {
-            let names = self.file().names.globals(self.file().tree.name_node(node));
-            names.iter().any(|name| is_of_package(name, package))
+            let mut names = self.origins.full_names(node).iter();
+            names.any(|name| is_of_package(name, package))
         };
         // Too many values have a `get`, so this one has to come from there.
         let is_common = is_common(self.name(call));
@@ -2958,43 +2944,52 @@ impl<'a> Sites<'a> {
                 MadeFrom::Method(_) | MadeFrom::Builder(_) if is_common => false,
                 MadeFrom::Method(_) | MadeFrom::Builder(_) => true,
                 MadeFrom::Call(node) => {
-                    let names = self.file().names.globals(self.file().tree.name_node(node));
+                    let mut names = self.origins.full_names(node).iter();
                     let is_unknown = |name: &String| {
                         !name.contains("::")
                             || self.project.is_own(name)
                             || self.project.call_is(name, CallFact::Wraps)
                     };
-                    is_from_there(node) || !is_common && names.iter().any(is_unknown)
+                    is_from_there(node) || !is_common && names.any(is_unknown)
                 }
             })
+    }
+
+    /// The code of the first argument of a call, which has this value.
+    fn code_of_first(&self, call: NodeId, value: Value) -> Option<NodeId> {
+        match value {
+            Value::In(_, node, _) => Some(node),
+            // A `static` has no variable.
+            Value::Fixed(_) => self.receiver(call),
+        }
+    }
+
+    /// The `client` in `client.get(url).query(a)`.
+    fn start_of_chain(&self, call: NodeId) -> NodeId {
+        let mut start = call;
+        while let Some(receiver) = self.receiver(start) {
+            start = receiver;
+        }
+        start
     }
 
     /// Whether a value can be a database connection of one of these packages.
     /// Those often come out of a pool, and then nobody writes down their type.
     /// `call` is the call of its method.
     fn may_be_lent(&self, call: NodeId, value: Value, packages: &[&str]) -> bool {
-        let tree = &self.file().tree;
-        let node = match (value, tree.kind(call)) {
-            (Value::In(_, node, _), _) => Some(node),
-            // A `static` has no variable.
-            (_, Kind::MethodCall { receiver, .. }) => Some(*receiver),
-            _ => None,
-        };
+        let node = self.code_of_first(call, value);
         if let Some(ty) = node.and_then(|node| self.type_of(node)) {
             return self.may_be_connection(call, &ty, packages);
         }
         let libraries = self.project.libraries();
         let is_from_there = |name: &str| library::is_from(libraries, name, packages);
-        let names = |node: NodeId| self.file().names.globals(tree.name_node(node)).iter();
+        let names = |node: NodeId| self.origins.full_names(node).iter();
         let is_other_type = |ty: &Type| {
             let mut types = ty.with_target();
             types.any(|ty| library::is_other_client(libraries, &ty.name))
         };
         // For `client.get(url).query(a)`, what `client` is.
-        let mut start = node;
-        while let Some(Kind::MethodCall { receiver, .. }) = start.map(|node| tree.kind(node)) {
-            start = Some(*receiver);
-        }
+        let start = node.map(|node| self.start_of_chain(node));
         let starts = self.origins.of(value, Through::AnyMethod);
         let is_other = starts.iter().any(|origin| match origin {
             MadeFrom::Type(ty) => is_other_type(ty),
@@ -3118,8 +3113,8 @@ impl<'a> Sites<'a> {
             Some(self.name(node) == name && self.origins.is_a(first?, owner, function.fit))
         };
         has_name(self.project, self.place(node), function)
-            || match (self.file().tree.kind(node), &function.called) {
-                (Kind::MethodCall { .. }, Called::Name(name)) => is_of_type(name) == Some(true),
+            || match &function.called {
+                Called::Name(name) => self.is_method(node) && is_of_type(name) == Some(true),
                 _ => false,
             }
     }

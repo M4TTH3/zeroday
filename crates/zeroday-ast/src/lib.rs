@@ -7,6 +7,7 @@
 //! all files.
 
 mod arc_swap;
+mod call_code;
 mod calls;
 mod circles;
 mod condition;
@@ -70,6 +71,7 @@ mod values;
 mod ways_out;
 
 pub use arc_swap::is_swap;
+pub use call_code::{CallCode, Callable};
 pub use calls::{
     Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, also_has_those_of,
     is_text_or_list,

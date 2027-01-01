@@ -6,8 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use zeroday_ast::{
-    CallFact, File, FileId, Kind, NodeId, Passes, Place, Project, Type, TypeFact, fits_end,
-    has_method,
+    CallFact, File, FileId, NodeId, Passes, Place, Project, Type, TypeFact, fits_end, has_method,
 };
 
 use crate::graph::{Action, Graph, Value, Var};
@@ -135,9 +134,20 @@ impl<'a> Origins<'a> {
 
     /// The last name of a function, method or macro.
     pub fn name(&self, node: NodeId) -> &'a str {
-        let tree = &self.file.tree;
-        let name = tree.kind(tree.name_node(node)).name();
-        name.map_or("", |name| tree.text(name))
+        self.file.tree.last_name(node).unwrap_or_default()
+    }
+
+    /// The full names of what some code calls. A method has none.
+    pub fn full_names(&self, node: NodeId) -> &'a [String] {
+        self.file.names.globals(self.file.tree.name_node(node))
+    }
+
+    /// Whether some code calls a method.
+    pub fn is_method(&self, node: NodeId) -> bool {
+        self.file
+            .tree
+            .call(node)
+            .is_some_and(|call| call.is_method())
     }
 
     /// Everything that a variable is set to.
@@ -236,10 +246,10 @@ impl<'a> Origins<'a> {
             return None;
         };
         let first = call.args.first().map(|&first| vec![first]);
-        if let Kind::MethodCall { .. } = self.file.tree.kind(step.node) {
+        if self.is_method(step.node) {
             return first.filter(|_| GIVES_ITSELF.contains(&self.name(step.node)));
         }
-        let names = self.file.names.globals(self.file.tree.name_node(step.node));
+        let names = self.full_names(step.node);
         let all = |is_it: &dyn Fn(&str) -> bool| {
             !names.is_empty() && names.iter().all(|name| is_it(name))
         };
@@ -256,8 +266,6 @@ impl<'a> Origins<'a> {
 
     /// Whether a value can be from there.
     pub fn is_from(&self, value: Value, wanted: MadeBy) -> bool {
-        let names = &self.file.names;
-        let tree = &self.file.tree;
         let origins = self.of(value, wanted.through);
         let builders = origins.iter().filter_map(|origin| match origin {
             MadeFrom::Builder(builder) => Some(self.of(*builder, Through::AnyMethod)),
@@ -279,7 +287,7 @@ impl<'a> Origins<'a> {
             }
             MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
             MadeFrom::Call(node) => {
-                let mut names = names.globals(tree.name_node(*node)).iter();
+                let mut names = self.full_names(*node).iter();
                 names.any(|name| match wanted.call {
                     Some(call) => wanted.fit.fits(self.project, name, call),
                     None => {
@@ -357,12 +365,10 @@ impl<'a> Origins<'a> {
             return;
         };
         let step = self.graph.step(step);
-        let code = self.file.tree.kind(step.node);
         if !step.runs() {
             todo.extend(step.action.values());
             return;
         }
-        let is_method = matches!(code, Kind::MethodCall { .. });
         let is_same = || {
             let known = library::passes(self.project.libraries(), self.name(step.node));
             matches!(known, Some(Passes::All | Passes::First))
@@ -371,7 +377,7 @@ impl<'a> Origins<'a> {
             return;
         };
         let first = call.args.first();
-        match is_method {
+        match self.is_method(step.node) {
             true => match through == Through::AnyMethod || is_same() {
                 true => todo.extend(first),
                 false => {
@@ -388,8 +394,7 @@ impl<'a> Origins<'a> {
             },
             false => {
                 found.push(MadeFrom::Call(step.node));
-                let name = self.file.tree.name_node(step.node);
-                let mut names = self.file.names.globals(name).iter();
+                let mut names = self.full_names(step.node).iter();
                 if names.any(|name| self.project.call_is(name, CallFact::Wraps)) {
                     todo.extend(first);
                 }
