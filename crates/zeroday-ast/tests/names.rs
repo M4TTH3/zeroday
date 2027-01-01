@@ -1435,6 +1435,55 @@ fn both_versions_of_a_variable_are_known() {
 }
 
 #[test]
+fn the_first_version_of_a_variable_is_the_last_one_of_all() {
+    let code = "fn f(a: u8) { #[cfg(a)] let a = 2; a; #[cfg(b)] let a = 3; a; let b = a; b; }";
+    let project = project(&[("src/lib.rs", code)]);
+    let names = &project.file(first(&project)).names;
+    let tree = &project.file(first(&project)).tree;
+    let mut count = Vec::new();
+    for variable in tree.nodes().filter_map(|node| names.variable(node)) {
+        let all: Vec<_> = names.each_version(variable).collect();
+        assert_eq!(Some(&names.first_version(variable)), all.last());
+        count.push(all.len());
+    }
+    assert_eq!(count.iter().max(), Some(&3));
+}
+
+#[test]
+fn what_a_closure_uses_from_outside_is_known() {
+    let check = |body: &str, expected: &[&str]| {
+        let code = format!("fn f(a: u8, b: u8, c: u8) {{ {body} }}");
+        let project = project(&[("src/lib.rs", &code)]);
+        let file = project.file(first(&project));
+        let is_closure = |&node: &NodeId| {
+            let kind = file.tree.kind(node);
+            matches!(kind, Kind::Closure { .. } | Kind::Async { .. })
+        };
+        let closures = file.tree.nodes().filter(is_closure).map(|closure| {
+            let used = file.names.used_from_outside(&file.tree, closure).iter();
+            let text = |&one| {
+                let created = file.tree.node(file.names.created_at(one));
+                file.tree.text(created.span)
+            };
+            used.map(text).collect::<Vec<_>>().join(" ")
+        });
+        assert_eq!(closures.collect::<Vec<_>>(), expected, "{body}");
+    };
+    check("|d| g(b, a, d, b);", &["b a"]);
+    check("|| 1; a;", &[""]);
+    // The inner one uses `d` of the outer one.
+    check(
+        "|| { let d = c; async { d; b; || a } };",
+        &["c b a", "d b a", "a"],
+    );
+    check("|| { || a; b }; || c;", &["a b", "a", "c"]);
+    // What is in an attribute is not in the span of the closure.
+    check("#[cfg(d)] async { a; b::<u8>; b };", &["a b"]);
+    // Another `a`, and the first one again.
+    check("|| { a; let a = 1; || a };", &["a", "a"]);
+}
+
+#[test]
 fn own_names_and_macros_are_known() {
     let project = project(&[(
         "src/lib.rs",

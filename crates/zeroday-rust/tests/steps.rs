@@ -91,6 +91,33 @@ fn long_and_deep_code_has_steps() {
     }
 }
 
+/// Each of these takes less than 0.1 seconds, and took many seconds when each name or value went
+/// through all that came before it.
+#[test]
+fn many_names_and_values_are_fast() {
+    let many = 20_000;
+    let versions = 5_000;
+    let codes = [
+        format!("fn f() {{ let ({0}) = ({0}); }}", "a, ".repeat(many)),
+        format!(
+            "fn f(a: A) {{ {} }}",
+            "#[cfg(b)] let a = a;".repeat(versions)
+        ),
+    ];
+    for code in codes {
+        let project = project(&code);
+        let start = zeroday_rust::thread_time();
+        let (file, one) = project.files().next().unwrap();
+        let language = one.tree.language().unwrap();
+        for node in one.tree.nodes() {
+            language.body(&project, Place { file, node }, Reader::Data);
+        }
+        let time = zeroday_rust::thread_time() - start;
+        let start: String = code.chars().take(40).collect();
+        assert!(time.as_secs() < 2, "{start} {time:?}");
+    }
+}
+
 /// The steps of each function and closure, without the lines that only say that some code is done.
 fn steps(code: &str, reader: Reader) -> String {
     let project = project(code);

@@ -20,6 +20,8 @@ pub struct BodyBuilder {
     names: Vec<Option<VariableId>>,
     known: HashMap<VariableId, Var>,
     values: Vec<(NodeId, Var)>,
+    /// The last value of each piece of code.
+    last_values: HashMap<NodeId, Var>,
 }
 
 /// A block that can still get more steps.
@@ -46,6 +48,7 @@ impl BodyBuilder {
             names: Vec::new(),
             known: HashMap::new(),
             values: Vec::new(),
+            last_values: HashMap::new(),
         }
     }
 
@@ -76,12 +79,12 @@ impl BodyBuilder {
     /// Notes which variable has the value of some code. If it has several, call this for each.
     pub fn has_value(&mut self, code: NodeId, var: Var) {
         self.values.push((code, var));
+        self.last_values.insert(code, var);
     }
 
-    /// The variable that has the value of some code. Asks for the last ones first.
+    /// The variable that has the value of some code. If there are several, the last one.
     pub fn value_of(&self, code: NodeId) -> Option<Var> {
-        let known = self.values.iter().rfind(|(node, _)| *node == code);
-        known.map(|&(_, var)| var)
+        self.last_values.get(&code).copied()
     }
 
     // Blocks

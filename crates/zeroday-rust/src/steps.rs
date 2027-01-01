@@ -139,8 +139,7 @@ impl<'a> Cutter<'a> {
 
     /// A variable of the code. With `let a = 1; #[cfg(unix)] let a = 2;`, both are the same one.
     fn named(&mut self, variable: VariableId) -> Var {
-        let versions = self.file.names.each_version(variable);
-        self.out.named(versions.last().unwrap_or(variable))
+        self.out.named(self.file.names.first_version(variable))
     }
 
     fn variable(&mut self, node: NodeId) -> Option<Var> {
@@ -548,24 +547,11 @@ impl<'a> Cutter<'a> {
 
     /// The variables that a closure uses from outside.
     fn uses(&mut self, closure: NodeId) -> Box<[Var]> {
-        let mut found = Vec::new();
-        for code in self.tree.inside(closure) {
-            if !matches!(self.tree.kind(code), Kind::Path { .. }) {
-                continue;
-            }
-            let Some(variable) = self.file.names.variable(code) else {
-                continue;
-            };
-            let created = self.file.names.created_at(variable);
-            if self.tree.around(created).any(|around| around == closure) {
-                continue;
-            }
-            let var = self.named(variable);
-            if !found.contains(&var) {
-                found.push(var);
-            }
-        }
-        found.into()
+        let all = self.file.names.used_from_outside(self.tree, closure);
+        let all: Vec<Var> = all.iter().map(|&one| self.named(one)).collect();
+        // Two versions of a variable are the same one.
+        let mut seen = HashSet::new();
+        all.into_iter().filter(|&var| seen.insert(var)).collect()
     }
 
     fn block(

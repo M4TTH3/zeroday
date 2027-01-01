@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
 
+use crate::from_outside::{FromOutside, from_outside};
 use crate::made_types::{self, MadeTypes};
 use crate::modules::{Home, Package};
 use crate::{Kind, NodeId, Span, Tree};
@@ -31,7 +32,7 @@ const MAX_IN_FILE: usize = 500_000;
 /// The number of a variable in its file. Two variables with the same name have
 /// different numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VariableId(u32);
+pub struct VariableId(pub(crate) u32);
 
 /// What a name refers to.
 #[derive(Clone, Debug, PartialEq)]
@@ -248,8 +249,13 @@ pub struct Names {
     variables: Vec<NodeId>,
     /// For a variable that is not always created, what its name means without it.
     otherwise: HashMap<VariableId, VariableId>,
+    /// The same, but at once the last one that it can be. Code can have thousands of them, and going
+    /// through all of them for each name takes long.
+    first_versions: HashMap<VariableId, VariableId>,
     /// The nodes of each variable, found the first time somebody asks.
     uses: OnceLock<HashMap<VariableId, Vec<NodeId>>>,
+    /// What each closure uses from outside, found the first time somebody asks.
+    from_outside: OnceLock<FromOutside>,
     /// Every `macro_rules`.
     macros: Vec<NodeId>,
     /// The full names of the modules written inside this file.
@@ -417,7 +423,26 @@ impl Names {
         std::iter::successors(Some(variable), |&one| self.otherwise(one))
     }
 
-    /// The same for the variable that some code names. Empty if it names none.
+    /// The last one that [`Names::each_version`] gives, without going through the others.
+    pub fn first_version(&self, variable: VariableId) -> VariableId {
+        let first = self.first_versions.get(&variable);
+        first.copied().unwrap_or(variable)
+    }
+
+    /// The variables that some code uses, and that are created outside of it. `code` is a closure,
+    /// an `async` block or a macro. They are in the order in which the code names them, and `tree`
+    /// is the one of this file.
+    pub fn used_from_outside(&self, tree: &Tree, code: NodeId) -> &[VariableId] {
+        let all = self.from_outside.get_or_init(|| {
+            from_outside(tree, |node| {
+                let variable = self.variable(node)?;
+                Some((variable, self.created_at(variable)))
+            })
+        });
+        all.get(&code).map_or(&[], Vec::as_slice)
+    }
+
+    /// [`Names::each_version`] of the variable that some code names. Empty if it names none.
     pub fn versions_of(&self, code: NodeId) -> impl Iterator<Item = VariableId> + '_ {
         let last = self.variable(code).into_iter();
         last.flat_map(|last| self.each_version(last))
@@ -1059,6 +1084,8 @@ impl<'t> Resolver<'t> {
         for (name, old) in hidden {
             let new = self.top().variables[name];
             self.names.otherwise.insert(new, old);
+            let first = self.names.first_version(old);
+            self.names.first_versions.insert(new, first);
         }
     }
 

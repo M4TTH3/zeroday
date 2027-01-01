@@ -66,12 +66,12 @@ impl Cutter<'_> {
     /// Everything in a pattern is nothing, until it gets a value.
     pub(super) fn declare_names(&mut self, node: NodeId, pattern: NodeId) {
         for name in self.tree.inside(pattern) {
-            let variable = self.file.names.variable(name);
-            let first = variable.and_then(|last| self.file.names.each_version(last).last());
-            if let Some(variable) = first
-                && !self.out.is_known(variable)
-            {
-                let var = self.out.named(variable);
+            let Some(variable) = self.file.names.variable(name) else {
+                continue;
+            };
+            let first = self.file.names.first_version(variable);
+            if !self.out.is_known(first) {
+                let var = self.out.named(first);
                 self.set_nothing(node, var);
             }
         }
