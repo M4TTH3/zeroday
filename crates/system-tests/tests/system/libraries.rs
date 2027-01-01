@@ -100,6 +100,17 @@ fn two_entries_for_one_call() {
     assert!(!test.out().exists());
 }
 
+#[test]
+fn a_name_that_nothing_can_have_stops_the_scan() {
+    let test = case("billing").libraries("billing,dots");
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 2);
+    let expected = "error: in the library file dots, nothing in Rust can have the name \
+                    \"billing.Client.fetch\". Write :: and not a dot\n";
+    assert_eq!(scan.stderr, expected);
+    assert!(!test.out().exists());
+}
+
 /// Nobody described this one, so the data comes out, and the route says that it is a guess.
 #[test]
 fn unknown_call_passes_data_on() {

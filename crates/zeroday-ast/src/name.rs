@@ -18,15 +18,37 @@ const UNNAMED: &[&str] = &[
 /// If nothing can have this name.
 #[track_caller]
 pub fn check_name(name: &str) {
+    if let Some(problem) = problem_of(name) {
+        panic!("{problem}");
+    }
+}
+
+/// Why nothing can have this name.
+pub(crate) fn problem_of(name: &str) -> Option<String> {
     let first = name.split("::").next().unwrap_or(name);
-    assert!(
-        !["self", "super", "Self"].contains(&first),
-        "{name:?} means something else in every file. Start with crate::"
-    );
-    assert!(
-        can_be_found(name),
-        "nothing in Rust can have the name {name:?}. Write my_lib for a library called my-lib"
-    );
+    if ["self", "super", "Self"].contains(&first) {
+        return Some(format!(
+            "{name:?} means something else in every file. Start with crate::"
+        ));
+    }
+    if can_be_found(name) {
+        return None;
+    }
+    let has = |letters: &[char]| name.contains(letters);
+    let hint = if has(&['<', '(', '[']) {
+        "Leave out the brackets and what is in them"
+    } else if has(&['*']) {
+        "It is for one thing, so write down each name without a *"
+    } else if has(&['.']) {
+        "Write :: and not a dot"
+    } else if has(&['-']) {
+        "Write my_lib for a library called my-lib"
+    } else {
+        "It has to look like billing::Client::fetch"
+    };
+    Some(format!(
+        "nothing in Rust can have the name {name:?}. {hint}"
+    ))
 }
 
 fn can_be_found(name: &str) -> bool {
@@ -55,5 +77,56 @@ fn can_be_found(name: &str) -> bool {
             .strip_prefix("::")
             .is_some_and(|rest| rest.split("::").all(is_word)),
         None => name.split("::").all(is_word),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_what_rust_or_zeroday_can_write() {
+        for name in [
+            "load",
+            "crate::db::load",
+            "y/a/a::load",
+            "<T>::LEN",
+            "<( T , u8 )>::load",
+            "(tuple)",
+            "$name",
+        ] {
+            assert_eq!(problem_of(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_name_says_what_to_do() {
+        for (name, hint) in [
+            ("super::load", "Start with crate::"),
+            ("my-lib::load", "Write my_lib for a library called my-lib"),
+            ("billing.Client::load", "Write :: and not a dot"),
+            (
+                "billing::*",
+                "It is for one thing, so write down each name without a *",
+            ),
+            (
+                "billing::Client<T>::load",
+                "Leave out the brackets and what is in them",
+            ),
+            (
+                "billing::load()",
+                "Leave out the brackets and what is in them",
+            ),
+            ("", "It has to look like billing::Client::fetch"),
+            (
+                "billing::::load",
+                "It has to look like billing::Client::fetch",
+            ),
+            ("billing load", "It has to look like billing::Client::fetch"),
+        ] {
+            let problem = problem_of(name).unwrap();
+            assert!(problem.ends_with(&format!(". {hint}")), "{problem}");
+            assert!(problem.contains(&format!("{name:?}")), "{problem}");
+        }
     }
 }

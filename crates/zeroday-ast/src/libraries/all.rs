@@ -124,6 +124,9 @@ impl Index {
     fn of(files: Vec<Library>) -> Self {
         let mut all = Index::default();
         for file in files {
+            if let Some(problem) = file.wrong_name() {
+                panic!("{problem}");
+            }
             all.results.add_names(&file);
             all.entries.extend(file.entries);
             all.entries.extend(file.calls.iter().map(Described::entry));
@@ -233,9 +236,12 @@ impl Libraries {
 
     /// Adds the files of a user. They are a layer of their own, which counts before all that we know.
     ///
-    /// Fails if two of them describe the same call, because nobody knows which one counts, or if
-    /// nobody can read the type that a call gives.
+    /// Fails if two of them describe the same call, because nobody knows which one counts, if one has
+    /// a name that nothing can have, or if nobody can read the type that a call gives.
     pub fn with_yours(mut self, files: Vec<Library>) -> Result<Self, String> {
+        if let Some(problem) = files.iter().find_map(Library::wrong_name) {
+            return Err(problem);
+        }
         let mut known = HashMap::new();
         for file in &files {
             for call in &file.calls {

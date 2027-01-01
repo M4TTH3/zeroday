@@ -5,7 +5,7 @@
 
 use crate::facts::{PackageFact, TypeFact};
 use crate::framework::Framework;
-use crate::name::check_name;
+use crate::name::problem_of;
 
 mod all;
 mod effect;
@@ -97,6 +97,8 @@ pub struct Library {
     #[doc(hidden)]
     pub name: &'static str,
     language: Language,
+    /// Why one of its names cannot be right.
+    problem: Option<String>,
     calls: Vec<Described>,
     /// What [`Facts`] adds.
     entries: Vec<Entry>,
@@ -118,6 +120,7 @@ impl Library {
         Library {
             name,
             language: Language::Rust,
+            problem: None,
             calls: Vec::new(),
             entries: Vec::new(),
             types: Vec::new(),
@@ -132,34 +135,20 @@ impl Library {
     /// A function that is not called with a dot, such as `std::fs::read` or `std::fs::File::open`. A
     /// macro has a `!` at the end. Its first argument is number 0.
     ///
-    /// The name is the one that a `use` in your repo has, without an `as`.
-    ///
-    /// # Panics
-    ///
-    /// If this is no full name.
-    #[track_caller]
+    /// The name is the one that a `use` in your repo has, without an `as`. A scan stops if it is no
+    /// full name.
     pub fn call(self, function: &'static str, effect: Effect) -> Self {
         self.describe(function, false, effect)
     }
 
     /// A method, such as `reqwest::Client::get`. Argument 0 is the value before the dot, so the
     /// address is argument 1. That is also so if somebody writes `Client::get(&client, address)`.
-    ///
-    /// # Panics
-    ///
-    /// If this is no full name.
-    #[track_caller]
     pub fn method(self, method: &'static str, effect: Effect) -> Self {
         self.describe(method, true, effect)
     }
 
-    #[track_caller]
     fn describe(mut self, name: &'static str, is_method: bool, effect: Effect) -> Self {
-        check_name(name.strip_suffix('!').unwrap_or(name));
-        assert!(
-            name.contains("::"),
-            "{name:?} can be of any library. Write its full name, such as billing::{name}"
-        );
+        self.check(name, name.strip_suffix('!').unwrap_or(name));
         self.calls.push(Described {
             name,
             is_method,
@@ -171,21 +160,33 @@ impl Library {
     /// Types that cannot hold anything that does harm, such as a number, a date or an ID. These can
     /// also be types of your own project, such as `crate::Id`. One with a type in its brackets is
     /// only harmless if that one is too.
-    ///
-    /// # Panics
-    ///
-    /// If one of these is no full name.
-    #[track_caller]
     pub fn harmless_types(mut self, names: &[&'static str]) -> Self {
         for &name in names {
-            check_name(name);
-            assert!(
-                name.contains("::"),
-                "{name:?} can be of any library. Write its full name, such as billing::{name}"
-            );
+            self.check(name, name);
             self.types.push((name, TypeFact::NoText));
         }
         self
+    }
+
+    /// Remembers the first name that cannot be right. `plain` is the same without a `!`.
+    fn check(&mut self, name: &str, plain: &str) {
+        let is_short = || {
+            let is_short = !name.contains("::");
+            is_short.then(|| {
+                format!(
+                    "{name:?} can be of any library. Write its full name, such as billing::{name}"
+                )
+            })
+        };
+        if self.problem.is_none() {
+            self.problem = problem_of(plain).or_else(is_short);
+        }
+    }
+
+    /// Why one of its names cannot be right, if there is one like that.
+    fn wrong_name(&self) -> Option<String> {
+        let problem = self.problem.as_ref()?;
+        Some(format!("in the library file {}, {problem}", self.name))
     }
 
     /// What its calls do.
@@ -224,6 +225,7 @@ impl Library {
         Library {
             calls: calls.collect(),
             language: self.language,
+            problem: self.problem,
             ..Library::rust(self.name)
         }
     }
@@ -715,14 +717,33 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Write its full name, such as billing::quote")]
-    fn a_short_name_is_a_mistake() {
-        let _ = Library::rust("billing").call("quote", passes_on(0));
+    fn a_wrong_name_is_a_mistake() {
+        let file = || Library::rust("billing");
+        for (file, expected) in [
+            (
+                file().call("quote", passes_on(0)),
+                "\"quote\" can be of any library. Write its full name, such as billing::quote",
+            ),
+            (
+                file()
+                    .method("my-lib::A::b", passes_on(0))
+                    .call("quote", passes_on(0)),
+                "nothing in Rust can have the name \"my-lib::A::b\". Write my_lib for a library \
+                 called my-lib",
+            ),
+            (
+                file().harmless_types(&["billing::Id", "Id"]),
+                "\"Id\" can be of any library. Write its full name, such as billing::Id",
+            ),
+        ] {
+            let error = Libraries::none().with_yours(vec![file]).unwrap_err();
+            assert_eq!(error, format!("in the library file billing, {expected}"));
+        }
     }
 
     #[test]
-    #[should_panic(expected = "nothing in Rust can have the name")]
-    fn so_is_a_name_with_a_dash() {
-        let _ = Library::rust("my-lib").call("my-lib::quote", passes_on(0));
+    #[should_panic(expected = "in the library file bank, \"open\" can be of any library")]
+    fn so_is_one_of_ours() {
+        let _ = Libraries::new([Library::rust("bank").call("open", does(READ_FILE, 0))]);
     }
 }

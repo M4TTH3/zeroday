@@ -76,6 +76,8 @@ pub fn all() -> Vec<Library> {
             .call("billing::sql", does(RUN_SQL, 0))
             .method("billing::Client::get", sends_to(1))
             .method("billing::Client::quote", safe_for(RUN_SQL)),
+        // Nothing can have this name.
+        Library::rust("dots").method("billing.Client.fetch", sends_to(1)),
         // Each is for a call that the code has, and says something for nothing.
         Library::rust("nothing")
             .method("billing::Pool::execute", does(RUN_SQL, 0))
