@@ -181,10 +181,7 @@ impl<'a> Text<'a> {
 fn texts(tree: &Tree, item: NodeId, source: Source) -> Vec<Text<'_>> {
     let named = |wanted: &'static str| {
         let attributes = tree.attributes(item).into_iter();
-        attributes.filter(move |&attribute| {
-            let name = tree.kind(tree.name_node(attribute)).name();
-            name.is_some_and(|name| tree.text(name) == wanted)
-        })
+        attributes.filter(move |&attribute| tree.last_name(attribute) == Some(wanted))
     };
     match source {
         Source::Attribute(name) => {
@@ -208,9 +205,8 @@ fn is_text(word: &str) -> bool {
 /// others can show a field with any function. We do not see the one of a `use derive_more::*`.
 fn has_usual_debug(file: &File, ty: NodeId) -> bool {
     let tree = &file.tree;
-    let name = |id: NodeId| tree.kind(id).name().map(|name| tree.text(name));
     let all = tree.derived(ty).into_iter();
-    let mut all = all.filter(|&id| name(id) == Some("Debug"));
+    let mut all = all.filter(|&id| tree.last_name(id) == Some("Debug"));
     let (Some(debug), None) = (all.next(), all.next()) else {
         return false;
     };
@@ -218,7 +214,7 @@ fn has_usual_debug(file: &File, ty: NodeId) -> bool {
     let names = file.names.globals(debug);
     let is_usual =
         |name: &String| ["Debug", "std::fmt::Debug", "core::fmt::Debug"].contains(&&**name);
-    around.is_some_and(|around| name(tree.name_node(around)) == Some("derive"))
+    around.is_some_and(|around| tree.last_name(around) == Some("derive"))
         && names.iter().all(is_usual)
 }
 

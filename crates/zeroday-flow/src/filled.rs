@@ -38,24 +38,23 @@ impl Filled {
         known: &Filled,
     ) {
         let mut found = Filled::default();
-        let mut is_cut = false;
         let tree = &project.file(function.file).tree;
         let types_of = |node: NodeId| types_at(project, fields, Place { node, ..function });
-        if let Kind::Function { params, result, .. } = tree.kind(function.node) {
-            let given = result.map(|node| written(project, Place { node, ..function }));
-            let given = given.iter().flatten();
-            // Your own function makes it, so that is also for the `App` in a `Json<App>`.
-            let types = given.flat_map(|ty| types_in(project, fields, ty, |_| false));
-            let types: Vec<_> = types.collect();
-            for (_, mark, trail) in summary.result.iter() {
-                found.put_all(&types, mark, trail, fields);
-            }
-            let types: Vec<_> = params.iter().map(|&param| types_of(param)).collect();
-            is_cut = types.iter().any(|types| known.count(types) > MAX_MARKS);
-            for (input, mark, trail) in summary.changes.iter() {
-                let types = types.get(input).map_or(&[][..], Vec::as_slice);
-                found.put_all(types, mark, trail, fields);
-            }
+        let given = tree.result(function.node);
+        let given = given.map(|node| written(project, Place { node, ..function }));
+        let given = given.iter().flatten();
+        // Your own function makes it, so that is also for the `App` in a `Json<App>`.
+        let types = given.flat_map(|ty| types_in(project, fields, ty, |_| false));
+        let types: Vec<_> = types.collect();
+        for (_, mark, trail) in summary.result.iter() {
+            found.put_all(&types, mark, trail, fields);
+        }
+        let inputs = tree.inputs(function.node).iter();
+        let types: Vec<_> = inputs.map(|&input| types_of(input)).collect();
+        let is_cut = types.iter().any(|types| known.count(types) > MAX_MARKS);
+        for (input, mark, trail) in summary.changes.iter() {
+            let types = types.get(input).map_or(&[][..], Vec::as_slice);
+            found.put_all(types, mark, trail, fields);
         }
         for (ty, given) in &summary.given_away {
             for (_, mark, trail) in given.iter() {
@@ -335,13 +334,14 @@ fn types_at(project: &Project, fields: &Fields, place: Place) -> Vec<(Path, Stri
     if let Some(ty) = project.outer_type_of(place) {
         return own_types(project, fields, &ty);
     }
-    let types = match *project.file(place.file).tree.kind(place.node) {
-        Kind::FieldDef { ty, .. } | Kind::Param { ty: Some(ty), .. } => {
-            written(project, Place { node: ty, ..place })
-        }
-        _ => Vec::new(),
+    let tree = &project.file(place.file).tree;
+    let ty = match *tree.kind(place.node) {
+        Kind::FieldDef { ty, .. } => Some(ty),
+        _ => tree.input(place.node).and_then(|input| input.ty),
     };
-    let types = types.iter().flat_map(|ty| own_types(project, fields, ty));
+    let types = ty.map(|node| written(project, Place { node, ..place }));
+    let types = types.iter().flatten();
+    let types = types.flat_map(|ty| own_types(project, fields, ty));
     types.collect()
 }
 

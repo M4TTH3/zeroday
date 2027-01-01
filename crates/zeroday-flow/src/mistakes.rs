@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{Effect, File, FileId, Kind, NodeId, Passes, Place, Project, is_common};
+use zeroday_ast::{
+    CallCode, Effect, File, FileId, Kind, NodeId, Passes, Place, Project, is_common,
+};
 
 use crate::build::Setting;
 use crate::fields::Fields;
@@ -270,9 +272,7 @@ impl Look<'_> {
                         self.add_calls(id, file, node, &mut all);
                     }
                 }
-                Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. } => {
-                    self.add_calls(id, file, node, &mut all);
-                }
+                _ if file.tree.call(node).is_some() => self.add_calls(id, file, node, &mut all),
                 _ => {}
             }
         }
@@ -337,19 +337,18 @@ impl Look<'_> {
         // A module has no methods.
         let owner = entry.described.name.rsplit("::").nth(1);
         let has_methods = owner.is_some_and(|owner| owner.starts_with(char::is_uppercase));
-        let Kind::MethodCall {
-            receiver, method, ..
-        } = file.tree.kind(call.node)
+        let Some(CallCode {
+            receiver: Some(node),
+            name,
+            ..
+        }) = file.tree.call(call.node)
         else {
             return match can_be() {
                 true => Fit::Good,
                 false => Fit::No,
             };
         };
-        let value = Place {
-            node: *receiver,
-            ..call
-        };
+        let value = Place { node, ..call };
         let is_from_there = |name: &str| {
             let package = entry.package;
             package.is_some_and(|package| is_of_package(name, package))
@@ -365,7 +364,7 @@ impl Look<'_> {
                     false => Fit::No,
                 }
             }
-            None if is_common(file.tree.text(*method)) => Fit::OnlyName,
+            None if is_common(name) => Fit::OnlyName,
             None => Fit::Good,
         }
     }
@@ -375,8 +374,8 @@ impl Look<'_> {
     fn follow_values(&self, id: FileId, file: &File, all: &mut [Candidate]) {
         let mut by_function: BTreeMap<NodeId, Vec<&mut Candidate>> = BTreeMap::new();
         let is_unclear = |one: &&mut Candidate| {
-            let is_method = matches!(file.tree.kind(one.call), Kind::MethodCall { .. });
-            is_method && one.fit != Fit::Sure
+            let call = file.tree.call(one.call);
+            call.is_some_and(|call| call.is_method()) && one.fit != Fit::Sure
         };
         for candidate in all.iter_mut().filter(is_unclear) {
             let mut around = file.tree.around(candidate.call);
@@ -440,15 +439,8 @@ fn first_value((_, step): (crate::graph::StepId, &crate::graph::Step)) -> Option
 
 /// Whether a path is the name of a function that somebody passes on, as in `names.map(quote)`.
 fn is_a_value(file: &File, path: NodeId) -> bool {
-    let around = file.tree.node(path).parent.map(|node| file.tree.kind(node));
-    !matches!(
-        around,
-        Some(
-            Kind::Call { callee: name, .. }
-                | Kind::Macro { path: name, .. }
-                | Kind::Attribute { path: name, .. }
-        ) if *name == path
-    )
+    let around = file.tree.node(path).parent;
+    around.is_none_or(|around| file.tree.name_node(around) != path)
 }
 
 impl Uses {
@@ -465,20 +457,15 @@ impl Uses {
         if matches!(candidate.fit, Fit::OnlyName | Fit::No) {
             return;
         }
-        let args = match file.tree.kind(candidate.call) {
-            Kind::MethodCall { args, .. } => {
-                self.with_a_dot += 1;
-                args.len() + 1
-            }
-            Kind::Call { args, .. } | Kind::Macro { args, .. } => {
-                self.without_a_dot += 1;
-                args.len()
-            }
-            _ => {
-                self.is_passed_on = true;
-                return;
-            }
+        let Some(call) = file.tree.call(candidate.call) else {
+            self.is_passed_on = true;
+            return;
         };
+        match call.receiver {
+            Some(_) => self.with_a_dot += 1,
+            None => self.without_a_dot += 1,
+        }
+        let args = call.receiver.iter().chain(call.args).count();
         self.most_args = self.most_args.max(Some(args));
     }
 }

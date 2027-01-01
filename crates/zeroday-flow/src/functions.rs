@@ -30,18 +30,16 @@ pub fn is_all_that_is_in(project: &Project, ty: Place) -> bool {
             },
             Kind::NamedType { types, .. } => {
                 let names = file.names.globals(place.node);
-                let name = file.tree.kind(place.node).name();
-                let name = name.map(|name| file.tree.text(name));
+                let name = file.tree.last_name(place.node);
                 let same = names.iter().map(|name| project.defined(name).len());
                 if same.sum::<usize>() > MAX_SAME {
                     return false;
                 }
                 let mut defined = names.iter().flat_map(|name| project.defined(name));
-                let alias =
-                    defined.find_map(|&at| match *project.file(at.file).tree.kind(at.node) {
-                        Kind::TypeAlias { ty, .. } => Some(Place { node: ty, ..at }),
-                        _ => None,
-                    });
+                let alias = defined.find_map(|&at| {
+                    let node = project.file(at.file).tree.aliased_type(at.node)?;
+                    Some(Place { node, ..at })
+                });
                 let is_own = names.iter().any(|name| project.is_own(name));
                 match (alias, types.last()) {
                     (Some(alias), _) => alias,

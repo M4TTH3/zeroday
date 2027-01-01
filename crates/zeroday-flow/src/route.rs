@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zeroday_ast::{Kind, NodeId, Place, Project};
+use zeroday_ast::{CallCode, NodeId, Place, Project};
 
 /// One place on a route.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -341,11 +341,9 @@ impl Builder<'_> {
 
     fn line(&self, place: Place) -> usize {
         let tree = &self.project.file(place.file).tree;
-        let start = match tree.kind(place.node) {
-            // In a long chain, each call is on its own line.
-            Kind::MethodCall { method, .. } => *method,
-            _ => tree.node(place.node).span,
-        };
-        tree.line(start.start)
+        // In a long chain, each call is on its own line.
+        let method = tree.call(place.node).filter(CallCode::is_method);
+        let name = method.and_then(|_| tree.kind(place.node).name());
+        tree.line(name.unwrap_or(tree.node(place.node).span).start)
     }
 }

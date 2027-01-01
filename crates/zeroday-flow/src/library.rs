@@ -6,7 +6,7 @@ use std::cell::Cell;
 
 use zeroday_ast::{
     CallFact, File, Gives, InMap, Kind, LIST, Libraries, NodeId, OfResult, PackageFact, Passes,
-    Place, Project, TUPLE, Type, TypeFact, UNKNOWN_ERROR,
+    Place, Project, TUPLE, Through, Type, TypeFact, UNKNOWN_ERROR,
 };
 
 /// The last part of a full name.
@@ -273,8 +273,10 @@ pub fn is_likely_own(libraries: &Libraries, method: &str, file: &File, args: &[N
 
 /// Whether an argument can be data, and not a closure, function or constant.
 fn is_data(file: &File, arg: NodeId) -> bool {
+    if let Some((value, Through::Ref { .. })) = file.tree.behind(arg) {
+        return is_data(file, value);
+    }
     match file.tree.kind(arg) {
-        Kind::Borrow { value, .. } => is_data(file, *value),
         Kind::Closure { .. } | Kind::Literal(_) => false,
         Kind::Path { .. } => file.names.variable(arg).is_some(),
         _ => true,
@@ -637,10 +639,10 @@ pub fn gives_state(libraries: &Libraries, names: &[String]) -> bool {
 /// request has nothing of it. If there is no type, we do not know.
 pub fn is_state(project: &Project, param: Place) -> bool {
     let tree = &project.file(param.file).tree;
-    let Kind::Param { ty: Some(ty), .. } = *tree.kind(param.node) else {
+    let Some(ty) = tree.input(param.node).and_then(|input| input.ty) else {
         return true;
     };
-    let written = tree.kind(ty).name().map(|name| tree.text(name));
+    let written = tree.last_name(ty);
     let is_it = |name: &str| project.libraries().type_is(name, TypeFact::State);
     // The type is also known after `type St = State<App>`.
     match project.outer_type_of(param) {
@@ -844,10 +846,8 @@ impl Look<'_> {
             Kind::Variant { parts, .. } => parts.iter().all(is_field),
             _ => is_field(part),
         };
-        match tree.kind(place.node) {
-            Kind::TypeDef { parts, .. } => !parts.is_empty() && parts.iter().all(is_part),
-            _ => false,
-        }
+        let parts = tree.parts(place.node).unwrap_or_default();
+        !parts.is_empty() && parts.iter().all(is_part)
     }
 }
 

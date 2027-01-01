@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{File, Kind, NodeId, Place, Project, Tree, is_text_or_list};
+use zeroday_ast::{CallCode, File, Kind, NodeId, Place, Project, Through, Tree, is_text_or_list};
 
 use crate::{functions, library, shared};
 
@@ -431,17 +431,15 @@ impl Fields {
     pub fn fits(&self, project: &Project, call: Place, function: Place) -> bool {
         let file = project.file(call.file);
         let tree = &project.file(function.file).tree;
-        let (Kind::MethodCall { args, .. }, Kind::Function { params, .. }) =
-            (file.tree.kind(call.node), tree.kind(function.node))
-        else {
+        let code = file.tree.call(call.node);
+        let Some(CallCode { args, .. }) = code.filter(CallCode::is_method) else {
             return true;
         };
-        let inputs = params
-            .iter()
-            .skip(usize::from(tree.is_method(function.node)));
+        let all = tree.inputs(function.node);
+        let inputs = all.iter().skip(tree.is_method(function.node).into());
         // With a `#[cfg]`, nobody knows which is which.
         let is_plain = |&id: &NodeId| !tree.is_conditional(id);
-        if args.len() != inputs.len() || !params.iter().all(is_plain) {
+        if args.len() != inputs.len() || !all.iter().all(is_plain) {
             return true;
         }
         let known = |place: Place| {
@@ -797,8 +795,8 @@ impl Fields {
         }
         let file = project.file(value.file);
         let mut code = value.node;
-        while let Kind::Borrow { value, .. } | Kind::Unary { value, .. } = file.tree.kind(code) {
-            code = *value;
+        while let Some((value, Through::Ref { .. } | Through::Sign(_))) = file.tree.behind(code) {
+            code = value;
         }
         // For `Kind::All`, the type is in the name.
         let names = file.names.globals(file.tree.name_node(code)).iter();
@@ -918,6 +916,7 @@ impl Found {
     fn in_file(file: &File) -> Self {
         let tree = &file.tree;
         let mut found = Found::default();
+        let is_macro = |node| tree.call(node).is_some_and(|call| call.is_macro());
         for node in tree.nodes() {
             match tree.kind(node) {
                 Kind::Field { name, .. } => {
@@ -956,7 +955,7 @@ impl Found {
                     path: Some(_),
                     parts,
                 } => found.used.extend(names_of(tree, parts)),
-                Kind::Macro { .. } if is_an_item(tree, node) => {
+                _ if is_macro(node) && is_an_item(tree, node) => {
                     let words = tree.tokens(tree.node(node).span).iter();
                     let words = words.map(|&word| tree.text(word));
                     let names = words.filter(|word| word.starts_with(char::is_uppercase));
@@ -968,10 +967,7 @@ impl Found {
                     items,
                 } => {
                     // `delegate! { to self.inner { fn save(&self); } }`
-                    if items
-                        .iter()
-                        .any(|&item| matches!(tree.kind(item), Kind::Macro { .. }))
-                    {
+                    if items.iter().any(|&item| is_macro(item)) {
                         let types = file.names.globals(tree.name_node(*target)).iter();
                         found.turning.extend(types.cloned());
                     }
@@ -979,7 +975,7 @@ impl Found {
                         continue;
                     };
                     // It can have another name here, as in `use std::ops::Deref as D`.
-                    let written = tree.kind(interface).name().map(|name| tree.text(name));
+                    let written = tree.last_name(interface);
                     let names = file.names.globals(interface).iter();
                     let names = names.filter_map(|name| name.rsplit("::").next());
                     let names: Vec<&str> = names.chain(written).collect();
@@ -1052,8 +1048,8 @@ fn follow_aliases(project: &Project, types: &mut HashSet<String>) {
     while let Some(name) = todo.pop() {
         for place in project.defined(&name) {
             let file = project.file(place.file);
-            if let Kind::TypeAlias { ty, .. } = file.tree.kind(place.node) {
-                let real = file.names.globals(*ty).iter();
+            if let Some(ty) = file.tree.aliased_type(place.node) {
+                let real = file.names.globals(ty).iter();
                 let new = real.filter(|&real| types.insert(real.clone()));
                 todo.extend(new.cloned().collect::<Vec<_>>());
             }
@@ -1067,11 +1063,8 @@ fn given_to_macros(project: &Project) -> HashSet<String> {
     let words = files.par_iter().flat_map_iter(|(_, file)| {
         let tree = &file.tree;
         let calls = tree.nodes().filter(|&node| {
-            let Kind::Macro { path, .. } = tree.kind(node) else {
-                return false;
-            };
-            let name = tree.kind(*path).name().map(|name| tree.text(name));
-            name.is_some_and(|name| !project.macros(name).is_empty())
+            let call = tree.call(node).filter(CallCode::is_macro);
+            call.is_some_and(|call| !project.macros(call.name).is_empty())
         });
         let words = calls.flat_map(|node| tree.tokens(tree.node(node).span));
         words.map(|&word| tree.text(word).to_owned())

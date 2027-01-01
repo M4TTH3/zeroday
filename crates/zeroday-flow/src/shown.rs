@@ -1,6 +1,6 @@
 //! Which parts of a value a text such as `format!("{user:?}")` shows.
 
-use zeroday_ast::{File, Kind, LIST, NodeId, Place, Project, Type};
+use zeroday_ast::{File, Kind, LIST, NodeId, Place, Project, Through, Type};
 
 use crate::fields::{Fields, Path};
 
@@ -35,7 +35,7 @@ fn shown_by_hand(project: &Project, ty: &str, interface: &str) -> Option<Vec<Sho
     let derives = |ty: &Place| {
         let tree = &project.file(ty.file).tree;
         let mut names = tree.derived(ty.node).into_iter();
-        names.any(|id| tree.kind(id).name().map(|name| tree.text(name)) == Some(interface))
+        names.any(|id| tree.last_name(id) == Some(interface))
     };
     if project.defined(ty).iter().any(derives) {
         return None;
@@ -99,8 +99,7 @@ fn own_impls(project: &Project, ty: &str, interface: &str) -> Vec<Place> {
         else {
             return false;
         };
-        let of = tree.kind(of).name().map(|name| tree.text(name));
-        of == Some(interface)
+        tree.last_name(of) == Some(interface)
     });
     functions.copied().collect()
 }
@@ -121,16 +120,11 @@ pub fn own_type(ty: &Type) -> &Type {
 fn read_from_self(project: &Project, function: Place, ty: &str) -> Option<Vec<Shown>> {
     let file = project.file(function.file);
     let tree = &file.tree;
-    let Kind::Function {
-        body: Some(body), ..
-    } = tree.kind(function.node)
-    else {
-        return None;
-    };
+    let body = tree.body(function.node)?;
     let mut found = Vec::new();
-    for id in tree.inside(*body).filter(|&id| tree.is_self(id)) {
+    for id in tree.inside(body).filter(|&id| tree.is_self(id)) {
         let mut parent = tree.node(id).parent?;
-        while let Kind::Unary { .. } | Kind::Borrow { .. } = tree.kind(parent) {
+        while let Some((_, Through::Ref { .. } | Through::Sign(_))) = tree.behind(parent) {
             parent = tree.node(parent).parent?;
         }
         let patterns = match tree.kind(parent) {

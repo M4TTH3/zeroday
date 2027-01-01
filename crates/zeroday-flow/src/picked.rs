@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zeroday_ast::{
-    CallFact, ExitKind, File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId, ends,
-    macro_name,
+    CallCode, CallFact, ExitKind, File, FileId, Kind, Lent, NodeId, Place, Project, Through, Tree,
+    Type, VariableId, ends, macro_name,
 };
 
 use crate::foreign;
@@ -164,16 +164,12 @@ pub fn has_a_rival(project: &Project, name: &str) -> bool {
 /// for a function without one.
 fn self_rank(project: &Project, function: Place) -> Option<u8> {
     let tree = &project.file(function.file).tree;
-    let Kind::Function { params, .. } = tree.kind(function.node) else {
-        return None;
-    };
-    let first = *params.first().filter(|_| project.is_method(function))?;
-    let text = tree.text(tree.node(first).span);
-    let ty = text.split_once(':').map_or(text, |(_, ty)| ty.trim_start());
-    Some(match (ty.starts_with('&'), ty.contains("mut ")) {
-        (false, _) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
+    let first = tree.inputs(function.node).first();
+    let first = first.filter(|_| project.is_method(function))?;
+    Some(match tree.input(*first)?.lent {
+        Lent::Own | Lent::Unknown => 0,
+        Lent::ToRead => 1,
+        Lent::ToWrite => 2,
     })
 }
 
@@ -265,14 +261,13 @@ fn add_declared(project: &Project, functions: &HashSet<Place>, picked: &mut Pick
     for (file, code) in project.files() {
         for node in code.tree.nodes() {
             let place = Place { file, node };
-            let method = match code.tree.kind(node) {
-                Kind::MethodCall { method, .. } => Some(code.tree.text(*method)),
-                Kind::Call { .. } => None,
-                _ => continue,
+            let Some(call) = code.tree.call(node).filter(|call| !call.is_macro()) else {
+                continue;
             };
             if names.iter().any(|name| project.is_named(place, name)) {
                 picked.sure.insert(place);
-            } else if method.is_some_and(is_last)
+            } else if call.is_method()
+                && is_last(call.name)
                 && project.method_names(place).is_empty()
                 && foreign::can_be_own(project, place)
             {
@@ -313,7 +308,12 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role, which:
     let mut functions = HashSet::new();
     let mut values = HashSet::new();
     for &place in places {
-        match project.file(place.file).tree.kind(place.node) {
+        let tree = &project.file(place.file).tree;
+        let has_no_args = || {
+            let call = tree.call(place.node).filter(|call| !call.is_macro());
+            call.is_some_and(|call| call.args.is_empty())
+        };
+        match tree.kind(place.node) {
             Kind::Function { .. } => functions.insert(place),
             Kind::FieldDef { .. } => {
                 for name in field_names(project, place) {
@@ -325,12 +325,10 @@ fn any_of(project: &Project, places: &[Place], label: String, role: Role, which:
             Kind::Global { .. } if role == Role::Sink => false,
             Kind::Global { .. } => values.insert(place),
             // Nothing happens there, so without any other code the rule has a mistake.
-            Kind::Param { .. } if role != Role::Source => false,
+            _ if role != Role::Source && tree.input(place.node).is_some() => false,
             // Nothing goes in, so it can only be about what comes out. But the `x` in `x.send()`
             // is still there for a rule that names it.
-            Kind::Call { args, .. } | Kind::MethodCall { args, .. }
-                if role == Role::Sink && which == Which::All && args.is_empty() =>
-            {
+            _ if role == Role::Sink && which == Which::All && has_no_args() => {
                 picked.results.insert(place)
             }
             _ => picked.sure.insert(place),
@@ -352,7 +350,7 @@ fn field_names(project: &Project, field: Place) -> Vec<String> {
     let mut names = Vec::new();
     let mut part = field.node;
     for around in tree.around(field.node) {
-        let (Kind::TypeDef { parts, .. } | Kind::Variant { parts, .. }) = tree.kind(around) else {
+        let Some(parts) = tree.parts(around) else {
             continue;
         };
         let number = parts.iter().position(|&other| other == part);
@@ -396,9 +394,11 @@ fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
     for &Place { file, node } in places {
         let tree = &project.file(file).tree;
         let found = match tree.kind(node) {
-            Kind::Function { body, .. } => body.map_or(Vec::new(), |body| results(tree, body)),
-            Kind::Closure { body, .. } => results(tree, *body),
-            Kind::Param { .. } => Vec::new(),
+            Kind::Function { .. } | Kind::Closure { .. } => {
+                let body = tree.body(node);
+                body.map_or(Vec::new(), |body| results(tree, body))
+            }
+            _ if tree.input(node).is_some() => Vec::new(),
             _ => vec![node],
         };
         for node in found {
@@ -427,23 +427,16 @@ fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
 
 /// Where a function or closure returns with an error without a `return`, as with a `?`.
 fn errors_of(project: &Project, function: Place) -> Vec<Place> {
-    let file = project.file(function.file);
+    let tree = &project.file(function.file).tree;
     let mut found = Vec::new();
-    let body = match *file.tree.kind(function.node) {
-        Kind::Function { body, .. } => body,
-        Kind::Closure { body, .. } => Some(body),
-        _ => None,
-    };
-    let Some(body) = body else {
+    let Some(body) = tree.body(function.node) else {
         return found;
     };
-    each_in_body(&file.tree, body, |node| {
+    each_in_body(tree, body, |node| {
         let place = Place { node, ..function };
-        let is_exit = match file.tree.kind(node) {
-            Kind::OrReturn { .. } => true,
-            Kind::Macro { .. } => matches!(ends(project, place), Some((ExitKind::Error, _))),
-            _ => false,
-        };
+        let is_macro = tree.call(node).is_some_and(|call| call.is_macro());
+        let is_exit = matches!(tree.behind(node), Some((_, Through::OrLeave)))
+            || is_macro && matches!(ends(project, place), Some((ExitKind::Error, _)));
         found.extend(is_exit.then_some(place));
     });
     found
@@ -479,7 +472,7 @@ fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
     let is_everywhere = !has_own && package.is_some_and(|name| passes_macros(project, name));
     for (file, code) in project.files() {
         for node in code.tree.nodes() {
-            if !matches!(code.tree.kind(node), Kind::Macro { .. }) {
+            if !code.tree.call(node).is_some_and(|call| call.is_macro()) {
                 continue;
             }
             let place = Place { file, node };
@@ -520,11 +513,12 @@ fn macros_for_sure(project: &Project, name: &str, label: String) -> Picked {
     };
     for (file, code) in project.files() {
         for node in code.tree.nodes() {
-            let Kind::Macro { path, .. } = code.tree.kind(node) else {
+            if !code.tree.call(node).is_some_and(|call| call.is_macro()) {
                 continue;
-            };
+            }
             let place = Place { file, node };
-            let here = code.tree.text(code.tree.node(*path).span);
+            let here = code.tree.node(code.tree.name_node(node)).span;
+            let here = code.tree.text(here);
             let has_rival = || !here.contains("::") && !project.macros(here).is_empty();
             let is_short = || here == last && project.full_names(place) == [last];
             let is_it = match project.is_exactly_named(place, name) {
@@ -638,17 +632,10 @@ fn origin(picked: Picked) -> Origin {
 }
 
 fn inputs(project: &Project, function: Place) -> impl Iterator<Item = Place> {
-    let params: &[NodeId] = match project.file(function.file).tree.kind(function.node) {
-        Kind::Function { params, .. } | Kind::Closure { params, .. } => params,
-        _ => &[],
-    };
     let tree = &project.file(function.file).tree;
-    let inputs = params.iter().filter(|&&param| match tree.kind(param) {
-        Kind::Param { pattern, .. } => {
-            let name = tree.kind(*pattern).name();
-            name.is_none_or(|name| tree.text(name) != "self")
-        }
-        _ => false,
+    let inputs = tree.inputs(function.node).iter().filter(|&&input| {
+        let input = tree.input(input);
+        input.is_some_and(|input| !tree.is_self_name(input.pattern))
     });
     inputs.map(move |&node| Place { node, ..function })
 }
@@ -759,22 +746,20 @@ impl Wanted<'_> {
     /// Adds the same, and all of a user that goes into code that we cannot read.
     fn read(&self, node: NodeId, picked: &mut Picked) {
         self.read_alone(node, picked);
-        let (receiver, args) = match self.file.tree.kind(node) {
-            Kind::MethodCall { receiver, args, .. } => (Some(*receiver), args),
-            Kind::Call { args, .. } | Kind::Macro { args, .. } => (None, args),
-            _ => return,
+        let Some(call) = self.file.tree.call(node) else {
+            return;
         };
         // For `all.get(0)`, the result still has the field in its type. So what counts is where
         // that goes, which can be only the other half of a tuple.
-        let gives_it = receiver.is_some() && self.has_it(self.place(node));
+        let gives_it = call.is_method() && self.has_it(self.place(node));
         if gives_it || !leaves(self.project, self.place(node)) {
             return;
         }
-        let all = receiver.into_iter().chain(args.iter().copied());
+        let all = call.receiver.iter().chain(call.args).copied();
         let whole = all.filter(|&arg| self.has_it(self.place(arg)));
         let mut whole: Vec<NodeId> = whole.collect();
         if !whole.is_empty() {
-            let hidden = self.hidden_in_text(node, receiver, args);
+            let hidden = self.hidden_in_text(node, call);
             whole.retain(|arg| !hidden.contains(arg));
         }
         picked.sure.extend(whole.iter().map(|&arg| self.place(arg)));
@@ -793,24 +778,18 @@ impl Wanted<'_> {
 
     /// What some code only puts into a text with your own `impl Debug` or `impl Display`, if
     /// that does not show the field.
-    fn hidden_in_text(
-        &self,
-        node: NodeId,
-        receiver: Option<NodeId>,
-        args: &[NodeId],
-    ) -> HashSet<NodeId> {
+    fn hidden_in_text(&self, node: NodeId, call: CallCode) -> HashSet<NodeId> {
         let tree = &self.file.tree;
-        let shown: Vec<(NodeId, &str)> = match (tree.kind(node), receiver) {
-            (Kind::Macro { path, .. }, _)
-                if macro_name(self.project, self.file, *path).is_some() =>
-            {
-                let shown = tree.shown_in_macro(args).into_iter();
-                shown.map(|(number, how)| (args[number], how)).collect()
-            }
-            (Kind::MethodCall { method, .. }, Some(receiver))
-                if tree.text(*method) == "to_string" && args.is_empty() =>
-            {
+        let is_known = || macro_name(self.project, self.file, tree.name_node(node)).is_some();
+        let shown: Vec<(NodeId, &str)> = match call.receiver {
+            Some(receiver) if call.name == "to_string" && call.args.is_empty() => {
                 vec![(receiver, "Display")]
+            }
+            None if call.is_macro() && is_known() => {
+                let shown = tree.shown_in_macro(call.args).into_iter();
+                shown
+                    .map(|(number, how)| (call.args[number], how))
+                    .collect()
             }
             _ => Vec::new(),
         };
@@ -873,12 +852,8 @@ impl Wanted<'_> {
         let places = self.project.defined(ty).iter();
         for &ty in places.chain(self.project.cases(ty)) {
             let tree = &self.project.file(ty.file).tree;
-            let (Kind::TypeDef { parts: all, .. } | Kind::Variant { parts: all, .. }) =
-                tree.kind(ty.node)
-            else {
-                continue;
-            };
-            parts.extend(all.iter().enumerate().map(|(number, &node)| {
+            let all = tree.parts(ty.node).unwrap_or_default().iter();
+            parts.extend(all.enumerate().map(|(number, &node)| {
                 let name = tree
                     .kind(node)
                     .name()
@@ -912,43 +887,8 @@ impl Wanted<'_> {
             Kind::Unary { value, .. } if self.is_target(node) && self.is_alias(*value) => {
                 picked.sure.insert(self.place(node));
             }
-            // `page.html.push_str(text)`
-            Kind::MethodCall {
-                receiver, method, ..
-            } if self
-                .project
-                .effect_of(tree.text(*method))
-                .is(CallFact::Fills) =>
-            {
-                self.add_if_ours(*receiver, node, picked);
-                if self.is_alias(*receiver) {
-                    picked.sure.insert(self.place(node));
-                }
-            }
-            // `mem::replace(&mut page.html, text)`
-            Kind::Call { args, .. } if self.swaps(node) => {
-                let &[a, b] = &args[..] else {
-                    return;
-                };
-                for (field, other) in [(a, b), (b, a)] {
-                    if let Kind::Borrow { value, .. } = *tree.kind(field) {
-                        let mut found = Picked::new(String::new(), true);
-                        self.add_if_ours(value, other, &mut found);
-                        if !found.is_empty() {
-                            picked.add_value(self.project, self.place(other));
-                        }
-                    }
-                }
-            }
             Kind::New { ty, fields, .. } if self.is_owner(*ty) => {
                 for part in named(tree, fields, self.name) {
-                    picked.add_value(self.project, self.place(part));
-                }
-            }
-            // `Token(text)`
-            Kind::Call { callee, args } if self.is_owner(*callee) => {
-                let part = self.name.parse().ok().and_then(|n: usize| args.get(n));
-                if let Some(&part) = part {
                     picked.add_value(self.project, self.place(part));
                 }
             }
@@ -956,31 +896,58 @@ impl Wanted<'_> {
             Kind::Path { .. } if self.is_owner(node) && !self.is_called(node) => {
                 picked.sure.insert(self.place(node));
             }
-            _ => {}
+            _ => {
+                if let Some(call) = tree.call(node).filter(|call| !call.is_macro()) {
+                    self.written_by(node, call, picked);
+                }
+            }
+        }
+    }
+
+    /// The same for what a call writes to it.
+    fn written_by(&self, node: NodeId, call: CallCode, picked: &mut Picked) {
+        let tree = &self.file.tree;
+        if let Some(receiver) = call.receiver {
+            // `page.html.push_str(text)`
+            if self.project.effect_of(call.name).is(CallFact::Fills) {
+                self.add_if_ours(receiver, node, picked);
+                if self.is_alias(receiver) {
+                    picked.sure.insert(self.place(node));
+                }
+            }
+        } else if self.swaps(node) {
+            // `mem::replace(&mut page.html, text)`
+            let &[a, b] = call.args else {
+                return;
+            };
+            for (field, other) in [(a, b), (b, a)] {
+                if let Some((value, Through::Ref { .. })) = tree.behind(field) {
+                    let mut found = Picked::new(String::new(), true);
+                    self.add_if_ours(value, other, &mut found);
+                    if !found.is_empty() {
+                        picked.add_value(self.project, self.place(other));
+                    }
+                }
+            }
+        } else if self.is_owner(tree.name_node(node)) {
+            // `Token(text)`
+            let part = self.name.parse().ok();
+            if let Some(&part) = part.and_then(|n: usize| call.args.get(n)) {
+                picked.add_value(self.project, self.place(part));
+            }
         }
     }
 
     fn aliases(&self) -> HashSet<VariableId> {
         let tree = &self.file.tree;
         let alias = |node| {
-            let Kind::Let {
-                pattern,
-                value: Some(value),
-                ..
-            } = *tree.kind(node)
-            else {
-                return None;
-            };
-            let Kind::Borrow {
-                value: field,
-                mutable: true,
-            } = *tree.kind(value)
-            else {
+            let value = tree.creation(node)?.value()?;
+            let Some((field, Through::Ref { is_mutable: true })) = tree.behind(value) else {
                 return None;
             };
             let mut picked = Picked::new(String::new(), true);
             self.add_if_ours(field, field, &mut picked);
-            let variable = self.file.names.variable(pattern);
+            let variable = self.file.names.variable(node);
             variable.filter(|_| !picked.is_empty())
         };
         tree.nodes().filter_map(alias).collect()
@@ -1001,31 +968,29 @@ impl Wanted<'_> {
     /// Whether this is the `f` in `f(x)`.
     fn is_called(&self, node: NodeId) -> bool {
         let tree = &self.file.tree;
-        let parent = tree.node(node).parent.map(|id| tree.kind(id));
-        matches!(parent, Some(Kind::Call { callee, .. }) if *callee == node)
+        let is_it = |around| tree.call(around).is_some_and(|call| call.is_function());
+        let around = tree.node(node).parent.filter(|&around| is_it(around));
+        around.is_some_and(|around| tree.name_node(around) == node)
     }
 
     /// Adds some code if `field` is something like `user.email`. If nobody wrote down
     /// the type of the `user`, that is a guess.
     fn add_if_ours(&self, field: NodeId, code: NodeId, picked: &mut Picked) {
         let tree = &self.file.tree;
-        let Kind::Field { of, name } = tree.kind(field) else {
+        let Some((of, Through::Field(name))) = tree.behind(field) else {
             return;
         };
-        if tree.text(*name) != self.name {
+        if tree.text(name) != self.name {
             return;
         }
-        let ty = self.project.type_of(self.place(*of));
+        let ty = self.project.type_of(self.place(of));
         let is_owner = |ty: &Type| self.is_name_of_owner(&ty.name);
         // Without a field of that name, it is the one of what a `Deref` leads to.
         let is_deref = |ty: &Type| {
             let places = self.project.defined(&ty.name).iter();
             let mut types = places.filter_map(|at| {
                 let tree = &self.project.file(at.file).tree;
-                match tree.kind(at.node) {
-                    Kind::TypeDef { parts, .. } => Some((tree, parts)),
-                    _ => None,
-                }
+                Some((tree, tree.parts(at.node)?))
             });
             types.any(|(tree, parts)| named_parts(tree, parts, self.name).next().is_none())
         };
@@ -1132,8 +1097,7 @@ fn named_parts<'a>(
 /// `log(&user)`. For `user.clone()` it stays the same value.
 fn leaves(project: &Project, call: Place) -> bool {
     let tree = &project.file(call.file).tree;
-    let name = tree.kind(tree.name_node(call.node)).name();
-    let name = name.map_or("", |name| tree.text(name));
+    let name = tree.last_name(call.node).unwrap_or_default();
     // `Admin(user)` still has the user. But `user.to_string()` is code that we do not have,
     // also if the type is yours.
     let names = project.full_names(call);

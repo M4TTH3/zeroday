@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use zeroday_ast::{Concept, Inner, Kind, NodeId, Place, Project, Targets, Tree};
+use zeroday_ast::{CallCode, Concept, Inner, Kind, NodeId, Place, Project, Targets, Through, Tree};
 
 use crate::build::{Given, Setting, given_back};
 use crate::constants::{FixedInputs, InputFinder};
@@ -233,13 +233,16 @@ fn functions_with_a_source(project: &Project, matcher: &Matcher) -> HashSet<Plac
     let files: Vec<_> = project.files().collect();
     let found = files.par_iter().flat_map_iter(|&(id, file)| {
         let place = move |node| Place { file: id, node };
-        let is_source = move |node: &NodeId| match file.tree.kind(*node) {
-            Kind::Param { .. } => matcher.is_source(project, place(*node)),
-            Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Path { .. } => {
-                matcher.may_be_source(project, place(*node))
-                    || matcher.given_by_type(project, place(*node)).is_some()
+        let is_source = move |&node: &NodeId| {
+            let call = file.tree.call(node).filter(|call| !call.is_macro());
+            if file.tree.input(node).is_some() {
+                matcher.is_source(project, place(node))
+            } else if call.is_some() || file.tree.is_name(node) {
+                matcher.may_be_source(project, place(node))
+                    || matcher.given_by_type(project, place(node)).is_some()
+            } else {
+                matcher.is_picked_source(place(node))
             }
-            _ => matcher.is_picked_source(place(*node)),
         };
         let functions = file.tree.nodes().filter(is_source);
         let functions = functions.filter_map(move |node| function_around(&file.tree, node));
@@ -296,14 +299,11 @@ enum Unnamed {
 impl Unnamed {
     fn of(project: &Project, code: Place) -> Option<Self> {
         let tree = &project.file(code.file).tree;
-        match tree.kind(code.node) {
-            Kind::OrReturn { .. } => Some(Unnamed::ForError),
-            Kind::MethodCall { method, .. } => {
-                let is_one = library::turns_into_another(tree.text(*method));
-                is_one.then_some(Unnamed::Conversion)
-            }
-            _ => None,
+        if let Some((_, Through::OrLeave)) = tree.behind(code.node) {
+            return Some(Unnamed::ForError);
         }
+        let call = tree.call(code.node).filter(CallCode::is_method)?;
+        library::turns_into_another(call.name).then_some(Unnamed::Conversion)
     }
 
     /// Whether the rule wants to know what happens there.
@@ -420,10 +420,7 @@ fn exists(project: &Project, name: &str) -> bool {
         let types = project.named(owner).into_iter();
         let mut types = types.filter_map(|at| {
             let tree = &project.file(at.file).tree;
-            match tree.kind(at.node) {
-                Kind::TypeDef { parts, .. } => Some((tree, parts)),
-                _ => None,
-            }
+            Some((tree, tree.parts(at.node)?))
         });
         Some(types.any(|(tree, parts)| {
             let mut names = parts.iter().filter_map(|&part| tree.kind(part).name());
@@ -592,8 +589,7 @@ impl<'a> Work<'a> {
                 let targets = targets_of(project, matcher, place).map(|call| {
                     if call.is_cut {
                         let tree = &project.file(place.file).tree;
-                        let name = tree.kind(tree.name_node(call.node)).name();
-                        common_names.extend(name.map(|name| tree.text(name).to_owned()));
+                        common_names.extend(tree.last_name(call.node).map(str::to_owned));
                     }
                     let at = Place {
                         node: call.node,
@@ -659,10 +655,10 @@ impl<'a> Work<'a> {
         for Job { place, targets, .. } in &self.functions {
             let tree = &self.project.file(place.file).tree;
             for (&node, to) in targets {
-                let Kind::MethodCall { method, .. } = *tree.kind(node) else {
+                let Some(CallCode { name, .. }) = tree.call(node).filter(CallCode::is_method)
+                else {
                     continue;
                 };
-                let name = tree.text(method);
                 let Some(settings) = settings.get(name) else {
                     continue;
                 };
@@ -720,17 +716,10 @@ impl<'a> Work<'a> {
                 let place = self.functions[number].place;
                 let tree = &self.project.file(place.file).tree;
                 // One that gives a new value has nothing of its inputs, so that would only take time.
-                let can_give = matches!(
-                    tree.kind(place.node),
-                    Kind::Function {
-                        result: Some(_),
-                        body: Some(_),
-                        ..
-                    }
-                ) && !self
-                    .matcher
-                    .shared_types
-                    .gives_a_new_one(self.project, place);
+                let shared_types = &self.matcher.shared_types;
+                let can_give = tree.result(place.node).is_some()
+                    && tree.body(place.node).is_some()
+                    && !shared_types.gives_a_new_one(self.project, place);
                 let given = || self.with_setting(number, given_back);
                 Some((place, can_give.then(given)??))
             });

@@ -5,7 +5,8 @@ use std::cell::Cell;
 use std::ops::Not;
 
 use zeroday_ast::{
-    CallFact, File, Kind, Literal, NodeId, Place, Project, Tree, VariableId, macro_name,
+    CallCode, CallFact, File, Kind, Literal, NodeId, Place, Project, Through, Tree, VariableId,
+    macro_name,
 };
 
 use crate::foreign;
@@ -70,29 +71,16 @@ impl Letters<'_> {
     /// What a method does with the characters of a text, or with a single one.
     pub fn filter(&self, call: Place) -> Option<Filter> {
         let tree = &self.project.file(call.file).tree;
-        let Kind::MethodCall {
-            receiver,
-            method,
-            args,
-            ..
-        } = tree.kind(call.node)
-        else {
-            return None;
-        };
-        let method = tree.text(*method);
-        let node = *receiver;
-        if self.says_so(method, Place { node, ..call }) {
+        let code = tree.call(call.node)?;
+        let node = code.receiver?;
+        let receiver = Place { node, ..call };
+        if self.says_so(code.name, receiver) {
             return Some(Filter::Answer(true));
         }
-        let (&test, others) = args.split_first()?;
-        let test = || self.tested(Place { node: test, ..call }, has_numbers(tree, *receiver));
-        let is_whole = || {
-            self.is_whole(Place {
-                node: *receiver,
-                ..call
-            })
-        };
-        match (method, others) {
+        let (&test, others) = code.args.split_first()?;
+        let test = || self.tested(Place { node: test, ..call }, has_numbers(tree, node));
+        let is_whole = || self.is_whole(receiver);
+        match (code.name, others) {
             ("all", []) => (is_whole() && test().if_yes).then_some(Filter::Answer(true)),
             ("any" | "contains" | "find" | "position", []) => {
                 (is_whole() && test().if_no).then_some(Filter::Answer(false))
@@ -140,8 +128,10 @@ impl Letters<'_> {
                 Kind::Binding {
                     inner: Some(inner), ..
                 } => todo.push(*inner),
-                Kind::Borrow { value, .. } => todo.push(*value),
-                _ => return false,
+                _ => match tree.behind(code) {
+                    Some((value, Through::Ref { .. })) => todo.push(value),
+                    _ => return false,
+                },
             }
         }
         false
@@ -184,15 +174,9 @@ impl Letters<'_> {
         if names.iter().any(|name| self.project.is_own(name)) {
             return self.own(names, left).unwrap_or_default();
         }
-        let name = file.tree.kind(function).name();
-        match name.is_some_and(|name| {
-            self.project
-                .effect_of(file.tree.text(name))
-                .is(CallFact::IsKindOfLetter)
-        }) {
-            true => Harmless::if_yes(true),
-            false => Harmless::default(),
-        }
+        let name = file.tree.last_name(function);
+        let effect = name.map(|name| self.project.effect_of(name));
+        Harmless::if_yes(effect.is_some_and(|effect| effect.is(CallFact::IsKindOfLetter)))
     }
 
     /// The same for one of the project's own functions.
@@ -237,9 +221,9 @@ impl Letters<'_> {
         let tree = &file.tree;
         let says = |node| self.says(Place { node, ..test }, letter, left);
         let is_it = |node| {
-            let behind = std::iter::successors(Some(node), |&node| match tree.kind(node) {
-                Kind::Borrow { value, .. } | Kind::Cast { value, .. } => Some(*value),
-                Kind::Unary { op, value } if tree.text(*op) == "*" => Some(*value),
+            let behind = std::iter::successors(Some(node), |&node| match tree.behind(node)? {
+                (value, Through::Ref { .. } | Through::Cast) => Some(value),
+                (value, Through::Sign(sign)) if tree.text(sign) == "*" => Some(value),
                 _ => None,
             });
             behind.last().and_then(|node| file.names.variable(node)) == Some(letter)
@@ -261,40 +245,44 @@ impl Letters<'_> {
                 }
                 _ => Harmless::default(),
             },
-            Kind::MethodCall {
-                receiver,
-                method,
-                args,
-                ..
-            } => match (tree.text(*method), &args[..]) {
-                ("contains", &[arg]) => {
-                    Harmless::if_yes(is_it(arg) && self.are_harmless(tree, *receiver))
-                }
-                (method, _) => {
-                    let node = *receiver;
-                    Harmless::if_yes(is_it(node) && self.says_so(method, Place { node, ..test }))
-                }
+            _ => match tree.call(test.node) {
+                Some(call) => self.call_says(test, call, is_it, left),
+                None => Harmless::default(),
             },
-            Kind::Call { callee, args } => match args[..] {
-                [arg] if is_it(arg) => self.called(file, *callee, left),
-                _ => Harmless::default(),
-            },
+        }
+    }
+
+    /// The same for a call. `is_it` finds the character.
+    fn call_says(
+        &self,
+        test: Place,
+        call: CallCode,
+        is_it: impl Fn(NodeId) -> bool,
+        left: &Cell<usize>,
+    ) -> Harmless {
+        let file = self.project.file(test.file);
+        let tree = &file.tree;
+        match (call.receiver, call.args) {
+            (Some(list), &[arg]) if call.name == "contains" => {
+                Harmless::if_yes(is_it(arg) && self.are_harmless(tree, list))
+            }
+            (Some(node), _) => {
+                Harmless::if_yes(is_it(node) && self.says_so(call.name, Place { node, ..test }))
+            }
+            (None, &[arg]) if call.is_function() && is_it(arg) => {
+                self.called(file, tree.name_node(test.node), left)
+            }
             // `matches!(c, 'a'..='z')`
-            Kind::Macro { path, args } => {
-                let name = macro_name(self.project, file, *path);
-                match args[..] {
-                    [only] if name == Some("matches") => match tree.kind(only) {
-                        Kind::Match { on, arms } => {
-                            let fits = |&arm: &NodeId| match tree.kind(arm) {
-                                Kind::Arm { pattern, .. } => self.are_harmless(tree, *pattern),
-                                _ => false,
-                            };
-                            Harmless::if_yes(is_it(*on) && arms.iter().all(fits))
-                        }
-                        _ => Harmless::default(),
-                    },
-                    _ => Harmless::default(),
-                }
+            (None, &[only]) if call.is_macro() => {
+                let name = macro_name(self.project, file, tree.name_node(test.node));
+                let Kind::Match { on, arms } = tree.kind(only) else {
+                    return Harmless::default();
+                };
+                let fits = |&arm: &NodeId| match tree.kind(arm) {
+                    Kind::Arm { pattern, .. } => self.are_harmless(tree, *pattern),
+                    _ => false,
+                };
+                Harmless::if_yes(name == Some("matches") && is_it(*on) && arms.iter().all(fits))
             }
             _ => Harmless::default(),
         }
@@ -304,15 +292,20 @@ impl Letters<'_> {
     /// `name.chars().skip(1)` the first one can be anything.
     fn is_whole(&self, code: Place) -> bool {
         let tree = &self.project.file(code.file).tree;
-        let mut around = std::iter::successors(Some(code.node), |&code| match tree.kind(code) {
-            Kind::MethodCall { receiver, .. } => Some(*receiver),
-            Kind::Borrow { value, .. } => Some(*value),
-            _ => None,
-        });
-        around.all(|node| match tree.kind(node) {
-            Kind::MethodCall { .. } => gives_all_letters(self.project, Place { node, ..code }),
-            _ => true,
-        })
+        let mut node = code.node;
+        loop {
+            node = match (
+                tree.behind(node),
+                tree.call(node).and_then(|it| it.receiver),
+            ) {
+                (Some((value, Through::Ref { .. })), _) => value,
+                (_, Some(_)) if !gives_all_letters(self.project, Place { node, ..code }) => {
+                    return false;
+                }
+                (_, Some(receiver)) => receiver,
+                _ => return true,
+            };
+        }
     }
 }
 
@@ -340,14 +333,13 @@ fn letter_in(file: &File, input: NodeId, has_numbers: bool) -> Option<VariableId
 /// Whether a method gets each character with its number, as after `name.char_indices()`.
 fn has_numbers(tree: &Tree, code: NodeId) -> bool {
     let mut code = code;
-    while let Kind::MethodCall {
-        receiver, method, ..
-    } = tree.kind(code)
+    while let Some(call) = tree.call(code)
+        && let Some(receiver) = call.receiver
     {
-        match tree.text(*method) {
+        match call.name {
             "char_indices" | "enumerate" => return true,
             "by_ref" | "filter" | "inspect" | "peekable" | "rev" | "skip" | "skip_while"
-            | "step_by" | "take" | "take_while" => code = *receiver,
+            | "step_by" | "take" | "take_while" => code = receiver,
             _ => return false,
         }
     }
@@ -358,12 +350,11 @@ fn has_numbers(tree: &Tree, code: NodeId) -> bool {
 /// `as_str` can give something else.
 pub fn gives_all_letters(project: &Project, call: Place) -> bool {
     let tree = &project.file(call.file).tree;
-    let Kind::MethodCall { method, .. } = tree.kind(call.node) else {
+    let Some(code) = tree.call(call.node).filter(CallCode::is_method) else {
         return false;
     };
-    let method = tree.text(*method);
     let calls = project.calls();
-    project.effect_of(method).is(CallFact::Letters)
+    project.effect_of(code.name).is(CallFact::Letters)
         && !foreign::can_be_added(project, call)
         && calls.named_targets(project, call).is_empty()
 }
