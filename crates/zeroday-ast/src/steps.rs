@@ -301,7 +301,8 @@ pub enum Const {
     Number,
     /// A single letter.
     Letter,
-    /// Something with this name that is no variable, such as a constant or a function.
+    /// Something with this name that is no variable, such as a constant, a function or the `$x` in a
+    /// rule of a macro.
     Name(NodeId),
     /// The value that says that there is none, such as `None`.
     Missing,

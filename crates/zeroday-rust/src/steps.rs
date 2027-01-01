@@ -622,6 +622,8 @@ impl<'a> Cutter<'a> {
             return Some(self.call(node, Callee::BuiltIn(BuiltIn::Yield), args));
         }
         match *children {
+            // Only whoever uses a macro knows what its `$x` is.
+            _ if name == "metavariable" => Some(self.constant(node, Const::Name(node))),
             _ if name == "range" => {
                 let all = self.all(children);
                 // In `..b`, the only one is the end.

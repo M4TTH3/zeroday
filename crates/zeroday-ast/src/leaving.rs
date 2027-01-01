@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::rule_for::{Fits, Given, is_close, is_open};
-use crate::steps::{EndKind, MacroRule, Mark, StepKind};
+use crate::steps::{Body, Const, EndKind, MacroRule, Mark, Part, StepKind};
 use crate::{ExitKind, FileId, Kind, NodeId, Place, Project, Span, Tree, Why};
 
 /// How a macro can leave the code around it.
@@ -12,6 +12,8 @@ use crate::{ExitKind, FileId, Kind, NodeId, Place, Project, Span, Tree, Why};
 pub struct Leaving {
     /// How the function can end in it, each kind once.
     pub exits: Vec<ExitKind>,
+    /// Those of them that give back something of its inputs, as `return $x` does.
+    pub gives: Vec<ExitKind>,
     /// Whether the code after it can run.
     pub goes_on: bool,
     /// Whether it has a `break` for a loop around it.
@@ -23,6 +25,7 @@ pub struct Leaving {
 /// A macro that never does it, or that we know nothing about.
 const NOT: Leaving = Leaving {
     exits: Vec::new(),
+    gives: Vec::new(),
     goes_on: true,
     has_break: false,
     has_continue: false,
@@ -44,13 +47,20 @@ impl Leaving {
             goes_on: false,
             ..NOT
         };
+        let from_inputs = from_inputs(&project.file(of.file).tree, &body);
         for (block, is_reached) in body.blocks.iter().zip(body.reached()) {
             let marks = block.steps.iter().filter_map(|step| match step.kind {
                 StepKind::Mark(Mark::Last(how)) => Some(how),
                 _ => None,
             });
             leaving.exits.extend(marks);
-            let EndKind::Leave { how: Some(how), .. } = block.end.kind else {
+            let EndKind::Leave { how, value } = block.end.kind else {
+                continue;
+            };
+            if value.is_some_and(|value| from_inputs[value.index()]) {
+                leaving.gives.push(how.unwrap_or(ExitKind::Return));
+            }
+            let Some(how) = how else {
                 continue;
             };
             match how {
@@ -60,16 +70,22 @@ impl Leaving {
                 how => leaving.exits.push(how),
             }
         }
-        leaving.exits.sort_unstable();
-        leaving.exits.dedup();
+        leaving.sort();
         leaving
+    }
+
+    fn sort(&mut self) {
+        for kinds in [&mut self.exits, &mut self.gives] {
+            kinds.sort_unstable();
+            kinds.dedup();
+        }
     }
 
     /// If it can be this macro or another one.
     fn or(mut self, other: &Leaving) -> Self {
         self.exits.extend(&other.exits);
-        self.exits.sort_unstable();
-        self.exits.dedup();
+        self.gives.extend(&other.gives);
+        self.sort();
         self.goes_on |= other.goes_on;
         self.has_break |= other.has_break;
         self.has_continue |= other.has_continue;
@@ -87,6 +103,41 @@ impl Leaving {
             self.exits.sort_unstable();
         }
     }
+}
+
+/// Which variables in a rule of a macro have something of its inputs, such as `$x`.
+fn from_inputs(tree: &Tree, rule: &Body) -> Vec<bool> {
+    /// A loop can hand one on to an earlier step.
+    const MAX_ROUNDS: usize = 3;
+
+    let is_input = |name: &str| {
+        let name = name.strip_prefix('$').map(|name| name.split("::").next());
+        name.is_some_and(|name| name != Some("crate"))
+    };
+    let mut has = vec![false; rule.names.len()];
+    for _ in 0..MAX_ROUNDS {
+        for step in rule.blocks.iter().flat_map(|block| &block.steps) {
+            let mut is_one = false;
+            step.kind.each_read(&mut |var| is_one |= has[var.index()]);
+            let to = match &step.kind {
+                StepKind::Const {
+                    value: Const::Name(name),
+                    ..
+                } => {
+                    is_one = is_input(tree.text(tree.node(*name).span));
+                    step.kind.sets()
+                }
+                // An error that an input has is not what somebody wrote there.
+                StepKind::Copy { from, .. } if from.parts.contains(&Part::Error) => None,
+                StepKind::Replace { at, .. } | StepKind::Add { at, .. } => Some(at.var),
+                kind => kind.sets(),
+            };
+            if let Some(to) = to {
+                has[to.index()] |= is_one;
+            }
+        }
+    }
+    has
 }
 
 /// A rule of a `macro_rules`, as in `($x:expr) => { return $x }`.

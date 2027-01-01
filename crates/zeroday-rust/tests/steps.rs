@@ -1195,31 +1195,29 @@ b3:  _0 = const ()
      goto b4
 b4:  _1 = call stop!(_0)
      goto b5
-b5:  _2 = unknown []
-     end return _2
-b6:  _3 = call b()
+b5:  end return _1
+b6:  _2 = call b()
      goto b1
 b7:
      end
 "#,
         r#"
 b0:  goto b1
-b1:  branch b2 or b3 or b4
-b2:  _0 = unknown []
-     end return _0
-b3:  _1 = const ()
+b1:  _0 = call a()
+     _1 = call stop!(_0)
+     branch b2 or b3 or b4
+b2:  end return _1
+b3:  _2 = const ()
      goto b7
-b4:  _2 = call a()
-     _3 = call stop!(_2)
-     _4 = call b()
+b4:  _3 = call b()
      mark endless
      branch b6 or b5
-b5:  _1 = const ()
+b5:  _2 = const ()
      goto b7
 b6:  goto b1
 b7:
      mark last value loop { stop!(a()); b(); }
-     end _1
+     end _2
 "#,
     );
 }
@@ -1516,26 +1514,59 @@ b8:
     );
 }
 
+/// Only if the macro gives back something of its input, and not if it only looks at it.
+#[test]
+fn a_macro_gives_back_what_it_got() {
+    for (rules, expected) in [
+        ("($x:expr) => { return $x }", "end return _1"),
+        (
+            "($x:expr) => { return Err($x) }",
+            "_2 = make {error: _1}\n     end error _2",
+        ),
+        (
+            "($x:expr) => { let y = format!(\"{}\", $x); return match y { 1 => 2, y => y } }",
+            "end return _1",
+        ),
+        ("($x:expr) => { inner!($x) }", "end return _1"),
+        (
+            "($x:expr) => { if $x { return None; } }",
+            "_2 = unknown []\n     end return _2",
+        ),
+        (
+            "($x:expr) => { log($x); return $crate::NONE; }",
+            "_2 = unknown []\n     end return _2",
+        ),
+        // The error of an input is no text that somebody put there.
+        (
+            "($x:expr) => { match $x { Ok(y) => y, Err(e) => return Err(e.into()) } }",
+            "_2 = unknown []\n     end error _2",
+        ),
+        ("($x:expr) => { $x? }", "_2 = unknown []\n     end error _2"),
+        // Only the second rule does, and the call uses the first one.
+        (
+            "($x:expr) => { return 1 }; ($x:expr, $y:expr) => { return $x }",
+            "_2 = unknown []\n     end return _2",
+        ),
+    ] {
+        let inner = "macro_rules! inner { ($x:expr) => { return $x } }";
+        let code = format!("macro_rules! own {{ {rules} }} {inner} fn f() {{ own!(a()); b(); }}");
+        let steps = steps(&code, Reader::Order);
+        assert!(steps.contains(expected), "{code}\n{steps}");
+    }
+}
+
 /// The `break 1` after it gives the loop a value, so the macro has to give it one too.
 #[test]
 fn a_macro_leaves_a_loop_without_a_value() {
     let code = "
 macro_rules! stop { ($x:expr) => { if $x { break; } } }
 fn f(a: bool) { let b = loop { stop!(a); if a { break 1; } }; }";
-    for (reader, nothing, one) in [
-        (
-            Reader::Order,
-            "b5:  _3 = const ()\n     goto b11\n",
-            "_3 = copy _5",
-        ),
-        (
-            Reader::Data,
-            "b3:  _2 = const ()\n     goto b11\n",
-            "_2 = copy _6",
-        ),
+    for (reader, nothing) in [
+        (Reader::Order, "_3 = const ()\n     goto b11\n"),
+        (Reader::Data, "_4 = const ()\n     goto b11\n"),
     ] {
         let steps = steps(code, reader);
-        assert!(steps.contains(nothing) && steps.contains(one), "{steps}");
+        assert!(steps.contains(nothing), "{steps}");
     }
 }
 

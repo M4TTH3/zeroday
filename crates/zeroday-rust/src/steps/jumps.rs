@@ -243,7 +243,7 @@ impl<'a> Cutter<'a> {
     /// which is the error for `bail!(text)`.
     pub(super) fn stop_after(&mut self, node: NodeId, given: Var) {
         let call = self.at(node);
-        // For somebody who sees any exit, `macro_call` did it already.
+        // Somebody who sees any exit gets them from `leave_any`.
         let reads_macros = !self.sees(Difference::AnyExit);
         let same = reads_macros
             .then(|| self.project.same_macro(call))
@@ -258,21 +258,31 @@ impl<'a> Cutter<'a> {
             Some((_, false)) => {}
             None if reads_macros => {
                 if let Some(leaving) = self.macros.at(self.project, call) {
-                    self.leave_macro(node, &leaving);
+                    self.leave_macro(node, &leaving, given);
                 }
             }
             None => {}
         }
     }
 
-    /// For [`Difference::AnyExit`]. The code goes on, or leaves any loop or the function.
-    pub(super) fn leave_any(&mut self, node: NodeId) {
-        let (end, after) = (self.out.block(), self.out.block());
+    /// For [`Difference::AnyExit`]. The code goes on, or leaves any loop or the function. `given` is
+    /// the value of the macro.
+    pub(super) fn leave_any(&mut self, node: NodeId, given: Var) {
+        let leaving = self.macros.at(self.project, self.at(node));
+        let gives = leaving.map(|leaving| leaving.gives).unwrap_or_default();
+        let exits = match gives[..] {
+            [] => vec![(ExitKind::Return, None)],
+            _ => gives.into_iter().map(|how| (how, Some(given))).collect(),
+        };
+        let ends: Vec<BlockId> = exits.iter().map(|_| self.out.block()).collect();
         let broken: Vec<BlockId> = self.frames.iter().map(|_| self.out.block()).collect();
-        let ways = std::iter::once(end).chain(broken.iter().copied());
-        self.out.any_of(node, ways.chain([after]).collect());
-        self.out.start(end);
-        self.leave_with_something(node, ExitKind::Return);
+        let after = self.out.block();
+        let ways = ends.iter().chain(&broken).chain([&after]);
+        self.out.any_of(node, ways.copied().collect());
+        for ((how, given), block) in exits.into_iter().zip(ends) {
+            self.out.start(block);
+            self.leave_in_macro(node, how, given);
+        }
         for (number, block) in broken.into_iter().enumerate() {
             self.out.start(block);
             self.leave_without_value(node, number);
@@ -297,19 +307,25 @@ impl<'a> Cutter<'a> {
         self.out.goto(node, leave);
     }
 
-    /// Leaves in the middle of a macro. Nobody knows what it gives back.
-    fn leave_with_something(&mut self, node: NodeId, how: ExitKind) {
-        let has_value = !matches!(how, ExitKind::Panic);
-        let value = has_value.then(|| {
-            let uses = Box::default();
-            self.made(node, |to| StepKind::Unknown { to, uses })
-        });
+    /// Leaves the function in the middle of a macro. `given` has the inputs of the macro, if it gives
+    /// back some of that. We do not know anything else about the value.
+    fn leave_in_macro(&mut self, node: NodeId, how: ExitKind, given: Option<Var>) {
+        let value = match (how, given) {
+            (ExitKind::Panic, _) => None,
+            (ExitKind::Error, Some(given)) => Some(self.failed_with(node, given)),
+            (_, Some(given)) => Some(given),
+            (_, None) => {
+                let uses = Box::default();
+                Some(self.made(node, |to| StepKind::Unknown { to, uses }))
+            }
+        };
         let how = Some(how);
         self.out.end(node, EndKind::Leave { how, value });
     }
 
-    /// One of the project's own macros can leave the function, or the loop around it.
-    fn leave_macro(&mut self, node: NodeId, leaving: &Leaving) {
+    /// One of the project's own macros can leave the function, or the loop around it. `given` is the
+    /// value of the macro.
+    fn leave_macro(&mut self, node: NodeId, leaving: &Leaving, given: Var) {
         let frame = self.frames.iter().rposition(|frame| frame.again.is_some());
         let mut ways = Vec::new();
         let exits = leaving.exits.iter().map(|_| self.out.block());
@@ -327,7 +343,8 @@ impl<'a> Cutter<'a> {
         }
         for (&how, block) in leaving.exits.iter().zip(blocks) {
             self.out.start(block);
-            self.leave_with_something(node, how);
+            let given = leaving.gives.contains(&how).then_some(given);
+            self.leave_in_macro(node, how, given);
         }
         if let (Some(block), Some(frame)) = (broken, frame) {
             self.out.start(block);

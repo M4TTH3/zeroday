@@ -545,3 +545,9 @@ fn a_query_in_the_text_of_a_check() {
 fn a_write_through_a_pattern() {
     check("a_write_through_a_pattern");
 }
+
+#[test]
+#[ignore = "needs the new graph builder"]
+fn what_an_own_macro_gives_back() {
+    check("what_an_own_macro_gives_back");
+}

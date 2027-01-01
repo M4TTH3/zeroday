@@ -24,9 +24,7 @@ impl Cutter<'_> {
         let place = same.unwrap_or(call);
         let file = self.project.file(place.file);
         let name = macro_name(self.project, file, file.tree.name_node(place.node));
-        if name.is_none() && self.sees(Difference::AnyExit) {
-            self.leave_any(node);
-        }
+        let can_leave = name.is_none() && self.sees(Difference::AnyExit);
         let name = name.unwrap_or_default();
         if matches!(name, "select" | "select_biased") {
             return match self.sees(Difference::OneRound) {
@@ -73,6 +71,9 @@ impl Cutter<'_> {
             self.leave_if_not_ready(node);
         }
         let given = self.call(node, Callee::Macro(path), args);
+        if can_leave {
+            self.leave_any(node, given);
+        }
         self.stop_after(node, given);
         Some(given)
     }
