@@ -1,0 +1,39 @@
+//! What following data through functions finds, each part in a file of its own.
+//! One program for all of them, because each test program has most of zeroday in it.
+
+mod apart;
+mod checks;
+mod classes;
+mod comparisons;
+mod constants;
+mod dangerous_calls;
+mod databases;
+mod endpoints;
+mod error_texts;
+mod errors;
+mod fields;
+mod fixed;
+mod found;
+mod getters;
+mod handlers;
+mod hiding;
+mod libraries;
+mod mistakes;
+mod numbers;
+mod one_value;
+mod only_what_it_says;
+mod own_methods;
+mod packages;
+mod passed_on;
+mod rewrites;
+mod routers;
+mod sharing;
+mod steps_by_hand;
+mod support;
+mod sure_names;
+mod taint;
+mod test_code;
+mod through_fields;
+mod unnamed;
+mod ways;
+mod yours;

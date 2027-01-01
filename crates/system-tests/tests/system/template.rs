@@ -1,6 +1,6 @@
 //! The folder that clients copy into their repo.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::support::{SystemTest, copy_folder};
@@ -38,6 +38,7 @@ fn template_works_in_a_repo_with_its_own_settings() {
             .args(["--manifest-path", "zeroday/Cargo.toml"])
             // Kept between runs, or every test run would build it all again.
             .env("CARGO_TARGET_DIR", zeroday.join("target/template"))
+            .env("CARGO_PROFILE_DEV_DEBUG", "none")
             .current_dir(test.repo());
         cargo
     };
@@ -77,5 +78,30 @@ fn the_docs_use_the_newest_release() {
             tags.iter().all(|tag| *tag == TAG),
             "{path:?} has {tags:?}, not {TAG}"
         );
+    }
+}
+
+/// Rust says nothing about a file next to `main.rs` that no `mod` names, and its tests would
+/// never run.
+#[test]
+fn every_test_file_is_part_of_a_program() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let inside = |folder: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(folder).into_iter().flatten();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    };
+    let folders = inside(&crates).into_iter();
+    let programs = folders.flat_map(|folder| inside(&folder.join("tests")));
+    let programs: Vec<PathBuf> = programs
+        .filter(|folder| folder.join("main.rs").exists())
+        .collect();
+    assert!(programs.len() > 3, "only {programs:?}");
+    for program in programs {
+        let main = std::fs::read_to_string(program.join("main.rs")).unwrap();
+        for file in inside(&program) {
+            let name = file.file_stem().unwrap().to_str().unwrap();
+            let is_named = main.lines().any(|line| line == format!("mod {name};"));
+            assert!(is_named || name == "main", "{file:?} is not in main.rs");
+        }
     }
 }
