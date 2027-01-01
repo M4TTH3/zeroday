@@ -17,7 +17,7 @@ use crate::picked;
 use crate::shared::SharedTypes;
 use crate::site::{is_of_package, may_be};
 use crate::taint::{Function, NameFit};
-use crate::yours::{Described, last_names, names_here};
+use crate::yours::{YourCall, last_names, names_here};
 
 /// Something in a library file of the user that does not fit to the project.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,8 +79,8 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
     let entries = files
         .iter()
         .flat_map(|file| file.described().iter().map(|call| (file.name, call)));
-    let entries: Vec<Entry> = entries
-        .map(|(file, call)| Entry::of(project, file, call))
+    let entries: Vec<Checked> = entries
+        .map(|(file, call)| Checked::of(project, file, call))
         .collect();
     let types = files
         .iter()
@@ -139,7 +139,7 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
 }
 
 /// Which entries a call with a last name can be.
-fn by_name(project: &Project, entries: &[Entry]) -> HashMap<String, Vec<usize>> {
+fn by_name(project: &Project, entries: &[Checked]) -> HashMap<String, Vec<usize>> {
     let mut all: HashMap<String, Vec<usize>> = HashMap::new();
     for (number, entry) in entries.iter().enumerate() {
         for name in last_names(project, entry.described.name) {
@@ -149,9 +149,10 @@ fn by_name(project: &Project, entries: &[Entry]) -> HashMap<String, Vec<usize>> 
     all
 }
 
-struct Entry {
+/// One entry, and what it takes to look for its calls.
+struct Checked {
     file: &'static str,
-    described: Described,
+    described: YourCall,
     is_method: bool,
     /// Every call that can be this one, also by the end of its name.
     possible: Function,
@@ -222,13 +223,13 @@ enum Fit {
     No,
 }
 
-impl Entry {
+impl Checked {
     fn of(project: &Project, file: &'static str, call: &zeroday_ast::Described) -> Self {
         let package = call.name.split("::").next();
         let package = package.filter(|&name| name != "crate" && project.can_use(name));
-        Entry {
+        Checked {
             file,
-            described: Described::of(project, call),
+            described: YourCall::of(project, call),
             is_method: call.is_method,
             possible: picked::possible(project, call.name),
             package: package.filter(|_| !project.is_own(call.name)),
@@ -287,7 +288,7 @@ fn arguments(effect: &Effect) -> BTreeSet<usize> {
 struct Look<'a> {
     project: &'a Project,
     fields: Fields,
-    entries: &'a [Entry],
+    entries: &'a [Checked],
     /// Which of them can have each last name.
     by_name: HashMap<String, Vec<usize>>,
     /// All types that the user names.
@@ -365,7 +366,7 @@ impl Look<'_> {
     }
 
     /// How well a call fits, without following the value that it is called on.
-    fn fit(&self, file: &File, call: Place, entry: &Entry) -> Fit {
+    fn fit(&self, file: &File, call: Place, entry: &Checked) -> Fit {
         if entry.described.is_named(self.project, call) {
             return Fit::Sure;
         }

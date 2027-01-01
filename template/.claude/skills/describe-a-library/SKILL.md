@@ -41,7 +41,7 @@ Arguments count from 0, and the value before a dot counts too. In `billing::quot
 | Something else that your rules look for | `does(SPEND_MONEY, 1)` with a `Concept` of your own, and `calls_that(SPEND_MONEY)` as the sink in the rule |
 | Gives back only some of its arguments | `passes_on(0)`, and `.and(passes_on(2))` for more |
 | Gives back nothing of them, such as a number of rows | `passes_nothing_on()` |
-| Gives back a text that is safe for one use | `safe_for(RUN_SQL)`, `safe_for(SEND_REQUEST)`, `safe_for(RUN_PROGRAM)`, or `safe_in_url_query()` after the `?` of an address. A safe path needs `READ_FILE` and `WRITE_FILE` |
+| Gives back a text that is safe for one use | `safe_for(RUN_SQL)`, `safe_for(SEND_REQUEST)`, `safe_for(RUN_PROGRAM)`, or `safe_in_url_query()` after the `?` of an address. A safe path needs `READ_FILE` and `WRITE_FILE`. If it gets several arguments and only gives back the first, add `.and(passes_on(0))`, which counts for all other rules |
 | Puts argument 1 into argument 0, and changes no other one | `adds(1).to(0)` |
 | Empties argument 0, or writes something new over it | `empties(0)` |
 | Not the danger that zeroday knows | `does_not(SEND_REQUEST)`. If a rule names the call itself, it still counts there |
@@ -51,6 +51,8 @@ Arguments count from 0, and the value before a dot counts too. In `billing::quot
 Types that cannot do harm, such as an ID, go into `.harmless_types(&["billing::Id"])`.
 
 Write the full name that the `use` in this repo has, without an `as`. If the library has the type in two places, as `billing::Client` and `billing::client::Client`, and the repo uses both, write an entry for each. A call with a dot is a `.method`, all others are a `.call`, and a macro ends with `!`. Everything about one call goes into one entry, connected with `.and(..)`. For `sql.run_on(&db)` on a `String`, where the library adds the method, write the trait that the code imports, as in `billing::Run::run_on`.
+
+A library file cannot say that a call gives data of a visitor, or how a web framework finds its functions. For that, name the type in a rule, as in `.source(input_of_type("billing::Form"))`.
 
 Your own wrappers work too, as `crate::text::clean`. If several packages of a workspace have that name, write the name of the package in place of `crate`.
 

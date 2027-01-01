@@ -20,7 +20,7 @@ use crate::taint::{Argument, Called, Function, NameFit, Which};
 /// What a user described, for one rule.
 #[derive(Debug, Default)]
 pub struct Yours {
-    calls: Vec<Described>,
+    calls: Vec<YourCall>,
     /// Which of them can have each last name.
     by_name: HashMap<String, Vec<usize>>,
     /// What all sinks of the rule do. `None` if nobody knows that for one of them.
@@ -29,7 +29,7 @@ pub struct Yours {
 
 /// One call in a library file of the user.
 #[derive(Debug)]
-pub struct Described {
+pub struct YourCall {
     pub name: &'static str,
     pub effect: Effect,
     function: Function,
@@ -37,9 +37,9 @@ pub struct Described {
     has_a_rival: bool,
 }
 
-impl Described {
+impl YourCall {
     pub fn of(project: &Project, call: &zeroday_ast::Described) -> Self {
-        Described {
+        YourCall {
             name: call.name,
             effect: call.effect.clone(),
             function: picked::trusted(project, call.name),
@@ -190,14 +190,14 @@ impl Yours {
             for name in last_names(project, call.name) {
                 yours.by_name.entry(name).or_default().push(number);
             }
-            yours.calls.push(Described::of(project, call));
+            yours.calls.push(YourCall::of(project, call));
         }
         yours
     }
 
     /// What can be said about a call, if it is surely one of these. `first` is its first argument.
     pub fn about(&self, origins: &Origins, call: Place, first: Option<Value>) -> Option<Said> {
-        let is_it = |one: &Described| one.is_surely(origins, call, first);
+        let is_it = |one: &YourCall| one.is_surely(origins, call, first);
         self.about_each(origins.project(), call, is_it)
     }
 
@@ -210,7 +210,7 @@ impl Yours {
         &self,
         project: &Project,
         call: Place,
-        is_it: impl Fn(&Described) -> bool,
+        is_it: impl Fn(&YourCall) -> bool,
     ) -> Option<Said> {
         if self.calls.is_empty() {
             return None;

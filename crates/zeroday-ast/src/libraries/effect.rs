@@ -119,7 +119,8 @@ pub fn passes_nothing_on() -> Effect {
 }
 
 /// A call with a result that can do no harm where a program does this. A text that is safe for a
-/// command in a database can still be a bad address.
+/// command in a database can still be a bad address. So for other rules, all arguments are still in
+/// the result. If that is only one of them, add [`passes_on`].
 pub fn safe_for(concept: Concept) -> Effect {
     Effect {
         safe_for: vec![concept],
