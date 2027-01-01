@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
+use zeroday_ast::steps::Reader;
 use zeroday_ast::{FileId, Inner, Order, Place, Project, types_in_text};
 use zeroday_sdk::Sources;
 use zeroday_triage::{Cache, Cost, Failure, Judge, Reply, Request, Triage};
@@ -113,10 +114,14 @@ fn functions(project: &Project, wanted: Inner) -> Vec<String> {
                 .any(|node| Order::is_root(tree.kind(node)));
             let types = || wanted.of(project, place, || types_in_text(project, place));
             let types = (!is_inside).then(types);
-            let texts = [
+            let mut texts = vec![
                 ("order", wanted.of(project, place, order)),
                 ("types", types.flatten()),
             ];
+            // A code for them would say nothing that the one for the order or the data does not say.
+            if let Inner::At(..) = wanted {
+                texts.push(("steps", wanted.of(project, place, || steps(project, place))));
+            }
             let texts = texts.into_iter();
             texts.filter_map(move |(what, text)| {
                 Some(format!("{what} {}:{line} {}", one_line(&file.path), text?))
@@ -124,6 +129,21 @@ fn functions(project: &Project, wanted: Inner) -> Vec<String> {
         })
     });
     functions.collect()
+}
+
+/// The core steps of a function. Who asks for the order and who follows data mostly get the same.
+fn steps(project: &Project, place: Place) -> String {
+    let file = project.file(place.file);
+    let text = |reader| {
+        let language = file.tree.language();
+        let body = language.and_then(|language| language.body(project, place, reader));
+        body.map_or_else(String::new, |body| body.text(file))
+    };
+    let (order, data) = (text(Reader::Order), text(Reader::Data));
+    match order == data {
+        true => format!("\n{order}"),
+        false => format!("for the order\n{order}for the data\n{data}"),
+    }
 }
 
 /// Keeps every request. Its answers never end the questions early: every helper matters, the

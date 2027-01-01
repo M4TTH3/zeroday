@@ -106,4 +106,6 @@ If a code is different, look at that line with both builds:
 target/release/zeroday inner ~/.cache/zeroday-bench/same/code/bat --at src/main.rs:12
 ```
 
+This also shows a `steps`, the core steps of the function. They are not compared, as a difference in them that matters is also one in `order` or `data`.
+
 The first run with a build can take an hour for all projects, and up to 12 GB of memory. With a few small projects, it is about a minute.

@@ -67,6 +67,32 @@ fn one_line_can_be_shown_in_full() {
     assert!(text.starts_with(question), "{text}");
 }
 
+#[test]
+fn one_line_shows_the_core_steps() {
+    let code = format!("{CODE}fn ask(id: u8) {{\n    let ok = has(id)? && is_set(id);\n}}\n")
+        + "fn stop() { loop { a(); } }\n";
+    let test = repo().file("src/main.rs", &code);
+    let text = inner(&test, &["--at", "src/main.rs:8"]).stdout;
+    let (_, steps) = text.split_once("steps src/main.rs:8 \n").expect(&text);
+    for expected in [
+        "b0:  id = input 0",
+        "_2 = call has(_1)",
+        "branch _2 is ok: b",
+        "done has(id)?",
+        "ok = copy _",
+    ] {
+        assert!(steps.contains(expected), "{expected} in {text}");
+    }
+    // Here the two readers do not get the same.
+    let text = inner(&test, &["--at", "src/main.rs:11"]).stdout;
+    let (_, steps) = text
+        .split_once("steps src/main.rs:11 for the order\n")
+        .expect(&text);
+    let (order, data) = steps.split_once("for the data\n").expect(&text);
+    assert!(!order.contains("mark endless"), "{text}");
+    assert!(data.contains("mark endless"), "{text}");
+}
+
 /// Otherwise we would not notice that the model gets other code in a later round.
 #[test]
 fn questions_go_on_with_the_helpers_of_a_helper() {
