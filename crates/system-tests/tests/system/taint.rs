@@ -525,3 +525,23 @@ fn the_type_has_the_field() {
 fn both_ends_of_a_socket() {
     check("both_ends_of_a_socket");
 }
+
+#[test]
+fn text_through_an_own_macro() {
+    check("text_through_an_own_macro");
+}
+
+#[test]
+fn text_out_of_a_stream() {
+    check("text_out_of_a_stream");
+}
+
+#[test]
+fn a_query_in_the_text_of_a_check() {
+    check("a_query_in_the_text_of_a_check");
+}
+
+#[test]
+fn a_write_through_a_pattern() {
+    check("a_write_through_a_pattern");
+}

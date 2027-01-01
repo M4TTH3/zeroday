@@ -36,6 +36,49 @@ fn rules_of_a_shop() {
     test.scan().assert_expected();
 }
 
+/// The macro can leave the function in the middle of it.
+#[test]
+fn a_transaction_and_an_own_macro() {
+    let code = r#"
+macro_rules! answer {
+    ($status:expr) => {
+        return $status
+    };
+}
+macro_rules! undo {
+    ($tx:expr, $status:expr) => {{
+        $tx.rollback().await.ok();
+        return $status;
+    }};
+}
+
+async fn close(pool: PgPool, day: Day) -> Status {
+    let Ok(tx) = pool.begin().await else { // expect: transaction-needs-an-end
+        answer!(Status::Busy);
+    };
+    if day.is_empty() {
+        answer!(Status::Nothing);
+    }
+    tx.commit().await.map_or(Status::Busy, |()| Status::Done)
+}
+
+// A known false alarm. We do not look for the end inside of a macro.
+async fn open(pool: PgPool, day: Day) -> Status {
+    let Ok(tx) = pool.begin().await else { // expect: transaction-needs-an-end
+        answer!(Status::Busy);
+    };
+    if day.is_empty() {
+        undo!(tx, Status::Nothing);
+    }
+    tx.commit().await.map_or(Status::Busy, |()| Status::Done)
+}
+"#;
+    let test = SystemTest::new()
+        .rules("transaction-needs-an-end")
+        .file("src/main.rs", code);
+    test.scan().assert_expected();
+}
+
 /// The rules in `bench/rules/src/team.rs`.
 #[test]
 fn rules_of_a_team() {
