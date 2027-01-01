@@ -175,7 +175,10 @@ impl Cutter<'_> {
         let before = self.tree.source()[..start].trim_end();
         let without = before.strip_suffix("mut").map(str::trim_end);
         let is_mutable = without.is_some();
-        let is_reference = without.unwrap_or(before).ends_with("ref");
+        let before = without.unwrap_or(before);
+        // A comment in the line above can end with the same word.
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        let is_reference = before.ends_with("ref") && !line.contains("//");
         is_reference.then_some(is_mutable)
     }
 

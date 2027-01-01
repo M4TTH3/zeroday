@@ -915,6 +915,12 @@ fn small_code_has_the_right_steps() {
         ("fn f(a: A) { let b = Some(a); }", "make {some: _1}\n"),
         // Only once, also if it is used twice.
         ("fn f(a: A) { let b = || a + a; }", "function [a]\n"),
+        // The comment does not say how to take the `b`.
+        (
+            "fn f(a: A) { let ( // no ref
+            b, ref c) = a; }",
+            "b = copy _1.0\n     c = ref _1.1\n",
+        ),
         // The macro can leave the loop, which has no value then.
         (
             "macro_rules! stop { () => { break } }
