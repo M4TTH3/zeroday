@@ -617,6 +617,31 @@ b0:  more = input 0
     );
 }
 
+/// So the function around it cannot have a step for its code.
+#[test]
+fn a_step_about_a_closure_inside_is_a_mistake() {
+    let project = project("fn f() { let run = || stop(); }");
+    let (file, one) = project.files().next().unwrap();
+    let tree = &one.tree;
+    let find = |text: &str| {
+        let mut all = tree.nodes();
+        let node = all.find(|&node| tree.text(tree.node(node).span).starts_with(text));
+        node.unwrap()
+    };
+    let place = Place {
+        file,
+        node: find("fn f"),
+    };
+    let mut body = tree
+        .language()
+        .and_then(|language| language.body(&project, place, Reader::Order))
+        .unwrap();
+    assert_eq!(body.mistakes(one), [""; 0]);
+    body.blocks[0].end.node = find("stop()");
+    let expected = ["b0 has a step about line 1, which is somewhere else"];
+    assert_eq!(body.mistakes(one), expected);
+}
+
 #[test]
 fn an_async_block_is_a_body_of_its_own() {
     check(

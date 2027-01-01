@@ -29,6 +29,7 @@ pub struct BodyBuilder {
 struct Open {
     steps: Vec<Step>,
     end: Option<End>,
+    has_started: bool,
     /// Whether some way from the start leads here.
     is_reached: bool,
 }
@@ -37,6 +38,7 @@ impl BodyBuilder {
     /// An empty one. The first block has started.
     pub fn new(root: NodeId) -> Self {
         let first = Open {
+            has_started: true,
             is_reached: true,
             ..Open::default()
         };
@@ -100,8 +102,11 @@ impl BodyBuilder {
         self.current
     }
 
-    /// Starts a block.
+    /// Starts a block. To go on in one that has started before, use [`BodyBuilder::resume`].
     pub fn start(&mut self, block: BlockId) {
+        let open = &mut self.blocks[block.index()];
+        debug_assert!(!open.has_started, "a block starts once");
+        open.has_started = true;
         self.started.push(block);
         self.current = block;
     }

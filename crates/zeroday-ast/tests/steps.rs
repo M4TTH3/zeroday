@@ -309,9 +309,43 @@ fn a_step_about_other_code_is_a_mistake() {
     let mut body = choice(&words, false);
     let tree = words.tree();
     let is_file = |&id: &NodeId| matches!(tree.kind(id), Kind::File { .. });
-    body.blocks[1].steps[0].node = tree.nodes().find(is_file).unwrap();
-    let expected = ["b1 has a step about line 1, which is somewhere else"];
+    let file = tree.nodes().find(is_file).unwrap();
+    let expected = ["b3 has a step about line 1, which is somewhere else"];
+    let after = std::mem::replace(&mut body.blocks[3].steps[0].node, file);
     assert_eq!(words.mistakes(&body), expected);
+    // The end of a block counts too.
+    body.blocks[3].steps[0].node = after;
+    body.blocks[3].end.node = file;
+    assert_eq!(words.mistakes(&body), expected);
+}
+
+#[test]
+fn a_wrong_answer_is_a_mistake() {
+    let words = Words::new("ask yes no after");
+    let mut body = choice(&words, false);
+    let EndKind::Branch { ways, .. } = &mut body.blocks[0].end.kind else {
+        panic!("it has two ways");
+    };
+    ways.swap(0, 1);
+    let expected = ["b0 has the two answers the wrong way round"];
+    assert_eq!(words.mistakes(&body), expected);
+    let mut body = choice(&words, false);
+    body.blocks[2].steps.remove(0);
+    let expected = ["the question in line 1 can only be true"];
+    assert_eq!(words.mistakes(&body), expected);
+}
+
+/// Without the check, its first steps are lost, because only the second start has a place.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a block starts once")]
+fn a_block_cannot_start_twice() {
+    let words = Words::new("one");
+    let mut body = BodyBuilder::new(words.root);
+    let block = body.block();
+    body.goto(words.root, block);
+    body.start(block);
+    body.start(block);
 }
 
 #[test]
@@ -355,7 +389,7 @@ fn an_end_that_somebody_forgot_is_a_mistake() {
 #[test]
 fn what_nobody_sets_or_says_is_a_mistake() {
     let words = Words::new("one two");
-    let one = words.word("one");
+    let [one, two] = ["one", "two"].map(|word| words.word(word));
     let mistakes = |add: &dyn Fn(&mut BodyBuilder)| {
         let mut body = BodyBuilder::new(words.root);
         add(&mut body);
@@ -363,14 +397,26 @@ fn what_nobody_sets_or_says_is_a_mistake() {
     };
     let value = mistakes(&|body| {
         let var = body.var();
-        body.has_value(one, var);
+        body.has_value(two, var);
         end(body, one);
     });
     assert_eq!(value, ["_0 is the value of some code, but nobody sets it"]);
+    let lost = mistakes(&|body| {
+        let var = constant(body, one);
+        body.has_value(one, var);
+        end(body, one);
+    });
+    assert_eq!(lost, ["the value of line 1 is lost"]);
+    let open = mistakes(&|body| {
+        let (to, value) = (body.var(), Const::Nothing);
+        body.made(two, StepKind::Const { to, value });
+        end(body, one);
+    });
+    assert_eq!(open, ["nobody said that the code in line 1 is done"]);
     let inputs = mistakes(&|body| {
         for (first, last) in [(0, 0), (0, 1), (1, 1), (3, 2)] {
             let to = body.var();
-            body.made(one, StepKind::Input { to, first, last });
+            body.done_by(one, StepKind::Input { to, first, last });
         }
         end(body, one);
     });
@@ -386,7 +432,7 @@ fn what_nobody_sets_or_says_is_a_mistake() {
     assert_eq!(last, ["nobody said how the function ends in line 1"]);
     let said = mistakes(&|body| {
         let after = body.block();
-        body.made(one, StepKind::Mark(Mark::Last(ExitKind::End)));
+        body.done_by(one, StepKind::Mark(Mark::Last(ExitKind::End)));
         body.goto(one, after);
         body.start(after);
         body.end(one, silent.clone());
@@ -406,7 +452,7 @@ fn code_can_have_several_values() {
         body.start(block);
         let value = run(&mut body, close, &[]);
         body.has_value(close, value);
-        end(&mut body, close);
+        end(&mut body, ask);
         value
     });
     let body = body.finish();

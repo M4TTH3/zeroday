@@ -5,10 +5,10 @@
 
 use std::collections::HashSet;
 
-use super::{Body, EndKind, Mark, StepKind, Var};
+use super::{Block, BlockId, Body, EndKind, Mark, StepKind, Var};
 use crate::dominators::Dominators;
 use crate::order::Arrows;
-use crate::{File, NodeId, Tree};
+use crate::{ExitKind, File, NodeId, Order, Tree};
 
 impl Body {
     /// Everything that is wrong with these steps, as text. Empty if all is fine. `file` is where the
@@ -21,10 +21,14 @@ impl Body {
             found.extend(self.wrong_inputs());
             found.extend(self.read_too_early(file));
             found.extend(self.silent_ends(&file.tree));
+            found.extend(self.wrong_answers(&file.tree));
+            found.extend(self.never_done(&file.tree));
         }
-        let line = |&node: &NodeId| file.tree.line(file.tree.node(node).span.start);
-        let unfinished = self.unfinished.iter().map(line);
-        found.extend(unfinished.map(|line| format!("nobody said what comes after line {line}")));
+        let unfinished = self.unfinished.iter();
+        found.extend(unfinished.map(|&node| {
+            let line = line_of(&file.tree, node);
+            format!("nobody said what comes after line {line}")
+        }));
         found
     }
 
@@ -71,6 +75,12 @@ impl Body {
         node == self.root || tree.around(node).any(|around| around == self.root)
     }
 
+    /// Whether some code is in a closure inside this function. That has steps of its own.
+    fn is_in_another_body(&self, tree: &Tree, node: NodeId) -> bool {
+        let mut between = tree.around(node).take_while(|&around| around != self.root);
+        node != self.root && between.any(|around| Order::is_root(tree.kind(around)))
+    }
+
     /// Steps about code that is not in this function.
     fn wrong_places(&self, tree: &Tree) -> Vec<String> {
         let mut found = Vec::new();
@@ -78,9 +88,9 @@ impl Body {
             let nodes = block.steps.iter().map(|step| step.node);
             let wrong = nodes
                 .chain([block.end.node])
-                .filter(|&node| !self.is_inside(tree, node));
+                .filter(|&node| !self.is_inside(tree, node) || self.is_in_another_body(tree, node));
             found.extend(wrong.map(|node| {
-                let line = tree.line(tree.node(node).span.start);
+                let line = line_of(tree, node);
                 format!("b{number} has a step about line {line}, which is somewhere else")
             }));
         }
@@ -100,28 +110,100 @@ impl Body {
         wrong.collect()
     }
 
-    /// Ends that do not say how the function is left, where no [`Mark::Last`] said so before.
+    /// Ends that do not say how the function is left, or what it gives back.
     fn silent_ends(&self, tree: &Tree) -> Vec<String> {
-        let mut has_said = vec![true; self.blocks.len()];
-        has_said[0] = false;
         let reached = self.reached();
+        // Whether a [`Mark::Last`] on some way said how. Not every way does, because without the
+        // last arm of a `match` in some builds, no arm may fit.
+        let mut has_said = vec![false; self.blocks.len()];
         let mut found = Vec::new();
-        // A block comes after those that lead to it. What a loop does later changes nothing at its
-        // start, because one way to it came without that.
+        // A block comes after those that lead to it.
         for (number, block) in self.blocks.iter().enumerate() {
-            let mut marks = block.steps.iter().map(|step| &step.kind);
-            let says = marks.any(|kind| matches!(kind, StepKind::Mark(Mark::Last(_))));
-            let has_said_it = has_said[number] || says;
-            for to in block.end.kind.ways() {
-                has_said[to.index()] &= has_said_it || !reached[number];
+            if !reached[number] {
+                continue;
             }
-            let is_silent = matches!(block.end.kind, EndKind::Leave { how: None, .. });
-            if is_silent && reached[number] && !has_said_it {
-                let line = tree.line(tree.node(block.end.node).span.start);
-                found.push(format!("nobody said how the function ends in line {line}"));
+            let mut marks = block.steps.iter().map(|step| &step.kind);
+            has_said[number] |= marks.any(|kind| matches!(kind, StepKind::Mark(Mark::Last(_))));
+            for to in block.end.kind.ways() {
+                has_said[to.index()] |= has_said[number];
+            }
+            let line = || line_of(tree, block.end.node);
+            let EndKind::Leave { how, value } = block.end.kind else {
+                continue;
+            };
+            if how.is_none() && !has_said[number] {
+                found.push(format!(
+                    "nobody said how the function ends in line {}",
+                    line()
+                ));
+            }
+            let is_last = matches!(how, None | Some(ExitKind::End));
+            if is_last && value.is_none() && self.values_of(block.end.node).next().is_some() {
+                found.push(format!("the value of line {} is lost", line()));
             }
         }
         found
+    }
+
+    /// Answers on the wrong side of a branch, and questions with only one answer.
+    fn wrong_answers(&self, tree: &Tree) -> Vec<String> {
+        let answers = |block: &Block| {
+            let answers = block.steps.iter().filter_map(|step| match step.kind {
+                StepKind::Mark(Mark::Answer {
+                    is,
+                    only_no_error: false,
+                }) => Some((step.node, is)),
+                _ => None,
+            });
+            answers.collect::<Vec<_>>()
+        };
+        let mut found = Vec::new();
+        for (number, block) in self.blocks.iter().enumerate() {
+            let EndKind::Branch {
+                test: Some(_),
+                ways,
+            } = &block.end.kind
+            else {
+                continue;
+            };
+            // Only the first one in a block is about this test.
+            let is_wrong = |(to, expected): (&BlockId, bool)| {
+                let first = answers(&self.blocks[to.index()]).first().copied();
+                first.is_some_and(|(_, is)| is != expected)
+            };
+            if ways.iter().zip([true, false]).any(is_wrong) {
+                found.push(format!("b{number} has the two answers the wrong way round"));
+            }
+        }
+        let all: HashSet<(NodeId, bool)> = self.blocks.iter().flat_map(answers).collect();
+        let mut alone: Vec<&(NodeId, bool)> = all
+            .iter()
+            .filter(|&&(node, is)| !all.contains(&(node, !is)))
+            .collect();
+        alone.sort();
+        found.extend(alone.iter().map(|&&(node, is)| {
+            let line = line_of(tree, node);
+            format!("the question in line {line} can only be {is}")
+        }));
+        found
+    }
+
+    /// Code with steps, where none of them says that all of it has run.
+    fn never_done(&self, tree: &Tree) -> Vec<String> {
+        let steps = || self.blocks.iter().flat_map(|block| &block.steps);
+        let done = steps().filter(|step| step.is_done).map(|step| step.node);
+        let done: HashSet<NodeId> = done.collect();
+        let open = steps()
+            .map(|step| step.node)
+            .filter(|node| !done.contains(node));
+        let mut open: Vec<NodeId> = open.collect();
+        open.sort();
+        open.dedup();
+        let open = open.iter().map(|&node| {
+            let line = line_of(tree, node);
+            format!("nobody said that the code in line {line} is done")
+        });
+        open.collect()
     }
 
     /// Variables that are read where some way did not set them before.
@@ -153,11 +235,12 @@ impl Body {
                 .into_iter()
                 .for_each(|var| read(var, &set));
         }
+        let outside = self.set_outside(file);
         let mut is_set = Set(vec![0; self.names.len().div_ceil(64)]);
         let steps = self.blocks.iter().flat_map(|block| &block.steps);
         steps.for_each(|step| is_set.add(&step.kind));
         for &(_, var) in &self.values {
-            if self.names[var.index()].is_none() && !is_set.has(var) {
+            if !is_set.has(var) && !outside.has(var) {
                 let name = self.name_of(var, file);
                 found.push(format!(
                     "{name} is the value of some code, but nobody sets it"
@@ -167,19 +250,23 @@ impl Body {
         found
     }
 
-    /// For each block, the variables that every way to it sets. `None` if nobody gets there.
-    fn set_before(&self, file: &File) -> Vec<Option<Set>> {
-        let mut start = Set(vec![0; self.names.len().div_ceil(64)]);
+    /// A closure can use the variables around it. They have a value already.
+    fn set_outside(&self, file: &File) -> Set {
+        let mut outside = Set(vec![0; self.names.len().div_ceil(64)]);
         for (var, name) in (0..).map(Var).zip(&self.names) {
-            // A closure can use the variables around it. They have a value already.
             if let Some(name) = name
                 && !self.is_inside(&file.tree, file.names.created_at(*name))
             {
-                start.insert(var);
+                outside.insert(var);
             }
         }
+        outside
+    }
+
+    /// For each block, the variables that every way to it sets. `None` if nobody gets there.
+    fn set_before(&self, file: &File) -> Vec<Option<Set>> {
         let mut before: Vec<Option<Set>> = vec![None; self.blocks.len()];
-        before[0] = Some(start);
+        before[0] = Some(self.set_outside(file));
         // What a loop sets does not count at its start, so once is not always enough.
         let mut has_changed = true;
         while has_changed {
@@ -203,6 +290,10 @@ impl Body {
         }
         before
     }
+}
+
+fn line_of(tree: &Tree, node: NodeId) -> usize {
+    tree.line(tree.node(node).span.start)
 }
 
 /// Some variables, with a bit for each.
