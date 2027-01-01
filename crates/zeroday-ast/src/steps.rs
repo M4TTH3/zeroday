@@ -3,9 +3,11 @@
 //! A [`Body`] is one function, cut into simple steps. Everything that asks what runs when, or
 //! where data goes, can work with these and never has to know a language.
 //!
-//! There are 15 kinds of steps, 12 in [`StepKind`] and three in [`EndKind`] that say what comes
+//! There are 16 kinds of steps, 12 in [`StepKind`] and four in [`EndKind`] that say what comes
 //! after a block. `x?`, `match` and `for` are written with these. Whoever reads them has to say what
 //! each kind means, so none of these lists is `non_exhaustive`.
+//!
+//! This is a function with its steps, a bit shortened:
 //!
 //! ```text
 //! fn load(id: u32) -> Result<User, Error> {     b0: id = input 0
@@ -14,6 +16,20 @@
 //! }                                             b1: row = copy r.ok
 //!                                                   ..
 //! ```
+//!
+//! `zeroday inner path/to/repo --at src/main.rs:12` shows the real ones of any function.
+//!
+//! Some words have only one meaning here:
+//!
+//! - A **way** goes from one block to another one.
+//! - A **spot** is a variable or a part of one, such as `user.name`.
+//! - A **reference** leads to a spot, as `&user.name` does.
+//! - Code is **done** when all of it has run. For each piece of code, one step says so, with
+//!   [`BodyBuilder::done_by`] or [`BodyBuilder::done`]. Other steps are only **made** in between,
+//!   with [`BodyBuilder::made`].
+//! - A **mark** changes nothing. It only says what is known here, for those who ask for it.
+//! - A **point** is no part of a step. It is what [`Order`](crate::Order) makes of each step after
+//!   which some code is done, and of each answer.
 
 mod builder;
 mod check;
@@ -96,8 +112,8 @@ pub struct Var(u32);
 pub struct Step {
     /// The code that it comes from.
     pub node: NodeId,
-    /// Whether all of this code has run after this step. The others are only needed on the way, such
-    /// as the error that `x?` takes out.
+    /// Whether all of this code has run after this step. The others are only needed in between, such
+    /// as the one that takes the error out for `x?`.
     pub is_done: bool,
     /// What it does.
     pub kind: StepKind,
@@ -110,10 +126,10 @@ pub enum StepKind {
     Input {
         /// Where it is then.
         to: Var,
-        /// Which one it is, counted from 0. After a `#[cfg(unix)] a: A`, it can have one of two
-        /// numbers, and this is the smaller one.
+        /// Which one it is, counted from 0. After some with a `#[cfg]`, its number is not the same in
+        /// every build, and this is the smallest one.
         first: u32,
-        /// The larger one. Mostly the same.
+        /// The largest one. Mostly the same.
         last: u32,
     },
     /// A value that is written in the code.
@@ -130,14 +146,14 @@ pub enum StepKind {
         /// What it reads.
         from: Spot,
     },
-    /// Makes a way to something, such as `&mut user.name`. What is done with the way is done with
-    /// what it leads to. A way to another way leads to the same.
+    /// Makes a reference to something, such as `&mut user.name`. What is done with the reference is
+    /// done with what it leads to. A reference to another one leads to the same.
     Ref {
-        /// The way.
+        /// The reference.
         to: Var,
         /// What it leads to.
         of: Spot,
-        /// Whether somebody asked for a way to write, as with `&mut`.
+        /// Whether somebody wrote that it can change this, as with `&mut`.
         is_mutable: bool,
     },
     /// An operator, such as `a + b`.
@@ -215,7 +231,8 @@ pub enum Mark {
         /// Whether this is only about an `x?` without an error. Nobody asked what it gave.
         only_no_error: bool,
     },
-    /// This code gives the result of the function. After it, only blocks are closed.
+    /// This code gives the result of the function, and after it the function ends like this. With
+    /// `match x { A => b(), C => c() }` at the end of a function, each of the two calls has one.
     Last(ExitKind),
     /// The loop around this has no end. The second way after it is only for code that runs at the
     /// same time as the loop.
@@ -227,7 +244,7 @@ pub enum Mark {
 pub struct Spot {
     /// The variable.
     pub var: Var,
-    /// The way to the part, from the outside in. Empty for all of it.
+    /// What to go into to get to the part, from the outside in. Empty for all of the variable.
     pub parts: Box<[Part]>,
 }
 
@@ -253,7 +270,7 @@ pub enum Part {
     At(Var),
     /// One of them, but nobody knows which.
     Any,
-    /// What a way leads to, as in `*user`.
+    /// What a reference leads to, as in `*user`.
     Behind,
 }
 
@@ -362,7 +379,8 @@ pub enum EndKind {
         /// What it gives back.
         value: Option<Var>,
     },
-    /// Nobody gets here, because the code before it always leaves in a way that we do not see.
+    /// Nobody gets here. The code before it always leaves, as in the `else` of a `let`, or one arm of
+    /// a `match` always fits, so this is after the last one.
     Never,
 }
 
@@ -380,7 +398,7 @@ pub struct Test {
 pub enum Is {
     /// True.
     True,
-    /// No error, as for `x?`, or there is one, as for the next item of a loop.
+    /// There is a value and no error, as after `x?`, or there is a next item, as in a `for`.
     Ok,
     /// Something that this pattern fits.
     Like(NodeId),

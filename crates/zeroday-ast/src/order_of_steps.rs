@@ -7,7 +7,7 @@ use crate::steps::{Block, Body, EndKind, Mark, Step, StepKind};
 use crate::{Answer, ExitKind, NodeId, Order, Tree};
 
 impl Order {
-    /// Each step that somebody wrote is a point, and so is each answer.
+    /// Each step after which some code is done is a point, and so is each answer.
     pub fn of_steps(tree: &Tree, body: &Body) -> Self {
         let mut builder = Builder {
             tree,

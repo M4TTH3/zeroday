@@ -671,6 +671,17 @@ b3:  _6 = copy b
 
 /// Only some builds have the first input, so the second one can be the first.
 #[test]
+fn an_input_after_two_others_can_have_three_numbers() {
+    let steps = steps(
+        "fn f(#[cfg(a)] a: A, #[cfg(b)] b: B, c: C) {}",
+        Reader::Order,
+    );
+    for expected in ["a = input 0\n", "b = input 0 or 1\n", "c = input 0 to 2\n"] {
+        assert!(steps.contains(expected), "{expected} in {steps}");
+    }
+}
+
+#[test]
 fn an_input_that_some_builds_do_not_have_moves_the_others() {
     check(
         r#"fn f(#[cfg(unix)] a: u8, b: u8) {

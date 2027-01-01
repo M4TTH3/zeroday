@@ -1,4 +1,4 @@
-//! Puts values into variables.
+//! Puts values into variables, as `let`, `x = y` and the inputs of a function do.
 
 use zeroday_ast::steps::{EndKind, Is, Part, Sign, Spot, StepKind, Test, Var};
 use zeroday_ast::{Kind, NodeId, Span};
@@ -23,6 +23,7 @@ impl Cutter<'_> {
         }
     }
 
+    /// The same for a pattern that is there for sure, also with a `#[cfg]`.
     pub(super) fn read_always(&mut self, pattern: NodeId) {
         match self.tree.kind(pattern) {
             Kind::Path { .. } | Kind::Literal(_) => {}
@@ -45,7 +46,7 @@ impl Cutter<'_> {
             Kind::Binding { inner, .. } => {
                 if let Some(to) = self.variable(pattern) {
                     let from = from.clone();
-                    let kind = match self.is_way(pattern) {
+                    let kind = match self.is_reference(pattern) {
                         Some(is_mutable) => StepKind::Ref {
                             to,
                             of: from,
@@ -138,22 +139,22 @@ impl Cutter<'_> {
         to_it.into()
     }
 
-    /// Whether a variable is made with `ref name`, or with `ref mut name`. Then it is a way to the
-    /// value, and not a copy.
-    fn is_way(&self, binding: NodeId) -> Option<bool> {
+    /// Whether a variable is made with `ref name`, or with `ref mut name`. Then it is a reference to
+    /// the value, and not a copy. Gives whether there is a `mut`.
+    fn is_reference(&self, binding: NodeId) -> Option<bool> {
         let start = self.tree.node(binding).span.start as usize;
         let before = self.tree.source()[..start].trim_end();
         let without = before.strip_suffix("mut").map(str::trim_end);
         let is_mutable = without.is_some();
-        let is_way = without.unwrap_or(before).ends_with("ref");
-        is_way.then_some(is_mutable)
+        let is_reference = without.unwrap_or(before).ends_with("ref");
+        is_reference.then_some(is_mutable)
     }
 
     // Statements
 
     /// The inputs of a function.
     pub(super) fn inputs(&mut self, params: &[NodeId]) {
-        // After `#[cfg(unix)] a: A`, an input can have two numbers.
+        // After `#[cfg(unix)] a: A`, an input can have another number.
         let mut conditional = 0;
         for (number, &param) in (0..).zip(params) {
             let numbers = (number - conditional, number);
@@ -176,7 +177,7 @@ impl Cutter<'_> {
             return;
         };
         let is_name = matches!(self.tree.kind(pattern), Kind::Binding { inner: None, .. });
-        let name = match is_name && self.is_way(pattern).is_none() {
+        let name = match is_name && self.is_reference(pattern).is_none() {
             true => self.variable(pattern),
             false => None,
         };
@@ -207,8 +208,8 @@ impl Cutter<'_> {
             return self.done(node);
         };
         let from = match self.tree.kind(pattern) {
-            Kind::Binding { .. } if self.is_way(pattern).is_none() => self.something(value),
-            _ => self.way(value),
+            Kind::Binding { .. } if self.is_reference(pattern).is_none() => self.something(value),
+            _ => self.reference(value),
         };
         if let Some(otherwise) = otherwise {
             let is = Is::Like(pattern);
@@ -246,7 +247,7 @@ impl Cutter<'_> {
     pub(super) fn assign(&mut self, node: NodeId, target: NodeId, op: Option<Span>, value: NodeId) {
         let from = self.something(value);
         if let Some(sign) = op {
-            let at = self.way(target).into();
+            let at = self.reference(target).into();
             let sign = Some(Sign::Written(sign));
             return self.out.done_by(node, StepKind::Add { at, sign, from });
         }
@@ -286,7 +287,7 @@ impl Cutter<'_> {
                 changes.push(StepKind::Copy { to, from });
             }
             _ => {
-                let at = self.way(target).into();
+                let at = self.reference(target).into();
                 let from = match from.parts.is_empty() {
                     true => from.var,
                     false => self.made(node, |to| StepKind::Copy { to, from }),

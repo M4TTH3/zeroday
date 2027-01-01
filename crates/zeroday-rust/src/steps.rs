@@ -1,6 +1,17 @@
 //! Turns Rust code into the core steps of `zeroday-ast`.
 //!
 //! The parts of some code come in the order they run, and after them the step for the code itself.
+//! `steps_of` and `statement` say what each [`Kind`] of code turns into. One that is missing in both
+//! counts as something that is only defined here, such as a `struct`. Then what is in it has no steps,
+//! and there is no error.
+//!
+//! The rest is in `steps/`:
+//!
+//! - `choices`: `if`, `match`, conditions such as `a && b`, and how branches meet again.
+//! - `jumps`: loops, and everything that leaves one or the function, such as `break` and `x?`.
+//! - `patterns`: what gets a value, as in `let`, `x = y` and the inputs of a function.
+//! - `macros`: calls of macros such as `assert!` and `select!`, whose inputs are no usual code.
+//! - `conditional`: code with a `#[cfg]`, and other code that may not run.
 
 mod choices;
 mod conditional;
@@ -194,8 +205,8 @@ impl<'a> Cutter<'a> {
     // Values
     //
     // `value` adds the steps of some code, and is for code that does not have to give anything.
-    // `something` always gives a variable, for an input or an operator. `way` is for code whose value
-    // can change, as in `&x`, `x.change()` and `x.y`.
+    // `something` always gives a variable, for an input or an operator. `reference` is for code whose
+    // value can change, as in `&x`, `x.change()` and `x.y`.
 
     /// The value of some code, also if it gives nothing.
     fn something(&mut self, node: NodeId) -> Var {
@@ -231,35 +242,35 @@ impl<'a> Cutter<'a> {
         value
     }
 
-    /// A way to some code, as `&x` and `x.change()` need it. For code such as `f(x)`, which is at no
-    /// place, this is its value.
-    fn way(&mut self, node: NodeId) -> Var {
+    /// A reference to some code, as `&x` and `x.change()` need it. Code such as `f(x)` is no variable
+    /// and no part of one, so this is its value.
+    fn reference(&mut self, node: NodeId) -> Var {
         let tree = self.tree;
-        let way = match tree.kind(node) {
+        let reference = match tree.kind(node) {
             _ if self.can_be_missing(node) => return self.something(node),
             Kind::Path { .. } => match self.variable(node) {
-                Some(var) => self.way_to(node, var.into()),
+                Some(var) => self.reference_to(node, var.into()),
                 None => return self.something(node),
             },
             Kind::Field { of, name } => {
-                let of = self.way(*of);
-                self.way_to(node, Spot::from(of).part(self.field(*name)))
+                let of = self.reference(*of);
+                self.reference_to(node, Spot::from(of).part(self.field(*name)))
             }
             Kind::Index { of, index } => {
-                let (of, index) = (self.way(*of), self.something(*index));
-                self.way_to(node, Spot::from(of).part(Part::At(index)))
+                let (of, index) = (self.reference(*of), self.something(*index));
+                self.reference_to(node, Spot::from(of).part(Part::At(index)))
             }
             Kind::Unary { op, value } if self.text(*op) == "*" => {
-                let value = self.way(*value);
-                self.way_to(node, Spot::from(value).part(Part::Behind))
+                let value = self.reference(*value);
+                self.reference_to(node, Spot::from(value).part(Part::Behind))
             }
             _ => return self.something(node),
         };
-        self.out.has_value(node, way);
-        way
+        self.out.has_value(node, reference);
+        reference
     }
 
-    fn way_to(&mut self, node: NodeId, of: Spot) -> Var {
+    fn reference_to(&mut self, node: NodeId, of: Spot) -> Var {
         self.gives(node, |to| StepKind::Ref {
             to,
             of,
@@ -298,19 +309,19 @@ impl<'a> Cutter<'a> {
                 self.constant(node, value)
             }
             Kind::Field { of, name } => {
-                let of = self.way(*of);
+                let of = self.reference(*of);
                 self.copy(node, Spot::from(of).part(self.field(*name)))
             }
             Kind::Index { of, index } => {
-                let (of, index) = (self.way(*of), self.something(*index));
+                let (of, index) = (self.reference(*of), self.something(*index));
                 self.copy(node, Spot::from(of).part(Part::At(index)))
             }
             Kind::Borrow { mutable, value } => {
-                let (is_mutable, of) = (*mutable, self.way(*value).into());
+                let (is_mutable, of) = (*mutable, self.reference(*value).into());
                 self.gives(node, |to| StepKind::Ref { to, of, is_mutable })
             }
             Kind::Unary { op, value } if self.text(*op) == "*" => {
-                let value = self.way(*value);
+                let value = self.reference(*value);
                 self.copy(node, Spot::from(value).part(Part::Behind))
             }
             Kind::Unary { op, value }
@@ -351,7 +362,7 @@ impl<'a> Cutter<'a> {
                 args,
                 ..
             } => {
-                let receiver = self.way(*receiver);
+                let receiver = self.reference(*receiver);
                 let args = args.iter().map(|&arg| self.something(arg));
                 let args: Vec<Var> = args.collect();
                 let args = std::iter::once(receiver).chain(args).collect();
@@ -377,7 +388,7 @@ impl<'a> Cutter<'a> {
                 otherwise,
             } => return self.if_else(node, *condition, *then, *otherwise),
             Kind::Match { on, arms } if !self.is_a_test(node) => {
-                let value = self.way(*on);
+                let value = self.reference(*on);
                 let given = match self.sees(Difference::AnyArm) {
                     true => self.any_arm(node, value, arms),
                     false => self.choice(node, value, arms),
@@ -576,8 +587,8 @@ impl<'a> Cutter<'a> {
         let mut given = values.pop().flatten().filter(|_| value.is_some());
         if let Some(after) = after {
             let result = self.frames.pop().and_then(|frame| frame.result);
-            let way = self.way_out(node, given);
-            given = self.meet(node, after, result, vec![way]);
+            let end = self.branch_end(node, given);
+            given = self.meet(node, after, result, vec![end]);
         }
         self.done(node);
         given

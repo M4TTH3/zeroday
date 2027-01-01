@@ -44,6 +44,7 @@ impl<'a> Cutter<'a> {
         result
     }
 
+    /// `loop { .. }`, which only a `break` ends. Gives the value of a `break x`.
     pub(super) fn endless(
         &mut self,
         node: NodeId,
@@ -116,6 +117,7 @@ impl<'a> Cutter<'a> {
         })
     }
 
+    /// `break`, also with a value. In a rule of a macro, the loop can be around the call of it.
     pub(super) fn leave_loop(&mut self, node: NodeId, label: Option<Span>, value: Option<NodeId>) {
         let value = value.and_then(|value| self.value(value));
         let new = value.map(|_| self.out.var());
@@ -143,6 +145,7 @@ impl<'a> Cutter<'a> {
         self.start_dead_code();
     }
 
+    /// `continue`
     pub(super) fn go_on(&mut self, node: NodeId, label: Option<Span>) {
         self.done(node);
         let again = self.frame(label).and_then(|frame| frame.again);
@@ -157,6 +160,7 @@ impl<'a> Cutter<'a> {
         self.start_dead_code();
     }
 
+    /// `return`, also with a value.
     pub(super) fn give_back(&mut self, node: NodeId, value: Option<NodeId>) {
         let last = value.map_or_else(Vec::new, |value| self.last_values(value));
         let how = match last[..] {
@@ -173,6 +177,7 @@ impl<'a> Cutter<'a> {
         self.leave(node, how, value);
     }
 
+    /// Ends the function here. The code after this never runs.
     fn leave(&mut self, node: NodeId, how: Option<ExitKind>, value: Option<Var>) {
         self.out.end(node, EndKind::Leave { how, value });
         self.start_dead_code();

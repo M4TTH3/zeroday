@@ -22,8 +22,8 @@ use zeroday_ast::{CallFact, Kind, Literal, NodeId, Tree, macro_name};
 
 use super::Cutter;
 
-/// The end of a branch. Its way to the code after all of them comes later.
-pub(super) struct Way {
+/// The end of a branch that still has to go on to the code after all branches, see [`Cutter::meet`].
+pub(super) struct BranchEnd {
     /// The code of the branch.
     node: NodeId,
     from: BlockId,
@@ -34,8 +34,8 @@ impl Cutter<'_> {
     // Where branches meet
 
     /// The current block is the end of a branch.
-    pub(super) fn way_out(&self, node: NodeId, value: Option<Var>) -> Way {
-        Way {
+    pub(super) fn branch_end(&self, node: NodeId, value: Option<Var>) -> BranchEnd {
+        BranchEnd {
             node,
             from: self.out.current(),
             value,
@@ -49,18 +49,18 @@ impl Cutter<'_> {
         node: NodeId,
         after: BlockId,
         result: Option<Var>,
-        ways: Vec<Way>,
+        ends: Vec<BranchEnd>,
     ) -> Option<Var> {
-        let has_value = ways.iter().any(|way| way.value.is_some());
+        let has_value = ends.iter().any(|end| end.value.is_some());
         let result = result.or_else(|| has_value.then(|| self.out.var()));
-        for way in ways {
-            self.out.resume(way.from);
-            match (result, way.value) {
+        for end in ends {
+            self.out.resume(end.from);
+            match (result, end.value) {
                 (Some(to), Some(from)) => {
                     let from = from.into();
-                    self.out.made(way.node, StepKind::Copy { to, from });
+                    self.out.made(end.node, StepKind::Copy { to, from });
                 }
-                (Some(to), None) => self.set_nothing(way.node, to),
+                (Some(to), None) => self.set_nothing(end.node, to),
                 (None, _) => {}
             }
             self.out.goto(node, after);
@@ -79,11 +79,11 @@ impl Cutter<'_> {
         let (no, after) = (self.out.block(), self.out.block());
         self.test(condition, no);
         let value = self.value(then);
-        let mut ways = vec![self.way_out(then, value)];
+        let mut ends = vec![self.branch_end(then, value)];
         self.out.start(no);
         let value = otherwise.and_then(|otherwise| self.value(otherwise));
-        ways.push(self.way_out(otherwise.unwrap_or(node), value));
-        let value = self.meet(node, after, None, ways);
+        ends.push(self.branch_end(otherwise.unwrap_or(node), value));
+        let value = self.meet(node, after, None, ends);
         self.done(node);
         value
     }
@@ -107,8 +107,9 @@ impl Cutter<'_> {
         self.out.start(yes);
     }
 
-    /// Here the answer to a question is yes, and in `no` it is not. Starts `no`, and gives the block
-    /// to go back to. `is_done` is for a question with parts, which is done only now.
+    /// The current block is where a question was true, and `no` is where it was not. Marks both, and
+    /// goes on in `no`. Gives the first one, to go back to it. `is_done` is for a question with
+    /// parts, because all of it has run only now.
     pub(super) fn answers(&mut self, question: NodeId, is_done: bool, no: BlockId) -> BlockId {
         let yes = self.out.current();
         for is in [true, false] {
@@ -195,7 +196,7 @@ impl Cutter<'_> {
             }
             Kind::LetCondition { pattern, value } => {
                 let waits = self.waits.take();
-                let on = self.way(value);
+                let on = self.reference(value);
                 if let Some(start) = waits {
                     self.or_else(node, start);
                 }
@@ -212,7 +213,7 @@ impl Cutter<'_> {
             }
             // `matches!(on, pattern if guard)`
             Kind::Match { on, ref arms } => {
-                let on = self.way(on);
+                let on = self.reference(on);
                 self.fit(arms[0], on, false, no);
             }
             _ => {}
@@ -308,9 +309,9 @@ impl Cutter<'_> {
             }
             _ => self.value(then),
         };
-        let yes = self.way_out(then, value);
+        let yes = self.branch_end(then, value);
         self.out.start(no);
-        let no = self.way_out(node, None);
+        let no = self.branch_end(node, None);
         let value = self.meet(node, after, None, vec![yes, no]);
         self.done(node);
         value
@@ -320,7 +321,7 @@ impl Cutter<'_> {
 
     /// Only one of these runs. With a `#[cfg]`, an arm can be missing, but then it is another one.
     pub(super) fn choice(&mut self, node: NodeId, on: Var, arms: &[NodeId]) -> Option<Var> {
-        let mut ways = Vec::new();
+        let mut ends = Vec::new();
         for (number, &arm) in arms.iter().enumerate() {
             let next = self.out.block();
             let is_last = number + 1 == arms.len();
@@ -338,17 +339,17 @@ impl Cutter<'_> {
                     self.value(arm)
                 }
             };
-            ways.push(self.way_out(arm, value));
+            ends.push(self.branch_end(arm, value));
             self.out.start(next);
         }
         // Rust makes sure that one arm fits. But if the last one has a `#[cfg]` or an `if`, we do not
         // know that.
         match self.out.is_reached() {
-            true => ways.push(self.way_out(node, None)),
+            true => ends.push(self.branch_end(node, None)),
             false => self.out.end(node, EndKind::Never),
         }
         let after = self.out.block();
-        self.meet(node, after, None, ways)
+        self.meet(node, after, None, ends)
     }
 
     /// For [`Difference::AnyArm`](zeroday_ast::steps::Difference::AnyArm).
@@ -383,7 +384,7 @@ impl Cutter<'_> {
             };
             self.out.end(pattern, kind);
         }
-        let mut ways = Vec::new();
+        let mut ends = Vec::new();
         for (number, (pattern, guard, body)) in arms.into_iter().enumerate() {
             self.out.start(blocks[number]);
             self.read(pattern);
@@ -392,11 +393,11 @@ impl Cutter<'_> {
                 self.test(guard, blocks.get(number + 1).copied().unwrap_or(none));
             }
             let value = self.value(body);
-            ways.push(self.way_out(body, value));
+            ends.push(self.branch_end(body, value));
         }
         self.out.start(none);
         self.out.end(node, EndKind::Never);
-        self.meet(node, after, None, ways)
+        self.meet(node, after, None, ends)
     }
 
     /// Goes on here, or somewhere else.

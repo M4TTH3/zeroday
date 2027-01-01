@@ -24,6 +24,22 @@ This also scans zeroday with its own rules. If a decision in `zeroday/src/main.r
 | `template` | What people copy to write their own rules |
 | `action.yml`, `action` | The GitHub Action |
 
+## Teach it more code
+
+Every function is turned into core steps, and most questions are about those. `crates/zeroday-ast/src/steps.rs` says what they are. To see the ones of a function:
+
+```bash
+cargo run -p zeroday -- inner path/to/repo --at src/main.rs:12
+```
+
+For a kind of Rust code that zeroday does not read well yet:
+
+1. Read it in `crates/zeroday-rust/src/translate.rs`, as one of the kinds in `crates/zeroday-ast/src/kind.rs`. `cargo run -p zeroday -- outline 'let x = y;'` shows what some code is read as.
+2. Turn it into steps in `crates/zeroday-rust/src/steps.rs`, in `steps_of` or `statement`. The top of this file says what is where. Nothing warns you if you forget a kind, and then no code in it has steps.
+3. Write a test with the steps that you expect in `crates/zeroday-rust/tests/steps.rs`.
+
+Another language needs its own crate, like `zeroday-rust`. It fills a `TreeBuilder` with the code of a file, and `TreeBuilder::new` gets what turns that code into steps, which has to implement `Language`. The test `a_language_only_has_to_give_steps` in `crates/zeroday-ast/tests/steps.rs` has a very small one.
+
 ## Tests
 
 Many system tests scan a small repo from `crates/system-tests/tests/fixtures`, where a note says what should be found on that line. A missing issue fails the test, and so does one without a note:

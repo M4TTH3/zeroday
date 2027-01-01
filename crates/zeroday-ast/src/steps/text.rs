@@ -66,7 +66,10 @@ impl Text<'_> {
         let code = || self.code(step.node);
         let what = match &step.kind {
             StepKind::Input { first, last, .. } if first == last => format!("input {first}"),
-            StepKind::Input { first, last, .. } => format!("input {first} or {last}"),
+            StepKind::Input { first, last, .. } if first + 1 == *last => {
+                format!("input {first} or {last}")
+            }
+            StepKind::Input { first, last, .. } => format!("input {first} to {last}"),
             StepKind::Const { value, .. } => match value {
                 Const::Bool(value) => format!("const {value}"),
                 Const::Text | Const::Number | Const::Letter | Const::Missing => {

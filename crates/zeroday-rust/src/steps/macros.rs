@@ -1,4 +1,4 @@
-//! Macros, whose inputs can be read in many ways.
+//! Calls of macros. Each one can read its inputs as it likes.
 
 use zeroday_ast::steps::{Callee, Difference, EndKind, Is, Part, Shape, Sign, StepKind, Test, Var};
 use zeroday_ast::{ExitKind, Kind, NodeId, ends, macro_name};
@@ -16,7 +16,7 @@ impl Cutter<'_> {
         if self.is_stream(node) {
             return Some(self.function(node));
         }
-        // One of the project's own can only pass everything on.
+        // If one of the project's own only passes everything on to another one, this is the other one.
         let same = match self.sees(Difference::AnyExit) {
             true => None,
             false => self.project.same_macro(call),
@@ -75,9 +75,10 @@ impl Cutter<'_> {
 
     /// A macro gets code and not values. So it can also change what the code names.
     fn macro_inputs(&mut self, args: &[NodeId]) -> Box<[Var]> {
-        let ways = self.one_after_another(args, |cutter, arg| Some(cutter.way(arg)));
-        let ways = args.iter().zip(ways);
-        ways.map(|(&arg, way)| way.unwrap_or_else(|| self.nothing(arg)))
+        let given = self.one_after_another(args, |cutter, arg| Some(cutter.reference(arg)));
+        let given = args.iter().zip(given);
+        given
+            .map(|(&arg, given)| given.unwrap_or_else(|| self.nothing(arg)))
             .collect()
     }
 
@@ -159,17 +160,17 @@ impl Cutter<'_> {
         let ways = std::iter::once(none).chain(blocks.iter().rev().copied());
         let ways = ways.collect();
         self.out.any_of(node, ways);
-        let mut ways = Vec::new();
+        let mut ends = Vec::new();
         for (&branch, block) in branches.iter().zip(blocks) {
             self.out.start(block);
             let is_waiting = matches!(self.tree.kind(branch), Kind::If { .. });
             self.waits = is_waiting.then_some(start);
             let value = self.value(branch);
-            ways.push(self.way_out(branch, value));
+            ends.push(self.branch_end(branch, value));
         }
         self.out.start(none);
-        ways.push(self.way_out(node, None));
-        let given = self.meet(node, after, None, ways);
+        ends.push(self.branch_end(node, None));
+        let given = self.meet(node, after, None, ends);
         self.done(node);
         given
     }
@@ -184,7 +185,7 @@ impl Cutter<'_> {
             [] => self.out.end(node, EndKind::Never),
             _ => self.out.any_of(node, blocks.clone()),
         }
-        let mut ways = Vec::new();
+        let mut ends = Vec::new();
         for (&branch, block) in branches.iter().zip(blocks) {
             self.out.start(block);
             let wait = |cutter: &mut Self| {
@@ -202,14 +203,14 @@ impl Cutter<'_> {
                     wait(self);
                     let value = self.value(then);
                     self.done(branch);
-                    ways.push(self.way_out(branch, value));
+                    ends.push(self.branch_end(branch, value));
                     // It has something else than it wants.
                     self.out.start(no);
                     self.out.goto(branch, start);
                     continue;
                 }
                 Kind::Match { on, ref arms } => {
-                    let on = self.way(on);
+                    let on = self.reference(on);
                     wait(self);
                     let value = self.choice(branch, on, arms);
                     self.done(branch);
@@ -217,9 +218,9 @@ impl Cutter<'_> {
                 }
                 _ => self.value(branch),
             };
-            ways.push(self.way_out(branch, value));
+            ends.push(self.branch_end(branch, value));
         }
-        let given = self.meet(node, after, None, ways);
+        let given = self.meet(node, after, None, ends);
         self.done(node);
         given
     }

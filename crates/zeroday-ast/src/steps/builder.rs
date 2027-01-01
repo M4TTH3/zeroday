@@ -123,7 +123,7 @@ impl BodyBuilder {
         self.step(node, true, kind);
     }
 
-    /// Adds a step that some code needs on the way.
+    /// Adds a step that some code needs in between, before all of it has run.
     pub fn made(&mut self, node: NodeId, kind: StepKind) {
         self.step(node, false, kind);
     }
