@@ -2,8 +2,10 @@
 //!
 //! `cargo test` runs this too. If a decision is wrong, change it here.
 
+mod exceptions;
 mod library_names;
 mod prose;
+mod tree_shapes;
 
 use zeroday::plugins;
 use zeroday::rules::Decision;
@@ -150,6 +152,7 @@ fn main() -> std::process::ExitCode {
         .in_files(RUST)
         .in_files(SDK),
         library_names::NoLibraryNames::in_files(&[AST, FLOW]),
+        tree_shapes::NoTreeShapes::in_files(FLOW),
         Decision::new(
             "one-way-out",
             "only jev.rs may use the network, so it is easy to see what leaves the computer",
