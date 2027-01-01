@@ -685,7 +685,8 @@ impl Taint {
 
     /// Gives a route from each source to each sink. Without this, two sources that meet, as in
     /// `format!("{a}{b}")`, can have one route together. That is enough to report the sink, but
-    /// not for a rule that asks which data gets there. It takes longer.
+    /// not for a rule that asks which data gets there, or that leaves out some routes afterwards.
+    /// It takes longer.
     pub fn every_source(mut self) -> Self {
         self.every_source = true;
         self

@@ -200,7 +200,7 @@ impl Plugin for FixedTempFile {
 
     fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
         let paths = Paths::new(cx);
-        let names = cx.find(|code| paths.is_guessable(code));
+        let names = cx.find(|code| paths.is_guessable_for_real(code));
         let sinks = cx.find(|code| paths.written_to(code).is_some());
         if names.is_empty() || sinks.is_empty() {
             return;
@@ -455,6 +455,20 @@ impl<'a> Paths<'a> {
         self.shared(code).is_some_and(is_it) && !is_part()
     }
 
+    /// The same, but only for a path that a real user can get. A route has one of several paths
+    /// that end up in the same call, so the others must not get that far.
+    fn is_guessable_for_real(&self, code: Code<'a>) -> bool {
+        let is_real = |shared: Shared| {
+            let is_fine = |code| is_elsewhere(code, shared.folder) || is_for_tests(code);
+            ![shared.folder, code].into_iter().any(is_fine)
+                && ![shared.folder, code]
+                    .iter()
+                    .any(|code| has_word(code.text(), TESTS))
+                && !is_without_home(code)
+        };
+        self.is_guessable(code) && self.shared(code).is_some_and(is_real)
+    }
+
     /// Goes from a path to the folder at its start.
     fn shared(&self, mut code: Code<'a>) -> Option<Shared<'a>> {
         // What comes after `code`, from right to left.
@@ -669,7 +683,7 @@ impl<'a> Paths<'a> {
         let path = *sink.args().get(self.written_to(sink)?)?;
         // For `File::create("/tmp/a")`, the first step is the whole call.
         let from = if first == sink { path } else { first };
-        let from = from.inside().find(|&code| self.is_guessable(code))?;
+        let from = (from.inside()).find(|&code| self.is_guessable_for_real(code))?;
         let shared = self.shared(from)?;
         let is_wrong = match is_folder(sink) {
             // The folder that something is in can be `/tmp` itself.
@@ -679,19 +693,11 @@ impl<'a> Paths<'a> {
         // Only a folder with the right mode helps. The one of the file itself comes too late.
         let folder = if is_folder(sink) { Some(path) } else { None };
         let can_help = folder.is_some() || self.is_in_folder(route, path, shared);
-        let is_fine = |code| {
-            is_elsewhere(code, shared.folder)
-                || is_for_tests(code)
-                || can_help && self.is_private(code, shared.named_by, folder)
-        };
-        let is_test = [shared.folder, from]
-            .iter()
-            .any(|code| has_word(code.text(), TESTS));
-        (is_wrong
-            && !is_test
-            && ![shared.folder, from, sink].into_iter().any(is_fine)
-            && !is_without_home(from))
-        .then_some(shared.named_by)
+        let is_private = |code| self.is_private(code, shared.named_by, folder);
+        let is_fine = is_elsewhere(sink, shared.folder)
+            || is_for_tests(sink)
+            || can_help && [shared.folder, from, sink].into_iter().any(is_private);
+        (is_wrong && !is_fine).then_some(shared.named_by)
     }
 
     /// Whether a file is in a folder in `/tmp`, and not directly there.
@@ -1153,6 +1159,20 @@ mod tests {
         let code = format!("use std::{{env, fs}}; {call}");
         let check = check(FixedTempFile).file("src/os/windows.rs", &code);
         check.finds(0);
+    }
+
+    #[test]
+    fn a_path_for_windows_does_not_hide_another_one() {
+        let base = |first: &str, second: &str| {
+            format!(
+                "fn base() -> PathBuf {{ #[cfg(windows)] {{ {first} }} #[cfg(not(windows))] {{ {second} }} }}
+                fn f() {{ fs::create_dir_all(base()); }}"
+            )
+        };
+        let (app, other) = ("env::temp_dir().join(\"app\")", "PathBuf::from(\"app\")");
+        for (first, second, count) in [(app, app, 1), (other, app, 1), (app, other, 0)] {
+            finds(&base(first, second), count);
+        }
     }
 
     #[test]
