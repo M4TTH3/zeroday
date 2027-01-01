@@ -22,8 +22,6 @@ const STILL_THERE: &[&str] = &[
     "library.rs::macro_",
     "life.rs::macro_keeps_it",
     "looking_macros.rs::only_looks",
-    "order.rs::macro_call",
-    "order.rs::runs_its_inputs",
     "types.rs::made_by_macro",
     // Attributes are no calls.
     "derived_from.rs::fields_with_from",
