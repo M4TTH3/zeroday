@@ -12,12 +12,11 @@ fn calls(code: &str) -> Vec<String> {
     };
     let found = tree.nodes().filter_map(|id| {
         let call = tree.call(id)?;
-        let name = tree.last_name(id).unwrap_or("-");
         let receiver = call.receiver.map_or(String::new(), |id| text(&tree, id));
         let (args, types) = (all(&tree, call.args), all(&tree, call.types));
         Some(format!(
-            "{:?} {name}({receiver} | {args}) {types}",
-            call.what
+            "{:?} {}({receiver} | {args}) {types}",
+            call.what, call.name
         ))
     });
     let mut found: Vec<String> = found.collect();
@@ -43,7 +42,7 @@ fn a_call_in_another_one() {
 #[test]
 fn what_is_called_can_have_no_name() {
     assert_eq!(calls("(self.run)(a)"), ["Function run( | a) "]);
-    assert_eq!(calls("all[0](a)"), ["Function -( | a) "]);
+    assert_eq!(calls("all[0](a)"), ["Function ( | a) "]);
 }
 
 #[test]

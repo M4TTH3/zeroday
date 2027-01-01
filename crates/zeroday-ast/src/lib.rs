@@ -7,10 +7,13 @@
 //! all files.
 
 mod arc_swap;
+mod behind;
 mod call_code;
 mod calls;
 mod circles;
 mod condition;
+mod creation;
+mod definitions;
 mod derefs;
 mod derived;
 mod docs;
@@ -71,6 +74,7 @@ mod values;
 mod ways_out;
 
 pub use arc_swap::is_swap;
+pub use behind::Through;
 pub use call_code::{CallCode, Callable};
 pub use calls::{
     Caller, Calls, Certainty, Guess, Leads, MAX_TARGETS, Targets, Walk, also_has_those_of,
@@ -78,6 +82,8 @@ pub use calls::{
 };
 pub use circles::{Circles, Use};
 pub use condition::{Ask, BuildCondition, Choice, ConditionId};
+pub use creation::{CreatedFrom, Creation, Takes};
+pub use definitions::{InputCode, Lent};
 pub use docs::is_docs;
 pub use ends::{ExitKind, ends, fits_end, macro_name};
 pub use facts::{CallFact, InMap, Inputs, OfResult, PackageFact, Passes, TypeFact};

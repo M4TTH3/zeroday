@@ -9,6 +9,9 @@ use crate::{Kind, NodeId, Tree};
 pub struct CallCode<'a> {
     /// What is called.
     pub what: Callable,
+    /// The last part of its name, such as `find` in `db::find(id)`. Empty if there is none, as in
+    /// `all[0](id)`. [`Tree::name_node`] has the whole name.
+    pub name: &'a str,
     /// The `x` in `x.f(a)`.
     pub receiver: Option<NodeId>,
     /// The `a` in `f(a)` and in `x.f(a)`.
@@ -17,7 +20,7 @@ pub struct CallCode<'a> {
     pub types: &'a [NodeId],
 }
 
-/// What a [`CallCode`] calls. [`Tree::name_node`] has its name.
+/// What a [`CallCode`] calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Callable {
     /// A function, or a variable with one in it.
@@ -61,6 +64,7 @@ impl Tree {
         };
         Some(CallCode {
             what,
+            name: self.last_name(code).unwrap_or_default(),
             receiver,
             args,
             types,
