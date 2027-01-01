@@ -37,7 +37,7 @@ mod text;
 
 pub use builder::BodyBuilder;
 
-use crate::{ExitKind, LeavingMacros, NodeId, Place, Project, Span, VariableId};
+use crate::{ExitKind, LeavingMacros, NodeId, Place, PlainCode, Project, Span, VariableId};
 
 /// The part of a language that knows how its code is turned into core steps.
 ///
@@ -87,6 +87,13 @@ pub trait Language: std::fmt::Debug + Send + Sync {
         let how = Some(ExitKind::End);
         body.end(rule.of.node, EndKind::Leave { how, value: None });
         body.finish()
+    }
+
+    /// Reads the code of a [`MacroMeaning`](crate::MacroMeaning). `inputs` are the names in it that
+    /// have a `$`. An error says why this is no such code.
+    fn plain_code(&self, text: &str, inputs: &[&str]) -> Result<PlainCode, String> {
+        let (_, _) = (text, inputs);
+        Err("this language has no macros".to_owned())
     }
 }
 

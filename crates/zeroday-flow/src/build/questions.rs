@@ -73,20 +73,23 @@ impl Builder<'_> {
     /// The `a == b` or `a != b` that gives a value.
     fn comparison(&self, reading: &Reading, on: steps::Var) -> Option<Comparison> {
         let maker = reading.real_maker(on)?;
-        let StepKind::Op {
-            sign: Sign::Written(sign),
-            args,
-            ..
-        } = &maker.kind
-        else {
+        let StepKind::Op { sign, args, .. } = &maker.kind else {
             return None;
         };
-        let (&[left, right], is_same) = (&args[..], self.text(*sign) == "==") else {
+        let is_same = match *sign {
+            Sign::Equal => true,
+            Sign::NotEqual => false,
+            Sign::Written(sign) => match self.text(sign) {
+                "==" => true,
+                "!=" => false,
+                _ => return None,
+            },
+            Sign::As => return None,
+        };
+        let &[left, right] = &args[..] else {
             return None;
         };
         let side = |var| Some((reading.source(var)?, reading.value(var)));
-        let is_it = is_same || self.text(*sign) == "!=";
-        is_it.then_some(())?;
         Some(Comparison {
             node: maker.node,
             sides: [side(left)?, side(right)?],

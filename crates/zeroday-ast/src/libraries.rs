@@ -3,12 +3,15 @@
 //! The engine only asks here. Our own library files are in the crate `zeroday-libraries`, one for
 //! each library. Users can add theirs, which count before ours.
 
+use std::sync::Arc;
+
 use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::Framework;
 use crate::name::problem_of;
 
 mod all;
 mod effect;
+mod means;
 mod pattern;
 mod reader;
 mod results;
@@ -21,6 +24,7 @@ pub use effect::{
     also_after_a_dot, does, does_not, empties, gives_itself, in_map, is, makes, of_result, passes,
     passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query, sends_to,
 };
+pub use means::{Fits, MacroMeaning, PlainCode, PlainPattern, PlainQuestion};
 pub(crate) use signature::Call;
 
 /// Which calls an [`Effect`] is about.
@@ -106,6 +110,8 @@ pub struct Library {
     /// Why one of its names cannot be right.
     problem: Option<String>,
     calls: Vec<Described>,
+    /// See [`Library::macro_means`].
+    macros: Vec<Arc<MacroMeaning>>,
     /// What [`Facts`] adds.
     entries: Vec<Entry>,
     types: Vec<(&'static str, TypeFact)>,
@@ -128,6 +134,7 @@ impl Library {
             language: Language::Rust,
             problem: None,
             calls: Vec::new(),
+            macros: Vec::new(),
             entries: Vec::new(),
             types: Vec::new(),
             insides: Vec::new(),
@@ -168,6 +175,36 @@ impl Library {
         self
     }
 
+    /// What a macro stands for, as Rust code. zeroday never runs a macro, so without this it does not
+    /// know that one can leave the function, or that it checks something.
+    ///
+    /// ```
+    /// use zeroday_ast::Library;
+    ///
+    /// let billing = Library::rust("billing")
+    ///     .macro_means("billing::check!($ok, $message..)", "if !$ok { return Err($message); }")
+    ///     .macro_means(
+    ///         "billing::wait!($x)",
+    ///         "match $x { Poll::Ready(value) => value, Poll::Pending => return Poll::Pending }",
+    ///     );
+    /// ```
+    ///
+    /// Each `$name` is one input. Only the last one can have a `..` after it, and then it is for all
+    /// that are left, also if there are none. An input that the code does not need is called `$_`.
+    ///
+    /// The code can have `if`, `else`, `match`, `return`, `panic!`, `==`, `!=`, `!`, `Ok`, `Err`,
+    /// `Some`, `None`, blocks and the names of the inputs. An `if` can also ask `cfg!(..)`. A scan
+    /// stops if there is anything else in it.
+    pub fn macro_means(mut self, call: &'static str, code: &'static str) -> Self {
+        match MacroMeaning::new(call, code) {
+            Ok(meaning) => self.macros.push(Arc::new(meaning)),
+            Err(problem) => {
+                self.problem.get_or_insert(problem);
+            }
+        }
+        self
+    }
+
     /// Types that cannot hold anything that does harm, such as a number, a date or an ID. These can
     /// also be types of your own project, such as `crate::Id`. One with a type in its brackets is
     /// only harmless if that one is too.
@@ -181,14 +218,7 @@ impl Library {
 
     /// Remembers the first name that cannot be right. `plain` is the same without a `!`.
     fn check(&mut self, name: &str, plain: &str) {
-        let is_short = || {
-            let is_short = !name.contains("::");
-            is_short.then(|| {
-                format!(
-                    "{name:?} can be of any library. Write its full name, such as billing::{name}"
-                )
-            })
-        };
+        let is_short = || (!name.contains("::")).then(|| can_be_of_any(name));
         if self.problem.is_none() {
             self.problem = problem_of(plain).or_else(is_short);
         }
@@ -204,6 +234,12 @@ impl Library {
     #[doc(hidden)]
     pub fn described(&self) -> &[Described] {
         &self.calls
+    }
+
+    /// What its macros stand for.
+    #[doc(hidden)]
+    pub fn macros(&self) -> &[Arc<MacroMeaning>] {
+        &self.macros
     }
 
     /// The types that cannot hold anything that does harm.
@@ -240,6 +276,11 @@ impl Library {
             ..Library::rust(self.name)
         }
     }
+}
+
+/// What is wrong with a name without a library.
+fn can_be_of_any(name: &str) -> String {
+    format!("{name:?} can be of any library. Write its full name, such as billing::{name}")
 }
 
 /// What only our own library files say. These are the questions that the engine asks about Rust,

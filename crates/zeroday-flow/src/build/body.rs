@@ -382,7 +382,8 @@ impl Builder<'_> {
     ) -> Value {
         let sign = match sign {
             Sign::Written(sign) => self.text(sign),
-            Sign::As | Sign::Equal | Sign::NotEqual => "as",
+            Sign::Equal | Sign::NotEqual => "==",
+            Sign::As => "as",
         };
         match (sign, args) {
             ("!", &[only]) => match reading.value(only) {

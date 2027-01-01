@@ -16,6 +16,12 @@ use std::time::Duration;
 pub use clock::thread_time;
 pub use symbols::{Method, MethodOf, is_operator, plain_name};
 use zeroday_ast::Tree;
+use zeroday_ast::steps::Language;
+
+/// The part that knows how Rust code is turned into core steps.
+pub fn language() -> &'static dyn Language {
+    &steps::Rust
+}
 
 /// Reads a file. This works even when part of the code is broken.
 /// [`Tree::unread`] lists the parts that could not be read.

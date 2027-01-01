@@ -30,6 +30,7 @@ use crate::passed_on::PassedOn;
 use crate::passing_macros::PassingMacros;
 use crate::reach::Reach;
 use crate::std_methods::has_method;
+use crate::sure_macros::MeantMacros;
 use crate::together::Builds;
 use crate::ty::Type;
 use crate::types::Interfaces;
@@ -146,6 +147,8 @@ pub struct Project {
     pub(crate) passing_macros: OnceLock<PassingMacros>,
     leaving_macros: OnceLock<LeavingMacros>,
     macro_inputs: OnceLock<AllMacroInputs>,
+    /// See [`Project::your_meaning`].
+    pub(crate) meant_macros: OnceLock<MeantMacros>,
     /// See [`Project::is_in_a_macro`]. Not in a `OnceLock`, because whoever fills one with
     /// `par_iter` can get work that waits for the same lock, and then a scan never ends.
     in_macros: HashSet<String>,
@@ -361,6 +364,7 @@ impl Project {
             passing_macros: OnceLock::new(),
             leaving_macros: OnceLock::new(),
             macro_inputs: OnceLock::new(),
+            meant_macros: OnceLock::new(),
             reach: Reach::of(&packages),
             packages,
             known: HashMap::new(),

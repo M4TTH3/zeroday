@@ -4,6 +4,7 @@ use zeroday_ast::steps::{Callee, Difference, EndKind, Is, Sign, StepKind, Test, 
 use zeroday_ast::{ExitKind, Kind, NodeId, ends, macro_name};
 
 use super::Cutter;
+use super::means::Use;
 
 impl Cutter<'_> {
     pub(super) fn macro_call(
@@ -22,6 +23,10 @@ impl Cutter<'_> {
             false => self.project.same_macro(call),
         };
         let place = same.unwrap_or(call);
+        let meaning = self.project.your_meaning(place);
+        if let Some(used) = meaning.and_then(|meaning| Use::of(self.tree, node, args, meaning)) {
+            return self.meaning(used);
+        }
         let file = self.project.file(place.file);
         let name = macro_name(self.project, file, file.tree.name_node(place.node));
         let can_leave = name.is_none() && self.sees(Difference::AnyExit);
@@ -86,7 +91,7 @@ impl Cutter<'_> {
     }
 
     /// A macro gets code and not values. So it can also change what the code names.
-    fn macro_inputs(&mut self, args: &[NodeId]) -> Box<[Var]> {
+    pub(super) fn macro_inputs(&mut self, args: &[NodeId]) -> Box<[Var]> {
         let given = self.one_after_another(args, |cutter, arg| Some(cutter.reference(arg)));
         let given = args.iter().zip(given);
         given

@@ -93,7 +93,12 @@ fn by_name(project: &Project, name: &'static str, role: Role) -> Function {
     match name.strip_suffix('!') {
         Some(name) => {
             let picked = match role {
-                Role::Library => macros_for_sure(project, name, function.label()),
+                Role::Library => {
+                    let is_own = name.starts_with("crate::") || project.is_own(name);
+                    let mut picked = Picked::new(function.label(), is_own);
+                    picked.sure.extend(project.uses_of_macro(name));
+                    picked
+                }
                 _ => macros(project, name, function.label(), role),
             };
             function.called = Called::Picked(Arc::new(picked));
@@ -457,111 +462,6 @@ fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
         }
     }
     picked
-}
-
-/// Every use of a macro that is surely the one of a library file. `name` has no `!`.
-fn macros_for_sure(project: &Project, name: &str, label: String) -> Picked {
-    let is_own = name.starts_with("crate::") || project.is_own(name);
-    let mut picked = Picked::new(label, is_own);
-    let last = name.rsplit("::").next().unwrap_or(name);
-    // A `clean!` is the closest `macro_rules! clean` above it, whatever else has that name. So for
-    // one of your own, there can only be this one.
-    let is_this = |own: &[Place]| match own {
-        [only] => {
-            let names = project.names_of_macro(last, *only);
-            !names.is_empty() && names.iter().all(|own| project.is_exactly(own, name))
-        }
-        _ => false,
-    };
-    let is_this = is_this(project.macros(last));
-    let imports = match is_own {
-        true => Vec::new(),
-        false => macro_imports(project),
-    };
-    for (file, code) in project.files() {
-        for node in code.tree.nodes() {
-            if !code.tree.call(node).is_some_and(|call| call.is_macro()) {
-                continue;
-            }
-            let place = Place { file, node };
-            let here = code.tree.node(code.tree.name_node(node)).span;
-            let here = code.tree.text(here);
-            let has_rival = || !here.contains("::") && !project.macros(here).is_empty();
-            let is_short = || here == last && project.full_names(place) == [last];
-            let is_it = match project.is_exactly_named(place, name) {
-                true => is_this || !has_rival(),
-                false if is_own => is_this && is_short(),
-                false => is_short() && !has_rival() && comes_from(project, &imports, file, name),
-            };
-            if is_it {
-                picked.sure.insert(place);
-            }
-        }
-    }
-    picked
-}
-
-/// An `extern crate log` with a `#[macro_use]`.
-struct MacroImport<'a> {
-    at: Place,
-    package: &'a str,
-    /// Those in `#[macro_use(info, warn)]`, or `None` for all.
-    only: Option<Vec<&'a str>>,
-}
-
-fn macro_imports(project: &Project) -> Vec<MacroImport<'_>> {
-    let mut found = Vec::new();
-    for (file, code) in project.files() {
-        let tree = &code.tree;
-        for node in tree.nodes() {
-            let Kind::Import { path, .. } = tree.kind(node) else {
-                continue;
-            };
-            let Some(&package) = path.first() else {
-                continue;
-            };
-            let only = tree.extra(node).iter().find_map(|&id| match tree.kind(id) {
-                Kind::Attribute { path, .. } if tree.text(tree.node(*path).span) == "macro_use" => {
-                    let words = tree.tokens(tree.node(id).span).iter();
-                    let words = words.map(|&token| tree.text(token));
-                    let words = words.skip_while(|&word| word != "macro_use").skip(1);
-                    let names = words.filter(|word| word.starts_with(char::is_alphabetic));
-                    Some(names.collect::<Vec<_>>())
-                }
-                _ => None,
-            });
-            if let Some(only) = only {
-                found.push(MacroImport {
-                    at: Place { file, node },
-                    package: tree.text(package),
-                    only: (!only.is_empty()).then_some(only),
-                });
-            }
-        }
-    }
-    found
-}
-
-/// Whether a short macro name in a file is the one of a library, such as `log::info`. So its
-/// package has to be the only one with macros for everybody. Rust only takes that line in the file
-/// where a program or library starts.
-fn comes_from(project: &Project, imports: &[MacroImport], file: FileId, name: &str) -> bool {
-    let Some((package, last)) = name.split_once("::") else {
-        return false;
-    };
-    let is_it = |import: &MacroImport| {
-        import.package == package
-            && project.is_always_there(import.at)
-            && import.only.as_ref().is_none_or(|only| only.contains(&last))
-    };
-    let starts = project.starts_of(file);
-    !last.contains("::")
-        && !starts.is_empty()
-        && starts.iter().all(|&start| {
-            let here = imports.iter().filter(|import| import.at.file == start);
-            let mut here = here.peekable();
-            here.peek().is_some() && here.all(is_it)
-        })
 }
 
 /// Whether every file has the macros of a package, after `#[macro_use] extern crate log;`.

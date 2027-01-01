@@ -11,13 +11,16 @@
 //! - `jumps`: loops, and everything that leaves one or the function, such as `break` and `x?`.
 //! - `patterns`: what gets a value, as in `let`, `x = y` and the inputs of a function.
 //! - `macros`: calls of macros such as `assert!` and `select!`, whose inputs are no usual code.
+//! - `means` and `plain_code`: macros for which a library file says what code they stand for.
 //! - `conditional`: code with a `#[cfg]`, and other code that may not run.
 
 mod choices;
 mod conditional;
 mod jumps;
 mod macros;
+mod means;
 mod patterns;
+mod plain_code;
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,7 +29,8 @@ use zeroday_ast::steps::{
     Mark, Part, Reader, Shape, Sign, Spot, StepKind, Var,
 };
 use zeroday_ast::{
-    ExitKind, File, Kind, LeavingMacros, Literal, NodeId, Place, Project, Span, Tree, VariableId,
+    ExitKind, File, Kind, LeavingMacros, Literal, NodeId, Place, PlainCode, Project, Span, Tree,
+    VariableId,
 };
 
 use jumps::Frame;
@@ -96,6 +100,10 @@ impl Language for Rust {
         };
         cutter.out.end(rule.of.node, kind);
         cutter.out.finish()
+    }
+
+    fn plain_code(&self, text: &str, inputs: &[&str]) -> Result<PlainCode, String> {
+        plain_code::read(text, inputs)
     }
 }
 

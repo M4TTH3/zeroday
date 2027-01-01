@@ -12,6 +12,7 @@ impl Library {
             language: _,
             problem: _,
             calls,
+            macros,
             entries,
             types,
             insides,
@@ -22,6 +23,8 @@ impl Library {
         } = self;
         let mut all: Vec<String> = entries.iter().map(line).collect();
         all.extend(calls.iter().map(|call| line(&call.entry())));
+        let macros = macros.iter();
+        all.extend(macros.map(|one| format!("macro {}: {}", one.call, one.text)));
         all.extend(
             types
                 .iter()

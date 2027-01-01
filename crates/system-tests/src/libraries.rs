@@ -93,6 +93,21 @@ pub fn all() -> Vec<Library> {
             .call("billing::sql", does(RUN_SQL, 0))
             .method("billing::Client::get", sends_to(1))
             .method("billing::Client::quote", safe_for(RUN_SQL)),
+        // Macros that can leave the function.
+        Library::rust("checks")
+            .macro_means(
+                "billing::check!($ok, $message..)",
+                "if !$ok { return Err($message); }",
+            )
+            .macro_means(
+                "billing::same!($left, $right)",
+                "if $left != $right { return Err(()); }",
+            )
+            .macro_means(
+                "billing::get!($x)",
+                "match $x { Some(value) => value, None => return None }",
+            )
+            .macro_means("billing::give!($x)", "return $x"),
         // Nothing can have this name.
         Library::rust("dots").method("billing.Client.fetch", sends_to(1)),
         // Each is for a call that the code has, and says something for nothing.

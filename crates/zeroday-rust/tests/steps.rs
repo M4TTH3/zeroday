@@ -1,17 +1,19 @@
 //! Rust code as core steps.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use zeroday_ast::steps::{Reader, StepKind};
-use zeroday_ast::{Kind, NodeId, Order, Place, Project};
+use zeroday_ast::{Kind, Libraries, Library, NodeId, Order, Place, Project};
 
 fn project(code: &str) -> Project {
+    project_with(code, zeroday_libraries::known())
+}
+
+fn project_with(code: &str, libraries: Arc<Libraries>) -> Project {
     let tree = zeroday_rust::read(code.to_owned());
-    Project::new(
-        vec![("src/lib.rs".to_owned(), tree)],
-        Vec::new(),
-        zeroday_libraries::known(),
-    )
+    let files = vec![("src/lib.rs".to_owned(), tree)];
+    Project::new(files, Vec::new(), libraries)
 }
 
 /// Every function and every condition of a project, with the steps of each.
@@ -189,7 +191,10 @@ fn many_names_and_values_are_fast() {
 
 /// The steps of each function and closure, without the lines that only say that some code is done.
 fn steps(code: &str, reader: Reader) -> String {
-    let project = project(code);
+    steps_in(&project(code), reader)
+}
+
+fn steps_in(project: &Project, reader: Reader) -> String {
     let (file, one) = project.files().next().unwrap();
     let language = one.tree.language().unwrap();
     // Any other code has steps too, but those are not what the tests are about.
@@ -199,8 +204,8 @@ fn steps(code: &str, reader: Reader) -> String {
     };
     let bodies = one.tree.nodes().filter(is_root).filter_map(|node| {
         let place = Place { file, node };
-        let body = language.body(&project, place, reader)?;
-        assert_eq!(body.mistakes(one), [""; 0], "{code}");
+        let body = language.body(project, place, reader)?;
+        assert_eq!(body.mistakes(one), [""; 0], "{}", one.tree.source());
         let text = body.text(one);
         let lines = text.lines().filter_map(|line| {
             let (start, what) = line.split_at(5);
@@ -1895,4 +1900,214 @@ b0:  a = input 0
      end
 "#,
     );
+}
+
+// Macros of a library file
+
+/// The steps of a function that uses a `check!` with this meaning.
+fn steps_with(call: &'static str, meaning: &'static str, code: &str, reader: Reader) -> String {
+    let file = Library::rust("billing").macro_means(call, meaning);
+    for meaning in file.macros() {
+        assert_eq!(meaning.code(zeroday_rust::language()).err(), None);
+    }
+    let libraries = Libraries::new(zeroday_libraries::rust());
+    let libraries = libraries.with_yours(vec![file]).unwrap();
+    let project = project_with(code, Arc::new(libraries));
+    let mut found = Vec::new();
+    check_all("", &project, &mut found);
+    assert_eq!(found, [""; 0], "{code}");
+    steps_in(&project, reader)
+}
+
+#[test]
+fn a_macro_runs_the_code_that_it_means() {
+    let all = [
+        // The message is only read if the check says no.
+        (
+            "billing::check!($ok, $message..)",
+            "if !$ok { return Err($message); }",
+            "billing::check!(a && g(), \"no {b}\", b + 1); last();",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = copy a
+     branch _2 is true: b1, else b2
+b1:  mark a is true
+     _3 = call g()
+     branch _3 is true: b3, else b4
+b2:  mark a is false
+     goto b5
+b3:  mark g() is true
+     mark a && g() is true
+     goto b7
+b4:  mark g() is false
+     goto b5
+b5:  mark a && g() is false
+     goto b6
+b6:  _4 = const "no {b}"
+     _5 = ref b
+     _6 = copy b
+     _7 = const 1
+     _8 = op _6 + _7
+     _9 = unknown [_4, _5, _8]
+     _10 = make {error: _9}
+     end error _10
+b7:
+     _11 = call last()
+     mark last value { billing::check!(a && g(), "n..
+     end
+"#,
+        ),
+        (
+            "billing::check!($ok)",
+            "if $ok { } else { return Ok(()); }",
+            "billing::check!(a); last();",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = copy a
+     branch _2 is true: b1, else b2
+b1:  mark a is true
+     goto b4
+b2:  mark a is false
+     goto b3
+b3:  _3 = const ()
+     _4 = make {ok: _3}
+     end return _4
+b4:
+     _5 = call last()
+     mark last value { billing::check!(a); last(); ..
+     end
+"#,
+        ),
+        // Nobody knows if the first pattern fits.
+        (
+            "billing::wait!($x)",
+            "match $x { Poll::Ready(value) => value, Poll::Pending => return Poll::Pending }",
+            "let c = billing::wait!(b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref b
+     branch b1 or b2
+b1:  _3 = copy _2.inside
+     _4 = copy _3
+     goto b3
+b2:
+     end return
+b3:
+     c = copy _4
+     mark last value { let c = billing::wait!(b); }
+     end
+"#,
+        ),
+        (
+            "billing::get!($x)",
+            "match $x { Err(error) => return Err(error), Ok(value) => Some(value) }",
+            "let c = billing::get!(b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref b
+     branch _2 is ok: b2, else b1
+b1:  _3 = copy _2.error
+     _4 = make {error: _3}
+     end error _4
+b2:  _5 = copy _2.ok
+     _6 = make {some: _5}
+     _7 = copy _6
+     goto b3
+b3:
+     c = copy _7
+     mark last value { let c = billing::get!(b); }
+     end
+"#,
+        ),
+        (
+            "billing::get!($x, $other)",
+            "{ match $x { None => $other, Some(_) => $x } }",
+            "let c = billing::get!(a, b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref a
+     branch _2 is ok: b2, else b1
+b1:  _3 = ref b
+     _4 = copy _3
+     goto b3
+b2:  _4 = copy _2
+     goto b3
+b3:
+     c = copy _4
+     mark last value { let c = billing::get!(a, b);..
+     end
+"#,
+        ),
+        // Both are read once, and the answer is the one of the macro.
+        (
+            "billing::same!($left, $right)",
+            "if $left != $right { return $left; } else { $right }",
+            "let c = billing::same!(a, b);",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref a
+     _3 = ref b
+     _4 = op _2 != _3
+     branch _4 is true: b1, else b2
+b1:  mark billing::same!(a, b) is true
+     end return _2
+b2:  mark billing::same!(a, b) is false
+     _5 = copy _3
+     goto b3
+b3:
+     c = copy _5
+     mark last value { let c = billing::same!(a, b)..
+     end
+"#,
+        ),
+        (
+            "billing::check!($ok, $_, $message..)",
+            "if cfg!(debug_assertions) { if !$ok { panic!($message) } }",
+            "billing::check!(a, b, \"no\"); last();",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = ref b
+     branch b5 or b1
+b1:  _3 = copy a
+     branch _3 is true: b2, else b3
+b2:  mark a is true
+     goto b5
+b3:  mark a is false
+     goto b4
+b4:  _4 = const "no"
+     end crash
+b5:
+     _5 = call last()
+     mark last value { billing::check!(a, b, "no");..
+     end
+"#,
+        ),
+        // It always leaves.
+        (
+            "billing::stop!($x)",
+            "return $x",
+            "billing::stop!(Err(b)); last();",
+            r#"
+b0:  a = input 0
+     b = input 1
+     _2 = copy b
+     _3 = make {error: _2}
+     end error _3
+b1:  _4 = call last()
+     end
+"#,
+        ),
+    ];
+    for (call, meaning, code, expected) in all {
+        let code = format!("fn f(a: bool, b: u8) {{ {code} }}");
+        let steps = steps_with(call, meaning, &code, Reader::Order);
+        assert_eq!(steps, expected.trim(), "{meaning}\n\n{steps}");
+    }
 }

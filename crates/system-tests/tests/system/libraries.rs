@@ -491,3 +491,51 @@ fn inner_shows_what_a_library_file_says() {
     assert!(!text(&test).contains(" only ["));
     assert!(text(&test.libraries("rows")).contains(" only [] safe false"));
 }
+
+/// zeroday runs no macro, so only the library file can say that this one leaves the function.
+#[test]
+fn macro_with_a_meaning() {
+    let test = SystemTest::new()
+        .rules("sql-injection")
+        .jev_answers("fixed_list", 0.02)
+        .jev_answers("is_fixed", 0.02)
+        .file(
+            "src/main.rs",
+            "use axum::extract::Query;
+use billing::check;
+async fn load(Query(name): Query<String>) -> Result<(), String> {
+    check!(name == \"bills\", \"there is no {name}\");
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+async fn other(Query(name): Query<String>) -> Result<(), String> {
+    check!(name != \"bills\", \"there is no {name}\");
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+async fn same(Query(name): Query<String>) -> Result<(), String> {
+    billing::same!(name, \"bills\");
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+async fn passes_on(Query(name): Query<Option<String>>) -> Option<()> {
+    let name = billing::get!(name);
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+async fn gives_back(Query(name): Query<String>) {
+    sqlx::query(&table(name));
+}
+fn table(name: String) -> String {
+    billing::give!(name);
+    String::new()
+}
+async fn in_a_closure(Query(name): Query<String>) {
+    let table = |name: String| { billing::give!(name); String::new() };
+    sqlx::query(&table(name));
+}
+",
+        );
+    let without = ["13", "17", "5", "9"].map(|line| format!("{line} sql-injection"));
+    assert_eq!(issues(&test, &[]), without);
+    let test = test.libraries("checks");
+    let with = ["17", "20", "28", "9"].map(|line| format!("{line} sql-injection"));
+    assert_eq!(issues(&test, &[]), with);
+    assert_eq!(test.scan().problems(), [""; 0]);
+}
