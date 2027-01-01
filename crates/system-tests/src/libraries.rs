@@ -2,7 +2,8 @@
 
 use zeroday::sdk::{
     Concept, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, does,
-    does_not, empties, gives_itself, passes_nothing_on, passes_on, returns, safe_for, sends_to,
+    does_not, empties, gives_itself, passes_nothing_on, passes_on, returns, safe_for,
+    safe_in_url_query, sends_to,
 };
 
 /// What only the files of this user do.
@@ -53,6 +54,13 @@ pub fn all() -> Vec<Library> {
             .method("billing::Conn::quote", safe_for(RUN_SQL))
             .method("billing::Conn::with_timeout", gives_itself())
             .method("billing::Explain::explain", gives_itself()),
+        // Names that are easy to mix up, and what no other file here says.
+        Library::rust("names")
+            .harmless_types(&["crate::Id"])
+            .call("billing::pay", does(RUN_SQL, 0))
+            .call("acme::billing::pay", passes_on(0))
+            .call("billing::escape", safe_in_url_query())
+            .method("billing::Client::quote", safe_for(RUN_SQL)),
         // Each makes a text safe, and other calls only look like these.
         Library::rust("quotes")
             .call("billing::quote", safe_for(RUN_SQL))

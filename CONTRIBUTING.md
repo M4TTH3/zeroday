@@ -58,6 +58,9 @@ Some changes need more than `cargo test`:
 # You changed the output on purpose. Look at the diff after this.
 UPDATE_SNAPSHOTS=1 cargo test format
 
+# You changed a library file of our own. This saves the list of all that they say.
+UPDATE_SNAPSHOTS=1 cargo test -p zeroday-libraries
+
 # The GitHub Action, without GitHub. This needs rustup and jq.
 action/test.sh
 

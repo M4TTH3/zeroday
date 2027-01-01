@@ -265,6 +265,16 @@ fn a_trait_of_a_library_adds_methods_to_other_types() {
     test.libraries("adds").scan().assert_expected();
 }
 
+/// The whole name counts, also for a type of the project, for `core` and behind an `Arc`.
+#[test]
+fn each_name_is_only_for_one_thing() {
+    let manifest = "[package]\nname = \"my-app\"\n[dependencies]\nacme = \"1\"\naxum = \"1\"\n\
+                    billing = \"1\"\npingora = \"1\"\nreqwest = \"1\"\nsqlx = \"1\"\n";
+    let test = case("names").file("Cargo.toml", manifest);
+    let test = test.rules("sql-injection,request-forgery");
+    test.libraries("names").scan().assert_expected();
+}
+
 /// In `db.acquire().await.explain("no database")?`, the last call only changes the error. So what
 /// comes out still is a connection, and what that makes safe is safe.
 #[test]

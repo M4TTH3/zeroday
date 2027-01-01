@@ -425,6 +425,21 @@ impl Effect {
         all
     }
 
+    /// Everything that it says, as somebody would write it down.
+    pub(super) fn text(&self) -> Vec<String> {
+        let does = self.does.iter();
+        let does = does.map(|(concept, number)| format!("does({}, {number})", concept.name()));
+        let mut all: Vec<String> = does.chain(self.risky()).collect();
+        if !self.without_a_type.is_empty() {
+            let names = self.without_a_type.join(", ");
+            all.push(format!("also_without_a_type({names})"));
+        }
+        if self.after_a_dot {
+            all.push("also_after_a_dot()".to_owned());
+        }
+        all
+    }
+
     /// Whether something in it can hide a bug.
     #[doc(hidden)]
     pub fn can_hide(&self) -> bool {

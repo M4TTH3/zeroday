@@ -183,6 +183,9 @@ fn a_number_that_no_call_has_is_listed() {
         c.drop(1, 2, 3); billing::log!(1, 2, 3); list.map(billing::quote);
     }";
     assert_eq!(found(code, library()), []);
+    let code = "fn a(list: List) { billing::quote(1); list.map(billing::quote); }";
+    let library = billing().call("billing::quote", passes_on(1));
+    assert_eq!(found(code, library), []);
 }
 
 #[test]

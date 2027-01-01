@@ -13,6 +13,7 @@ mod pattern;
 mod reader;
 mod results;
 mod signature;
+mod text;
 
 pub use all::Libraries;
 pub use effect::{

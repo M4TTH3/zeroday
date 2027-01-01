@@ -74,6 +74,10 @@ fn the_call_in_the_file_is_found() {
             ("", "billing::Client::new().quote(&name)"),
             ("", "billing::Client::connect(\"a\").unwrap().quote(&name)"),
             ("", "billing::Client::from_env()?.clone().quote(&name)"),
+            (
+                "",
+                "std::sync::Arc::new(billing::Client::from_env()?).quote(&name)",
+            ),
             ("use billing::Client as C;", "C::new().quote(&name)"),
             (
                 "mod own { pub fn quote(t: &str) -> String { t.to_owned() } }",
@@ -223,6 +227,29 @@ fn a_type_stays_if_a_call_gives_the_same_value() {
         async fn show(Query(name): Query<String>, x: billing::Client)";
     let body = "sqlx::query(&x.slow(1).quote(&name));";
     assert_eq!(found(start, body), 1);
+}
+
+/// A `clone` of an `Arc<Text>` is the one of the `Arc`, and not of the `Text`.
+#[test]
+fn a_method_can_be_of_what_is_around_the_type() {
+    let library = || Library::rust("billing").method("billing::Text::clone", passes_nothing_on());
+    for (ty, expected) in [("billing::Text", 0), ("Arc<billing::Text>", 1)] {
+        // For the second one, the type is only known from the value that goes in.
+        for body in [
+            "sqlx::query(&name.clone());",
+            "let text; text = name; sqlx::query(&text.clone());",
+        ] {
+            let code = format!(
+                "use std::sync::Arc;
+                async fn show(Query(name): Query<{ty}>) {{ {body} }}"
+            );
+            assert_eq!(
+                routes(&sql(), &code, library()),
+                (1, expected),
+                "{ty} {body}"
+            );
+        }
+    }
 }
 
 /// Code for another feature can have another import.
