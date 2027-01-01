@@ -14,6 +14,7 @@
 - Data that a method with a `&self` puts into a `DashMap`, a `RefCell` or an `ArcSwap` is followed.
 - A write goes only where it lands. After `app.store().add(name)`, only the `store` has the name, a clone keeps its own texts, and `users.get_mut(&id)?.name = name` changes no other field.
 - Data is followed into the `From` that runs behind `row.into()`.
+- What a `stream!` hands out in a loop is followed.
 - Functions that your own `macro_rules!` makes are followed like all others.
 - More code can be read: attributes on the fields of a pattern and on parameters, `dyn 'a + Load`, and pairs in a macro such as `"name" => user.name`.
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.

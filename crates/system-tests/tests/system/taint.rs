@@ -127,6 +127,11 @@ fn a_worker_gets_the_data() {
 }
 
 #[test]
+fn a_stream_hands_it_out() {
+    check("a_stream_hands_it_out");
+}
+
+#[test]
 fn a_pool_lends_the_connection() {
     check("a_pool_lends_the_connection");
 }

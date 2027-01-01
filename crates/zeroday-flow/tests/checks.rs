@@ -282,6 +282,12 @@ fn checks_that_say_less_than_it_seems() {
             fn check(n: &str) -> Result<(), E> { need!(n.len() > 1); if !LETTERS { return Err(E); } Ok(()) }",
             check,
         ),
+        // Nothing leaves in the middle of a pattern.
+        (
+            "macro_rules! t { (\"a\") => { Some('a') }; (\"b\") => { Some('b') }; ($e:expr) => { return $e } }
+            fn is_ok(n: &str) -> bool { LETTERS && matches!(n.chars().next(), t!(\"a\") | t!(\"b\")) }",
+            is_ok,
+        ),
     ];
     for (count, cases) in [(1, &bad[..]), (0, &safe[..])] {
         for (check, body) in cases {

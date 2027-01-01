@@ -135,8 +135,18 @@ fn closures_and_functions_that_are_passed_on() {
         "f { let q = tokio::spawn(build(p.name)).await; sqlx::query(&q); } async fn build(x: S) -> S { x }",
         "f { let mut s = JoinSet::new(); s.spawn(async move { p.name }); sqlx::query(&s.join_next().await); }",
         "f { let q = stream! { yield p.name; }; sqlx::query(&q.next().await); }",
+        "f { let q = stream! { for n in p.names { yield n; } yield last(); }; sqlx::query(&q.next().await); }",
         // The same way twice is still one bug.
         "f { let run = || sqlx::query(&p.name); run(); run(); }",
+    ]);
+}
+
+/// The code in it is read where it is defined, and does not stop the function there.
+#[test]
+fn a_macro_in_a_function() {
+    all_are_found(&[
+        "f { macro_rules! run { () => { sqlx::query(&p.name); } } if a { run!(); } }",
+        "f { macro_rules! stop { () => { return 1 } } if a { stop!(); } sqlx::query(&p.name); }",
     ]);
 }
 

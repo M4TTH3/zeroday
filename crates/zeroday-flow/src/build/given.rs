@@ -6,7 +6,8 @@ use std::collections::HashSet;
 
 use zeroday_ast::{Kind, NodeId, Place};
 
-use super::{Builder, Link, MAX_TARGETS, OpenCall, Setting};
+use super::calls::OpenCall;
+use super::{Builder, Link, MAX_TARGETS, Setting};
 use crate::fields::Path;
 use crate::graph::{Action, Value, Var};
 

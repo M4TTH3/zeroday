@@ -7,11 +7,14 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use zeroday_ast::steps;
 use zeroday_ast::{Kind, NodeId, OfResult, Place, Type, only_says_that_it_stopped};
 
-use super::{Builder, FIXED, OpenCall};
+use super::calls::OpenCall;
+use super::reading::Reading;
+use super::{Builder, Exit, FIXED, LastError};
 use crate::fields::Path;
-use crate::graph::{About, Action, Test, Value};
+use crate::graph::{About, Action, Value};
 use crate::library;
 
 impl Builder<'_> {
@@ -112,11 +115,22 @@ impl Builder<'_> {
         if is_plain || self.has_harmless_error(code, depth) {
             return error;
         }
+        if let Some(last) = &self.last_error
+            && (last.block, last.by, last.result) == (self.current, node, value)
+        {
+            return last.error;
+        }
         let all = self.made_of(node, vec![error, value.part(Path::FINE)]);
         if let Value::In(new, ..) = all {
             // It is still about the same call, if that was a check.
             self.vars[new.0 as usize].call = self.vars[var.0 as usize].call;
         }
+        self.last_error = Some(LastError {
+            block: self.current,
+            by: node,
+            result: value,
+            error: all,
+        });
         all
     }
 
@@ -125,22 +139,17 @@ impl Builder<'_> {
         error.is_some_and(|error| only_says_that_it_stopped(&error.name))
     }
 
-    /// The two ways after `code?`. The one with the error goes to `leave`.
-    pub(super) fn return_error(&mut self, node: NodeId, code: NodeId, value: Value, leave: usize) {
-        let no = self.new_block();
-        self.go(no, Some(Test::is(value, false)));
-        self.split(Some(Test::is(value, true)));
-        let yes = std::mem::replace(&mut self.current, no);
+    /// What `code?` gives back if there is an error. `None` if nobody asks for that.
+    pub(super) fn error_to_return(&self, reading: &Reading, result: steps::Var) -> Option<Value> {
+        let code = reading.source(result)?;
+        if !self.follows_errors() {
+            return None;
+        }
         // Only what somebody put into an error counts. A library could do that with all that it
         // gets, but few do, and there is a `?` after most calls.
         let ty = self.result_type(code, 0);
-        if !self.only_stops(ty.as_ref()) && !self.is_option(code) {
-            let error = value.part(Path::ERROR);
-            let error = self.ask_about(node, vec![error], About::NewError);
-            self.fail_with(node, error);
-        }
-        self.go(leave, None);
-        self.current = yes;
+        let is_plain = self.only_stops(ty.as_ref()) || self.is_option(code);
+        (!is_plain).then(|| reading.value(result).part(Path::ERROR))
     }
 
     /// Adds an error to what the function gives.
@@ -150,8 +159,7 @@ impl Builder<'_> {
             true => self.ask_about(node, vec![error], About::Error),
             false => error,
         };
-        let exit = self.exits.iter().rfind(|exit| exit.is_function);
-        if let Some(result) = exit.map(|exit| exit.result) {
+        if let Some(&Exit { result, .. }) = self.exits.last() {
             self.step(node, Action::Add(result, Path::ERROR, error));
         }
     }
