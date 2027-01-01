@@ -506,8 +506,9 @@ impl Body {
     }
 
     /// The variables that have the value of some code. There are none if the code gives nothing, such
-    /// as a `while`, or is not in this function. There are several if the code has steps in more than
-    /// one place, as a `finally` does.
+    /// as a `while`, or is not in this function. In `if a && b { .. }`, the `a && b` has none either,
+    /// because only its answers count. There are several if the code has steps in more than one place,
+    /// as a `finally` does.
     pub fn values_of(&self, code: NodeId) -> impl Iterator<Item = Var> {
         let start = self.values.partition_point(|&(node, _)| node < code);
         let all = self.values[start..].iter();

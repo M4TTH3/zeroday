@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use zeroday_ast::steps::{Reader, StepKind};
-use zeroday_ast::{NodeId, Order, Place, Project};
+use zeroday_ast::{Kind, NodeId, Order, Place, Project};
 
 fn project(code: &str) -> Project {
     let tree = zeroday_rust::read(code.to_owned());
@@ -14,16 +14,26 @@ fn project(code: &str) -> Project {
     )
 }
 
-/// Every function of a project, with the steps of each.
+/// Every function and every condition of a project, with the steps of each.
 fn check_all(path: &str, project: &Project, found: &mut Vec<String>) {
     for (file, one) in project.files() {
         let tree = &one.tree;
-        for node in tree.nodes().filter(|&node| Order::is_root(tree.kind(node))) {
-            let place = Place { file, node };
+        let Some(language) = tree.language() else {
+            continue;
+        };
+        for node in tree.nodes() {
             let line = tree.line(tree.node(node).span.start);
             for reader in [Reader::Order, Reader::Data] {
-                let language = tree.language();
-                let body = language.and_then(|language| language.body(project, place, reader));
+                let body = match *tree.kind(node) {
+                    Kind::If { condition, .. } | Kind::While { condition, .. } => {
+                        let node = condition;
+                        language.question(project, Place { file, node }, reader)
+                    }
+                    ref kind if Order::is_root(kind) => {
+                        language.body(project, Place { file, node }, reader)
+                    }
+                    _ => None,
+                };
                 for mistake in body.iter().flat_map(|body| body.mistakes(one)) {
                     found.push(format!("{path}:{line} {reader:?} {mistake}"));
                 }
@@ -875,6 +885,128 @@ b7:
      end
 "#,
     );
+}
+
+/// Small pieces of code, each with the steps that could go wrong.
+#[test]
+fn small_code_has_the_right_steps() {
+    for (code, expected) in [
+        // The `n` is not all.
+        (
+            "fn f(a: A) { let Some(n @ Some(m)) = a else { return }; }",
+            "n = copy _1.some\n     m = copy _1.some.some\n",
+        ),
+        // Counted from the end, also if nothing is before the `..`.
+        ("fn f(a: A) { let T(.., b) = a; }", "b = copy _1.T.last-0\n"),
+        // An empty list is a question.
+        (
+            "fn f(a: A) { match a { [] => 1, _ => 2 }; }",
+            "branch _1 is like []:",
+        ),
+        // What comes before the dot is the first input.
+        (
+            "fn f(a: A, c: C) { a.b(c); }",
+            "_2 = ref a\n     _3 = copy c\n     _4 = call .b(_2, _3)\n",
+        ),
+        (
+            "fn f(a: A, c: C) { let (b, (d, e)) = (a, (c, 1)); }",
+            "b = copy _2\n     d = copy _3\n     e = copy _4\n",
+        ),
+        ("fn f(a: A) { let b = Some(a); }", "make {some: _1}\n"),
+        // Only once, also if it is used twice.
+        ("fn f(a: A) { let b = || a + a; }", "function [a]\n"),
+        // The macro can leave the loop, which has no value then.
+        (
+            "macro_rules! stop { () => { break } }
+            fn f(a: bool) { let b = loop { if a { break 1; } stop!(); }; }",
+            "_4 = call stop!()\n     goto b7\nb7:  _3 = const ()\n",
+        ),
+    ] {
+        let steps = steps(code, Reader::Order);
+        assert!(steps.contains(expected), "{code}\n{expected}\n{steps}");
+    }
+}
+
+/// A condition on its own gives yes or no.
+#[test]
+fn a_condition_can_have_steps_of_its_own() {
+    let project = project("fn f(a: bool) { if !a { b(); } }");
+    let (file, one) = project.files().next().unwrap();
+    let tree = &one.tree;
+    let text = |node: &NodeId| tree.text(tree.node(*node).span);
+    let node = tree.nodes().find(|node| text(node) == "!a").unwrap();
+    let language = tree.language().unwrap();
+    let question = language.question(&project, Place { file, node }, Reader::Order);
+    let question = question.unwrap();
+    assert_eq!(question.mistakes(one), [""; 0]);
+    let expected = "\
+b0:  _1 = copy a
+     branch _1 is true: b1, else b2
+b1:  mark a is true
+     goto b4
+b2:  mark a is false
+     goto b3
+b3:  mark !a is true
+     _3 = const true
+     end value _3
+b4:  mark !a is false
+     goto b5
+b5:  _2 = const false
+     end value _2
+";
+    assert_eq!(question.text(one), expected);
+}
+
+/// How many values some code has.
+#[test]
+fn code_knows_its_value() {
+    let code = "fn f(a: A, b: bool) {
+        let c = a.b.c(1);
+        let d = !b;
+        let e = b && c;
+        if b || d { run(|| g(e)); }
+        while b {}
+        return d;
+    }";
+    let project = project(code);
+    let (file, one) = project.files().next().unwrap();
+    let tree = &one.tree;
+    let find = |text: &str| {
+        let mut all = tree.nodes();
+        let node = all.find(|&node| tree.text(tree.node(node).span) == text);
+        node.unwrap_or_else(|| panic!("{text}"))
+    };
+    let is_root = |&node: &NodeId| Order::is_root(tree.kind(node));
+    let node = tree.nodes().find(is_root).unwrap();
+    let language = tree.language().unwrap();
+    let place = Place { file, node };
+    let body = language.body(&project, place, Reader::Data).unwrap();
+    for (code, count) in [
+        ("a.b", 1),
+        ("a.b.c(1)", 1),
+        ("c", 1),
+        ("1", 1),
+        ("!b", 1),
+        ("b && c", 1),
+        ("|| g(e)", 1),
+        ("run(|| g(e))", 1),
+        // These give nothing.
+        ("while b {}", 0),
+        ("return d", 0),
+        // Only the answers count here.
+        ("b || d", 0),
+        // It is in the closure.
+        ("g(e)", 0),
+    ] {
+        let node = find(code);
+        let values: Vec<_> = body.values_of(node).collect();
+        assert_eq!(values.len(), count, "{code}");
+        let made = values.iter().filter_map(|&var| body.made_by(var));
+        assert!(
+            made.map(|step| step.node).all(|made| made == node),
+            "{code}"
+        );
+    }
 }
 
 /// Checks the steps for both readers, for code where they do not agree yet.

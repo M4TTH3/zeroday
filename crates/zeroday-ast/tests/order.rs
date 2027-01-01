@@ -407,6 +407,11 @@ fn what_comes_after() {
             "b | end",
         ),
         ("a(); unsafe { b(); } c();", "b c | end"),
+        // An own macro can do it too.
+        (
+            "macro_rules! next { () => { continue } } loop { c(); a(); next!(); b(); }",
+            "c a next |",
+        ),
     ] {
         assert_eq!(around_a(body)[0], expected, "{body}");
     }
@@ -563,6 +568,12 @@ fn an_own_macro_can_leave_the_function() {
             "() => { if x { break; } }",
             "loop { own!(); b(); } c();",
             "own b c | end",
+        ),
+        // Each arm leaves, so nothing in it goes on.
+        (
+            "($x:expr) => { return match $x { 1 => 2, _ => 3 } }",
+            "own!(1); b();",
+            "own | return",
         ),
         // Nobody knows if it runs its input.
         (
@@ -888,6 +899,13 @@ fn each_last_value_is_an_exit() {
         ("loop { a(); }", vec![]),
         ("panic!()", vec!["panic: panic!()"]),
         ("x?", vec!["error: x?", "end: x?"]),
+        // One way to the last one is enough.
+        (
+            "if x { a(); } else { return b(); } c()",
+            vec!["return: return b()", "end: c()"],
+        ),
+        // It leaves the loop that the macro makes of it, and not the function.
+        ("each!(x, { break; }); a()", vec!["end: a()"]),
     ] {
         assert_eq!(ends(body), expected, "{body}");
     }

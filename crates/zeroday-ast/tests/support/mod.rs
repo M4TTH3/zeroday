@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses some of it")]
 
+pub mod words;
+
 use zeroday_ast::{Certainty, Kind, NodeId, Place, Project};
 
 pub fn project(files: &[(&str, &str)]) -> Project {

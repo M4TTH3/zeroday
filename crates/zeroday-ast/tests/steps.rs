@@ -1,98 +1,13 @@
 //! Core steps that are put together by hand, without the code of a language.
 
+mod support;
+
+use support::words::Words;
 use zeroday_ast::steps::{
     Body, BodyBuilder, BuiltIn, Callee, Const, EndKind, Is, Language, Mark, Part, Reader, Shape,
     Sign, Spot, StepKind, Test, Var,
 };
-use zeroday_ast::{
-    ExitKind, FileId, Kind, NodeId, Order, Place, Project, Span, Tree, TreeBuilder, name_in_text,
-};
-
-/// A file in a language where each word is a step, and the function is all of it.
-struct Words {
-    project: Project,
-    file: FileId,
-    root: NodeId,
-}
-
-impl Words {
-    fn new(text: &str) -> Self {
-        let mut tree = TreeBuilder::default();
-        let mut start = 0;
-        let words: Vec<NodeId> = text
-            .split(' ')
-            .map(|word| {
-                let span = Span {
-                    start,
-                    end: start + word.len() as u32,
-                };
-                start = span.end + 1;
-                let segments = vec![span];
-                let types = Vec::new();
-                tree.add(Kind::Path { segments, types }, span)
-            })
-            .collect();
-        let span = Span {
-            start: 0,
-            end: text.len() as u32,
-        };
-        let body = tree.add(
-            Kind::Block {
-                label: None,
-                body: words,
-                value: None,
-            },
-            span,
-        );
-        let root = tree.add(Kind::Async { body }, span);
-        let other = Span { start: 0, end: 0 };
-        let other = tree.add(Kind::File { items: Vec::new() }, other);
-        let file = tree.add(
-            Kind::File {
-                items: vec![root, other],
-            },
-            span,
-        );
-        let tree = tree.finish(file, text.to_owned());
-        let files = vec![("words".to_owned(), tree)];
-        let project = Project::new(files, Vec::new(), zeroday_libraries::known());
-        let file = project.files().next().unwrap().0;
-        Words {
-            project,
-            file,
-            root,
-        }
-    }
-
-    fn tree(&self) -> &Tree {
-        &self.project.file(self.file).tree
-    }
-
-    fn word(&self, word: &str) -> NodeId {
-        let tree = self.tree();
-        let mut all = tree.nodes();
-        let is_it = |&id: &NodeId| tree.text(tree.node(id).span) == word;
-        all.find(is_it).unwrap()
-    }
-
-    fn text(&self, body: &Body) -> String {
-        body.text(self.project.file(self.file))
-    }
-
-    /// What runs after what, with only the code of each place.
-    fn order(&self, body: &Body) -> String {
-        let tree = self.tree();
-        let text = Order::of_steps(tree, body).text(tree);
-        tree.nodes().fold(text, |text, node| {
-            let code = tree.text(tree.node(node).span);
-            text.replace(&name_in_text(tree, node), &format!("`{code}`"))
-        })
-    }
-
-    fn mistakes(&self, body: &Body) -> Vec<String> {
-        body.mistakes(self.project.file(self.file))
-    }
-}
+use zeroday_ast::{ExitKind, Kind, NodeId, Place, Project};
 
 fn constant(body: &mut BodyBuilder, node: NodeId) -> Var {
     let to = body.var();
@@ -303,6 +218,47 @@ fn a_value_that_one_way_does_not_set_is_a_mistake() {
     assert_eq!(words.mistakes(&body), ["b3 reads _1, which has no value"]);
 }
 
+/// Each of these reads a variable in another way.
+#[test]
+fn a_value_from_nowhere_is_always_a_mistake() {
+    let words = Words::new("one two");
+    let one = words.word("one");
+    let reads: [&dyn Fn(Var, Var) -> StepKind; 5] = [
+        &|to, from| StepKind::Copy {
+            to,
+            from: Spot::from(to).part(Part::At(from)),
+        },
+        &|to, from| StepKind::Make {
+            to,
+            what: Shape::Tuple,
+            parts: Box::default(),
+            base: Some(from),
+        },
+        &|to, from| StepKind::Replace {
+            at: to.into(),
+            from,
+        },
+        &|to, from| StepKind::Call {
+            to,
+            callee: Callee::Value(from),
+            args: Box::default(),
+        },
+        &|to, from| StepKind::Unknown {
+            to,
+            uses: Box::new([from]),
+        },
+    ];
+    for read in reads {
+        let mut body = BodyBuilder::new(words.root);
+        let known = constant(&mut body, one);
+        let unknown = body.var();
+        body.done_by(one, read(known, unknown));
+        end(&mut body, one);
+        let expected = ["b0 reads _1, which has no value"];
+        assert_eq!(words.mistakes(&body.finish()), expected);
+    }
+}
+
 #[test]
 fn a_step_about_other_code_is_a_mistake() {
     let words = Words::new("ask yes no after");
@@ -455,6 +411,7 @@ fn code_can_have_several_values() {
         end(&mut body, ask);
         value
     });
+    assert_eq!(body.value_of(close), Some(values[1]));
     let body = body.finish();
     assert_eq!(words.mistakes(&body), [""; 0]);
     assert!(body.values_of(close).eq(values));
@@ -471,6 +428,31 @@ fn a_value_knows_the_step_that_made_it() {
     assert_eq!(made(var(2, 1)), Some(words.word("no")));
     // This one is set on both sides.
     assert_eq!(made(var(2, 2)), None);
+}
+
+/// Two empty sides of an `if` do the same.
+#[test]
+fn several_ways_to_one_block_are_one() {
+    let words = Words::new("ask after");
+    let [ask, after] = ["ask", "after"].map(|word| words.word(word));
+    let mut body = BodyBuilder::new(words.root);
+    let (one, other, last) = (body.block(), body.block(), body.block());
+    body.any_of(ask, vec![one, other, last]);
+    for side in [one, other] {
+        body.start(side);
+        body.goto(ask, last);
+    }
+    body.start(last);
+    body.done(after);
+    end(&mut body, after);
+    let body = body.finish();
+    assert_eq!(words.mistakes(&body), [""; 0]);
+    let expected = "\
+b0:  goto b1
+b1:  done after
+     end value
+";
+    assert_eq!(words.text(&body), expected);
 }
 
 #[test]
