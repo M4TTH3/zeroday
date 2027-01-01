@@ -265,6 +265,14 @@ fn a_trait_of_a_library_adds_methods_to_other_types() {
     test.libraries("adds").scan().assert_expected();
 }
 
+/// In `db.acquire().await.explain("no database")?`, the last call only changes the error. So what
+/// comes out still is a connection, and what that makes safe is safe.
+#[test]
+fn a_call_can_give_the_same_value_again() {
+    let test = case("again").rules("sql-injection").libraries("again");
+    test.scan().assert_expected();
+}
+
 /// Everything else can hide a bug in every rule, so there it has to be sure.
 #[test]
 fn a_cleaner_counts_if_it_is_sure() {
@@ -326,12 +334,12 @@ fn what_an_entry_says_for_nothing_is_a_problem() {
     let expected = [
         ". the library file nothing gives types that neither the code nor a library file knows. Is \
          it a typo? billing::connect gives billing::Poll",
-        ". the library file nothing has a `returns` for your own code, where it does not count. \
-         zeroday reads the type there. crate::open",
         ". the library file nothing makes something safe for what no call in a library file does, \
          so this does nothing. Is it a typo? billing::quote has safe_for(run-sqll)",
         ". the library file nothing says that the client itself is dangerous. Argument 0 is the \
          value before the dot, and the first one in the brackets is 1. billing::Pool::execute",
+        ". the library file nothing says what type your own code gives, where that does not count. \
+         zeroday reads it there. crate::open",
         ". the library file nothing takes away dangers that zeroday does not see there, so this \
          does nothing. billing::parse has does_not(run-sql)",
     ];

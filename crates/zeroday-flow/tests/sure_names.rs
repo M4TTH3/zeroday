@@ -4,7 +4,9 @@
 mod support;
 
 use support::{routes, routes_in};
-use zeroday_ast::{Library, Package, RUN_SQL, empties, passes_nothing_on, safe_for};
+use zeroday_ast::{
+    Library, Package, RUN_SQL, empties, gives_itself, passes_nothing_on, returns, safe_for,
+};
 use zeroday_flow::{Taint, call, web_request_params};
 
 fn sql() -> Taint {
@@ -177,6 +179,50 @@ fn a_trait_of_a_library_can_be_for_types_of_rust() {
             ),
         ],
     );
+}
+
+/// A call can give back what it was called on, so the value still is of the same type.
+#[test]
+fn a_type_stays_if_a_call_gives_the_same_value() {
+    let library = || {
+        billing()
+            .method("billing::Client::slow", gives_itself())
+            .method("billing::Explain::explain", gives_itself())
+            .method(
+                "billing::Client::open",
+                returns("Result<billing::Client, _>"),
+            )
+    };
+    let start =
+        "use billing::Explain; async fn show(Query(name): Query<String>, x: billing::Client)";
+    let found = |start: &str, body: &str| {
+        let code = format!("{start} {{ {body} }}");
+        assert_eq!(routes(&sql(), &code, billing()).1, 1, "{code}");
+        routes(&sql(), &code, library()).1
+    };
+    for body in [
+        "sqlx::query(&x.open().explain(1)?.quote(&name));",
+        "let c = x.open().explain(1)?.slow(1).slow(2); sqlx::query(&c.quote(&name));",
+        "let c = x.open().explain(1).unwrap(); sqlx::query(&c.quote(&name));",
+    ] {
+        assert_eq!(found(start, body), 0, "{body}");
+    }
+    for body in [
+        "sqlx::query(&x.open().explain(1)?.fast().quote(&name));",
+        "sqlx::query(&load().explain(1)?.quote(&name));",
+    ] {
+        assert_eq!(found(start, body), 1, "{body}");
+    }
+    // Without the trait, this is a method of nobody knows what.
+    let start = start.replace("billing::Explain", "other::Explain");
+    let body = "sqlx::query(&x.open().explain(1)?.quote(&name));";
+    assert_eq!(found(&start, body), 1);
+    // A trait of yours can have a `slow` too, and that one comes first.
+    let start = "trait Q { fn slow(self, n: u8) -> Q2; }
+        impl Q for billing::Client { fn slow(self, n: u8) -> Q2 { Q2 } }
+        async fn show(Query(name): Query<String>, x: billing::Client)";
+    let body = "sqlx::query(&x.slow(1).quote(&name));";
+    assert_eq!(found(start, body), 1);
 }
 
 /// Code for another feature can have another import.

@@ -2,7 +2,7 @@
 
 use zeroday::sdk::{
     Concept, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, does,
-    does_not, empties, passes_nothing_on, passes_on, returns, safe_for, sends_to,
+    does_not, empties, gives_itself, passes_nothing_on, passes_on, returns, safe_for, sends_to,
 };
 
 /// What only the files of this user do.
@@ -44,6 +44,15 @@ pub fn all() -> Vec<Library> {
             .method("billing::Run::run_on", does(RUN_SQL, 0))
             .method("billing::Run::quoted", safe_for(RUN_SQL))
             .method("billing::Run::rows", passes_nothing_on()),
+        // Calls that give the same value again.
+        Library::rust("again")
+            .method(
+                "billing::Pool::acquire",
+                returns("Result<billing::Conn, billing::Error>"),
+            )
+            .method("billing::Conn::quote", safe_for(RUN_SQL))
+            .method("billing::Conn::with_timeout", gives_itself())
+            .method("billing::Explain::explain", gives_itself()),
         // Each makes a text safe, and other calls only look like these.
         Library::rust("quotes")
             .call("billing::quote", safe_for(RUN_SQL))

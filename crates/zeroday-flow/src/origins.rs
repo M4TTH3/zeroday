@@ -9,6 +9,7 @@ use zeroday_ast::{
     CallFact, File, FileId, NodeId, Passes, Place, Project, Type, TypeFact, fits_end, has_method,
 };
 
+use crate::foreign;
 use crate::graph::{Action, Graph, Value, Var};
 use crate::library;
 use crate::taint::NameFit;
@@ -51,20 +52,18 @@ pub enum Through {
     SameValue,
 }
 
-/// Methods that give the same value, or the one in a `Result`.
-const GIVES_ITSELF: [&str; 12] = [
+/// Methods of Rust that give the same value, or the one in a `Result`.
+const GIVES_ITSELF: [&str; 10] = [
     "as_mut",
     "as_ref",
     "borrow",
     "borrow_mut",
     "clone",
-    "context",
     "expect",
     "map_err",
     "to_owned",
     "unwrap",
     "unwrap_or_default",
-    "with_context",
 ];
 
 /// Whether a function of a library makes a value of the type that it belongs to, by its name.
@@ -247,7 +246,7 @@ impl<'a> Origins<'a> {
         };
         let first = call.args.first().map(|&first| vec![first]);
         if self.is_method(step.node) {
-            return first.filter(|_| GIVES_ITSELF.contains(&self.name(step.node)));
+            return first.filter(|_| self.gives_itself(step.node, ty));
         }
         let names = self.full_names(step.node);
         let all = |is_it: &dyn Fn(&str) -> bool| {
@@ -262,6 +261,27 @@ impl<'a> Origins<'a> {
             })
         };
         all(&makes_it).then(Vec::new)
+    }
+
+    /// Whether a method gives the value before the dot again, if that is of the type `ty`.
+    fn gives_itself(&self, call: NodeId, ty: &str) -> bool {
+        let name = self.name(call);
+        let call = Place {
+            file: self.file_id,
+            node: call,
+        };
+        let ours = self.project.effect_of(name);
+        let mut yours = self.project.libraries().your_methods(name).iter();
+        GIVES_ITSELF.contains(&name)
+            || ours.is(CallFact::GivesItself)
+            || yours.any(|one| {
+                let is_added = || {
+                    let name = format!("{}::{name}", one.owner);
+                    self.project.is_surely_of_trait(call, &name)
+                };
+                let is_of_type = || one.owner == ty && !foreign::can_be_added(self.project, call);
+                one.gives_itself && (is_of_type() || is_added())
+            })
     }
 
     /// Whether a value can be from there.

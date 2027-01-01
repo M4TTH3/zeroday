@@ -1290,6 +1290,10 @@ impl<'a> Search<'a> {
                 return Some(ty).filter(Type::is_known);
             }
         }
+        let of_added = |on: &Type| self.added_method(call, on, method, args);
+        if let Some(ty) = owner.as_ref().and_then(of_added) {
+            return Some(ty).filter(Type::is_known);
+        }
         if let Some(ty) = self.read_by_library(call, owner.as_ref(), (method, types, args)) {
             return Some(ty);
         }
@@ -1466,6 +1470,40 @@ impl<'a> Search<'a> {
         })
     }
 
+    /// What a library file says about a method in this type or trait, for a value of the type `on`.
+    fn described(
+        &self,
+        call: Place,
+        owner: &str,
+        on: &Type,
+        method: &str,
+        args: &[NodeId],
+    ) -> Option<Type> {
+        let types = match self.project.file(call.file).tree.kind(call.node) {
+            Kind::MethodCall { types, .. } => &types[..],
+            _ => &[],
+        };
+        let at = |node| Place { node, ..call };
+        let known = Call {
+            types: types.len(),
+            written: &|number| self.written(at(*types.get(number)?)),
+            first: &|| self.value(at(*args.first()?)),
+        };
+        let libraries = self.project.libraries();
+        libraries.type_of_method(owner, on, method, &known)
+    }
+
+    /// The same for a method that a trait of a library adds to a type of Rust.
+    fn added_method(&self, call: Place, on: &Type, method: &str, args: &[NodeId]) -> Option<Type> {
+        let yours = self.project.libraries().your_methods(method).iter();
+        yours
+            .filter(|one| {
+                let name = format!("{}::{method}", one.owner);
+                self.project.is_surely_of_trait_on(on, call, &name)
+            })
+            .find_map(|one| self.described(call, one.owner, on, method, args))
+    }
+
     /// The same for a method of the standard library.
     fn std_method(&self, call: Place, on: &Type, method: &str, args: &[NodeId]) -> Option<Type> {
         let tree = &self.project.file(call.file).tree;
@@ -1488,17 +1526,7 @@ impl<'a> Search<'a> {
             }
             return Some(ty);
         }
-        let types = match tree.kind(call.node) {
-            Kind::MethodCall { types, .. } => &types[..],
-            _ => &[],
-        };
-        let known = Call {
-            types: types.len(),
-            written: &|number| self.written(arg(*types.get(number)?)),
-            first: &|| self.value(arg(*args.first()?)),
-        };
-        let libraries = self.project.libraries();
-        if let Some(ty) = libraries.type_of_method(on, method, &known) {
+        if let Some(ty) = self.described(call, &on.name, on, method, args) {
             return Some(ty);
         }
         let &[node] = args else { return None };

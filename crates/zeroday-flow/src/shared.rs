@@ -501,13 +501,10 @@ fn is_plain(project: &Project, name: &str) -> bool {
     }
     let last = name.rsplit("::").next().unwrap_or(name);
     project.type_is(last, TypeFact::OnlyItsOwn)
+        || project.type_is(name, TypeFact::OnlyData)
         || library::cannot_hold_text(project.libraries(), name)
         || matches!(
             last,
             "Box" | "Bytes" | "Error" | "Option" | "Result" | "str"
-        )
-        || matches!(
-            name,
-            "serde_json::Map" | "serde_json::Value" | "serde_yaml::Value" | "toml::Value"
         )
 }

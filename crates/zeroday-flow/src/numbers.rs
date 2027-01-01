@@ -1,6 +1,6 @@
 //! Numbers that a program reads out of a file, a connection or bytes.
 
-use zeroday_ast::{CallCode, CreatedFrom, Kind, Place, Project, Takes, Through};
+use zeroday_ast::{CallCode, CallFact, CreatedFrom, Kind, Place, Project, Takes, Through};
 
 use crate::taint::{Function, Origin, Picked, Source};
 
@@ -74,16 +74,6 @@ const LENGTHS: &[&str] = &[
     "read_varint32",
     "read_varint64",
     "read_varint_async",
-];
-
-/// More of those, with names that alone could be anything.
-const FULL_NAMES: &[&str] = &[
-    "leb128::read::signed",
-    "leb128::read::unsigned",
-    "unsigned_varint::decode::u128",
-    "unsigned_varint::decode::u32",
-    "unsigned_varint::decode::u64",
-    "unsigned_varint::decode::usize",
 ];
 
 /// Types of an input with bytes.
@@ -189,11 +179,13 @@ fn read_by(project: &Project, function: Place) -> Option<u128> {
         let (ty, _) = TYPES.iter().find(|(ty, _)| is_it(ty))?;
         return largest_of(ty);
     }
-    let is_full = |full: &&&str| {
-        let last = full.rsplit("::").next();
-        last == Some(name) && project.is_named(function, full)
-    };
-    if LENGTHS.contains(&name) || FULL_NAMES.iter().find(is_full).is_some() {
+    // More of those, with names that alone could be anything.
+    let mut others = project.libraries().entries_with(name);
+    let is_described = others.any(|entry| {
+        let full = || format!("{}::{name}", entry.owner.unwrap_or_default());
+        entry.effect.is(CallFact::ReadsNumber) && project.is_named(function, &full())
+    });
+    if LENGTHS.contains(&name) || is_described {
         return Some(u64::MAX.into());
     }
     let mut read = READS.iter().filter_map(|start| name.strip_prefix(start));

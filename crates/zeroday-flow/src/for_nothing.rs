@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Concept, Described, Project};
+use zeroday_ast::{CallFact, Concept, Described, Project};
 
 use crate::library::sounds_like_a_client;
 use crate::mistakes::Wrong;
@@ -60,7 +60,8 @@ impl<'a> ForNothing<'a> {
         wrong.extend(unknown.map(|&concept| Wrong::NobodyDoes(concept)));
         // Nobody reads what a macro gives.
         let is_read = self.project.is_own(call.name) && !call.name.ends_with('!');
-        if effect.returns.is_some() && is_read {
+        let says_a_type = effect.returns.is_some() || effect.is(CallFact::GivesItself);
+        if says_a_type && is_read {
             wrong.push(Wrong::OwnType);
             return wrong;
         }

@@ -3,7 +3,7 @@
 //! The engine only asks here. Our own library files are in the crate `zeroday-libraries`, one for
 //! each library. Users can add theirs, which count before ours.
 
-use crate::facts::{PackageFact, TypeFact};
+use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::Framework;
 use crate::name::problem_of;
 
@@ -17,7 +17,7 @@ mod signature;
 pub use all::Libraries;
 pub use effect::{
     Adds, Concept, Effect, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds,
-    also_after_a_dot, does, does_not, empties, in_map, is, makes, of_result, passes,
+    also_after_a_dot, does, does_not, empties, gives_itself, in_map, is, makes, of_result, passes,
     passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query, sends_to,
 };
 pub(crate) use signature::Call;
@@ -154,6 +154,11 @@ impl Library {
 
     fn describe(mut self, name: &'static str, is_method: bool, effect: Effect) -> Self {
         self.check(name, name.strip_suffix('!').unwrap_or(name));
+        if !is_method && effect.is(CallFact::GivesItself) && self.problem.is_none() {
+            self.problem = Some(format!(
+                "{name} is no method, so it cannot have gives_itself(). Write returns(\"(T) -> T\")"
+            ));
+        }
         self.calls.push(Described {
             name,
             is_method,
@@ -655,6 +660,7 @@ mod tests {
             (passes_nothing_on(), true),
             (safe_for(RUN_SQL), true),
             (safe_in_url_query(), true),
+            (gives_itself(), true),
             (does_not(RUN_SQL), true),
             (empties(0), true),
             (adds(1).to(0), true),
@@ -735,6 +741,11 @@ mod tests {
                     .call("quote", passes_on(0)),
                 "nothing in Rust can have the name \"my-lib::A::b\". Write my_lib for a library \
                  called my-lib",
+            ),
+            (
+                file().call("billing::same", gives_itself()),
+                "billing::same is no method, so it cannot have gives_itself(). Write \
+                 returns(\"(T) -> T\")",
             ),
             (
                 file().harmless_types(&["billing::Id", "Id"]),

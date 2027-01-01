@@ -23,6 +23,17 @@ pub struct Libraries {
     pub(super) your_results: Results,
     /// The same by the last name of the call, for `--strict`.
     your_guesses: HashMap<&'static str, Vec<Guess>>,
+    /// The methods of the user that say what type comes out, by their last name.
+    your_methods: HashMap<&'static str, Vec<YourMethod>>,
+}
+
+/// A method of a library that says what type comes out.
+#[derive(Debug)]
+pub struct YourMethod {
+    /// Its type or trait.
+    pub owner: &'static str,
+    /// See [`gives_itself`](super::gives_itself).
+    pub gives_itself: bool,
 }
 
 /// The types that may come out of a call, because a user says so.
@@ -277,6 +288,16 @@ impl Libraries {
         }
         for call in files.iter().flat_map(|file| &file.calls) {
             let entry = call.entry();
+            let gives_itself = entry.effect.is(CallFact::GivesItself);
+            if let (true, Some(owner)) = (entry.is_method, entry.owner)
+                && (gives_itself || entry.effect.returns.is_some())
+            {
+                let methods = self.your_methods.entry(entry.name).or_default();
+                methods.push(YourMethod {
+                    owner,
+                    gives_itself,
+                });
+            }
             let Some(text) = entry.effect.may_return else {
                 continue;
             };
@@ -300,6 +321,11 @@ impl Libraries {
     /// Whether the user says that a type of a library is harmless, by its full name.
     pub fn is_harmless_for_you(&self, name: &str) -> bool {
         self.your_harmless_types.contains(name)
+    }
+
+    /// The methods with this name for which the user says what type comes out.
+    pub fn your_methods(&self, name: &str) -> &[YourMethod] {
+        self.your_methods.get(name).map_or(&[], Vec::as_slice)
     }
 
     /// What may come out of the calls with this last name, in a scan with `--strict`. This must not

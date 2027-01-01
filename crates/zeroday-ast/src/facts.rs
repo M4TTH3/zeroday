@@ -119,6 +119,10 @@ pub enum CallFact {
     SameParts,
     /// It is an item of a list, as it is. That of a map is only a part of what it holds.
     Item,
+    /// It is the value before the dot again. In a `Result`, the error can be another one.
+    GivesItself,
+    /// It is a whole number out of bytes, and whoever made those can choose it.
+    ReadsNumber,
     /// It is the same value in another form, as after `name.as_str()`.
     View,
     /// It is the same text, or something about it, and the call does not change it.
@@ -277,6 +281,8 @@ pub enum TypeFact {
     Client,
     /// It is no client, though its name ends like one, such as the header `Connection`.
     NoClient,
+    /// It only holds texts, numbers, and lists and maps of those.
+    OnlyData,
     /// It names another type that it only gets, or that is somewhere else.
     OnlyNames,
     /// It is the address of a computer. That has no text, but it can be one that only the server

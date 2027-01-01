@@ -11,6 +11,13 @@ pub struct NoLibraryNames {
 }
 
 /// Where the engine still has such names. Each is a file, or a function or constant in one.
+///
+/// The rule does not find all of them:
+///
+/// - It sees functions and paths, and no types or packages such as `PgPool` or `tower`.
+/// - It does not look at the SDK and the built in rules, which know web frameworks by name.
+/// - `work_of` is here for `tokio`, but it also knows the `spawn` of `actix`. Nobody can describe the
+///   one of another runtime.
 const STILL_THERE: &[&str] = &[
     // Macros decide how the code in them runs.
     "calls.rs::macro_call",
@@ -59,9 +66,6 @@ const STILL_THERE: &[&str] = &[
     "parts.rs::set_through_a_method",
     "foreign.rs::is_a_transaction",
     "life.rs::taken_by",
-    "numbers.rs::FULL_NAMES",
-    "origins.rs::GIVES_ITSELF",
-    "shared.rs::is_plain",
     "site.rs::encodes",
     "site.rs::known_method",
     "site.rs::library",
@@ -90,7 +94,11 @@ const ALSO_IN_RUST: &[&str] = &[
     "prefix",
     "status",
     "suffix",
+    "u128",
+    "u32",
+    "u64",
     "update",
+    "usize",
     "value",
 ];
 

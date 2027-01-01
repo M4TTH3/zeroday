@@ -405,6 +405,7 @@ fn main() -> std::process::ExitCode {
 | It empties argument 0, or writes something new over it | `empties(0)` |
 | Not the danger that zeroday knows | `does_not(SEND_REQUEST)`. If a rule names the call itself, it still counts there |
 | Its result has a type that matters | `returns("billing::Client")`, or `returns("Result<billing::Bill, billing::Error>")`. For what somebody writes in `load::<Bill>()`, `returns("<T> -> Vec<T>")` |
+| It gives back the value before the dot, at most with another error | `gives_itself()`, as for `client.with_timeout(3)` or `.context("..")` |
 
 - **Write the full name that a `use` in your code has**, without an `as`. That is `billing::Client::fetch`, and not `billing::client::Client::fetch`, where the library defines it. If your code uses both, write an entry for each. The name in `Library::rust("billing")` is only for messages.
 - **Your own functions work too**, as `crate::text::clean`, and a macro as `billing::log!`. If several packages of a workspace have a `crate::text::clean`, write the name of the package in place of `crate`.

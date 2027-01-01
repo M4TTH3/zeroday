@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::pattern::{Pattern, last_of};
-use super::signature::{Call, Signature};
+use super::signature::{Call, ITSELF, OWN, Signature};
 use super::{Entry, Libraries, Library, reader};
 use crate::ty::Type;
 
@@ -173,8 +173,10 @@ pub(super) fn types_in(text: &str, owner: Option<&'static str>) -> Vec<String> {
     let mut all = Vec::new();
     let mut todo = vec![&result];
     while let Some(ty) = todo.pop() {
-        if ty.is_known() && ty.parameter().is_none() {
-            all.push(ty.name.clone());
+        match (ty.parameter(), owner) {
+            (None, _) if ty.is_known() => all.push(ty.name.clone()),
+            (Some(OWN | ITSELF), Some(owner)) => all.push(owner.to_owned()),
+            _ => {}
         }
         let parts = match ty.name.as_str() {
             "Result" => ty.args.get(..1).unwrap_or_default(),
@@ -216,13 +218,21 @@ impl Libraries {
         first_of(all, &Type::plain(owner), call)
     }
 
-    /// The type that a method of a value with this type gives.
-    pub(crate) fn type_of_method(&self, owner: &Type, name: &str, call: &Call) -> Option<Type> {
-        first_of(
-            self.results_of(Form::Method, &owner.name, name),
-            owner,
-            call,
-        )
+    /// The type that a method gives for a value of the type `owner`. The method is in `place`, which
+    /// is the name of that type or of a trait.
+    pub(crate) fn type_of_method(
+        &self,
+        place: &str,
+        owner: &Type,
+        name: &str,
+        call: &Call,
+    ) -> Option<Type> {
+        let mut yours = self.your_methods(name).iter();
+        let known = first_of(self.results_of(Form::Method, place, name), owner, call);
+        known.or_else(|| {
+            let is_same = yours.any(|one| one.gives_itself && one.owner == place);
+            is_same.then(|| owner.clone().with_another_error())
+        })
     }
 
     /// The type that a macro gives, by its full name. `first` finds the type that comes first in
@@ -262,7 +272,7 @@ impl Libraries {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Facts, makes, returns};
+    use super::super::{Facts, gives_itself, makes, returns};
     use super::*;
     use crate::facts::TypeFact;
 
@@ -294,7 +304,7 @@ mod tests {
             written: &|number| written.get(number).cloned(),
             first: &|| first.clone(),
         };
-        answer(all.type_of_method(owner, "get", &call))
+        answer(all.type_of_method(&owner.name, owner, "get", &call))
     }
 
     fn account() -> Type {
@@ -423,7 +433,10 @@ mod tests {
                 written: &|_| None,
                 first: &|| None,
             };
-            assert!(all.type_of_method(&account(), "get", &call).is_none());
+            assert!(
+                all.type_of_method("bank::Account", &account(), "get", &call)
+                    .is_none()
+            );
         }
         let file = Library::rust("bank")
             .calls(&["a::..::b"], &["get"], returns("self::Page"))
@@ -475,7 +488,7 @@ mod tests {
             ("self::Page", &["bank::Page"]),
             ("Result<bank::Page, bank::Error>", &["bank::Page"]),
             ("<T> -> bank::Page<T>", &["bank::Page"]),
-            ("Self", &[]),
+            ("Self", &["bank::Account"]),
         ] {
             let file = Library::rust("bank").method("bank::Account::get", returns(text));
             assert_eq!(file.described()[0].types_that_matter(), expected, "{text}");
@@ -490,7 +503,8 @@ mod tests {
             written: &|_| None,
             first: &|| None,
         };
-        let get = |all: &Libraries| answer(all.type_of_method(&account(), "get", &call));
+        let get =
+            |all: &Libraries| answer(all.type_of_method("bank::Account", &account(), "get", &call));
         let ours = || Libraries::new([file("u8")]);
         assert_eq!(get(&ours()), "u8");
         assert_eq!(get(&ours().with_yours(vec![file("bool")]).unwrap()), "bool");
@@ -502,6 +516,27 @@ mod tests {
             error,
             "`bank::Account::get` cannot give `bool>`, because `>` does not belong there"
         );
+    }
+
+    #[test]
+    fn a_method_can_give_the_same_value() {
+        let file = Library::rust("bank")
+            .method("bank::Account::get", gives_itself())
+            .method("bank::Explain::get", gives_itself());
+        let all = Libraries::none().with_yours(vec![file]).unwrap();
+        let call = Call {
+            types: 0,
+            written: &|_| None,
+            first: &|| None,
+        };
+        let get = |place: &str, ty: &Type| answer(all.type_of_method(place, ty, "get", &call));
+        let same = "bank::Account<u8, String>";
+        assert_eq!(get("bank::Account", &account()), same);
+        // Only the error can be another one.
+        let error = Type::plain("bank::Error");
+        let result = Type::new("Result", vec![Type::plain("u8"), error]);
+        assert_eq!(get("bank::Explain", &result), "Result<u8, unknown>");
+        assert_eq!(get("bank::Other", &account()), "-");
     }
 
     #[test]
@@ -566,7 +601,7 @@ mod tests {
             ("bank::a::Account", "other", "-"),
             ("banks::Account", "close", "-"),
         ] {
-            let given = all.type_of_method(&Type::plain(owner), name, &asked);
+            let given = all.type_of_method(owner, &Type::plain(owner), name, &asked);
             assert_eq!(answer(given), expected, "{owner}::{name}");
         }
         let query = all.type_of_macro("bank::query", call("u8"));

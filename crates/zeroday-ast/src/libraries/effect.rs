@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use super::signature::ITSELF;
 use crate::facts::{CallFact, InMap, Inputs, OfResult, Passes};
 
 /// Something that a call does and that rules care about, whatever library it is from.
@@ -213,6 +214,15 @@ pub fn returns(ty: &'static str) -> Effect {
     }
 }
 
+/// A method that gives the value before the dot again, as `client.with_timeout(3)` often does. In a
+/// `Result`, the error can be another one, as after `context` of `anyhow`.
+///
+/// This is about the type. If the other arguments are not in there, also say `passes_on(0)`. For an
+/// `Option` that turns into a `Result`, write `returns("Self<T> -> Result<T, _>")`.
+pub fn gives_itself() -> Effect {
+    is(&[CallFact::GivesItself])
+}
+
 /// A call that has these arguments in its result.
 pub fn passes(passes: Passes) -> Effect {
     Effect {
@@ -363,9 +373,10 @@ impl Effect {
     /// Only what adds issues, and hides none. A type can do both, so it only says where a dangerous
     /// call may be.
     pub(super) fn strict(self) -> Self {
+        let gives_itself = self.is(CallFact::GivesItself).then_some(ITSELF);
         Effect {
             does: self.does,
-            may_return: self.returns,
+            may_return: self.returns.or(gives_itself),
             without_a_type: self.without_a_type,
             after_a_dot: self.after_a_dot,
             ..Effect::default()
@@ -408,6 +419,7 @@ impl Effect {
         all.extend(of_result.map(|does| format!("of_result({does:?})")));
         all.extend(facts.iter().map(|fact| match fact {
             CallFact::Escapes => "safe_in_url_query()".to_owned(),
+            CallFact::GivesItself => "gives_itself()".to_owned(),
             other => format!("{other:?}"),
         }));
         all

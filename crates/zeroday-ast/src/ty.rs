@@ -190,6 +190,14 @@ impl Type {
         self.with_parts().all(|ty| ty.is_known() && !ty.is_open)
     }
 
+    /// The same type, and if it is a `Result`, nobody knows the error.
+    pub(crate) fn with_another_error(mut self) -> Self {
+        if let ("Result", [_, error]) = (self.name.as_str(), &mut self.args[..]) {
+            *error = Type::unknown();
+        }
+        self
+    }
+
     /// Whether we can tell what it is.
     pub fn is_known(&self) -> bool {
         self.name != UNKNOWN

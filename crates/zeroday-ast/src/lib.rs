@@ -99,9 +99,9 @@ pub use last_changes::LastChanges;
 pub use leaving::{Leaving, LeavingMacros};
 pub use libraries::{
     Adds, Concept, Described, Effect, Entry, Facts, Libraries, Library, READ_FILE, RUN_PROGRAM,
-    RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, also_after_a_dot, does, does_not, empties, in_map, is,
-    makes, of_result, passes, passes_nothing_on, passes_on, returns, safe_for, safe_in_url_query,
-    sends_to,
+    RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, also_after_a_dot, does, does_not, empties,
+    gives_itself, in_map, is, makes, of_result, passes, passes_nothing_on, passes_on, returns,
+    safe_for, safe_in_url_query, sends_to,
 };
 pub use life::{keeps_it, while_alive};
 pub use looking_macros::only_looks;

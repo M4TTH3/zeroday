@@ -8,12 +8,16 @@ pub fn library() -> Library {
             &["context"],
             passes(Passes::First)
                 .and(of_result(OfResult::AddsError))
-                .and(is(&[CallFact::SameFields, CallFact::SameParts])),
+                .and(is(&[
+                    CallFact::GivesItself,
+                    CallFact::SameFields,
+                    CallFact::SameParts,
+                ])),
         )
         .named(
             &["with_context", "wrap_err", "wrap_err_with"],
             passes(Passes::First)
                 .and(of_result(OfResult::AddsError))
-                .and(is(&[CallFact::SameFields])),
+                .and(is(&[CallFact::GivesItself, CallFact::SameFields])),
         )
 }

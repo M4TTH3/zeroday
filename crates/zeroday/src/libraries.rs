@@ -134,7 +134,7 @@ pub fn mistakes(project: &Project) -> Vec<Problem> {
                 format!("{name} gives {ty}"),
             ),
             Wrong::OwnType => (
-                "has a `returns` for your own code, where it does not count. zeroday reads the type \
+                "says what type your own code gives, where that does not count. zeroday reads it \
                  there.",
                 name.to_owned(),
             ),

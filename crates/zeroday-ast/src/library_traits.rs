@@ -48,17 +48,25 @@ impl Project {
     pub fn is_surely_of_trait(&self, call: Place, name: &str) -> bool {
         let asked = self.asked(call, name);
         asked.is_some_and(|asked| {
+            let ty = || self.type_of(asked.value);
             self.import_of_trait(&asked) == Some(Import::Surely)
-                && self
-                    .type_of(asked.value)
-                    .is_some_and(|ty| self.surely_adds(&asked, &ty))
+                && ty().is_some_and(|ty| self.can_only_be_added(asked.method, &ty))
         })
     }
 
-    fn surely_adds(&self, asked: &Asked, ty: &Type) -> bool {
-        let has_none =
-            |ty: &Type| std_methods::is_known(&ty.name) && !has_method(&ty.name, asked.method);
-        ty.is_clear() && ty.with_target().all(has_none) && !self.calls().is_added(asked.method)
+    /// The same for a call on a value of this type.
+    pub(crate) fn is_surely_of_trait_on(&self, ty: &Type, call: Place, name: &str) -> bool {
+        let asked = self.asked(call, name);
+        asked.is_some_and(|asked| {
+            self.import_of_trait(&asked) == Some(Import::Surely)
+                && self.can_only_be_added(asked.method, ty)
+        })
+    }
+
+    /// Whether only a library can have added this method to a type.
+    fn can_only_be_added(&self, method: &str, ty: &Type) -> bool {
+        let has_none = |ty: &Type| std_methods::is_known(&ty.name) && !has_method(&ty.name, method);
+        ty.is_clear() && ty.with_target().all(has_none) && !self.calls().is_added(method)
     }
 
     fn asked<'a>(&self, call: Place, name: &'a str) -> Option<Asked<'a>> {
