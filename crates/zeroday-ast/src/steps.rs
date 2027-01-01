@@ -250,7 +250,7 @@ pub enum Mark {
 }
 
 /// A variable, or a part of it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Spot {
     /// The variable.
     pub var: Var,
@@ -259,7 +259,10 @@ pub struct Spot {
 }
 
 /// A part of a value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// A name is the place where it is written. So two `user.name` are not equal, and whoever wants to
+/// know if they are the same part has to compare the texts.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
     /// The one with this name.
     Field(Span),
