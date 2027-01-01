@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::std_types::USUAL;
-use crate::{Kind, NodeId, Place, Project, Tree};
+use crate::{Kind, Lent, NodeId, Place, Project, Tree};
 
 /// Whether the result of one of your functions can have an input in it. This goes by the types.
 /// For `fn wrap(guard: Guard) -> Locked`, it is so if `Locked` has a `Guard` somewhere. `None` if
@@ -13,17 +13,13 @@ pub fn result_holds(project: &Project, function: Place, input: usize) -> Option<
     const MAX_TYPES: usize = 100;
 
     let tree = &project.file(function.file).tree;
-    let Kind::Function { params, result, .. } = tree.kind(function.node) else {
-        return None;
-    };
-    let Some(result) = *result else {
+    let Some(result) = tree.result(function.node) else {
         return Some(false);
     };
-    let param = *params.get(input)?;
-    let wanted = match *tree.kind(param) {
-        _ if is_self(tree, param) => own_type(tree, param)?,
-        Kind::Param { ty: Some(ty), .. } => type_name(tree, ty)?,
-        _ => return None,
+    let input = tree.input(*tree.inputs(function.node).get(input)?)?;
+    let wanted = match tree.is_self_name(input.pattern) {
+        true => own_type(tree, input.pattern)?,
+        false => type_name(tree, input.ty?)?,
     };
     let mut is_sure = true;
     let first = Place {
@@ -59,24 +55,12 @@ pub fn result_holds(project: &Project, function: Place, input: usize) -> Option<
 /// Whether a method takes the value that it is called on, and does not only borrow it.
 pub fn takes_self(project: &Project, function: Place) -> bool {
     let tree = &project.file(function.file).tree;
-    let Kind::Function { params, .. } = tree.kind(function.node) else {
-        return false;
-    };
-    params.first().is_some_and(|&param| {
-        let text = tree.text(tree.node(param).span);
-        let is_borrowed = match *tree.kind(param) {
-            Kind::Param { ty: Some(ty), .. } => tree.is_behind_reference(ty),
-            _ => false,
-        };
-        is_self(tree, param) && !text.starts_with('&') && !is_borrowed
+    let first = tree.inputs(function.node).first();
+    let first = first.and_then(|&first| tree.input(first));
+    first.is_some_and(|input| {
+        let is_borrowed = matches!(input.lent, Lent::ToRead | Lent::ToWrite);
+        tree.is_self_name(input.pattern) && !is_borrowed
     })
-}
-
-fn is_self(tree: &Tree, param: NodeId) -> bool {
-    match *tree.kind(param) {
-        Kind::Param { pattern, .. } => tree.text(tree.node(pattern).span) == "self",
-        _ => false,
-    }
 }
 
 /// The last part of the name of a type. For `Self`, it is the one that the `impl` is for.
@@ -96,7 +80,7 @@ fn own_type(tree: &Tree, node: NodeId) -> Option<&str> {
         Kind::Impl { target, .. } => Some(target),
         _ => None,
     })?;
-    tree.kind(target).name().map(|name| tree.text(name))
+    tree.last_name(target)
 }
 
 fn is_type(project: &Project, at: Place) -> bool {

@@ -2,7 +2,7 @@
 
 use super::same_name::{Others, count};
 use super::{Calls, MAX_COMPARED, others};
-use crate::{Certainty, Kind, Place, Project};
+use crate::{CallCode, Certainty, Kind, Place, Project};
 
 impl Project {
     /// For a function or constant in the `impl` of an own trait, the same one in the trait. That
@@ -45,12 +45,10 @@ impl Calls {
     /// name and that can be used there.
     pub fn declarations(&self, project: &Project, call: Place) -> (Vec<Place>, Certainty) {
         let file = project.file(call.file);
-        let kind = file.tree.kind(call.node);
-        let last = file.tree.kind(file.tree.name_node(call.node)).name();
-        let last = last.map_or("", |name| file.tree.text(name));
+        let method = file.tree.call(call.node).filter(CallCode::is_method);
         let is_one = |name: &str| self.in_traits.contains(name) || self.declared.contains_key(name);
         // Finding the type takes longer than comparing the name.
-        if matches!(kind, Kind::MethodCall { .. }) && !is_one(last) && !is_one("$") {
+        if method.is_some_and(|method| !is_one(method.name)) && !is_one("$") {
             return (Vec::new(), Certainty::Sure);
         }
         let names = project.full_names(call);
@@ -71,9 +69,9 @@ impl Calls {
             }
         }
         let mut certainty = Certainty::Sure;
-        if let Kind::MethodCall { args, .. } = kind
+        if let Some(CallCode { name, args, .. }) = method
             && found.is_empty()
-            && let Some(same) = self.declared.get(last)
+            && let Some(same) = self.declared.get(name)
             && project.known_method(call).is_none()
             && others(project, call, &names) == Others::Any
         {
@@ -81,10 +79,8 @@ impl Calls {
             let args = count(file, args);
             let fits = |at: &&Place| {
                 let other = project.file(at.file);
-                let Kind::Function { params, .. } = other.tree.kind(at.node) else {
-                    return false;
-                };
-                let inputs = params.get(1..).map(|params| count(other, params));
+                let inputs = other.tree.inputs(at.node).get(1..);
+                let inputs = inputs.map(|inputs| count(other, inputs));
                 other.tree.is_method(at.node)
                     && project.reach.is_open(&file.packages, &other.packages)
                     && inputs

@@ -75,10 +75,7 @@ impl Search<'_> {
             let derived = tree.derived(place.node).into_iter();
             let mut derived = derived.flat_map(|name| file.names.globals(name));
             let derives_from = derived.any(|name| name == "derive_more::From");
-            let is_from = |attribute: NodeId| {
-                let name = tree.kind(tree.name_node(attribute)).name();
-                name.is_some_and(|name| tree.text(name) == "from")
-            };
+            let is_from = |attribute: NodeId| tree.last_name(attribute) == Some("from");
             let cases = parts.iter().filter_map(|&part| match tree.kind(part) {
                 Kind::Variant { name, parts } => {
                     Some((format!("{}::{}", to.name, tree.text(*name)), parts))

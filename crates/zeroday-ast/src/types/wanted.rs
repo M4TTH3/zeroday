@@ -146,7 +146,7 @@ impl Search<'_> {
             return None;
         };
         let owner = self.value(Place { node, ..field })?;
-        let case = tree.kind(ty).name().map(|name| tree.text(name));
+        let case = tree.last_name(ty);
         self.field(&owner, name)
             .or_else(|| self.field_of(&owner, case, name))
     }

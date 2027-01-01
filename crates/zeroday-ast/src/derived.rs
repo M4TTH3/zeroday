@@ -16,8 +16,7 @@ impl Tree {
             else {
                 continue;
             };
-            let name = self.kind(self.name_node(attribute)).name();
-            if name.is_some_and(|name| self.text(name) == "cfg_attr") {
+            if self.last_name(attribute) == Some("cfg_attr") {
                 // The first one is the condition.
                 todo.extend(args.iter().skip(1));
             }
@@ -40,8 +39,7 @@ impl Tree {
             else {
                 continue;
             };
-            let name = self.kind(self.name_node(attribute)).name();
-            match name.map_or("", |name| self.text(name)) {
+            match self.last_name(attribute).unwrap_or_default() {
                 "derivative" | "educe" => found.extend(args),
                 // Such as `derive_where`.
                 name if name.starts_with("derive") => found.extend(args),

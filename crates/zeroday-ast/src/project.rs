@@ -612,13 +612,7 @@ impl Project {
 
     /// Whether this is a function with `self`.
     pub fn is_method(&self, function: Place) -> bool {
-        let tree = &self.file(function.file).tree;
-        let Kind::Function { params, .. } = tree.kind(function.node) else {
-            return false;
-        };
-        let first = params.first().map(|&param| tree.kind(param));
-        matches!(first, Some(Kind::Param { pattern, .. })
-            if tree.kind(*pattern).name().is_some_and(|name| tree.text(name) == "self"))
+        self.file(function.file).tree.is_method(function.node)
     }
 
     /// Whether the project defines something with this name, also a macro or the case of an

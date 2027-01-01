@@ -250,8 +250,7 @@ fn own_type_inside<'a>(project: &Project, file: &'a File, ty: NodeId) -> Option<
     let Kind::NamedType { types, .. } = file.tree.kind(ty) else {
         return None;
     };
-    let name = file.tree.kind(ty).name().map(|name| file.tree.text(name));
-    let ([inside], Some("Arc" | "Box" | "Rc")) = (&types[..], name) else {
+    let ([inside], Some("Arc" | "Box" | "Rc")) = (&types[..], file.tree.last_name(ty)) else {
         return None;
     };
     // As in `dyn Shape + Send + Sync`.
@@ -587,8 +586,7 @@ impl Calls {
                 }
                 let is_common = call.is_too_common && call.found.is_empty();
                 if call.found.is_cut || is_common {
-                    let name = file.tree.kind(file.tree.name_node(call.node)).name();
-                    let name = name.map(|name| file.tree.text(name).to_owned());
+                    let name = file.tree.last_name(call.node).map(str::to_owned);
                     match call.found.is_cut {
                         true => calls.cut.extend(name),
                         false => calls.too_common.extend(name),

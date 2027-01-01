@@ -1,5 +1,6 @@
 //! What a variable or function gives, as the only answer or as all of them.
 
+use crate::call_code::CallCode;
 use crate::ends::{ExitKind, ends};
 use crate::kind::Kind;
 use crate::names::VariableId;
@@ -37,10 +38,7 @@ pub fn values_of(file: &File, path: NodeId) -> Vec<NodeId> {
 /// What one version of a variable got with `let`, also if it gets something else later.
 pub fn first_value(file: &File, variable: VariableId) -> Option<NodeId> {
     let created = file.names.created_at(variable);
-    match *file.tree.kind(file.tree.node(created).parent?) {
-        Kind::Let { pattern, value, .. } if pattern == created => value,
-        _ => None,
-    }
+    file.tree.creation(created)?.value()
 }
 
 /// The only code that gives the result of a function, closure or `async` block, but for errors.
@@ -73,17 +71,13 @@ pub fn all_values(project: &Project, code: Place) -> Vec<NodeId> {
     let mut nodes = tree.inside(body);
     let mut has_own_macro = false;
     for id in nodes.by_ref().take(MAX_CODE) {
-        match *tree.kind(id) {
-            Kind::Return { value: Some(value) } if Order::root_of(tree, id) == Some(code.node) => {
-                found.extend(tree.branch_values(value));
-            }
-            Kind::Macro { .. } => {
-                let name = tree.kind(tree.name_node(id)).name();
-                has_own_macro |=
-                    name.is_some_and(|name| !project.macros(tree.text(name)).is_empty());
-            }
-            _ => {}
+        if let Kind::Return { value: Some(value) } = *tree.kind(id)
+            && Order::root_of(tree, id) == Some(code.node)
+        {
+            found.extend(tree.branch_values(value));
         }
+        let call = tree.call(id).filter(CallCode::is_macro);
+        has_own_macro |= call.is_some_and(|call| !project.macros(call.name).is_empty());
     }
     if has_own_macro && returns_in_a_macro(project, code) {
         return Vec::new();
@@ -106,17 +100,17 @@ fn returns_in_a_macro(project: &Project, code: Place) -> bool {
     let after = order.after(tree, code.node, &|_| false);
     let mut exits = after.into_iter().flat_map(|after| after.exits);
     exits.any(|(node, kind)| {
-        kind == ExitKind::Return && matches!(tree.kind(node), Kind::Macro { .. })
+        kind == ExitKind::Return && tree.call(node).is_some_and(|call| call.is_macro())
     })
 }
 
 /// Whether some code gives no value, because it leaves the function, or gives an error.
 pub fn is_nothing(project: &Project, at: Place) -> bool {
     let tree = &project.file(at.file).tree;
-    let name = tree.kind(tree.name_node(at.node)).name();
+    let call = tree.call(at.node).filter(CallCode::is_function);
     match tree.kind(at.node) {
         Kind::Return { .. } | Kind::Break { .. } | Kind::Continue { .. } => true,
-        Kind::Call { .. } if name.is_some_and(|name| tree.text(name) == "Err") => true,
+        _ if call.is_some_and(|call| call.name == "Err") => true,
         _ => matches!(ends(project, at), Some((_, true))),
     }
 }

@@ -1420,8 +1420,8 @@ impl<'a> Search<'a> {
             let tree = &self.project.file(at.file).tree;
             let is_harmless = |&id: &NodeId| match tree.kind(id) {
                 Kind::Attribute { .. } => {
-                    let name = tree.kind(tree.name_node(id)).name();
-                    name.is_some_and(|name| HARMLESS.contains(&tree.text(name)))
+                    let name = tree.last_name(id);
+                    name.is_some_and(|name| HARMLESS.contains(&name))
                 }
                 _ => true,
             };

@@ -523,10 +523,7 @@ impl Search<'_> {
 
         self.project.defined(&ty.name).iter().any(|at| {
             let tree = &self.project.file(at.file).tree;
-            let has_name = |id: NodeId| {
-                let name = tree.kind(tree.name_node(id)).name();
-                name.is_some_and(|name| matches!(tree.text(name), "from" | "From"))
-            };
+            let has_name = |id: NodeId| matches!(tree.last_name(id), Some("from" | "From"));
             let is_it =
                 |id: NodeId| matches!(tree.kind(id), Kind::Attribute { .. }) && has_name(id);
             tree.derives(at.node, |name| name == "From")

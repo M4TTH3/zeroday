@@ -33,7 +33,7 @@ impl Derefs {
                 interface: Some(interface),
                 items,
             } = tree.kind(node)
-                && tree.kind(*interface).name().map(|name| tree.text(name)) == Some("Deref")
+                && tree.last_name(*interface) == Some("Deref")
             {
                 let written = items.iter().find_map(|&item| match tree.kind(item) {
                     Kind::TypeAlias { name, ty, .. } if tree.text(*name) == "Target" => Some(*ty),

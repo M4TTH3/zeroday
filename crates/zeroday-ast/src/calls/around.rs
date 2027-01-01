@@ -123,34 +123,22 @@ impl<'c> Surroundings<'c> {
         }
         let mut value = code.node;
         for node in tree.around(code.node) {
-            match tree.kind(node) {
-                Kind::Let {
-                    pattern,
-                    value: Some(given),
-                    ..
-                } if *given == value => {
-                    let is_one = matches!(tree.kind(*pattern), Kind::Binding { .. });
-                    return is_one.then_some(Place {
-                        node: *pattern,
-                        ..code
-                    });
-                }
-                Kind::Call { args, .. } | Kind::MethodCall { args, .. }
-                    if args.contains(&value) =>
-                {
-                    let call = Place { node, ..code };
-                    if let Some(input) = self.input_for(call, value) {
-                        return Some(input);
-                    }
-                    // `Box::new(|| ..)` is still the same closure.
-                    let name = tree.kind(tree.name_node(node)).name()?;
-                    if !matches!(tree.text(name), "new" | "pin" | "Some") {
-                        return None;
-                    }
-                    value = node;
-                }
-                _ => return None,
+            if let Some(variable) = tree.created_with(value) {
+                let node = variable.pattern;
+                return Some(Place { node, ..code });
             }
+            let call = tree.call(node).filter(|call| !call.is_macro())?;
+            if !call.args.contains(&value) {
+                return None;
+            }
+            if let Some(input) = self.input_for(Place { node, ..code }, value) {
+                return Some(input);
+            }
+            // `Box::new(|| ..)` is still the same closure.
+            if !matches!(call.name, "new" | "pin" | "Some") {
+                return None;
+            }
+            value = node;
         }
         None
     }

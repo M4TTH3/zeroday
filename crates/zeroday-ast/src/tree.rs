@@ -358,14 +358,9 @@ impl Tree {
 
     /// Whether this is a function that takes `self`.
     pub fn is_method(&self, function: NodeId) -> bool {
-        let first = match self.kind(function) {
-            Kind::Function { params, .. } => params.first(),
-            _ => None,
-        };
-        first.is_some_and(|&first| match self.kind(first) {
-            Kind::Param { pattern, .. } => self.is_self_name(*pattern),
-            _ => false,
-        })
+        let first = self.inputs(function).first();
+        let first = first.and_then(|&first| self.input(first));
+        first.is_some_and(|input| self.is_self_name(input.pattern))
     }
 
     /// What the code around `inside` asks of a type parameter, such as `Into<String>`

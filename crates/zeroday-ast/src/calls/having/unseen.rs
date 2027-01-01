@@ -304,8 +304,8 @@ impl Unseen {
 /// `name` in `#[duplicate_item(name; [Page] [User])] impl Small for name {}`.
 pub(super) fn can_change(tree: &Tree, item: NodeId) -> bool {
     let is_note = |id: NodeId| {
-        let name = tree.kind(tree.name_node(id)).name();
-        name.is_some_and(|name| NOTES.contains(&tree.text(name)))
+        let name = tree.last_name(id);
+        name.is_some_and(|name| NOTES.contains(&name))
     };
     !tree.attributes(item).into_iter().all(is_note)
 }
