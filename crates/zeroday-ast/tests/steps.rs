@@ -294,13 +294,14 @@ fn a_step_about_other_code_is_a_mistake() {
     let tree = words.tree();
     let is_file = |&id: &NodeId| matches!(tree.kind(id), Kind::File { .. });
     let file = tree.nodes().find(is_file).unwrap();
-    let expected = ["b3 has a step about line 1, which is somewhere else"];
+    let elsewhere = "b3 has a step about line 1, which is somewhere else";
     let after = std::mem::replace(&mut body.blocks[3].steps[0].node, file);
-    assert_eq!(words.mistakes(&body), expected);
+    let no_call = "the call in line 1 does not look like one";
+    assert_eq!(words.mistakes(&body), [elsewhere, no_call]);
     // The end of a block counts too.
     body.blocks[3].steps[0].node = after;
     body.blocks[3].end.node = file;
-    assert_eq!(words.mistakes(&body), expected);
+    assert_eq!(words.mistakes(&body), [elsewhere]);
 }
 
 #[test]

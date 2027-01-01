@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{CallFact, Kind, Lent, NodeId, Place, Through, Type, TypeFact};
+use zeroday_ast::{CallFact, Kind, Lent, NodeId, Through, Type, TypeFact};
 
 use super::{Builder, MAX_TARGETS};
 use crate::fields::{Fields, Meeting, Path};
@@ -110,11 +110,7 @@ impl Builder<'_> {
             return part;
         }
         let parts = fields.iter().rev().flat_map(|&(of, name)| {
-            let place = Place {
-                file: self.file_id,
-                node: of,
-            };
-            let ty = self.project.type_of(place);
+            let ty = self.project.type_of(self.place(of));
             let types = ty.iter().flat_map(|ty| ty.with_target()).map(|ty| &ty.name);
             self.about.fields.part_of(types, name).parts().to_vec()
         });
@@ -127,16 +123,21 @@ impl Builder<'_> {
         self.lent.contains(&code)
     }
 
+    /// The part of a variable that some code is.
+    fn link_to(&self, var: Var, code: NodeId, part: Path) -> Link {
+        Link {
+            part: self.typed(code, part),
+            is_an_item: self.is_an_item(code),
+            ..Link::whole(var)
+        }
+    }
+
     /// What a value lets others change, such as `name` for `&mut name`.
     pub(super) fn targets(&self, value: Value) -> Vec<Link> {
         let Value::In(var, node, part) = value else {
             return Vec::new();
         };
-        let own = || Link {
-            part: self.typed(node, part),
-            is_an_item: self.is_an_item(node),
-            ..Link::whole(var)
-        };
+        let own = || self.link_to(var, node, part);
         if self.is_borrowed(node) {
             return vec![own()];
         }
@@ -157,11 +158,7 @@ impl Builder<'_> {
         let owner = note
             .owner
             .and_then(|link| link.read(part, self.about.fields));
-        let own = || Link {
-            part: self.typed(node, part),
-            is_an_item: self.is_an_item(node),
-            ..Link::whole(var)
-        };
+        let own = || self.link_to(var, node, part);
         owner.or_else(|| note.belongs_to_caller.then(own))
     }
 
@@ -292,17 +289,12 @@ impl Builder<'_> {
         let Value::In(var, node, part) = value else {
             return Vec::new();
         };
-        let part = self.typed(node, part);
         let is_input = self.notes[var.0 as usize].belongs_to_caller;
         let note = self.note(var);
         let is_direct = is_borrowed || is_input || note.is_mutable || note.is_shared;
-        let first = Link {
-            part,
-            is_an_item: self.is_an_item(node),
-            ..Link::whole(var)
-        };
+        let first = self.link_to(var, node, part);
         let mut found: Vec<Link> = is_direct.then_some(first).into_iter().collect();
-        let mut seen = HashSet::from([(first.at, var, part)]);
+        let mut seen = HashSet::from([(first.at, var, first.part)]);
         let mut todo = vec![first];
         while let Some(before) = todo.pop() {
             let note = &self.notes[before.to.0 as usize];
@@ -372,11 +364,7 @@ impl Builder<'_> {
 
     /// Whether a value has something like a `Mutex` in it.
     pub(super) fn can_change_inside(&self, value: NodeId) -> bool {
-        let place = Place {
-            file: self.file_id,
-            node: value,
-        };
-        self.about.shared_types.has(self.project, place)
+        self.about.shared_types.has(self.project, self.place(value))
     }
 
     /// Whether a call writes into something like a `RefCell` or a `DashMap`, as in

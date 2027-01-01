@@ -407,11 +407,7 @@ impl Builder<'_> {
     fn changes_by(&mut self, open: &OpenCall) -> (Vec<Change>, Vec<Change>) {
         // Your own `set!(name)` can have `name = 1` in it.
         let is_open = self.is_own_macro(open.node);
-        let calls = self.project.calls();
-        let is_own = open.function.is_some()
-            || !calls
-                .named_targets(self.project, self.place(open.node))
-                .is_empty();
+        let is_own = open.function.is_some() || self.runs_our_code(open.node);
         let mut changes: Vec<Change> = Vec::new();
         let mut shared = Vec::new();
         for (number, (&arg, &value)) in open.args.iter().zip(&open.values).enumerate() {

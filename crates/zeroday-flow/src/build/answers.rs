@@ -12,13 +12,8 @@ use crate::graph::{Test, Value};
 use crate::library;
 
 impl Builder<'_> {
-    /// Whether a `?` gives the answer of the whole function here, which it does not in a closure.
-    pub(super) fn is_outside(&self) -> bool {
-        self.has_answers && self.exits.len() == 1
-    }
-
     /// Here the function has an answer.
-    fn decide(&mut self, is_yes: bool) {
+    pub(super) fn decide(&mut self, is_yes: bool) {
         self.split(None);
         self.answers.push((self.current, is_yes));
     }
@@ -27,19 +22,6 @@ impl Builder<'_> {
     pub(super) fn says(&mut self, question: NodeId, is_yes: bool) {
         if self.to_answer.code.contains(&question) {
             self.decide(is_yes);
-        }
-    }
-
-    /// The function ends with an error. That is a no.
-    pub(super) fn fail(&mut self, node: NodeId, error: Option<Value>) {
-        if let Some(error) = error {
-            self.fail_with(node, error);
-        }
-        if self.is_outside() {
-            self.decide(false);
-        }
-        if let Some(&exit) = self.exits.last() {
-            self.go(exit.leave, None);
         }
     }
 

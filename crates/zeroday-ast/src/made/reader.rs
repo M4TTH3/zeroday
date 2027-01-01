@@ -20,8 +20,8 @@ const MAX_IN_FILE: usize = 10_000;
 /// The same for what their inputs are. A `check!(1, 2, 3)` has many of these and makes no name.
 const MAX_VALUES_IN_FILE: usize = 50_000;
 
-/// How many words the macros of one file can give to each other. One that calls itself for the rest
-/// of its input reads a long list many times.
+/// How many words the macros of one file can give to each other, and how many more each macro of it
+/// that nobody calls. One that calls itself for the rest of its input reads a long list many times.
 const MAX_WORDS_IN_FILE: usize = 300_000;
 
 /// How many calls in other macros the macros of one file can lead to. Several can have the same name,

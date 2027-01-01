@@ -388,14 +388,8 @@ impl Builder<'_> {
         let mut given: Vec<Value> = open.values.iter().copied().chain(open.function).collect();
         // After `handlers.add(|request| ..)`, nobody gives the other handlers to this one. But
         // the `retain` of a library gives it the names of the handlers.
-        let calls = self.project.calls();
-        let is_own = || {
-            !calls
-                .named_targets(self.project, self.place(open.node))
-                .is_empty()
-        };
         if let Some(&receiver) = open.receiver()
-            && is_own()
+            && self.runs_our_code(open.node)
             && let Some(ty) = self.project.type_of(self.place(receiver))
             && self.about.fields.only_holds_functions(&ty.name)
         {

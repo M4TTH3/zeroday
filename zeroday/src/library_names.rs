@@ -65,7 +65,7 @@ const STILL_THERE: &[&str] = &[
     // Looks for words in a whole file, and not for a call.
     "library.rs::gets_uploads",
     // These could be in a library file. Nobody moved them yet.
-    "parts.rs::set_through_a_method",
+    "forms.rs::set_through_a_method",
     "foreign.rs::is_a_transaction",
     "life.rs::taken_by",
     "site.rs::encodes",

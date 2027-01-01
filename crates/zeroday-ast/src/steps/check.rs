@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use super::{Block, BlockId, Body, EndKind, Mark, StepKind, Var};
+use super::{Block, BlockId, Body, Callee, EndKind, Mark, StepKind, Var};
 use crate::dominators::Dominators;
 use crate::order::Arrows;
 use crate::{ExitKind, File, NodeId, Order, Tree};
@@ -19,6 +19,7 @@ impl Body {
         if found.is_empty() {
             found.extend(self.wrong_places(&file.tree));
             found.extend(self.wrong_inputs());
+            found.extend(self.hidden_calls(&file.tree));
             found.extend(self.read_too_early(file));
             found.extend(self.silent_ends(&file.tree));
             found.extend(self.wrong_answers(&file.tree));
@@ -109,6 +110,21 @@ impl Body {
             _ => None,
         });
         wrong.collect()
+    }
+
+    /// Calls that [`Tree::call`] does not see. Rules ask there what runs, so they would miss them.
+    fn hidden_calls(&self, tree: &Tree) -> Vec<String> {
+        let steps = self.blocks.iter().flat_map(|block| &block.steps);
+        let hidden = steps.filter_map(|step| {
+            let StepKind::Call { callee, .. } = step.kind else {
+                return None;
+            };
+            let has_name = !matches!(callee, Callee::Value(_) | Callee::BuiltIn(_));
+            let line = tree.line(tree.node(step.node).span.start);
+            (has_name && tree.call(step.node).is_none())
+                .then(|| format!("the call in line {line} does not look like one"))
+        });
+        hidden.collect()
     }
 
     /// Ends that do not say how the function is left, or what it gives back.

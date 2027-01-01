@@ -204,4 +204,22 @@ impl Builder<'_> {
             self.go(exit.leave, None);
         }
     }
+
+    /// Whether a `?` gives the answer of the whole function here, which it does not in a closure.
+    pub(super) fn is_outside(&self) -> bool {
+        self.has_answers && self.exits.len() == 1
+    }
+
+    /// The function ends with an error. That is a no.
+    pub(super) fn fail(&mut self, node: NodeId, error: Option<Value>) {
+        if let Some(error) = error {
+            self.fail_with(node, error);
+        }
+        if self.is_outside() {
+            self.decide(false);
+        }
+        if let Some(&exit) = self.exits.last() {
+            self.go(exit.leave, None);
+        }
+    }
 }

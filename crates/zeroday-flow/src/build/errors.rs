@@ -212,12 +212,8 @@ impl Builder<'_> {
             "flatten" if !is_result() => Some(OfResult::Data),
             _ => self.project.effect_of(name).of_result,
         }?;
-        let calls = self.project.calls();
-        let is_own = !calls
-            .named_targets(self.project, self.place(node))
-            .is_empty();
         let has_error = way == OfResult::AddsError || !self.is_option(receiver);
-        (!is_own && has_error).then_some(way)
+        (!self.runs_our_code(node) && has_error).then_some(way)
     }
 
     /// Whether this is the function in `all.filter_map(Result::ok)`.

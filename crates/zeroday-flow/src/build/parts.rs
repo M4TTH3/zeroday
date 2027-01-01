@@ -1,7 +1,7 @@
 //! Finds out which part of a variable a value is, and puts values together.
 
 use zeroday_ast::steps::{self, Part, Shape, Spot};
-use zeroday_ast::{Kind, NodeId, Span, Through, Type};
+use zeroday_ast::{Kind, NodeId, Type};
 
 use super::reading::Reading;
 use super::{Builder, FIXED};
@@ -221,37 +221,5 @@ impl Builder<'_> {
         }
         self.step(node, Action::Make(var, parts));
         Value::In(var, node, Path::WHOLE)
-    }
-
-    /// Whether there is a `&` in the type between a pattern and its value. Only a reference
-    /// can turn into one of another type.
-    pub(super) fn is_a_reference(&self, pattern: NodeId, value: NodeId) -> bool {
-        let [pattern, value] = [pattern, value].map(|id| self.tree.node(id).span);
-        let ty = Span {
-            start: pattern.end,
-            end: value.start,
-        };
-        self.text(ty).contains('&')
-    }
-
-    /// The call and the `request` in `*request.uri_mut() = a`.
-    pub(super) fn set_through_a_method(&self, target: NodeId) -> Option<(NodeId, NodeId)> {
-        let (call, Through::Sign(_)) = self.tree.behind(target)? else {
-            return None;
-        };
-        let receiver = self.tree.call(call)?.receiver?;
-        let is_it = matches!(self.name_of(call), Some("uri_mut" | "url_mut"));
-        is_it.then_some((call, receiver))
-    }
-
-    /// Whether this is the call in `*request.uri_mut() = a`, which runs with the `a`.
-    pub(super) fn is_set_through(&self, call: NodeId) -> bool {
-        let mut around = self.tree.around(call);
-        let (Some(target), Some(statement)) = (around.next(), around.next()) else {
-            return false;
-        };
-        let is_target = matches!(self.tree.kind(statement),
-            Kind::Assign { target: written, .. } if *written == target);
-        is_target && self.set_through_a_method(target).is_some()
     }
 }

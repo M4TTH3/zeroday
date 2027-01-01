@@ -15,7 +15,8 @@
 - A write goes only where it lands. After `app.store().add(name)`, only the `store` has the name, a clone keeps its own texts, and `users.get_mut(&id)?.name = name` changes no other field.
 - Data is followed into the `From` that runs behind `row.into()`.
 - What a `stream!` hands out in a loop is followed.
-- Functions that your own `macro_rules!` makes are followed like all others.
+- Functions that your own `macro_rules!` makes are followed like all others, and so is the value that such a macro gives back.
+- Code under `#[cfg(unix)]` and under `#[cfg(windows)]` is followed for each system by itself.
 - More code can be read: attributes on the fields of a pattern and on parameters, `dyn 'a + Load`, and pairs in a macro such as `"name" => user.name`.
 - Libraries that `cargo vendor` copied are skipped, and listed in the manifest.
 - A scan gives the same result on a busy computer. Before, it could skip a large file there.

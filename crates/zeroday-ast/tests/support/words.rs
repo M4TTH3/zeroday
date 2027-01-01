@@ -3,7 +3,7 @@
 use zeroday_ast::steps::Body;
 use zeroday_ast::{FileId, Kind, NodeId, Order, Project, Span, Tree, TreeBuilder, name_in_text};
 
-/// A file in a language where each word is a step, and the function is all of it.
+/// A file in a language where each word is a step that can be a call, and the function is all of it.
 pub struct Words {
     pub project: Project,
     pub file: FileId,
@@ -24,7 +24,9 @@ impl Words {
                 start = span.end + 1;
                 let segments = vec![span];
                 let types = Vec::new();
-                tree.add(Kind::Path { segments, types }, span)
+                let callee = tree.add(Kind::Path { segments, types }, span);
+                let args = Vec::new();
+                tree.add(Kind::Call { callee, args }, span)
             })
             .collect();
         let span = Span {
@@ -66,7 +68,7 @@ impl Words {
     pub fn word(&self, word: &str) -> NodeId {
         let tree = self.tree();
         let mut all = tree.nodes();
-        let is_it = |&id: &NodeId| tree.text(tree.node(id).span) == word;
+        let is_it = |&id: &NodeId| tree.call(id).is_some() && tree.text(tree.node(id).span) == word;
         all.find(is_it).unwrap()
     }
 

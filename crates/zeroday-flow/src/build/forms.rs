@@ -2,7 +2,7 @@
 
 use zeroday_ast::{
     CallCode, CallFact, Callable, Certainty, InMap, Kind, Literal, NodeId, PackageFact, Passes,
-    Place, TUPLE, Through, Type, TypeFact, macro_name, only_says_that_it_stopped,
+    Place, Span, TUPLE, Through, Type, TypeFact, macro_name, only_says_that_it_stopped,
 };
 
 use super::Builder;
@@ -19,11 +19,7 @@ impl<'a> Builder<'a> {
     /// `Future` of your own does.
     pub(super) fn is_changing(&self, node: NodeId) -> bool {
         self.about.fields.has_changing_types() && {
-            let place = Place {
-                file: self.file_id,
-                node,
-            };
-            let ty = self.project.type_of(place);
+            let ty = self.project.type_of(self.place(node));
             ty.is_some_and(|ty| {
                 ty.with_target()
                     .any(|ty| self.about.fields.is_changing(&ty.name))
@@ -339,6 +335,14 @@ impl<'a> Builder<'a> {
         makes_a_value(self.project, &names).then_some(names)
     }
 
+    /// Whether a call names a function of the project.
+    pub(super) fn runs_our_code(&self, call: NodeId) -> bool {
+        let calls = self.project.calls();
+        !calls
+            .named_targets(self.project, self.place(call))
+            .is_empty()
+    }
+
     /// Whether this calls a method of the project with `&mut self`.
     pub(super) fn changes_itself(&self, call: NodeId) -> bool {
         let calls = self.project.calls();
@@ -376,7 +380,6 @@ impl<'a> Builder<'a> {
         let effect = self
             .name_of(call)
             .and_then(|name| library::passes(self.project.libraries(), name));
-        let calls = self.project.calls();
         let Some(code) = self.tree.call(call).filter(|call| call.is_method()) else {
             return false;
         };
@@ -385,8 +388,38 @@ impl<'a> Builder<'a> {
                 .args
                 .iter()
                 .any(|&arg| is_lent_to_write(self.project, self.file, arg))
-            && calls
-                .named_targets(self.project, self.place(call))
-                .is_empty()
+            && !self.runs_our_code(call)
+    }
+
+    /// Whether there is a `&` in the type between a pattern and its value. Only a reference
+    /// can turn into one of another type.
+    pub(super) fn is_a_reference(&self, pattern: NodeId, value: NodeId) -> bool {
+        let [pattern, value] = [pattern, value].map(|id| self.tree.node(id).span);
+        let ty = Span {
+            start: pattern.end,
+            end: value.start,
+        };
+        self.text(ty).contains('&')
+    }
+
+    /// The call and the `request` in `*request.uri_mut() = a`.
+    pub(super) fn set_through_a_method(&self, target: NodeId) -> Option<(NodeId, NodeId)> {
+        let (call, Through::Sign(_)) = self.tree.behind(target)? else {
+            return None;
+        };
+        let receiver = self.tree.call(call)?.receiver?;
+        let is_it = matches!(self.name_of(call), Some("uri_mut" | "url_mut"));
+        is_it.then_some((call, receiver))
+    }
+
+    /// Whether this is the call in `*request.uri_mut() = a`, which runs with the `a`.
+    pub(super) fn is_set_through(&self, call: NodeId) -> bool {
+        let mut around = self.tree.around(call);
+        let (Some(target), Some(statement)) = (around.next(), around.next()) else {
+            return false;
+        };
+        let is_target = matches!(self.tree.kind(statement),
+            Kind::Assign { target: written, .. } if *written == target);
+        is_target && self.set_through_a_method(target).is_some()
     }
 }
