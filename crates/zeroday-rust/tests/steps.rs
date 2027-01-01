@@ -1204,18 +1204,22 @@ b7:
 "#,
         r#"
 b0:  goto b1
-b1:  branch b2 or b5 or b3
+b1:  branch b2 or b3 or b4
 b2:  _0 = unknown []
      end return _0
-b3:  _1 = call a()
-     _2 = call stop!(_1)
-     _3 = call b()
+b3:  _1 = const ()
+     goto b7
+b4:  _2 = call a()
+     _3 = call stop!(_2)
+     _4 = call b()
      mark endless
-     branch b4 or b5
-b4:  goto b1
-b5:
+     branch b6 or b5
+b5:  _1 = const ()
+     goto b7
+b6:  goto b1
+b7:
      mark last value loop { stop!(a()); b(); }
-     end
+     end _1
 "#,
     );
 }
@@ -1498,16 +1502,41 @@ b2:  _1 = ref a
 b3:  _1 = const ()
      goto b4
 b4:  _2 = call stop!(_1)
-     branch b5 or b7
+     branch b5 or b6
 b5:  _3 = unknown []
      end return _3
-b6:
-     goto b1
+b6:  _4 = const ()
+     goto b8
 b7:
+     goto b1
+b8:
      mark last value loop { stop!(a); }
-     end
+     end _4
 "#,
     );
+}
+
+/// The `break 1` after it gives the loop a value, so the macro has to give it one too.
+#[test]
+fn a_macro_leaves_a_loop_without_a_value() {
+    let code = "
+macro_rules! stop { ($x:expr) => { if $x { break; } } }
+fn f(a: bool) { let b = loop { stop!(a); if a { break 1; } }; }";
+    for (reader, nothing, one) in [
+        (
+            Reader::Order,
+            "b5:  _3 = const ()\n     goto b11\n",
+            "_3 = copy _5",
+        ),
+        (
+            Reader::Data,
+            "b3:  _2 = const ()\n     goto b11\n",
+            "_2 = copy _6",
+        ),
+    ] {
+        let steps = steps(code, reader);
+        assert!(steps.contains(nothing) && steps.contains(one), "{steps}");
+    }
 }
 
 /// Nobody gets to the second block. A rule can still ask about the code in it.

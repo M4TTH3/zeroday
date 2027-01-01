@@ -599,6 +599,7 @@ impl<'a> Cutter<'a> {
                 leave: after,
                 again: None,
                 result: value.map(|_| self.out.var()),
+                can_give: false,
             });
             after
         });
