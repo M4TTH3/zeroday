@@ -1,5 +1,7 @@
 //! Rules that follow data. Each test scans one file of `tests/fixtures/taint`.
 
+use std::fs;
+
 use serde_json::Value;
 
 use crate::support::{Scan, SystemTest};
@@ -578,4 +580,35 @@ fn a_pattern_on_the_left() {
 #[test]
 fn brackets_in_a_pattern() {
     check("brackets_in_a_pattern");
+}
+
+/// A `?`, a macro and a long call are several steps for the engine.
+#[test]
+fn route_shows_written_lines() {
+    let test = case("route_shows_written_lines", BUILT_IN);
+    let scan = test.scan();
+    scan.assert_expected();
+    let code = fs::read_to_string(test.repo().join("src/lib.rs")).unwrap();
+    let issues = scan.issues();
+    let route = issues[0]["route"].as_array().unwrap().iter();
+    let lines = route.map(|step| {
+        let line = step["line"].as_u64().unwrap() as usize;
+        let written = code.lines().nth(line - 1).unwrap();
+        let shown = step["code"].as_str().unwrap().lines().next().unwrap();
+        assert!(written.contains(shown), "{step}");
+        line
+    });
+    let expected = [8, 11, 25, 26, 14, 13, 18, 19];
+    assert_eq!(lines.collect::<Vec<_>>(), expected);
+}
+
+/// The data may still be in what comes out of it.
+#[test]
+fn unreadable_code_is_unknown() {
+    let test = case("unreadable_code_is_unknown", BUILT_IN);
+    let scan = test.scan();
+    assert_eq!(scan.problems(), ["src/lib.rs could not read line 11"]);
+    let issues = scan.issues();
+    let lines: Vec<_> = issues.iter().map(|issue| &issue["line"]).collect();
+    assert_eq!(lines, [13]);
 }
