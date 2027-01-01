@@ -2,14 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use zeroday_ast::{File, Kind, NodeId};
+use zeroday_ast::{File, Kind, NodeId, Passes, Project};
 
 use crate::library;
 use crate::outgoing::made_from;
 
 /// Whether some code is a `&mut`, or can be one: `&mut text`, `text.as_mut_str()`, an input such as
 /// `text: &mut String`, and a variable with one of these.
-pub fn is_lent_to_write(file: &File, value: NodeId) -> bool {
+pub fn is_lent_to_write(project: &Project, file: &File, value: NodeId) -> bool {
     let tree = &file.tree;
     let mut todo = vec![value];
     // A value can be made of itself.
@@ -24,11 +24,11 @@ pub fn is_lent_to_write(file: &File, value: NodeId) -> bool {
             Kind::MethodCall { receiver, .. } => {
                 let name = tree.kind(tree.name_node(node)).name();
                 let name = name.map_or("", |name| tree.text(name));
-                if library::gives_a_part(name) {
+                if library::gives_a_part(project.libraries(), name) {
                     return true;
                 }
                 // As in `find(&mut list).unwrap()`.
-                if library::function(name) == Some(library::Effect::First) {
+                if library::passes(project.libraries(), name) == Some(Passes::First) {
                     todo.push(*receiver);
                 }
             }

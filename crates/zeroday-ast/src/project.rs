@@ -13,13 +13,14 @@ use crate::calls::Calls;
 use crate::condition::NOTHING_KNOWN;
 use crate::derefs::Derefs;
 use crate::exports::{self, Part};
+use crate::facts::{CallFact, TypeFact};
 use crate::for_others::Exported;
 use crate::hidden::Hidden;
 use crate::imported::Imported;
 use crate::kept::Kept;
 use crate::known::{KnownMethods, NameAt};
 use crate::leaving::LeavingMacros;
-use crate::libraries::Libraries;
+use crate::libraries::{Effect, Libraries};
 use crate::macro_inputs::{AllMacroInputs, MacroInputs};
 use crate::made::Made;
 use crate::modules::{self, Above, Home, NO_PACKAGE, Package};
@@ -692,6 +693,21 @@ impl Project {
     /// What the calls of libraries do.
     pub fn libraries(&self) -> &Libraries {
         &self.libraries
+    }
+
+    /// What everything with this last name does, whatever type or module has it.
+    pub fn effect_of(&self, name: &str) -> &Effect {
+        self.libraries.named(name)
+    }
+
+    /// Whether this is so for one function or method of a library, by its full name.
+    pub fn call_is(&self, name: &str, fact: CallFact) -> bool {
+        self.libraries.call_is(name, fact)
+    }
+
+    /// Whether this is so for a type of a library, by its full name or only the last part of it.
+    pub fn type_is(&self, name: &str, fact: TypeFact) -> bool {
+        self.libraries.type_is(name, fact)
     }
 
     /// Every package, by folder.

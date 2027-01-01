@@ -17,6 +17,7 @@ mod docs;
 mod dominators;
 mod ends;
 mod exports;
+mod facts;
 mod for_others;
 mod format;
 mod futures;
@@ -73,6 +74,7 @@ pub use circles::{Circles, Use};
 pub use condition::{Ask, BuildCondition, Choice, ConditionId};
 pub use docs::is_docs;
 pub use ends::{ExitKind, ends, fits_end, macro_name};
+pub use facts::{CallFact, InMap, OfResult, PackageFact, Passes, TypeFact};
 pub use format::{FormatPart, holes, shown_by_text};
 pub use futures::{Listed, Waits, is_task, listed, waits};
 pub use hidden::Hidden;
@@ -81,8 +83,8 @@ pub use kind::{Kind, Literal};
 pub use known::{KnownMethods, NameAt};
 pub use last_changes::LastChanges;
 pub use libraries::{
-    About, Concept, Effect, Entry, Libraries, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA,
-    WRITE_FILE, does, makes,
+    Concept, Effect, Entry, Libraries, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA,
+    WRITE_FILE, does, in_map, is, makes, of_result, passes,
 };
 pub use life::{keeps_it, while_alive};
 pub use looking_macros::only_looks;

@@ -5,10 +5,12 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type, fits_end};
+use zeroday_ast::{
+    CallFact, File, FileId, Kind, NodeId, Passes, Place, Project, Type, TypeFact, fits_end,
+};
 
 use crate::graph::{Action, Graph, Value, Var};
-use crate::library::{self, Effect};
+use crate::library;
 use crate::taint::NameFit;
 
 /// Finds where the values in one function come from.
@@ -115,7 +117,7 @@ impl<'a> Origins<'a> {
         let from = MadeBy {
             call: None,
             ty,
-            through: match library::is_a_builder(ty) {
+            through: match self.project.type_is(ty, TypeFact::Builder) {
                 true => Through::AnyMethod,
                 false => Through::SameValue,
             },
@@ -144,8 +146,7 @@ impl<'a> Origins<'a> {
             }
             // This is a guess, and those must not make anything safe.
             MadeFrom::Method(node) if wanted.fit == NameFit::Possible => {
-                let libraries = self.project.libraries();
-                let made = libraries.made_by(None, self.name(*node));
+                let made = self.project.effect_of(self.name(*node)).makes;
                 made.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
             }
             MadeFrom::Method(_) | MadeFrom::Builder(_) => false,
@@ -156,8 +157,7 @@ impl<'a> Origins<'a> {
                     None => {
                         let parts = name.rsplit_once("::");
                         let libraries = self.project.libraries();
-                        let made =
-                            parts.and_then(|(owner, name)| libraries.made_by(Some(owner), name));
+                        let made = libraries.of_call(name).find_map(|effect| effect.makes);
                         let ty = made.or(parts.map(|(owner, _)| owner));
                         ty.is_some_and(|ty| self.is_type(ty, wanted.ty, wanted.fit))
                     }
@@ -236,8 +236,8 @@ impl<'a> Origins<'a> {
         }
         let is_method = matches!(code, Kind::MethodCall { .. });
         let is_same = || {
-            let known = library::function(self.name(step.node));
-            matches!(known, Some(Effect::Passes | Effect::First))
+            let known = library::passes(self.project.libraries(), self.name(step.node));
+            matches!(known, Some(Passes::All | Passes::First))
         };
         let Action::Call(call) = &step.action else {
             return;
@@ -248,7 +248,10 @@ impl<'a> Origins<'a> {
                 true => todo.extend(first),
                 false => {
                     found.push(MadeFrom::Method(step.node));
-                    if library::builds(self.name(step.node))
+                    if self
+                        .project
+                        .effect_of(self.name(step.node))
+                        .is(CallFact::Built)
                         && let Some(&builder) = first
                     {
                         found.push(MadeFrom::Builder(builder));
@@ -259,7 +262,7 @@ impl<'a> Origins<'a> {
                 found.push(MadeFrom::Call(step.node));
                 let name = self.file.tree.name_node(step.node);
                 let mut names = self.file.names.globals(name).iter();
-                if names.any(|name| library::is_wrapper(name)) {
+                if names.any(|name| self.project.call_is(name, CallFact::Wraps)) {
                     todo.extend(first);
                 }
             }

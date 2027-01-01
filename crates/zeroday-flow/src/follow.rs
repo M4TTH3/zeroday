@@ -14,14 +14,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use zeroday_ast::{Kind, NodeId, Place, Type};
+use zeroday_ast::{CallFact, InMap, Kind, NodeId, Passes, Place, Type};
 
 use crate::constants::{Constants, FixedInputs};
 use crate::fields::{Fields, Meeting, Path};
 use crate::filled;
 use crate::graph::{Action, Call, Graph, Handed, Needed, StepId, Test, Value, Var};
 use crate::letters;
-use crate::library::{self, Effect, InMap};
+use crate::library;
 use crate::marks::{Label, Mark, Marked};
 use crate::route::{ByField, Stop, Trail};
 use crate::site::{Output, PassedFunction, Site, Sites, Untrusted};
@@ -666,7 +666,11 @@ impl<'a> Follower<'a> {
         let step = self.graph.var(var).call?;
         match &self.graph.step(step).action {
             Action::Call(call)
-                if call.args.len() == 1 && !library::only_describes(self.name_of(step)) =>
+                if call.args.len() == 1
+                    && !library::only_describes(
+                        self.sites.project.libraries(),
+                        self.name_of(step),
+                    ) =>
             {
                 self.path_of(call.args[0])
             }
@@ -1103,36 +1107,36 @@ impl<'a> Follower<'a> {
                         }
                     }
                 }
-                Output::Library(Effect::Passes) if !site.places.is_empty() => {
+                Output::Library(Passes::All) if !site.places.is_empty() => {
                     came.put(given, &site.places, shown);
                 }
-                Output::Library(Effect::Passes) => came.add(given, &all, shown),
+                Output::Library(Passes::All) => came.add(given, &all, shown),
                 Output::InMap(does) => came.add_in_map(given, *does, shown),
-                Output::Library(Effect::Clean) => {}
-                Output::Library(Effect::First) => came.add(given, &[0], shown),
-                Output::Library(Effect::FirstTwo) => {
+                Output::Library(Passes::Nothing) => {}
+                Output::Library(Passes::First) => came.add(given, &[0], shown),
+                Output::Library(Passes::FirstTwo) => {
                     came.add(given, &all[..all.len().min(2)], shown);
                 }
-                Output::Library(Effect::FirstAndLast) => {
+                Output::Library(Passes::FirstAndLast) => {
                     came.add(given, &[0, all.len().max(1) - 1], shown);
                 }
-                Output::Library(Effect::Old) => {
+                Output::Library(Passes::Old) => {
                     let (old, all) = (came.holders(given, &[0]), came.holders(given, &all));
                     came.add_result(&old, shown);
                     came.add_changes(&all, given, shown);
                 }
                 // This is the `map_or` of some other type.
-                Output::Library(Effect::ClosureOrOther) if given.args.len() != 3 => {
+                Output::Library(Passes::ClosureOrOther) if given.args.len() != 3 => {
                     came.is_open = true;
                     came.add(given, &all, Some(guess));
                 }
                 // `x.map(run)` has no closure. What `run` does is added later.
-                Output::Library(effect @ (Effect::Closure | Effect::ClosureOrOther)) => {
+                Output::Library(effect @ (Passes::Closure | Passes::ClosureOrOther)) => {
                     let is_known = !given.is_unclear
                         && (!given.closures.is_empty() || !site.passed.is_empty());
                     let from = if is_known { given.closures } else { &all };
                     came.add(given, from, shown);
-                    if *effect == Effect::ClosureOrOther {
+                    if *effect == Passes::ClosureOrOther {
                         came.add(given, &[1], shown);
                     }
                 }
@@ -1268,7 +1272,7 @@ impl<'a> Follower<'a> {
         };
         let is_unknown = site.outputs.contains(&Output::Guess) || holds_it();
         // The router in `router.with_state(app)` keeps the `app`, and we only follow the router.
-        let is_kept = site.outputs.contains(&Output::Library(Effect::First))
+        let is_kept = site.outputs.contains(&Output::Library(Passes::First))
             // We do not see what is in a cache, and who gets a value out of it.
             || !given.changes.contains(&0)
                 && site.outputs.iter().any(|output| match output {
@@ -1398,7 +1402,9 @@ impl<'a> Follower<'a> {
             }
             // `queue.send(Job { f, name })` can keep it for later, with the data.
             let name = self.name_of(id);
-            if library::may_run_later(name) && !library::keeps_fields(name) {
+            if library::may_run_later(self.sites.project.libraries(), name)
+                && !self.sites.project.effect_of(name).is(CallFact::SameFields)
+            {
                 self.kept.extend(&callable);
             }
             let others = given.args[..inputs.len()].iter().enumerate();
@@ -1443,7 +1449,10 @@ impl<'a> Follower<'a> {
     fn reads_rows(&self, id: StepId) -> bool {
         let is_own = |output: &Output| matches!(output, Output::Own(_) | Output::Maybe(_));
         let outputs = self.calls.get(&id).map(|site| &site.outputs);
-        library::reads_rows(self.name_of(id))
+        self.sites
+            .project
+            .effect_of(self.name_of(id))
+            .is(CallFact::Rows)
             && outputs.is_some_and(|all| !all.iter().any(is_own))
             && !self.sites.gives_back(self.graph.step(id).node)
     }
@@ -1673,7 +1682,7 @@ impl<'a> Follower<'a> {
                         }
                     }
                 }
-                Output::Library(Effect::Clean) => {}
+                Output::Library(Passes::Nothing) => {}
                 Output::Guess | Output::Library(_) | Output::InMap(_) | Output::Only(_) => {
                     let guess = (*output == Output::Guess).then_some(passed.node);
                     let stop = guess.map(|_| Stop { guess, ..here });

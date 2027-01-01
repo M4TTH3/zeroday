@@ -2,8 +2,8 @@
 //! the project's own.
 
 use zeroday_ast::{
-    File, Guess, Kind, LIST, Libraries, NodeId, Place, Project, TUPLE, Type, VariableId,
-    also_has_those_of, is_text_or_list,
+    CallFact, File, Guess, Kind, LIST, Libraries, NodeId, Place, Project, TUPLE, Type, TypeFact,
+    VariableId, also_has_those_of, is_text_or_list,
 };
 
 use crate::library;
@@ -51,12 +51,12 @@ pub fn guess(project: &Project, call: Place) -> Guess {
         };
     }
     // Your `call` is only the one of tower if it is in an `impl Service`, which others call.
-    let can_be = match library::is_a_name_of_servers(name) {
+    let can_be = match project.effect_of(name).is(CallFact::OfServers) {
         true if calls.has_own(name) && !sends_a_request(project, call) => Guess::Own,
-        false if library::is_likely_own(name, file, args) => Guess::Any,
+        false if library::is_likely_own(project.libraries(), name, file, args) => Guess::Any,
         _ => return Guess::Nothing,
     };
-    if library::makes_an_answer(name) && is_a_wrapper(project, value) {
+    if project.effect_of(name).is(CallFact::Answer) && is_a_wrapper(project, value) {
         return Guess::Nothing;
     }
     // Your trait can add a method to a type of others.
@@ -130,7 +130,7 @@ fn can_have_those_of(libraries: &Libraries, ty: &str, other: &str) -> bool {
         return true;
     }
     // Of those in the standard library, we know all. A builder never does that.
-    let is_std = ty.starts_with("std::") || library::is_a_plain_container(last);
+    let is_std = ty.starts_with("std::") || libraries.type_is(last, TypeFact::OnlyItsOwn);
     if is_std || last.ends_with("Builder") {
         return false;
     }
@@ -412,7 +412,7 @@ fn is_channel(project: &Project, value: Place) -> bool {
     let mut names = file.names.globals(*callee).iter();
     names.any(|name| {
         let last = name.rsplit("::").next().unwrap_or(name);
-        !project.is_own(name) && library::is_shared(last)
+        !project.is_own(name) && library::is_shared(project.libraries(), last)
     })
 }
 
@@ -605,7 +605,7 @@ fn is_a_container(project: &Project, callee: Place) -> bool {
     let mut is_one = names.len() > 0;
     is_one &= names.all(|name| {
         let ty = name.rsplit("::").nth(1).unwrap_or("");
-        !project.is_own(name) && library::is_a_plain_container(ty)
+        !project.is_own(name) && project.type_is(ty, TypeFact::OnlyItsOwn)
     });
     is_one
 }
@@ -635,7 +635,10 @@ fn is_made_elsewhere(project: &Project, callee: Place) -> bool {
                     .is_some_and(|name| MODULES.contains(&name)),
                 _ => true,
             };
-            ty.starts_with(char::is_uppercase) && !is_ours && is_plain && !library::holds_others(ty)
+            ty.starts_with(char::is_uppercase)
+                && !is_ours
+                && is_plain
+                && !library::holds_others(project.libraries(), ty)
         })
 }
 
@@ -649,7 +652,7 @@ fn is_a_wrapper(project: &Project, value: Place) -> bool {
     let mut names = file.names.globals(*callee).iter();
     names.any(|name| {
         let last = name.rsplit("::").next().unwrap_or(name);
-        !project.is_own(name) && library::holds_others(last)
+        !project.is_own(name) && library::holds_others(project.libraries(), last)
     })
 }
 
@@ -665,7 +668,7 @@ fn wrapped_in(project: &Project, callee: Place) -> Option<String> {
     let is_type = ty.starts_with(char::is_uppercase) && module.starts_with(char::is_lowercase);
     // A macro may have made a type that nobody imports.
     let is_known = parts.next().is_some() && !project.is_own(name);
-    (is_type && is_known && !library::holds_others(ty)).then(|| ty.to_owned())
+    (is_type && is_known && !library::holds_others(project.libraries(), ty)).then(|| ty.to_owned())
 }
 
 /// Whether a value is of one of the project's own types.

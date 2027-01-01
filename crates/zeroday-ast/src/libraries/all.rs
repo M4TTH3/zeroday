@@ -1,0 +1,289 @@
+//! All library files of a scan, put together so that a question about a name is fast. The engine
+//! asks thousands of them for each file.
+
+use std::collections::HashMap;
+
+use super::{Effect, Entry, Library, RUN_SQL};
+use crate::facts::{CallFact, PackageFact, TypeFact};
+
+/// All library files of a scan.
+#[derive(Debug, Default)]
+pub struct Libraries {
+    entries: Vec<Entry>,
+    /// The entries with each last name.
+    by_name: HashMap<&'static str, Vec<usize>>,
+    /// The names that mean the same everywhere.
+    named: HashMap<&'static str, Named>,
+    /// By the owner, and then by the last name.
+    calls: HashMap<&'static str, HashMap<&'static str, Effect>>,
+    /// The same for owners such as `diesel::..`, by the last name.
+    calls_in: HashMap<&'static str, Vec<(Pattern, Effect)>>,
+    types: Types,
+    /// The types that each field or method opens, by their last names.
+    insides: HashMap<&'static str, Vec<&'static str>>,
+    packages: HashMap<&'static str, Vec<PackageFact>>,
+    /// Those with a `*` at the end, without it.
+    package_starts: Vec<(&'static str, PackageFact)>,
+    databases: Vec<&'static str>,
+    /// For every name that nobody knows.
+    unknown: Effect,
+}
+
+/// A name with a `..` in it, which stands for any number of parts.
+#[derive(Debug)]
+struct Pattern(Vec<&'static str>);
+
+impl Pattern {
+    /// `None` for a full name.
+    fn new(name: &'static str) -> Option<Self> {
+        let parts: Vec<_> = name.split("::").collect();
+        parts.contains(&"..").then_some(Self(parts))
+    }
+
+    fn fits(&self, name: &str) -> bool {
+        // All places in the pattern where we can be after each part of the name.
+        let mut places = self.after_any(0);
+        for part in name.split("::") {
+            let next = places.iter().flat_map(|&at| match self.0.get(at) {
+                Some(&"..") => self.after_any(at),
+                Some(&wanted) if wanted == part => self.after_any(at + 1),
+                _ => Vec::new(),
+            });
+            places = next.collect();
+        }
+        places.contains(&self.0.len())
+    }
+
+    /// This place, and the one after it if it is a `..`, which can also stand for nothing.
+    fn after_any(&self, at: usize) -> Vec<usize> {
+        match self.0.get(at) {
+            Some(&"..") => vec![at, at + 1],
+            _ => vec![at],
+        }
+    }
+}
+
+/// What everything with one name does.
+#[derive(Debug, Default)]
+struct Named {
+    always: Effect,
+    /// With so many arguments. This also has all that is always so.
+    with: Vec<(usize, Effect)>,
+}
+
+/// What we know about types, by each way to write their names. See [`Library`].
+#[derive(Debug, Default)]
+struct Types {
+    by_last: HashMap<&'static str, Vec<TypeFact>>,
+    by_full: HashMap<&'static str, Vec<TypeFact>>,
+    /// Names such as `kube::..::Api`, by the last part.
+    by_pattern: HashMap<&'static str, Vec<(Pattern, TypeFact)>>,
+    /// Names such as `*HashMap`, without the `*`.
+    by_end: Vec<(&'static str, TypeFact)>,
+}
+
+impl Types {
+    fn add(&mut self, name: &'static str, fact: TypeFact) {
+        if let Some(end) = name.strip_prefix('*') {
+            self.by_end.push((end, fact));
+        } else if let Some(pattern) = Pattern::new(name) {
+            let others = self.by_pattern.entry(last_of(name)).or_default();
+            others.push((pattern, fact));
+        } else if name.contains("::") {
+            self.by_full.entry(name).or_default().push(fact);
+        } else {
+            self.by_last.entry(name).or_default().push(fact);
+        }
+    }
+
+    fn is(&self, name: &str, fact: TypeFact) -> bool {
+        let has = |facts: Option<&Vec<TypeFact>>| facts.is_some_and(|all| all.contains(&fact));
+        let last = last_of(name);
+        // With a `..` at its end, it is for everything in there.
+        let patterns = [last, ".."].into_iter();
+        let mut patterns = patterns
+            .filter_map(|last| self.by_pattern.get(last))
+            .flatten();
+        has(self.by_last.get(last))
+            || has(self.by_full.get(name))
+            || patterns.any(|(pattern, other)| *other == fact && pattern.fits(name))
+            || self
+                .by_end
+                .iter()
+                .any(|&(end, other)| other == fact && last.ends_with(end))
+    }
+}
+
+/// The last part of a name.
+fn last_of(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// The `hash::sha` in `hash::sha::Sha256`, for a module that is not like the rest of its package.
+fn module_of(name: &str) -> Option<&str> {
+    let (package, rest) = name.split_once("::")?;
+    let module = rest.split("::").next()?;
+    name.get(..package.len() + 2 + module.len())
+}
+
+impl Libraries {
+    /// Puts library files together.
+    pub fn new(files: impl IntoIterator<Item = Library>) -> Self {
+        let mut all = Libraries::default();
+        for file in files {
+            all.entries.extend(file.entries);
+            for (name, fact) in file.types {
+                all.types.add(name, fact);
+            }
+            for (ty, way) in file.insides {
+                all.insides.entry(way).or_default().push(ty);
+            }
+            for (name, about) in file.packages {
+                match name.strip_suffix('*') {
+                    Some(start) => all.package_starts.push((start, about)),
+                    None => all.packages.entry(name).or_default().push(about),
+                }
+            }
+        }
+        let entries = std::mem::take(&mut all.entries);
+        // Whoever asks with a number also wants to know what is so for every number, so that has to
+        // be there first.
+        let (always, with): (Vec<_>, Vec<_>) = entries.iter().partition(|one| one.inputs.is_none());
+        for entry in always.into_iter().chain(with) {
+            all.effect_for(entry).join(&entry.effect);
+        }
+        for (number, entry) in entries.iter().enumerate() {
+            all.by_name.entry(entry.name).or_default().push(number);
+            if entry.effect.does.iter().any(|(does, _)| *does == RUN_SQL) {
+                all.databases.extend(entry.effect.without_a_type);
+            }
+        }
+        all.entries = entries;
+        all.databases.sort_unstable();
+        all.databases.dedup();
+        all
+    }
+
+    /// The place for what an entry says.
+    fn effect_for(&mut self, entry: &Entry) -> &mut Effect {
+        let name = entry.name;
+        match (entry.owner, entry.inputs) {
+            (None, None) => &mut self.named.entry(name).or_default().always,
+            (None, Some(inputs)) => {
+                let Named { always, with } = self.named.entry(name).or_default();
+                let known = with.iter().position(|(other, _)| *other == inputs);
+                let at = known.unwrap_or_else(|| {
+                    with.push((inputs, always.clone()));
+                    with.len() - 1
+                });
+                &mut with[at].1
+            }
+            (Some(owner), _) => match Pattern::new(owner) {
+                Some(pattern) => {
+                    let own = self.calls_in.entry(name).or_default();
+                    own.push((pattern, Effect::default()));
+                    let last = own.len() - 1;
+                    &mut own[last].1
+                }
+                None => {
+                    let owner = self.calls.entry(owner).or_default();
+                    owner.entry(name).or_default()
+                }
+            },
+        }
+    }
+
+    /// Nothing but Rust itself.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Every call that somebody described.
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Those with this last name.
+    pub fn entries_with(&self, name: &str) -> impl Iterator<Item = &Entry> {
+        let numbers = self.by_name.get(name).into_iter().flatten();
+        numbers.map(|&number| &self.entries[number])
+    }
+
+    /// What a call does by its last name, whatever type or module has it.
+    pub fn named(&self, name: &str) -> &Effect {
+        self.named
+            .get(name)
+            .map_or(&self.unknown, |named| &named.always)
+    }
+
+    /// The same for a call with so many arguments. The value before the dot is one of them.
+    pub fn named_with(&self, name: &str, inputs: usize) -> &Effect {
+        let Some(named) = self.named.get(name) else {
+            return &self.unknown;
+        };
+        let with = named.with.iter().find(|(other, _)| *other == inputs);
+        with.map_or(&named.always, |(_, effect)| effect)
+    }
+
+    /// Everything that somebody said about one function or method, by its full name.
+    pub fn of_call(&self, name: &str) -> impl Iterator<Item = &Effect> {
+        let (owner, name) = name.rsplit_once("::").unwrap_or(("", name));
+        self.of_method(owner, name)
+    }
+
+    /// The same, by the full name of its type or module and its own name.
+    pub fn of_method(&self, owner: &str, name: &str) -> impl Iterator<Item = &Effect> {
+        // `std` also gives out everything of these.
+        let rest = ["core::", "alloc::"]
+            .iter()
+            .find_map(|one| owner.strip_prefix(one));
+        let of_std = rest.map(|rest| format!("std::{rest}"));
+        let exact = self.calls.get(of_std.as_deref().unwrap_or(owner));
+        let exact = exact.and_then(|owner| owner.get(name));
+        let others = self.calls_in.get(name).into_iter().flatten();
+        let others = others.filter(move |(pattern, _)| pattern.fits(owner));
+        exact.into_iter().chain(others.map(|(_, effect)| effect))
+    }
+
+    /// Whether this is so for one function or method, by its full name.
+    pub fn call_is(&self, name: &str, fact: CallFact) -> bool {
+        self.of_call(name).any(|effect| effect.is(fact))
+    }
+
+    /// Whether this is so for a type or module, by its full name or only the last part of it.
+    pub fn type_is(&self, name: &str, fact: TypeFact) -> bool {
+        self.types.is(name, fact)
+    }
+
+    /// The full names of the types for which this is so.
+    pub fn types_that(&self, fact: TypeFact) -> impl Iterator<Item = &'static str> {
+        let all = self.types.by_full.iter();
+        let all = all.filter(move |(_, facts)| facts.contains(&fact));
+        all.map(|(&name, _)| name)
+    }
+
+    /// The types that a field or method opens, such as `load` for an `ArcSwap`, by their last
+    /// names. `None` if there are none.
+    pub fn opened_by(&self, way: &str) -> Option<&[&'static str]> {
+        self.insides.get(way).map(Vec::as_slice)
+    }
+
+    /// Whether this is so for the package that something is from, by its full name.
+    pub fn package_is(&self, name: &str, about: PackageFact) -> bool {
+        let has = |name: &str| {
+            let all = self.packages.get(name);
+            all.is_some_and(|all| all.contains(&about))
+        };
+        let package = name.split("::").next().unwrap_or(name);
+        let mut starts = self.package_starts.iter();
+        has(package)
+            || module_of(name).is_some_and(has)
+            || starts.any(|&(start, other)| other == about && package.starts_with(start))
+    }
+
+    /// What the names of packages for databases have in them, see
+    /// [`Effect::also_without_a_type`].
+    pub fn databases(&self) -> &[&'static str] {
+        &self.databases
+    }
+}

@@ -1,6 +1,6 @@
 //! `diesel` and `diesel_async`.
 
-use zeroday_ast::{Library, RUN_SQL, does};
+use zeroday_ast::{CallFact, Library, RUN_SQL, TypeFact, does, is};
 
 pub fn library() -> Library {
     Library::rust("diesel")
@@ -19,5 +19,33 @@ pub fn library() -> Library {
             ],
             &["batch_execute"],
             does(RUN_SQL, 1).also_without_a_type(&["diesel"]),
+        )
+        .calls(
+            &["", "diesel::.."],
+            &[
+                "delete",
+                "insert_into",
+                "insert_or_ignore_into",
+                "replace_into",
+                "select",
+                "update",
+            ],
+            is(&[CallFact::StartsQuery]),
+        )
+        // These get only the connection, as in `users.load(&mut db)`.
+        .named(
+            &[
+                "execute",
+                "first",
+                "get_result",
+                "get_results",
+                "load",
+                "load_iter",
+            ],
+            is(&[CallFact::RunsOn]),
+        )
+        .types(
+            &["diesel::..::RunQueryDsl", "diesel_async::..::RunQueryDsl"],
+            TypeFact::RunsQueries,
         )
 }

@@ -17,6 +17,6 @@ pub fn library() -> Library {
             &["goto", "navigate_to", "new_page"],
             does(SEND_DATA, 1),
         )
-        .any_method("new_page", makes("chromiumoxide::Page"))
-        .any_method("new_tab", makes("headless_chrome::Tab"))
+        .named(&["new_page"], makes("chromiumoxide::Page"))
+        .named(&["new_tab"], makes("headless_chrome::Tab"))
 }

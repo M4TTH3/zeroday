@@ -26,12 +26,12 @@ pub fn library() -> Library {
         .methods(
             &["xshell::Shell"],
             &["hard_link"],
-            does(WRITE_FILE, 1).and_does(WRITE_FILE, 2),
+            does(WRITE_FILE, 1).and(does(WRITE_FILE, 2)),
         )
         .calls(
             &["duct"],
             &["cmd"],
-            does(RUN_PROGRAM, 0).and_does(RUN_PROGRAM, 1),
+            does(RUN_PROGRAM, 0).and(does(RUN_PROGRAM, 1)),
         )
         .methods(
             &["subprocess::Exec"],

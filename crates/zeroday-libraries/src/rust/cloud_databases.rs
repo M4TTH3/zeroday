@@ -30,5 +30,5 @@ pub fn library() -> Library {
             does(SEND_DATA, 0).also_after_a_dot(),
         )
         .methods(&["worker::Fetcher"], &["fetch"], does(SEND_DATA, 1))
-        .any_method("d1", makes("worker::D1Database"))
+        .named(&["d1"], makes("worker::D1Database"))
 }

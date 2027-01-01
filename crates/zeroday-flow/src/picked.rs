@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zeroday_ast::{
-    ExitKind, File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId, ends, macro_name,
+    CallFact, ExitKind, File, FileId, Kind, NodeId, Place, Project, Tree, Type, VariableId, ends,
+    macro_name,
 };
 
 use crate::foreign;
-use crate::library;
 use crate::shown;
 use crate::taint::{
     Argument, Called, Clean, Function, NameFit, Origin, Picked, Taint, Which, label,
@@ -714,7 +714,11 @@ impl Wanted<'_> {
             // `page.html.push_str(text)`
             Kind::MethodCall {
                 receiver, method, ..
-            } if library::writes_to_it(tree.text(*method)) => {
+            } if self
+                .project
+                .effect_of(tree.text(*method))
+                .is(CallFact::Fills) =>
+            {
                 self.add_if_ours(*receiver, node, picked);
                 if self.is_alias(*receiver) {
                     picked.sure.insert(self.place(node));
@@ -934,7 +938,7 @@ fn leaves(project: &Project, call: Place) -> bool {
     let names = project.full_names(call);
     let has_code =
         |name: &String| !project.defined(name).is_empty() || !project.cases(name).is_empty();
-    !library::keeps_fields(name)
+    !project.effect_of(name).is(CallFact::SameFields)
         && !names.iter().any(has_code)
         && project.calls().named_targets(project, call).is_empty()
 }

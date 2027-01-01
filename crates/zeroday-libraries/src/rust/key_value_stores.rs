@@ -1,6 +1,6 @@
 //! `heed`, `redb`, `redis`, `rocksdb` and `sled`.
 
-use zeroday_ast::{About, Library, READ_FILE, SEND_DATA, WRITE_FILE, does};
+use zeroday_ast::{Library, PackageFact, READ_FILE, SEND_DATA, WRITE_FILE, does};
 
 pub fn library() -> Library {
     Library::rust("key_value_stores")
@@ -43,5 +43,5 @@ pub fn library() -> Library {
             &["open"],
             does(SEND_DATA, 0).also_after_a_dot(),
         )
-        .packages("redis", About::OtherClient)
+        .packages(&["redis*"], PackageFact::OtherClient)
 }

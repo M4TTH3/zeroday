@@ -45,7 +45,12 @@ pub fn is_all_that_is_in(project: &Project, ty: Place) -> bool {
                 let is_own = names.iter().any(|name| project.is_own(name));
                 match (alias, types.last()) {
                     (Some(alias), _) => alias,
-                    (None, Some(&node)) if !is_own && name.is_some_and(library::holds_others) => {
+                    (None, Some(&node))
+                        if !is_own
+                            && name.is_some_and(|name| {
+                                library::holds_others(project.libraries(), name)
+                            }) =>
+                    {
                         Place { node, ..place }
                     }
                     _ => return false,

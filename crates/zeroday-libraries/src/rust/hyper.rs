@@ -1,6 +1,6 @@
 //! `axum`, `http`, `hyper`, `hyper_util` and `isahc`.
 
-use zeroday_ast::{About, Library, SEND_DATA, does};
+use zeroday_ast::{Library, PackageFact, SEND_DATA, does};
 
 pub fn library() -> Library {
     Library::rust("hyper")
@@ -90,6 +90,6 @@ pub fn library() -> Library {
             ],
             does(SEND_DATA, 0),
         )
-        .packages("hyper", About::OtherClient)
-        .packages("isahc", About::OtherClient)
+        .packages(&["hyper*"], PackageFact::OtherClient)
+        .packages(&["isahc*"], PackageFact::OtherClient)
 }

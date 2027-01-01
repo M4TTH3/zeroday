@@ -1,6 +1,6 @@
 //! `duckdb`, `libsql`, `rusqlite`, `sqlite` and `turso`.
 
-use zeroday_ast::{Library, RUN_SQL, WRITE_FILE, does};
+use zeroday_ast::{CallFact, Library, Passes, RUN_SQL, WRITE_FILE, does, is, passes};
 
 pub fn library() -> Library {
     Library::rust("rusqlite")
@@ -64,5 +64,14 @@ pub fn library() -> Library {
             &["libsql::Builder"],
             &["new_remote_replica", "new_synced_database"],
             does(WRITE_FILE, 0),
+        )
+        .named(
+            &[
+                "query_and_then",
+                "query_map",
+                "query_row",
+                "query_row_and_then",
+            ],
+            passes(Passes::Closure).and(is(&[CallFact::Rows])),
         )
 }

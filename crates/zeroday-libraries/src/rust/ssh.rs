@@ -50,6 +50,6 @@ pub fn library() -> Library {
             does(SEND_DATA, 1),
         )
         .calls(&["russh::client"], &["connect"], does(SEND_DATA, 1))
-        .any_method("channel_open_session", makes("russh::Channel"))
-        .any_method("channel_session", makes("ssh2::Channel"))
+        .named(&["channel_open_session"], makes("russh::Channel"))
+        .named(&["channel_session"], makes("ssh2::Channel"))
 }

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use zeroday_ast::{Guess, Kind, NodeId, Place, Project, TUPLE, Tree, Type};
+use zeroday_ast::{Guess, Kind, NodeId, Place, Project, TUPLE, Tree, Type, TypeFact};
 
 use crate::fields::{Fields, Path};
 use crate::follow::Summary;
@@ -356,7 +356,7 @@ fn written(project: &Project, ty: Place) -> Vec<Type> {
             found.push(ty);
         } else if let Kind::NamedType { segments, types } = tree.kind(node) {
             let name: Vec<&str> = segments.iter().map(|&part| tree.text(part)).collect();
-            if !library::only_names_a_type(&name.join("::")) {
+            if !library::only_names_a_type(project.libraries(), &name.join("::")) {
                 todo.extend(types);
             }
         }
@@ -368,7 +368,9 @@ fn written(project: &Project, ty: Place) -> Vec<Type> {
 /// are in it. That is an `App` for a `State<Arc<App>>`, with the same way to its fields, and so it
 /// is for the pages of a `Vec<Page>`.
 pub fn own_types(project: &Project, fields: &Fields, ty: &Type) -> Vec<(Path, String)> {
-    types_in(project, fields, ty, library::hides_what_it_holds)
+    types_in(project, fields, ty, |name| {
+        library::hides_what_it_holds(project.libraries(), name)
+    })
 }
 
 /// The same without the types in something that `hides` them. All others can hold a value, also
@@ -397,7 +399,7 @@ fn types_in(
         } else if hides(&ty) {
             continue;
         } else {
-            parts(fields, ty)
+            parts(project, fields, ty)
         };
         todo.extend(inside.into_iter().map(|(place, ty)| (at.then(place), ty)));
     }
@@ -408,16 +410,16 @@ fn types_in(
 const MAX_TYPES: usize = 20;
 
 /// The types in one of a library, and where a value has them.
-fn parts(fields: &Fields, ty: Type) -> Vec<(Path, Type)> {
-    let places = if library::is_a_map(&ty) && ty.args.len() == 1 {
+fn parts(project: &Project, fields: &Fields, ty: Type) -> Vec<(Path, Type)> {
+    let places = if library::is_a_map(project.libraries(), &ty) && ty.args.len() == 1 {
         // The keys of a `StringHashMap<User>` are texts.
         vec![fields.in_tuple(1, 2)]
-    } else if ty.name == TUPLE || library::is_a_map(&ty) {
+    } else if ty.name == TUPLE || library::is_a_map(project.libraries(), &ty) {
         // A map is the same as a list of pairs. It can also have a type for its hashes.
         let count = if ty.name == TUPLE { ty.args.len() } else { 2 };
         let places = (0..count).map(|number| fields.in_tuple(number, count));
         places.collect()
-    } else if library::is_a_result_with_the_rest(&ty.name) {
+    } else if project.type_is(&ty.name, TypeFact::WithRest) {
         vec![fields.in_tuple(0, 2), fields.in_tuple(1, 2)]
     } else if library::can_have_an_error(&ty.name) {
         vec![Path::WHOLE, Path::ERROR]

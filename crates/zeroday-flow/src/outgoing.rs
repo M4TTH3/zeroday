@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
-use zeroday_ast::{FormatPart, Kind, NodeId, Place, Project, TUPLE, Tree, Type};
+use zeroday_ast::{CallFact, FormatPart, Kind, NodeId, Passes, Place, Project, TUPLE, Tree, Type};
 
-use crate::library::{self, Effect, HeldBy, NewRequest};
+use crate::library::{self, HeldBy};
 
 /// What the program sends.
 #[derive(Default)]
@@ -33,7 +33,9 @@ impl Outgoing {
         let body = body.as_ref().map(|body| &*body.name);
         // Your own `Full` can be anything.
         let body = body.filter(|body| !project.is_own(body));
-        let mut held_by = names.iter().filter_map(|name| library::held_by(name, body));
+        let mut held_by = names
+            .iter()
+            .filter_map(|name| library::held_by(project.libraries(), name, body));
         let Some(held_by) = held_by.next() else {
             return false;
         };
@@ -168,13 +170,18 @@ fn is_built(project: &Project, value: Place) -> bool {
             Kind::MethodCall { receiver, .. } => *receiver,
             Kind::Call { callee, args } => {
                 let names = file.names.globals(*callee);
-                let mut made = names.iter().map(|name| library::new_request(name));
+                let mut made = names.iter().map(|name| {
+                    let mut effects = project.libraries().of_call(name);
+                    let made = effects.find(|effect| effect.is(CallFact::NewRequest));
+                    made.map(|effect| effect.passes)
+                });
                 let first = made.next().flatten();
                 match (first, args.first()) {
                     // The names of different builds have to agree.
                     _ if made.any(|other| other != first) => return false,
-                    (Some(NewRequest::Empty), _) => return true,
-                    (Some(NewRequest::OutOfTheFirst), Some(&arg)) => arg,
+                    (Some(None), _) => return true,
+                    // As in `Request::from_parts(parts, body)`.
+                    (Some(Some(Passes::First)), Some(&arg)) => arg,
                     _ => return false,
                 }
             }
@@ -254,7 +261,8 @@ fn is_passed_on(project: &Project, param: Place) -> bool {
         let runs_it = |id: NodeId| {
             let name = tree.kind(tree.name_node(id)).name();
             matches!(tree.kind(id), Kind::MethodCall { args, .. } if args.contains(&at.node))
-                && name.is_some_and(|name| library::runs_it_here(tree.text(name)))
+                && name
+                    .is_some_and(|name| library::runs_it_here(project.libraries(), tree.text(name)))
         };
         matches!(tree.kind(at.node), Kind::Path { .. })
             && !tree.around(at.node).next().is_some_and(runs_it)
@@ -269,7 +277,9 @@ fn is_received(project: &Project, value: Place) -> bool {
     const MAX_STEPS: usize = 100;
 
     let is_of_a_server = |place| {
-        let is_it = |ty: &Type| !project.is_own(&ty.name) && library::is_of_a_server(&ty.name);
+        let is_it = |ty: &Type| {
+            !project.is_own(&ty.name) && library::is_of_a_server(project.libraries(), &ty.name)
+        };
         let ty = project.type_of(place);
         ty.is_some_and(|ty| ty.with_target().any(is_it))
     };
@@ -306,7 +316,7 @@ fn is_received(project: &Project, value: Place) -> bool {
                     match (made_from(tree, binding), run_by(tree, binding)) {
                         (Some(value), _) => todo.push(at(value)),
                         // In `headers.iter().for_each(|header| ..)`, it is a part of `headers`.
-                        (None, Some((call, receiver))) if gives_parts(last_name(call)) => {
+                        (None, Some((call, receiver))) if gives_parts(project, last_name(call)) => {
                             todo.push(at(receiver));
                         }
                         // In `serve(|request| log(request.headers()))`, nobody wrote down
@@ -356,9 +366,9 @@ pub fn made_from(tree: &Tree, binding: NodeId) -> Option<NodeId> {
 }
 
 /// Whether a method such as `map` gives a part of its value to a closure.
-fn gives_parts(method: &str) -> bool {
-    let known = library::function(method);
-    method == "for_each" || known.is_some_and(|effect| effect != Effect::Clean)
+fn gives_parts(project: &Project, method: &str) -> bool {
+    let known = library::passes(project.libraries(), method);
+    method == "for_each" || known.is_some_and(|effect| effect != Passes::Nothing)
 }
 
 /// The call that gets the closure with this input, and the value that it is a method

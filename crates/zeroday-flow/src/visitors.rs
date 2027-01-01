@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type};
+use zeroday_ast::{File, FileId, Kind, NodeId, Place, Project, Type, TypeFact};
 
 use crate::handlers::{self, attributes};
 use crate::library;
@@ -201,7 +201,7 @@ fn inputs_of(project: &Project, place: Place, warp: Option<WarpInputs>) -> Vec<P
         Some(warp) => {
             let ty = library_type(project, file, param);
             let is_made = ty == "Arc" && !warp.can_be_arc;
-            !is_made && !library::is_from_the_server(ty)
+            !is_made && !project.type_is(ty, TypeFact::OfServer)
         }
         None => is_a_body(file, param),
     });

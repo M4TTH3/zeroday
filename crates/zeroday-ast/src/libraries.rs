@@ -3,7 +3,11 @@
 //! The engine only asks here. Our own library files are in the crate `zeroday-libraries`, one for
 //! each library.
 
-use std::collections::HashMap;
+use crate::facts::{CallFact, InMap, OfResult, PackageFact, Passes, TypeFact};
+
+mod all;
+
+pub use all::Libraries;
 
 /// Something that a call does and that rules care about, whatever library it is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,10 +40,18 @@ pub const SEND_DATA: Concept = Concept::new("send-data");
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Effect {
+    /// Which arguments are in the result. `None` if nobody knows.
+    pub passes: Option<Passes>,
     /// What it does with an argument that rules care about.
     pub does: Vec<(Concept, usize)>,
     /// The type that comes out, if the name of the call does not say it.
     pub makes: Option<&'static str>,
+    /// What it does if the value before the dot is a map.
+    pub in_map: Option<InMap>,
+    /// What it does if the value before the dot is a `Result` or an `Option`.
+    pub of_result: Option<OfResult>,
+    /// Everything else.
+    pub facts: Vec<CallFact>,
     /// See [`Effect::also_without_a_type`].
     pub without_a_type: &'static [&'static str],
     /// See [`Effect::also_after_a_dot`].
@@ -48,7 +60,10 @@ pub struct Effect {
 
 /// A call that does something with one of its arguments.
 pub fn does(concept: Concept, argument: usize) -> Effect {
-    Effect::default().and_does(concept, argument)
+    Effect {
+        does: vec![(concept, argument)],
+        ..Effect::default()
+    }
 }
 
 /// A call that makes a value of this type.
@@ -59,15 +74,52 @@ pub fn makes(ty: &'static str) -> Effect {
     }
 }
 
+/// A call that has these arguments in its result.
+pub fn passes(passes: Passes) -> Effect {
+    Effect {
+        passes: Some(passes),
+        ..Effect::default()
+    }
+}
+
+/// A call of which we only know single facts.
+pub fn is(facts: &[CallFact]) -> Effect {
+    Effect {
+        facts: facts.to_vec(),
+        ..Effect::default()
+    }
+}
+
+/// What a method of a map does.
+pub fn in_map(does: InMap) -> Effect {
+    Effect {
+        in_map: Some(does),
+        ..Effect::default()
+    }
+}
+
+/// What a method of a `Result` does.
+pub fn of_result(does: OfResult) -> Effect {
+    Effect {
+        of_result: Some(does),
+        ..Effect::default()
+    }
+}
+
 impl Effect {
-    /// Whether it does this with one of its arguments.
-    pub fn is(&self, concept: Concept) -> bool {
-        self.does.iter().any(|(other, _)| *other == concept)
+    /// Whether this is so for it.
+    pub fn is(&self, fact: CallFact) -> bool {
+        self.facts.contains(&fact)
     }
 
-    /// Also does this.
-    pub fn and_does(mut self, concept: Concept, argument: usize) -> Self {
-        self.does.push((concept, argument));
+    /// Whether one of these is so for it.
+    pub fn is_any(&self, facts: &[CallFact]) -> bool {
+        facts.iter().any(|&fact| self.is(fact))
+    }
+
+    /// All of this, and what the other one says. If both say what comes out, the first one counts.
+    pub fn and(mut self, other: Effect) -> Self {
+        self.join(&other);
         self
     }
 
@@ -85,38 +137,49 @@ impl Effect {
         self.after_a_dot = true;
         self
     }
+
+    /// Adds what somebody else said about the same call.
+    fn join(&mut self, other: &Effect) {
+        self.passes = self.passes.or(other.passes);
+        self.makes = self.makes.or(other.makes);
+        self.in_map = self.in_map.or(other.in_map);
+        self.of_result = self.of_result.or(other.of_result);
+        self.does.extend(&other.does);
+        self.facts.extend(&other.facts);
+    }
 }
 
-/// One call, and what it does.
+/// Which calls an [`Effect`] is about.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    /// The type or module that has it, such as `reqwest::Client`. `None` for a method with this
-    /// name, whatever type has it.
+    /// The type or module that has it, such as `reqwest::Client`. `None` for everything with this
+    /// name, whatever has it.
     pub owner: Option<&'static str>,
     /// Its last name, such as `get`.
     pub name: &'static str,
+    /// How many arguments it has, if that matters. For a method, the value before the dot is one.
+    pub inputs: Option<usize>,
     /// Whether it is called with a dot.
     pub is_method: bool,
     /// What it does.
     pub effect: Effect,
 }
 
-/// What we know about a whole package.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum About {
-    /// It lends out connections of other libraries.
-    Pool,
-    /// Its clients have a `query`, but that is not for a database.
-    OtherClient,
-}
-
 /// A library file: what the calls of one library do.
+///
+/// The names of types and modules can be written in four ways. `dashmap::DashMap` is only that one,
+/// and `kube::..::Api` is the `Api` of `kube`, wherever it is in there. `..::Next` is the one of any
+/// package. For [`Library::types`], a name without a package such as `DashMap` is for every type
+/// with that name, and `*HashMap` also is for a `FxHashMap`.
 #[derive(Clone, Debug)]
 pub struct Library {
     /// The name of the library, or of the best known one in the file.
     pub name: &'static str,
     entries: Vec<Entry>,
-    packages: Vec<(&'static str, About)>,
+    types: Vec<(&'static str, TypeFact)>,
+    /// A type and the field or method that gives what is in it.
+    insides: Vec<(&'static str, &'static str)>,
+    packages: Vec<(&'static str, PackageFact)>,
 }
 
 impl Library {
@@ -125,6 +188,8 @@ impl Library {
         Library {
             name,
             entries: Vec::new(),
+            types: Vec::new(),
+            insides: Vec::new(),
             packages: Vec::new(),
         }
     }
@@ -144,112 +209,67 @@ impl Library {
     /// Many functions that are not called with a dot, such as the `open` and `create` of
     /// `std::fs::File`. Every owner has every name.
     pub fn calls(self, owners: &[&'static str], names: &[&'static str], effect: Effect) -> Self {
-        self.with(owners, names, false, effect)
+        let owners: Vec<_> = owners.iter().copied().map(Some).collect();
+        self.with(&owners, names, None, false, &effect)
     }
 
     /// Many methods at once. Every type has every name.
     pub fn methods(self, types: &[&'static str], names: &[&'static str], effect: Effect) -> Self {
-        self.with(types, names, true, effect)
+        let types: Vec<_> = types.iter().copied().map(Some).collect();
+        self.with(&types, names, None, true, &effect)
     }
 
-    /// Every method with this name, if only one library has one.
-    pub fn any_method(mut self, name: &'static str, effect: Effect) -> Self {
-        self.entries.push(Entry {
-            owner: None,
-            name,
-            is_method: true,
-            effect,
-        });
+    /// Everything with one of these last names, whatever type or module has it. Only for names that mean
+    /// the same almost everywhere, or that only one library has.
+    pub fn named(self, names: &[&'static str], effect: Effect) -> Self {
+        self.with(&[None], names, None, true, &effect)
+    }
+
+    /// The same, but only with so many arguments. The value before the dot is one of them.
+    pub fn named_with(self, inputs: usize, names: &[&'static str], effect: Effect) -> Self {
+        self.with(&[None], names, Some(inputs), true, &effect)
+    }
+
+    /// Types or modules for which this is so.
+    pub fn types(mut self, names: &[&'static str], fact: TypeFact) -> Self {
+        self.types.extend(names.iter().map(|&name| (name, fact)));
         self
     }
 
-    /// All packages that start with this name.
-    pub fn packages(mut self, start: &'static str, about: About) -> Self {
-        self.packages.push((start, about));
+    /// Types that hold a value, which comes out with each of these fields and methods as it was.
+    pub fn opened_by(mut self, types: &[&'static str], ways: &[&'static str]) -> Self {
+        for &ty in types {
+            self.insides.extend(ways.iter().map(|&way| (ty, way)));
+        }
+        self
+    }
+
+    /// Packages for which this is so. With a `*` at the end, also all that start like this, and
+    /// `ring::digest` is only one module.
+    pub fn packages(mut self, names: &[&'static str], about: PackageFact) -> Self {
+        self.packages
+            .extend(names.iter().map(|&name| (name, about)));
         self
     }
 
     fn with(
         mut self,
-        owners: &[&'static str],
+        owners: &[Option<&'static str>],
         names: &[&'static str],
+        inputs: Option<usize>,
         is_method: bool,
-        effect: Effect,
+        effect: &Effect,
     ) -> Self {
         for &owner in owners {
             self.entries.extend(names.iter().map(|&name| Entry {
-                owner: Some(owner),
+                owner,
                 name,
+                inputs,
                 is_method,
                 effect: effect.clone(),
             }));
         }
         self
-    }
-}
-
-/// All library files of a scan.
-#[derive(Debug, Default)]
-pub struct Libraries {
-    entries: Vec<Entry>,
-    /// The entries with each last name.
-    by_name: HashMap<&'static str, Vec<usize>>,
-    packages: Vec<(&'static str, About)>,
-    databases: Vec<&'static str>,
-}
-
-impl Libraries {
-    /// Puts library files together.
-    pub fn new(files: impl IntoIterator<Item = Library>) -> Self {
-        let mut all = Libraries::default();
-        for file in files {
-            all.entries.extend(file.entries);
-            all.packages.extend(file.packages);
-        }
-        for (number, entry) in all.entries.iter().enumerate() {
-            all.by_name.entry(entry.name).or_default().push(number);
-            if entry.effect.is(RUN_SQL) {
-                all.databases.extend(entry.effect.without_a_type);
-            }
-        }
-        all.databases.sort_unstable();
-        all.databases.dedup();
-        all
-    }
-
-    /// Nothing but Rust itself.
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// Every call that somebody described.
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-
-    /// Those with this last name.
-    pub fn named(&self, name: &str) -> impl Iterator<Item = &Entry> {
-        let numbers = self.by_name.get(name).into_iter().flatten();
-        numbers.map(|&number| &self.entries[number])
-    }
-
-    /// What the names of libraries for databases have in them, see
-    /// [`Effect::also_without_a_type`].
-    pub fn databases(&self) -> &[&'static str] {
-        &self.databases
-    }
-
-    /// The type that a call makes, by its full name, if its library file says so. For a method of
-    /// any type, `owner` is `None`.
-    pub fn made_by(&self, owner: Option<&str>, name: &str) -> Option<&'static str> {
-        let mut all = self.named(name).filter(|entry| entry.owner == owner);
-        all.find_map(|entry| entry.effect.makes)
-    }
-
-    /// Whether a library file says this about a package.
-    pub fn is(&self, package: &str, about: About) -> bool {
-        let mut own = self.packages.iter().filter(|(_, other)| *other == about);
-        own.any(|(start, _)| package.starts_with(start))
     }
 }
 
@@ -259,25 +279,38 @@ mod tests {
 
     fn bank() -> Libraries {
         let bank = Library::rust("bank")
-            .call("bank::connect", does(SEND_DATA, 0).and_does(RUN_SQL, 1))
+            .call("bank::connect", does(SEND_DATA, 0).and(does(RUN_SQL, 1)))
+            .call(
+                "bank::..::start",
+                passes(Passes::Nothing).and(is(&[CallFact::StartsQuery])),
+            )
             .method(
                 "bank::Client::query",
                 does(RUN_SQL, 1).also_without_a_type(&["bank", "coins"]),
             )
-            .any_method("new_page", makes("bank::Page"))
-            .packages("bank_pool", About::Pool);
-        let files = Library::rust("files").calls(
-            &["files", "files::File"],
-            &["open", "query"],
-            does(READ_FILE, 0).also_after_a_dot(),
-        );
+            .named(&["new_page"], makes("bank::Page"))
+            .types(&["bank::..::Client"], TypeFact::Client)
+            .types(&["Account", "*Map", "..::lists::..::Page"], TypeFact::List)
+            .types(&["web::.."], TypeFact::OfHttp)
+            .types(&["bank::Coins"], TypeFact::NoText)
+            .opened_by(&["Safe"], &["0", "open"])
+            .packages(&["bank_pool*"], PackageFact::Pool)
+            .packages(&["bank", "money::digest"], PackageFact::Hashes);
+        let files = Library::rust("files")
+            .calls(
+                &["files", "files::File"],
+                &["open", "query"],
+                does(READ_FILE, 0).also_after_a_dot(),
+            )
+            .named(&["insert"], passes(Passes::All))
+            .named_with(3, &["insert"], is(&[CallFact::OldOne]));
         Libraries::new([bank, files])
     }
 
     #[test]
     fn every_owner_has_every_name() {
         let all = bank();
-        let owners = |name| -> Vec<_> { all.named(name).map(|entry| entry.owner).collect() };
+        let owners = |name| -> Vec<_> { all.entries_with(name).map(|entry| entry.owner).collect() };
         assert_eq!(owners("open"), [Some("files"), Some("files::File")]);
         assert_eq!(
             owners("query"),
@@ -285,33 +318,94 @@ mod tests {
         );
         assert_eq!(owners("new_page"), [None]);
         assert!(owners("close").is_empty());
-        assert_eq!(all.entries().len(), 7);
     }
 
     #[test]
-    fn an_entry_says_what_its_arguments_are_for() {
+    fn a_full_name_has_its_own_effect() {
         let all = bank();
-        let connect = all.named("connect").next().unwrap();
-        assert!(!connect.is_method);
-        assert!(connect.effect.is(SEND_DATA) && connect.effect.is(RUN_SQL));
-        assert!(!connect.effect.is(READ_FILE));
-        assert!(all.named("query").next().unwrap().is_method);
+        let does = |name| -> Vec<_> { all.of_call(name).flat_map(|one| &one.does).collect() };
+        assert_eq!(does("bank::connect"), [&(SEND_DATA, 0), &(RUN_SQL, 1)]);
+        assert_eq!(does("files::File::open"), [&(READ_FILE, 0)]);
+        // That is only known by its last name.
+        assert_eq!(all.of_call("bank::new_page").count(), 0);
+        // Any module of the package, but no other package.
+        for (name, expected) in [
+            ("bank::start", true),
+            ("bank::a::b::start", true),
+            ("banks::start", false),
+            ("start", false),
+            ("bank::end", false),
+        ] {
+            let is_it = all.call_is(name, CallFact::StartsQuery);
+            assert_eq!(is_it, expected, "{name}");
+        }
+        // What is so for a part of a library adds to what is so for one call.
+        let more = Library::rust("more").call("bank::start", is(&[CallFact::Asks]));
+        let start = Library::rust("bank").call("bank::..::start", is(&[CallFact::StartsQuery]));
+        let all = Libraries::new([more, start]);
+        assert!(all.call_is("bank::start", CallFact::Asks));
+        assert!(all.call_is("bank::start", CallFact::StartsQuery));
+        assert!(!all.call_is("bank::a::start", CallFact::Asks));
     }
 
     #[test]
-    fn a_type_comes_from_the_right_owner() {
+    fn a_number_of_arguments_adds_to_the_name() {
         let all = bank();
-        assert_eq!(all.made_by(None, "new_page"), Some("bank::Page"));
-        assert_eq!(all.made_by(Some("files"), "new_page"), None);
-        assert_eq!(all.made_by(Some("files"), "open"), None);
+        assert!(!all.named("insert").is(CallFact::OldOne));
+        assert!(!all.named_with("insert", 2).is(CallFact::OldOne));
+        let insert = all.named_with("insert", 3);
+        assert!(insert.is(CallFact::OldOne));
+        assert_eq!(insert.passes, Some(Passes::All));
+        assert_eq!(all.named("new_page").makes, Some("bank::Page"));
+        assert_eq!(all.named_with("open", 1), &Effect::default());
     }
 
     #[test]
-    fn packages_fit_by_their_start() {
+    fn types_fit_by_each_way_to_write_them() {
         let all = bank();
-        assert!(all.is("bank_pool_sync", About::Pool));
-        assert!(!all.is("bank_pool", About::OtherClient));
-        assert!(!all.is("bank", About::Pool));
+        for (name, fact, expected) in [
+            ("bank::a::Client", TypeFact::Client, true),
+            ("bank::Client", TypeFact::Client, true),
+            ("other::Client", TypeFact::Client, false),
+            ("Client", TypeFact::Client, false),
+            ("Account", TypeFact::List, true),
+            ("a::b::Account", TypeFact::List, true),
+            ("FxMap", TypeFact::List, true),
+            ("Maps", TypeFact::List, false),
+            ("bank::Coins", TypeFact::NoText, true),
+            ("a::Coins", TypeFact::NoText, false),
+            ("Account", TypeFact::NoText, false),
+            ("lists::Page", TypeFact::List, true),
+            ("a::b::lists::c::d::Page", TypeFact::List, true),
+            ("a::b::Page", TypeFact::List, false),
+            ("lists::Page::Inner", TypeFact::List, false),
+            ("web::a::B", TypeFact::OfHttp, true),
+            ("web", TypeFact::OfHttp, true),
+            ("webs::A", TypeFact::OfHttp, false),
+        ] {
+            assert_eq!(all.type_is(name, fact), expected, "{name} {fact:?}");
+        }
+        assert_eq!(all.opened_by("open"), Some(&["Safe"][..]));
+        assert_eq!(all.opened_by("1"), None);
+    }
+
+    #[test]
+    fn packages_fit_as_a_whole_or_by_their_start() {
+        let all = bank();
+        for (name, about, expected) in [
+            ("bank_pool_sync::Pool", PackageFact::Pool, true),
+            ("bank_pool", PackageFact::Pool, true),
+            ("bank_pool", PackageFact::OtherClient, false),
+            ("bank", PackageFact::Pool, false),
+            ("bank::a::B", PackageFact::Hashes, true),
+            ("banks", PackageFact::Hashes, false),
+            ("money::digest::Sha", PackageFact::Hashes, true),
+            ("money::digest", PackageFact::Hashes, true),
+            ("money::other::digest", PackageFact::Hashes, false),
+            ("money", PackageFact::Hashes, false),
+        ] {
+            assert_eq!(all.package_is(name, about), expected, "{name} {about:?}");
+        }
         // Only of those that run SQL.
         assert_eq!(all.databases(), ["bank", "coins"]);
         assert!(Libraries::none().databases().is_empty());

@@ -1,6 +1,6 @@
 //! `reqwest`, `reqwest_eventsource`, `reqwest_middleware`, `rquest` and `wreq`.
 
-use zeroday_ast::{About, Library, READ_FILE, SEND_DATA, does};
+use zeroday_ast::{Library, PackageFact, READ_FILE, SEND_DATA, does};
 
 pub fn library() -> Library {
     Library::rust("reqwest")
@@ -117,5 +117,5 @@ pub fn library() -> Library {
             &["get", "head", "post"],
             does(SEND_DATA, 0).also_after_a_dot(),
         )
-        .packages("reqwest", About::OtherClient)
+        .packages(&["reqwest*"], PackageFact::OtherClient)
 }

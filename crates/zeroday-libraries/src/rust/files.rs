@@ -47,7 +47,7 @@ pub fn library() -> Library {
                 "move_file_with_progress",
                 "move_items",
             ],
-            does(WRITE_FILE, 0).and_does(WRITE_FILE, 1),
+            does(WRITE_FILE, 0).and(does(WRITE_FILE, 1)),
         )
         .calls(&["fs_extra"], &["remove_items"], does(WRITE_FILE, 0))
 }

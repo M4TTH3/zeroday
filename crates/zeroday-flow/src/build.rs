@@ -4,8 +4,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use zeroday_ast::{
-    Certainty, ExitKind, File, FileId, Guess, Kind, Literal, NodeId, Place, Project, Span, TUPLE,
-    Tree, Type, VariableId, ends, macro_name, only_says_that_it_stopped,
+    CallFact, Certainty, ExitKind, File, FileId, Guess, InMap, Kind, Literal, NodeId, PackageFact,
+    Passes, Place, Project, Span, TUPLE, Tree, Type, TypeFact, VariableId, ends, macro_name,
+    only_says_that_it_stopped,
 };
 
 use crate::fields::{Fields, Meeting, Path, makes_a_value};
@@ -17,7 +18,7 @@ use crate::graph::{
 };
 use crate::lent::is_lent_to_write;
 use crate::letters;
-use crate::library::{self, Effect, InMap};
+use crate::library;
 use crate::shared::SharedTypes;
 use crate::shown;
 use crate::values;
@@ -535,9 +536,10 @@ impl<'a> Builder<'a> {
                 ..
             } => {
                 let name = self.text(method);
-                let runs = || library::runs(name) && !self.is_own_type(receiver);
+                let effect = self.project.libraries().named_with(name, args.len() + 1);
+                let runs = || effect.is(CallFact::Runs) && !self.is_own_type(receiver);
                 let gives_an_item = || {
-                    library::gives_an_item(name)
+                    effect.is(CallFact::Item)
                         && match args[..] {
                             [index] => self.is_in_a_list(receiver, index),
                             _ => self.has_items(receiver),
@@ -547,9 +549,9 @@ impl<'a> Builder<'a> {
                 let is_pinned = || {
                     matches!(name, "project" | "project_ref") && !self.project.calls().has_own(name)
                 };
-                (library::keeps_fields(name)
+                (effect.is(CallFact::SameFields)
                     || self.gives_the_inside(receiver, name)
-                    || library::hands_over(name, args.len())
+                    || effect.is(CallFact::WholeItem)
                     || runs()
                     || gives_an_item()
                     || is_pinned())
@@ -559,7 +561,7 @@ impl<'a> Builder<'a> {
             }
             Kind::Call { callee, ref args } => {
                 let names = self.file.names.globals(callee);
-                let moves = |name: &String| library::moves_a_value(name);
+                let moves = |name: &String| library::moves_a_value(self.project.libraries(), name);
                 self.is_wrapper(callee)
                     || self.runs(callee, args)
                     || !names.is_empty() && names.iter().all(moves)
@@ -585,7 +587,7 @@ impl<'a> Builder<'a> {
             return None;
         };
         let (name, of) = (self.text(method), self.place(receiver));
-        if library::only_gives_the_value(name) {
+        if self.project.effect_of(name).is(CallFact::OnlyValue) {
             return Some(Path::WHOLE);
         }
         match library::in_map_at(self.project, of, name, args.len())?.0 {
@@ -597,21 +599,23 @@ impl<'a> Builder<'a> {
     /// Whether a method or a field gives the `App` in a type of a library, as `state.inner()` and
     /// `state.0` do for a `State<App>`. In `Arc<App>`, it is one of the `App`.
     fn gives_the_inside(&self, of: NodeId, way: &str) -> bool {
-        library::can_give_the_inside(way) && {
+        // It takes time to find a type.
+        self.project.libraries().opened_by(way).is_some() && {
             let ty = self.project.type_of(self.place(of));
             let is_it = |ty: &Type| {
-                library::gives_the_inside(&ty.name, way) && !self.project.is_own(&ty.name)
+                library::gives_the_inside(self.project.libraries(), &ty.name, way)
+                    && !self.project.is_own(&ty.name)
             };
             ty.is_some_and(|ty| ty.with_target().any(is_it))
         }
     }
 
-    /// See [`library::is_a_list`].
+    /// Whether a value is a list, where all items have the same fields.
     fn has_items(&self, node: NodeId) -> bool {
         let ty = self.project.type_of(self.place(node));
         ty.is_some_and(|ty| {
             let mut names = ty.with_target().map(|ty| ty.name.rsplit("::").next());
-            names.any(|last| last.is_some_and(library::is_a_list))
+            names.any(|last| last.is_some_and(|name| self.project.type_is(name, TypeFact::List)))
         })
     }
 
@@ -826,7 +830,11 @@ impl<'a> Builder<'a> {
         };
         // After `let b = a.clone()` for an `Arc<Mutex<A>>`, both are the same. After
         // `let b = Worker { a }`, what goes into `a` also gets into `b`.
-        if self.name_of(node).is_some_and(library::is_same_place) || self.takes_in(node) {
+        if self
+            .name_of(node)
+            .is_some_and(|name| self.project.effect_of(name).is(CallFact::SamePlace))
+            || self.takes_in(node)
+        {
             for target in targets {
                 if target.is_shared || self.note(target.to).is_shared {
                     let back = Link {
@@ -867,10 +875,12 @@ impl<'a> Builder<'a> {
                     receiver, method, ..
                 } => {
                     let name = self.text(*method);
-                    if library::gives_a_part(name) || self.about.shared_types.lends(name) {
+                    if library::gives_a_part(self.project.libraries(), name)
+                        || self.about.shared_types.lends(name)
+                    {
                         return true;
                     }
-                    if !library::keeps_the_parts(name) {
+                    if !self.project.effect_of(name).is(CallFact::SameParts) {
                         return false;
                     }
                     has_method = true;
@@ -1060,10 +1070,14 @@ impl<'a> Builder<'a> {
         let Kind::MethodCall { receiver, .. } = *self.tree.kind(call) else {
             return false;
         };
-        let is_one =
-            |ty: &Type| library::holds_and_shares(ty.name.rsplit("::").next().unwrap_or(&ty.name));
+        let is_one = |ty: &Type| {
+            self.project.type_is(
+                ty.name.rsplit("::").next().unwrap_or(&ty.name),
+                TypeFact::Shares,
+            )
+        };
         self.name_of(call)
-            .is_some_and(library::puts_into_a_shared_one)
+            .is_some_and(|name| self.project.effect_of(name).is(CallFact::FillsShared))
             && self
                 .project
                 .type_of(self.place(receiver))
@@ -1086,7 +1100,9 @@ impl<'a> Builder<'a> {
         mutable
             || words.any(|&word| {
                 let word = self.text(word);
-                matches!(word, "mut" | "impl") || library::is_shared(word) || is_generic(word)
+                matches!(word, "mut" | "impl")
+                    || library::is_shared(self.project.libraries(), word)
+                    || is_generic(word)
             })
     }
 
@@ -1249,7 +1265,9 @@ impl<'a> Builder<'a> {
                 break None;
             };
             let mut names = segments.iter().rev().map(|&name| self.text(name));
-            if let Some(name) = names.find(|name| library::is_shared(name)) {
+            if let Some(name) =
+                names.find(|name| library::is_shared(self.project.libraries(), name))
+            {
                 break Some(name);
             }
             match args.first() {
@@ -1260,7 +1278,7 @@ impl<'a> Builder<'a> {
         let is_typed = || match self.tree.kind(step) {
             Kind::Let { ty: Some(ty), .. } => {
                 let mut words = self.tree.tokens(self.tree.node(*ty).span).iter();
-                words.any(|&word| library::is_shared(self.text(word)))
+                words.any(|&word| library::is_shared(self.project.libraries(), self.text(word)))
             }
             _ => false,
         };
@@ -1402,7 +1420,7 @@ impl<'a> Builder<'a> {
     /// Whether a function only puts something into a `Box` or `Some`.
     fn is_wrapper(&self, callee: NodeId) -> bool {
         let mut names = self.file.names.globals(callee).iter();
-        names.any(|name| library::is_wrapper(name))
+        names.any(|name| self.project.call_is(name, CallFact::Wraps))
     }
 
     /// Whether a library function only runs what it gets, as in `spawn_blocking(f)`. The
@@ -1416,9 +1434,13 @@ impl<'a> Builder<'a> {
         let names = self.file.names.globals(callee);
         let runs = |name: &String| {
             let last = name.rsplit("::").next().unwrap_or(name);
-            library::runs(last)
+            self.project.effect_of(last).is(CallFact::Runs)
                 && !self.project.is_own(name)
-                && (has_code || library::is_a_runtime(name))
+                && (has_code
+                    || self
+                        .project
+                        .libraries()
+                        .package_is(name, PackageFact::Runtime))
         };
         names.iter().any(runs)
     }
@@ -1811,7 +1833,10 @@ impl<'a> Builder<'a> {
             }
             false => {
                 let ty = self.project.type_of(self.place(of));
-                let is_map = |ty: &Type| library::is_a_map(ty) && !self.project.is_own(&ty.name);
+                let is_map = |ty: &Type| {
+                    library::is_a_map(self.project.libraries(), ty)
+                        && !self.project.is_own(&ty.name)
+                };
                 let is_map = ty.is_some_and(|ty| ty.with_target().any(is_map));
                 // The value of a pair, and not its key.
                 let part = match is_map {
@@ -1971,7 +1996,8 @@ impl<'a> Builder<'a> {
             },
         };
         // For `(StatusCode::OK, page)`, that is the one of `page`.
-        let value = match name.is_some_and(library::makes_an_answer) {
+        let value = match name.is_some_and(|name| self.project.effect_of(name).is(CallFact::Answer))
+        {
             true => self.last_of_tuple(receiver, value),
             false => value,
         };
@@ -1984,10 +2010,14 @@ impl<'a> Builder<'a> {
         };
         // `list.lock()` can change `list` even if that is not `mut`.
         let opened = match value {
-            Value::In(var, code, part) if name.is_some_and(library::opens) => vec![Link {
-                part: self.typed(code, part),
-                ..Link::whole(var)
-            }],
+            Value::In(var, code, part)
+                if name.is_some_and(|name| self.project.effect_of(name).is(CallFact::Opened)) =>
+            {
+                vec![Link {
+                    part: self.typed(code, part),
+                    ..Link::whole(var)
+                }]
+            }
             _ => Vec::new(),
         };
         let way = self.of_result(node, receiver, args);
@@ -2241,7 +2271,7 @@ impl<'a> Builder<'a> {
         let share_results = numbers.len() <= MAX_TARGETS
             && self
                 .name_of(open.node)
-                .is_none_or(|name| library::function(name).is_none());
+                .is_none_or(|name| library::passes(self.project.libraries(), name).is_none());
         for &number in &numbers {
             let result = self.run_argument(open, number, &given);
             open.values[number] = result;
@@ -2281,12 +2311,12 @@ impl<'a> Builder<'a> {
         let given = &*self.given_to(open, number, given);
         let gets_an_error = number == 1
             && !self.follows_errors()
-            && name.is_some_and(library::gives_the_error)
+            && name.is_some_and(|name| library::gives_the_error(self.project.libraries(), name))
             && open
                 .receiver()
                 .is_some_and(|&receiver| self.has_harmless_error(receiver, 0));
         let names = self.file.names.globals(self.tree.name_node(node));
-        let is_state = library::gives_state(names);
+        let is_state = library::gives_state(self.project.libraries(), names);
         let any = match *given {
             _ if gets_an_error => FIXED,
             // The others are no state.
@@ -2302,7 +2332,8 @@ impl<'a> Builder<'a> {
         // `list.retain_mut(|item| ..)` lets the closure change the list, and so can a method of
         // your own.
         if open.has_receiver
-            && (name.is_some_and(library::gives_a_part) || self.changes_itself(node))
+            && (name.is_some_and(|name| library::gives_a_part(self.project.libraries(), name))
+                || self.changes_itself(node))
             && let Value::In(item, ..) = any
         {
             let list = self.behind(open.values[0], true).into_iter();
@@ -2335,7 +2366,9 @@ impl<'a> Builder<'a> {
             true => vec![self.new_error(open.args[number], any)],
             false => self.run_closures(of, closures, Some(by), input),
         };
-        if self.late.is_some() && name.is_some_and(library::may_run_later) {
+        if self.late.is_some()
+            && name.is_some_and(|name| library::may_run_later(self.project.libraries(), name))
+        {
             let used = closures.iter().filter(|&&code| self.uses_shared(code));
             let used: Vec<_> = used.map(|&code| Late::Closure(code, any, by)).collect();
             if let Some(late) = &mut self.late {
@@ -2408,8 +2441,10 @@ impl<'a> Builder<'a> {
         if name.is_some_and(|name| shared_types.gives_a_copy(self.project, place, name)) {
             return (None, Vec::new());
         }
-        let gives_a_part = name.is_some_and(library::gives_a_part);
-        let is_a_part = gives_a_part && !name.is_some_and(library::gives_all);
+        let gives_a_part =
+            name.is_some_and(|name| library::gives_a_part(self.project.libraries(), name));
+        let is_a_part = gives_a_part
+            && !name.is_some_and(|name| library::gives_all(self.project.libraries(), name));
         // `list.get_mut(0)` can give something that is still a part of `list`.
         let owner = changes
             .iter()
@@ -2492,13 +2527,17 @@ impl<'a> Builder<'a> {
     /// Whether this is a method of a library that gives a part of its value, or only says
     /// something about it. In `key.get_mut(&mut list)`, the part is one of the `list`.
     fn only_gives_the_first(&self, call: NodeId) -> bool {
-        let effect = self.name_of(call).and_then(library::function);
+        let effect = self
+            .name_of(call)
+            .and_then(|name| library::passes(self.project.libraries(), name));
         let calls = self.project.calls();
         let Kind::MethodCall { args, .. } = self.tree.kind(call) else {
             return false;
         };
-        matches!(effect, Some(Effect::First | Effect::Clean))
-            && !args.iter().any(|&arg| is_lent_to_write(self.file, arg))
+        matches!(effect, Some(Passes::First | Passes::Nothing))
+            && !args
+                .iter()
+                .any(|&arg| is_lent_to_write(self.project, self.file, arg))
             && calls
                 .named_targets(self.project, self.place(call))
                 .is_empty()
@@ -3033,7 +3072,8 @@ impl<'a> Builder<'a> {
         );
         let mut used = self.tree.inside(test).filter_map(|id| names.variable(id));
         let changed = self.changed_inside.take();
-        let changed = changed.unwrap_or_else(|| changed_inside(self.file, self.function));
+        let changed =
+            changed.unwrap_or_else(|| changed_inside(self.project, self.file, self.function));
         let mut is_same = |used: VariableId| {
             let created = names.created_at(used);
             let is_fixed = matches!(
@@ -3205,7 +3245,9 @@ impl<'a> Builder<'a> {
             // do harm.
             (Some("then_some"), _) => self.tree.inside(value).all(|id| match self.tree.kind(id) {
                 Kind::MethodCall { .. } => {
-                    self.name_of(id).is_some_and(library::only_shows) && is_from_rust(id)
+                    self.name_of(id)
+                        .is_some_and(|name| self.project.effect_of(name).is(CallFact::OnlyShows))
+                        && is_from_rust(id)
                 }
                 Kind::Path { .. } | Kind::Field { .. } | Kind::Borrow { .. } => true,
                 kind => matches!(kind, Kind::Literal(_)),
@@ -3590,7 +3632,7 @@ fn is_a_way_to_change(tree: &Tree, created: NodeId) -> bool {
 
 /// The variables with a part that the function changes, as in `user.name = name` and
 /// `user.name.push('a')`.
-fn changed_inside(file: &File, function: NodeId) -> HashSet<VariableId> {
+fn changed_inside(project: &Project, file: &File, function: NodeId) -> HashSet<VariableId> {
     let tree = &file.tree;
     let changed = tree.inside(function).filter_map(|id| match tree.kind(id) {
         Kind::Assign { target, .. } => Some(*target),
@@ -3601,7 +3643,7 @@ fn changed_inside(file: &File, function: NodeId) -> HashSet<VariableId> {
         } => Some(*value),
         Kind::MethodCall {
             receiver, method, ..
-        } if library::writes_to_it(tree.text(*method)) => Some(*receiver),
+        } if project.effect_of(tree.text(*method)).is(CallFact::Fills) => Some(*receiver),
         _ => None,
     });
     let of = changed.filter_map(|mut node| {

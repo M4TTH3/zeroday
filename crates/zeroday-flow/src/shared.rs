@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
-use zeroday_ast::{File, Kind, NodeId, Place, Project, Span, Tree, Type};
+use zeroday_ast::{CallFact, File, Kind, NodeId, Place, Project, Span, Tree, Type, TypeFact};
 
 use crate::library;
 
@@ -55,7 +55,7 @@ impl SharedTypes {
             }
             for field in &ty.fields {
                 let last = field.rsplit("::").next().unwrap_or(field);
-                if library::is_shared(last) {
+                if library::is_shared(project.libraries(), last) {
                     shared.extend(ty.names);
                 }
                 if project.is_own(field) {
@@ -140,10 +140,10 @@ impl SharedTypes {
     pub fn gives_a_copy(&self, project: &Project, call: Place, method: &str) -> bool {
         let is_new = |ty: &Type| {
             let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-            library::holds_and_shares(last)
+            project.type_is(last, TypeFact::Shares)
                 || is_plain(project, &ty.name) && !self.open.contains(&ty.name)
         };
-        library::copies(method)
+        project.effect_of(method).is(CallFact::Copy)
             && project
                 .type_of(call)
                 .is_some_and(|ty| ty.with_parts().all(is_new))
@@ -196,8 +196,14 @@ impl SharedTypes {
             let next = match tree.kind(node) {
                 &Kind::Field { of, .. } => of,
                 &Kind::OrReturn { value } | &Kind::Await { value } => value,
-                Kind::MethodCall { receiver, .. } if is_another_way(file, node) => *receiver,
-                Kind::Call { args, .. } if is_another_way(file, node) && args.len() == 1 => args[0],
+                Kind::MethodCall { receiver, .. } if is_another_way(project, file, node) => {
+                    *receiver
+                }
+                Kind::Call { args, .. }
+                    if is_another_way(project, file, node) && args.len() == 1 =>
+                {
+                    args[0]
+                }
                 Kind::Call { .. } | Kind::MethodCall { .. } => {
                     let name = tree.kind(tree.name_node(node)).name();
                     let name = name.map_or("", |name| tree.text(name));
@@ -210,7 +216,10 @@ impl SharedTypes {
                             self.borrowing.contains(&part.name) || is_generic(project, &part.name)
                         })
                     });
-                    if borrows || library::gives_a_part(name) || self.lends(name) {
+                    if borrows
+                        || library::gives_a_part(project.libraries(), name)
+                        || self.lends(name)
+                    {
                         return false;
                     }
                     let place = Place { node, ..value };
@@ -224,7 +233,9 @@ impl SharedTypes {
                             continue;
                         }
                         // `api.lock().unwrap()` is still a part of the `api`.
-                        Kind::MethodCall { receiver, .. } if library::keeps_fields(name) => {
+                        Kind::MethodCall { receiver, .. }
+                            if project.effect_of(name).is(CallFact::SameFields) =>
+                        {
                             *receiver
                         }
                         _ => return false,
@@ -260,10 +271,16 @@ impl SharedTypes {
 
     /// Whether nothing but its own methods can change a value of this type without `mut`.
     fn is_closed(&self, project: &Project, ty: &Type) -> bool {
-        let is_shared = |name: &str| library::is_shared(name.rsplit("::").next().unwrap_or(name));
+        let is_shared = |name: &str| {
+            library::is_shared(
+                project.libraries(),
+                name.rsplit("::").next().unwrap_or(name),
+            )
+        };
         let is_pointer = |ty: &Type| ty.with_target().nth(1).is_some();
         ty.with_parts().all(|ty| {
-            let is_known = project.is_own(&ty.name) || library::is_well_known(&ty.name);
+            let is_known =
+                project.is_own(&ty.name) || library::is_well_known(project.libraries(), &ty.name);
             let is_open = is_shared(&ty.name) || self.called_by_others.contains(&ty.name);
             (is_known || is_pointer(ty)) && !is_open
         })
@@ -272,7 +289,12 @@ impl SharedTypes {
     /// Whether a value is something like a `Mutex` or a `DashMap`, and not only a struct with one
     /// in it. `None` if we do not know its type.
     pub fn is_one(&self, project: &Project, value: Place) -> Option<bool> {
-        let last = |ty: &Type| library::is_shared(ty.name.rsplit("::").next().unwrap_or(&ty.name));
+        let last = |ty: &Type| {
+            library::is_shared(
+                project.libraries(),
+                ty.name.rsplit("::").next().unwrap_or(&ty.name),
+            )
+        };
         let ty = project.type_of(value)?;
         Some(ty.with_parts().any(last))
     }
@@ -283,7 +305,7 @@ impl SharedTypes {
         ty.is_some_and(|ty| {
             ty.with_parts().any(|ty| {
                 let last = ty.name.rsplit("::").next().unwrap_or(&ty.name);
-                self.types.contains(&ty.name) || library::is_shared(last)
+                self.types.contains(&ty.name) || library::is_shared(project.libraries(), last)
             })
         })
     }
@@ -382,10 +404,10 @@ fn made_of(file: &File, path: NodeId) -> Option<Option<NodeId>> {
 }
 
 /// Whether this is something like `api.clone()` or `Arc::clone(&api)`.
-fn is_another_way(file: &File, call: NodeId) -> bool {
+fn is_another_way(project: &Project, file: &File, call: NodeId) -> bool {
     let tree = &file.tree;
     let name = tree.kind(tree.name_node(call)).name();
-    name.is_some_and(|name| library::is_same_place(tree.text(name)))
+    name.is_some_and(|name| project.effect_of(tree.text(name)).is(CallFact::SamePlace))
 }
 
 /// The functions that give back a `&mut Part` or something like `Part<'_>`.
@@ -512,8 +534,8 @@ fn is_plain(project: &Project, name: &str) -> bool {
         return !project.defined(name).is_empty();
     }
     let last = name.rsplit("::").next().unwrap_or(name);
-    library::is_a_plain_container(last)
-        || library::cannot_hold_text(name)
+    project.type_is(last, TypeFact::OnlyItsOwn)
+        || library::cannot_hold_text(project.libraries(), name)
         || matches!(
             last,
             "Box" | "Bytes" | "Error" | "Option" | "Result" | "str"

@@ -7,12 +7,12 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use zeroday_ast::{Kind, NodeId, Place, Type, only_says_that_it_stopped};
+use zeroday_ast::{Kind, NodeId, OfResult, Place, Type, only_says_that_it_stopped};
 
 use super::{Builder, FIXED, OpenCall};
 use crate::fields::Path;
 use crate::graph::{About, Action, Test, Value};
-use crate::library::{self, OfResult};
+use crate::library;
 
 impl Builder<'_> {
     pub(super) fn follows_errors(&self) -> bool {
@@ -72,13 +72,15 @@ impl Builder<'_> {
                 Kind::OrReturn { .. } => is_open = true,
                 Kind::MethodCall {
                     receiver, method, ..
-                } if receiver == inner => match library::of_result(self.text(method)) {
-                    // The `?` after an `ok()` is about the `None` that comes out of that.
-                    _ if self.text(method) == "ok" => return false,
-                    Some(OfResult::Data | OfResult::InsteadOfError) => is_open = true,
-                    Some(OfResult::Error | OfResult::Both) | None => return false,
-                    Some(_) => {}
-                },
+                } if receiver == inner => {
+                    match self.project.effect_of(self.text(method)).of_result {
+                        // The `?` after an `ok()` is about the `None` that comes out of that.
+                        _ if self.text(method) == "ok" => return false,
+                        Some(OfResult::Data | OfResult::InsteadOfError) => is_open = true,
+                        Some(OfResult::Error | OfResult::Both) | None => return false,
+                        Some(_) => {}
+                    }
+                }
                 _ => return false,
             }
             inner = node;
@@ -200,7 +202,7 @@ impl Builder<'_> {
                 opens.then_some(OfResult::Data)
             }
             "flatten" if !is_result() => Some(OfResult::Data),
-            _ => library::of_result(name),
+            _ => self.project.effect_of(name).of_result,
         }?;
         let calls = self.project.calls();
         let is_own = !calls

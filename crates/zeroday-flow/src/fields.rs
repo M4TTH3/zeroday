@@ -353,11 +353,14 @@ impl Fields {
         }
         // One of the two is always yours, so `impl PartialEq<str> for Name` is not about two
         // texts.
-        let is_plain = |ty: &str| is_text_or_list(ty) || library::cannot_hold_text(ty);
+        let is_plain =
+            |ty: &str| is_text_or_list(ty) || library::cannot_hold_text(project.libraries(), ty);
         fields.compares_others = found.iter().any(|file| {
             let mut types = file.comparing.iter();
             file.compares_unknown
-                || types.any(|ty| !project.is_own(ty) && !library::cannot_hold_text(ty))
+                || types.any(|ty| {
+                    !project.is_own(ty) && !library::cannot_hold_text(project.libraries(), ty)
+                })
         });
         follow_aliases(project, &mut fields.changing);
         follow_aliases(project, &mut fields.comparing);

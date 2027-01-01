@@ -4,7 +4,9 @@
 use std::cell::Cell;
 use std::ops::Not;
 
-use zeroday_ast::{File, Kind, Literal, NodeId, Place, Project, Tree, VariableId, macro_name};
+use zeroday_ast::{
+    CallFact, File, Kind, Literal, NodeId, Place, Project, Tree, VariableId, macro_name,
+};
 
 use crate::foreign;
 use crate::library;
@@ -152,7 +154,7 @@ impl Letters<'_> {
     /// Whether a method such as `is_numeric` tells what kind of letter a value is. Your own
     /// `column.is_numeric()` is about something else.
     fn says_so(&self, method: &str, value: Place) -> bool {
-        library::is_a_kind_of_letter(method)
+        self.project.effect_of(method).is(CallFact::IsKindOfLetter)
             && match self.project.type_of(value) {
                 Some(ty) => ty.with_target().last().is_some_and(|ty| {
                     let last = ty.name.rsplit("::").next();
@@ -183,7 +185,11 @@ impl Letters<'_> {
             return self.own(names, left).unwrap_or_default();
         }
         let name = file.tree.kind(function).name();
-        match name.is_some_and(|name| library::is_a_kind_of_letter(file.tree.text(name))) {
+        match name.is_some_and(|name| {
+            self.project
+                .effect_of(file.tree.text(name))
+                .is(CallFact::IsKindOfLetter)
+        }) {
             true => Harmless::if_yes(true),
             false => Harmless::default(),
         }
@@ -357,7 +363,7 @@ pub fn gives_all_letters(project: &Project, call: Place) -> bool {
     };
     let method = tree.text(*method);
     let calls = project.calls();
-    library::gives_all_letters(method)
+    project.effect_of(method).is(CallFact::Letters)
         && !foreign::can_be_added(project, call)
         && calls.named_targets(project, call).is_empty()
 }

@@ -1,10 +1,10 @@
 //! `elasticsearch`, `meilisearch_sdk` and `opensearch`.
 
-use zeroday_ast::{About, Library};
+use zeroday_ast::{Library, PackageFact};
 
 pub fn library() -> Library {
     Library::rust("search")
-        .packages("elasticsearch", About::OtherClient)
-        .packages("meilisearch_sdk", About::OtherClient)
-        .packages("opensearch", About::OtherClient)
+        .packages(&["elasticsearch*"], PackageFact::OtherClient)
+        .packages(&["meilisearch_sdk*"], PackageFact::OtherClient)
+        .packages(&["opensearch*"], PackageFact::OtherClient)
 }

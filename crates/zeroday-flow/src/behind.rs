@@ -6,7 +6,7 @@
 
 use zeroday_ast::{Kind, NodeId, Place, Project, Tree};
 
-use crate::library::{self, Passes, RouterMethod};
+use crate::library::{self, PassesOn, RouterMethod};
 use crate::values::{last_value, value_of};
 
 /// Whether a layer surely uses something with this name, such as `require_login` in
@@ -108,9 +108,9 @@ fn inside(project: &Project, at: Place, todo: &mut Vec<Place>) {
             [] => {
                 let function = tree.text(tree.node(*callee).span);
                 let args = match library::passes_on(function, args.len()) {
-                    Passes::All => &args[..],
-                    Passes::AllButTheFirst => args.get(1..).unwrap_or_default(),
-                    Passes::Nothing => &[],
+                    PassesOn::All => &args[..],
+                    PassesOn::AllButTheFirst => args.get(1..).unwrap_or_default(),
+                    PassesOn::Nothing => &[],
                 };
                 todo.extend(args.iter().map(|&node| place(node)));
             }

@@ -1,20 +1,45 @@
 //! The files, programs and connections of Rust itself, and of the libraries with the same
 //! functions.
 
+mod functions;
+mod methods;
+mod types;
+
 use zeroday_ast::{Library, READ_FILE, RUN_PROGRAM, SEND_DATA, WRITE_FILE, does};
 
 pub fn library() -> Library {
-    Library::rust("std")
+    dangerous(functions::add(types::add(methods::add(Library::rust(
+        "std",
+    )))))
+}
+
+/// The modules with the functions of `std::fs`.
+const FILES: &[&str] = &[
+    "async_fs",
+    "async_std::fs",
+    "fs_err",
+    "fs_err::tokio",
+    "smol::fs",
+    "std::fs",
+    "tokio::fs",
+];
+
+/// The same for its `File`.
+const FILE: &[&str] = &[
+    "async_fs::File",
+    "async_std::fs::File",
+    "fs_err::File",
+    "fs_err::tokio::File",
+    "smol::fs::File",
+    "std::fs::File",
+    "tokio::fs::File",
+];
+
+/// What opens files, runs programs and sends data.
+fn dangerous(library: Library) -> Library {
+    library
         .calls(
-            &[
-                "async_fs",
-                "async_std::fs",
-                "fs_err",
-                "fs_err::tokio",
-                "smol::fs",
-                "std::fs",
-                "tokio::fs",
-            ],
+            FILES,
             &[
                 "exists",
                 "metadata",
@@ -28,15 +53,7 @@ pub fn library() -> Library {
             does(READ_FILE, 0),
         )
         .calls(
-            &[
-                "async_fs",
-                "async_std::fs",
-                "fs_err",
-                "fs_err::tokio",
-                "smol::fs",
-                "std::fs",
-                "tokio::fs",
-            ],
+            FILES,
             &[
                 "create_dir",
                 "create_dir_all",
@@ -48,32 +65,8 @@ pub fn library() -> Library {
             ],
             does(WRITE_FILE, 0),
         )
-        .calls(
-            &[
-                "async_fs",
-                "async_std::fs",
-                "fs_err",
-                "fs_err::tokio",
-                "smol::fs",
-                "std::fs",
-                "tokio::fs",
-            ],
-            &["copy"],
-            does(READ_FILE, 0),
-        )
-        .calls(
-            &[
-                "async_fs",
-                "async_std::fs",
-                "fs_err",
-                "fs_err::tokio",
-                "smol::fs",
-                "std::fs",
-                "tokio::fs",
-            ],
-            &["copy"],
-            does(WRITE_FILE, 1),
-        )
+        .calls(FILES, &["copy"], does(READ_FILE, 0))
+        .calls(FILES, &["copy"], does(WRITE_FILE, 1))
         .calls(
             &[
                 "async_fs",
@@ -97,31 +90,15 @@ pub fn library() -> Library {
                 "symlink_dir",
                 "symlink_file",
             ],
-            does(WRITE_FILE, 0).and_does(WRITE_FILE, 1),
+            does(WRITE_FILE, 0).and(does(WRITE_FILE, 1)),
         )
         .calls(
-            &[
-                "async_fs::File",
-                "async_std::fs::File",
-                "fs_err::File",
-                "fs_err::tokio::File",
-                "smol::fs::File",
-                "std::fs::File",
-                "tokio::fs::File",
-            ],
+            FILE,
             &["open", "open_buffered"],
             does(READ_FILE, 0).also_after_a_dot(),
         )
         .calls(
-            &[
-                "async_fs::File",
-                "async_std::fs::File",
-                "fs_err::File",
-                "fs_err::tokio::File",
-                "smol::fs::File",
-                "std::fs::File",
-                "tokio::fs::File",
-            ],
+            FILE,
             &["create", "create_buffered", "create_new"],
             does(WRITE_FILE, 0).also_after_a_dot(),
         )
