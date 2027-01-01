@@ -265,12 +265,15 @@ impl Libraries {
         }
         let mut known = HashMap::new();
         for file in &files {
-            for call in &file.calls {
-                self.your_results.add(&call.entry());
-                let Some(other) = known.insert(call.name, file.name) else {
+            file.calls
+                .iter()
+                .for_each(|call| self.your_results.add(&call.entry()));
+            let calls = file.calls.iter().map(|call| (call.name, false));
+            let macros = file.macros.iter().map(|meaning| (meaning.name, true));
+            for (name, is_meaning) in calls.chain(macros) {
+                let Some((other, had_meaning)) = known.insert(name, (file.name, is_meaning)) else {
                     continue;
                 };
-                let name = call.name;
                 let what = match other == file.name {
                     true => format!("the library file {other} describes {name} twice"),
                     false => format!(
@@ -278,9 +281,13 @@ impl Libraries {
                         file.name
                     ),
                 };
-                return Err(format!(
-                    "{what}. Write all of it in one place, and connect the parts with `and`"
-                ));
+                return Err(match is_meaning || had_meaning {
+                    // The code says everything about it.
+                    true => format!("{what}. Only one of them can count, so remove the other"),
+                    false => format!(
+                        "{what}. Write all of it in one place, and connect the parts with `and`"
+                    ),
+                });
             }
         }
         if let Some(problem) = self.your_results.problems().first() {

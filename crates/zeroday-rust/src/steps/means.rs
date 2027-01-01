@@ -47,35 +47,15 @@ impl<'m> Use<'m> {
         args: &[NodeId],
         meaning: &'m MacroMeaning,
     ) -> Option<Self> {
-        // `zeroday` already told the user about code that nobody can read.
-        let code = meaning.code(&Rust).ok()?;
-        let all = written(tree, args);
-        let inputs = meaning.split(all.len())?.into_iter();
         Some(Use {
             node,
             meaning,
-            code,
-            inputs: inputs.map(|numbers| all[numbers].concat()).collect(),
+            // The user already knows about code that nobody can read.
+            code: meaning.code(&Rust).ok()?,
+            inputs: meaning.inputs_of(tree, args)?,
             known: Known::default(),
         })
     }
-}
-
-/// The inputs as somebody wrote them. The `name` in `"no {name}"` is a part of that text.
-fn written(tree: &Tree, args: &[NodeId]) -> Vec<Vec<NodeId>> {
-    let mut all: Vec<Vec<NodeId>> = Vec::new();
-    for &arg in args {
-        let start = tree.node(arg).span.start;
-        let is_around = |inputs: &&mut Vec<NodeId>| {
-            let span = tree.node(inputs[0]).span;
-            span.start <= start && start < span.end
-        };
-        match all.iter_mut().find(is_around) {
-            Some(around) => around.push(arg),
-            None => all.push(vec![arg]),
-        }
-    }
-    all
 }
 
 impl Cutter<'_> {

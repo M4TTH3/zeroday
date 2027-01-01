@@ -13,7 +13,8 @@ use crate::{FileId, Kind, MacroMeaning, Place, Project};
 pub(crate) type MeantMacros = HashMap<Place, Arc<MacroMeaning>>;
 
 impl Project {
-    /// What the user says that the macro in this call stands for.
+    /// What the user says that the macro in this call stands for. `None` if the call has other inputs
+    /// than they say.
     pub fn your_meaning(&self, call: Place) -> Option<&MacroMeaning> {
         // This is without threads, see `Project::in_macros`.
         let find = || {
@@ -22,12 +23,20 @@ impl Project {
             let uses = meanings.flat_map(|meaning| {
                 let name = meaning.name.trim_end_matches('!');
                 let uses = self.uses_of_macro(name).into_iter();
+                let uses = uses.filter(|&call| self.fits(meaning, call));
                 uses.map(|call| (call, meaning.clone()))
             });
             uses.collect()
         };
         let all: &MeantMacros = self.meant_macros.get_or_init(find);
         all.get(&call).map(|meaning| &**meaning)
+    }
+
+    /// Whether a macro has the inputs here that somebody described.
+    pub fn fits(&self, meaning: &MacroMeaning, call: Place) -> bool {
+        let tree = &self.file(call.file).tree;
+        let code = tree.call(call.node);
+        code.is_some_and(|code| meaning.inputs_of(tree, code.args).is_some())
     }
 
     /// Every use of a macro that is surely the one with this full name. The name has no `!`.

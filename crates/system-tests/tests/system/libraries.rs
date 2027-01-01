@@ -538,4 +538,93 @@ async fn in_a_closure(Query(name): Query<String>) {
     let with = ["17", "20", "28", "9"].map(|line| format!("{line} sql-injection"));
     assert_eq!(issues(&test, &[]), with);
     assert_eq!(test.scan().problems(), [""; 0]);
+    // It can hide something, so it is listed, and a strict scan does without it.
+    let settings = json!([
+        "billing::check!($ok, $message..) macro_means(if !$ok { return Err($message); })",
+        "billing::same!($left, $right) macro_means(if $left != $right { return Err(()); })",
+        "billing::get!($x) macro_means(match $x { Some(value) => value, None => return None })",
+        "billing::give!($x) macro_means(return $x)",
+    ]);
+    let library = test.scan().manifest()["libraries"][0].clone();
+    assert_eq!(library["settings"], settings);
+    assert_eq!(library["calls"], 4);
+    assert_eq!(issues(&test, &["--strict"]), without);
+}
+
+/// A repo where each of two macros ends the function before something happens.
+fn checks() -> SystemTest {
+    SystemTest::new()
+        .rules("sql-injection")
+        .jev_answers("fixed_list", 0.02)
+        .jev_answers("is_fixed", 0.02)
+        .file(
+            "src/main.rs",
+            "use axum::extract::Query;
+async fn load(Query(name): Query<String>) -> Result<(), String> {
+    billing::check!(name == \"bills\", \"there is no {name}\");
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+async fn other(Query(name): Query<String>) -> anyhow::Result<()> {
+    anyhow::ensure!(name == \"bills\", \"there is no {name}\");
+    sqlx::query(&format!(\"select * from {name}\"));
+}
+",
+        )
+}
+
+#[test]
+fn a_meaning_that_nobody_can_read_stops_the_scan() {
+    let test = checks().libraries("loops");
+    let scan = test.scan();
+    assert_eq!(scan.exit_code, 2);
+    let expected = "error: in the library file loops, `billing::each!($x)` cannot mean `for one in \
+                    $x { return one; }`, because zeroday cannot use `for one in $x { return one; }` \
+                    there. The code can only have `if`, `match`, `return`, `panic!`, `==`, `!=`, \
+                    `!`, `Ok`, `Err`, `Some`, `None` and the names of the inputs\n";
+    assert_eq!(scan.stderr, expected);
+    assert!(!test.out().exists());
+}
+
+#[test]
+fn two_entries_for_one_macro() {
+    let error = |libraries| {
+        let test = checks().libraries(libraries);
+        let scan = test.scan();
+        assert_eq!(scan.exit_code, 2);
+        scan.stderr.clone()
+    };
+    let expected = |one, other| {
+        format!(
+            "error: the library files {one} and {other} both describe billing::check!. Only one of \
+             them can count, so remove the other\n"
+        )
+    };
+    let twice = error("checks,check_again");
+    assert_eq!(twice, expected("checks", "check_again"));
+    let as_a_call = error("checks,check_call");
+    assert_eq!(as_a_call, expected("checks", "check_call"));
+}
+
+#[test]
+fn a_meaning_that_fits_nothing_is_a_problem() {
+    let test = checks().libraries("no_macro");
+    assert_eq!(issues(&test, &[]), ["4 sql-injection"]);
+    let expected = [
+        ". the library file no_macro describes calls that nothing in the project has. Is it a typo? \
+         billing::chek!",
+        ". the library file no_macro describes macros with another number of inputs than the code \
+         has, so there it does not count. Write `..` after the last input if there can be several. \
+         billing::check! in 1 place",
+    ];
+    assert_eq!(test.scan().problems(), expected);
+}
+
+#[test]
+fn your_meaning_of_a_macro_wins() {
+    let test = checks();
+    assert_eq!(issues(&test, &[]), ["4 sql-injection"]);
+    let test = test.libraries("other_ensure");
+    let both = ["4 sql-injection", "8 sql-injection"];
+    assert_eq!(issues(&test, &[]), both);
+    assert_eq!(issues(&test, &["--strict"]), ["4 sql-injection"]);
 }

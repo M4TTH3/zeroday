@@ -48,7 +48,7 @@ impl<'a> Reader<'a> {
         let span = self.tree.node(node).span;
         let at = |place: u32| (place as usize).saturating_sub(START.len());
         let text = self.text.get(at(span.start)..at(span.end));
-        text.unwrap_or(self.text).trim()
+        text.unwrap_or(self.text).trim_end_matches(',')
     }
 
     fn no<T>(&self, node: NodeId) -> Result<T, String> {

@@ -108,6 +108,20 @@ pub fn all() -> Vec<Library> {
                 "match $x { Some(value) => value, None => return None }",
             )
             .macro_means("billing::give!($x)", "return $x"),
+        // The same again, once as a call.
+        Library::rust("check_again").macro_means("billing::check!($ok)", "if !$ok { panic!() }"),
+        Library::rust("check_call").call("billing::check!", passes_nothing_on()),
+        // This is no code that a macro can stand for.
+        Library::rust("loops").macro_means("billing::each!($x)", "for one in $x { return one; }"),
+        // Nothing has the first one, and the second one has other inputs.
+        Library::rust("no_macro")
+            .macro_means("billing::chek!($ok)", "if !$ok { panic!() }")
+            .macro_means("billing::check!($ok)", "if !$ok { panic!() }"),
+        // Something else than what we know.
+        Library::rust("other_ensure").macro_means(
+            "anyhow::ensure!($bad, $message..)",
+            "if $bad { return Err($message); }",
+        ),
         // Nothing can have this name.
         Library::rust("dots").method("billing.Client.fetch", sends_to(1)),
         // Each is for a call that the code has, and says something for nothing.

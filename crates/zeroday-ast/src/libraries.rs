@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::Framework;
 use crate::name::problem_of;
+use crate::steps;
 
 mod all;
 mod effect;
@@ -224,6 +225,14 @@ impl Library {
         }
     }
 
+    /// Why nobody can read what one of its macros stands for, if there is one like that.
+    #[doc(hidden)]
+    pub fn wrong_code(&self, language: &dyn steps::Language) -> Option<String> {
+        let mut codes = self.macros.iter().map(|meaning| meaning.code(language));
+        let problem = codes.find_map(Result::err)?;
+        Some(format!("in the library file {}, {problem}", self.name))
+    }
+
     /// Why one of its names cannot be right, if there is one like that.
     fn wrong_name(&self) -> Option<String> {
         let problem = self.problem.as_ref()?;
@@ -257,9 +266,11 @@ impl Library {
         let calls = calls.map(|call| (call.name, call.effect.risky()));
         let calls = calls.filter(|(_, what)| !what.is_empty());
         let calls = calls.map(|(name, what)| format!("{name} {}", what.join(" ")));
+        let macros = self.macros.iter();
+        let macros = macros.map(|one| format!("{} macro_means({})", one.call, one.text));
         let types = self.types.iter();
         let types = types.map(|(name, _)| format!("{name} harmless_types()"));
-        calls.chain(types).collect()
+        calls.chain(macros).chain(types).collect()
     }
 
     /// Only what adds issues, and hides none.

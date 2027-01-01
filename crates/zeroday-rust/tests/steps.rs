@@ -2111,3 +2111,58 @@ b1:  _4 = call last()
         assert_eq!(steps, expected.trim(), "{meaning}\n\n{steps}");
     }
 }
+
+/// Nothing here may panic, because this is what a user writes.
+#[test]
+fn code_that_a_macro_cannot_mean_is_a_mistake() {
+    let other = "there. The code can only have `if`, `match`, `return`, `panic!`, `==`, `!=`, `!`, \
+                 `Ok`, `Err`, `Some`, `None` and the names of the inputs";
+    let no = |code: &str| format!("zeroday cannot use `{code}` {other}");
+    for (code, error) in [
+        ("$x.is_empty()", no("$x.is_empty()")),
+        ("if $x.is_empty() { return }", no("$x.is_empty()")),
+        ("if $x && $x { return }", no("$x && $x")),
+        ("let y = $x; y", no("let y = $x;")),
+        (
+            "match $x { Ok(y) if y => y, _ => $x }",
+            no("Ok(y) if y => y"),
+        ),
+        ("match $x { Some(Ok(y)) => y, _ => $x }", no("Ok(y)")),
+        ("match $x { 1 => $x, _ => $x }", no("1")),
+        ("todo!($x)", no("todo!($x)")),
+        ("Ok($x, $x)", no("Ok($x, $x)")),
+        ("return $x..", no("$x..")),
+        ("match $x {}", no("match $x {}")),
+        ("y", "nobody says what `y` is".to_owned()),
+        (
+            "{ match $x { Some(y) => y, _ => $x }; y }",
+            "nobody says what `y` is".to_owned(),
+        ),
+        (
+            "if $ok { return }",
+            "the macro has no input called `$ok`".to_owned(),
+        ),
+        (
+            "return",
+            "nothing uses `$x`. Write `$_` if that is right".to_owned(),
+        ),
+        (
+            "if $x { return $rest }",
+            "the macro has no input called `$rest`".to_owned(),
+        ),
+        ("if $x {", "this is no complete Rust code".to_owned()),
+        ("$x } fn g() {", "this is no complete Rust code".to_owned()),
+    ] {
+        let file = Library::rust("billing").macro_means("billing::check!($x)", code);
+        let found = file.wrong_code(zeroday_rust::language());
+        let expected = format!(
+            "in the library file billing, `billing::check!($x)` cannot mean `{code}`, because {error}"
+        );
+        assert_eq!(found, Some(expected));
+    }
+    let call = "billing::check!($x, $rest..)";
+    let file = Library::rust("billing").macro_means(call, "if $rest { return $x }");
+    let found = file.wrong_code(zeroday_rust::language()).unwrap();
+    let error = "`$rest..` can be several, and an `if` asks only one";
+    assert!(found.ends_with(error), "{found}");
+}

@@ -1,11 +1,10 @@
 //! What a macro of a library stands for, as plain code.
 
-use std::ops::Range;
 use std::sync::OnceLock;
 
-use crate::ExitKind;
 use crate::name::problem_of;
 use crate::steps::{Language, Part};
+use crate::{ExitKind, NodeId, Tree};
 
 /// What somebody wrote about one macro, see [`Library::macro_means`](super::Library::macro_means).
 #[derive(Debug)]
@@ -208,19 +207,34 @@ impl MacroMeaning {
             .map(|(number, _)| number)
     }
 
-    /// Which inputs of a call with `count` of them each of ours is for. `None` if they do not fit.
-    pub fn split(&self, count: usize) -> Option<Vec<Range<usize>>> {
+    /// The code for each input of a call, such as `check!(ok, "no")`. For the last one, it can be
+    /// several or nothing. `None` if the call has other inputs than this macro.
+    pub fn inputs_of(&self, tree: &Tree, args: &[NodeId]) -> Option<Vec<Vec<NodeId>>> {
+        let mut inputs = written(tree, args);
         let own = self.inputs.len();
-        let fits = match self.takes_rest {
-            true => count + 1 >= own,
-            false => count == own,
-        };
-        let end = |number| match self.is_rest(number) {
-            true => count,
-            false => number + 1,
-        };
-        fits.then(|| (0..own).map(|number| number..end(number)).collect())
+        if self.takes_rest && inputs.len() + 1 >= own {
+            let rest = inputs.split_off(own - 1).concat();
+            inputs.push(rest);
+        }
+        (inputs.len() == own).then_some(inputs)
     }
+}
+
+/// The inputs as somebody wrote them. The `name` in `"no {name}"` is a part of that text.
+fn written(tree: &Tree, args: &[NodeId]) -> Vec<Vec<NodeId>> {
+    let mut all: Vec<Vec<NodeId>> = Vec::new();
+    for &arg in args {
+        let start = tree.node(arg).span.start;
+        let is_around = |inputs: &&mut Vec<NodeId>| {
+            let span = tree.node(inputs[0]).span;
+            span.start <= start && start < span.end
+        };
+        match all.iter_mut().find(is_around) {
+            Some(around) => around.push(arg),
+            None => all.push(vec![arg]),
+        }
+    }
+    all
 }
 
 impl PlainCode {
@@ -329,5 +343,38 @@ impl PlainQuestion {
             PlainQuestion::Equal(sides) | PlainQuestion::NotEqual(sides) => &**sides,
             _ => &[],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Libraries, Library};
+
+    #[test]
+    fn a_wrong_macro_says_what_to_do() {
+        let hint = "Write it like \"billing::check!($ok, $message..)\"";
+        for (call, error) in [
+            ("billing::check", "is no macro with its inputs"),
+            ("billing::check!", "is no macro with its inputs"),
+            (
+                "billing::check!(ok)",
+                "has the input \"ok\", which is no $name",
+            ),
+            (
+                "billing::check!($a.., $b)",
+                "has the input \"$a..\", which is no $name",
+            ),
+            ("billing::check!($a, $a)", "has two inputs called $a"),
+        ] {
+            let file = Library::rust("billing").macro_means(call, "return");
+            let found = Libraries::none().with_yours(vec![file]).unwrap_err();
+            let expected = format!("in the library file billing, {call:?} {error}. {hint}");
+            assert_eq!(found, expected);
+        }
+        let file = Library::rust("billing").macro_means("check!($ok)", "return");
+        let found = Libraries::none().with_yours(vec![file]).unwrap_err();
+        let expected = "in the library file billing, \"check!\" can be of any library. Write its \
+                        full name, such as billing::check!";
+        assert_eq!(found, expected);
     }
 }

@@ -53,7 +53,7 @@ impl LibraryFiles {
     pub fn infos(&self) -> Vec<LibraryInfo> {
         let infos = self.yours.iter().map(|file| LibraryInfo {
             name: file.name,
-            calls: file.described().len(),
+            calls: file.described().len() + file.macros().len(),
             settings: file.risky(),
         });
         infos.collect()
@@ -63,6 +63,10 @@ impl LibraryFiles {
 fn together(yours: Vec<Library>) -> Result<Arc<Libraries>> {
     if yours.is_empty() {
         return Ok(zeroday_libraries::known());
+    }
+    let language = zeroday_rust::language();
+    if let Some(what) = yours.iter().find_map(|file| file.wrong_code(language)) {
+        return Err(anyhow!(what));
     }
     let ours = Libraries::new(zeroday_libraries::rust());
     let all = ours.with_yours(yours).map_err(|what| anyhow!(what))?;
@@ -137,6 +141,14 @@ pub fn mistakes(project: &Project) -> Vec<Problem> {
                 "says what type your own code gives, where that does not count. zeroday reads it \
                  there.",
                 name.to_owned(),
+            ),
+            Wrong::OtherInputs(calls) => (
+                "describes macros with another number of inputs than the code has, so there it does \
+                 not count. Write `..` after the last input if there can be several.",
+                match calls {
+                    1 => format!("{name} in 1 place"),
+                    _ => format!("{name} in {calls} places"),
+                },
             ),
             Wrong::SaidTwice(other) => (
                 "says two things about one call that has two names. Only what both say can hide \

@@ -27,6 +27,10 @@ pub enum ExitKind {
 pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
     let file = project.file(at.file);
     match *file.tree.kind(at.node) {
+        Kind::Macro { .. } if let Some(meaning) = project.your_meaning(at) => {
+            let code = file.tree.language().map(|language| meaning.code(language));
+            code?.ok()?.ends()
+        }
         Kind::Macro { path, .. } => match macro_name(project, file, path)? {
             "panic" | "todo" | "unimplemented" | "unreachable" => Some((ExitKind::Panic, true)),
             "assert" | "assert_eq" | "assert_ne" | "assert_matches" => {

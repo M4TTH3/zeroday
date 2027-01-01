@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    CallCode, Concept, Effect, File, FileId, Kind, NodeId, Passes, Place, Project, is_common,
+    CallCode, Concept, Described, Effect, File, FileId, Kind, MacroMeaning, NodeId, Passes, Place,
+    Project, is_common, passes_nothing_on,
 };
 
 use crate::build::Setting;
@@ -59,6 +60,8 @@ pub enum Wrong {
     UnknownType(String),
     /// It says the type of something in the project, and zeroday reads that in the code.
     OwnType,
+    /// So many uses of this macro have other inputs than the entry says.
+    OtherInputs(usize),
     /// This other entry says something else about the same call.
     SaidTwice(&'static str),
 }
@@ -79,8 +82,16 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
     let entries = files
         .iter()
         .flat_map(|file| file.described().iter().map(|call| (file.name, call)));
+    let macros = files
+        .iter()
+        .flat_map(|file| file.macros().iter().map(|meaning| (file.name, meaning)));
     let entries: Vec<Checked> = entries
         .map(|(file, call)| Checked::of(project, file, call))
+        .chain(
+            macros
+                .clone()
+                .map(|(file, one)| Checked::of(project, file, &as_call(one))),
+        )
         .collect();
     let types = files
         .iter()
@@ -118,6 +129,15 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
         what.into_iter()
             .map(|what| (entry.file, entry.described.name, what))
     });
+    let first = entries.len() - macros.clone().count();
+    let macros = entries.iter().enumerate().skip(first).zip(macros);
+    let macros = macros.flat_map(|((number, entry), (_, meaning))| {
+        let nothing = Uses::default();
+        let mut what = entry.mistakes(project, found.uses.get(&number).unwrap_or(&nothing));
+        what.extend(other_inputs(project, meaning));
+        what.into_iter()
+            .map(|what| (entry.file, entry.described.name, what))
+    });
     let twice = found.twice.iter().map(|&(one, other)| {
         let (one, other) = (&entries[one], &entries[other]);
         let what = Wrong::SaidTwice(other.described.name);
@@ -133,9 +153,25 @@ pub fn mistakes(project: &Project) -> Vec<Mistake> {
         };
         (file, ty, what)
     });
-    let all = calls.chain(twice).chain(unknown);
+    let all = calls.chain(macros).chain(twice).chain(unknown);
     all.map(|(file, name, what)| Mistake { file, name, what })
         .collect()
+}
+
+/// A macro with a meaning is looked up like any other call, and it can hide something.
+fn as_call(meaning: &MacroMeaning) -> Described {
+    Described {
+        name: meaning.name,
+        is_method: false,
+        effect: passes_nothing_on(),
+    }
+}
+
+fn other_inputs(project: &Project, meaning: &MacroMeaning) -> Option<Wrong> {
+    let uses = project.uses_of_macro(meaning.name.trim_end_matches('!'));
+    let others = uses.iter().filter(|&&call| !project.fits(meaning, call));
+    let count = others.count();
+    (count > 0).then_some(Wrong::OtherInputs(count))
 }
 
 /// Which entries a call with a last name can be.
@@ -224,7 +260,7 @@ enum Fit {
 }
 
 impl Checked {
-    fn of(project: &Project, file: &'static str, call: &zeroday_ast::Described) -> Self {
+    fn of(project: &Project, file: &'static str, call: &Described) -> Self {
         let package = call.name.split("::").next();
         let package = package.filter(|&name| name != "crate" && project.can_use(name));
         Checked {
