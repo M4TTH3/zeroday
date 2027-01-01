@@ -2,6 +2,7 @@
 //!
 //! `cargo test` runs this too. If a decision is wrong, change it here.
 
+mod library_names;
 mod prose;
 
 use zeroday::plugins;
@@ -148,6 +149,7 @@ fn main() -> std::process::ExitCode {
         .in_files(FLOW)
         .in_files(RUST)
         .in_files(SDK),
+        library_names::NoLibraryNames::in_files(&[AST, FLOW]),
         Decision::new(
             "one-way-out",
             "only jev.rs may use the network, so it is easy to see what leaves the computer",

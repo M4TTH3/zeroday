@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 zeroday.workspace = true
+zeroday-ast.workspace = true
+zeroday-libraries.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
