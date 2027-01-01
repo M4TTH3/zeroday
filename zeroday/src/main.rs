@@ -72,13 +72,14 @@ fn main() -> std::process::ExitCode {
         .in_files(PROGRAM),
         Decision::new(
             "flow-in-order",
-            "a module may only use those after it: run, inner_text, follow, constants, site, yours, picked, outgoing, behind, endpoints, outside, routers, chains, visitors, handlers, warp, addresses, own_routes, pattern, build, values, fixed, shown, walk, letters, ways, route, origins, taint, marks, graph, fields, functions, shared, foreign, library",
+            "a module may only use those after it: run, inner_text, follow, constants, mistakes, site, yours, picked, outgoing, behind, endpoints, outside, routers, chains, visitors, handlers, warp, addresses, own_routes, pattern, build, values, fixed, shown, walk, letters, ways, route, origins, taint, marks, graph, fields, functions, shared, foreign, library",
         )
         .layers([
             "zeroday_flow::run",
             "zeroday_flow::inner_text",
             "zeroday_flow::follow",
             "zeroday_flow::constants",
+            "zeroday_flow::mistakes",
             "zeroday_flow::site",
             "zeroday_flow::yours",
             "zeroday_flow::picked",

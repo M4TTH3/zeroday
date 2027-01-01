@@ -158,6 +158,8 @@ fn the_text_in_a_file_is_not_its_path() {
         "f { let text = smol::fs::read_to_string(&p.name).await?; sqlx::query(&text); }",
         "use tokio::fs; f { let text = fs::read(&p.name).await?; sqlx::query(&text); }",
         "f { let file = std::fs::File::open(&p.name)?; sqlx::query(&read(file)); }",
+        "f { let size = tokio::fs::File::metadata(&p.file).await?; sqlx::query(&size.x()); }",
+        "f { let all = std::fs::File::read_exact_at(&p.file, 1); sqlx::query(&all); }",
         "f { let mut file = NamedTempFile::new()?; file.write_all(&p.name)?; let path = file.into_temp_path(); sqlx::query(&path); }",
     ]);
     all_are_found(&[

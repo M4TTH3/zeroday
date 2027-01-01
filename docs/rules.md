@@ -311,7 +311,7 @@ Name a `source`, a `sink`, or something that makes data safe with `cleaned_by`:
 | A function | `call("sqlx::query")`, or `call("crate::db::run")` for your own. In a sink, add `.arg(0)` for one of its arguments. For a function that we know, a sink also has those like it in other libraries. `only_named_sinks` turns that off. `std::fs::File::open` stands for all that read a file, and `std::fs::File::create` for all that change one |
 | A method, whatever type has it | `method("execute")` |
 | A macro | `call("tracing::info!")` |
-| Every call that does something, in any library | `calls_that(SEND_DATA)`, only as a sink. Also `RUN_SQL`, `READ_FILE`, `WRITE_FILE`, `RUN_PROGRAM`, and [those of your own](#say-what-a-library-does) |
+| Every call that does something, in any library | `calls_that(SEND_REQUEST)`, only as a sink. Also `RUN_SQL`, `READ_FILE`, `WRITE_FILE`, `RUN_PROGRAM`, and [those of your own](#say-what-a-library-does) |
 | A field | `field("crate::User::email")`, or `field("crate::Token::0")` if it has no name. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read, as in `log(&app)` |
 | What a function returns, or a call gives back | `value_of(code)`, with code that you find yourself. Errors only count with `.through_errors()` |
 | Anything else, or what goes into a call | `any_of(code)`, with code that you find yourself. For the value of a call, such as `load(id)` in `load(id).len()`, use `value_of` |
@@ -342,7 +342,7 @@ fn leaks(cx: &ProjectCx) -> Taint {
 **A mistake here can hide bugs.** Look at `problems` in the manifest, or in a test at `zeroday::check(rule).file("src/lib.rs", code).problems()`. If the test has no code for what makes data safe, use `source_and_sink_problems()`.
 
 - **A typo finds nothing, and that looks like good news.** `problems` lists the names and code that zeroday did not find in your project, but not a typo in the name of a library or in `method`.
-- **If you call something safe that is not, it hides bugs.** The manifest lists `cleaned_by`, `trusted_check`, `safe_letters`, what `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue.
+- **If you call something safe that is not, it hides bugs.** The manifest lists `cleaned_by`, `trusted_check`, `safe_letters`, what `with_taint` removes, and some others. `scan --strict` ignores them, and comments that ignore an issue. It does the same with a [library file](#say-what-a-library-does).
 - **In `cleaned_by` and `trusted_check`, use the full name of your own functions**, such as `crate::files::safe_join` or `crate::Text::clean`. A short name or `method("clean")` does not work for them. For a method, the code also has to say which type it is called on. If `method("build")` means the one of a library, but you have a `build` too, it only counts where the value surely comes from a library. `problems` names the first call where it does not.
 - **Your own method can be missed as a source or sink**, if the code does not say which type it is called on. zeroday then goes by the name, but not if the standard library has it too, such as `next`, or if more than 16 of your methods fit. `problems` lists the latter.
 - **Report every route that you get.** If there are thousands, a rule only gets the shortest ones, so one that picks some of them can miss a bug. Change the source or the sink instead.
@@ -368,7 +368,7 @@ If the message is wrong after that, for example because of another `source`, cha
 
 ### Say what a library does
 
-zeroday cannot read the code of your libraries. It knows the common ones, and for all others it guesses that data comes out as it went in. If you use one that it does not know, describe its calls once, and every rule knows them:
+zeroday cannot read the code of your libraries. It knows the common ones, and for all others it guesses that data comes out as it went in. If you use one that it does not know, describe its calls once, and every rule that follows data knows them:
 
 ```rust,no_run
 use zeroday::plugins;
@@ -391,25 +391,32 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
+**Arguments count from 0, and the value before a dot counts too.** In `billing::quote(text)`, the `text` is 0. In `client.fetch(url)`, the `client` is 0 and the `url` is 1, also if somebody writes `billing::Client::fetch(&client, url)`. In `billing::log!("{}", name)`, the text is 0 and the `name` is 1. Only a rule counts in another way: there `.arg(0)` is the `url`.
+
 | What a call does | How to say it |
 |---|---|
-| Something dangerous with argument 1 | `sends_to(1)`, or `does(RUN_SQL, 1)`. The others are `READ_FILE`, `WRITE_FILE` and `RUN_PROGRAM` |
+| Something dangerous with argument 1 | `sends_to(1)` for an address, or `does(RUN_SQL, 1)`. The others are `READ_FILE` and `WRITE_FILE` for a path, and `RUN_PROGRAM` |
 | Something that only your rules care about | `does(SPEND_MONEY, 1)`, with a `const SPEND_MONEY: Concept = Concept::new("spend-money")`. A rule asks for it with `calls_that(SPEND_MONEY)` |
-| Its result only has argument 0 in it | `passes_on(0)`. For two arguments, `passes_on(0).and(passes_on(2))` |
-| Its result has nothing of its arguments | `passes_nothing_on()` |
-| Its result is safe in a database | `safe_for(RUN_SQL)`. For a path, name both `READ_FILE` and `WRITE_FILE` |
-| Its result is safe after the `?` of an address | `safe_in_url_query()` |
-| It puts argument 1 into argument 0 | `adds(1).to(0)` |
-| It empties argument 0 | `empties(0)` |
-| It does not do what zeroday thinks | `does_not(SEND_DATA)` |
+| Of its arguments, only number 0 is in the result | `passes_on(0)`. For two, `passes_on(0).and(passes_on(2))` |
+| None of its arguments is in the result, which is a number of rows, for example | `passes_nothing_on()` |
+| Its result can do no harm in a database, but still in an address | `safe_for(RUN_SQL)`. For an address, that is `safe_for(SEND_REQUEST)`, for a program `safe_for(RUN_PROGRAM)`, and for a path both `READ_FILE` and `WRITE_FILE` |
+| Its result can do no harm after the `?` of an address | `safe_in_url_query()` |
+| It puts argument 1 into argument 0, and changes no other one | `adds(1).to(0)` |
+| It empties argument 0, or writes something new over it | `empties(0)` |
+| Not the danger that zeroday knows | `does_not(SEND_REQUEST)`. If a rule names the call itself, it still counts there |
 
-- **For a method, argument 0 is the value before the dot.** In a `Taint`, `arg(0)` is the first one in the brackets.
-- **Write the full name**, as for `billing::Client::fetch`. Your own functions work too, as `crate::text::clean`, and a macro as `billing::log!`.
-- **Types that hold no text**, such as an ID, go into `.harmless_types(&["billing::Id"])`. That only counts for rules with `parse_to_number()`.
+- **Write the full name that a `use` in your code has**, without an `as`. That is `billing::Client::fetch`, and not `billing::client::Client::fetch`, where the library defines it. If your code uses both, write an entry for each. The name in `Library::rust("billing")` is only for messages.
+- **Your own functions work too**, as `crate::text::clean`, and a macro as `billing::log!`. If several packages of a workspace have a `crate::text::clean`, write the name of the package in place of `crate`.
+- **What can hide a bug only counts if it surely is this call.** So the whole name has to fit, and for a method the code has to say the type of the value, as `client: billing::Client` or `billing::Client::new()` do. After a `use billing::*`, that only works for functions and macros.
+- **A danger also counts if nobody knows the type**, or if it is another one of the library. So for a trait, `billing::Fetch::fetch` is enough. Names that many types have, such as `get`, need a value that comes from the library.
+- **An entry only changes what it speaks about.** After `passes_nothing_on()`, a dangerous call in the function is still reported, and so is what it writes into its other arguments.
+- **Types that cannot do harm**, such as an ID, go into `.harmless_types(&["billing::Id"])`. That counts for the first six of our rules, and for your own with `.cleaned_by(parse_to_number())`.
 - **What a rule says counts first**, then your library files, then your code, then what zeroday knows.
-- **All that you say about one call is in one place.** If two files describe the same one, the scan stops.
-- **`safe_for` only helps rules of which every sink does something known.** If a rule has `call("crate::db::run_raw").arg(0)` as a sink, add `.call("crate::db::run_raw", does(RUN_SQL, 0))` to a library file. The rule `archive-path` has one that nobody describes.
-- **A mistake here hides bugs in all rules.** So the manifest lists everything that does not only add a danger, `scan --strict` ignores that, and `problems` has the calls that nothing in the project can be.
+- **All that you say about one call is in one place.** If two entries have the same name, the scan stops. If a call has two names with an entry for each, `problems` says so, and only what both say can hide something.
+- **`safe_for` only works if zeroday knows what every sink of the rule does.** It knows that for the calls in our library files and in yours. So if your rule has the sink `call("crate::db::run_raw").arg(0)`, add `.call("crate::db::run_raw", does(RUN_SQL, 0))`. It does not work for a sink that is a macro or has no `arg`, or for one with `method` or `any_of`. Of our rules, it works for `sql-injection`, `path-traversal`, `command-injection` and `request-forgery`.
+- **A list that several functions share** only keeps what `adds` puts into it inside the function with that call. In `fn fill(list: &billing::List, text: &str) { list.put(text); }`, the caller does not see the text. Describe `crate::fill` with `adds(1).to(0)` too.
+
+**A mistake here can hide bugs in all rules.** The manifest lists everything that can, and `scan --strict` ignores it. `problems` lists names that nothing in the project has, calls that are never sure, and numbers of arguments that no call has.
 
 Test a file together with a rule, with `zeroday::check(RequestForgery).library(billing()).file("src/lib.rs", code).finds(1)`.
 

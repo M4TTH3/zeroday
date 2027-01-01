@@ -74,4 +74,4 @@ On GitHub, add this step after `actions/checkout`. The [CI page](https://github.
 
 ## Get a newer zeroday
 
-Change the tag in `zeroday/Cargo.toml`, and the one in your workflow. Then copy the folder `template/.claude/skills` of that version over yours, because its instructions fit one version.
+Change the tag in `zeroday/Cargo.toml`, and the one in your workflow. Then copy the folder `template/.claude/skills` of that version over yours, because its instructions fit one version. If you have no `zeroday/src/libraries` yet, copy `template/src/libraries` too, and start the program as `template/src/main.rs` does.

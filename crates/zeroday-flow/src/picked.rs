@@ -92,7 +92,10 @@ fn by_name(project: &Project, name: &'static str, role: Role) -> Function {
     function.fit = role.fit();
     match name.strip_suffix('!') {
         Some(name) => {
-            let picked = macros(project, name, function.label(), role);
+            let picked = match role {
+                Role::Library => macros_for_sure(project, name, function.label()),
+                _ => macros(project, name, function.label(), role),
+            };
             function.called = Called::Picked(Arc::new(picked));
         }
         None => function.own = own(project, name, role).map(Arc::new),
@@ -102,10 +105,79 @@ fn by_name(project: &Project, name: &'static str, role: Role) -> Function {
 
 /// The function that a library file describes, where nothing else may have its name.
 pub fn trusted(project: &Project, name: &'static str) -> Function {
-    by_name(project, name, Role::Check)
+    by_name(project, name, Role::Library)
 }
 
-/// The same, also where it is only possible that this is the one.
+/// Whether a method with this full name is not always the one that runs. For
+/// `impl Tidy for Cleaner { fn tidy(self) {} }`, Rust takes that one before the
+/// `fn tidy(&self)` of the `Cleaner`. This only knows the methods of the project.
+pub fn has_a_rival(project: &Project, name: &str) -> bool {
+    let (owner, last) = name.rsplit_once("::").unwrap_or(("", name));
+    let around = |at: Place| {
+        let tree = &project.file(at.file).tree;
+        tree.node(at.node).parent.map(|around| tree.kind(around))
+    };
+    let is_of_trait = |at: &Place| {
+        matches!(
+            around(*at),
+            Some(Kind::Impl {
+                interface: Some(_),
+                ..
+            })
+        )
+    };
+    // The file is about the one of the type, if there is one.
+    let mut functions = project.exactly_named(name);
+    if !functions.iter().all(is_of_trait) {
+        functions.retain(|at| !is_of_trait(at));
+    }
+    let Some(own) = functions
+        .iter()
+        .filter_map(|&at| self_rank(project, at))
+        .max()
+    else {
+        return false;
+    };
+    let is_for_others = |at: Place| {
+        let file = project.file(at.file);
+        match around(at) {
+            Some(Kind::Impl {
+                interface, target, ..
+            }) => {
+                let names = file.names.globals(*target);
+                // Nobody knows what `impl<T> Tidy for T` is for.
+                let is_known = names.iter().all(|name| name.contains("::"));
+                let is_it = names.iter().any(|name| project.is_exactly(name, owner));
+                interface.is_none() || is_known && !names.is_empty() && !is_it
+            }
+            Some(Kind::Interface { .. }) => {
+                matches!(file.tree.kind(at.node), Kind::Function { body: None, .. })
+            }
+            _ => true,
+        }
+    };
+    let mut others = project.calls().with_last_name(last).iter();
+    others.any(|&at| self_rank(project, at).is_some_and(|rank| rank < own) && !is_for_others(at))
+}
+
+/// Rust first looks for methods that take a `self`, then a `&self`, and then a `&mut self`. `None`
+/// for a function without one.
+fn self_rank(project: &Project, function: Place) -> Option<u8> {
+    let tree = &project.file(function.file).tree;
+    let Kind::Function { params, .. } = tree.kind(function.node) else {
+        return None;
+    };
+    let first = *params.first().filter(|_| project.is_method(function))?;
+    let text = tree.text(tree.node(first).span);
+    let ty = text.split_once(':').map_or(text, |(_, ty)| ty.trim_start());
+    Some(match (ty.starts_with('&'), ty.contains("mut ")) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    })
+}
+
+/// The function that a library file describes, also where it is only possible that this is the one.
 pub fn possible(project: &Project, name: &'static str) -> Function {
     by_name(project, name, Role::Sink)
 }
@@ -427,6 +499,110 @@ fn macros(project: &Project, name: &str, label: String, role: Role) -> Picked {
     picked
 }
 
+/// Every use of a macro that is surely the one of a library file. `name` has no `!`.
+fn macros_for_sure(project: &Project, name: &str, label: String) -> Picked {
+    let is_own = name.starts_with("crate::") || project.is_own(name);
+    let mut picked = Picked::new(label, is_own);
+    let last = name.rsplit("::").next().unwrap_or(name);
+    // A `clean!` is the closest `macro_rules! clean` above it, whatever else has that name. So for
+    // one of your own, there can only be this one.
+    let is_this = |own: &[Place]| match own {
+        [only] => {
+            let names = project.names_of_macro(last, *only);
+            !names.is_empty() && names.iter().all(|own| project.is_exactly(own, name))
+        }
+        _ => false,
+    };
+    let is_this = is_this(project.macros(last));
+    let imports = match is_own {
+        true => Vec::new(),
+        false => macro_imports(project),
+    };
+    for (file, code) in project.files() {
+        for node in code.tree.nodes() {
+            let Kind::Macro { path, .. } = code.tree.kind(node) else {
+                continue;
+            };
+            let place = Place { file, node };
+            let here = code.tree.text(code.tree.node(*path).span);
+            let has_rival = || !here.contains("::") && !project.macros(here).is_empty();
+            let is_short = || here == last && project.full_names(place) == [last];
+            let is_it = match project.is_exactly_named(place, name) {
+                true => is_this || !has_rival(),
+                false if is_own => is_this && is_short(),
+                false => is_short() && !has_rival() && comes_from(project, &imports, file, name),
+            };
+            if is_it {
+                picked.sure.insert(place);
+            }
+        }
+    }
+    picked
+}
+
+/// An `extern crate log` with a `#[macro_use]`.
+struct MacroImport<'a> {
+    at: Place,
+    package: &'a str,
+    /// Those in `#[macro_use(info, warn)]`, or `None` for all.
+    only: Option<Vec<&'a str>>,
+}
+
+fn macro_imports(project: &Project) -> Vec<MacroImport<'_>> {
+    let mut found = Vec::new();
+    for (file, code) in project.files() {
+        let tree = &code.tree;
+        for node in tree.nodes() {
+            let Kind::Import { path, .. } = tree.kind(node) else {
+                continue;
+            };
+            let Some(&package) = path.first() else {
+                continue;
+            };
+            let only = tree.extra(node).iter().find_map(|&id| match tree.kind(id) {
+                Kind::Attribute { path, .. } if tree.text(tree.node(*path).span) == "macro_use" => {
+                    let words = tree.tokens(tree.node(id).span).iter();
+                    let words = words.map(|&token| tree.text(token));
+                    let words = words.skip_while(|&word| word != "macro_use").skip(1);
+                    let names = words.filter(|word| word.starts_with(char::is_alphabetic));
+                    Some(names.collect::<Vec<_>>())
+                }
+                _ => None,
+            });
+            if let Some(only) = only {
+                found.push(MacroImport {
+                    at: Place { file, node },
+                    package: tree.text(package),
+                    only: (!only.is_empty()).then_some(only),
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Whether a short macro name in a file is the one of a library, such as `log::info`. So its
+/// package has to be the only one with macros for everybody. Rust only takes that line in the file
+/// where a program or library starts.
+fn comes_from(project: &Project, imports: &[MacroImport], file: FileId, name: &str) -> bool {
+    let Some((package, last)) = name.split_once("::") else {
+        return false;
+    };
+    let is_it = |import: &MacroImport| {
+        import.package == package
+            && project.is_always_there(import.at)
+            && import.only.as_ref().is_none_or(|only| only.contains(&last))
+    };
+    let starts = project.starts_of(file);
+    !last.contains("::")
+        && !starts.is_empty()
+        && starts.iter().all(|&start| {
+            let here = imports.iter().filter(|import| import.at.file == start);
+            let mut here = here.peekable();
+            here.peek().is_some() && here.all(is_it)
+        })
+}
+
 /// Whether every file has the macros of a package, after `#[macro_use] extern crate log;`.
 fn passes_macros(project: &Project, package: &str) -> bool {
     project.files().any(|(_, file)| {
@@ -488,18 +664,21 @@ enum Role {
     Cleaner,
     /// The same.
     Check,
+    /// What a library file of a user says about a call.
+    Library,
 }
 
 impl Role {
     /// Whether it makes data safe.
     fn is_safe(self) -> bool {
-        matches!(self, Role::Cleaner | Role::Check)
+        matches!(self, Role::Cleaner | Role::Check | Role::Library)
     }
 
     fn fit(self) -> NameFit {
-        match self.is_safe() {
-            true => NameFit::Sure,
-            false => NameFit::Possible,
+        match self {
+            Role::Source | Role::Sink => NameFit::Possible,
+            Role::Cleaner | Role::Check => NameFit::Sure,
+            Role::Library => NameFit::Exact,
         }
     }
 }
@@ -515,7 +694,7 @@ fn field(project: &Project, full_name: &str, role: Role) -> Picked {
     let is_owner = |name: &str| project.name_ends_with(name, owner);
     let holders = match role {
         Role::Source => holders(project, is_owner),
-        Role::Sink | Role::Cleaner | Role::Check => HashSet::new(),
+        Role::Sink | Role::Cleaner | Role::Check | Role::Library => HashSet::new(),
     };
     // `Token(text)` has no number in it.
     let is_number = name.starts_with(|c: char| c.is_ascii_digit());
@@ -538,7 +717,7 @@ fn field(project: &Project, full_name: &str, role: Role) -> Picked {
             match role {
                 Role::Source => wanted.read(node, &mut picked),
                 Role::Sink => wanted.written(node, &mut picked),
-                Role::Cleaner | Role::Check => wanted.read_alone(node, &mut picked),
+                Role::Cleaner | Role::Check | Role::Library => wanted.read_alone(node, &mut picked),
             }
         }
     }

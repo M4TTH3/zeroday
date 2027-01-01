@@ -1,6 +1,6 @@
 //! `chromiumoxide`, `fantoccini`, `headless_chrome` and `thirtyfour`.
 
-use zeroday_ast::{Facts, Library, SEND_DATA, does, makes};
+use zeroday_ast::{Facts, Library, SEND_REQUEST, does, makes};
 
 pub fn library() -> Library {
     Library::rust("browsers")
@@ -15,7 +15,7 @@ pub fn library() -> Library {
                 "thirtyfour::WebDriver",
             ],
             &["goto", "navigate_to", "new_page"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .named(&["new_page"], makes("chromiumoxide::Page"))
         .named(&["new_tab"], makes("headless_chrome::Tab"))

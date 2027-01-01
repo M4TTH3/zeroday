@@ -1,38 +1,15 @@
 //! What the library files of a user change.
 
-use std::sync::Arc;
+mod support;
 
+use support::{described, handler, routes};
 use zeroday_ast::{
-    Concept, Libraries, Library, Project, READ_FILE, RUN_SQL, SEND_DATA, adds, does, does_not,
-    empties, passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
+    Concept, Library, READ_FILE, RUN_SQL, SEND_REQUEST, adds, does, does_not, empties,
+    passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
 };
-use zeroday_flow::{
-    Options, Taint, call, calls_that, find_routes, unused_calls, unused_names, web_request_params,
-};
+use zeroday_flow::{Taint, call, calls_that, unused_names, web_request_params};
 
 const SPEND_MONEY: Concept = Concept::new("spend-money");
-
-fn project(code: &str, yours: Vec<Library>) -> Project {
-    let ours = Libraries::new(zeroday_libraries::rust());
-    let all = ours.with_yours(yours).expect("the files fit together");
-    let tree = zeroday_rust::read(code.to_owned());
-    Project::new(
-        vec![("src/main.rs".into(), tree)],
-        Vec::new(),
-        Arc::new(all),
-    )
-}
-
-/// How many sinks the text of a visitor reaches, without and with the library file.
-fn routes(taint: &Taint, code: &str, library: Library) -> (usize, usize) {
-    let count = |yours| {
-        let project = project(code, yours);
-        find_routes(&project, taint, Options::default())
-            .routes
-            .len()
-    };
-    (count(Vec::new()), count(vec![library]))
-}
 
 fn sql() -> Taint {
     let taint = Taint::new().source(web_request_params());
@@ -46,11 +23,6 @@ fn urls() -> Taint {
 
 fn billing() -> Library {
     Library::rust("billing")
-}
-
-/// A function that gets a text from a visitor.
-fn handler(body: &str) -> String {
-    format!("async fn show(Query(name): Query<String>, client: billing::Client) {{ {body} }}")
 }
 
 #[test]
@@ -75,6 +47,88 @@ fn a_call_can_be_a_sink() {
         routes(&only, &handler("client.fetch(&name);"), library()),
         (0, 0)
     );
+}
+
+/// A library file often has the name of a trait, or nobody wrote down the type. What a call does
+/// only adds results, so it also counts there.
+#[test]
+fn a_call_is_a_sink_if_it_can_be_this_one() {
+    let library = || {
+        billing()
+            .method("billing::Fetch::fetch", sends_to(1))
+            .method("billing::Client::get", sends_to(1))
+            .call("billing::log!", sends_to(0))
+    };
+    let show = |with: &str, body: &str| {
+        format!("{with} {{ let name = name; {body} }} struct Mine {{ client: billing::Client }}")
+    };
+    let plain = "async fn show(Query(name): Query<String>, state: State)";
+    let of = |ty: &str| format!("async fn show(Query(name): Query<String>, client: {ty})");
+    let with =
+        |bound: &str| format!("async fn show<C: {bound}>(Query(name): Query<String>, client: C)");
+    for (head, body, expected) in [
+        (
+            plain,
+            "let client = billing::connect(); client.fetch(&name);",
+            1,
+        ),
+        (
+            plain,
+            "let client = billing::connect().unwrap(); client.fetch(&name);",
+            1,
+        ),
+        (plain, "let client = state.find(1); client.fetch(&name);", 1),
+        (plain, "let client = connect(); client.fetch(&name);", 1),
+        (plain, "state.client.fetch(&name);", 1),
+        (
+            plain,
+            "let client = billing::connect(); client.get(&name);",
+            1,
+        ),
+        // Too many things have a `get`.
+        (plain, "let client = state.find(1); client.get(&name);", 0),
+        (plain, "state.client.get(&name);", 0),
+        (
+            plain,
+            "let client = other::connect(); client.fetch(&name);",
+            0,
+        ),
+        (plain, "billing::log!(\"see {name}\");", 1),
+        (plain, "other::log!(\"see {name}\");", 0),
+        (&of("billing::Client"), "client.fetch(&name);", 1),
+        (&of("Arc<billing::Client>"), "client.fetch(&name);", 1),
+        (
+            &of("State<Arc<billing::Client>>"),
+            "client.fetch(&name);",
+            1,
+        ),
+        (&of("impl billing::Fetch"), "client.fetch(&name);", 1),
+        (&of("Box<dyn billing::Fetch>"), "client.fetch(&name);", 1),
+        (&of("other::Client"), "client.fetch(&name);", 0),
+        (
+            &of("std::collections::HashMap<String, String>"),
+            "client.get(&name);",
+            0,
+        ),
+        (&with("billing::Fetch"), "client.fetch(&name);", 1),
+        (&with("billing::Fetch"), "C::fetch(&client, &name);", 1),
+        (&with("billing::Fetch"), "C::fetch(&name, 1);", 0),
+        (&with("other::Fetch"), "client.fetch(&name);", 0),
+        (&with("other::Fetch"), "C::fetch(&client, &name);", 0),
+    ] {
+        let code = show(head, body);
+        let found = routes(&urls(), &code, library());
+        assert_eq!(found, (0, expected), "{head} {body}");
+    }
+    let star = "use billing::*; async fn show(Query(name): Query<String>, client: Client) {
+        client.fetch(&name);
+        Client::fetch(&client, &name);
+    }";
+    assert_eq!(routes(&urls(), star, library()), (0, 2));
+    let bounds = "async fn show<C>(Query(name): Query<String>, client: C) where C: billing::Fetch {
+        client.fetch(&name);
+    }";
+    assert_eq!(routes(&urls(), bounds, library()), (0, 1));
 }
 
 #[test]
@@ -105,7 +159,7 @@ fn a_call_can_also_be_one_of_the_project() {
 fn a_rule_can_ask_for_what_a_call_does() {
     let any = Taint::new()
         .source(web_request_params())
-        .sink(calls_that(SEND_DATA));
+        .sink(calls_that(SEND_REQUEST));
     let library = || billing().method("billing::Client::fetch", sends_to(1));
     for (body, expected) in [
         ("client.fetch(&name);", (0, 1)),
@@ -176,7 +230,7 @@ fn a_library_file_counts_before_ours() {
     let code = handler("sqlx::query(&std::convert::identity(name));");
     assert_eq!(routes(&sql(), &code, library()), (1, 0));
     // And that this is a sink.
-    let library = || billing().call("ureq::get", does_not(SEND_DATA));
+    let library = || billing().call("ureq::get", does_not(SEND_REQUEST));
     assert_eq!(
         routes(&urls(), &handler("ureq::get(&name);"), library()),
         (1, 0)
@@ -188,7 +242,7 @@ fn a_library_file_counts_before_ours() {
     // What the rule names is still one.
     assert_eq!(
         routes(&urls(), &handler("reqwest::get(&name);"), {
-            billing().call("reqwest::get", does_not(SEND_DATA))
+            billing().call("reqwest::get", does_not(SEND_REQUEST))
         }),
         (1, 1)
     );
@@ -249,9 +303,80 @@ fn a_text_can_be_safe_in_one_part_of_an_address() {
     }
 }
 
+/// What is in an upload does harm in a database, and its path does not. That is the other way round
+/// for a rule about paths.
+#[test]
+fn a_rule_that_only_asks_for_a_concept_is_about_it() {
+    let code = "async fn show(mut all: Multipart) {
+        let mut file = NamedTempFile::new()?;
+        file.write_all(&all.next_field().await?.bytes().await?)?;
+        let text = std::fs::read_to_string(file.into_temp_path())?;
+        sqlx::query(&text);
+    }";
+    let uploads = Taint::new().source(web_request_params());
+    let library = || billing().call("billing::pay", does(SPEND_MONEY, 0));
+    let sql = uploads.clone().sink(calls_that(RUN_SQL));
+    assert_eq!(routes(&sql, code, library()), (1, 1));
+}
+
+/// A macro of the project can have the call of a library in it.
+#[test]
+fn a_call_in_a_macro_is_a_sink() {
+    let library = || {
+        billing()
+            .method("billing::Client::fetch", sends_to(1))
+            .call("billing::send", sends_to(1))
+    };
+    let code = "
+        macro_rules! fetch { ($client:expr, $url:expr) => { $client.fetch($url) } }
+        macro_rules! send { ($url:expr) => { billing::send(1, $url) } }
+        macro_rules! name { ($name:expr) => { billing::send($name, 1) } }";
+    for (body, expected) in [
+        ("fetch!(client, &name);", (0, 1)),
+        ("send!(&name);", (0, 1)),
+        ("name!(&name);", (0, 0)),
+    ] {
+        let code = format!("{code} {}", handler(body));
+        assert_eq!(routes(&urls(), &code, library()), expected, "{body}");
+    }
+}
+
+/// Nobody knows in which field of the list the name is then.
+#[test]
+fn a_part_of_a_struct_can_be_added() {
+    let library = || billing().method("billing::List::put", adds(1).to(0));
+    let code = handler(
+        "let user = User { name, age: 1 };
+         let mut list = billing::List::new();
+         list.put(&user);
+         sqlx::query(&list.first().age);",
+    );
+    let code = format!("struct User {{ name: String, age: u8 }} {code}");
+    assert_eq!(routes(&sql(), &code, library()), (1, 1));
+}
+
+/// `docs/rules.md` says that the second entry is needed.
+#[test]
+fn a_shared_list_can_be_filled_in_a_helper() {
+    let library = || billing().method("billing::List::put", adds(1).to(0));
+    let helper = library().call("crate::fill", adds(1).to(0));
+    let code = |list: &str| {
+        let body = format!(
+            "let mut list = billing::List::new();
+             fill({list} list, &name);
+             sqlx::query(&list.first());"
+        );
+        let fill = format!("fn fill(list: {list} billing::List, text: &str) {{ list.put(text); }}");
+        format!("{fill} {}", handler(&body))
+    };
+    assert_eq!(routes(&sql(), &code("&"), library()).1, 0);
+    assert_eq!(routes(&sql(), &code("&"), helper).1, 1);
+    assert_eq!(routes(&sql(), &code("&mut"), library()).1, 1);
+}
+
 #[test]
 fn a_type_can_be_harmless() {
-    let library = || billing().harmless_types(&["billing::Id"]);
+    let library = || billing().harmless_types(&["billing::Id", "billing::Page", "crate::Key"]);
     let taint = sql().cleaned_by(zeroday_flow::parse_to_number());
     for (body, expected) in [
         (
@@ -259,42 +384,40 @@ fn a_type_can_be_harmless() {
             (1, 0),
         ),
         ("let id: other::Id = name.into(); sqlx::query(&id);", (1, 1)),
+        (
+            "let id: my::billing::Id = name.into(); sqlx::query(&id);",
+            (1, 1),
+        ),
+        ("let key: Key = name.into(); sqlx::query(&key);", (1, 0)),
+        ("let key: Other = name.into(); sqlx::query(&key);", (1, 1)),
+        // It can still have a text in it.
+        (
+            "let page: billing::Page<String> = name.into(); sqlx::query(&page);",
+            (1, 1),
+        ),
+        (
+            "let page: billing::Page<Key> = name.into(); sqlx::query(&page);",
+            (1, 0),
+        ),
+        ("sqlx::query(&billing::Id::parse(&name));", (1, 0)),
     ] {
-        assert_eq!(
-            routes(&taint, &handler(body), library()),
-            expected,
-            "{body}"
+        let code = format!(
+            "struct Key(String); struct Other(String); {}",
+            handler(body)
         );
+        assert_eq!(routes(&taint, &code, library()), expected, "{body}");
     }
 }
 
 #[test]
-fn names_that_nothing_has_are_listed() {
-    let library = billing()
-        .method("billing::Client::fetch", sends_to(1))
-        .method("billing::Client::fetsch", sends_to(1))
-        .call("billing::quote", passes_on(0))
-        .call("billing::qoute", passes_on(0))
-        .call("crate::save", passes_on(0))
-        .call("crate::safe", passes_on(0))
-        .call("billing::log!", passes_nothing_on());
-    let code = "
-        use billing::quote as q;
-        fn save(client: Client) { client.fetch(q(1)); save(client) }
-    ";
-    let project = project(code, vec![library]);
-    let expected = [
-        ("billing", "billing::Client::fetsch"),
-        ("billing", "billing::qoute"),
-        ("billing", "crate::safe"),
-        ("billing", "billing::log!"),
-    ];
-    assert_eq!(unused_calls(&project), expected);
+fn a_rule_knows_what_a_library_file_does() {
+    let library = billing().method("billing::Client::fetch", sends_to(1));
+    let project = described(&[("src/main.rs", "fn a() {}")], &[], vec![library]);
     let unknown = |concept| {
         let taint = Taint::new().source(web_request_params());
         unused_names(&project, &taint.sink(calls_that(concept)))
     };
-    assert_eq!(unknown(SEND_DATA), []);
+    assert_eq!(unknown(SEND_REQUEST), []);
     assert_eq!(unknown(RUN_SQL), []);
     assert_eq!(
         unknown(SPEND_MONEY),

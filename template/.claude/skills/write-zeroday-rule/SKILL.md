@@ -161,7 +161,7 @@ A source, a sink or something that makes data safe can be:
 | A function or macro | `call("crate::db::run")`, `call("tracing::info!")` |
 | A method, whatever the type | `method("execute")` |
 | A field | `field("crate::User::email")`. As a source, this is also every value with a `User` in it, if all of it goes into code that zeroday cannot read. If that is too much, use `any_of(cx.find(..))` for the places that read it |
-| Every call that does something, in any library. Only a sink | `calls_that(SEND_DATA)`, also with `RUN_SQL`, `READ_FILE`, `WRITE_FILE` and `RUN_PROGRAM` |
+| Every call that does something, in any library. Only a sink | `calls_that(SEND_REQUEST)`, also with `RUN_SQL`, `READ_FILE`, `WRITE_FILE` and `RUN_PROGRAM` |
 | Code that you find yourself | `any_of(cx.find(..))`, or `value_of(..)` for what a function returns or a call gives back |
 
 In a sink, `call("sqlx::query").arg(0)` means only the first argument. The `x` in `x.execute()` does not count, unless you write `method("execute").receiver()`.

@@ -1,6 +1,6 @@
 //! `tokio_tungstenite` and `tungstenite`.
 
-use zeroday_ast::{Facts, Library, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, SEND_REQUEST, does};
 
 pub fn library() -> Library {
     Library::rust("tungstenite").calls(
@@ -12,6 +12,6 @@ pub fn library() -> Library {
             "connect_async_with_config",
             "connect_with_config",
         ],
-        does(SEND_DATA, 0),
+        does(SEND_REQUEST, 0),
     )
 }

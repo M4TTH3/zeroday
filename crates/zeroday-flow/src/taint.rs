@@ -29,6 +29,9 @@ pub(crate) enum NameFit {
     Possible,
     /// Nothing else has this name, as for all that makes data safe.
     Sure,
+    /// The same, and it is the whole name. That is for the library files of a user, which count in
+    /// every rule.
+    Exact,
 }
 
 impl NameFit {
@@ -37,6 +40,7 @@ impl NameFit {
         match self {
             NameFit::Possible => project.is_named(code, name),
             NameFit::Sure => project.is_surely_named(code, name),
+            NameFit::Exact => project.is_exactly_named(code, name),
         }
     }
 
@@ -45,6 +49,7 @@ impl NameFit {
         match self {
             NameFit::Possible => project.name_ends_with(full_name, name),
             NameFit::Sure => project.is_surely(full_name, name),
+            NameFit::Exact => project.is_exactly(full_name, name),
         }
     }
 
@@ -53,6 +58,7 @@ impl NameFit {
         match self {
             NameFit::Possible => project.named(name),
             NameFit::Sure => project.surely_named(name),
+            NameFit::Exact => project.exactly_named(name),
         }
     }
 }
@@ -358,12 +364,12 @@ impl<A: Into<Argument>> From<A> for Sink {
 /// of them says which argument it is about.
 ///
 /// ```
-/// use zeroday_ast::{Concept, SEND_DATA};
+/// use zeroday_ast::{Concept, SEND_REQUEST};
 /// use zeroday_flow::{Taint, calls_that, web_request_params};
 ///
 /// let forged = Taint::new()
 ///     .source(web_request_params())
-///     .sink(calls_that(SEND_DATA));
+///     .sink(calls_that(SEND_REQUEST));
 ///
 /// // One of your own, which only your library files use.
 /// const SPEND_MONEY: Concept = Concept::new("spend-money");

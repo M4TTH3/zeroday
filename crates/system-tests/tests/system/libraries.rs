@@ -37,7 +37,7 @@ fn library_file_adds_a_sink() {
     let expected = json!([{
         "name": "billing",
         "calls": 3,
-        "settings": ["billing::clean_url passes_on(0) safe_for(send-data)"],
+        "settings": ["billing::clean_url passes_on(0) safe_for(send-request)"],
     }]);
     assert_eq!(scan.manifest()["libraries"], expected);
 }
@@ -152,7 +152,9 @@ fn a_typo_in_a_library_file_is_a_problem() {
     let test = case("shop").rules("sql-injection").libraries("shop,typo");
     let expected = ". the library file typo describes calls that nothing in the project has. Is it \
                     a typo? billing::Client::fecth, crate::text::cuont";
-    assert_eq!(test.scan().problems(), [expected]);
+    let harmless = ". the library file typo has harmless types that nothing in the project has. Is \
+                    it a typo? billing::Idd";
+    assert_eq!(test.scan().problems(), [expected, harmless]);
 }
 
 /// The other commands know the files too.
@@ -185,4 +187,205 @@ async fn load(Query(url): Query<String>, client: billing::Client) {{
     };
     assert_eq!(check(&test), 0);
     assert_eq!(check(&test.libraries("")), 1);
+}
+
+/// What a user says about the result of a call is not about its code, or its other arguments.
+#[test]
+fn an_entry_hides_nothing_else() {
+    let test = case("rows").rules("sql-injection").libraries("rows");
+    test.scan().assert_expected();
+}
+
+/// What a call does adds results, so it counts where nobody is sure.
+#[test]
+fn a_danger_counts_if_it_is_possible() {
+    let test = case("fetch").rules("request-forgery");
+    assert_eq!(issues(&test, &[]), Vec::<String>::new());
+    test.libraries("fetch").scan().assert_expected();
+}
+
+/// Everything else can hide a bug in every rule, so there it has to be sure.
+#[test]
+fn a_cleaner_counts_if_it_is_sure() {
+    let test = case("quotes").rules("sql-injection").libraries("quotes");
+    // Everything but the first function.
+    let expected = [26, 30, 34, 38, 42, 46];
+    assert_eq!(
+        issues(&test, &[]),
+        expected.map(|line| format!("{line} sql-injection"))
+    );
+    // The trait of the project has a `quote` too, so this one is never sure.
+    let problems = test.scan().problems();
+    assert_eq!(problems.len(), 1);
+    assert!(
+        problems[0].ends_with("shop::Buyer::quote may be 2 calls"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn two_names_for_one_call() {
+    let test = case("twice").rules("sql-injection").libraries("twice");
+    let scan = test.scan();
+    assert_eq!(scan.issues().len(), 1);
+    let expected = ". the library file twice says two things about one call that has two names. \
+                    Only what both say can hide something. crate::text::quote is also crate::quote";
+    assert_eq!(scan.problems(), [expected]);
+}
+
+/// Nobody would look for these, because fewer results look like good news.
+#[test]
+fn an_entry_that_does_nothing_is_a_problem() {
+    let test = case("wrong").rules("request-forgery").libraries("wrong");
+    let mut problems = test.scan().problems();
+    problems.sort();
+    let expected = [
+        ". the library file wrong describes calls that zeroday never finds for sure, so they may \
+         not count. Use the name that the code imports, or write down the type of the value. \
+         billing::Client::get may be 1 call, billing::Client::quote may be 2 calls",
+        ". the library file wrong describes functions with `method`, so the numbers of their \
+         arguments may be wrong. Use `call`. billing::quote",
+        ". the library file wrong describes methods with `call`, so the numbers of their arguments \
+         may be wrong. Use `method`, where 0 is the value before the dot. billing::Client::store",
+        ". the library file wrong has numbers of arguments that no call has. The first one is 0, \
+         and for a method that is the value before the dot. billing::Client::fetch has no argument \
+         2",
+    ];
+    assert_eq!(problems, expected);
+}
+
+/// In a workspace, each package has its own `crate::text::count`.
+#[test]
+fn two_packages_can_have_one_name() {
+    let main = "use axum::extract::Query;
+mod text;
+async fn load(Query(name): Query<String>) {
+    sqlx::query(&text::count(&name));
+}
+";
+    let package = |name: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nedition = \"2024\"\n[dependencies]\naxum = \"1\"\nsqlx = \"1\"\n"
+        )
+    };
+    let gives_it_back = "pub fn count(text: &str) -> String { text.to_owned() }\n";
+    let test = |library| {
+        SystemTest::new()
+            .rules("sql-injection")
+            .jev_answers("fixed_list", 0.02)
+            .jev_answers("is_fixed", 0.02)
+            .libraries(library)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"first\", \"second\"]\n",
+            )
+            .file("first/Cargo.toml", &package("first"))
+            .file("first/src/main.rs", main)
+            .file(
+                "first/src/text.rs",
+                "pub fn count(text: &str) -> String { clean(text) }\n",
+            )
+            .file("second/Cargo.toml", &package("second"))
+            .file("second/src/main.rs", main)
+            .file("second/src/text.rs", gives_it_back)
+    };
+    let found = |test: &SystemTest| -> Vec<String> {
+        let issues = test.scan().issues().into_iter();
+        issues
+            .map(|issue| issue["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Nobody knows which of the two the file means.
+    let both = test("shop");
+    assert_eq!(found(&both), ["first/src/main.rs", "second/src/main.rs"]);
+    let problems = both.scan().problems();
+    let expected = ". the library file shop describes names that several packages have, so they do \
+                    not count. Write the name of the package and not `crate`. crate::text::count";
+    assert!(
+        problems.iter().any(|problem| problem == expected),
+        "{problems:?}"
+    );
+    let only_first = test("first");
+    assert_eq!(found(&only_first), ["second/src/main.rs"]);
+    assert_eq!(only_first.scan().problems(), Vec::<String>::new());
+}
+
+/// A rule can have one of your own functions as its sink. Then only you know what it does.
+#[test]
+fn a_rule_with_your_own_sink_knows_what_is_safe_there() {
+    let test = case("cleaners").rules("own-sink");
+    assert_eq!(issues(&test, &[]), ["72 own-sink", "76 own-sink"]);
+    let found = issues(&test.libraries("cleaners"), &[]);
+    // It also finds everything else that runs SQL.
+    assert!(found.contains(&"72 own-sink".to_owned()), "{found:?}");
+    assert!(found.contains(&"24 own-sink".to_owned()), "{found:?}");
+    for safe in ["8 own-sink", "76 own-sink"] {
+        assert!(!found.contains(&safe.to_owned()), "{found:?}");
+    }
+}
+
+/// The earlier commit gets the same library files. Otherwise everything that they find is new.
+#[test]
+fn an_old_commit_knows_the_library_files() {
+    let test = case("billing")
+        .rules("request-forgery")
+        .libraries("billing");
+    test.commit("before");
+    let more = "use axum::extract::Query;
+async fn more(Query(url): Query<String>, client: billing::Client) { client.fetch(&url); }
+";
+    test.write("src/more.rs", more);
+    test.commit("after");
+    let scan = test.scan_with(&["--new-since", "before"]);
+    let issues = scan.issues().into_iter();
+    let new: Vec<(String, bool)> = issues
+        .map(|issue| {
+            let is_new = issue["new"].as_bool().unwrap();
+            (issue["path"].as_str().unwrap().to_owned(), is_new)
+        })
+        .collect();
+    let expected = [
+        ("src/lib.rs".to_owned(), false),
+        ("src/more.rs".to_owned(), true),
+    ];
+    assert_eq!(new, expected);
+}
+
+/// `--strict` also brings back what somebody took away from a rule.
+#[test]
+fn strict_brings_back_what_a_rule_looked_for() {
+    let test = case("billing").rules("sends-nothing").libraries("billing");
+    assert_eq!(issues(&test, &[]), ["21 sends-nothing"]);
+    let strict = issues(&test, &["--strict"]);
+    let expected = [13, 17, 21, 5].map(|line| format!("{line} sends-nothing"));
+    assert_eq!(strict, expected);
+    let settings = test.scan().manifest()["rules"].to_string();
+    let expected = "with_taint removes sink calls_that(send-request)";
+    assert!(settings.contains(expected), "{settings}");
+}
+
+/// An example of a rule can need the files too.
+#[test]
+fn questions_are_checked_with_the_library_files() {
+    let test = SystemTest::new()
+        .rules("library-example")
+        .jev_answers("fine", 0.02);
+    let check = |test: &SystemTest| test.run(&mut test.zeroday("check-questions")).exit_code;
+    assert_eq!(check(&test), 1);
+    assert_eq!(check(&test.libraries("billing")), 0);
+}
+
+/// `inner` shows what a scan does, and that depends on the files.
+#[test]
+fn inner_shows_what_a_library_file_says() {
+    let text = |test: &SystemTest| {
+        let mut command = test.zeroday("inner");
+        let args = ["--at", "src/lib.rs:9"];
+        let result = test.run(command.arg(test.repo()).args(args));
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        result.stdout
+    };
+    let test = case("rows").rules("sql-injection");
+    assert!(!text(&test).contains(" only ["));
+    assert!(text(&test.libraries("rows")).contains(" only [] safe false"));
 }

@@ -1,6 +1,6 @@
 //! `ftp` and `suppaftp`.
 
-use zeroday_ast::{Facts, Library, SEND_DATA, also_after_a_dot, does};
+use zeroday_ast::{Facts, Library, SEND_REQUEST, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("ftp")
@@ -24,7 +24,7 @@ pub fn library() -> Library {
                 "suppaftp::tokio::ImplAsyncFtpStream",
             ],
             &["connect"],
-            also_after_a_dot(does(SEND_DATA, 0)),
+            also_after_a_dot(does(SEND_REQUEST, 0)),
         )
         .calls(
             &[
@@ -46,6 +46,6 @@ pub fn library() -> Library {
                 "suppaftp::tokio::ImplAsyncFtpStream",
             ],
             &["connect_secure_implicit", "connect_timeout"],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
 }

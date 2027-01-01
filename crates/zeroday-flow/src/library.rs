@@ -1247,6 +1247,10 @@ impl Look<'_> {
         if ty.name == TUPLE {
             return ty.args.iter().all(is_harmless);
         }
+        // A `Page<String>` can still have a text in it.
+        if is_harmless_for_you(self.project, &ty.name) {
+            return ty.args.iter().all(is_harmless);
+        }
         if !self.project.is_own(&ty.name) {
             let libraries = self.project.libraries();
             if self.is_about_urls && libraries.type_is(&ty.name, TypeFact::Address) {
@@ -1290,12 +1294,25 @@ impl Look<'_> {
     }
 }
 
+/// Whether a library file of the user says that a type cannot hold anything that does harm. It can
+/// also be one of the project.
+fn is_harmless_for_you(project: &Project, ty: &str) -> bool {
+    let libraries = project.libraries();
+    libraries.is_harmless_for_you(ty)
+        || project.is_own(ty) && {
+            let all = libraries.yours().iter();
+            let mut all = all.flat_map(|file| file.harmless());
+            all.any(|name| project.is_exactly(ty, name))
+        }
+}
+
 /// Whether a type is a number or something else that never holds text, such as a
 /// `bool` or a `Uuid`.
 pub fn cannot_hold_text(libraries: &Libraries, ty: &str) -> bool {
     // The `Id` of a type parameter `T` can be anything.
     !ty.starts_with('<')
         && (libraries.type_is(ty, TypeFact::NoText)
+            || libraries.is_harmless_for_you(ty)
             || last_of(ty).starts_with("NonZero")
             || is_of_a_hash(libraries, ty))
 }

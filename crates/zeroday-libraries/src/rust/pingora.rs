@@ -1,6 +1,6 @@
 //! `pingora` and `pingora_core`.
 
-use zeroday_ast::{Facts, Library, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, SEND_REQUEST, does};
 
 pub fn library() -> Library {
     Library::rust("pingora").calls(
@@ -11,6 +11,6 @@ pub fn library() -> Library {
             "pingora_core::upstreams::peer::HttpPeer",
         ],
         &["new"],
-        does(SEND_DATA, 0),
+        does(SEND_REQUEST, 0),
     )
 }

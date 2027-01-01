@@ -29,6 +29,7 @@ use crate::orders::Orders;
 use crate::passed_on::PassedOn;
 use crate::passing_macros::PassingMacros;
 use crate::reach::Reach;
+use crate::std_methods::has_method;
 use crate::together::Builds;
 use crate::ty::Type;
 use crate::types::Interfaces;
@@ -131,6 +132,8 @@ pub struct Project {
     /// The other names of things after a `pub use`. Only rules that start a name with
     /// `crate` need them.
     passed_on: OnceLock<PassedOn>,
+    /// See [`Project::is_exactly`].
+    one_meaning: Kept<String, bool>,
     /// Which packages can call which.
     pub(crate) reach: Reach,
     /// The functions that a method is, for those that we were told about.
@@ -351,6 +354,7 @@ impl Project {
             cases: named.cases,
             macros: named.macros,
             passed_on: OnceLock::new(),
+            one_meaning: Kept::default(),
             hidden: OnceLock::new(),
             orders: Orders::default(),
             exported: OnceLock::new(),
@@ -883,6 +887,123 @@ impl Project {
         self.has_name(at, wanted, |name| self.is_surely(name, wanted))
     }
 
+    /// Like [`Project::is_surely_named`], for what the library files of a user say. That counts in
+    /// every rule and hides the code of the function, so it is stricter. The whole name has to be
+    /// equal, and the code cannot have another one, as it has with two imports after a `#[cfg]`.
+    pub fn is_exactly_named(&self, at: Place, wanted: &str) -> bool {
+        let file = self.file(at.file);
+        let is_it = |name: &str| self.is_exactly(name, wanted);
+        if let Kind::MethodCall { method, .. } = file.tree.kind(at.node) {
+            return wanted.ends_with(file.tree.text(*method)) && {
+                let names = self.full_names(at);
+                let first = names.iter().position(|name| is_it(name));
+                // The `Arc` of an `Arc<Client>` has methods too, and those win.
+                let is_other = |name: &String| {
+                    let (ty, method) = name.rsplit_once("::").unwrap_or(("", name));
+                    has_method(ty, method)
+                };
+                first.is_some_and(|first| !names[..first].iter().any(is_other))
+            };
+        }
+        let mut names = self.full_names(at);
+        // After one `use billing::*;`, we only know that a `quote` is in there if nothing else here
+        // has that name.
+        if let [one, other] = &names[..] {
+            let short = [one, other].into_iter().find(|name| !name.contains("::"));
+            if let Some(short) = short.cloned() {
+                names.retain(|name| *name != short);
+            }
+        }
+        let all = |names: &[&str]| !names.is_empty() && names.iter().all(|name| is_it(name));
+        let written = file.names.written(file.tree.name_node(at.node));
+        let written: Vec<&str> = written.map(|written| written.name).collect();
+        all(&names.iter().map(String::as_str).collect::<Vec<_>>())
+            || !self.is_named_by_a_call(at) && all(&written)
+    }
+
+    /// The same for a full name. In a workspace, `crate::db` can be in several packages, and then
+    /// nobody knows which one somebody means.
+    pub fn is_exactly(&self, full_name: &str, wanted: &str) -> bool {
+        let wanted = &*std_names::without_core(wanted);
+        match self.own_name(full_name, wanted) {
+            Some((name, wanted)) => {
+                let is_it =
+                    name == wanted || self.all_passed_on().is_surely_same(self, full_name, wanted);
+                is_it && self.has_one_meaning(wanted)
+            }
+            None if wanted.starts_with("std::") => std_names::is_same(full_name, wanted),
+            None => full_name == wanted,
+        }
+    }
+
+    /// Everything in the project that has exactly this name.
+    pub fn exactly_named(&self, wanted: &str) -> Vec<Place> {
+        self.all_defined(|name| self.is_exactly(name, wanted))
+    }
+
+    /// Whether several packages have a `crate::db::load` of their own, for a name such as this one.
+    pub fn is_in_several_packages(&self, name: &str) -> bool {
+        let name = name.strip_prefix("crate::");
+        name.is_some_and(|name| !self.has_one_meaning(name))
+    }
+
+    /// Whether a name is for the same thing in every package that has it. It has no `crate::` in
+    /// front.
+    fn has_one_meaning(&self, wanted: &str) -> bool {
+        self.one_meaning.get(wanted.to_owned(), || {
+            let here = self.roots().map(|root| format!("{root}::{wanted}"));
+            let mut names: HashSet<String> = here.collect();
+            names.extend(self.all_passed_on().names_of(self, wanted));
+            let places = names.iter().map(|name| {
+                let places = self.defined(name).iter().chain(self.made.defined(name));
+                places.copied().collect::<HashSet<Place>>()
+            });
+            let mut places = places.filter(|places| !places.is_empty());
+            let first = places.next().unwrap_or_default();
+            // A library and a program can both use one file.
+            places.all(|other| !other.is_disjoint(&first))
+        })
+    }
+
+    fn all_passed_on(&self) -> &PassedOn {
+        self.passed_on.get_or_init(|| PassedOn::of(self))
+    }
+
+    /// The full names of the `macro_rules` with this last name, by the module it is in. With
+    /// `#[macro_export]`, it is at the top of its package.
+    pub fn names_of_macro(&self, name: &str, definition: Place) -> Vec<String> {
+        let file = self.file(definition.file);
+        let tree = &file.tree;
+        let is_exported = tree.extra(definition.node).iter().any(|&id| {
+            matches!(tree.kind(id), Kind::Attribute { path, .. }
+                if tree.text(tree.node(*path).span) == "macro_export")
+        });
+        let inner = file.names.module_at(tree, definition.node);
+        let modules: Vec<&str> = match inner {
+            _ if is_exported => file.roots.iter().map(String::as_str).collect(),
+            Some(index) => vec![file.names.module_name(index)],
+            None => file.modules.iter().map(String::as_str).collect(),
+        };
+        let names = modules.iter().map(|module| format!("{module}::{name}"));
+        names.collect()
+    }
+
+    /// The files where the programs and libraries start that a file is a part of.
+    pub fn starts_of(&self, file: FileId) -> Vec<FileId> {
+        let mut starts = Vec::new();
+        let mut seen = HashSet::from([file]);
+        let mut todo = vec![file];
+        while let Some(next) = todo.pop() {
+            let above = &self.file(next).above;
+            if above.is_start {
+                starts.push(next);
+            }
+            let more = above.lines.iter().map(|line| line.at.file);
+            todo.extend(more.filter(|&file| seen.insert(file)));
+        }
+        starts
+    }
+
     fn has_name(&self, at: Place, wanted: &str, fits: impl Fn(&str) -> bool) -> bool {
         let file = self.file(at.file);
         if self.is_named_by_a_call(at) {
@@ -963,8 +1084,7 @@ impl Project {
         let wanted = &*std_names::without_core(wanted);
         match self.own_name(full_name, wanted) {
             Some((name, wanted)) => {
-                let passed_on = || self.passed_on.get_or_init(|| PassedOn::of(self));
-                name == wanted || is_passed_on(passed_on(), self, full_name, wanted)
+                name == wanted || is_passed_on(self.all_passed_on(), self, full_name, wanted)
             }
             None if wanted.starts_with("std::") => std_names::is_same(full_name, wanted),
             None => match full_name.strip_suffix(wanted) {

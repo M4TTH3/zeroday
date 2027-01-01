@@ -1,7 +1,9 @@
 //! `attohttpc`, `awc`, `curl`, `ehttp`, `eventsource_client`, `minreq`, `octocrab`, `spin_sdk`,
 //! `surf` and `ureq`.
 
-use zeroday_ast::{Facts, Library, PackageFact, RUN_SQL, SEND_DATA, also_after_a_dot, does, makes};
+use zeroday_ast::{
+    Facts, Library, PackageFact, RUN_SQL, SEND_REQUEST, also_after_a_dot, does, makes,
+};
 
 pub fn library() -> Library {
     Library::rust("http_clients")
@@ -39,7 +41,7 @@ pub fn library() -> Library {
                 "websocket",
                 "ws",
             ],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         // Not every client has all of these.
         .methods(
@@ -70,7 +72,7 @@ pub fn library() -> Library {
                 "websocket",
                 "ws",
             ],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &[
@@ -80,9 +82,13 @@ pub fn library() -> Library {
                 "ureq::AgentBuilder",
             ],
             &["request", "request_url"],
-            does(SEND_DATA, 2),
+            does(SEND_REQUEST, 2),
         )
-        .calls(&["ureq"], &["request", "request_url"], does(SEND_DATA, 1))
+        .calls(
+            &["ureq"],
+            &["request", "request_url"],
+            does(SEND_REQUEST, 1),
+        )
         .calls(
             &[
                 "attohttpc::RequestBuilder",
@@ -91,17 +97,17 @@ pub fn library() -> Library {
                 "surf::RequestBuilder",
             ],
             &["new"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &["curl::easy::Easy", "curl::easy::Easy2"],
             &["url"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &["spin_sdk::http::RequestBuilder"],
             &["uri"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .calls(
             &[
@@ -110,17 +116,17 @@ pub fn library() -> Library {
                 "spin_sdk::http::RequestBuilder",
             ],
             &["new"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .calls(
             &["ehttp::Request"],
             &["get", "head", "post"],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         .calls(
             &["eventsource_client::ClientBuilder"],
             &["for_url"],
-            also_after_a_dot(does(SEND_DATA, 0)),
+            also_after_a_dot(does(SEND_REQUEST, 0)),
         )
         .calls(&["surf"], &["client"], makes("surf::Client"))
         .calls(&["ureq"], &["agent"], makes("ureq::Agent"))

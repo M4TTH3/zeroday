@@ -87,6 +87,12 @@ impl PassedOn {
             .is_some_and(|real| real.sure.contains(full_name))
     }
 
+    /// Every full name that `wanted` can be for. It has no `crate::` in front.
+    pub fn names_of(&self, project: &Project, wanted: &str) -> Vec<String> {
+        let real = self.real(project, wanted);
+        real.map_or(Vec::new(), |real| real.all.iter().cloned().collect())
+    }
+
     fn real(&self, project: &Project, wanted: &str) -> Option<Arc<Real>> {
         if self.named.is_empty() && self.stars.is_empty() {
             return None;

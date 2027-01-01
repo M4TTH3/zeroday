@@ -13,6 +13,13 @@ use crate::follow::{Arriving, Summary};
 use crate::graph::{Action, Call, Value};
 use crate::marks::{Label, Mark, Marked};
 use crate::site::{Output, PassedFunction, Site, Sites};
+use crate::yours::Gives;
+
+/// What a user says about a result. Without a library file, there is nothing of it in the text.
+fn only(gives: &Option<Gives>) -> String {
+    let text = |gives: &Gives| format!(" only {:?} safe {}", gives.from, gives.is_safe);
+    gives.as_ref().map_or(String::new(), text)
+}
 
 /// Knows how to name things.
 pub struct Writer<'a> {
@@ -107,6 +114,7 @@ impl<'a> Writer<'a> {
     fn site(&self, site: &Site, name: &dyn Fn(NodeId) -> String) -> String {
         let Site {
             outputs,
+            only_gives,
             sinks,
             checked,
             lets_through,
@@ -121,6 +129,7 @@ impl<'a> Writer<'a> {
             asked,
             emptied,
             adds,
+            only_adds,
         } = site;
         let mut borrowed: Vec<_> = borrowed.iter().collect();
         borrowed.sort_unstable();
@@ -131,12 +140,14 @@ impl<'a> Writer<'a> {
             "gives {} sinks {sinks:?} checked {checked:?} letters {lets_through:?} passed \
              {passed:?} keeps {keeps_fields} places {places:?} shown {is_shown} borrowed \
              {borrowed:?} commands {keeps_commands} kept {kept:?} unsure {is_unsure} asked \
-             {asked:?} emptied {emptied:?}{}",
+             {asked:?} emptied {emptied:?}{}{}",
             self.outputs(outputs),
-            match adds.is_empty() {
-                true => String::new(),
-                false => format!(" adds {adds:?}"),
-            }
+            match (adds.is_empty(), only_adds) {
+                (true, _) => String::new(),
+                (false, true) => format!(" adds {adds:?}"),
+                (false, false) => format!(" may add {adds:?}"),
+            },
+            only(only_gives)
         )
     }
 
@@ -146,6 +157,7 @@ impl<'a> Writer<'a> {
             number,
             is_sink,
             outputs,
+            only_gives,
             gets,
             place,
             only_answers,
@@ -158,9 +170,10 @@ impl<'a> Writer<'a> {
         let place = place.map(|place| self.path(place));
         format!(
             "{number} {} sink {is_sink} gives {} gets {gets:?} place {place:?} answers \
-             {only_answers}",
+             {only_answers}{}",
             name(*node),
-            self.outputs(outputs)
+            self.outputs(outputs),
+            only(only_gives)
         )
     }
 

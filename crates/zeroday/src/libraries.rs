@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use zeroday_ast::{Libraries, Library, Project};
+use zeroday_sdk::{Mistake, Wrong};
 
 use crate::problem::{Problem, list};
 
@@ -68,18 +69,58 @@ fn together(yours: Vec<Library>) -> Result<Arc<Libraries>> {
     Ok(Arc::new(all))
 }
 
-/// Calls in the files of the user that the project does not have, which can be a typo.
-pub fn unused(project: &Project) -> Vec<Problem> {
-    let mut unused: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (file, call) in zeroday_sdk::unused_calls(project) {
-        unused.entry(file).or_default().push(call.to_owned());
+/// What does nothing in the files of the user, or something else than they think.
+pub fn mistakes(project: &Project) -> Vec<Problem> {
+    // Those with the same mistake go into one line.
+    let mut all: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
+    for Mistake { file, name, what } in zeroday_sdk::mistakes(project) {
+        let (text, name) = match what {
+            Wrong::NoCall => (
+                "describes calls that nothing in the project has. Is it a typo?",
+                name.to_owned(),
+            ),
+            Wrong::NoType => (
+                "has harmless types that nothing in the project has. Is it a typo?",
+                name.to_owned(),
+            ),
+            Wrong::NeverSure(calls) => (
+                "describes calls that zeroday never finds for sure, so they may not count. Use the \
+                 name that the code imports, or write down the type of the value.",
+                match calls {
+                    1 => format!("{name} may be 1 call"),
+                    _ => format!("{name} may be {calls} calls"),
+                },
+            ),
+            Wrong::SeveralPackages => (
+                "describes names that several packages have, so they do not count. Write the name of \
+                 the package and not `crate`.",
+                name.to_owned(),
+            ),
+            Wrong::NoArgument(number) => (
+                "has numbers of arguments that no call has. The first one is 0, and for a method \
+                 that is the value before the dot.",
+                format!("{name} has no argument {number}"),
+            ),
+            Wrong::OnlyFunction => (
+                "describes functions with `method`, so the numbers of their arguments may be wrong. \
+                 Use `call`.",
+                name.to_owned(),
+            ),
+            Wrong::OnlyMethod => (
+                "describes methods with `call`, so the numbers of their arguments may be wrong. Use \
+                 `method`, where 0 is the value before the dot.",
+                name.to_owned(),
+            ),
+            Wrong::SaidTwice(other) => (
+                "says two things about one call that has two names. Only what both say can hide \
+                 something.",
+                format!("{name} is also {other}"),
+            ),
+        };
+        all.entry((file, text)).or_default().push(name);
     }
-    let problems = unused.into_iter().map(|(file, calls)| {
-        Problem::anywhere(format!(
-            "the library file {file} describes calls that nothing in the project has. Is it a \
-             typo? {}",
-            list(calls)
-        ))
+    let problems = all.into_iter().map(|((file, text), names)| {
+        Problem::anywhere(format!("the library file {file} {text} {}", list(names)))
     });
     problems.collect()
 }

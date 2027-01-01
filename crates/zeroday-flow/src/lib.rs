@@ -50,6 +50,7 @@ mod lent;
 mod letters;
 mod library;
 mod marks;
+mod mistakes;
 mod numbers;
 mod origins;
 mod outgoing;
@@ -77,10 +78,11 @@ pub use endpoints::{Endpoint, find_endpoints};
 pub use foreign::guess;
 pub use handlers::HttpMethod;
 pub use library::is_only_a_note;
+pub use mistakes::{Mistake, Wrong, mistakes};
 pub use numbers::{NumbersRead, numbers_read};
 pub use pattern::pattern_of;
 pub use route::{Route, Stop};
-pub use run::{Options, Outcome, find_routes, unused_calls, unused_names};
+pub use run::{Options, Outcome, find_routes, unused_names};
 pub use taint::{
     Argument, CallsThat, Cleaner, Function, Sink, Source, Taint, ValueOf, any_of, call, calls_that,
     field, input_of_type, inputs_of, method, parse_to_number, public_inputs, value_of,

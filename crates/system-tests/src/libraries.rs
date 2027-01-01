@@ -1,8 +1,8 @@
 //! Library files, written like those of a user. Nobody has a library called `billing`.
 
 use zeroday::sdk::{
-    Concept, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA, WRITE_FILE, does, does_not,
-    empties, passes_nothing_on, passes_on, safe_for, sends_to,
+    Concept, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds, does,
+    does_not, empties, passes_nothing_on, passes_on, safe_for, sends_to,
 };
 
 /// What only the files of this user do.
@@ -13,24 +13,54 @@ pub fn all() -> Vec<Library> {
         Library::rust("billing")
             .method("billing::Client::fetch", sends_to(1))
             .method("billing::Client::refund", does(SPEND_MONEY, 1))
-            .call("billing::clean_url", passes_on(0).and(safe_for(SEND_DATA))),
+            .call(
+                "billing::clean_url",
+                passes_on(0).and(safe_for(SEND_REQUEST)),
+            ),
         // Says something else about a call of the file above.
         Library::rust("invoices").method("billing::Client::fetch", does(SPEND_MONEY, 1)),
         // About the code of the project, and about libraries that we know.
         Library::rust("shop")
             .call("crate::text::count", passes_nothing_on())
             .call("crate::text::refill", empties(0))
-            .call("ureq::head", does_not(SEND_DATA)),
+            .call("ureq::head", does_not(SEND_REQUEST)),
         // One way to make a text safe for each of our rules.
         Library::rust("cleaners")
             .call("clean::sql", safe_for(RUN_SQL))
             .call("clean::path", safe_for(READ_FILE).and(safe_for(WRITE_FILE)))
             .call("clean::program", safe_for(RUN_PROGRAM))
-            .call("clean::address", safe_for(SEND_DATA))
+            .call("clean::address", safe_for(SEND_REQUEST))
             .call("crate::run_raw", does(RUN_SQL, 0)),
+        // Only about the results, and not about what else these do.
+        Library::rust("rows")
+            .call("crate::insert", passes_nothing_on())
+            .call("billing::render", passes_nothing_on())
+            .call("billing::sql!", passes_on(0))
+            .call("billing::query", does(RUN_SQL, 0)),
+        // A trait of the library.
+        Library::rust("fetch").method("billing::Fetch::fetch", sends_to(1)),
+        // Each makes a text safe, and other calls only look like these.
+        Library::rust("quotes")
+            .call("billing::quote", safe_for(RUN_SQL))
+            .call("billing::clean!", safe_for(RUN_SQL))
+            .method("billing::Client::quote", safe_for(RUN_SQL))
+            .method("shop::Buyer::quote", safe_for(RUN_SQL)),
+        // The same call under two names.
+        Library::rust("twice")
+            .call("crate::text::quote", passes_nothing_on())
+            .call("crate::quote", passes_on(0)),
+        Library::rust("first").call("first::text::count", passes_nothing_on()),
         // Nothing has any of these.
         Library::rust("typo")
             .method("billing::Client::fecth", sends_to(1))
-            .call("crate::text::cuont", passes_nothing_on()),
+            .call("crate::text::cuont", passes_nothing_on())
+            .harmless_types(&["billing::Idd"]),
+        // These are there, but not like this.
+        Library::rust("wrong")
+            .method("billing::Client::fetch", sends_to(2))
+            .call("billing::Client::store", adds(1).to(0))
+            .method("billing::quote", passes_on(0))
+            .method("billing::Client::get", sends_to(1))
+            .method("billing::Client::quote", safe_for(RUN_SQL)),
     ]
 }

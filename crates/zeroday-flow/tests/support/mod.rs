@@ -1,9 +1,10 @@
 //! What the tests share. Not every file uses all of it.
 #![allow(dead_code)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use zeroday_ast::Project;
+use zeroday_ast::{Libraries, Library, Package, Project};
 use zeroday_flow::{
     Options, Outcome, Taint, call, find_routes, parse_to_number, web_request_params,
 };
@@ -38,6 +39,42 @@ pub fn project(code: &str) -> Project {
 
 pub fn look(taint: &Taint, code: &str) -> Outcome {
     find_routes(&project(code), taint, Options::default())
+}
+
+/// Code together with a library file of the user.
+pub fn described(files: &[(&str, &str)], packages: &[Package], yours: Vec<Library>) -> Project {
+    let ours = Libraries::new(zeroday_libraries::rust());
+    let all = ours.with_yours(yours).expect("the files fit together");
+    let files = files.iter().map(|&(path, code)| {
+        let tree = zeroday_rust::read(code.to_owned());
+        (path.to_owned(), tree)
+    });
+    Project::new(files.collect(), packages.to_vec(), Arc::new(all))
+}
+
+/// How many sinks the text of a visitor reaches, without and with a library file of the user.
+pub fn routes(taint: &Taint, code: &str, library: Library) -> (usize, usize) {
+    routes_in(taint, &[("src/main.rs", code)], &[], library)
+}
+
+/// The same for several files.
+pub fn routes_in(
+    taint: &Taint,
+    files: &[(&str, &str)],
+    packages: &[Package],
+    library: Library,
+) -> (usize, usize) {
+    let count = |yours| {
+        let project = described(files, packages, yours);
+        let outcome = find_routes(&project, taint, Options::default());
+        outcome.routes.len()
+    };
+    (count(Vec::new()), count(vec![library]))
+}
+
+/// A function that gets a text from a visitor.
+pub fn handler(body: &str) -> String {
+    format!("async fn show(Query(name): Query<String>, client: billing::Client) {{ {body} }}")
 }
 
 /// `f {` is short for a function that gets `p` from a visitor.

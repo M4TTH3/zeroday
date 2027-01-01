@@ -1,6 +1,6 @@
 //! `reqwest`, `reqwest_eventsource`, `reqwest_middleware`, `rquest` and `wreq`.
 
-use zeroday_ast::{Facts, Library, PackageFact, READ_FILE, SEND_DATA, also_after_a_dot, does};
+use zeroday_ast::{Facts, Library, PackageFact, READ_FILE, SEND_REQUEST, also_after_a_dot, does};
 
 pub fn library() -> Library {
     Library::rust("reqwest")
@@ -43,7 +43,7 @@ pub fn library() -> Library {
                 "websocket",
                 "ws",
             ],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         // Not every client has all of these.
         .methods(
@@ -76,7 +76,7 @@ pub fn library() -> Library {
                 "websocket",
                 "ws",
             ],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &[
@@ -90,32 +90,32 @@ pub fn library() -> Library {
                 "wreq::Client",
             ],
             &["request", "request_url"],
-            does(SEND_DATA, 2),
+            does(SEND_REQUEST, 2),
         )
         .calls(
             &["rquest", "wreq"],
             &["request", "request_url"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .calls(
             &["reqwest::Request", "reqwest::blocking::Request"],
             &["new"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &["reqwest::Request"],
             &["uri_mut", "url_mut"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .calls(
             &["rquest::Request", "wreq::Request"],
             &["new"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .calls(
             &["reqwest_eventsource::EventSource"],
             &["get", "head", "post"],
-            also_after_a_dot(does(SEND_DATA, 0)),
+            also_after_a_dot(does(SEND_REQUEST, 0)),
         )
         .packages(&["reqwest*"], PackageFact::OtherClient)
 }

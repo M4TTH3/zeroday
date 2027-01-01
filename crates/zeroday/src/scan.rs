@@ -374,7 +374,7 @@ impl Found<'_, '_> {
         problems.extend(without_evidence(triaged.without_evidence));
         problems.extend(rule_problems(rules, &outcome.notes));
         let mut hints = hints(rules, &outcome.notes);
-        hints.extend(libraries::unused(project));
+        hints.extend(libraries::mistakes(project));
         problems.extend(hints.iter().cloned());
         let rule_crashed = !outcome.crashes.is_empty();
         problems.extend(outcome.problems);

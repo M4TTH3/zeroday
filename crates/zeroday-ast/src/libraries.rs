@@ -11,7 +11,7 @@ mod effect;
 
 pub use all::Libraries;
 pub use effect::{
-    Adds, Concept, Effect, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA, WRITE_FILE, adds,
+    Adds, Concept, Effect, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE, adds,
     also_after_a_dot, does, does_not, empties, in_map, is, makes, of_result, passes,
     passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
 };
@@ -34,6 +34,7 @@ pub struct Entry {
 
 /// What somebody wrote about one call.
 #[derive(Clone, Debug, PartialEq)]
+#[doc(hidden)]
 pub struct Described {
     /// Its full name, such as `reqwest::Client::get`.
     pub name: &'static str,
@@ -43,22 +44,33 @@ pub struct Described {
     pub effect: Effect,
 }
 
+/// The languages that a library can be for. What the names in its file mean depends on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Language {
+    Rust,
+}
+
 /// A library file: what the calls of one library do.
 ///
+/// Arguments count from 0, and the value before a dot counts too. So in `client.fetch(url)`, the
+/// `client` is 0 and the `url` is 1.
+///
 /// ```
-/// use zeroday_ast::{Concept, Library, SEND_DATA, does, passes_on, safe_for, sends_to};
+/// use zeroday_ast::{Concept, Library, SEND_REQUEST, does, passes_on, safe_for, sends_to};
 ///
 /// const SPEND_MONEY: Concept = Concept::new("spend-money");
 ///
 /// let billing = Library::rust("billing")
 ///     .method("billing::Client::fetch", sends_to(1))
-///     .call("billing::clean_url", passes_on(0).and(safe_for(SEND_DATA)))
+///     .call("billing::clean_url", passes_on(0).and(safe_for(SEND_REQUEST)))
 ///     .call("billing::charge", does(SPEND_MONEY, 1));
 /// ```
 #[derive(Clone, Debug)]
 pub struct Library {
-    /// The name of the library, or of the best known one in the file.
+    /// The name of the library, or of the best known one in the file. It is only for messages.
+    #[doc(hidden)]
     pub name: &'static str,
+    language: Language,
     calls: Vec<Described>,
     /// What [`Facts`] adds.
     entries: Vec<Entry>,
@@ -69,10 +81,12 @@ pub struct Library {
 }
 
 impl Library {
-    /// An empty one, for a library of Rust.
+    /// An empty one, for a library of Rust. The name is only for messages, and the calls still need
+    /// their full names.
     pub fn rust(name: &'static str) -> Self {
         Library {
             name,
+            language: Language::Rust,
             calls: Vec::new(),
             entries: Vec::new(),
             types: Vec::new(),
@@ -82,7 +96,9 @@ impl Library {
     }
 
     /// A function that is not called with a dot, such as `std::fs::read` or `std::fs::File::open`. A
-    /// macro has a `!` at the end.
+    /// macro has a `!` at the end. Its first argument is number 0.
+    ///
+    /// The name is the one that a `use` in your repo has, without an `as`.
     ///
     /// # Panics
     ///
@@ -93,7 +109,7 @@ impl Library {
     }
 
     /// A method, such as `reqwest::Client::get`. Argument 0 is the value before the dot, so the
-    /// address is argument 1.
+    /// address is argument 1. That is also so if somebody writes `Client::get(&client, address)`.
     ///
     /// # Panics
     ///
@@ -118,7 +134,9 @@ impl Library {
         self
     }
 
-    /// Types that cannot hold anything that does harm, such as a number, a date or an ID.
+    /// Types that cannot hold anything that does harm, such as a number, a date or an ID. These can
+    /// also be types of your own project, such as `crate::Id`. One with a type in its brackets is
+    /// only harmless if that one is too.
     ///
     /// # Panics
     ///
@@ -137,22 +155,33 @@ impl Library {
     }
 
     /// What its calls do.
+    #[doc(hidden)]
     pub fn described(&self) -> &[Described] {
         &self.calls
     }
 
+    /// The types that cannot hold anything that does harm.
+    #[doc(hidden)]
+    pub fn harmless(&self) -> impl Iterator<Item = &'static str> {
+        let types = self.types.iter();
+        let types = types.filter(|(_, fact)| *fact == TypeFact::NoText);
+        types.map(|&(name, _)| name)
+    }
+
     /// Everything in it that can hide a bug if it is wrong, as text.
+    #[doc(hidden)]
     pub fn risky(&self) -> Vec<String> {
         let calls = self.calls.iter();
-        let calls = calls.map(|call| (call.name, call.effect.to_string()));
+        let calls = calls.map(|call| (call.name, call.effect.risky()));
         let calls = calls.filter(|(_, what)| !what.is_empty());
+        let calls = calls.map(|(name, what)| format!("{name} {}", what.join(" ")));
         let types = self.types.iter();
         let types = types.map(|(name, _)| format!("{name} harmless_types()"));
-        let calls = calls.map(|(name, what)| format!("{name} {what}"));
         calls.chain(types).collect()
     }
 
-    /// Only what cannot hide a bug.
+    /// Only what adds issues, and hides none.
+    #[doc(hidden)]
     pub fn strict(self) -> Self {
         let calls = self.calls.into_iter().map(|call| Described {
             effect: call.effect.strict(),
@@ -160,6 +189,7 @@ impl Library {
         });
         Library {
             calls: calls.collect(),
+            language: self.language,
             ..Library::rust(self.name)
         }
     }
@@ -272,16 +302,12 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::{CallFact, Inputs, Passes};
+    use crate::facts::{CallFact, InMap, Inputs, OfResult, Passes};
 
     fn bank() -> Libraries {
         let bank = Library::rust("bank")
-            .call("bank::connect", does(SEND_DATA, 0).and(does(RUN_SQL, 1)))
-            .calls(
-                &["bank::.."],
-                &["start"],
-                passes(Passes::Nothing).and(is(&[CallFact::StartsQuery])),
-            )
+            .call("bank::connect", does(SEND_REQUEST, 0).and(does(RUN_SQL, 1)))
+            .calls(&["bank::.."], &["start"], is(&[CallFact::StartsQuery]))
             .method(
                 "bank::Client::query",
                 does(RUN_SQL, 1).also_without_a_type(&["bank", "coins"]),
@@ -322,7 +348,7 @@ mod tests {
     fn a_full_name_has_its_own_effect() {
         let all = bank();
         let does = |name| -> Vec<_> { all.of_call(name).flat_map(|one| &one.does).collect() };
-        assert_eq!(does("bank::connect"), [&(SEND_DATA, 0), &(RUN_SQL, 1)]);
+        assert_eq!(does("bank::connect"), [&(SEND_REQUEST, 0), &(RUN_SQL, 1)]);
         assert_eq!(does("files::File::open"), [&(READ_FILE, 0)]);
         // That is only known by its last name.
         assert_eq!(all.of_call("bank::new_page").count(), 0);
@@ -435,14 +461,79 @@ mod tests {
             effect.passes,
             Some(Passes::Only(Inputs::one(0).and(Inputs::one(2))))
         );
-        assert_eq!(
-            effect.to_string(),
-            "passes_on(0) passes_on(2) safe_for(run-sql)"
-        );
-        assert_eq!(
-            passes_nothing_on().and(passes_on(1)).passes,
-            Some(Passes::Nothing)
-        );
+        let expected = ["passes_on(0)", "passes_on(2)", "safe_for(run-sql)"];
+        assert_eq!(effect.risky(), expected);
+        let twice = passes_nothing_on().and(passes_nothing_on());
+        assert_eq!(twice.passes, Some(Passes::Nothing));
+    }
+
+    #[test]
+    fn two_effects_lose_nothing() {
+        let more = also_after_a_dot(sends_to(1)).also_without_a_type(&["billing"]);
+        let both = does(RUN_SQL, 2).and(more);
+        assert_eq!(both.does, [(RUN_SQL, 2), (SEND_REQUEST, 1)]);
+        assert_eq!(both.without_a_type, ["billing"]);
+        assert!(both.after_a_dot);
+        let both = safe_for(RUN_SQL).and(adds(1).to(0)).and(empties(2));
+        let both = both.and(does_not(READ_FILE)).and(safe_in_url_query());
+        let expected = [
+            "safe_for(run-sql)",
+            "does_not(read-file)",
+            "empties(2)",
+            "adds(1).to(0)",
+            "safe_in_url_query()",
+        ];
+        assert_eq!(both.risky(), expected);
+    }
+
+    /// Who reads `a.and(b)` must not have to know which of them counts.
+    #[test]
+    fn two_effects_cannot_contradict_each_other() {
+        let text = |one: Effect, other: Effect| -> String {
+            let both = || one.clone().and(other.clone());
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(both));
+            *error.unwrap_err().downcast::<String>().unwrap()
+        };
+        for (one, other, expected) in [
+            (
+                passes_nothing_on(),
+                passes_on(1),
+                "passes_nothing_on() and passes_on(1)",
+            ),
+            (
+                passes_on(1).and(passes_on(2)),
+                passes_nothing_on(),
+                "passes_on(1) passes_on(2) and passes_nothing_on()",
+            ),
+            (
+                sends_to(1),
+                does_not(SEND_REQUEST),
+                "does(send-request, 1) and does_not(send-request)",
+            ),
+            (
+                does_not(RUN_SQL),
+                sends_to(1).and(does(RUN_SQL, 0)),
+                "does(run-sql, 0) and does_not(run-sql)",
+            ),
+            (
+                makes("bank::Page"),
+                makes("bank::Client"),
+                "makes(\"bank::Page\") and makes(\"bank::Client\")",
+            ),
+            (
+                in_map(InMap::Keys),
+                in_map(InMap::Pair),
+                "in_map(Keys) and in_map(Pair)",
+            ),
+            (
+                of_result(OfResult::Data),
+                of_result(OfResult::Error),
+                "of_result(Data) and of_result(Error)",
+            ),
+        ] {
+            let expected = format!("{expected} contradict each other. Only write what is so");
+            assert_eq!(text(one, other), expected);
+        }
     }
 
     fn billing() -> Library {
@@ -451,7 +542,7 @@ mod tests {
             .call("billing::quote", passes_on(0).and(safe_for(RUN_SQL)))
             .call(
                 "billing::link",
-                safe_in_url_query().and(does_not(SEND_DATA)),
+                safe_in_url_query().and(does_not(SEND_REQUEST)),
             )
             .method("billing::List::put", adds(1).to(0).and(does(RUN_SQL, 2)))
             .method("billing::List::reset", empties(0))
@@ -462,7 +553,7 @@ mod tests {
     fn everything_that_can_hide_a_bug_is_listed() {
         let expected = [
             "billing::quote passes_on(0) safe_for(run-sql)",
-            "billing::link does_not(send-data) safe_in_url_query()",
+            "billing::link does_not(send-request) safe_in_url_query()",
             "billing::List::put adds(1).to(0)",
             "billing::List::reset empties(0)",
             "billing::Id harmless_types()",
@@ -472,7 +563,33 @@ mod tests {
         assert_eq!(strict.risky(), [""; 0]);
         let does = strict.described().iter().flat_map(|call| &call.effect.does);
         let does: Vec<_> = does.copied().collect();
-        assert_eq!(does, [(SEND_DATA, 1), (RUN_SQL, 2)]);
+        assert_eq!(does, [(SEND_REQUEST, 1), (RUN_SQL, 2)]);
+    }
+
+    /// So nothing that `--strict` leaves out is missing in the manifest.
+    #[test]
+    fn what_is_not_listed_stays_with_strict() {
+        for (effect, is_risky) in [
+            (does(RUN_SQL, 1), false),
+            (also_after_a_dot(sends_to(0)), false),
+            (sends_to(1).also_without_a_type(&["billing"]), false),
+            (passes_on(0), true),
+            (passes(Passes::All), true),
+            (passes_nothing_on(), true),
+            (safe_for(RUN_SQL), true),
+            (safe_in_url_query(), true),
+            (does_not(RUN_SQL), true),
+            (empties(0), true),
+            (adds(1).to(0), true),
+            (makes("bank::Page"), true),
+            (in_map(InMap::Keys), true),
+            (of_result(OfResult::Data), true),
+            (is(&[CallFact::Asks]), true),
+        ] {
+            let text = effect.risky();
+            assert_eq!(!text.is_empty(), is_risky, "{effect:?}");
+            assert_eq!(effect.clone().strict() != effect, is_risky, "{effect:?}");
+        }
     }
 
     #[test]
@@ -482,8 +599,32 @@ mod tests {
         // Who asks for what we know does not get what the user says by accident.
         assert_eq!(all.of_call("billing::quote").count(), 0);
         assert_eq!(all.entries_with("fetch").count(), 0);
-        assert!(all.type_is("billing::Id", TypeFact::NoText));
-        assert!(!all.type_is("Id", TypeFact::NoText));
+        assert!(!all.type_is("billing::Id", TypeFact::NoText));
+        assert!(all.is_harmless_for_you("billing::Id"));
+        assert!(!all.is_harmless_for_you("Id"));
+    }
+
+    /// The engine does not ask for these, so an entry with one would do nothing.
+    #[test]
+    fn our_files_only_say_what_the_engine_reads() {
+        for (effect, name) in [
+            (safe_for(RUN_SQL), "safe_for"),
+            (does(RUN_SQL, 0).and(does_not(READ_FILE)), "does_not"),
+            (empties(0), "empties"),
+            (adds(1).to(0), "adds"),
+            (passes_nothing_on(), "passes"),
+        ] {
+            let file = Library::rust("bank").call("bank::f", effect);
+            let all = std::panic::catch_unwind(|| Libraries::new([file]));
+            let text = *all.unwrap_err().downcast::<String>().unwrap();
+            let expected = format!(
+                "zeroday does not read {name} in its own library files yet, so bank::f would do \
+                 nothing"
+            );
+            assert_eq!(text, expected);
+        }
+        let method = Library::rust("bank").method("bank::Client::f", passes_on(0));
+        assert_eq!(Libraries::new([method]).entries().len(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! `openssh`, `russh` and `ssh2`.
 
-use zeroday_ast::{Facts, Library, RUN_PROGRAM, SEND_DATA, also_after_a_dot, does, makes};
+use zeroday_ast::{Facts, Library, RUN_PROGRAM, SEND_REQUEST, also_after_a_dot, does, makes};
 
 pub fn library() -> Library {
     Library::rust("ssh")
@@ -42,14 +42,14 @@ pub fn library() -> Library {
         .calls(
             &["openssh::Session"],
             &["connect", "connect_mux"],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         .methods(
             &["openssh::SessionBuilder"],
             &["connect", "connect_mux"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
-        .calls(&["russh::client"], &["connect"], does(SEND_DATA, 1))
+        .calls(&["russh::client"], &["connect"], does(SEND_REQUEST, 1))
         .named(&["channel_open_session"], makes("russh::Channel"))
         .named(&["channel_session"], makes("ssh2::Channel"))
 }

@@ -343,31 +343,6 @@ fn short_names(project: &Project, taint: &Taint) -> Vec<(&'static str, String)> 
         .collect()
 }
 
-/// The calls that a library file of the user describes and that nothing in the project can be, with
-/// the name of the file.
-pub fn unused_calls(project: &Project) -> Vec<(&'static str, &'static str)> {
-    let described = project.libraries().yours().iter();
-    let described =
-        described.flat_map(|file| file.described().iter().map(move |call| (file, call)));
-    let files: Vec<_> = project.files().collect();
-    let is_used = |name: &'static str| {
-        let function = picked::possible(project, name);
-        if let Some(picked) = function.picked() {
-            return !picked.is_empty();
-        }
-        let last = name.rsplit("::").next().unwrap_or(name);
-        files.par_iter().any(|&(id, file)| {
-            file.tree.nodes().any(|node| match file.tree.kind(node) {
-                // Nobody may know the type of `client`, so that can be it.
-                Kind::MethodCall { method, .. } if file.tree.text(*method) == last => true,
-                _ => may_be(project, Place { file: id, node }, &function),
-            })
-        })
-    };
-    let unused = described.filter(|(_, call)| !is_used(call.name));
-    unused.map(|(file, call)| (file.name, call.name)).collect()
-}
-
 /// Whether a library file describes a call that does this.
 fn is_known(project: &Project, concept: Concept) -> bool {
     let libraries = project.libraries();

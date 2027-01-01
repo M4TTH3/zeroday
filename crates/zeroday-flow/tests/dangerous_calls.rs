@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use zeroday_ast::{Concept, Project, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA, WRITE_FILE};
+use zeroday_ast::{Concept, Project, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE};
 use zeroday_flow::{Options, Taint, call, find_routes, web_request_params};
 
 /// Calls each of them, with untrusted data in the argument that matters.
@@ -13,7 +13,7 @@ fn every_dangerous_call_is_found() {
         (READ_FILE, "std::fs::File::open"),
         (WRITE_FILE, "std::fs::File::create"),
         (RUN_PROGRAM, "std::process::Command::new"),
-        (SEND_DATA, "reqwest::Client::get"),
+        (SEND_REQUEST, "reqwest::Client::get"),
     ];
     let mut files: HashMap<Concept, (String, Vec<usize>)> = HashMap::new();
     let known = zeroday_libraries::known();

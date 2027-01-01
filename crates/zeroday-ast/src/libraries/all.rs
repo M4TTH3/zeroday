@@ -1,14 +1,25 @@
 //! All library files of a scan, put together so that a question about a name is fast. The engine
 //! asks thousands of them for each file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::{Effect, Entry, Library, RUN_SQL};
+use super::{Effect, Entry, Language, Library, RUN_SQL};
 use crate::facts::{CallFact, PackageFact, TypeFact};
 
-/// All library files of a scan.
+/// All library files of a scan. A name such as `get` means something else in each language, so each
+/// one has an index of its own.
 #[derive(Debug, Default)]
 pub struct Libraries {
+    rust: Index,
+    /// See [`Libraries::with_yours`].
+    yours: Vec<Library>,
+    /// See [`Library::harmless_types`].
+    your_harmless_types: HashSet<&'static str>,
+}
+
+/// What our own library files say about one language.
+#[derive(Debug, Default)]
+struct Index {
     entries: Vec<Entry>,
     /// The entries with each last name.
     by_name: HashMap<&'static str, Vec<usize>>,
@@ -25,8 +36,6 @@ pub struct Libraries {
     /// Those with a `*` at the end, without it.
     package_starts: Vec<(&'static str, PackageFact)>,
     databases: Vec<&'static str>,
-    /// See [`Libraries::with_yours`].
-    yours: Vec<Library>,
     /// For every name that nobody knows.
     unknown: Effect,
 }
@@ -128,10 +137,9 @@ fn module_of(name: &str) -> Option<&str> {
     name.get(..package.len() + 2 + module.len())
 }
 
-impl Libraries {
-    /// Puts library files together.
-    pub fn new(files: impl IntoIterator<Item = Library>) -> Self {
-        let mut all = Libraries::default();
+impl Index {
+    fn of(files: Vec<Library>) -> Self {
+        let mut all = Index::default();
         for file in files {
             all.entries.extend(file.entries);
             for call in file.calls {
@@ -162,53 +170,26 @@ impl Libraries {
         // be there first.
         let (always, with): (Vec<_>, Vec<_>) = entries.iter().partition(|one| one.inputs.is_none());
         for entry in always.into_iter().chain(with) {
+            let owner = entry.owner.unwrap_or("..");
+            if let Some(what) = entry.effect.unread_in_ours(entry.is_method) {
+                panic!(
+                    "zeroday does not read {what} in its own library files yet, so {owner}::{} \
+                     would do nothing",
+                    entry.name
+                );
+            }
             all.effect_for(entry).join(&entry.effect);
         }
         for (number, entry) in entries.iter().enumerate() {
             all.by_name.entry(entry.name).or_default().push(number);
             if entry.effect.does.iter().any(|(does, _)| *does == RUN_SQL) {
-                all.databases.extend(entry.effect.without_a_type);
+                all.databases.extend(&entry.effect.without_a_type);
             }
         }
         all.entries = entries;
         all.databases.sort_unstable();
         all.databases.dedup();
         all
-    }
-
-    /// Adds the files of a user. They are a layer of their own, which counts before all that we know.
-    ///
-    /// Fails if two of them describe the same call, because nobody knows which one counts.
-    pub fn with_yours(mut self, files: Vec<Library>) -> Result<Self, String> {
-        let mut known = HashMap::new();
-        for file in &files {
-            for call in &file.calls {
-                let Some(other) = known.insert(call.name, file.name) else {
-                    continue;
-                };
-                let name = call.name;
-                let what = match other == file.name {
-                    true => format!("the library file {other} describes {name} twice"),
-                    false => format!(
-                        "the library files {other} and {} both describe {name}",
-                        file.name
-                    ),
-                };
-                return Err(format!(
-                    "{what}. Write all of it in one place, and connect the parts with `and`"
-                ));
-            }
-            for &(name, fact) in &file.types {
-                self.types.add(name, fact);
-            }
-        }
-        self.yours = files;
-        Ok(self)
-    }
-
-    /// The files of the user.
-    pub fn yours(&self) -> &[Library] {
-        &self.yours
     }
 
     /// The place for what an entry says.
@@ -239,34 +220,92 @@ impl Libraries {
             },
         }
     }
+}
+
+impl Libraries {
+    /// Puts library files of our own together.
+    ///
+    /// # Panics
+    ///
+    /// If one says something that the engine only reads in the files of a user.
+    pub fn new(files: impl IntoIterator<Item = Library>) -> Self {
+        let mut rust = Vec::new();
+        for file in files {
+            match file.language {
+                Language::Rust => rust.push(file),
+            }
+        }
+        Libraries {
+            rust: Index::of(rust),
+            ..Libraries::default()
+        }
+    }
 
     /// Nothing but Rust itself.
     pub fn none() -> Self {
         Self::default()
     }
 
+    /// Adds the files of a user. They are a layer of their own, which counts before all that we know.
+    ///
+    /// Fails if two of them describe the same call, because nobody knows which one counts.
+    pub fn with_yours(mut self, files: Vec<Library>) -> Result<Self, String> {
+        let mut known = HashMap::new();
+        for file in &files {
+            for call in &file.calls {
+                let Some(other) = known.insert(call.name, file.name) else {
+                    continue;
+                };
+                let name = call.name;
+                let what = match other == file.name {
+                    true => format!("the library file {other} describes {name} twice"),
+                    false => format!(
+                        "the library files {other} and {} both describe {name}",
+                        file.name
+                    ),
+                };
+                return Err(format!(
+                    "{what}. Write all of it in one place, and connect the parts with `and`"
+                ));
+            }
+        }
+        let harmless = files.iter().flat_map(Library::harmless);
+        self.your_harmless_types = harmless.collect();
+        self.yours = files;
+        Ok(self)
+    }
+
+    /// The files of the user.
+    pub fn yours(&self) -> &[Library] {
+        &self.yours
+    }
+
+    /// Whether the user says that a type of a library is harmless, by its full name.
+    pub fn is_harmless_for_you(&self, name: &str) -> bool {
+        self.your_harmless_types.contains(name)
+    }
+
     /// Every call that somebody described.
     pub fn entries(&self) -> &[Entry] {
-        &self.entries
+        &self.rust.entries
     }
 
     /// Those with this last name.
     pub fn entries_with(&self, name: &str) -> impl Iterator<Item = &Entry> {
-        let numbers = self.by_name.get(name).into_iter().flatten();
-        numbers.map(|&number| &self.entries[number])
+        let numbers = self.rust.by_name.get(name).into_iter().flatten();
+        numbers.map(|&number| &self.rust.entries[number])
     }
 
     /// What a call does by its last name, whatever type or module has it.
     pub fn named(&self, name: &str) -> &Effect {
-        self.named
-            .get(name)
-            .map_or(&self.unknown, |named| &named.always)
+        let known = self.rust.named.get(name);
+        known.map_or(&self.rust.unknown, |named| &named.always)
     }
 
     /// The same for a call with so many arguments. The value before the dot is one of them.
     pub fn named_with(&self, name: &str, inputs: usize) -> &Effect {
-        let Some(named) = self.named.get(name) else {
-            return &self.unknown;
+        let Some(named) = self.rust.named.get(name) else {
+            return &self.rust.unknown;
         };
         let with = named.with.iter().find(|(other, _)| *other == inputs);
         with.map_or(&named.always, |(_, effect)| effect)
@@ -285,9 +324,9 @@ impl Libraries {
             .iter()
             .find_map(|one| owner.strip_prefix(one));
         let of_std = rest.map(|rest| format!("std::{rest}"));
-        let exact = self.calls.get(of_std.as_deref().unwrap_or(owner));
+        let exact = self.rust.calls.get(of_std.as_deref().unwrap_or(owner));
         let exact = exact.and_then(|owner| owner.get(name));
-        let others = self.calls_in.get(name).into_iter().flatten();
+        let others = self.rust.calls_in.get(name).into_iter().flatten();
         let others = others.filter(move |(pattern, _)| pattern.fits(owner));
         exact.into_iter().chain(others.map(|(_, effect)| effect))
     }
@@ -299,12 +338,12 @@ impl Libraries {
 
     /// Whether this is so for a type or module, by its full name or only the last part of it.
     pub fn type_is(&self, name: &str, fact: TypeFact) -> bool {
-        self.types.is(name, fact)
+        self.rust.types.is(name, fact)
     }
 
     /// The full names of the types for which this is so.
     pub fn types_that(&self, fact: TypeFact) -> impl Iterator<Item = &'static str> {
-        let all = self.types.by_full.iter();
+        let all = self.rust.types.by_full.iter();
         let all = all.filter(move |(_, facts)| facts.contains(&fact));
         all.map(|(&name, _)| name)
     }
@@ -312,17 +351,17 @@ impl Libraries {
     /// The types that a field or method opens, such as `load` for an `ArcSwap`, by their last
     /// names. `None` if there are none.
     pub fn opened_by(&self, way: &str) -> Option<&[&'static str]> {
-        self.insides.get(way).map(Vec::as_slice)
+        self.rust.insides.get(way).map(Vec::as_slice)
     }
 
     /// Whether this is so for the package that something is from, by its full name.
     pub fn package_is(&self, name: &str, about: PackageFact) -> bool {
         let has = |name: &str| {
-            let all = self.packages.get(name);
+            let all = self.rust.packages.get(name);
             all.is_some_and(|all| all.contains(&about))
         };
         let package = name.split("::").next().unwrap_or(name);
-        let mut starts = self.package_starts.iter();
+        let mut starts = self.rust.package_starts.iter();
         has(package)
             || module_of(name).is_some_and(has)
             || starts.any(|&(start, other)| other == about && package.starts_with(start))
@@ -331,6 +370,6 @@ impl Libraries {
     /// What the names of packages for databases have in them, see
     /// [`Effect::also_without_a_type`].
     pub fn databases(&self) -> &[&'static str] {
-        &self.databases
+        &self.rust.databases
     }
 }

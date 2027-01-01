@@ -970,9 +970,6 @@ impl<'a> Follower<'a> {
         }
         let mut came = CallOutput::new(self.fields());
         self.come_out(&mut came, &given, site);
-        for &(from, to) in &site.adds {
-            came.add_to(&given, from, to);
-        }
         self.hand_on(fact, id, node, call, &given);
         if self.sites.matcher.taint.through_fields {
             self.give_away(id, node, call, &given, site);
@@ -1151,6 +1148,20 @@ impl<'a> Follower<'a> {
                     came.add(given, &all, Some(guess));
                 }
             }
+        }
+        if let Some(gives) = &site.only_gives {
+            came.result.clear();
+            let holders = came.holders(given, &gives.from);
+            came.add_result(&holders, Some(given.stop));
+            if gives.is_safe {
+                came.sources.clear();
+            }
+        }
+        if site.only_adds {
+            came.changes.clear();
+        }
+        for &(from, to) in &site.adds {
+            came.add_to(given, from, to);
         }
     }
 
@@ -1662,10 +1673,19 @@ impl<'a> Follower<'a> {
             self.given_to_passed(fact, id, call, passed.number, given, keeps_fields);
         let part_of_state = vague(&others);
         let here = Stop::at(self.place(passed.node));
+        let in_result = || match passed.place {
+            Some(place) => {
+                let marks = all.iter();
+                marks.map(|(m, &trace)| (m.inside(place), trace)).collect()
+            }
+            // `pairs.map(run)` has each pair in the result, and not its parts.
+            None => vague(&all),
+        };
         if passed.is_sink {
             let inside = Trail::new(vec![(here, None)]);
             self.reach(id, &all, here.place, Some(&inside));
         }
+        let before = (came.result.len(), came.sources.len());
         for output in &passed.outputs {
             match output {
                 Output::Source => {
@@ -1692,16 +1712,17 @@ impl<'a> Follower<'a> {
                 Output::Guess | Output::Library(_) | Output::InMap(_) | Output::Only(_) => {
                     let guess = (*output == Output::Guess).then_some(passed.node);
                     let stop = guess.map(|_| Stop { guess, ..here });
-                    let marks = match passed.place {
-                        Some(place) => {
-                            let marks = all.iter();
-                            marks.map(|(m, &trace)| (m.inside(place), trace)).collect()
-                        }
-                        // `pairs.map(run)` has each pair in the result, and not its parts.
-                        None => vague(&all),
-                    };
-                    came.result.push((marks, stop, None));
+                    came.result.push((in_result(), stop, None));
                 }
+            }
+        }
+        if let Some(gives) = &passed.only_gives {
+            came.result.truncate(before.0);
+            if !gives.from.is_empty() {
+                came.result.push((in_result(), None, None));
+            }
+            if gives.is_safe {
+                came.sources.truncate(before.1);
             }
         }
     }

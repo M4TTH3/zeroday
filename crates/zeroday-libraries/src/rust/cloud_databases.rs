@@ -1,6 +1,6 @@
 //! `gcp_bigquery_client`, `snowflake_api` and `worker`.
 
-use zeroday_ast::{Facts, Library, RUN_SQL, SEND_DATA, also_after_a_dot, does, makes};
+use zeroday_ast::{Facts, Library, RUN_SQL, SEND_REQUEST, also_after_a_dot, does, makes};
 
 pub fn library() -> Library {
     Library::rust("cloud_databases")
@@ -22,13 +22,13 @@ pub fn library() -> Library {
         .calls(
             &["worker::Request"],
             &["new", "new_with_init"],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         .calls(
             &["worker::Fetch"],
             &["Url"],
-            also_after_a_dot(does(SEND_DATA, 0)),
+            also_after_a_dot(does(SEND_REQUEST, 0)),
         )
-        .methods(&["worker::Fetcher"], &["fetch"], does(SEND_DATA, 1))
+        .methods(&["worker::Fetcher"], &["fetch"], does(SEND_REQUEST, 1))
         .named(&["d1"], makes("worker::D1Database"))
 }

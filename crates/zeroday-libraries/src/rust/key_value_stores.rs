@@ -1,7 +1,7 @@
 //! `heed`, `redb`, `redis`, `rocksdb` and `sled`.
 
 use zeroday_ast::{
-    Facts, Library, PackageFact, READ_FILE, SEND_DATA, WRITE_FILE, also_after_a_dot, does,
+    Facts, Library, PackageFact, READ_FILE, SEND_REQUEST, WRITE_FILE, also_after_a_dot, does,
 };
 
 pub fn library() -> Library {
@@ -43,7 +43,7 @@ pub fn library() -> Library {
         .calls(
             &["redis::Client"],
             &["open"],
-            also_after_a_dot(does(SEND_DATA, 0)),
+            also_after_a_dot(does(SEND_REQUEST, 0)),
         )
         .packages(&["redis*"], PackageFact::OtherClient)
 }

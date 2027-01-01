@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use rayon::prelude::*;
 use zeroday_ast::{
-    CallFact, Concept, Effect, Entry, File, FileId, Guess, InMap, Kind, LIST, NodeId, OfResult,
-    Passes, Place, Project, READ_FILE, SEND_DATA, Type, TypeFact, WRITE_FILE, fits_end, macro_name,
+    CallFact, Concept, Entry, File, FileId, Guess, InMap, Kind, LIST, NodeId, OfResult, Passes,
+    Place, Project, READ_FILE, SEND_REQUEST, Span, Type, TypeFact, WRITE_FILE, fits_end, is_common,
+    macro_name,
 };
 
 use crate::clients::Clients;
@@ -27,7 +28,7 @@ use crate::route::Trail;
 use crate::shared::SharedTypes;
 use crate::taint::{Argument, Called, Clean, Function, NameFit, Origin, Speed, Taint, Which};
 use crate::visitors::{self, Visitors};
-use crate::yours::{self, Yours};
+use crate::yours::{self, Gives, Said, Yours};
 
 /// Finds what a rule named.
 pub struct Matcher<'a> {
@@ -36,6 +37,8 @@ pub struct Matcher<'a> {
     sinks: HashMap<Cow<'a, str>, Vec<Danger>>,
     /// The dangerous code that the rule found by itself.
     picked_sinks: Vec<Argument>,
+    /// The macros that a library file of the user calls dangerous.
+    your_macros: Vec<Argument>,
     /// What the library files of the user say.
     yours: Yours,
     /// The code whose value a rule asks for. Its value needs a step of its own, and two if
@@ -48,6 +51,9 @@ pub struct Matcher<'a> {
     pub errors: Option<HashSet<Place>>,
     /// Whether a sink is about where a request goes.
     is_about_urls: bool,
+    /// The same, if not only a library file of the user says so. Only then, all that we know to
+    /// escape a text counts. An entry of a user that says what a call does only adds issues.
+    surely_about_urls: bool,
     /// Whether every sink is a path.
     is_about_paths: bool,
     /// Whether visitors can send files. See [`library::gets_uploads`].
@@ -97,12 +103,45 @@ struct Danger {
     /// The packages in the project that use the type, if its methods are also
     /// dangerous on a value of an unknown type.
     used_by: Vec<&'static str>,
+    /// Whether only a library file of the user says so.
+    is_yours: bool,
+}
+
+/// A dangerous argument of a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Found {
+    which: Which,
+    /// Whether only a library file of the user says so.
+    is_yours: bool,
 }
 
 impl Danger {
-    /// Whether only our own library files say that it does one of these.
-    fn is_one_of(&self, concepts: &[Concept]) -> bool {
-        self.owner.is_some() && self.concept.is_some_and(|does| concepts.contains(&does))
+    /// Whether only our own library files say so, and the user says that it is wrong.
+    fn is_excluded(&self, said: Option<&Said>) -> bool {
+        let without = said.map_or(&[][..], |said| &said.does_not);
+        self.owner.is_some() && self.concept.is_some_and(|does| without.contains(&does))
+    }
+
+    /// Whether one of these names is for a method of its package, if a user wrote it.
+    fn is_in_its_package(&self, last: &str, names: &[String]) -> bool {
+        self.is_yours
+            && names.iter().any(|name| {
+                let owner = name.rsplit_once("::").filter(|(_, method)| *method == last);
+                let owner = owner.map_or("", |(owner, _)| owner);
+                let last = owner.rsplit("::").next().unwrap_or(owner);
+                last.starts_with(char::is_uppercase)
+                    && self
+                        .used_by
+                        .iter()
+                        .any(|package| is_of_package(owner, package))
+            })
+    }
+
+    fn found(&self) -> Found {
+        Found {
+            which: self.argument.which,
+            is_yours: self.is_yours,
+        }
     }
 }
 
@@ -112,12 +151,16 @@ struct Sinks<'a> {
     by_name: HashMap<Cow<'a, str>, Vec<Danger>>,
     /// The code that the rule found by itself.
     picked: Vec<Argument>,
+    /// The macros in the library files of the user.
+    your_macros: Vec<Argument>,
     /// What they do.
     kinds: HashSet<Concept>,
+    /// The same without what only a library file of the user says.
+    known_to_us: HashSet<Concept>,
     /// Whether every one is a path that we know.
     is_about_paths: bool,
-    /// Whether we know what each of them does.
-    is_all_known: bool,
+    /// What exactly these arguments of these calls do. `None` if nobody knows that for one of them.
+    about: Option<HashSet<Concept>>,
 }
 
 impl<'a> Sinks<'a> {
@@ -125,16 +168,18 @@ impl<'a> Sinks<'a> {
         let mut by_name: HashMap<Cow<'a, str>, Vec<Danger>> = HashMap::new();
         let mut kinds: HashSet<Concept> = taint.concepts.iter().copied().collect();
         let is_path = |concept: Concept| matches!(concept, READ_FILE | WRITE_FILE);
+        let mut known_to_us = kinds.clone();
         let mut is_about_paths = kinds.iter().all(|&kind| is_path(kind));
-        let mut is_all_known = true;
+        let mut about = Some(kinds.clone());
         let mut picked = Vec::new();
+        let mut your_macros = Vec::new();
         for sink in &taint.sinks {
             let (name, is_method) = match sink.function.called {
                 Called::Name(name) => (name, false),
                 Called::Method(name) => (name, true),
                 _ => {
                     picked.push(sink.clone());
-                    (is_about_paths, is_all_known) = (false, false);
+                    (is_about_paths, about) = (false, None);
                     continue;
                 }
             };
@@ -152,22 +197,24 @@ impl<'a> Sinks<'a> {
                     argument: sink.clone(),
                     after_a_dot: true,
                     used_by: Vec::new(),
+                    is_yours: false,
                 });
             }
-            let mut does: Vec<Concept> = Vec::new();
-            if !is_method {
-                let known = project.libraries().entries_with(last).filter(|known| {
+            let does = match is_method {
+                true => yours::Known::default(),
+                false => yours::known(project, name, sink.which, |known| {
                     let is_it = |owner| fits_end(&format!("{owner}::{last}"), name);
                     known.owner.is_some_and(is_it)
-                });
-                let known = known.map(|known| &known.effect);
-                let known = known.chain(yours::named(project, name));
-                let known = known.flat_map(|effect| &effect.does);
-                does.extend(known.map(|&(concept, _)| concept));
-            }
-            is_about_paths &= does.iter().any(|&one| is_path(one));
-            is_all_known &= !does.is_empty();
-            kinds.extend(does);
+                }),
+            };
+            // That hides something, so what a user says is not enough.
+            is_about_paths &= does.by_ours.iter().any(|&one| is_path(one));
+            about = about.filter(|_| !does.surely.is_empty());
+            about
+                .iter_mut()
+                .for_each(|about| about.extend(&does.surely));
+            known_to_us.extend(&does.by_ours);
+            kinds.extend(does.by_ours.into_iter().chain(does.by_yours));
         }
         // The rule names a concept, but only means those like a function.
         let wanted = match taint.no_library_sinks {
@@ -175,9 +222,14 @@ impl<'a> Sinks<'a> {
             false => kinds.clone(),
         };
         add_dangers(project, &wanted, &mut by_name);
-        for (concept, argument, used_by) in yours::sinks(project, &wanted) {
+        for sink in yours::sinks(project, &wanted) {
+            let yours::YourSink {
+                concept,
+                argument,
+                package,
+            } = sink;
             if argument.function.picked().is_some() {
-                picked.push(argument);
+                your_macros.push(argument);
                 continue;
             }
             for last in yours::last_names(project, &argument.function.label()) {
@@ -186,16 +238,19 @@ impl<'a> Sinks<'a> {
                     concept: Some(concept),
                     argument: argument.clone(),
                     after_a_dot: true,
-                    used_by: used_by.to_vec(),
+                    used_by: package.into_iter().collect(),
+                    is_yours: true,
                 });
             }
         }
         Sinks {
             by_name,
             picked,
+            your_macros,
             kinds,
+            known_to_us,
             is_about_paths,
-            is_all_known,
+            about,
         }
     }
 }
@@ -205,22 +260,26 @@ impl<'a> Matcher<'a> {
         let Sinks {
             by_name: sinks,
             picked: picked_sinks,
+            your_macros,
             kinds,
+            known_to_us,
             is_about_paths,
-            is_all_known,
+            about,
         } = Sinks::of(project, taint);
         let mut matcher = Matcher {
             taint,
             sinks,
             picked_sinks,
-            yours: Yours::of(project, is_all_known.then(|| kinds.clone())),
+            your_macros,
+            yours: Yours::of(project, about),
             picked: picked_values(project, taint),
             compared: compared(project, taint),
             errors: taint.through_errors.then(|| {
                 let picked = taint.sinks.iter().filter_map(|sink| sink.function.picked());
                 picked.flat_map(|picked| &picked.errors).copied().collect()
             }),
-            is_about_urls: kinds.contains(&SEND_DATA),
+            is_about_urls: kinds.contains(&SEND_REQUEST),
+            surely_about_urls: known_to_us.contains(&SEND_REQUEST),
             is_about_paths,
             has_uploads: gets_uploads(project),
             numbers_are_clean: taint.cleaners.iter().any(|c| c.0 == Clean::Numbers),
@@ -284,8 +343,12 @@ impl<'a> Matcher<'a> {
                                 .push(name);
                         }
                         Kind::Call { args, .. } | Kind::MethodCall { args, .. } => {
-                            let dangers = self.dangers_by_name(project, at, &[]).into_iter();
-                            let picked = self.picked_dangers(at).map(|sink| sink.which);
+                            // Nobody followed the values here yet, so a method is only known by
+                            // its type.
+                            let said = self.yours.by_name(project, at);
+                            let dangers = self.dangers_by_name(project, at, said.as_ref());
+                            let dangers = dangers.into_iter().map(|found| found.which);
+                            let picked = self.picked_dangers(at).map(|(_, found)| found.which);
                             let dangers = dangers.chain(picked);
                             let dangers = dangers.chain(self.guessed_dangers(project, at));
                             let mut dangers = dangers.map(|danger| match danger {
@@ -339,9 +402,9 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// The dangerous arguments of a function or a call, by its full name. Our own library files do not
-    /// count for what is in `without`.
-    fn dangers_by_name(&self, project: &Project, call: Place, without: &[Concept]) -> Vec<Which> {
+    /// The dangerous arguments of a function or a call, by its full name. `said` is what the library
+    /// files of the user say about it.
+    fn dangers_by_name(&self, project: &Project, call: Place, said: Option<&Said>) -> Vec<Found> {
         let file = project.file(call.file);
         // It can have another name here, as in `use sqlx::query as run`.
         let names = file.names.globals(file.tree.name_node(call.node));
@@ -354,7 +417,7 @@ impl<'a> Matcher<'a> {
         let mut found = Vec::new();
         for last in lasts.collect::<BTreeSet<_>>() {
             let dangers = self.sinks.get(last).into_iter().flatten();
-            for danger in dangers.filter(|danger| !danger.is_one_of(without)) {
+            for danger in dangers.filter(|danger| !danger.is_excluded(said)) {
                 let is_it = match danger.owner {
                     Some(owner) => {
                         let full = format!("{owner}::{last}");
@@ -367,16 +430,26 @@ impl<'a> Matcher<'a> {
                             .iter()
                             .any(|name| fits_end(name, &full) && !is_own(name) || is_part(name))
                     }
+                    // `billing::Client::fetch` can be the `fetch` of a trait.
+                    None if danger.is_in_its_package(last, names) => true,
+                    // If another entry has exactly this name, an `acme::billing::pay` is no
+                    // `billing::pay`.
+                    None if danger.is_yours && said.is_some() => {
+                        yours::has_this_name(project, call, &danger.argument.function)
+                    }
                     None => may_be(project, call, &danger.argument.function),
                 };
                 if is_it {
-                    found.push(danger.argument.which);
+                    found.push(danger.found());
                     // `Connection::execute(db, text)` has the connection first.
                     if danger.owner.is_some()
                         && danger.after_a_dot
                         && danger.argument.which == Which::Number(0)
                     {
-                        found.push(Which::Number(1));
+                        found.push(Found {
+                            which: Which::Number(1),
+                            ..danger.found()
+                        });
                     }
                 }
             }
@@ -534,6 +607,24 @@ impl<'a> Matcher<'a> {
             })
     }
 
+    /// What `T::fetch(..)` can be in the library files of the user, and that `T`.
+    fn dangers_of_parameters<'m>(
+        &'m self,
+        project: &'m Project,
+        call: Place,
+    ) -> impl Iterator<Item = (&'m str, &'m Danger)> {
+        let file = project.file(call.file);
+        let names = file.names.globals(file.tree.name_node(call.node)).iter();
+        let found = names.filter_map(|name| {
+            let (parameter, method) = name.strip_prefix('<')?.split_once(">::")?;
+            Some((parameter, self.sinks.get(method)?))
+        });
+        found.flat_map(|(parameter, dangers)| {
+            let dangers = dangers.iter().filter(|danger| danger.is_yours);
+            dangers.map(move |danger| (parameter, danger))
+        })
+    }
+
     /// Whether this can be a sink, or a function that is one. Does not check what a method
     /// is called on.
     pub fn may_be_sink(&self, project: &Project, code: Place) -> bool {
@@ -549,7 +640,9 @@ impl<'a> Matcher<'a> {
                 name.is_some_and(|name| self.dangerous_macros.contains(tree.text(name)))
             }
             Kind::Call { .. } | Kind::Path { .. } => {
-                !self.sinks.is_empty() && !self.dangers_by_name(project, code, &[]).is_empty()
+                !self.sinks.is_empty()
+                    && (!self.dangers_by_name(project, code, None).is_empty()
+                        || self.dangers_of_parameters(project, code).next().is_some())
             }
             _ => false,
         };
@@ -570,9 +663,17 @@ impl<'a> Matcher<'a> {
 
     /// The sinks for a call that the rule found by itself. Does not check where the value
     /// comes from that a method is called on.
-    fn picked_dangers(&self, code: Place) -> impl Iterator<Item = &Argument> {
-        let sinks = self.picked_sinks.iter();
-        sinks.filter(move |sink| sink.function.picked().is_some_and(|p| p.has(code)))
+    fn picked_dangers(&self, code: Place) -> impl Iterator<Item = (&Argument, Found)> {
+        let ours = self.picked_sinks.iter().map(|sink| (sink, false));
+        let sinks = ours.chain(self.your_macros.iter().map(|sink| (sink, true)));
+        let sinks = sinks.filter(move |(sink, _)| {
+            let picked = sink.function.picked();
+            picked.is_some_and(|picked| picked.has(code))
+        });
+        sinks.map(|(sink, is_yours)| {
+            let which = sink.which;
+            (sink, Found { which, is_yours })
+        })
     }
 
     fn source_functions(&self) -> impl Iterator<Item = &Function> {
@@ -609,6 +710,12 @@ fn lookalikes(project: &Project) -> HashSet<&str> {
         })
     });
     found.collect()
+}
+
+/// Whether a full name is for something in a package. After `use billing::*;`, a `Client` can be.
+pub fn is_of_package(name: &str, package: &str) -> bool {
+    name.strip_prefix(package)
+        .is_some_and(|rest| rest.starts_with("::"))
 }
 
 /// Whether some file has this word in it.
@@ -672,6 +779,7 @@ fn add_dangers<'a>(
                 },
                 after_a_dot: *is_method || effect.after_a_dot,
                 used_by: used_by.clone(),
+                is_yours: false,
             });
         }
     }
@@ -806,6 +914,8 @@ pub struct PassedFunction {
     pub number: usize,
     pub is_sink: bool,
     pub outputs: Vec<Output>,
+    /// See [`Site::only_gives`].
+    pub only_gives: Option<Gives>,
     /// The only inputs that get the other arguments, by number, as `State(app)` in
     /// `from_fn_with_state(app, guard)`. Each says whether it gets all of `app`, and not only a
     /// part of it. `None` if any input can get them.
@@ -853,6 +963,9 @@ impl Checked {
 #[derive(Clone, Debug, Default)]
 pub struct Site {
     pub outputs: Vec<Output>,
+    /// What is in the result, if a user says so. Then `outputs` only says what else the call does,
+    /// such as what gets into other arguments.
+    pub only_gives: Option<Gives>,
     /// The dangerous arguments, by number.
     pub sinks: Vec<usize>,
     /// The arguments that it says are safe.
@@ -885,15 +998,19 @@ pub struct Site {
     /// The arguments that lose what was in them, by number, such as the `text` in
     /// `text.clear()`.
     pub emptied: Vec<usize>,
-    /// The arguments that only end up in another one, and that one, if a user says so. Nothing else
-    /// gets into any argument.
+    /// The arguments that end up in another one, and that one, if a user says so.
     pub adds: Vec<(usize, usize)>,
+    /// Whether the user also says that no argument gets anything but those in `adds`.
+    pub only_adds: bool,
 }
 
 impl Site {
     /// Whether nobody gets what the functions in `passed` give back, as in
     /// `Router::new().fallback(load)`.
     pub fn drops_answers(&self) -> bool {
+        if let Some(gives) = &self.only_gives {
+            return gives.from.is_empty();
+        }
         let is_dropped = |output: &Output| {
             matches!(
                 output,
@@ -1175,15 +1292,21 @@ impl<'a> Sites<'a> {
         self.needed.get_or_init(|| self.graph.needed())
     }
 
-    /// The arguments of a call that do harm in there, by number.
-    fn sinks(&self, node: NodeId, call: &Call) -> Vec<usize> {
+    /// The arguments of a call that do harm in there, by number, and those of them that only a
+    /// library file of the user calls dangerous.
+    fn sinks(&self, node: NodeId, call: &Call, said: Option<&Said>) -> (Vec<usize>, Vec<usize>) {
         let tree = &self.file().tree;
         let first = call.args.first().copied();
         let mut sinks = Vec::new();
-        for danger in self.dangers(node, first) {
-            let mut numbers = self.numbers(node, &call.args, danger);
+        let mut yours = Vec::new();
+        for danger in self.dangers(node, first, said) {
+            let mut numbers = self.numbers(node, &call.args, danger.which);
+            if danger.is_yours {
+                yours.extend(self.with_names_in_text(node, &numbers));
+                continue;
+            }
             let has_receiver = self.first_argument(node) == First::Receiver;
-            if danger == Which::All && !numbers.is_empty() && has_receiver {
+            if danger.which == Which::All && !numbers.is_empty() && has_receiver {
                 numbers.remove(0);
             }
             sinks.extend(numbers);
@@ -1207,9 +1330,30 @@ impl<'a> Sites<'a> {
         {
             sinks.extend(0..call.args.len());
         }
+        yours.retain(|number| !sinks.contains(number));
+        sinks.extend(&yours);
         sinks.sort_unstable();
         sinks.dedup();
-        sinks
+        (sinks, yours)
+    }
+
+    /// Some arguments of a macro, and all names in the texts of these. The `name` in
+    /// `sql!(db, "select '{name}'")` is an argument of its own for us, but for the user it is a part
+    /// of the text.
+    fn with_names_in_text(&self, node: NodeId, numbers: &[usize]) -> Vec<usize> {
+        let tree = &self.file().tree;
+        let Kind::Macro { args, .. } = tree.kind(node) else {
+            return numbers.to_vec();
+        };
+        let span = |&number: &usize| args.get(number).map(|&arg| tree.node(arg).span);
+        let texts: Vec<Span> = numbers.iter().filter_map(span).collect();
+        let is_in_text = |number: &usize| {
+            let here = span(number);
+            here.is_some_and(|here| texts.iter().any(|text| text.contains(here)))
+        };
+        let mut all: Vec<usize> = (0..args.len()).filter(is_in_text).collect();
+        all.extend(numbers.iter().filter(|&&number| number >= args.len()));
+        all
     }
 
     /// The arguments that a call looks at to say whether they are safe, by number.
@@ -1262,11 +1406,13 @@ impl<'a> Sites<'a> {
         let numbered = (usize::from(is_method)..).zip(self.written_args(node).iter().copied());
         let passed = numbered.filter(is_function);
         let passed = passed.chain(call.functions.iter().copied());
-        let passed = passed.map(|(number, function)| PassedFunction {
+        let passed = passed.map(|(number, function)| (number, function, self.said(function, None)));
+        let passed = passed.map(|(number, function, said)| PassedFunction {
             node: function,
             number,
-            is_sink: !self.dangers(function, None).is_empty(),
+            is_sink: !self.dangers(function, None, said.as_ref()).is_empty(),
             outputs: self.outputs(function, &[]),
+            only_gives: self.only_gives(function, &[], said.as_ref()),
             gets: self.inputs_with_state(node, function),
             place: self.place_in_result(function),
             only_answers: self.only_answers(node, number),
@@ -1284,8 +1430,12 @@ impl<'a> Sites<'a> {
         }
         let is_method = matches!(tree.kind(node), Kind::MethodCall { .. });
         let args = self.written_args(node);
+        let first = call.args.first().copied();
+        let said = self.said(node, first);
+        let said = said.as_ref();
         let mut passed = self.passed(node, call);
-        let sinks = self.sinks(node, call);
+        let (sinks, your_sinks) = self.sinks(node, call, said);
+        let only_gives = self.only_gives(node, &call.args, said);
         let checked = self.checked(node, call);
         let borrowed = args.iter().enumerate();
         let borrowed = borrowed
@@ -1295,9 +1445,12 @@ impl<'a> Sites<'a> {
         // Your own function can give the text back.
         // If the folder is reported, its files do not have to be.
         let name = self.name(node);
+        // A user who only says that it is dangerous does not say that nothing comes out.
         let keeps_commands = (library::takes_a_command(self.project.libraries(), name)
             || name == "read_dir")
-            && self.targets.get(&node).is_none_or(Vec::is_empty);
+            && self.targets.get(&node).is_none_or(Vec::is_empty)
+            && your_sinks.is_empty()
+            && only_gives.is_none();
         let mut outputs = self.outputs(node, &call.args);
         // After `let run = load`, all that `run(name)` gives is what `load` gives.
         let mut callees = passed
@@ -1332,7 +1485,11 @@ impl<'a> Sites<'a> {
             passed.clear();
         }
         Site {
-            asked: self.asked(node, call, &outputs, &passed),
+            asked: match only_gives {
+                Some(_) => Vec::new(),
+                None => self.asked(node, call, &outputs, &passed),
+            },
+            only_gives,
             keeps_fields: self.graph.keeps_fields.contains(&node),
             places: self.places(node, call.args.len()),
             outputs,
@@ -1345,11 +1502,10 @@ impl<'a> Sites<'a> {
             },
             passed,
             is_shown: matches!(tree.kind(node), Kind::Macro { .. }),
-            kept: self.kept(node, call, &borrowed),
-            adds: self
-                .described(node, &call.args)
-                .map_or(Vec::new(), |effect| effect.adds.clone()),
-            emptied: self.emptied(node, call),
+            kept: self.kept(node, call, &borrowed, said),
+            adds: self.adds(node, said),
+            only_adds: said.is_some_and(|said| said.only_adds),
+            emptied: self.emptied(node, call, said),
             is_unsure: !self.own_functions(node).is_empty()
                 && !self.is_own(node)
                 && !self.has_a_rare_name(node),
@@ -1372,6 +1528,16 @@ impl<'a> Sites<'a> {
         let mut chain = chain.by_ref().take(MAX_STEPS);
         foreign::is_a_builder(self.project, self.place(call))
             || chain.any(|call| self.name(call) == "build")
+    }
+
+    /// See [`Site::adds`].
+    fn adds(&self, node: NodeId, said: Option<&Said>) -> Vec<(usize, usize)> {
+        let adds = said.into_iter().flat_map(|said| &said.adds);
+        let adds = adds.flat_map(|&(from, to)| {
+            let from = self.with_names_in_text(node, &[from]);
+            from.into_iter().map(move |from| (from, to))
+        });
+        adds.collect()
     }
 
     /// See [`Site::asked`].
@@ -1629,10 +1795,10 @@ impl<'a> Sites<'a> {
                 .file()
                 .names
                 .globals(self.file().tree.name_node(step.node));
-            let yours = self.described(step.node, &call.args);
+            let said = self.said(step.node, call.args.first().copied());
             match self.file().tree.kind(step.node) {
                 _ if call.about != About::Run => todo.extend(call.args.first()),
-                _ if yours.is_some_and(yours::escapes) => {}
+                _ if said.is_some_and(|said| said.escapes) => {}
                 Kind::MethodCall { .. }
                     if self
                         .project
@@ -1642,7 +1808,8 @@ impl<'a> Sites<'a> {
                     todo.extend(call.args.first());
                 }
                 Kind::Call { .. }
-                    if !names.is_empty()
+                    if self.matcher.surely_about_urls
+                        && !names.is_empty()
                         && names
                             .iter()
                             .all(|name| self.project.call_is(name, CallFact::Escapes)) => {}
@@ -1739,14 +1906,18 @@ impl<'a> Sites<'a> {
 
     /// The arguments that stay as they are, unless one of your own functions says that it
     /// changes them.
-    fn kept(&self, node: NodeId, call: &Call, borrowed: &HashSet<usize>) -> Vec<usize> {
+    fn kept(
+        &self,
+        node: NodeId,
+        call: &Call,
+        borrowed: &HashSet<usize>,
+        said: Option<&Said>,
+    ) -> Vec<usize> {
         if self.makes_a_hash(node, &call.args)
             || self.runs_a_query(node)
             || self.runs_a_query_of_diesel(node)
             || self.only_runs_blocks(node)
-            || self
-                .described(node, &call.args)
-                .is_some_and(|effect| !effect.adds.is_empty())
+            || said.is_some_and(|said| said.only_adds)
         {
             return (0..call.args.len()).collect();
         }
@@ -1822,24 +1993,26 @@ impl<'a> Sites<'a> {
     }
 
     /// See [`Site::emptied`].
-    fn emptied(&self, node: NodeId, call: &Call) -> Vec<usize> {
+    fn emptied(&self, node: NodeId, call: &Call, said: Option<&Said>) -> Vec<usize> {
         let mut emptied = Vec::new();
-        if self
-            .project
-            .effect_of(self.name(node))
-            .is(CallFact::Empties)
-            && self.first_argument(node) == First::Receiver
-            && !self.is_own(node)
-            && self.own_functions(node).is_empty()
-        {
-            emptied.push(0);
+        if let Some(said) = said.filter(|said| said.is_about_data()) {
+            emptied.extend(&said.empties);
+        } else {
+            if self
+                .project
+                .effect_of(self.name(node))
+                .is(CallFact::Empties)
+                && self.first_argument(node) == First::Receiver
+                && !self.is_own(node)
+                && self.own_functions(node).is_empty()
+            {
+                emptied.push(0);
+            }
+            if self.puts_a_new_one(node) {
+                emptied.push(0);
+            }
+            emptied.extend(self.written_over(node));
         }
-        if self.puts_a_new_one(node) {
-            emptied.push(0);
-        }
-        emptied.extend(self.written_over(node));
-        let yours = self.described(node, &call.args);
-        emptied.extend(yours.into_iter().flat_map(|effect| &effect.empties));
         let first = call.args.first().copied();
         for cleaner in &self.matcher.taint.cleaners {
             if let Clean::Argument(argument) = &cleaner.0
@@ -1980,28 +2153,27 @@ impl<'a> Sites<'a> {
         None
     }
 
-    /// What the library files of the user say about a call, if it is surely one of theirs.
-    fn described(&self, node: NodeId, args: &[Value]) -> Option<&Effect> {
-        let first = args.first().copied();
+    /// What the library files of the user say about a call, if it is surely one of theirs. `first`
+    /// is its first argument.
+    fn said(&self, node: NodeId, first: Option<Value>) -> Option<Said> {
         let yours = &self.matcher.yours;
-        yours.effect(self.project, self.place(node), |function| {
-            self.fits_for_sure(node, first, function)
-        })
+        yours.about(&self.origins, self.place(node), first)
     }
 
-    /// What comes out of some code, if the library files of the user say so.
-    fn outcome_by_library(&self, node: NodeId, args: &[Value]) -> Option<Output> {
-        let effect = self.described(node, args)?;
-        Some(match self.matcher.yours.outcome(effect)? {
-            Passes::Only(inputs) => Output::Only(inputs.numbers().collect()),
-            passes => Output::Library(passes),
+    /// See [`Site::only_gives`]. `args` is empty if it is passed on.
+    fn only_gives(&self, node: NodeId, args: &[Value], said: Option<&Said>) -> Option<Gives> {
+        let result = said?.result.as_ref()?;
+        // What the rule says counts first.
+        let is_in_rule = self.outcome_by_rule(node, args).is_some();
+        (!is_in_rule).then(|| Gives {
+            from: self.with_names_in_text(node, &result.from),
+            is_safe: result.is_safe,
         })
     }
 
     /// What can come out of a function. `args` is empty if it is passed on.
     fn outputs(&self, node: NodeId, args: &[Value]) -> Vec<Output> {
-        let known = self.outcome_by_rule(node, args);
-        if let Some(output) = known.or_else(|| self.outcome_by_library(node, args)) {
+        if let Some(output) = self.outcome_by_rule(node, args) {
             return vec![output];
         }
         if self.makes_a_hash(node, args) || takes_a_handler(self.project, self.place(node)) {
@@ -2657,17 +2829,23 @@ impl<'a> Sites<'a> {
         })
     }
 
-    /// The dangerous arguments of a function.
-    fn dangers(&self, node: NodeId, first: Option<Value>) -> Vec<Which> {
-        let mut found = self.dangers_by_type(node, first);
+    /// The dangerous arguments of a function. `said` is what the library files of the user say about
+    /// it.
+    fn dangers(&self, node: NodeId, first: Option<Value>, said: Option<&Said>) -> Vec<Found> {
+        let mut found = self.dangers_by_type(node, first, said);
         let picked = self.matcher.picked_dangers(self.place(node));
-        let picked = picked.filter(|sink| self.is_after(first, &sink.function));
-        found.extend(picked.map(|sink| sink.which));
+        let picked = picked.filter(|(sink, _)| self.is_after(first, &sink.function));
+        found.extend(picked.map(|(_, danger)| danger));
         found
     }
 
     /// The same for the sinks with a name. For a method, the type counts too.
-    fn dangers_by_type(&self, node: NodeId, first: Option<Value>) -> Vec<Which> {
+    fn dangers_by_type(
+        &self,
+        node: NodeId,
+        first: Option<Value>,
+        said: Option<&Said>,
+    ) -> Vec<Found> {
         if self.matcher.sinks.is_empty() {
             return Vec::new();
         }
@@ -2675,13 +2853,11 @@ impl<'a> Sites<'a> {
         if matches!(tree.kind(node), Kind::Macro { .. }) {
             return Vec::new();
         }
-        let first_only = first.as_slice();
-        let yours = self.described(node, first_only);
-        let without = yours.map_or(&[][..], |effect| &effect.does_not);
         let Kind::MethodCall { receiver, .. } = tree.kind(node) else {
-            return self
-                .matcher
-                .dangers_by_name(self.project, self.place(node), without);
+            let call = self.place(node);
+            let mut found = self.matcher.dangers_by_name(self.project, call, said);
+            found.extend(self.dangers_of_parameters(node));
+            return found;
         };
         // A `static` has no variable, but somebody wrote down its type.
         let has_type = |owner: &str| {
@@ -2693,7 +2869,7 @@ impl<'a> Sites<'a> {
         };
         let name = self.name(node);
         let dangers = self.matcher.sinks.get(name).into_iter().flatten();
-        let dangers = dangers.filter(|danger| !danger.is_one_of(without));
+        let dangers = dangers.filter(|danger| !danger.is_excluded(said));
         let is_lent = |packages: &[&str]| {
             !packages.is_empty()
                 && first.is_some_and(|first| self.may_be_lent(node, first, packages))
@@ -2705,9 +2881,77 @@ impl<'a> Sites<'a> {
                     || first.is_some_and(|first| self.origins.is_a(first, owner, NameFit::Possible))
                     || is_lent(&danger.used_by)
             }
+            None if danger.is_yours => {
+                self.fits(node, first, &danger.argument.function)
+                    || danger.used_by.iter().any(|package| {
+                        first.is_some_and(|first| self.may_be_from(node, first, package))
+                    })
+            }
             None => self.fits(node, first, &danger.argument.function) || is_lent(&danger.used_by),
         });
-        dangers.map(|danger| danger.argument.which).collect()
+        dangers.map(Danger::found).collect()
+    }
+
+    /// The dangers of `T::fetch(&client, url)` for a `T: billing::Fetch`, in the library files of the
+    /// user.
+    fn dangers_of_parameters(&self, node: NodeId) -> Vec<Found> {
+        let call = self.place(node);
+        let dangers = self.matcher.dangers_of_parameters(self.project, call);
+        let dangers = dangers.filter(|(parameter, danger)| {
+            let mut packages = danger.used_by.iter();
+            packages.any(|package| self.is_bound_by(node, parameter, package))
+        });
+        dangers.map(|(_, danger)| danger.found()).collect()
+    }
+
+    /// Whether the code asks for a trait of this package. Also if nobody knows.
+    fn is_bound_by(&self, call: NodeId, parameter: &str, package: &str) -> bool {
+        let bounds = self.bounds_of(call, parameter);
+        let bounds = bounds.as_ref().as_ref();
+        bounds.is_none_or(|names| names.iter().any(|name| is_of_package(name, package)))
+    }
+
+    /// Whether a value that a method is called on can be from this package. A library file often has
+    /// the name of a trait, or nobody wrote down the type.
+    fn may_be_from(&self, call: NodeId, value: Value, package: &str) -> bool {
+        let node = match (value, self.file().tree.kind(call)) {
+            (Value::In(_, node, _), _) => Some(node),
+            // A `static` has no variable.
+            (_, Kind::MethodCall { receiver, .. }) => Some(*receiver),
+            _ => None,
+        };
+        if let Some(ty) = node.and_then(|node| self.type_of(node)) {
+            return ty.with_target().any(|ty| match ty.parameter() {
+                Some(name) => self.is_bound_by(call, name, package),
+                None if self.project.is_own(&ty.name) => {
+                    let calls = self.project.calls();
+                    !calls.has_method(self.project, &ty.name, self.name(call))
+                }
+                None => is_of_package(&ty.name, package),
+            });
+        }
+        let origins = self.origins.of(value, Through::SameValue);
+        let is_from_there = |node: NodeId| {
+            let names = self.file().names.globals(self.file().tree.name_node(node));
+            names.iter().any(|name| is_of_package(name, package))
+        };
+        // Too many values have a `get`, so this one has to come from there.
+        let is_common = is_common(self.name(call));
+        origins.is_empty() && !is_common
+            || origins.iter().any(|origin| match *origin {
+                MadeFrom::Type(_) => !is_common,
+                MadeFrom::Method(_) | MadeFrom::Builder(_) if is_common => false,
+                MadeFrom::Method(_) | MadeFrom::Builder(_) => true,
+                MadeFrom::Call(node) => {
+                    let names = self.file().names.globals(self.file().tree.name_node(node));
+                    let is_unknown = |name: &String| {
+                        !name.contains("::")
+                            || self.project.is_own(name)
+                            || self.project.call_is(name, CallFact::Wraps)
+                    };
+                    is_from_there(node) || !is_common && names.iter().any(is_unknown)
+                }
+            })
     }
 
     /// Whether a value can be a database connection of one of these packages.

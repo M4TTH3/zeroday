@@ -28,40 +28,55 @@ pub const READ_FILE: Concept = Concept::new("read-file");
 pub const WRITE_FILE: Concept = Concept::new("write-file");
 /// Starts a program.
 pub const RUN_PROGRAM: Concept = Concept::new("run-program");
-/// Talks to another server. The argument is its address.
-pub const SEND_DATA: Concept = Concept::new("send-data");
+/// Sends a request to another server. The argument is the address of that server, and not what is
+/// sent.
+pub const SEND_REQUEST: Concept = Concept::new("send-request");
 
-/// What one call does. For a method, argument 0 is the value before the dot.
+/// What one call does. Arguments count from 0. For a method, the value before the dot is argument 0,
+/// so in `client.fetch(url)`, the `url` is 1.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Effect {
     /// Which arguments are in the result. `None` if nobody knows.
+    #[doc(hidden)]
     pub passes: Option<Passes>,
     /// What it does with an argument that rules care about.
+    #[doc(hidden)]
     pub does: Vec<(Concept, usize)>,
-    /// What our own files say that it does, but that is not so.
+    /// What zeroday says that it does, but that is not so.
+    #[doc(hidden)]
     pub does_not: Vec<Concept>,
     /// What its result is safe for.
+    #[doc(hidden)]
     pub safe_for: Vec<Concept>,
     /// The arguments that are empty or have something new and safe in them after it.
+    #[doc(hidden)]
     pub empties: Vec<usize>,
     /// The arguments that end up in another one, and that one.
+    #[doc(hidden)]
     pub adds: Vec<(usize, usize)>,
     /// The type that comes out, if the name of the call does not say it.
+    #[doc(hidden)]
     pub makes: Option<&'static str>,
     /// What it does if the value before the dot is a map.
+    #[doc(hidden)]
     pub in_map: Option<InMap>,
     /// What it does if the value before the dot is a `Result` or an `Option`.
+    #[doc(hidden)]
     pub of_result: Option<OfResult>,
     /// Everything else.
+    #[doc(hidden)]
     pub facts: Vec<CallFact>,
     /// See [`Effect::also_without_a_type`].
-    pub without_a_type: &'static [&'static str],
+    #[doc(hidden)]
+    pub without_a_type: Vec<&'static str>,
     /// See [`also_after_a_dot`].
+    #[doc(hidden)]
     pub after_a_dot: bool,
 }
 
-/// A call that does something with one of its arguments.
+/// A call that does something with one of its arguments. For `client.fetch(url)`, the `url` is
+/// argument 1.
 pub fn does(concept: Concept, argument: usize) -> Effect {
     Effect {
         does: vec![(concept, argument)],
@@ -69,12 +84,13 @@ pub fn does(concept: Concept, argument: usize) -> Effect {
     }
 }
 
-/// A call that sends data to another server, whose address is this argument.
+/// A call that sends a request to another server, whose address is this argument. For
+/// `client.fetch(url)`, that is 1.
 pub fn sends_to(argument: usize) -> Effect {
-    does(SEND_DATA, argument)
+    does(SEND_REQUEST, argument)
 }
 
-/// A call that does not do this, although our own files say so.
+/// A call that does not do this, although zeroday says so.
 pub fn does_not(concept: Concept) -> Effect {
     Effect {
         does_not: vec![concept],
@@ -82,7 +98,8 @@ pub fn does_not(concept: Concept) -> Effect {
     }
 }
 
-/// A call with only this argument in its result. For several, combine them with [`Effect::and`].
+/// A call with only this one of its arguments in the result, so `passes_on(0)` is the `text` in
+/// `billing::quote(text)`. For several, combine them with [`Effect::and`].
 #[track_caller]
 pub fn passes_on(argument: usize) -> Effect {
     passes(Passes::Only(Inputs::one(argument)))
@@ -109,7 +126,7 @@ pub fn safe_in_url_query() -> Effect {
 }
 
 /// A call after which nothing of a visitor is in this argument, because it empties it or puts
-/// something new there.
+/// something new there. For `list.clear()`, the `list` is argument 0.
 pub fn empties(argument: usize) -> Effect {
     Effect {
         empties: vec![argument],
@@ -118,7 +135,7 @@ pub fn empties(argument: usize) -> Effect {
 }
 
 /// A call that puts this argument into another one, as in `adds(1).to(0)` for `list.push(name)`.
-/// All other arguments stay as they are.
+/// It also says that the call changes nothing else.
 pub fn adds(argument: usize) -> Adds {
     Adds(argument)
 }
@@ -188,18 +205,29 @@ pub fn of_result(does: OfResult) -> Effect {
 
 impl Effect {
     /// Whether this is so for it.
+    #[doc(hidden)]
     pub fn is(&self, fact: CallFact) -> bool {
         self.facts.contains(&fact)
     }
 
     /// Whether one of these is so for it.
+    #[doc(hidden)]
     pub fn is_any(&self, facts: &[CallFact]) -> bool {
         facts.iter().any(|&fact| self.is(fact))
     }
 
     /// All of this, and what the other one says. With two times [`passes_on`], both arguments come
-    /// out. If they contradict each other, the first one counts.
+    /// out.
+    ///
+    /// # Panics
+    ///
+    /// If the two contradict each other, as `passes_nothing_on()` and `passes_on(0)` do.
+    #[must_use]
+    #[track_caller]
     pub fn and(mut self, other: Effect) -> Self {
+        if let Some((one, another)) = self.contradiction(&other) {
+            panic!("{one} and {another} contradict each other. Only write what is so");
+        }
         self.join(&other);
         self
     }
@@ -207,70 +235,166 @@ impl Effect {
     /// The name of the method is enough if nobody knows the type of the value, in a project that
     /// uses a library with one of these words in its name. Most connections to a database come out
     /// of a pool, and then nobody writes down their type.
-    pub fn also_without_a_type(mut self, libraries: &'static [&'static str]) -> Self {
-        self.without_a_type = libraries;
+    #[doc(hidden)]
+    #[must_use]
+    pub fn also_without_a_type(mut self, libraries: &[&'static str]) -> Self {
+        self.without_a_type = libraries.to_vec();
         self
     }
 
-    /// Only what cannot hide a bug.
-    pub(super) fn strict(self) -> Self {
-        Effect {
-            does: self.does,
-            without_a_type: self.without_a_type,
-            ..Effect::default()
+    /// Two things in these that cannot both be so.
+    fn contradiction(&self, other: &Effect) -> Option<(String, String)> {
+        if let (Some(one), Some(another)) = (self.passes, other.passes)
+            && one != another
+            && !matches!((one, another), (Passes::Only(_), Passes::Only(_)))
+        {
+            return Some((passes_text(one).join(" "), passes_text(another).join(" ")));
         }
+        let pairs = [(self, other), (other, self)];
+        let both = pairs.iter().find_map(|(one, another)| {
+            let does = one.does.iter();
+            does.copied()
+                .find(|(concept, _)| another.does_not.contains(concept))
+        });
+        if let Some((concept, number)) = both {
+            let name = concept.name();
+            return Some((
+                format!("does({name}, {number})"),
+                format!("does_not({name})"),
+            ));
+        }
+        fn differ<T: PartialEq + fmt::Debug>(
+            what: &str,
+            one: &Option<T>,
+            another: &Option<T>,
+        ) -> Option<(String, String)> {
+            let (one, another) = (one.as_ref()?, another.as_ref()?);
+            let text = |value: &T| format!("{what}({value:?})");
+            (one != another).then(|| (text(one), text(another)))
+        }
+        differ("makes", &self.makes, &other.makes)
+            .or_else(|| differ("in_map", &self.in_map, &other.in_map))
+            .or_else(|| differ("of_result", &self.of_result, &other.of_result))
     }
 
-    /// Adds what somebody else said about the same call.
+    /// Adds what somebody else said about the same call. If they contradict each other, the first
+    /// one counts.
     pub(super) fn join(&mut self, other: &Effect) {
-        self.passes = match (self.passes, other.passes) {
+        let Effect {
+            passes,
+            does,
+            does_not,
+            safe_for,
+            empties,
+            adds,
+            makes,
+            in_map,
+            of_result,
+            facts,
+            without_a_type,
+            after_a_dot,
+        } = other;
+        self.passes = match (self.passes, *passes) {
             (Some(Passes::Only(some)), Some(Passes::Only(more))) => {
                 Some(Passes::Only(some.and(more)))
             }
             (passes, other) => passes.or(other),
         };
-        self.makes = self.makes.or(other.makes);
-        self.in_map = self.in_map.or(other.in_map);
-        self.of_result = self.of_result.or(other.of_result);
-        self.does.extend(&other.does);
-        self.does_not.extend(&other.does_not);
-        self.safe_for.extend(&other.safe_for);
-        self.empties.extend(&other.empties);
-        self.adds.extend(&other.adds);
-        self.facts.extend(&other.facts);
+        self.makes = self.makes.or(*makes);
+        self.in_map = self.in_map.or(*in_map);
+        self.of_result = self.of_result.or(*of_result);
+        self.does.extend(does);
+        self.does_not.extend(does_not);
+        self.safe_for.extend(safe_for);
+        self.empties.extend(empties);
+        self.adds.extend(adds);
+        self.facts.extend(facts);
+        self.without_a_type.extend(without_a_type);
+        self.after_a_dot |= after_a_dot;
     }
-}
 
-/// Everything in it that can hide a bug if it is wrong, as in `passes_on(0) safe_for(run-sql)`.
-impl fmt::Display for Effect {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut parts = Vec::new();
-        match self.passes {
-            Some(Passes::Only(inputs)) => {
-                parts.extend(
-                    inputs
-                        .numbers()
-                        .map(|number| format!("passes_on({number})")),
-                );
-            }
-            Some(Passes::Nothing) => parts.push("passes_nothing_on()".to_owned()),
-            Some(other) => parts.push(format!("passes({other:?})")),
-            None => {}
+    /// Only what adds issues, and hides none.
+    pub(super) fn strict(self) -> Self {
+        Effect {
+            does: self.does,
+            without_a_type: self.without_a_type,
+            after_a_dot: self.after_a_dot,
+            ..Effect::default()
         }
-        let concepts = |what: &str, all: &[Concept]| -> Vec<String> {
-            let names = all.iter().map(|concept| concept.name());
+    }
+
+    /// Everything in it that can hide a bug if it is wrong, such as `safe_for(run-sql)`. That is all
+    /// that [`Effect::strict`] leaves out.
+    pub(super) fn risky(&self) -> Vec<String> {
+        let Effect {
+            passes,
+            does: _,
+            does_not,
+            safe_for,
+            empties,
+            adds,
+            makes,
+            in_map,
+            of_result,
+            facts,
+            without_a_type: _,
+            after_a_dot: _,
+        } = self;
+        let mut all: Vec<String> = passes.map_or(Vec::new(), passes_text);
+        let concepts = |what: &str, concepts: &[Concept]| -> Vec<String> {
+            let names = concepts.iter().map(|concept| concept.name());
             names.map(|name| format!("{what}({name})")).collect()
         };
-        parts.extend(concepts("safe_for", &self.safe_for));
-        parts.extend(concepts("does_not", &self.does_not));
-        let empties = self.empties.iter();
-        parts.extend(empties.map(|number| format!("empties({number})")));
-        let adds = self.adds.iter();
-        parts.extend(adds.map(|(from, to)| format!("adds({from}).to({to})")));
-        parts.extend(self.facts.iter().map(|fact| match fact {
+        all.extend(concepts("safe_for", safe_for));
+        all.extend(concepts("does_not", does_not));
+        all.extend(empties.iter().map(|number| format!("empties({number})")));
+        let adds = adds.iter();
+        all.extend(adds.map(|(from, to)| format!("adds({from}).to({to})")));
+        all.extend(makes.map(|ty| format!("makes({ty})")));
+        all.extend(in_map.map(|does| format!("in_map({does:?})")));
+        all.extend(of_result.map(|does| format!("of_result({does:?})")));
+        all.extend(facts.iter().map(|fact| match fact {
             CallFact::Escapes => "safe_in_url_query()".to_owned(),
             other => format!("{other:?}"),
         }));
-        f.write_str(&parts.join(" "))
+        all
+    }
+
+    /// Whether something in it can hide a bug.
+    #[doc(hidden)]
+    pub fn can_hide(&self) -> bool {
+        !self.risky().is_empty()
+    }
+
+    /// Something that zeroday does not read in its own files, where nobody would notice that it
+    /// does nothing. `is_method` says whether the call has a value before the dot.
+    pub(super) fn unread_in_ours(&self, is_method: bool) -> Option<&'static str> {
+        let unread = [
+            ("safe_for", !self.safe_for.is_empty()),
+            ("does_not", !self.does_not.is_empty()),
+            ("empties", !self.empties.is_empty()),
+            ("adds", !self.adds.is_empty()),
+            // What comes out of a function is only asked for by its last name. But a new request
+            // can also be one out of its argument.
+            (
+                "passes",
+                self.passes.is_some() && !is_method && !self.is(CallFact::NewRequest),
+            ),
+        ];
+        unread
+            .into_iter()
+            .find_map(|(name, is_it)| is_it.then_some(name))
+    }
+}
+
+/// How somebody writes down what comes out.
+fn passes_text(passes: Passes) -> Vec<String> {
+    match passes {
+        Passes::Only(inputs) => {
+            let numbers = inputs.numbers();
+            numbers.map(|one| format!("passes_on({one})")).collect()
+        }
+        Passes::Nothing => vec!["passes_nothing_on()".to_owned()],
+        other => vec![format!("passes({other:?})")],
     }
 }

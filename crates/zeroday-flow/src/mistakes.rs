@@ -1,0 +1,484 @@
+//! Finds what does nothing in the library files of the user, or something else than they think.
+//! Such an entry looks like good news, because there are fewer results.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rayon::prelude::*;
+use zeroday_ast::{Effect, File, FileId, Kind, NodeId, Passes, Place, Project, is_common};
+
+use crate::build::Setting;
+use crate::fields::Fields;
+use crate::graph::{Action, Graph, Value};
+use crate::origins::Origins;
+use crate::picked;
+use crate::shared::SharedTypes;
+use crate::site::{is_of_package, may_be};
+use crate::taint::Function;
+use crate::yours::{Described, last_names, names_here};
+
+/// Something in a library file of the user that does not fit to the project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mistake {
+    /// The name of the library file.
+    pub file: &'static str,
+    /// The call or type that it is about.
+    pub name: &'static str,
+    /// What is wrong with it.
+    pub what: Wrong,
+}
+
+/// See [`Mistake`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Wrong {
+    /// Nothing in the project can be this call.
+    NoCall,
+    /// Nothing in the project has this harmless type.
+    NoType,
+    /// So many calls may be this one, and none of them is for sure.
+    NeverSure(usize),
+    /// Several packages have something with this name, and it starts with `crate`.
+    SeveralPackages,
+    /// No call has an argument with this number.
+    NoArgument(usize),
+    /// It is described as a method, and only called as a function.
+    OnlyFunction,
+    /// The other way round.
+    OnlyMethod,
+    /// This other entry says something else about the same call.
+    SaidTwice(&'static str),
+}
+
+/// Looks for mistakes in all library files of the user.
+pub fn mistakes(project: &Project) -> Vec<Mistake> {
+    let files = project.libraries().yours();
+    let entries = files
+        .iter()
+        .flat_map(|file| file.described().iter().map(|call| (file.name, call)));
+    let entries: Vec<Entry> = entries
+        .map(|(file, call)| Entry::of(project, file, call))
+        .collect();
+    let types = files
+        .iter()
+        .flat_map(|file| file.harmless().map(|ty| (file.name, ty)));
+    let types: Vec<_> = types.collect();
+    if entries.is_empty() && types.is_empty() {
+        return Vec::new();
+    }
+    let look = Look {
+        project,
+        fields: Fields::of(project),
+        by_name: by_name(project, &entries),
+        entries: &entries,
+        types: types.iter().map(|&(_, ty)| ty).collect(),
+    };
+    let all: Vec<_> = project.files().collect();
+    let found = all.par_iter().map(|&(id, file)| look.in_file(id, file));
+    let found = found.reduce(Found::default, Found::and);
+    let calls = entries.iter().enumerate().flat_map(|(number, entry)| {
+        let nothing = Uses::default();
+        let uses = found.uses.get(&number).unwrap_or(&nothing);
+        let what = entry.mistakes(project, uses).into_iter();
+        what.map(|what| (entry.file, entry.described.name, what))
+    });
+    let twice = found.twice.iter().map(|&(one, other)| {
+        let (one, other) = (&entries[one], &entries[other]);
+        let what = Wrong::SaidTwice(other.described.name);
+        (one.file, one.described.name, what)
+    });
+    let unknown = types
+        .iter()
+        .filter(|(_, ty)| !found.types.contains(ty) && project.exactly_named(ty).is_empty());
+    let unknown = unknown.map(|&(file, ty)| {
+        let what = match project.is_in_several_packages(ty) {
+            true => Wrong::SeveralPackages,
+            false => Wrong::NoType,
+        };
+        (file, ty, what)
+    });
+    let all = calls.chain(twice).chain(unknown);
+    all.map(|(file, name, what)| Mistake { file, name, what })
+        .collect()
+}
+
+/// Which entries a call with a last name can be.
+fn by_name(project: &Project, entries: &[Entry]) -> HashMap<String, Vec<usize>> {
+    let mut all: HashMap<String, Vec<usize>> = HashMap::new();
+    for (number, entry) in entries.iter().enumerate() {
+        for name in last_names(project, entry.described.name) {
+            all.entry(name).or_default().push(number);
+        }
+    }
+    all
+}
+
+struct Entry {
+    file: &'static str,
+    described: Described,
+    is_method: bool,
+    /// Every call that can be this one, also by the end of its name.
+    possible: Function,
+    /// The package of a library that it is in, if the project can use that.
+    package: Option<&'static str>,
+}
+
+/// What the project does with one entry.
+#[derive(Clone, Debug, Default)]
+struct Uses {
+    /// How many calls surely are this one.
+    sure: usize,
+    /// How many may be, and nobody knows that.
+    maybe: usize,
+    /// How many of these have a type of the package, or at least can have one. What a call does
+    /// with an argument also counts for them.
+    good: usize,
+    /// How many of the sure and good ones are on a value, as in `client.fetch(url)`.
+    with_a_dot: usize,
+    /// How many of them are not.
+    without_a_dot: usize,
+    /// The most arguments that one of these has. `None` if somebody passes the function on, because
+    /// then nobody counts them.
+    most_args: Option<usize>,
+    is_passed_on: bool,
+}
+
+#[derive(Default)]
+struct Found {
+    uses: HashMap<usize, Uses>,
+    /// Two entries that say something else about one call.
+    twice: BTreeSet<(usize, usize)>,
+    /// The harmless types that the code has.
+    types: HashSet<&'static str>,
+}
+
+impl Found {
+    fn and(mut self, other: Found) -> Found {
+        for (number, more) in other.uses {
+            let uses = self.uses.entry(number).or_default();
+            uses.sure += more.sure;
+            uses.maybe += more.maybe;
+            uses.good += more.good;
+            uses.with_a_dot += more.with_a_dot;
+            uses.without_a_dot += more.without_a_dot;
+            uses.most_args = uses.most_args.max(more.most_args);
+            uses.is_passed_on |= more.is_passed_on;
+        }
+        self.twice.extend(other.twice);
+        self.types.extend(other.types);
+        self
+    }
+}
+
+/// How well a call fits to an entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fit {
+    Sure,
+    /// It can be this one, and what it does counts.
+    Good,
+    /// Only the last name is the same.
+    OnlyName,
+    No,
+}
+
+impl Entry {
+    fn of(project: &Project, file: &'static str, call: &zeroday_ast::Described) -> Self {
+        let package = call.name.split("::").next();
+        let package = package.filter(|&name| name != "crate" && project.can_use(name));
+        Entry {
+            file,
+            described: Described::of(project, call),
+            is_method: call.is_method,
+            possible: picked::possible(project, call.name),
+            package: package.filter(|_| !project.is_own(call.name)),
+        }
+    }
+
+    fn mistakes(&self, project: &Project, uses: &Uses) -> Vec<Wrong> {
+        let effect = &self.described.effect;
+        let name = self.described.name;
+        // What a call does counts for the good ones too. Everything else has to be sure.
+        let counted = match effect.can_hide() {
+            true => uses.sure,
+            false => uses.sure + uses.good,
+        };
+        if counted == 0 {
+            if project.is_in_several_packages(name) {
+                return vec![Wrong::SeveralPackages];
+            }
+            let is_there = || !project.exactly_named(name).is_empty();
+            return match uses.maybe {
+                // A server can call it, for example.
+                0 if is_there() => Vec::new(),
+                0 => vec![Wrong::NoCall],
+                maybe => vec![Wrong::NeverSure(maybe)],
+            };
+        }
+        let mut wrong = Vec::new();
+        match (self.is_method, uses.with_a_dot, uses.without_a_dot) {
+            (true, 0, 1..) => wrong.push(Wrong::OnlyFunction),
+            (false, 1.., 0) => wrong.push(Wrong::OnlyMethod),
+            _ => {}
+        }
+        let most = uses.most_args.filter(|_| !uses.is_passed_on);
+        let numbers = arguments(effect).into_iter();
+        wrong.extend(
+            numbers
+                .filter(|&number| most.is_some_and(|most| number >= most))
+                .map(Wrong::NoArgument),
+        );
+        wrong
+    }
+}
+
+/// Every argument that an effect is about, by number.
+fn arguments(effect: &Effect) -> BTreeSet<usize> {
+    let mut all: BTreeSet<usize> = effect.does.iter().map(|&(_, number)| number).collect();
+    all.extend(&effect.empties);
+    all.extend(effect.adds.iter().flat_map(|&(from, to)| [from, to]));
+    if let Some(Passes::Only(inputs)) = effect.passes {
+        all.extend(inputs.numbers());
+    }
+    all
+}
+
+struct Look<'a> {
+    project: &'a Project,
+    fields: Fields,
+    entries: &'a [Entry],
+    /// Which of them can have each last name.
+    by_name: HashMap<String, Vec<usize>>,
+    /// The harmless types of the user.
+    types: Vec<&'static str>,
+}
+
+/// A call that an entry can be about, by its number.
+struct Candidate {
+    call: NodeId,
+    entry: usize,
+    fit: Fit,
+}
+
+impl Look<'_> {
+    fn in_file(&self, id: FileId, file: &File) -> Found {
+        let mut found = Found::default();
+        let mut all: Vec<Candidate> = Vec::new();
+        for node in file.tree.nodes() {
+            match file.tree.kind(node) {
+                Kind::NamedType { .. } => self.add_types(file, node, &mut found),
+                Kind::Path { .. } => {
+                    self.add_types(file, node, &mut found);
+                    if is_a_value(file, node) {
+                        self.add_calls(id, file, node, &mut all);
+                    }
+                }
+                Kind::Call { .. } | Kind::MethodCall { .. } | Kind::Macro { .. } => {
+                    self.add_calls(id, file, node, &mut all);
+                }
+                _ => {}
+            }
+        }
+        self.follow_values(id, file, &mut all);
+        let mut sure: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+        for candidate in &all {
+            if candidate.fit == Fit::Sure {
+                sure.entry(candidate.call)
+                    .or_default()
+                    .push(candidate.entry);
+            }
+            let uses = found.uses.entry(candidate.entry).or_default();
+            uses.add(file, candidate);
+        }
+        for entries in sure.values() {
+            let effect = |number: usize| &self.entries[number].described.effect;
+            let pairs = entries.iter().zip(entries.iter().skip(1));
+            let pairs = pairs.filter(|(one, other)| effect(**one) != effect(**other));
+            found.twice.extend(pairs.map(|(one, other)| (*one, *other)));
+        }
+        found
+    }
+
+    fn add_types(&self, file: &File, node: NodeId, found: &mut Found) {
+        let names = file.names.with_written(node);
+        for name in names.filter(|_| !self.types.is_empty()) {
+            let is_it = |ty: &&&str| {
+                let rest = name.strip_prefix(**ty);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            };
+            found.types.extend(self.types.iter().filter(is_it));
+        }
+    }
+
+    fn add_calls(&self, id: FileId, file: &File, call: NodeId, all: &mut Vec<Candidate>) {
+        let place = Place {
+            file: id,
+            node: call,
+        };
+        let names = names_here(file, call).into_iter();
+        let entries = names.filter_map(|name| self.by_name.get(name)).flatten();
+        for &entry in entries.collect::<BTreeSet<_>>() {
+            let fit = self.fit(file, place, &self.entries[entry]);
+            if fit != Fit::No {
+                all.push(Candidate { call, entry, fit });
+            }
+        }
+    }
+
+    /// How well a call fits, without following the value that it is called on.
+    fn fit(&self, file: &File, call: Place, entry: &Entry) -> Fit {
+        if entry.described.is_named(self.project, call) {
+            return Fit::Sure;
+        }
+        if let Some(picked) = entry.possible.picked() {
+            return match picked.has(call) {
+                true => Fit::Good,
+                false => Fit::No,
+            };
+        }
+        let can_be = || may_be(self.project, call, &entry.possible);
+        // A module has no methods.
+        let owner = entry.described.name.rsplit("::").nth(1);
+        let has_methods = owner.is_some_and(|owner| owner.starts_with(char::is_uppercase));
+        let Kind::MethodCall {
+            receiver, method, ..
+        } = file.tree.kind(call.node)
+        else {
+            return match can_be() {
+                true => Fit::Good,
+                false => Fit::No,
+            };
+        };
+        let value = Place {
+            node: *receiver,
+            ..call
+        };
+        let is_from_there = |name: &str| {
+            let package = entry.package;
+            package.is_some_and(|package| is_of_package(name, package))
+        };
+        match self.project.type_of(value) {
+            _ if can_be() => Fit::Good,
+            // This is one of the project, or from a package that it does not use.
+            _ if entry.package.is_none() || !has_methods => Fit::No,
+            Some(ty) => {
+                let mut types = ty.with_target();
+                match types.any(|ty| ty.parameter().is_some() || is_from_there(&ty.name)) {
+                    true => Fit::Good,
+                    false => Fit::No,
+                }
+            }
+            None if is_common(file.tree.text(*method)) => Fit::OnlyName,
+            None => Fit::Good,
+        }
+    }
+
+    /// In `let client = billing::Client::new();`, nobody wrote down the type. So this looks where
+    /// the values of these calls come from, as the scan does.
+    fn follow_values(&self, id: FileId, file: &File, all: &mut [Candidate]) {
+        let mut by_function: BTreeMap<NodeId, Vec<&mut Candidate>> = BTreeMap::new();
+        let is_unclear = |one: &&mut Candidate| {
+            let is_method = matches!(file.tree.kind(one.call), Kind::MethodCall { .. });
+            is_method && one.fit != Fit::Sure
+        };
+        for candidate in all.iter_mut().filter(is_unclear) {
+            let mut around = file.tree.around(candidate.call);
+            let function = around.find(|&node| {
+                matches!(
+                    file.tree.kind(node),
+                    Kind::Function { .. } | Kind::Global { .. }
+                )
+            });
+            if let Some(function) = function {
+                by_function.entry(function).or_default().push(candidate);
+            }
+        }
+        for (function, candidates) in by_function {
+            let place = Place {
+                file: id,
+                node: function,
+            };
+            let Some(graph) = self.graph(place) else {
+                continue;
+            };
+            let origins = Origins::new(self.project, &graph, id);
+            let first: HashMap<NodeId, Value> = graph.steps().filter_map(first_value).collect();
+            for candidate in candidates {
+                let call = Place {
+                    file: id,
+                    node: candidate.call,
+                };
+                let first = first.get(&candidate.call).copied();
+                let described = &self.entries[candidate.entry].described;
+                if described.is_surely(&origins, call, first) {
+                    candidate.fit = Fit::Sure;
+                }
+            }
+        }
+    }
+
+    fn graph(&self, function: Place) -> Option<Graph> {
+        let about = Setting {
+            project: self.project,
+            fields: &self.fields,
+            shared_types: &SharedTypes::default(),
+            errors: None,
+            through_fields: false,
+            given: &HashMap::new(),
+            picked: &HashMap::new(),
+            compared: &HashSet::new(),
+            may_be_source: &|_| false,
+        };
+        Graph::of(about, &HashSet::new(), function)
+    }
+}
+
+/// The value before the dot of a call.
+fn first_value((_, step): (crate::graph::StepId, &crate::graph::Step)) -> Option<(NodeId, Value)> {
+    match &step.action {
+        Action::Call(call) => Some((step.node, *call.args.first()?)),
+        _ => None,
+    }
+}
+
+/// Whether a path is the name of a function that somebody passes on, as in `names.map(quote)`.
+fn is_a_value(file: &File, path: NodeId) -> bool {
+    let around = file.tree.node(path).parent.map(|node| file.tree.kind(node));
+    !matches!(
+        around,
+        Some(
+            Kind::Call { callee: name, .. }
+                | Kind::Macro { path: name, .. }
+                | Kind::Attribute { path: name, .. }
+        ) if *name == path
+    )
+}
+
+impl Uses {
+    fn add(&mut self, file: &File, candidate: &Candidate) {
+        match candidate.fit {
+            Fit::Sure => self.sure += 1,
+            Fit::Good => {
+                self.maybe += 1;
+                self.good += 1;
+            }
+            Fit::OnlyName => self.maybe += 1,
+            Fit::No => {}
+        }
+        if matches!(candidate.fit, Fit::OnlyName | Fit::No) {
+            return;
+        }
+        let args = match file.tree.kind(candidate.call) {
+            Kind::MethodCall { args, .. } => {
+                self.with_a_dot += 1;
+                args.len() + 1
+            }
+            Kind::Call { args, .. } | Kind::Macro { args, .. } => {
+                self.without_a_dot += 1;
+                args.len()
+            }
+            _ => {
+                self.is_passed_on = true;
+                return;
+            }
+        };
+        self.most_args = self.most_args.max(Some(args));
+    }
+}

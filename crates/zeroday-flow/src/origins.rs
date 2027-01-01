@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use zeroday_ast::{
     CallFact, File, FileId, Kind, NodeId, Passes, Place, Project, Type, TypeFact, fits_end,
+    has_method,
 };
 
 use crate::graph::{Action, Graph, Value, Var};
@@ -51,6 +52,41 @@ pub enum Through {
     SameValue,
 }
 
+/// Methods that give the same value, or the one in a `Result`.
+const GIVES_ITSELF: [&str; 12] = [
+    "as_mut",
+    "as_ref",
+    "borrow",
+    "borrow_mut",
+    "clone",
+    "context",
+    "expect",
+    "map_err",
+    "to_owned",
+    "unwrap",
+    "unwrap_or_default",
+    "with_context",
+];
+
+/// Whether a function of a library makes a value of the type that it belongs to, by its name.
+/// `Client::request(url)` mostly gives something else.
+fn is_constructor(function: &str) -> bool {
+    let known = [
+        "connect",
+        "connect_lazy",
+        "default",
+        "from",
+        "new",
+        "open",
+        "try_from",
+        "try_new",
+    ];
+    known.contains(&function)
+        || ["from_", "with_"]
+            .iter()
+            .any(|one| function.starts_with(one))
+}
+
 /// Where a value has to come from.
 #[derive(Clone, Copy)]
 pub struct MadeBy<'a> {
@@ -73,6 +109,10 @@ impl<'a> Origins<'a> {
             known: RefCell::default(),
             is_cut: Cell::new(false),
         }
+    }
+
+    pub fn project(&self) -> &'a Project {
+        self.project
     }
 
     /// Whether something was left out, because there was too much.
@@ -124,6 +164,94 @@ impl<'a> Origins<'a> {
             fit,
         };
         self.is_from(value, from)
+    }
+
+    /// Whether a value is of exactly this type, and cannot be of another one. `method` is what
+    /// somebody calls on it. This is for what a library file of a user says, where a guess would hide
+    /// bugs.
+    pub fn is_surely_a(&self, value: Value, ty: &str, method: &str) -> bool {
+        /// Real code needs about five.
+        const MAX_STEPS: usize = 100;
+
+        // Modules and functions do not have methods.
+        let last = ty.rsplit("::").next().unwrap_or(ty);
+        if !last.starts_with(char::is_uppercase) {
+            return false;
+        }
+        let mut is_found = false;
+        let mut seen = HashSet::new();
+        let mut todo = vec![value];
+        while let Some(value) = todo.pop() {
+            let Value::In(var, node, _) = value else {
+                return false;
+            };
+            if let Some(known) = self.type_of(node) {
+                if !self.is_exact_type(&known, ty, method) {
+                    return false;
+                }
+                is_found = true;
+                continue;
+            }
+            if !seen.insert(var) {
+                continue;
+            }
+            match self.values_before(var, ty) {
+                Some(before) if seen.len() <= MAX_STEPS => {
+                    is_found |= before.is_empty();
+                    todo.extend(before);
+                }
+                _ => return false,
+            }
+        }
+        is_found
+    }
+
+    /// Whether a method of this type is the one of `wanted`. An `Arc<Client>` also has those of a
+    /// `Client`, but the `clone` is its own.
+    fn is_exact_type(&self, ty: &Type, wanted: &str, method: &str) -> bool {
+        for ty in ty.with_target() {
+            if self.project.is_exactly(&ty.name, wanted) {
+                return true;
+            }
+            if has_method(&ty.name, method) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Everything that a variable can be a copy of, so nothing if it is a new value of the type
+    /// `ty`. `None` if it can be something else.
+    fn values_before(&self, var: Var, ty: &str) -> Option<Vec<Value>> {
+        let Some(step) = self.graph.var(var).call else {
+            let values = self.set_to(var);
+            return (!values.is_empty()).then(|| values.to_vec());
+        };
+        let step = self.graph.step(step);
+        if !step.runs() {
+            let values = step.action.values();
+            return (!values.is_empty()).then_some(values);
+        }
+        let Action::Call(call) = &step.action else {
+            return None;
+        };
+        let first = call.args.first().map(|&first| vec![first]);
+        if let Kind::MethodCall { .. } = self.file.tree.kind(step.node) {
+            return first.filter(|_| GIVES_ITSELF.contains(&self.name(step.node)));
+        }
+        let names = self.file.names.globals(self.file.tree.name_node(step.node));
+        let all = |is_it: &dyn Fn(&str) -> bool| {
+            !names.is_empty() && names.iter().all(|name| is_it(name))
+        };
+        if all(&|name| self.project.call_is(name, CallFact::Wraps)) {
+            return first;
+        }
+        let makes_it = |name: &str| {
+            name.rsplit_once("::").is_some_and(|(owner, function)| {
+                self.project.is_exactly(owner, ty) && is_constructor(function)
+            })
+        };
+        all(&makes_it).then(Vec::new)
     }
 
     /// Whether a value can be from there.

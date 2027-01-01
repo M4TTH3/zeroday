@@ -3,7 +3,8 @@
 use zeroday::sdk::Library;
 
 /// Write one file for each library, and add it here. For a library called `billing`, that is
-/// `mod billing;` above, and `billing::library()` in this list.
+/// `mod billing;` above, and `billing::library()` in this list. Arguments count from 0, and the
+/// value before a dot counts too.
 ///
 /// ```ignore
 /// use zeroday::sdk::{Library, sends_to};

@@ -2,7 +2,7 @@
 
 use zeroday_sdk::{Finding, Library, Plugin};
 
-use crate::libraries::{LibraryFiles, unused};
+use crate::libraries::{LibraryFiles, mistakes};
 use crate::rule::Rule;
 use crate::sample::{Files, try_rule};
 use crate::scan::{hints, rule_problems};
@@ -187,7 +187,7 @@ impl Check {
                     let (rule, notes) = (std::slice::from_ref(rule), std::slice::from_ref(notes));
                     let problems = rule_problems(rule, notes).into_iter();
                     let problems = problems.chain(hints(rule, notes));
-                    let problems = problems.chain(unused(sources.project()));
+                    let problems = problems.chain(mistakes(sources.project()));
                     (found, problems.map(|problem| problem.what).collect())
                 },
             )

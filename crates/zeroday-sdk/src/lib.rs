@@ -106,8 +106,9 @@ pub use words::words;
 #[doc(hidden)]
 pub use zeroday_ast::check_name;
 pub use zeroday_ast::{
-    Adds, Concept, Effect, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_DATA, WRITE_FILE, adds,
-    does, does_not, empties, passes_nothing_on, passes_on, safe_for, safe_in_url_query, sends_to,
+    Adds, Concept, Effect, Library, READ_FILE, RUN_PROGRAM, RUN_SQL, SEND_REQUEST, WRITE_FILE,
+    adds, does, does_not, empties, passes_nothing_on, passes_on, safe_for, safe_in_url_query,
+    sends_to,
 };
 pub use zeroday_ast::{
     Certainty, ExitKind, FormatPart, Kind, Literal, NodeId, Span, Type, ValueEndKind,
@@ -118,4 +119,4 @@ pub use zeroday_flow::{
     web_request_params,
 };
 #[doc(hidden)]
-pub use zeroday_flow::{Options, guess, unused_calls};
+pub use zeroday_flow::{Mistake, Options, Wrong, guess, mistakes};

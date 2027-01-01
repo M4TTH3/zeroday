@@ -6,7 +6,7 @@ mod methods;
 mod types;
 
 use zeroday_ast::{
-    Facts, Library, READ_FILE, RUN_PROGRAM, SEND_DATA, WRITE_FILE, also_after_a_dot, does,
+    Facts, Library, READ_FILE, RUN_PROGRAM, SEND_REQUEST, WRITE_FILE, also_after_a_dot, does,
 };
 
 pub fn library() -> Library {
@@ -160,7 +160,7 @@ fn dangerous(library: Library) -> Library {
                 "tokio::net::TcpStream",
             ],
             &["connect"],
-            also_after_a_dot(does(SEND_DATA, 0)),
+            also_after_a_dot(does(SEND_REQUEST, 0)),
         )
         .calls(
             &[
@@ -172,7 +172,11 @@ fn dangerous(library: Library) -> Library {
                 "tokio::net::TcpStream",
             ],
             &["connect_timeout"],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
-        .methods(&["tokio::net::TcpSocket"], &["connect"], does(SEND_DATA, 1))
+        .methods(
+            &["tokio::net::TcpSocket"],
+            &["connect"],
+            does(SEND_REQUEST, 1),
+        )
 }

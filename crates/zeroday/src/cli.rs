@@ -80,8 +80,8 @@ enum Command {
         /// Do not ask the AI model, so no code leaves this machine.
         #[arg(long)]
         no_triage: bool,
-        /// Do not listen to comments that ignore an issue, or to settings of a rule
-        /// that can hide a bug.
+        /// Do not listen to comments that ignore an issue, or to anything in a rule or a
+        /// library file that can hide a bug.
         ///
         /// Shows the bugs that they hide, along with more false alarms. Files that a
         /// rule leaves out stay out.

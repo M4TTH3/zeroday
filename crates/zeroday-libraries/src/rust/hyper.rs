@@ -1,6 +1,6 @@
 //! `axum`, `http`, `hyper`, `hyper_util` and `isahc`.
 
-use zeroday_ast::{Facts, Library, PackageFact, SEND_DATA, does};
+use zeroday_ast::{Facts, Library, PackageFact, SEND_REQUEST, does};
 
 pub fn library() -> Library {
     Library::rust("hyper")
@@ -32,7 +32,7 @@ pub fn library() -> Library {
                 "websocket",
                 "ws",
             ],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         // Not every client has all of these.
         .calls(
@@ -56,7 +56,7 @@ pub fn library() -> Library {
                 "websocket",
                 "ws",
             ],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         .methods(
             &[
@@ -66,29 +66,29 @@ pub fn library() -> Library {
                 "isahc::Request",
             ],
             &["uri"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &["axum::extract::Request"],
             &["uri_mut", "url_mut"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .methods(
             &["http::Request", "hyper::Request"],
             &["uri_mut"],
-            does(SEND_DATA, 1),
+            does(SEND_REQUEST, 1),
         )
         .calls(
             &["http::Request", "hyper::Request"],
             &["url_mut"],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         .calls(
             &["http::Request", "hyper::Request", "isahc::Request"],
             &[
                 "connect", "delete", "get", "head", "options", "patch", "post", "put", "trace",
             ],
-            does(SEND_DATA, 0),
+            does(SEND_REQUEST, 0),
         )
         .packages(&["hyper*"], PackageFact::OtherClient)
         .packages(&["isahc*"], PackageFact::OtherClient)

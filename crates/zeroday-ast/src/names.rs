@@ -367,6 +367,12 @@ impl Names {
         known.chain(same.iter().map(|name| Written { name, star: None }))
     }
 
+    /// The full names, and those before a `pub use` was followed.
+    pub fn with_written(&self, id: NodeId) -> impl Iterator<Item = &str> {
+        let written = self.written(id).map(|written| written.name);
+        self.globals(id).iter().map(String::as_str).chain(written)
+    }
+
     /// The full names without guesses.
     pub(crate) fn certain(&self, id: NodeId) -> &[String] {
         match self.origins.get(&id) {

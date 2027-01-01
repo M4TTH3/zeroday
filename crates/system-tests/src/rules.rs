@@ -1,9 +1,9 @@
 use zeroday::plugins;
 use zeroday::rules::{self, Adjust, Decision};
 use zeroday::sdk::{
-    Code, Concept, Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx, SEND_DATA,
-    Taint, Trust, any_of, call, calls_that, field, input_of_type, inputs_of, parse_to_number,
-    web_request_params,
+    Code, Concept, Example, FileCx, Findings, Kind, Limits, Literal, Plugin, ProjectCx,
+    SEND_REQUEST, Taint, Trust, any_of, call, calls_that, field, input_of_type, inputs_of,
+    parse_to_number, web_request_params,
 };
 
 use crate::libraries::SPEND_MONEY;
@@ -45,7 +45,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         rules::CommandInjection,
         rules::RequestForgery,
         rules::ArchivePath,
-        Visitors("sends-data", SEND_DATA),
+        Visitors("sends-data", SEND_REQUEST),
         Visitors("spends-money", SPEND_MONEY),
         Sql("sql-fast", Taint::fast),
         Sql("sql-normal", |sql| sql),
@@ -83,6 +83,18 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
                 .cleaned_by(any_of(cx.calls("crate::text::excape")))
         }),
         UnwrapInTests("no-data").with_taint(|_, taint| taint),
+        // Takes away what the rule looks for.
+        Visitors("sends-nothing", SEND_REQUEST).with_taint(|_, _| {
+            Taint::new()
+                .source(web_request_params())
+                .sink(call("sqlx::query").arg(0))
+        }),
+        // Only the user knows what the sink does.
+        Sql("own-sink", |_| {
+            Taint::new()
+                .source(web_request_params())
+                .sink(call("crate::run_raw").arg(0))
+        }),
         // Only looks at the database, and not at what a visitor sends.
         Handlers("own-data-less").with_taint(|_, _| {
             Taint::new()
@@ -147,6 +159,7 @@ pub fn all() -> Vec<Box<dyn Plugin>> {
         Broken,
         TooMuch,
         WrongExamples,
+        LibraryExample,
         OneExample(
             "many-findings",
             "fn f() { a.unwrap(); b.unwrap(); c.unwrap(); }".into()
@@ -631,6 +644,32 @@ impl Plugin for WrongExamples {
             Example::bug("gaurded", "fn wrong_name() { x.unwrap(); }"),
             Example::bug("guarded", "fn does_not_parse( { x.unwrap(); }"),
         ]
+    }
+}
+
+/// Its example is only a bug for somebody who knows the library.
+struct LibraryExample;
+
+impl Plugin for LibraryExample {
+    fn id(&self) -> &'static str {
+        "library-example"
+    }
+
+    fn check_project(&self, cx: &ProjectCx, out: &mut Findings) {
+        let calls = Taint::new()
+            .source(web_request_params())
+            .sink(calls_that(SPEND_MONEY));
+        for route in cx.taint(calls) {
+            out.report_route(&route, "a visitor spends money")
+                .dismiss_if_yes("fine", "Is it fine?");
+        }
+    }
+
+    fn examples(&self) -> Vec<Example> {
+        let code = "async fn pay(Query(sum): Query<String>, client: billing::Client) {
+            client.refund(&sum);
+        }";
+        vec![Example::bug("fine", code)]
     }
 }
 

@@ -69,7 +69,7 @@ To guess less, use `is_surely_named` and `sure_targets` for what makes code fine
 
 **For libraries that zeroday does not know**
 
-Say once what the calls of a library do, and every rule knows it. Start the program with `zeroday::run_with(rules, [billing()])`. A rule can also ask for all calls that do something, in any library, with `calls_that(SEND_DATA)`. [How that works](docs/rules.md#say-what-a-library-does)
+Say once what the calls of a library do, and every rule that follows data knows it. Start the program with `zeroday::run_with(rules, [my_library()])`. A rule can also ask for all calls that do something, in any library, with `calls_that(SEND_REQUEST)`. [How that works](docs/rules.md#say-what-a-library-does)
 
 **For your AI agent**
 

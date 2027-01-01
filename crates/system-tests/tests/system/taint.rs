@@ -393,7 +393,7 @@ fn settings_for_data_that_do_nothing_are_problems() {
     };
     let expected = [
         typo(r#"calls("crate::text::excape")"#),
-        r#". cleaned_by("any_of in rules.rs:79") in rule own-data-typo got no code it could check"#
+        r#". cleaned_by("any_of in rules.rs:83") in rule own-data-typo got no code it could check"#
             .to_owned(),
         typo(r#"source("crate::User::boi")"#),
         ". with_taint changes nothing in rule no-data, because it follows no data".to_owned(),

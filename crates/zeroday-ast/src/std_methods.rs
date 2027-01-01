@@ -272,6 +272,17 @@ pub fn has_itself(ty: &str, function: &str) -> bool {
     is_method || of(FUNCTIONS).is_some_and(|own| is_in(own, function))
 }
 
+/// Whether a type of the standard library has a method, also one of a trait.
+pub fn has_method(ty: &str, method: &str) -> bool {
+    has(ty, method) || has_itself(ty, method)
+}
+
+/// Whether some type of the standard library has a method with this name. So a `get` does not say
+/// much about what it is called on.
+pub fn is_common(method: &str) -> bool {
+    METHODS.values().any(|methods| methods.contains(method))
+}
+
 /// The types whose methods say what somebody means with a name such as `len`, if we do not know the
 /// type. Nobody would call something `trim` that does more than looking.
 const PLAIN_TYPES: &[&str] = &[
@@ -372,7 +383,7 @@ pub fn takes_a_number(method: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_change_by_name, has, has_itself, only_looks_at};
+    use super::{can_change_by_name, has, has_itself, has_method, is_common, only_looks_at};
 
     #[test]
     fn own_methods_are_known_by_the_last_name() {
@@ -383,6 +394,13 @@ mod tests {
         assert!(!has("reqwest::Client", "get"));
         // Reading is in a trait, and a trait of the project can have a `read` as well.
         assert!(!has("std::fs::File", "read"));
+    }
+
+    #[test]
+    fn many_types_have_a_common_method() {
+        assert!(is_common("get") && is_common("send") && !is_common("fetch"));
+        assert!(has_method("std::sync::Arc", "clone") && has_method("Option", "take"));
+        assert!(!has_method("std::sync::Arc", "take") && !has_method("billing::Client", "get"));
     }
 
     #[test]
