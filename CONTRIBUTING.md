@@ -38,7 +38,7 @@ For a kind of Rust code that zeroday does not read well yet:
 2. Turn it into steps in `crates/zeroday-rust/src/steps.rs`, in `steps_of` or `statement`. The top of this file says what is where. Nothing warns you if you forget a kind, and then no code in it has steps.
 3. Write a test with the steps that you expect in `crates/zeroday-rust/tests/steps.rs`.
 
-Another language needs its own crate, like `zeroday-rust`. It fills a `TreeBuilder` with the code of a file, and `TreeBuilder::new` gets what turns that code into steps, which has to implement `Language`. The docs of `Language` say what both have to give. The test `a_language_only_has_to_give_steps` in `crates/zeroday-ast/tests/steps.rs` has a very small one, and `crates/zeroday-flow/tests/steps_by_hand.rs` one that data is followed in.
+Another language needs its own crate, like `zeroday-rust`. It fills a `TreeBuilder` with the code of a file, and `TreeBuilder::new` gets what turns that code into steps, which has to implement `Language`. The docs of `Language` say what both have to give. The test `a_language_only_has_to_give_steps` in `crates/zeroday-ast/tests/all/steps.rs` has a very small one, and `crates/zeroday-flow/tests/all/steps_by_hand.rs` one that data is followed in.
 
 ## Tests
 
@@ -51,6 +51,12 @@ id.unwrap() // expect: unwrap
 A `// route: sql-injection` marks the lines on the way to an issue.
 
 If a large project shows a mistake in zeroday, write a small version of it in the folder `real_bugs` and work with that. A scan of the project itself takes long.
+
+All files in `tests/all` of a crate are one program, because every test program has most of zeroday in it. So a new file also needs a line in `main.rs` next to it. To run only one file, give its name:
+
+```bash
+cargo test -p zeroday-flow --test all taint::
+```
 
 Some changes need more than `cargo test`:
 
@@ -79,6 +85,12 @@ bench/same.sh old/zeroday target/release/zeroday
 # busy-fast and busy-precise. They follow far more than usual.
 RULES=busy-normal cargo run --release -p system-tests -- scan path/to/repo --out zeroday-out --no-triage
 ```
+
+## Disk space and debuggers
+
+`target` grows with every new version of Rust and of the libraries, and cargo never deletes the old files. `scripts/clean.sh` deletes the ones that were not used in the last 3 days.
+
+To keep `target` small, errors say the line, but a debugger cannot show variables. If you need them, set `CARGO_PROFILE_DEV_DEBUG=full` for that build.
 
 ## Release a new version
 
