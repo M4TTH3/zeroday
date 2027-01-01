@@ -909,6 +909,37 @@ b0:  _0 = call a()
     );
 }
 
+/// Its input is read like the one of `matches!` because of its name, but it can also leave.
+#[test]
+fn an_own_macro_with_such_a_name_can_leave() {
+    check(
+        r#"macro_rules! need_matches { ($x:expr, $y:pat) => { if !matches!($x, $y) { return; } } }
+fn f(a: A) { need_matches!(a, Some(_)); c(); }"#,
+        r#"
+b0:  a = input 0
+     branch b5 or b1
+b1:  _1 = ref a
+     mark Some(_) is true
+     goto b4
+b2:  mark Some(_) is false
+     goto b3
+b3:  end never
+b4:
+     _2 = const ()
+     goto b6
+b5:  _2 = const ()
+     goto b6
+b6:  _3 = call need_matches!(_2)
+     branch b7 or b8
+b7:  _4 = unknown []
+     end return _4
+b8:  _5 = call c()
+     mark last value { need_matches!(a, Some(_)); c..
+     end
+"#,
+    );
+}
+
 /// `AnyExit`, and `EndlessHasEnd`.
 #[test]
 fn nobody_reads_how_your_own_macro_leaves() {

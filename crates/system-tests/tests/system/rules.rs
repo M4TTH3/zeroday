@@ -231,6 +231,34 @@ fn check_is_found_through_a_helper() {
     test.scan().assert_expected();
 }
 
+/// A macro that ends like `matches!` is read like one, but this one can leave before the check.
+#[test]
+fn an_own_macro_that_leaves_comes_before_the_check() {
+    for name in ["need_kind", "need_matches"] {
+        let code = format!(
+            "macro_rules! {name} {{
+    ($value:expr, $wanted:pat) => {{ if !matches!($value, $wanted) {{ return; }} }};
+}}
+pub fn edit(kind: Option<u8>) {{
+    {name}!(kind, Some(_));
+    check_permission();
+}}
+pub fn show(kind: Option<u8>) {{
+    check_permission();
+    {name}!(kind, Some(_));
+}}
+"
+        );
+        let test = SystemTest::new()
+            .rules("check-permission")
+            .file("src/auth.rs", "pub fn check_permission() {}")
+            .file("src/handlers/user.rs", &code);
+        let issues = test.scan().issues();
+        assert_eq!(issues.len(), 1, "{name} {issues:?}");
+        assert_eq!(issues[0]["line"], 4, "{name} {issues:?}");
+    }
+}
+
 #[test]
 fn rule_can_use_the_tree() {
     let test = SystemTest::fixture("orders").rules("approved-orders");
