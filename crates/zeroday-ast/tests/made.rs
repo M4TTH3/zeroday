@@ -482,6 +482,27 @@ fn a_file_can_use_macros_thousands_of_times() {
     assert_eq!(made(&code), ["one"]);
 }
 
+/// Each of them leads to all of them again. The scan says what could be missing after that.
+#[test]
+fn macros_with_one_name_can_call_themselves() {
+    let code = |count: usize, call: &str| {
+        let clean = "macro_rules! clean { ($x:expr) => { clean!($x) } }".repeat(count);
+        format!(
+            "macro_rules! m {{ ($a:ident) => {{ fn $a() {{}} }} }}
+            macro_rules! outer {{ ($a:ident) => {{ m!($a); }} }}
+            {clean} {call} m!(one); outer!(two);"
+        )
+    };
+    assert_eq!(made(&code(300, "")), ["one", "two"]);
+    let code = code(300, "fn f(name: u8) { clean!(name); }");
+    let start = std::time::Instant::now();
+    assert_eq!(made(&code), ["one"]);
+    let project = project(&[("src/lib.rs", &code)]);
+    assert_eq!(project.unclear_macros().collect::<Vec<_>>(), ["m"]);
+    let time = start.elapsed();
+    assert!(time.as_secs() < 60, "{time:?}");
+}
+
 /// The macros, the types and the code can all be in different files.
 #[test]
 fn a_type_from_a_macro_of_another_file_is_known() {

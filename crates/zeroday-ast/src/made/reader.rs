@@ -24,6 +24,10 @@ const MAX_VALUES_IN_FILE: usize = 50_000;
 /// of its input reads a long list many times.
 const MAX_WORDS_IN_FILE: usize = 300_000;
 
+/// How many calls in other macros the macros of one file can lead to. Several can have the same name,
+/// and if each of them calls that name again, there are more and more calls.
+const MAX_CALLS_IN_FILE: usize = 100_000;
+
 /// Longer texts are never a name or a type that we know.
 const MAX_TEXT: usize = 200;
 
@@ -274,6 +278,8 @@ pub struct Reader<'p> {
     values_left: usize,
     /// How many more words we read of what macros give to each other.
     words_left: usize,
+    /// How many more calls in other macros we read.
+    calls_left: usize,
 }
 
 /// One call of a macro.
@@ -315,6 +321,7 @@ impl<'p> Reader<'p> {
             left: MAX_IN_FILE,
             values_left: MAX_VALUES_IN_FILE,
             words_left: MAX_WORDS_IN_FILE,
+            calls_left: MAX_CALLS_IN_FILE,
         }
     }
 
@@ -377,7 +384,7 @@ impl<'p> Reader<'p> {
             step += 1;
         }
         while let Some((call, words)) = todo.pop() {
-            if self.left == 0 {
+            if self.left == 0 || self.calls_left == 0 && !call.is_first {
                 self.found.cut.push(call.definition);
                 continue;
             }
@@ -399,6 +406,12 @@ impl<'p> Reader<'p> {
                 self.found.cut.push(call.definition);
             }
             for (inner, here, words) in self.calls_in(&given) {
+                let count = inner.definitions.len();
+                self.calls_left = self.calls_left.saturating_sub(count);
+                if self.calls_left == 0 {
+                    self.found.cut.extend(&inner.definitions);
+                    continue;
+                }
                 for &definition in &inner.definitions {
                     let Some(maker) = self.makers.get(&definition) else {
                         continue;
