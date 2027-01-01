@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use zeroday_ast::{ExitKind, Gives, NodeId, VariableId, can_change_by_name, gives, only_looks};
+use zeroday_ast::{ExitKind, Gives, NodeId, VariableId, can_change_by_name, gives};
 
 use crate::{Code, Kind};
 
@@ -497,7 +497,7 @@ impl<'a> Known<'a> {
 /// `write!(name, "3")` do.
 fn can_write(code: Code) -> bool {
     let is_macro = matches!(code.kind(), Kind::Macro { .. });
-    is_macro && !code.library_macro().is_some_and(only_looks)
+    is_macro && !code.only_looks()
 }
 
 /// Whether this is an input such as `user: User`, which nobody can change. The type of a variable

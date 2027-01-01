@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use zeroday_ast::{
     File, HttpMethod, Kind, Literal, NodeId, Order, Place, Project, Tree, UNKNOWN, VariableId,
-    macro_name,
+    is_select, macro_name,
 };
 
 use super::addresses::{self, join};
@@ -913,7 +913,8 @@ impl<'a> RouterWalk<'a> {
         let name = file.tree.kind(path).name();
         let name = name.map_or("", |name| file.tree.text(name));
         match macro_name(self.project, file, path) {
-            Some("vec" | "smallvec" | "join" | "try_join" | "select") => self.only(up),
+            Some("vec" | "smallvec" | "join" | "try_join") => self.only(up),
+            _ if is_select(self.project, up.at) => self.only(up),
             _ if names::lists_routes(name) => self.only(up),
             Some("assert" | "assert_eq" | "debug" | "format" | "info" | "println" | "trace") => {
                 Vec::new()

@@ -249,11 +249,6 @@ pub fn moves_a_value(libraries: &Libraries, function: &str) -> bool {
     is_it(function) || !function.starts_with("std::") && is_it(&format!("std::{function}"))
 }
 
-/// Macros that wait for all arguments and give a tuple with what each gave.
-pub fn joins(macro_name: &str) -> bool {
-    matches!(macro_name, "join" | "try_join")
-}
-
 /// Whether a method is not the one of the standard library, because of what it gets. There `count`
 /// gets nothing and `filter` gets a closure, so `query.count("id").filter(name)` has other ones.
 pub fn is_another(libraries: &Libraries, method: &str, file: &File, args: &[NodeId]) -> bool {
@@ -341,23 +336,6 @@ pub fn only_describes(libraries: &Libraries, method: &str) -> bool {
     method.starts_with("is_")
         || method.starts_with("has_")
         || libraries.named(method).is(CallFact::Describes)
-}
-
-/// Which arguments are in the result of a macro.
-pub fn macro_(name: &str) -> Option<Passes> {
-    Some(match name {
-        "format" | "format_args" | "concat" | "vec" | "write" | "writeln" | "json" | "dbg"
-        | "try_join" | "join" | "try" | "ready" | "pin" | "params" | "named_params" => Passes::All,
-        "print" | "println" | "eprint" | "eprintln" | "panic" | "unreachable" | "todo"
-        | "unimplemented" | "assert" | "assert_eq" | "assert_ne" | "debug_assert"
-        | "debug_assert_eq" | "debug_assert_ne" | "matches" | "trace" | "debug" | "info"
-        | "warn" | "error" | "log" | "event" | "span" | "anyhow" | "eyre" | "bail" | "ensure"
-        | "env" | "option_env" | "include_str" | "include_bytes" | "line" | "file" | "column"
-        | "module_path" | "stringify" | "cfg" => Passes::Nothing,
-        // From `sqlx`, where the command has to be a text in the code.
-        "query" | "query_as" | "query_scalar" | "query_file" | "query_file_as" => Passes::Nothing,
-        _ => return None,
-    })
 }
 
 /// Whether a function runs what it gets at the same time as what comes next.
@@ -455,11 +433,6 @@ pub fn most_inputs(libraries: &Libraries, method: &str) -> usize {
     let has_two =
         effect.passes == Some(Passes::ClosureOrOther) || effect.of_result == Some(OfResult::Both);
     if has_two { 2 } else { 1 }
-}
-
-/// Whether a macro makes an error out of a text, or returns with one.
-pub fn makes_an_error(name: &str) -> bool {
-    matches!(name, "anyhow" | "bail" | "ensure" | "eyre" | "format_err")
 }
 
 /// Methods that write over all of a list, and the number of the list, where 0 is the `x` in

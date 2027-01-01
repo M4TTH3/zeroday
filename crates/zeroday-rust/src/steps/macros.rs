@@ -1,7 +1,7 @@
 //! Calls of macros. Each one can read its inputs as it likes.
 
-use zeroday_ast::steps::{Callee, Difference, EndKind, Is, Sign, StepKind, Test, Var};
-use zeroday_ast::{ExitKind, Kind, NodeId, ends, macro_name};
+use zeroday_ast::steps::{Callee, Difference, EndKind, Var};
+use zeroday_ast::{CallFact, Kind, NodeId, is_select, macro_name};
 
 use super::Cutter;
 use super::means::Use;
@@ -23,44 +23,30 @@ impl Cutter<'_> {
             false => self.project.same_macro(call),
         };
         let place = same.unwrap_or(call);
-        let meaning = self.project.your_meaning(place);
-        if let Some(used) = meaning.and_then(|meaning| Use::of(self.tree, node, args, meaning)) {
+        let meaning = self.project.macro_meaning(place);
+        if let Some((meaning, seen)) = meaning
+            && seen.is_none_or(|seen| self.sees(seen))
+            && let Some(used) = Use::of(self.tree, node, args, meaning)
+        {
             return self.meaning(used);
         }
-        let file = self.project.file(place.file);
-        let name = macro_name(self.project, file, file.tree.name_node(place.node));
-        let can_leave = name.is_none() && self.sees(Difference::AnyExit);
-        let name = name.unwrap_or_default();
-        if matches!(name, "select" | "select_biased") {
+        if is_select(self.project, place) {
             return match self.sees(Difference::OneRound) {
                 true => self.select_once(node, args),
                 false => self.select(node, args),
             };
         }
-        let is_check = matches!(name, "assert" | "ensure") && !args.is_empty();
-        if let Some((how, false)) = ends(self.project, place)
-            && (is_check || self.sees(Difference::AssertEqual))
-        {
-            // Only a debug build has it.
-            match name.starts_with("debug_") {
-                true => {
-                    self.maybe(node, |cutter| {
-                        cutter.check(node, name, how, args);
-                        Box::default()
-                    });
-                }
-                false => self.check(node, name, how, args),
-            }
-            self.done(node);
-            return None;
-        }
-        if name != "ready" && self.has_parts(node) {
+        let file = self.project.file(place.file);
+        let name = macro_name(self.project, file, file.tree.name_node(place.node));
+        let can_leave = name.is_none() && self.sees(Difference::AnyExit);
+        let effect = self.project.libraries().of_macro(name.unwrap_or_default());
+        if self.has_parts(node) {
             let value = self.answer(node);
             return Some(value);
         }
         // `debug!` only reads its inputs if somebody wants to see them, and `defer!` later.
         let always_runs = !self.sees(Difference::MaybeSkipped);
-        let args = match always_runs || name == "ready" || runs_its_inputs(name) {
+        let args = match always_runs || effect.is(CallFact::RunsInputs) {
             true if always_runs && self.is_own_matches(path, args) => args
                 .iter()
                 .flat_map(|&arg| self.maybe(arg, |cutter| cutter.macro_inputs(&[arg])))
@@ -72,9 +58,6 @@ impl Cutter<'_> {
                 self.maybe(node, |cutter| cutter.macro_inputs(args))
             }
         };
-        if name == "ready" && self.sees(Difference::Ready) {
-            self.leave_if_not_ready(node);
-        }
         let given = self.call(node, Callee::Macro(path), args);
         if can_leave {
             self.leave_any(node, given);
@@ -97,61 +80,6 @@ impl Cutter<'_> {
         given
             .map(|(&arg, given)| given.unwrap_or_else(|| self.nothing(arg)))
             .collect()
-    }
-
-    /// Without an answer yet, `ready!` ends the function, and the caller asks again later.
-    fn leave_if_not_ready(&mut self, node: NodeId) {
-        let (go_on, leave) = (self.out.block(), self.out.block());
-        self.out.any_of(node, vec![go_on, leave]);
-        self.out.start(leave);
-        self.done(node);
-        let kind = EndKind::Leave {
-            how: Some(ExitKind::Return),
-            value: None,
-        };
-        self.out.end(node, kind);
-        self.out.start(go_on);
-    }
-
-    /// The inputs of something like `assert!(a && b)`, which only goes on if both are true.
-    fn check(&mut self, node: NodeId, name: &str, how: ExitKind, args: &[NodeId]) {
-        // The first ones are always read, and the others are for the message.
-        let is_equal = name.ends_with("_eq");
-        let is_not_equal = name.ends_with("_ne");
-        let count = 1 + usize::from(is_equal || is_not_equal);
-        let (first, others) = args.split_at(args.len().min(count));
-        let yes = match *first {
-            [one] if count == 1 => {
-                let no = self.out.block();
-                self.test(one, no);
-                let yes = self.out.current();
-                self.out.start(no);
-                yes
-            }
-            _ => {
-                let args = self.macro_inputs(first);
-                let sign = if is_equal {
-                    Sign::Equal
-                } else {
-                    Sign::NotEqual
-                };
-                let on = self.made(node, |to| StepKind::Op { to, sign, args });
-                let (yes, no) = (self.out.block(), self.out.block());
-                self.split_to(node, Test { on, is: Is::True }, yes, no);
-                self.answers(node, false, no)
-            }
-        };
-        let others = self.macro_inputs(others);
-        self.done(node);
-        let value = (how == ExitKind::Error).then(|| {
-            // Something is made of the message, and nobody knows what.
-            let uses = others;
-            let error = self.made(node, |to| StepKind::Unknown { to, uses });
-            self.failed_with(node, error)
-        });
-        let how = Some(how);
-        self.out.end(node, EndKind::Leave { how, value });
-        self.out.resume(yes);
     }
 
     /// Whether this is a `stream! { yield x; }` with a body of its own.
@@ -238,49 +166,4 @@ impl Cutter<'_> {
         self.done(node);
         given
     }
-}
-
-/// Whether a macro always runs what is in it, right where it is. For all others, nobody knows.
-/// The ones that end a function are in [`ends`].
-fn runs_its_inputs(name: &str) -> bool {
-    matches!(
-        name,
-        "addr_of"
-            | "addr_of_mut"
-            | "anyhow"
-            | "bail"
-            | "btreemap"
-            | "cfg_if"
-            | "dbg"
-            | "eprint"
-            | "eprintln"
-            | "eyre"
-            | "format"
-            | "format_args"
-            | "formatdoc"
-            | "hashmap"
-            | "hashset"
-            | "indexmap"
-            | "join"
-            | "json"
-            | "matches"
-            | "miette"
-            | "panic"
-            | "pin"
-            | "pin_mut"
-            | "print"
-            | "println"
-            | "query"
-            | "query_as"
-            | "query_scalar"
-            | "smallvec"
-            | "todo"
-            | "try"
-            | "try_join"
-            | "unimplemented"
-            | "unreachable"
-            | "vec"
-            | "write"
-            | "writeln"
-    )
 }

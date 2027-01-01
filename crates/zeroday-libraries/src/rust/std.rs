@@ -2,6 +2,7 @@
 //! functions.
 
 mod functions;
+mod macros;
 mod methods;
 mod types;
 
@@ -10,9 +11,8 @@ use zeroday_ast::{
 };
 
 pub fn library() -> Library {
-    dangerous(functions::add(types::add(methods::add(Library::rust(
-        "std",
-    )))))
+    let library = types::add(methods::add(Library::rust("std")));
+    dangerous(macros::checks(macros::add(functions::add(library))))
 }
 
 /// The modules with the functions of `std::fs`.

@@ -13,6 +13,7 @@ impl Library {
             problem: _,
             calls,
             macros,
+            macros_anywhere,
             entries,
             types,
             insides,
@@ -25,6 +26,11 @@ impl Library {
         all.extend(calls.iter().map(|call| line(&call.entry())));
         let macros = macros.iter();
         all.extend(macros.map(|one| format!("macro {}: {}", one.call, one.text)));
+        let anywhere = macros_anywhere.iter();
+        all.extend(anywhere.map(|(one, seen)| match seen {
+            Some(seen) => format!("macro ..::{}: {} ({seen:?})", one.call, one.text),
+            None => format!("macro ..::{}: {}", one.call, one.text),
+        }));
         all.extend(
             types
                 .iter()

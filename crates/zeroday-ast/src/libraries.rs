@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::Framework;
 use crate::name::problem_of;
-use crate::steps;
+use crate::steps::{self, Difference};
 
 mod all;
 mod effect;
@@ -113,6 +113,8 @@ pub struct Library {
     calls: Vec<Described>,
     /// See [`Library::macro_means`].
     macros: Vec<Arc<MacroMeaning>>,
+    /// See [`Facts::macro_anywhere`].
+    macros_anywhere: Vec<(Arc<MacroMeaning>, Option<Difference>)>,
     /// What [`Facts`] adds.
     entries: Vec<Entry>,
     types: Vec<(&'static str, TypeFact)>,
@@ -136,6 +138,7 @@ impl Library {
             problem: None,
             calls: Vec::new(),
             macros: Vec::new(),
+            macros_anywhere: Vec::new(),
             entries: Vec::new(),
             types: Vec::new(),
             insides: Vec::new(),
@@ -197,7 +200,7 @@ impl Library {
     /// `Some`, `None`, blocks and the names of the inputs. An `if` can also ask `cfg!(..)`. A scan
     /// stops if there is anything else in it.
     pub fn macro_means(mut self, call: &'static str, code: &'static str) -> Self {
-        match MacroMeaning::new(call, code) {
+        match MacroMeaning::with_full_name(call, code) {
             Ok(meaning) => self.macros.push(Arc::new(meaning)),
             Err(problem) => {
                 self.problem.get_or_insert(problem);
@@ -228,7 +231,9 @@ impl Library {
     /// Why nobody can read what one of its macros stands for, if there is one like that.
     #[doc(hidden)]
     pub fn wrong_code(&self, language: &dyn steps::Language) -> Option<String> {
-        let mut codes = self.macros.iter().map(|meaning| meaning.code(language));
+        let anywhere = self.macros_anywhere.iter().map(|(meaning, _)| meaning);
+        let all = self.macros.iter().chain(anywhere);
+        let mut codes = all.map(|meaning| meaning.code(language));
         let problem = codes.find_map(Result::err)?;
         Some(format!("in the library file {}, {problem}", self.name))
     }
@@ -304,6 +309,16 @@ fn can_be_of_any(name: &str) -> String {
 /// `*HashMap` also is for a `FxHashMap`. For a call that [`returns`] a type, `open*` is every name
 /// that starts like this.
 pub trait Facts: Sized {
+    /// The same as [`Library::macro_means`] for a macro with this last name, whatever library has it,
+    /// such as `ensure!($ok, $message..)`. With a [`Difference`], it is a call for everybody who does
+    /// not see that.
+    fn macro_anywhere(
+        self,
+        call: &'static str,
+        code: &'static str,
+        seen: Option<Difference>,
+    ) -> Self;
+
     /// Many functions that are not called with a dot, such as the `open` and `create` of
     /// `std::fs::File`. Every owner has every name.
     fn calls(self, owners: &[&'static str], names: &[&'static str], effect: Effect) -> Self;
@@ -312,7 +327,7 @@ pub trait Facts: Sized {
     fn methods(self, types: &[&'static str], names: &[&'static str], effect: Effect) -> Self;
 
     /// Everything with one of these last names, whatever type or module has it. Only for names that
-    /// mean the same almost everywhere, or that only one library has.
+    /// mean the same almost everywhere, or that only one library has. A macro has a `!` at the end.
     fn named(self, names: &[&'static str], effect: Effect) -> Self;
 
     /// The same, but only with so many arguments. The value before the dot is one of them.
@@ -343,6 +358,21 @@ pub trait Facts: Sized {
 }
 
 impl Facts for Library {
+    fn macro_anywhere(
+        mut self,
+        call: &'static str,
+        code: &'static str,
+        seen: Option<Difference>,
+    ) -> Self {
+        match MacroMeaning::new(call, code) {
+            Ok(meaning) => self.macros_anywhere.push((Arc::new(meaning), seen)),
+            Err(problem) => {
+                self.problem.get_or_insert(problem);
+            }
+        }
+        self
+    }
+
     fn calls(mut self, owners: &[&'static str], names: &[&'static str], effect: Effect) -> Self {
         self.add(owners, names, false, &effect);
         self

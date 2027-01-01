@@ -1,6 +1,8 @@
 //! `sqlx`.
 
-use zeroday_ast::{Facts, Library, RUN_SQL, WRITE_FILE, does, returns};
+use zeroday_ast::{
+    CallFact, Facts, Library, Passes, RUN_SQL, WRITE_FILE, does, is, passes, returns,
+};
 
 pub fn library() -> Library {
     let library = Library::rust("sqlx")
@@ -53,7 +55,13 @@ pub fn library() -> Library {
             &["sqlx::sqlite::SqliteConnectOptions"],
             &["filename"],
             does(WRITE_FILE, 1),
-        );
+        )
+        // The command has to be a text in the code.
+        .named(
+            &["query!", "query_as!", "query_scalar!"],
+            passes(Passes::Nothing).and(is(&[CallFact::OnlyLooks, CallFact::RunsInputs])),
+        )
+        .named(&["query_file!", "query_file_as!"], passes(Passes::Nothing));
     with_types(library)
 }
 

@@ -104,6 +104,15 @@ pub enum Fits {
 }
 
 impl MacroMeaning {
+    /// The same as [`MacroMeaning::new`], and the name has to say which library it is from.
+    pub(super) fn with_full_name(call: &'static str, text: &'static str) -> Result<Self, String> {
+        let meaning = Self::new(call, text)?;
+        match meaning.name.contains("::") {
+            true => Ok(meaning),
+            false => Err(super::can_be_of_any(meaning.name)),
+        }
+    }
+
     /// Reads how the macro is used. An error says what is wrong with that.
     pub(super) fn new(call: &'static str, text: &'static str) -> Result<Self, String> {
         let wrong = |what: String| {
@@ -120,9 +129,6 @@ impl MacroMeaning {
         let name = &call[..=path.len()];
         if let Some(problem) = problem_of(path) {
             return Err(problem);
-        }
-        if !path.contains("::") {
-            return Err(super::can_be_of_any(name));
         }
         let mut inputs: Vec<&str> = inputs.split(',').map(str::trim).collect();
         // There can be a comma after the last one, or nothing at all.
@@ -276,14 +282,54 @@ impl PlainCode {
         found
     }
 
-    /// How many comparisons such as `a == b` it has.
-    pub fn comparisons(&self) -> usize {
+    /// The only comparison such as `a == b`. An answer about the macro is about that one. `None` if
+    /// there are several, or none.
+    pub fn comparison(&self) -> Option<&PlainQuestion> {
         let all = self.all().into_iter();
-        let questions = all.filter(|code| match code {
-            PlainCode::If { question, .. } => !question.sides().is_empty(),
-            _ => false,
+        let mut questions = all.filter_map(|code| match code {
+            PlainCode::If { question, .. } => Some(question.inner()),
+            _ => None,
         });
-        questions.count()
+        let first = questions.find(|question| !question.sides().is_empty())?;
+        let is_only = questions.all(|question| question.sides().is_empty());
+        is_only.then_some(first)
+    }
+
+    /// The questions that have a known answer after this, because the function ends if they have the
+    /// other one. None of them starts with a `!`.
+    pub fn checks(&self) -> Vec<(&PlainQuestion, bool)> {
+        let mut found = Vec::new();
+        let mut todo = vec![self];
+        while let Some(code) = todo.pop() {
+            match code {
+                PlainCode::Block { body, value } => {
+                    todo.extend(body.iter().chain(value.as_deref()))
+                }
+                PlainCode::If {
+                    question,
+                    then,
+                    otherwise,
+                } => {
+                    let goes_on = |code: &PlainCode| !code.always_leaves();
+                    let if_yes = goes_on(then);
+                    if if_yes != otherwise.as_deref().is_none_or(goes_on) {
+                        found.push((question.inner(), if_yes == question.is_plain()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.retain(|(question, _)| !matches!(question, PlainQuestion::Build));
+        found
+    }
+
+    /// Whether not every build runs the same code.
+    pub fn depends_on_build(&self) -> bool {
+        let is_build = |code: &PlainCode| match code {
+            PlainCode::If { question, .. } => matches!(question.inner(), PlainQuestion::Build),
+            _ => false,
+        };
+        self.all().into_iter().any(is_build)
     }
 
     /// Whether the code after it never runs.
@@ -335,6 +381,15 @@ impl PlainQuestion {
             inner = inside;
         }
         inner
+    }
+
+    /// Whether a yes here is a yes for the question inside, so there is no `!`, or two of them.
+    fn is_plain(&self) -> bool {
+        let (mut inner, mut is_plain) = (self, true);
+        while let PlainQuestion::Not(inside) = inner {
+            (inner, is_plain) = (inside, !is_plain);
+        }
+        is_plain
     }
 
     /// Both sides of a comparison, or nothing.

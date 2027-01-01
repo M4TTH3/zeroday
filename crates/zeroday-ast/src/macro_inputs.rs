@@ -49,6 +49,7 @@ impl AllMacroInputs {
         let mut todo = Vec::new();
         let own: HashSet<&str> = project.all_macros().map(|(name, _)| name).collect();
         let is_own = |name: &str| own.contains(name);
+        let libraries = project.libraries();
         for (name, places) in project.all_macros() {
             for &at in places {
                 let tree = &project.file(at.file).tree;
@@ -57,7 +58,10 @@ impl AllMacroInputs {
                 let mut inputs = MacroInputs {
                     are_changed: false,
                     can_change: false,
-                    are_mixed: !words.arms().iter().all(|arm| arm.only_run_code(is_own)),
+                    are_mixed: !words
+                        .arms()
+                        .iter()
+                        .all(|arm| arm.only_run_code(libraries, is_own)),
                 };
                 let is_one = |&at: &usize| is_input(words.all[at]);
                 for input in (0..words.all.len()).filter(is_one) {

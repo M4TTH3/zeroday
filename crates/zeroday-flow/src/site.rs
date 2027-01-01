@@ -1768,7 +1768,10 @@ impl<'a> Sites<'a> {
             return false;
         };
         match code.what {
-            Callable::Macro => self.macro_name(node).is_some_and(library::joins),
+            Callable::Macro => self.macro_name(node).is_some_and(|name| {
+                let effect = self.project.libraries().of_macro(name);
+                effect.is(CallFact::SideBySide)
+            }),
             Callable::Function => {
                 code.args.len() > 1 && self.all_names_are(node, CallFact::SideBySide)
             }
@@ -2558,10 +2561,10 @@ impl<'a> Sites<'a> {
     }
 
     fn library_macro(&self, node: NodeId) -> Option<Passes> {
-        let name = self.macro_name(node)?;
-        match self.matcher.taint.through_errors && library::makes_an_error(name) {
+        let effect = self.project.libraries().of_macro(self.macro_name(node)?);
+        match self.matcher.taint.through_errors && effect.is(CallFact::MakesError) {
             true => Some(Passes::All),
-            false => library::macro_(name),
+            false => effect.passes,
         }
     }
 
@@ -2627,7 +2630,10 @@ impl<'a> Sites<'a> {
     fn gets_params(&self, args: &[NodeId]) -> bool {
         let last = args.last().filter(|&&arg| self.is_macro(arg));
         let name = last.and_then(|&last| self.macro_name(last));
-        matches!(name, Some("named_params" | "params"))
+        name.is_some_and(|name| {
+            let effect = self.project.libraries().of_macro(name);
+            effect.is(CallFact::ListsParams)
+        })
     }
 
     /// Whether a call to a database can give what it has just written there, as after

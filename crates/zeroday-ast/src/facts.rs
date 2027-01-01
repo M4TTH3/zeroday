@@ -149,7 +149,7 @@ pub enum CallFact {
     Next,
     /// A number and an item of the value before the dot, as after `list.enumerate()`.
     Numbered,
-    /// A tuple with one part for each argument, as after `a.zip(b)` and `join(a, b)`.
+    /// A tuple with one part for each argument, as after `a.zip(b)`, `join(a, b)` and `join!(a, b)`.
     SideBySide,
     /// What was there before, as after `map.insert(key, new)`.
     OldOne,
@@ -203,6 +203,32 @@ pub enum CallFact {
     ManyMeanings,
     /// It finds something by its key, and does not give back the key.
     LooksUp,
+
+    // Macros. They get code and not values.
+    /// It always runs all of its inputs, right where it is. Another one may run them later or not at
+    /// all, as `debug!` does.
+    RunsInputs,
+    /// It only looks at its inputs, and puts nothing into them. What it gives can have all of them
+    /// in it, as with `format!`.
+    OnlyLooks,
+    /// It makes a text of its inputs, as `format!` does.
+    ShowsInputs,
+    /// What it gives has the inputs in it, and not a copy or a reference.
+    KeepsInputs,
+    /// It only borrows its inputs, so they are still there after it.
+    BorrowsInputs,
+    /// It gives a list with its inputs as the items, as `vec![a, b]` does.
+    ListsInputs,
+    /// It gives values for the command of a database. The rows that this finds do not have them.
+    ListsParams,
+    /// It makes an error out of its inputs.
+    MakesError,
+    /// It always ends the function with an error that is made of its inputs.
+    Fails,
+    /// It always ends the function with a panic.
+    Panics,
+    /// Another library can have one with this name that does something else.
+    OnlyFromStd,
 
     // Databases.
     /// It gets a whole command. Its other arguments go to the database apart from that, so nothing

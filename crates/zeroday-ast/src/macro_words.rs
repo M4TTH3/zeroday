@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::format;
-use crate::looking_macros::only_looks;
 use crate::std_methods::can_change_by_name;
+use crate::{CallFact, Libraries};
 
 /// The kinds of inputs that can be code, apart from `block`.
 const CODE: &[&str] = &["expr", "expr_2021", "stmt", "tt"];
@@ -85,7 +85,7 @@ impl<'t> Words<'t> {
 
     /// Whether nothing from the code that this arm gets ends up in something else. For the macros that
     /// `is_own` knows, somebody else has to look at what they do.
-    pub fn only_run_code(&self, is_own: impl Fn(&str) -> bool) -> bool {
+    pub fn only_run_code(&self, libraries: &Libraries, is_own: impl Fn(&str) -> bool) -> bool {
         let mut uses: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut inputs = Vec::new();
         for (at, &word) in self.all.iter().enumerate() {
@@ -113,7 +113,7 @@ impl<'t> Words<'t> {
                 if is_field || new_names.contains(&at) {
                     continue;
                 }
-                match self.goes(at, &is_own) {
+                match self.goes(at, libraries, &is_own) {
                     Goes::Out => {}
                     Goes::Into(new) => {
                         let names = new.iter().map(|&at| self.all[at]);
@@ -128,7 +128,8 @@ impl<'t> Words<'t> {
     }
 
     /// Where the value of one word goes. This looks at larger and larger code around it.
-    fn goes(&self, at: usize, is_own: &impl Fn(&str) -> bool) -> Goes {
+    fn goes(&self, at: usize, libraries: &Libraries, is_own: &impl Fn(&str) -> bool) -> Goes {
+        let only_looks = |name| libraries.of_macro(name).is(CallFact::OnlyLooks);
         if let [".", "is_ok" | "is_err" | "is_some" | "is_none", ..] = self.all[at + 1..] {
             return Goes::Out;
         }
@@ -374,6 +375,7 @@ fn only_runs(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Words;
+    use crate::Libraries;
 
     /// Nobody checks the words of a macro that is never used, so brackets can be missing.
     #[test]
@@ -391,8 +393,8 @@ mod tests {
             let text = format!("macro_rules ! m {{ ( $b : block ) => {{ {text} }} ; }}");
             let words = Words::new(text.split(' ').collect());
             for words in words.arms().into_iter().chain([words]) {
-                words.only_run_code(|_| true);
-                words.only_run_code(|_| false);
+                words.only_run_code(&Libraries::none(), |_| true);
+                words.only_run_code(&Libraries::none(), |_| false);
             }
         }
     }

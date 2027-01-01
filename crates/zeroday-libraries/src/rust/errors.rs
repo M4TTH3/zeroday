@@ -20,4 +20,43 @@ pub fn library() -> Library {
                 .and(of_result(OfResult::AddsError))
                 .and(is(&[CallFact::GivesItself, CallFact::SameFields])),
         )
+        .named(
+            &["anyhow!"],
+            passes(Passes::Nothing).and(is(&[
+                CallFact::MakesError,
+                CallFact::OnlyLooks,
+                CallFact::RunsInputs,
+                CallFact::ShowsInputs,
+            ])),
+        )
+        .named(
+            &["eyre!"],
+            passes(Passes::Nothing).and(is(&[CallFact::MakesError, CallFact::RunsInputs])),
+        )
+        .named(&["format_err!"], is(&[CallFact::MakesError]))
+        .named(&["miette!"], is(&[CallFact::RunsInputs]))
+        // It could stand for a `return Err(..)`, but then a route would not show this line.
+        .named(
+            &["bail!"],
+            passes(Passes::Nothing).and(is(&[
+                CallFact::Fails,
+                CallFact::MakesError,
+                CallFact::OnlyLooks,
+                CallFact::RunsInputs,
+                CallFact::ShowsInputs,
+            ])),
+        )
+        .named(
+            &["ensure!"],
+            passes(Passes::Nothing).and(is(&[
+                CallFact::MakesError,
+                CallFact::OnlyLooks,
+                CallFact::ShowsInputs,
+            ])),
+        )
+        .macro_anywhere(
+            "ensure!($ok, $message..)",
+            "if !$ok { return Err($message); }",
+            None,
+        )
 }

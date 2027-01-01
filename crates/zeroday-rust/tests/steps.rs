@@ -1078,14 +1078,14 @@ b3:  _3 = call debug!(_1, _2)
 b4:  mark assert_eq!(a, 1) is true
      _7 = copy a
      _8 = call ask(_7)
-     branch b7 or b6
+     branch b6 or b7
 b5:  mark assert_eq!(a, 1) is false
      end crash
-b6:
-     end return
-b7:  _9 = call ready!(_8)
+b6:  _9 = copy _8.inside
      mark last value { debug!("{a}"); assert_eq!(a,..
      end
+b7:
+     end return
 "#,
         r#"
 b0:  a = input 0
@@ -1939,7 +1939,9 @@ b2:  mark a is false
      goto b5
 b3:  mark g() is true
      mark a && g() is true
-     goto b7
+     _11 = call last()
+     mark last value { billing::check!(a && g(), "n..
+     end
 b4:  mark g() is false
      goto b5
 b5:  mark a && g() is false
@@ -1952,10 +1954,6 @@ b6:  _4 = const "no {b}"
      _9 = unknown [_4, _5, _8]
      _10 = make {error: _9}
      end error _10
-b7:
-     _11 = call last()
-     mark last value { billing::check!(a && g(), "n..
-     end
 "#,
         ),
         (
@@ -1968,16 +1966,14 @@ b0:  a = input 0
      _2 = copy a
      branch _2 is true: b1, else b2
 b1:  mark a is true
-     goto b4
+     _5 = call last()
+     mark last value { billing::check!(a); last(); ..
+     end
 b2:  mark a is false
      goto b3
 b3:  _3 = const ()
      _4 = make {ok: _3}
      end return _4
-b4:
-     _5 = call last()
-     mark last value { billing::check!(a); last(); ..
-     end
 "#,
         ),
         // Nobody knows if the first pattern fits.
@@ -1991,14 +1987,11 @@ b0:  a = input 0
      _2 = ref b
      branch b1 or b2
 b1:  _3 = copy _2.inside
-     _4 = copy _3
-     goto b3
-b2:
-     end return
-b3:
-     c = copy _4
+     c = copy _3
      mark last value { let c = billing::wait!(b); }
      end
+b2:
+     end return
 "#,
         ),
         (
@@ -2015,10 +2008,7 @@ b1:  _3 = copy _2.error
      end error _4
 b2:  _5 = copy _2.ok
      _6 = make {some: _5}
-     _7 = copy _6
-     goto b3
-b3:
-     c = copy _7
+     c = copy _6
      mark last value { let c = billing::get!(b); }
      end
 "#,
@@ -2058,10 +2048,7 @@ b0:  a = input 0
 b1:  mark billing::same!(a, b) is true
      end return _2
 b2:  mark billing::same!(a, b) is false
-     _5 = copy _3
-     goto b3
-b3:
-     c = copy _5
+     c = copy _3
      mark last value { let c = billing::same!(a, b)..
      end
 "#,

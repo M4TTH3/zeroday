@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::{FileId, Kind, MacroMeaning, Place, Project};
+use crate::steps::Difference;
+use crate::{FileId, Kind, MacroMeaning, Place, Project, macro_name};
 
 /// Every use of a macro that somebody described with
 /// [`Library::macro_means`](crate::Library::macro_means).
@@ -30,6 +31,19 @@ impl Project {
         };
         let all: &MeantMacros = self.meant_macros.get_or_init(find);
         all.get(&call).map(|meaning| &**meaning)
+    }
+
+    /// What the macro in this call stands for, as the user or we say. See [`Libraries::meaning_of`]
+    /// for the [`Difference`].
+    pub fn macro_meaning(&self, call: Place) -> Option<(&MacroMeaning, Option<Difference>)> {
+        if let Some(yours) = self.your_meaning(call) {
+            return Some((yours, None));
+        }
+        let file = self.file(call.file);
+        let Kind::Macro { path, .. } = *file.tree.kind(call.node) else {
+            return None;
+        };
+        self.libraries().meaning_of(macro_name(self, file, path)?)
     }
 
     /// Whether a macro has the inputs here that somebody described.

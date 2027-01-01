@@ -3,7 +3,8 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use zeroday_ast::{
-    Certainty, File, FormatPart, Kind, Literal, NodeId, Place, Project, Span, Targets, Type,
+    CallFact, Certainty, File, FormatPart, Kind, Literal, NodeId, Place, Project, Span, Targets,
+    Type,
 };
 
 use crate::{RuleRun, Sources, secrets};
@@ -155,6 +156,15 @@ impl<'a> Code<'a> {
             return None;
         };
         zeroday_ast::macro_name(self.project(), self.source(), path)
+    }
+
+    /// Whether this is a macro of a library that only looks at its inputs, as `info!` does.
+    pub(crate) fn only_looks(self) -> bool {
+        let project = self.project();
+        let name = self.library_macro();
+        name.is_some_and(|name| project.libraries().of_macro(name).is(CallFact::OnlyLooks))
+            // No code in a library file can change a value.
+            || project.your_meaning(self.place).is_some()
     }
 
     /// The full names this may have, such as `sqlx::query` for a call, or

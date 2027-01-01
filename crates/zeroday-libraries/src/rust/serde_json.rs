@@ -1,6 +1,6 @@
 //! `serde_json`.
 
-use zeroday_ast::{Facts, Library, returns};
+use zeroday_ast::{CallFact, Facts, Library, Passes, is, passes, returns};
 
 pub fn library() -> Library {
     Library::rust("serde_json")
@@ -28,5 +28,9 @@ pub fn library() -> Library {
             &["serde_json"],
             &["to_writer", "to_writer_pretty"],
             returns("Result<(), serde_json::Error>"),
+        )
+        .named(
+            &["json!"],
+            passes(Passes::All).and(is(&[CallFact::OnlyLooks, CallFact::RunsInputs])),
         )
 }

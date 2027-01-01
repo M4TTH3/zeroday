@@ -2,9 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{
-    After, Answer, ExitKind, Gives, Known, NodeId, Waits, ends, gives, only_looks, waits,
-};
+use zeroday_ast::{After, Answer, ExitKind, Gives, Known, NodeId, Waits, ends, gives, waits};
 
 use super::case::{Case, Inside};
 use super::helper::{Made, without_a_look};
@@ -393,7 +391,7 @@ impl<'a> Facts<'a> {
             _ if ends(call.project(), call.place).is_some() => {}
             Some("ready" | "smallvec" | "vec") => self.note_unknown(fact, call, true),
             Some("try_join" | "write" | "writeln") => self.note_unknown(fact, call, false),
-            Some(name) if only_looks(name) || name.ends_with("_span") => {
+            Some(name) if call.only_looks() || name.ends_with("_span") => {
                 self.note_unknown(fact, call, false);
             }
             // It can have a `return` in it. For one of the project, we know that.

@@ -13,7 +13,7 @@ use crate::ends::is_select;
 use crate::holds::{result_holds, takes_self};
 use crate::same::{Gives, gives};
 use crate::{
-    File, Kind, NodeId, Order, Place, Project, Span, Tree, VariableId, macro_name, only_looks,
+    CallFact, File, Kind, NodeId, Order, Place, Project, Span, Tree, VariableId, macro_name,
 };
 
 /// Everything that can run while the value of some code is still there, as for a lock. `order`
@@ -848,7 +848,11 @@ impl<'a> Life<'a> {
                 let name = self.tree.kind(*path).name();
                 let name = name.map_or("", |name| self.tree.text(name));
                 // After the line `pin!(x);`, there is a new `x` that has the old one.
-                macro_keeps_it(name) && !(name == "pin" && self.is_line(parent))
+                let keeps = |name| {
+                    let effect = self.project.libraries().of_macro(name);
+                    effect.is(CallFact::KeepsInputs)
+                };
+                keeps(name) && !(name == "pin" && self.is_line(parent))
                     || self.is_about_ends && self.may_take(parent)
             }
             Kind::Assign { target, value, .. } => {
@@ -941,11 +945,14 @@ impl<'a> Life<'a> {
         };
         let name = macro_name(self.project, self.file, path);
         name.is_none_or(|name| {
-            let only_borrows = matches!(name, "addr_of" | "addr_of_mut" | "pin_mut" | "write")
-                || name == "writeln"
-                || name.starts_with("assert_")
-                || name.starts_with("debug_");
-            !macro_keeps_it(name) && !only_borrows && !only_looks(name)
+            let effect = self.project.libraries().of_macro(name);
+            let leaves_it = [
+                CallFact::BorrowsInputs,
+                CallFact::KeepsInputs,
+                CallFact::OnlyLooks,
+            ];
+            let is_check = name.starts_with("assert_") || name.starts_with("debug_");
+            !is_check && !effect.is_any(&leaves_it)
         })
     }
 
@@ -1001,14 +1008,6 @@ fn keeps_input(tree: &Tree, callee: NodeId) -> bool {
 pub(crate) fn is_case(tree: &Tree, callee: NodeId) -> bool {
     let name = tree.kind(callee).name();
     name.is_some_and(|name| tree.text(name).starts_with(char::is_uppercase))
-}
-
-/// The same as [`keeps_input`] for a macro.
-fn macro_keeps_it(name: &str) -> bool {
-    matches!(
-        name,
-        "dbg" | "join" | "pin" | "smallvec" | "try_join" | "vec"
-    )
 }
 
 /// Whether a closure or an `async` block is written with `move`.

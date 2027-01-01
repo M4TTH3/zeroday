@@ -3,7 +3,9 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{CallCode, Gives, Kind, NodeId, Place, Project, Through, gives, macro_name};
+use zeroday_ast::{
+    CallCode, CallFact, Gives, Kind, NodeId, Place, Project, Through, gives, macro_name,
+};
 
 use crate::fields::Fields;
 use crate::foreign;
@@ -111,8 +113,8 @@ fn items(project: &Project, list: Place) -> Option<Vec<Place>> {
                 let names = tree.name_node(code.node);
                 if call.is_macro() {
                     let name = macro_name(project, file, names);
-                    let is_list = matches!(name, Some("vec" | "phf_set" | "hashset"));
-                    return all(call.args).filter(|_| is_list);
+                    let effect = project.libraries().of_macro(name?);
+                    return all(call.args).filter(|_| effect.is(CallFact::ListsInputs));
                 }
                 list_in(project, call, file.names.globals(names))?
             }

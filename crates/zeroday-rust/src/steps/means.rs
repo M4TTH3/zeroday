@@ -205,7 +205,7 @@ impl Cutter<'_> {
             PlainQuestion::Equal(_) | PlainQuestion::NotEqual(_)
         );
         // So somebody can ask whether an `assert_eq!(a, b)` was true.
-        let yes = match is_compared && used.code.comparisons() == 1 {
+        let yes = match is_compared && used.code.comparison().is_some() {
             true => self.answers(used.node, false, no),
             false => {
                 let yes = self.out.current();
@@ -335,8 +335,11 @@ impl Cutter<'_> {
     }
 
     fn plain_meet(&mut self, used: &Use, ends: Vec<BranchEnd>) -> Value {
-        if ends.is_empty() {
-            return Err(Left);
+        match ends[..] {
+            [] => return Err(Left),
+            // All others ended the function, so there is nothing to put together.
+            [ref only] => return Ok(self.only_end(only)),
+            _ => {}
         }
         let after = self.out.block();
         Ok(self.meet(used.node, after, None, ends))

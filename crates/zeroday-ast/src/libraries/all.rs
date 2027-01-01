@@ -2,13 +2,15 @@
 //! asks thousands of them for each file.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::pattern::{Pattern, last_of};
 use super::results::{Results, types_in};
-use super::{Described, Effect, Entry, Language, Library, RUN_SQL};
+use super::{Described, Effect, Entry, Language, Library, MacroMeaning, RUN_SQL};
 use crate::facts::{CallFact, PackageFact, TypeFact};
 use crate::framework::{Endpoint, Framework, Visitors};
 use crate::project::{Place, Project};
+use crate::steps::Difference;
 
 /// All library files of a scan. A name such as `get` means something else in each language, so each
 /// one has an index of its own.
@@ -52,6 +54,10 @@ pub(super) struct Index {
     by_name: HashMap<&'static str, Vec<usize>>,
     /// The names that mean the same everywhere.
     named: HashMap<&'static str, Named>,
+    /// What macros do, whatever library they are from. The names have no `!`.
+    macros: HashMap<&'static str, Effect>,
+    /// The same for what they stand for, see [`Facts::macro_anywhere`](super::Facts).
+    meanings: HashMap<&'static str, (Arc<MacroMeaning>, Option<Difference>)>,
     /// By the owner, and then by the last name.
     calls: HashMap<&'static str, HashMap<&'static str, Effect>>,
     /// The same for owners such as `diesel::..`, by the last name.
@@ -150,6 +156,10 @@ impl Index {
             }
             all.results.add_names(&file);
             all.entries.extend(file.entries);
+            for (meaning, seen) in file.macros_anywhere {
+                let name = meaning.name.trim_end_matches('!');
+                all.meanings.insert(name, (meaning, seen));
+            }
             all.entries.extend(file.calls.iter().map(Described::entry));
             for (name, fact) in file.types {
                 all.types.add(name, fact);
@@ -205,6 +215,9 @@ impl Index {
     fn effect_for(&mut self, entry: &Entry) -> &mut Effect {
         let name = entry.name;
         match (entry.owner, entry.inputs) {
+            (None, None) if let Some(name) = name.strip_suffix('!') => {
+                self.macros.entry(name).or_default()
+            }
             (None, None) => &mut self.named.entry(name).or_default().always,
             (None, Some(inputs)) => {
                 let Named { always, with } = self.named.entry(name).or_default();
@@ -365,6 +378,18 @@ impl Libraries {
         };
         let with = named.with.iter().find(|(other, _)| *other == inputs);
         with.map_or(&named.always, |(_, effect)| effect)
+    }
+
+    /// What a macro does by its last name, whatever library it is from. The name has no `!`.
+    pub fn of_macro(&self, name: &str) -> &Effect {
+        self.rust.macros.get(name).unwrap_or(&self.rust.unknown)
+    }
+
+    /// The code that a macro with this last name stands for. Only whoever sees the [`Difference`]
+    /// reads it like that, if there is one. For all others, the macro is a call.
+    pub fn meaning_of(&self, name: &str) -> Option<(&MacroMeaning, Option<Difference>)> {
+        let (meaning, seen) = self.rust.meanings.get(name)?;
+        Some((meaning, *seen))
     }
 
     /// Everything that somebody said about one function or method, by its full name.

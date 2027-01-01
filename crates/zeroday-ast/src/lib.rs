@@ -45,7 +45,6 @@ mod leaving;
 mod libraries;
 mod library_traits;
 mod life;
-mod looking_macros;
 mod macro_inputs;
 mod macro_versions;
 mod macro_words;
@@ -94,7 +93,7 @@ pub use condition::{Ask, BuildCondition, Choice, ConditionId};
 pub use creation::{CreatedFrom, Creation, Takes};
 pub use definitions::{InputCode, Lent};
 pub use docs::is_docs;
-pub use ends::{ExitKind, ends, fits_end, macro_name};
+pub use ends::{ExitKind, can_be_select, ends, fits_end, is_select, macro_name};
 pub use facts::{CallFact, InMap, Inputs, OfResult, PackageFact, Passes, TypeFact};
 pub use format::{FormatPart, holes, shown_by_text};
 pub use framework::{Endpoint, Framework, HttpMethod, UNKNOWN, Visitors};
@@ -113,7 +112,6 @@ pub use libraries::{
     sends_to,
 };
 pub use life::{keeps_it, while_alive};
-pub use looking_macros::only_looks;
 pub use macro_inputs::MacroInputs;
 pub use macro_versions::MacroVersion;
 pub use modules::{Package, Written, clean_path};

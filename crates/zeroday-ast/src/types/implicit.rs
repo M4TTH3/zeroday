@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 use super::{Fit, Search};
 use crate::ends::macro_name;
+use crate::facts::CallFact;
+use crate::libraries::Libraries;
 use crate::project::{Place, Project};
 use crate::ty::Type;
 use crate::{Certainty, Kind, NodeId, std_types};
@@ -68,11 +70,16 @@ impl Project {
                 search.of_loop(on(*over))
             }
             Kind::Macro { path, args } => match macro_name(self, file, *path) {
-                Some("join" | "try_join") if has("Future") => {
+                Some(name)
+                    if has("Future")
+                        && self.libraries().of_macro(name).is(CallFact::SideBySide) =>
+                {
                     let futures = args.iter().filter_map(|&node| search.of_future(on(node)));
                     Some(Implicit::sure(futures.flat_map(|one| one.calls).collect()))
                 }
-                Some(name) if (has("Display") || has("Debug")) && makes_a_text(name) => {
+                Some(name)
+                    if (has("Display") || has("Debug")) && makes_a_text(self.libraries(), name) =>
+                {
                     Some(search.of_text(at, args))
                 }
                 _ => None,
@@ -132,34 +139,9 @@ impl Turned {
 }
 
 /// Whether a macro of a library puts its inputs into a text, as `format!` does.
-fn makes_a_text(name: &str) -> bool {
+fn makes_a_text(libraries: &Libraries, name: &str) -> bool {
     let name = name.strip_prefix("debug_").unwrap_or(name);
-    matches!(
-        name,
-        "anyhow"
-            | "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "bail"
-            | "debug"
-            | "ensure"
-            | "eprint"
-            | "eprintln"
-            | "error"
-            | "format"
-            | "format_args"
-            | "info"
-            | "panic"
-            | "print"
-            | "println"
-            | "todo"
-            | "trace"
-            | "unimplemented"
-            | "unreachable"
-            | "warn"
-            | "write"
-            | "writeln"
-    )
+    libraries.of_macro(name).is(CallFact::ShowsInputs)
 }
 
 impl Search<'_> {

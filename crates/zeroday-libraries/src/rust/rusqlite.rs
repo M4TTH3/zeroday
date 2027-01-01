@@ -7,6 +7,14 @@ use zeroday_ast::{
 
 pub fn library() -> Library {
     let library = Library::rust("rusqlite")
+        .named(
+            &["params!"],
+            passes(Passes::All).and(is(&[CallFact::ListsParams, CallFact::OnlyLooks])),
+        )
+        .named(
+            &["named_params!"],
+            passes(Passes::All).and(is(&[CallFact::ListsParams])),
+        )
         .methods(
             &[
                 "duckdb::Connection",

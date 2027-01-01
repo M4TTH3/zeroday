@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, while_alive};
+use zeroday_ast::{Answer, ExitKind, NodeId, Order, Place, is_select, while_alive};
 
 use crate::{Code, Kind};
 
@@ -450,7 +450,8 @@ impl<'a> Code<'a> {
         match self.kind() {
             Kind::Await { .. } => true,
             Kind::Macro { .. } => {
-                let is_one = ["join", "try_join", "select", "select_biased"].contains(&self.name());
+                let is_one = is_select(self.project(), self.place)
+                    || ["join", "try_join"].contains(&self.name());
                 is_one && LIBRARIES.iter().any(|library| self.is_from(library))
             }
             _ => false,
@@ -459,7 +460,7 @@ impl<'a> Code<'a> {
 
     /// Whether this is a `select!`, which waits for several things and runs one of its branches.
     pub(crate) fn is_select(self) -> bool {
-        self.is_await() && matches!(self.name(), "select" | "select_biased")
+        is_select(self.project(), self.place) && self.is_await()
     }
 
     /// Everything that can be the value of this, as the last line of each branch of an `if`, a

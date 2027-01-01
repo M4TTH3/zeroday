@@ -8,9 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use zeroday_ast::{
-    Certainty, Kind, Targets, Type, can_change_by_name, gives, only_looks, only_looks_at,
-};
+use zeroday_ast::{Certainty, Kind, Targets, Type, can_change_by_name, gives, only_looks_at};
 
 use super::names::start;
 use super::uses::is_used;
@@ -345,7 +343,7 @@ fn by_macro<'a>(call: Code<'a>, value: Code<'a>) -> Use<'a> {
     match name {
         "write" | "writeln" if is_first => Use::Changes,
         "write" | "writeln" => Use::Looks,
-        _ if only_looks(name) => Use::Looks,
+        _ if call.only_looks() => Use::Looks,
         _ if name.starts_with("assert") || name.starts_with("debug") => Use::Looks,
         _ => Use::Unsure(By::Macro, call),
     }

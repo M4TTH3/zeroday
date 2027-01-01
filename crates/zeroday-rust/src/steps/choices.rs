@@ -42,6 +42,12 @@ impl Cutter<'_> {
         }
     }
 
+    /// Goes on after the only branch that does not leave, and gives its value.
+    pub(super) fn only_end(&mut self, end: &BranchEnd) -> Option<Var> {
+        self.out.resume(end.from);
+        end.value
+    }
+
     /// Goes on in `after`, where all branches meet. Gives the variable that has the value of the one
     /// that ran, if one of them has any. `result` is this variable if there is one already.
     pub(super) fn meet(

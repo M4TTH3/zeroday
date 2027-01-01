@@ -17,7 +17,7 @@ use std::collections::HashMap;
 pub(crate) use self::chosen::Interfaces;
 use self::chosen::{Choice, Chosen, Given, Inputs, MAX_BEFORE};
 use crate::calls::MAX_COMPARED;
-use crate::ends::{is_select, macro_name};
+use crate::ends::{is_named_select, is_select, macro_name};
 use crate::libraries::Call;
 use crate::macro_words::is_input;
 use crate::made::{Functions, Use, Value};
@@ -871,27 +871,26 @@ impl<'a> Search<'a> {
         if let Some(ty) = full.and_then(|name| libraries.type_of_macro(name, row)) {
             return Some(ty);
         }
-        match macro_name(self.project, file, path.node)? {
-            "format" => Some(Type::plain("String")),
-            // `vec![item; 3]`, and not a list in a list as in `vec![[item; 3]]`.
+        if is_named_select(self.project, file, path.node) {
             // `x = load() => x` looks like an `if` to us.
-            "select" | "select_biased" => {
-                let branches = args.iter().map(|&branch| match *file.tree.kind(branch) {
-                    Kind::If { then, .. } => Place { node: then, ..path },
-                    _ => Place {
-                        node: branch,
-                        ..path
-                    },
-                });
-                self.same_type(branches)
-            }
+            let branches = args.iter().map(|&branch| match *file.tree.kind(branch) {
+                Kind::If { then, .. } => Place { node: then, ..path },
+                _ => Place {
+                    node: branch,
+                    ..path
+                },
+            });
+            return self.same_type(branches);
+        }
+        match macro_name(self.project, file, path.node)? {
+            // `vec![item; 3]`, and not a list in a list as in `vec![[item; 3]]`.
             "vec" => {
                 let tree = &self.project.file(path.file).tree;
                 let item = args.first().and_then(|&only| tree.repeated_in_macro(only));
                 let items = item.as_ref().map_or(args, std::slice::from_ref);
                 Some(Type::new("Vec", vec![self.item(path, items)]))
             }
-            _ => None,
+            name => libraries.of_macro(name).makes.map(Type::plain),
         }
     }
 

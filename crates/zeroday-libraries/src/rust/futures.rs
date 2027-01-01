@@ -1,6 +1,7 @@
 //! `futures` and its smaller versions.
 
-use zeroday_ast::{CallFact, Facts, Library, OfResult, PackageFact, is, of_result};
+use zeroday_ast::steps::Difference;
+use zeroday_ast::{CallFact, Facts, Library, OfResult, PackageFact, Passes, is, of_result, passes};
 
 pub fn library() -> Library {
     Library::rust("futures")
@@ -77,6 +78,24 @@ pub fn library() -> Library {
             ],
             &["from_iter"],
             is(&[CallFact::SameFields]),
+        )
+        .named(
+            &["join!", "try_join!"],
+            passes(Passes::All).and(is(&[
+                CallFact::KeepsInputs,
+                CallFact::RunsInputs,
+                CallFact::SideBySide,
+            ])),
+        )
+        .named(
+            &["pin_mut!"],
+            is(&[CallFact::BorrowsInputs, CallFact::RunsInputs]),
+        )
+        .named(&["ready!"], passes(Passes::All))
+        .macro_anywhere(
+            "ready!($x)",
+            "match $x { Poll::Ready(value) => value, Poll::Pending => return Poll::Pending }",
+            Some(Difference::Ready),
         )
         .packages(
             &["futures", "futures_executor", "futures_util"],

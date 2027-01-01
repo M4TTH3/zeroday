@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use tree_sitter::{Node, Tree as Parsed};
-use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, holes};
+use zeroday_ast::{Kind, Literal, NodeId, Span, Unread, Why, can_be_select, holes};
 
 use crate::condition::is_cfg_if;
 use crate::macro_types::TypeAlone;
@@ -194,8 +194,7 @@ impl Translator<'_> {
             return (Vec::new(), false);
         }
 
-        let is_select = |name: &str| name.ends_with("select") || name.ends_with("select_biased");
-        if is_select(self.source(name))
+        if can_be_select(self.source(name))
             && let Some(branches) = self.select(group)
         {
             return (branches, true);

@@ -1,6 +1,6 @@
 //! What ends a function early.
 
-use crate::{File, Kind, NodeId, Place, Project};
+use crate::{CallFact, File, Kind, NodeId, Place, Project};
 
 /// How a function ends, or how some code is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -28,22 +28,21 @@ pub fn ends(project: &Project, at: Place) -> Option<(ExitKind, bool)> {
     let file = project.file(at.file);
     match *file.tree.kind(at.node) {
         Kind::Macro { .. } if let Some(meaning) = project.your_meaning(at) => {
-            let code = file.tree.language().map(|language| meaning.code(language));
-            code?.ok()?.ends()
+            meaning.code(file.tree.language()?).ok()?.ends()
         }
-        Kind::Macro { path, .. } => match macro_name(project, file, path)? {
-            "panic" | "todo" | "unimplemented" | "unreachable" => Some((ExitKind::Panic, true)),
-            "assert" | "assert_eq" | "assert_ne" | "assert_matches" => {
-                Some((ExitKind::Panic, false))
+        Kind::Macro { path, .. } => {
+            let name = macro_name(project, file, path)?;
+            let libraries = project.libraries();
+            let effect = libraries.of_macro(name);
+            if effect.is(CallFact::Panics) {
+                return Some((ExitKind::Panic, true));
             }
-            "debug_assert" | "debug_assert_eq" | "debug_assert_ne" | "debug_assert_matches" => {
-                Some((ExitKind::Panic, false))
+            if effect.is(CallFact::Fails) {
+                return Some((ExitKind::Error, true));
             }
-            // From `anyhow`, `eyre` and others.
-            "bail" => Some((ExitKind::Error, true)),
-            "ensure" => Some((ExitKind::Error, false)),
-            _ => None,
-        },
+            let (meaning, _) = libraries.meaning_of(name)?;
+            meaning.code(file.tree.language()?).ok()?.ends()
+        }
         Kind::Call { callee, .. } => {
             let names = file.names.globals(callee);
             let is_end = |name: &&String| {
@@ -88,16 +87,28 @@ fn never_comes_back(project: &Project, call: Place) -> bool {
     !functions.is_empty() && functions.iter().all(is_it)
 }
 
+/// Both of them wait for several things, and run one of their branches. They have a grammar of their
+/// own, so no library file can say what they do.
+const SELECT: &[&str] = &["select", "select_biased"];
+
 /// Whether this is a `select!`, which waits for several things and runs one of its branches.
-pub(crate) fn is_select(project: &Project, place: Place) -> bool {
+pub fn is_select(project: &Project, place: Place) -> bool {
     let file = project.file(place.file);
     match *file.tree.kind(place.node) {
-        Kind::Macro { path, .. } => {
-            let name = macro_name(project, file, path);
-            matches!(name, Some("select" | "select_biased"))
-        }
+        Kind::Macro { path, .. } => is_named_select(project, file, path),
         _ => false,
     }
+}
+
+/// The same for the name of a macro.
+pub(crate) fn is_named_select(project: &Project, file: &File, path: NodeId) -> bool {
+    macro_name(project, file, path).is_some_and(|name| SELECT.contains(&name))
+}
+
+/// Whether the code of a macro with this name can be that of a `select!`. This is for whoever reads a
+/// file, because then nobody knows yet where the name is from.
+pub fn can_be_select(written: &str) -> bool {
+    SELECT.iter().any(|name| written.ends_with(name))
 }
 
 impl Project {
@@ -138,19 +149,8 @@ pub fn macro_name<'a>(project: &'a Project, file: &'a File, path: NodeId) -> Opt
     let full = names.first().map_or(written, |name| name);
     let (owner, name) = full.rsplit_once("::").unwrap_or(("", full));
     let is_same = |other: &String| other.rsplit("::").next() == Some(name);
-    // Another library can have one with that name, and it can do something else.
-    let is_from_std = matches!(
-        name,
-        "assert"
-            | "debug_assert"
-            | "format"
-            | "matches"
-            | "panic"
-            | "todo"
-            | "unimplemented"
-            | "unreachable"
-            | "vec"
-    );
+    let effect = project.libraries().of_macro(name);
+    let is_from_std = effect.is(CallFact::OnlyFromStd);
     (project.macros(name).is_empty()
         && names.iter().all(is_same)
         && (!is_from_std || matches!(owner, "" | "alloc" | "core" | "std")))

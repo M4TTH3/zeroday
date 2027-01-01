@@ -46,6 +46,7 @@ mod sea_orm;
 mod sea_query;
 mod search;
 mod serde_json;
+mod small_macros;
 mod sql;
 mod sqlx;
 mod ssh;
@@ -109,6 +110,7 @@ pub fn all() -> Vec<Library> {
         sea_query::library(),
         search::library(),
         serde_json::library(),
+        small_macros::library(),
         sql::library(),
         sqlx::library(),
         ssh::library(),

@@ -24,14 +24,7 @@ const STILL_THERE: &[&str] = &[
     // Macros decide how the code in them runs.
     "calls.rs::macro_call",
     "calls.rs::note_late_calls",
-    "ends.rs::is_select",
-    "implicit.rs::implicit_calls",
-    "implicit.rs::makes_a_text",
-    "library.rs::joins",
-    "library.rs::macro_",
-    "life.rs::macro_keeps_it",
-    "looking_macros.rs::only_looks",
-    "types.rs::made_by_macro",
+    "ends.rs::SELECT",
     // Attributes are no calls.
     "derived_from.rs::fields_with_from",
     "library.rs::is_only_a_note",
@@ -85,12 +78,15 @@ const ALSO_IN_RUST: &[&str] = &[
     "builder",
     "call",
     "default",
+    "doc",
+    "error",
     "file",
     "finish",
     "from_iter",
     "init",
     "key",
     "limit",
+    "log",
     "path",
     "peek_mut",
     "prefix",
@@ -102,6 +98,7 @@ const ALSO_IN_RUST: &[&str] = &[
     "update",
     "usize",
     "value",
+    "warn",
 ];
 
 /// The names of all functions that only libraries have.
@@ -182,7 +179,7 @@ mod tests {
     #[test]
     fn an_exception_is_only_for_its_own_place() {
         let code = r#"
-            fn joins(name: &str) -> bool { name == "try_join" }
+            fn takes_a_command(name: &str) -> bool { name == "try_join" }
             fn others(name: &str) -> bool { name == "try_join" }"#;
         check(rule()).file("src/library.rs", code).finds(1);
         check(rule()).file("src/my_library.rs", code).finds(2);
@@ -191,10 +188,10 @@ mod tests {
 
     #[test]
     fn says_which_exceptions_nobody_needs() {
-        let code = r#"fn joins(name: &str) -> bool { name == "try_join" }"#;
+        let code = r#"fn takes_a_command(name: &str) -> bool { name == "try_join" }"#;
         let problems = check(rule()).file("src/library.rs", code).problems();
         let has = |place: &str| problems.iter().any(|problem| problem.contains(place));
-        assert!(has("library.rs::macro_"), "{problems:#?}");
-        assert!(!has("library.rs::joins"), "{problems:#?}");
+        assert!(has("library.rs::gives_one_like_it"), "{problems:#?}");
+        assert!(!has("library.rs::takes_a_command"), "{problems:#?}");
     }
 }
