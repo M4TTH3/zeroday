@@ -1343,6 +1343,74 @@ b7:
     );
 }
 
+/// `MacroRunsHere`.
+#[test]
+fn a_macro_in_a_function_may_run_there() {
+    check_both(
+        r#"fn f() { macro_rules! stop { () => { return a() } } b(); }"#,
+        r#"
+b0:
+     _0 = call b()
+     mark last value { macro_rules! stop { () => { ..
+     end"#,
+        r#"
+b0:  branch b2 or b1
+b1:  _0 = call a()
+     end return _0
+b2:
+     _1 = call b()
+     mark last value { macro_rules! stop { () => { ..
+     end"#,
+    );
+}
+
+/// Nothing leaves in the middle of a pattern.
+#[test]
+fn an_own_macro_in_a_pattern_does_not_leave() {
+    check_both(
+        r#"macro_rules! t { ("a") => { K::A }; ($x:expr) => { return $x } }
+fn f(k: K) { match k { t!("a") => a(), _ => b() } }"#,
+        r#"
+b0:  k = input 0
+     _1 = ref k
+     branch _1 is like t!("a"): b1, else b2
+b1:
+     mark t!("a") is true
+     _2 = call a()
+     mark last value a()
+     _4 = copy _2
+     goto b5
+b2:  mark t!("a") is false
+     goto b3
+b3:
+     _3 = call b()
+     mark last value b()
+     _4 = copy _3
+     goto b5
+b4:  end never
+b5:
+     end _4"#,
+        r#"
+b0:  k = input 0
+     _1 = ref k
+     branch b1 or b3
+b1:  branch _1 is like t!("a"): b2, else b4
+b2:
+     _2 = call a()
+     mark last value a()
+     _4 = copy _2
+     goto b5
+b3:
+     _3 = call b()
+     mark last value b()
+     _4 = copy _3
+     goto b5
+b4:  end never
+b5:
+     end _4"#,
+    );
+}
+
 /// `AnyArm`.
 #[test]
 fn any_arm_can_come_first() {

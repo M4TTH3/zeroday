@@ -466,6 +466,15 @@ impl<'a> Cutter<'a> {
             Kind::Binding { .. } | Kind::Pattern { .. } | Kind::AnyOf { .. } => {
                 self.read_always(node);
             }
+            Kind::Other { children, .. } if self.sees(Difference::MacroRunsHere) => {
+                for &rule in children {
+                    self.maybe(rule, |cutter| {
+                        cutter.value(rule);
+                        Box::default()
+                    });
+                }
+                self.done(node);
+            }
             // Something that is only defined here does not run.
             _ => self.done(node),
         }

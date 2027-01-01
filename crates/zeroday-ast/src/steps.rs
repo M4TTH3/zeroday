@@ -466,6 +466,9 @@ pub enum Difference {
     /// The code in a `stream!` is a body of its own, as in an `async` block. For the other one, it
     /// runs right there.
     StreamIsLater,
+    /// The code of a macro that is defined in a function may run right there, because nobody puts it
+    /// where the macro is used. The other one never gets to it.
+    MacroRunsHere,
     /// A `loop` without a `break` has a way out after a [`Mark::Endless`]. For the other one, nobody
     /// gets to the code after it.
     EndlessHasEnd,
@@ -485,6 +488,7 @@ impl Difference {
             | Difference::OneRound
             | Difference::ThenIsIf
             | Difference::StreamIsLater
+            | Difference::MacroRunsHere
             | Difference::EndlessHasEnd => Reader::Data,
         }
     }

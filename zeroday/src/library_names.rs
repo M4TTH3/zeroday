@@ -13,8 +13,8 @@ pub struct NoLibraryNames {
 /// Where the engine still has such names. Each is a file, or a function or constant in one.
 const STILL_THERE: &[&str] = &[
     // Macros decide how the code in them runs.
-    "build.rs::macro_call",
-    "build.rs::note_late_calls",
+    "calls.rs::macro_call",
+    "calls.rs::note_late_calls",
     "ends.rs::is_select",
     "implicit.rs::implicit_calls",
     "implicit.rs::makes_a_text",
@@ -34,7 +34,7 @@ const STILL_THERE: &[&str] = &[
     "library.rs::takes_a_command",
     "macro_words.rs::only_runs",
     // The same as something in the standard library, but async or from C.
-    "build.rs::limit_of",
+    "forms.rs::limit_of",
     "ends.rs::ends",
     "futures.rs::listed",
     "futures.rs::waits",
@@ -56,7 +56,7 @@ const STILL_THERE: &[&str] = &[
     // Looks for words in a whole file, and not for a call.
     "library.rs::gets_uploads",
     // These could be in a library file. Nobody moved them yet.
-    "build.rs::set_through_a_method",
+    "parts.rs::set_through_a_method",
     "foreign.rs::is_a_transaction",
     "life.rs::taken_by",
     "numbers.rs::FULL_NAMES",

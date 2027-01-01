@@ -34,6 +34,8 @@ impl Cutter<'_> {
                 parts.iter().for_each(|&part| self.read(part));
             }
             Kind::Named { value, .. } => self.read(*value),
+            // `t!("for")` in `t!("for") => a()` is no code that runs.
+            Kind::Macro { .. } => {}
             _ => {
                 self.steps_of(pattern);
                 return;

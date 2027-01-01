@@ -56,7 +56,7 @@ impl Cutter<'_> {
         // `debug!` only reads its inputs if somebody wants to see them, and `defer!` later.
         let always_runs = !self.sees(Difference::MaybeSkipped);
         let args = match always_runs || name == "ready" || runs_its_inputs(name) {
-            true if always_runs && self.is_own_matches(args) => args
+            true if always_runs && self.is_own_matches(path, args) => args
                 .iter()
                 .flat_map(|&arg| self.maybe(arg, |cutter| cutter.macro_inputs(&[arg])))
                 .collect(),
@@ -80,9 +80,9 @@ impl Cutter<'_> {
 
     /// Whether this is something like your own `matches!(a, "b")`. That looks like a `match` with
     /// one arm to us, and nobody knows if that arm fits.
-    fn is_own_matches(&self, args: &[NodeId]) -> bool {
-        args.iter()
-            .any(|&arg| matches!(self.tree.kind(arg), Kind::Match { arms, .. } if arms.len() == 1))
+    fn is_own_matches(&self, path: NodeId, args: &[NodeId]) -> bool {
+        let is_match = |&arg: &NodeId| matches!(self.tree.kind(arg), Kind::Match { .. });
+        self.text_of(path).ends_with("matches") && args.iter().any(is_match)
     }
 
     /// A macro gets code and not values. So it can also change what the code names.
