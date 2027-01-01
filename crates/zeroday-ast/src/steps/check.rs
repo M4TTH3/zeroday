@@ -23,6 +23,7 @@ impl Body {
             found.extend(self.silent_ends(&file.tree));
             found.extend(self.wrong_answers(&file.tree));
             found.extend(self.never_done(&file.tree));
+            found.extend(self.done_twice(&file.tree));
         }
         let unfinished = self.unfinished.iter();
         found.extend(unfinished.map(|&node| {
@@ -204,6 +205,21 @@ impl Body {
             format!("nobody said that the code in line {line} is done")
         });
         open.collect()
+    }
+
+    /// Code that is done twice in a row. It can be there twice only on different ways.
+    fn done_twice(&self, tree: &Tree) -> Vec<String> {
+        let mut found = Vec::new();
+        for block in &self.blocks {
+            let mut seen = HashSet::new();
+            let done = block.steps.iter().filter(|step| step.is_done);
+            let again = done.filter(|step| !seen.insert(step.node));
+            found.extend(again.map(|step| {
+                let line = line_of(tree, step.node);
+                format!("the code in line {line} is done twice")
+            }));
+        }
+        found
     }
 
     /// Variables that are read where some way did not set them before.

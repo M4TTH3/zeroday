@@ -306,8 +306,9 @@ impl Cutter<'_> {
         self.test(check, no);
         let value = match self.tree.kind(then) {
             Kind::Closure { .. } => {
-                let function = Callee::Value(self.function(then));
-                Some(self.call(then, function, Box::default()))
+                let uses = self.uses(then);
+                let function = self.made(then, |to| StepKind::Function { to, uses });
+                Some(self.call(then, Callee::Value(function), Box::default()))
             }
             _ => self.value(then),
         };

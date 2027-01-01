@@ -171,7 +171,12 @@ fn every_step_can_be_read() {
         from: at(part),
     });
     steps.splice(2..2, copies);
-    steps.into_iter().for_each(|step| body.done_by(here, step));
+    for step in steps {
+        match step {
+            StepKind::Mark(Mark::Done) => body.done(here),
+            _ => body.made(here, step),
+        }
+    }
     end(&mut body, here);
     let body = body.finish();
     assert_eq!(words.mistakes(&body), [""; 0]);
@@ -245,7 +250,7 @@ fn a_value_that_one_way_does_not_set_is_a_mistake() {
 #[test]
 fn a_value_from_nowhere_is_always_a_mistake() {
     let words = Words::new("one two");
-    let one = words.word("one");
+    let [one, two] = ["one", "two"].map(|word| words.word(word));
     let reads: [&dyn Fn(Var, Var) -> StepKind; 5] = [
         &|to, from| StepKind::Copy {
             to,
@@ -273,7 +278,7 @@ fn a_value_from_nowhere_is_always_a_mistake() {
     ];
     for read in reads {
         let mut body = BodyBuilder::new(words.root);
-        let known = constant(&mut body, one);
+        let known = constant(&mut body, two);
         let unknown = body.var();
         body.done_by(one, read(known, unknown));
         end(&mut body, one);
@@ -392,11 +397,18 @@ fn what_nobody_sets_or_says_is_a_mistake() {
         end(body, one);
     });
     assert_eq!(open, ["nobody said that the code in line 1 is done"]);
+    let twice = mistakes(&|body| {
+        body.done(two);
+        body.done(two);
+        end(body, one);
+    });
+    assert_eq!(twice, ["the code in line 1 is done twice"]);
     let inputs = mistakes(&|body| {
         for (first, last) in [(0, 0), (0, 1), (1, 1), (3, 2)] {
             let to = body.var();
-            body.done_by(one, StepKind::Input { to, first, last });
+            body.made(one, StepKind::Input { to, first, last });
         }
+        body.done(one);
         end(body, one);
     });
     assert_eq!(
