@@ -2274,10 +2274,8 @@ impl Analysis for Follower<'_> {
         let step = graph.step(id);
         let stop = Stop::at(self.place(step.node));
         let matcher = self.sites.matcher;
-        let untrusted = match self.sites.file().tree.kind(step.node) {
-            Kind::Param { .. } => matcher.untrusted(self.sites.project, stop.place),
-            _ => None,
-        };
+        let input = self.sites.file().tree.input(step.node);
+        let untrusted = input.and_then(|_| matcher.untrusted(self.sites.project, stop.place));
         match &step.action {
             &Action::Input(var, number) => {
                 // Data that is untrusted by its type is followed from here, and
@@ -2309,8 +2307,9 @@ impl Analysis for Follower<'_> {
                     .is_some_and(|around| matches!(tree.kind(around), Kind::Closure { .. }));
                 // The variables in the pattern of a function get this from its input.
                 if is_in_closure {
-                    let is_one = matches!(tree.kind(step.node), Kind::Param { pattern, .. }
-                        if matches!(tree.kind(*pattern), Kind::Binding { .. }));
+                    let is_one = input.is_some_and(|input| {
+                        matches!(tree.kind(input.pattern), Kind::Binding { .. })
+                    });
                     // With a pattern, only the value without a name has all fields.
                     let is_all_of_it = is_one || !graph.var(*var).is_named;
                     let is_about_fields = matches!(untrusted, Some(Untrusted::Fields(_)));

@@ -194,19 +194,8 @@ impl<'a> Builder<'a> {
 
     /// The value of a variable that never gets another one.
     fn only_value_of(&self, name: NodeId) -> Option<NodeId> {
-        let variable = self.file.names.variable(name)?;
-        let binding = self.file.names.created_at(variable);
-        if self.file.names.otherwise(variable).is_some() {
-            return None;
-        }
-        let is_fixed = matches!(
-            self.tree.kind(binding),
-            Kind::Binding { mutable: false, .. }
-        );
-        match *self.tree.kind(self.tree.node(binding).parent?) {
-            Kind::Let { pattern, value, .. } if is_fixed && pattern == binding => value,
-            _ => None,
-        }
+        let creation = self.file.only_creation(name)?;
+        creation.value().filter(|_| !creation.can_change)
     }
 
     /// Whether `items[index]` is about a list, and not about a map. A map is asked with a

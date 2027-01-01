@@ -24,7 +24,7 @@ pub struct Origins<'a> {
     /// What each variable is set to, wherever that is.
     values: OnceCell<HashMap<Var, Vec<Value>>>,
     /// See [`Origins::of`].
-    known: RefCell<HashMap<(Var, Through), AllFrom>>,
+    known: RefCell<HashMap<(Var, GoBack), AllFrom>>,
     is_cut: Cell<bool>,
 }
 
@@ -43,13 +43,13 @@ pub enum MadeFrom {
     Builder(Value),
 }
 
-/// Which methods to go back through.
+/// How far to go back through methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Through {
-    /// All of them, so `client.get(url).query(a)` comes from the `client`.
-    AnyMethod,
-    /// Only those that give the same value again, such as `clone`.
-    SameValue,
+pub enum GoBack {
+    /// Through all of them, so `client.get(url).query(a)` comes from the `client`.
+    ThroughAny,
+    /// Only through those that give the same value again, such as `clone`.
+    WhileSame,
 }
 
 /// Methods of Rust that give the same value, or the one in a `Result`.
@@ -91,7 +91,7 @@ pub struct MadeBy<'a> {
     /// A function that gives it. Without it, any function of the type counts.
     pub call: Option<&'a str>,
     pub ty: &'a str,
-    pub through: Through,
+    pub through: GoBack,
     pub fit: NameFit,
 }
 
@@ -167,8 +167,8 @@ impl<'a> Origins<'a> {
             call: None,
             ty,
             through: match self.project.type_is(ty, TypeFact::Builder) {
-                true => Through::AnyMethod,
-                false => Through::SameValue,
+                true => GoBack::ThroughAny,
+                false => GoBack::WhileSame,
             },
             fit,
         };
@@ -288,7 +288,7 @@ impl<'a> Origins<'a> {
     pub fn is_from(&self, value: Value, wanted: MadeBy) -> bool {
         let origins = self.of(value, wanted.through);
         let builders = origins.iter().filter_map(|origin| match origin {
-            MadeFrom::Builder(builder) => Some(self.of(*builder, Through::AnyMethod)),
+            MadeFrom::Builder(builder) => Some(self.of(*builder, GoBack::ThroughAny)),
             _ => None,
         });
         let builders: Vec<_> = builders.collect();
@@ -349,7 +349,7 @@ impl<'a> Origins<'a> {
     }
 
     /// Goes back to everything a value can come from.
-    pub fn of(&self, value: Value, through: Through) -> AllFrom {
+    pub fn of(&self, value: Value, through: GoBack) -> AllFrom {
         /// Real code needs about ten steps. A router with many routes needs one for each.
         const MAX_STEPS: usize = 1_000;
 
@@ -402,7 +402,7 @@ impl<'a> Origins<'a> {
     fn look_before(
         &self,
         var: Var,
-        through: Through,
+        through: GoBack,
         found: &mut Vec<MadeFrom>,
         todo: &mut Vec<Value>,
     ) {
@@ -424,7 +424,7 @@ impl<'a> Origins<'a> {
         };
         let first = call.args.first();
         match self.is_method(step.node) {
-            true => match through == Through::AnyMethod || is_same() {
+            true => match through == GoBack::ThroughAny || is_same() {
                 true => {
                     todo.extend(first);
                     let libraries = self.project.libraries();

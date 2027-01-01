@@ -147,6 +147,8 @@ impl<'a> Builder<'a> {
             closures: HashMap::new(),
             functions: HashMap::new(),
             unclear: HashSet::new(),
+            lent: HashSet::new(),
+            items: HashSet::new(),
             late: Some(Vec::new()),
             values: 0,
             is_cut: false,
@@ -227,6 +229,10 @@ struct Builder<'a> {
     functions: HashMap<Var, Vec<NodeId>>,
     /// The variables that can also hold something else, which we cannot read.
     unclear: HashSet<Var>,
+    /// The code that gives a reference to write with, such as `&mut name`.
+    lent: HashSet<NodeId>,
+    /// The code that gives an item of a list or a part of one, such as `list[0].name`.
+    items: HashSet<NodeId>,
     /// Code that may run after what comes below it. `None` while we put that code
     /// where it is run.
     late: Option<Vec<Late>>,

@@ -158,11 +158,7 @@ impl Answers {
 
 /// Whether a function gives something like a `Result<bool, Error>`.
 fn answers_inside(tree: &Tree, function: NodeId) -> bool {
-    let Kind::Function {
-        result: Some(result),
-        ..
-    } = *tree.kind(function)
-    else {
+    let Some(result) = tree.result(function) else {
         return false;
     };
     let is_named =
@@ -173,60 +169,20 @@ fn answers_inside(tree: &Tree, function: NodeId) -> bool {
 
 /// See [`Answers::code`].
 fn answers_of(tree: &Tree, function: NodeId) -> HashSet<NodeId> {
-    let mut found = HashSet::new();
-    let Kind::Function {
-        body: Some(body),
-        result: Some(result),
-        ..
-    } = *tree.kind(function)
-    else {
-        return found;
+    let (Some(body), Some(result)) = (tree.body(function), tree.result(function)) else {
+        return HashSet::new();
     };
-    let result = tree.kind(result).name().map_or("", |name| tree.text(name));
-    if !matches!(result, "bool" | "Option") && !library::can_have_an_error(result) {
-        return found;
+    let result = tree.last_name(result).unwrap_or_default();
+    let can_say_yes = matches!(result, "bool" | "Option") || library::can_have_an_error(result);
+    // A `return` that we cannot read may say yes or no.
+    if !can_say_yes || tree.hides_a_return(body) {
+        return HashSet::new();
     }
-    // The ends, and everything where a `return` can be.
-    let mut ends = vec![body];
-    let mut todo = vec![body];
-    while let Some(node) = todo.pop() {
-        match *tree.kind(node) {
-            Kind::Closure { .. } | Kind::Async { .. } | Kind::Function { .. } => continue,
-            Kind::Return { value: Some(value) } => ends.push(value),
-            // In `if_chain! { .. then { return true; } }`, we cannot read when it says that.
-            _ if tree.call(node).is_some_and(|call| call.is_macro()) => {
-                let words = tree.tokens(tree.node(node).span).iter();
-                let words = words.filter(|&&word| tree.text(word) == "return");
-                let inside = tree.inside(node).map(|id| tree.kind(id));
-                let known = inside.filter(|kind| matches!(kind, Kind::Return { .. }));
-                if words.count() != known.count() {
-                    return HashSet::new();
-                }
-            }
-            _ => {}
-        }
-        tree.each_child(node, &mut |child| todo.push(child));
-    }
-    while let Some(node) = ends.pop() {
-        match tree.kind(node) {
-            // With a label, a `break` can give the value too.
-            Kind::Block {
-                label: None, value, ..
-            } => ends.extend(value),
-            Kind::If {
-                then, otherwise, ..
-            } => {
-                ends.push(*then);
-                ends.extend(otherwise);
-            }
-            Kind::Match { arms, .. } => ends.extend(arms),
-            Kind::Arm { body, .. } => ends.push(*body),
-            _ => {
-                found.insert(node);
-            }
-        }
-    }
+    let results = tree.results(body).into_iter();
+    let found = results.flat_map(|result| tree.branch_values(result));
     found
+        .filter(|&node| !matches!(tree.kind(node), Kind::Block { label: None, .. }))
+        .collect()
 }
 
 /// What a function can give in the middle of a macro. That is a yes or a no, see

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use zeroday_ast::steps::{self, Sign, StepKind};
-use zeroday_ast::{CallFact, File, Kind, Literal, NodeId, Project, Tree, VariableId};
+use zeroday_ast::{CallFact, File, Kind, Literal, NodeId, Project, Through, Tree, VariableId};
 
 use super::Builder;
 use super::reading::{After, Reading};
@@ -111,44 +111,24 @@ impl Builder<'_> {
         if self.earlier_tests == MAX_DEPTH {
             return None;
         }
-        let names = &self.file.names;
-        let variable = names.variable(node)?;
-        let created = names.created_at(variable);
         // After `#[cfg(test)] let ok = true;`, nobody asked anything in that build.
-        let is_only = names.otherwise(variable).is_none();
-        let is_fixed = matches!(
-            self.tree.kind(created),
-            Kind::Binding { mutable: false, .. }
-        );
-        if !is_only || !is_fixed {
-            return None;
-        }
-        let around = self.tree.around(created).next()?;
-        let Kind::Let {
-            value: Some(test), ..
-        } = *self.tree.kind(around)
-        else {
-            return None;
-        };
-        let is_test = matches!(
-            self.tree.kind(test),
-            Kind::Binary { .. }
-                | Kind::Call { .. }
-                | Kind::Macro { .. }
-                | Kind::MethodCall { .. }
-                | Kind::OrReturn { .. }
-                | Kind::Unary { .. }
-        );
+        let creation = self.file.only_creation(node)?;
+        let test = creation.value().filter(|_| !creation.can_change)?;
+        let is_test = self.tree.call(test).is_some()
+            || matches!(
+                self.tree.behind(test),
+                Some((_, Through::OrLeave | Through::Sign(_)))
+            )
+            || matches!(self.tree.kind(test), Kind::Binary { .. });
+        let names = &self.file.names;
         let mut used = self.tree.inside(test).filter_map(|id| names.variable(id));
         let changed = self.changed_inside.take();
         let changed =
             changed.unwrap_or_else(|| changed_inside(self.project, self.file, self.function));
         let mut is_same = |used: VariableId| {
             let created = names.created_at(used);
-            let is_fixed = matches!(
-                self.tree.kind(created),
-                Kind::Binding { mutable: false, .. }
-            );
+            let creation = self.tree.creation(created);
+            let is_fixed = creation.is_some_and(|creation| !creation.can_change);
             // `for user in users.iter_mut()` needs no `mut` to change the `user`.
             is_fixed
                 && !is_a_way_to_change(self.tree, created)
@@ -235,16 +215,10 @@ impl Builder<'_> {
 /// Whether a new name can change what it is about, as `user` in `for user in users.iter_mut()`
 /// or in `let user = list.get_mut(0)?`.
 fn is_a_way_to_change(tree: &Tree, created: NodeId) -> bool {
-    let sources = tree.around(created).map(|id| match *tree.kind(id) {
-        Kind::Let { value, .. } => value,
-        Kind::LetCondition { value, .. } => Some(value),
-        Kind::For { over, .. } => Some(over),
-        Kind::Match { on, .. } => Some(on),
-        // `users.iter_mut().for_each(|user| ..)`
-        Kind::MethodCall { receiver, .. } => Some(receiver),
-        _ => None,
-    });
-    let source = sources.flatten().next();
+    let source = tree.creation(created).and_then(|one| one.from.code());
+    // `users.iter_mut().for_each(|user| ..)`
+    let given_by = || tree.around(created).find_map(|id| tree.call(id)?.receiver);
+    let source = source.or_else(given_by);
     source.is_some_and(|id| tree.text(tree.node(id).span).contains("mut"))
 }
 
@@ -252,25 +226,26 @@ fn is_a_way_to_change(tree: &Tree, created: NodeId) -> bool {
 /// `user.name.push('a')`.
 fn changed_inside(project: &Project, file: &File, function: NodeId) -> HashSet<VariableId> {
     let tree = &file.tree;
-    let changed = tree.inside(function).filter_map(|id| match tree.kind(id) {
-        Kind::Assign { target, .. } => Some(*target),
-        Kind::Borrow {
-            value,
-            mutable: true,
-            ..
-        } => Some(*value),
-        Kind::MethodCall {
-            receiver, method, ..
-        } if project.effect_of(tree.text(*method)).is(CallFact::Fills) => Some(*receiver),
-        _ => None,
+    let changed = tree.inside(function).filter_map(|id| {
+        if let Some((value, Through::Ref { is_mutable: true })) = tree.behind(id) {
+            return Some(value);
+        }
+        if let Kind::Assign { target, .. } = *tree.kind(id) {
+            return Some(target);
+        }
+        let call = tree.call(id)?;
+        let fills = || project.effect_of(call.name).is(CallFact::Fills);
+        call.receiver.filter(|_| fills())
     });
     let of = changed.filter_map(|mut node| {
         loop {
-            node = match *tree.kind(node) {
-                Kind::Field { of, .. } | Kind::Index { of, .. } => of,
-                Kind::Unary { value, .. } => value,
-                Kind::MethodCall { receiver, .. } => receiver,
-                _ => return file.names.variable(node),
+            let receiver = tree.call(node).and_then(|call| call.receiver);
+            node = match tree.behind(node) {
+                Some((of, Through::Field(_) | Through::Item(_) | Through::Sign(_))) => of,
+                _ => match receiver {
+                    Some(receiver) => receiver,
+                    None => return file.names.variable(node),
+                },
             }
         }
     });

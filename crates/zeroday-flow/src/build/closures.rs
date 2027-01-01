@@ -262,29 +262,19 @@ impl Builder<'_> {
                 continue;
             }
             if let Some((value, through)) = self.tree.behind(code)
-                && let Through::Ref { .. } | Through::Cast | Through::Block { .. } = through
+                && let Through::Ref { .. } | Through::Cast = through
             {
-                passed.is_plain &= !matches!(through, Through::Block { .. });
                 todo.push(value);
+                continue;
+            }
+            let branches = self.tree.branch_values(code);
+            if branches[..] != [code] {
+                passed.is_plain = false;
+                todo.extend(branches.into_iter().rev());
                 continue;
             }
             match self.tree.kind(code) {
                 Kind::Closure { .. } => passed.closures.push(code),
-                Kind::If {
-                    then,
-                    otherwise: Some(otherwise),
-                    ..
-                } => {
-                    passed.is_plain = false;
-                    todo.extend([*otherwise, *then]);
-                }
-                Kind::Match { arms, .. } => {
-                    passed.is_plain = false;
-                    todo.extend(arms.iter().filter_map(|&arm| match self.tree.kind(arm) {
-                        Kind::Arm { body, .. } => Some(*body),
-                        _ => None,
-                    }));
-                }
                 Kind::Path { .. } => match self.variable(code) {
                     Some(var) => {
                         let closures = self.closures.get(&var);

@@ -115,10 +115,7 @@ impl Builder<'_> {
                 // For `Err(error)`, the data is in the `Ok`.
                 (Part::Error, Value::In(_, code, _)) => {
                     if self.follows_errors() {
-                        let statement = match self.tree.kind(step) {
-                            Kind::Assign { .. } => step,
-                            _ => self.statement_of(step),
-                        };
+                        let statement = self.statement_of(step);
                         self.error_in(statement, code, around, value)
                     } else if self.has_harmless_error(code, around) {
                         FIXED
@@ -145,16 +142,11 @@ impl Builder<'_> {
     /// The input of a closure that is taken apart. If its type is there, that says what is in the
     /// fields, and the `end` in `|Head { end, .. }: Head|` is only one of those.
     pub(super) fn input_of_closure(&mut self, param: NodeId, given: Value) -> Value {
-        let Kind::Param {
-            pattern,
-            ty: Some(_),
-            ..
-        } = *self.tree.kind(param)
-        else {
-            return given;
-        };
-        let is_name = matches!(self.tree.kind(pattern), Kind::Binding { .. });
-        if is_name || !self.about.through_fields {
+        let has_type_and_parts = self.tree.input(param).is_some_and(|input| {
+            let is_name = matches!(self.tree.kind(input.pattern), Kind::Binding { .. });
+            input.ty.is_some() && !is_name
+        });
+        if !has_type_and_parts || !self.about.through_fields {
             return given;
         }
         let input = self.new_value();

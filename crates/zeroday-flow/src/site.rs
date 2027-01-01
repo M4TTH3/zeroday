@@ -8,8 +8,8 @@ use std::rc::Rc;
 use rayon::prelude::*;
 use zeroday_ast::{
     CallCode, CallFact, Callable, Concept, Entry, File, FileId, Framework, Guess, InMap, Kind,
-    LIST, NodeId, OfResult, Passes, Place, Project, READ_FILE, SEND_REQUEST, Span, Type, TypeFact,
-    Visitors, WRITE_FILE, fits_end, is_common, macro_name,
+    LIST, NodeId, OfResult, Passes, Place, Project, READ_FILE, SEND_REQUEST, Span, Through, Type,
+    TypeFact, Visitors, WRITE_FILE, fits_end, is_common, macro_name,
 };
 
 use crate::clients::Clients;
@@ -21,7 +21,7 @@ use crate::graph::{About, Action, Call, Change, Graph, Needed, StepId, Value, Va
 use crate::lent::is_lent_to_write;
 use crate::letters::{Filter, Letters};
 use crate::library;
-use crate::origins::{MadeBy, MadeFrom, Origins, Through};
+use crate::origins::{GoBack, MadeBy, MadeFrom, Origins};
 use crate::outgoing::{self, Outgoing};
 use crate::route::Trail;
 use crate::shared::SharedTypes;
@@ -499,9 +499,7 @@ impl<'a> Matcher<'a> {
         if self.visitors.inputs.contains(&param) || self.is_picked_source(param) {
             return Some(Untrusted::All);
         }
-        let Kind::Param { ty: Some(ty), .. } = *file.tree.kind(param.node) else {
-            return None;
-        };
+        let ty = file.tree.input(param.node)?.ty?;
         // `is_other` is for what cannot be a request, whatever its name is.
         let is_source = |name: &String, is_other: bool| {
             self.taint.sources.iter().any(|source| match source.0 {
@@ -842,8 +840,7 @@ fn is_plain_value(project: &Project, place: Place) -> bool {
             file.names.variable(place.node).is_some()
                 || project.calls().named_targets(project, place).is_empty()
         }
-        Kind::Param { .. } => false,
-        _ => file.tree.call(place.node).is_none(),
+        _ => file.tree.call(place.node).is_none() && file.tree.input(place.node).is_none(),
     }
 }
 
@@ -1179,8 +1176,8 @@ impl<'a> Sites<'a> {
     pub fn inputs_to_call(&self) -> BTreeMap<u32, bool> {
         let tree = &self.file().tree;
         let steps = self.graph.steps().map(|(_, step)| step);
-        let inputs = steps.filter_map(|step| match (&step.action, tree.kind(step.node)) {
-            (&Action::Input(_, number), &Kind::Param { ty: Some(ty), .. }) => Some((number, ty)),
+        let inputs = steps.filter_map(|step| match step.action {
+            Action::Input(_, number) => Some((number, tree.input(step.node)?.ty?)),
             _ => None,
         });
         let callable = inputs.filter(|&(_, ty)| {
@@ -1325,10 +1322,7 @@ impl<'a> Sites<'a> {
         // `client.get(url).query(&[("name", name)])` is for a web page.
         let is_list = |number: usize| match call.args.get(number) {
             Some(&Value::In(_, node, _)) => {
-                let node = match *tree.kind(node) {
-                    Kind::Borrow { value, .. } => value,
-                    _ => node,
-                };
+                let node = tree.without_ref(node);
                 matches!(tree.kind(node), Kind::List { .. } | Kind::Repeat { .. })
             }
             _ => false,
@@ -1479,8 +1473,12 @@ impl<'a> Sites<'a> {
         let only_gives = self.only_gives(node, &call.args, said);
         let checked = self.checked(node, call);
         let borrowed = args.iter().enumerate();
-        let borrowed = borrowed
-            .filter(|(_, arg)| matches!(tree.kind(**arg), Kind::Borrow { mutable: true, .. }));
+        let borrowed = borrowed.filter(|(_, arg)| {
+            matches!(
+                tree.behind(**arg),
+                Some((_, Through::Ref { is_mutable: true }))
+            )
+        });
         let borrowed = borrowed.map(|(number, _)| number + usize::from(is_method));
         let borrowed: HashSet<usize> = borrowed.collect();
         // Your own function can give the text back.
@@ -1563,8 +1561,7 @@ impl<'a> Sites<'a> {
         let tree = &self.file().tree;
         let mut chain = std::iter::successors(Some(call), |&call| {
             let above = tree.node(call).parent?;
-            matches!(*tree.kind(above), Kind::MethodCall { receiver, .. } if receiver == call)
-                .then_some(above)
+            (tree.call(above)?.receiver? == call).then_some(above)
         });
         let mut chain = chain.by_ref().take(MAX_STEPS);
         foreign::is_a_builder(self.project, self.place(call))
@@ -1916,10 +1913,7 @@ impl<'a> Sites<'a> {
         };
         let project = self.project;
         let tree = &self.file().tree;
-        let of = match *tree.kind(node) {
-            Kind::Borrow { value, .. } => value,
-            _ => node,
-        };
+        let of = tree.without_ref(node);
         let is_struct_or_list = |at: NodeId| {
             project.type_of(self.place(at)).is_some_and(|ty| {
                 let is_list = || {
@@ -1931,8 +1925,8 @@ impl<'a> Sites<'a> {
             })
         };
         let is_struct = || {
-            let mut owners = std::iter::successors(Some(of), |&at| match *tree.kind(at) {
-                Kind::Field { of, .. } | Kind::Index { of, .. } => Some(of),
+            let mut owners = std::iter::successors(Some(of), |&at| match tree.behind(at)? {
+                (of, Through::Field(_) | Through::Item(_)) => Some(of),
                 _ => None,
             });
             owners.all(is_struct_or_list)
@@ -1993,7 +1987,7 @@ impl<'a> Sites<'a> {
         }
         let start = self.start_of_chain(node);
         match tree.kind(start) {
-            Kind::Call { .. } => {
+            _ if self.code(start).is_some_and(|call| call.is_function()) => {
                 let mut names = self.origins.full_names(start).iter();
                 names.any(|name| name.starts_with("diesel::"))
             }
@@ -2286,7 +2280,7 @@ impl<'a> Sites<'a> {
         let Some(&first) = args.first().filter(|_| is_it) else {
             return false;
         };
-        let origins = self.origins.of(first, Through::AnyMethod);
+        let origins = self.origins.of(first, GoBack::ThroughAny);
         !origins.is_empty()
             && origins.iter().all(|origin| match origin {
                 MadeFrom::Type(ty) => library::is_of_a_hash(self.project.libraries(), &ty.name),
@@ -2313,7 +2307,7 @@ impl<'a> Sites<'a> {
                 self.project.call_is(name, CallFact::OnlyLetters)
             }),
             Some(mut engine) if self.name(node) == "encode" => {
-                while let &Kind::Borrow { value, .. } = file.tree.kind(engine) {
+                while let Some((value, Through::Ref { .. })) = file.tree.behind(engine) {
                     engine = value;
                 }
                 matches!(file.tree.kind(engine), Kind::Path { .. })
@@ -2363,7 +2357,7 @@ impl<'a> Sites<'a> {
             let from = MadeBy {
                 call: None,
                 ty,
-                through: Through::AnyMethod,
+                through: GoBack::ThroughAny,
                 fit: NameFit::Sure,
             };
             self.origins.is_from(value, from)
@@ -2706,10 +2700,11 @@ impl<'a> Sites<'a> {
         let tree = &self.file().tree;
         let mut before = call;
         for node in tree.around(call) {
-            match tree.kind(node) {
-                Kind::OrReturn { .. } => return true,
-                Kind::Await { .. } => {}
-                Kind::MethodCall { receiver, .. } if *receiver == before => {
+            let receiver = self.code(node).and_then(|call| call.receiver);
+            match tree.behind(node) {
+                Some((_, Through::OrLeave)) => return true,
+                Some((_, Through::Await)) => {}
+                None if receiver == Some(before) => {
                     match self.project.effect_of(self.name(node)).of_result {
                         Some(OfResult::Data) => {
                             return matches!(self.name(node), "expect" | "unwrap");
@@ -2733,12 +2728,10 @@ impl<'a> Sites<'a> {
         let tree = &self.file().tree;
         let has_a_name = |value: NodeId| {
             let mut value = value;
-            while let Kind::Borrow { value: inner, .. } | Kind::Unary { value: inner, .. } =
-                *tree.kind(value)
-            {
+            while let Some((inner, Through::Ref { .. } | Through::Sign(_))) = tree.behind(value) {
                 value = inner;
             }
-            matches!(tree.kind(value), Kind::Path { .. })
+            tree.is_name(value)
         };
         let Some(code) = self.code(node) else {
             return false;
@@ -2940,7 +2933,7 @@ impl<'a> Sites<'a> {
                 None => is_of_package(&ty.name, package),
             });
         }
-        let origins = self.origins.of(value, Through::SameValue);
+        let origins = self.origins.of(value, GoBack::WhileSame);
         let is_from_there = |node: NodeId| {
             let mut names = self.origins.full_names(node).iter();
             names.any(|name| is_of_package(name, package))
@@ -2999,7 +2992,7 @@ impl<'a> Sites<'a> {
         };
         // For `client.get(url).query(a)`, what `client` is.
         let start = node.map(|node| self.start_of_chain(node));
-        let starts = self.origins.of(value, Through::AnyMethod);
+        let starts = self.origins.of(value, GoBack::ThroughAny);
         let is_other = starts.iter().any(|origin| match origin {
             MadeFrom::Type(ty) => is_other_type(ty),
             MadeFrom::Call(node) | MadeFrom::Method(node) => names(*node).any(|name| {
@@ -3016,7 +3009,7 @@ impl<'a> Sites<'a> {
             return false;
         }
         self.origins
-            .of(value, Through::SameValue)
+            .of(value, GoBack::WhileSame)
             .iter()
             .all(|origin| match origin {
                 MadeFrom::Type(_) => true,
@@ -3135,7 +3128,7 @@ impl<'a> Sites<'a> {
             let wanted = MadeBy {
                 call: Some(after),
                 ty: after.rsplit_once("::").map_or(after, |(ty, _)| ty),
-                through: Through::AnyMethod,
+                through: GoBack::ThroughAny,
                 fit: function.fit,
             };
             first.is_some_and(|first| self.origins.is_from(first, wanted))

@@ -396,7 +396,7 @@ fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
         let found = match tree.kind(node) {
             Kind::Function { .. } | Kind::Closure { .. } => {
                 let body = tree.body(node);
-                body.map_or(Vec::new(), |body| results(tree, body))
+                body.map_or(Vec::new(), |body| tree.results(body))
             }
             _ if tree.input(node).is_some() => Vec::new(),
             _ => vec![node],
@@ -408,23 +408,6 @@ fn value_of(project: &Project, places: &[Place], label: String) -> Picked {
     with_names(project, picked, places)
 }
 
-/// Everything that can come out of the body of a function.
-fn results(tree: &Tree, body: NodeId) -> Vec<NodeId> {
-    let mut found = tree.branch_values(body);
-    found.retain(|&node| {
-        !matches!(
-            tree.kind(node),
-            Kind::Return { .. } | Kind::Block { label: None, .. }
-        )
-    });
-    each_in_body(tree, body, |node| {
-        if let Kind::Return { value } = tree.kind(node) {
-            found.extend(*value);
-        }
-    });
-    found
-}
-
 /// Where a function or closure returns with an error without a `return`, as with a `?`.
 fn errors_of(project: &Project, function: Place) -> Vec<Place> {
     let tree = &project.file(function.file).tree;
@@ -432,7 +415,7 @@ fn errors_of(project: &Project, function: Place) -> Vec<Place> {
     let Some(body) = tree.body(function.node) else {
         return found;
     };
-    each_in_body(tree, body, |node| {
+    tree.each_in_body(body, &mut |node| {
         let place = Place { node, ..function };
         let is_macro = tree.call(node).is_some_and(|call| call.is_macro());
         let is_exit = matches!(tree.behind(node), Some((_, Through::OrLeave)))
@@ -440,22 +423,6 @@ fn errors_of(project: &Project, function: Place) -> Vec<Place> {
         found.extend(is_exit.then_some(place));
     });
     found
-}
-
-/// Looks at all code of a function, but not at that of others in there. A `return` in one of
-/// those is not one of this function.
-fn each_in_body(tree: &Tree, body: NodeId, mut look: impl FnMut(NodeId)) {
-    let mut todo = vec![body];
-    while let Some(node) = todo.pop() {
-        if matches!(
-            tree.kind(node),
-            Kind::Function { .. } | Kind::Closure { .. } | Kind::Async { .. }
-        ) {
-            continue;
-        }
-        look(node);
-        tree.each_child(node, &mut |child| todo.push(child));
-    }
 }
 
 /// Every use of a macro. `name` has no `!`.

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use zeroday_ast::steps::{
     self, BuiltIn, Callee, Const, EndKind, Mark, Part, Reader, Shape, Sign, Spot, StepKind,
 };
-use zeroday_ast::{ExitKind, Kind, NodeId, VariableId};
+use zeroday_ast::{ExitKind, InputCode, Kind, NodeId, VariableId};
 
 use super::closures::Giver;
 use super::reading::{After, Code, Reading, Role};
@@ -183,7 +183,52 @@ impl Builder<'_> {
             StepKind::Mark(Mark::Done) => return self.done(reading, node),
             StepKind::Mark(_) => return,
         };
+        self.note_reference(reading, step);
         self.gets(reading, node, to, value, is_over);
+    }
+
+    /// Remembers what the code of a step can change, and whether that is an item of a list.
+    fn note_reference(&mut self, reading: &Reading, step: &steps::Step) {
+        let (of, is_mutable, is_same) = match &step.kind {
+            StepKind::Ref { of, is_mutable, .. } => (of, *is_mutable, false),
+            StepKind::Copy { from, .. } => (from, false, from.parts.is_empty()),
+            StepKind::Op { sign, args, .. } => {
+                if let &[only] = &args[..]
+                    && let Some(before) = reading.code_of(only)
+                {
+                    self.same_reference(before, step.node, *sign == Sign::As);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let is_an_item = of.parts.iter().any(|part| match *part {
+            Part::At(index) => {
+                let index = reading.code_of(index);
+                index.is_none_or(|index| !self.is_all_of_it(index))
+            }
+            Part::Any => true,
+            _ => false,
+        });
+        if is_an_item {
+            self.items.insert(step.node);
+        }
+        if is_mutable {
+            self.lent.insert(step.node);
+        }
+        if let Some(before) = reading.code_of(of.var) {
+            self.same_reference(before, step.node, is_same);
+        }
+    }
+
+    /// Notes that some code gives a part of what other code gives. `is_same` is for all of it.
+    fn same_reference(&mut self, before: NodeId, code: NodeId, is_same: bool) {
+        if self.items.contains(&before) {
+            self.items.insert(code);
+        }
+        if is_same && self.lent.contains(&before) {
+            self.lent.insert(code);
+        }
     }
 
     /// Puts the value of a variable with a name where the next step looks for it. Its code is where
@@ -241,7 +286,9 @@ impl Builder<'_> {
                 otherwise: None,
                 ..
             } if !self.is_another_type(node) => self.share_all(node, pattern, code),
-            Kind::Param { pattern, .. } => return self.input_done(reading, node, pattern),
+            _ if let Some(input) = self.tree.input(node) => {
+                return self.input_done(reading, node, input.pattern);
+            }
             // They have no value. And what is assigned is asked for before that.
             Kind::Arm { .. }
             | Kind::AnyOf { .. }
@@ -393,7 +440,7 @@ impl Builder<'_> {
         to: steps::Var,
         numbers: RangeInclusive<usize>,
     ) {
-        let Kind::Param { pattern, .. } = *self.tree.kind(param) else {
+        let Some(InputCode { pattern, .. }) = self.tree.input(param) else {
             return;
         };
         let name = match reading.code.roles[to.index()] {
@@ -490,9 +537,7 @@ impl Builder<'_> {
             false => value,
         };
         let value = self.if_picked(node, value);
-        let Some(var) = self.variable(node) else {
-            return;
-        };
+        let var = self.named(name);
         if let (Value::In(from, _, part), StepKind::Ref { is_mutable, .. }) = (value, &step.kind)
             && *is_mutable
         {
@@ -507,10 +552,7 @@ impl Builder<'_> {
             self.is_one_of_several(var);
         }
         // `let run = load;`
-        if let Kind::Let {
-            otherwise: None, ..
-        } = self.tree.kind(statement)
-            && from.parts.is_empty()
+        if from.parts.is_empty()
             && !is_another
             && let Some(code) = reading.source(from.var)
             && !matches!(self.tree.kind(code), Kind::Named { .. })
@@ -535,6 +577,9 @@ impl Builder<'_> {
     /// The code that gives a variable of a pattern its value, such as the `let`. For an arm of a
     /// `match`, that is its pattern.
     pub(super) fn statement_of(&self, binding: NodeId) -> NodeId {
+        if self.file.names.variable(binding).is_none() {
+            return binding;
+        }
         let mut pattern = binding;
         for around in self.tree.around(binding) {
             match self.tree.kind(around) {

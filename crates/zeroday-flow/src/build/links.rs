@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{CallFact, Kind, NodeId, Place, Through, Type, TypeFact};
+use zeroday_ast::{CallFact, Kind, Lent, NodeId, Place, Through, Type, TypeFact};
 
 use super::{Builder, MAX_TARGETS};
 use crate::fields::{Fields, Meeting, Path};
@@ -124,11 +124,7 @@ impl Builder<'_> {
 
     /// Whether some code is `&mut name`, also as a pointer.
     pub(super) fn is_borrowed(&self, code: NodeId) -> bool {
-        match self.tree.behind(code) {
-            Some((value, Through::Cast)) => self.is_borrowed(value),
-            Some((_, Through::Ref { is_mutable })) => is_mutable,
-            _ => false,
-        }
+        self.lent.contains(&code)
     }
 
     /// What a value lets others change, such as `name` for `&mut name`.
@@ -286,21 +282,13 @@ impl Builder<'_> {
     }
 
     /// Whether this is the `..` in `list[..]`.
-    fn is_all_of_it(&self, index: NodeId) -> bool {
+    pub(super) fn is_all_of_it(&self, index: NodeId) -> bool {
         self.text(self.tree.node(index).span) == ".."
     }
 
     /// Whether some code is an item of a list, or a part of one.
-    pub(super) fn is_an_item(&self, mut node: NodeId) -> bool {
-        loop {
-            node = match self.tree.behind(node) {
-                Some((of, Through::Item(index))) if self.is_all_of_it(index) => of,
-                Some((_, Through::Item(_))) => return true,
-                Some((of, Through::Ref { .. } | Through::Cast))
-                | Some((of, Through::Sign(_) | Through::Field(_))) => of,
-                _ => return false,
-            };
-        }
+    pub(super) fn is_an_item(&self, node: NodeId) -> bool {
+        self.items.contains(&node)
     }
 
     /// The variables that change if somebody writes to a value, each with the part that
@@ -502,22 +490,15 @@ impl Builder<'_> {
     /// Whether the caller can see what a function does to this input. That is so
     /// for `&mut A`, `Option<&mut A>` and `&Mutex<A>`, and maybe for `impl Write`.
     pub(super) fn belongs_to_caller(&self, param: NodeId) -> bool {
-        let Kind::Param { ty, mutable, .. } = *self.tree.kind(param) else {
+        let Some(input) = self.tree.input(param) else {
             return false;
         };
-        let Some(ty) = ty else {
-            return mutable;
+        let has_a_shared_one = |ty: NodeId| {
+            let mut words = self.tree.tokens(self.tree.node(ty).span).iter();
+            words.any(|&word| library::is_shared(self.project.libraries(), self.text(word)))
         };
-        let function = self.tree.around(param).next();
-        let generics = function.map_or(&[][..], |id| self.tree.generics(id));
-        let is_generic = |word: &str| generics.iter().any(|&name| self.text(name) == word);
-        let mut words = self.tree.tokens(self.tree.node(ty).span).iter();
-        mutable
-            || words.any(|&word| {
-                let word = self.text(word);
-                matches!(word, "mut" | "impl")
-                    || library::is_shared(self.project.libraries(), word)
-                    || is_generic(word)
-            })
+        input.lent == Lent::ToWrite
+            || self.tree.may_be_lent(param)
+            || input.ty.is_some_and(has_a_shared_one)
     }
 }

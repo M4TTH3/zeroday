@@ -59,4 +59,12 @@ impl Tree {
             _ => return None,
         })
     }
+
+    /// The `x` for `&x` and `&mut x`, and all other code as it is.
+    pub fn without_ref(&self, code: NodeId) -> NodeId {
+        match self.behind(code) {
+            Some((value, Through::Ref { .. })) => value,
+            _ => code,
+        }
+    }
 }

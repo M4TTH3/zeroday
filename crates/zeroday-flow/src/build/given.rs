@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use zeroday_ast::{Kind, NodeId, Place};
+use zeroday_ast::{Lent, NodeId, Place};
 
 use super::calls::OpenCall;
 use super::{Builder, Link, MAX_TARGETS, Setting};
@@ -99,13 +99,9 @@ impl Builder<'_> {
     }
 
     fn access(&self, param: NodeId) -> Access {
-        match *self.tree.kind(param) {
-            Kind::Param { mutable: true, .. } => Access::Write,
-            Kind::Param { pattern, ty, .. }
-                if self.tree.is_behind_reference(ty.unwrap_or(pattern)) =>
-            {
-                Access::Read
-            }
+        match self.tree.input(param).map(|input| input.lent) {
+            Some(Lent::ToWrite) => Access::Write,
+            Some(Lent::ToRead) => Access::Read,
             _ => Access::AsGiven,
         }
     }

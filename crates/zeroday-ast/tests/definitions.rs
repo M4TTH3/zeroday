@@ -69,6 +69,26 @@ fn a_closure_does_not_have_to_say_it() {
     }
 }
 
+#[test]
+fn an_input_that_may_have_a_reference_in_it() {
+    for (input, expected) in [
+        ("name: &str", false),
+        ("name: Vec<String>", false),
+        ("name: Option<&mut String>", true),
+        ("out: impl Write", true),
+        ("out: &W", true),
+        ("out: Vec<W>", true),
+        ("run: &dyn Fn(&mut Row)", true),
+    ] {
+        let tree = zeroday_rust::read(format!("fn f<W>({input}) {{}}"));
+        let input_of = |id| tree.input(id).map(|_| tree.may_be_lent(id));
+        assert_eq!(first(&tree, input_of), Some(expected), "{input}");
+    }
+    let closure = zeroday_rust::read("fn f() { |name| name; }".to_owned());
+    let input_of = |id| closure.input(id).map(|_| closure.may_be_lent(id));
+    assert_eq!(first(&closure, input_of), Some(false));
+}
+
 /// The inputs, the result and the body of the last function or closure.
 fn parts_of_function(code: &str) -> (Vec<String>, Option<String>, Option<String>) {
     let tree = zeroday_rust::read(code.to_owned());
@@ -143,5 +163,53 @@ fn other_code_has_nothing_of_this() {
         assert!(tree.input(id).is_none());
         assert!(tree.result(id).is_none() && tree.body(id).is_none());
         assert!(tree.parts(id).is_none() && tree.aliased_type(id).is_none());
+    }
+}
+
+/// The code that a function can give.
+fn results(body: &str) -> Vec<String> {
+    let tree = zeroday_rust::read(format!("fn f() -> u8 {{ {body} }}"));
+    let body = first(&tree, |id| tree.body(id)).unwrap();
+    let results = tree.results(body).into_iter();
+    results.map(|id| text(&tree, id).to_owned()).collect()
+}
+
+#[test]
+fn what_a_function_gives() {
+    for (body, expected) in [
+        ("a", &["a"][..]),
+        ("a;", &[]),
+        ("if a { b } else { c }", &["b", "c"]),
+        ("if a { return b; } c", &["c", "b"]),
+        ("return a;", &["a"]),
+        (
+            "match a { 1 => b, 2 => return c, _ => d }",
+            &["b", "d", "c"],
+        ),
+        ("if a { b } else { log(); }", &["b"]),
+        // With a label, a `break` can give the value too.
+        ("'a: { b }", &["'a: { b }"]),
+        ("#[cfg(unix)] { a } #[cfg(windows)] { b }", &["b"]),
+        // Those of other functions are not ours.
+        ("let run = || return b; async { return c; }; a", &["a"]),
+        ("fn other() -> u8 { return b; } a", &["a"]),
+    ] {
+        assert_eq!(results(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_macro_can_hide_a_return() {
+    for (body, expected) in [
+        ("return a;", false),
+        ("log!(a); return b;", false),
+        ("log!({ return a; });", false),
+        ("on! { a => return b }", false),
+        ("on! { then { return a b } }", true),
+        ("let run = || on! { then { return a b } };", false),
+    ] {
+        let tree = zeroday_rust::read(format!("fn f() {{ {body} }}"));
+        let code = first(&tree, |id| tree.body(id)).unwrap();
+        assert_eq!(tree.hides_a_return(code), expected, "{body}");
     }
 }

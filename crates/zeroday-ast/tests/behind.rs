@@ -80,3 +80,22 @@ fn code_with_a_value_of_its_own() {
         assert_eq!(behind(code), None, "{code}");
     }
 }
+
+#[test]
+fn code_without_its_reference() {
+    for (code, expected) in [
+        ("&user", "user"),
+        ("&mut user", "user"),
+        ("user", "user"),
+        ("*user", "*user"),
+        ("&&user", "&user"),
+    ] {
+        let tree = zeroday_rust::read(format!("fn f() {{ let it = {code}; }}"));
+        let value = tree.nodes().find_map(|id| match *tree.kind(id) {
+            Kind::Let { value, .. } => value,
+            _ => None,
+        });
+        let found = tree.node(tree.without_ref(value.unwrap())).span;
+        assert_eq!(tree.text(found), expected, "{code}");
+    }
+}
