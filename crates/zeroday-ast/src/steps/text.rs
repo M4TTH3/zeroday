@@ -97,7 +97,7 @@ impl Text<'_> {
                 return format!("replace {} = {}", self.spot(at), self.var(*from));
             }
             StepKind::Add { at, sign, from } => {
-                let sign = sign.map_or("+=".into(), |sign| self.sign(sign));
+                let sign = sign.map_or("<-".into(), |sign| self.sign(sign));
                 return format!("add {} {sign} {}", self.spot(at), self.var(*from));
             }
             StepKind::Call { callee, args, .. } => {
@@ -195,7 +195,13 @@ impl Text<'_> {
 
     fn part(&self, part: Part) -> String {
         match part {
-            Part::Field(name) => format!(".{}", self.tree.text(name)),
+            Part::Field(name) => match self.tree.text(name) {
+                // `.0` is a number.
+                text if text.starts_with(|first: char| first.is_ascii_digit()) => {
+                    format!(".{text:?}")
+                }
+                text => format!(".{text}"),
+            },
             Part::Number(number) => format!(".{number}"),
             Part::Case(name) => format!(".{}", self.code(name)),
             Part::Last(number) => format!(".last-{number}"),
@@ -224,7 +230,7 @@ impl Text<'_> {
             Callee::Function(name) => self.code(name),
             Callee::Method(name) => format!(".{}", self.tree.text(name)),
             Callee::Macro(name) => format!("{}!", self.code(name)),
-            Callee::Value(function) => self.var(function),
+            Callee::Value(function) => format!("value {}", self.var(function)),
             Callee::BuiltIn(BuiltIn::Await) => "await".to_owned(),
             Callee::BuiltIn(BuiltIn::Next) => "next".to_owned(),
             Callee::BuiltIn(BuiltIn::Into) => "into".to_owned(),

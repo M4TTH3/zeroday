@@ -612,7 +612,7 @@ b0:  name = input 0
      _1 = function [name]
      add = copy _1
      _3 = const 1
-     _4 = call add(_3)
+     _4 = call value add(_3)
      mark last value { let add = |more: u8| run(&na..
      end
 
@@ -1402,7 +1402,7 @@ b0:  a = input 0
      branch _1 is true: b1, else b2
 b1:  mark a is true
      _2 = function []
-     _3 = call _2()
+     _3 = call value _2()
      _4 = copy _3
      goto b4
 b2:  mark a is false

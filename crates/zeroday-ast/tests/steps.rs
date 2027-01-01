@@ -197,10 +197,10 @@ b0:  _0 = input 0 or 1
      _2 = make [_0, _1]
      replace _0.ok = _1
      add _0.ok here _1
-     add _0 += _1
+     add _0 <- _1
      _2 = call here(_0)
      _2 = call .here(_0)
-     _2 = call _1(_0)
+     _2 = call value _1(_0)
      _2 = call next(_0)
      _2 = function [_0, _1]
      _2 = unknown [_0, _1]
@@ -209,6 +209,29 @@ b0:  _0 = input 0 or 1
      end value
 ";
     assert_eq!(words.text(&body), expected);
+}
+
+/// A `.0` is a number, and not the name of a field.
+#[test]
+fn a_name_and_a_number_look_different() {
+    let words = Words::new("pair 0");
+    let pair = words.word("pair");
+    let mut body = BodyBuilder::new(words.root);
+    let on = constant(&mut body, pair);
+    let tree = words.tree();
+    let name = tree.node(words.word("0")).span;
+    for part in [Part::Number(0), Part::Field(name)] {
+        let (to, from) = (body.var(), Spot::from(on).part(part));
+        body.done_by(pair, StepKind::Copy { to, from });
+    }
+    end(&mut body, pair);
+    let expected = "\
+b0:  _0 = name pair
+     _1 = copy _0.0
+     _2 = copy _0.\"0\"
+     end value
+";
+    assert_eq!(words.text(&body.finish()), expected);
 }
 
 #[test]
